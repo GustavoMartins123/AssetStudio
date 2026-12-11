@@ -20,75 +20,90 @@ namespace AssetStudio
 
         private void WriteOutput(string exportPath)
         {
-            byte[] binData = _buffer.ToArray();
+            long binByteLength = _buffer.ByteLength;
             string? externalBinFileName = null;
 
-            if (!_binary && binData.Length > 0)
+            if (!_binary && binByteLength > 0)
             {
                 externalBinFileName = _baseFileName + ".bin";
                 string binFullPath = string.IsNullOrEmpty(_exportDirectory)
                     ? externalBinFileName
                     : Path.Combine(_exportDirectory, externalBinFileName);
-                File.WriteAllBytes(StageOutputPath?.Invoke(binFullPath) ?? binFullPath, binData);
+                string stagedBinPath = StageOutputPath?.Invoke(binFullPath) ?? binFullPath;
+                using var binFs = new FileStream(stagedBinPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+                _buffer.CopyTo(binFs);
             }
-
-            byte[] jsonBytes = BuildJsonBytes(binData.Length, externalBinFileName, indented: !_binary);
 
             if (_binary)
             {
-                WriteGlbFile(exportPath, jsonBytes, binData);
+                WriteGlbFile(exportPath, _buffer);
             }
             else
             {
-                File.WriteAllBytes(exportPath, jsonBytes);
+                using var gltfFs = new FileStream(exportPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
+                WriteJsonToStream(gltfFs, binByteLength, externalBinFileName, indented: true);
             }
         }
 
-        private static void WriteGlbFile(string exportPath, byte[] jsonBytes, byte[] binBytes)
+        private void WriteGlbFile(string exportPath, BufferBuilder buffer)
         {
-            int jsonPadding = (4 - (jsonBytes.Length % 4)) % 4;
-            int jsonChunkLength = jsonBytes.Length + jsonPadding;
+            long binLength = buffer.ByteLength;
+            bool hasBin = binLength > 0;
+            long binPadding = hasBin ? (4 - (binLength % 4)) % 4 : 0;
+            long binChunkLength = binLength + binPadding;
 
-            bool hasBin = binBytes.Length > 0;
-            int binPadding = hasBin ? (4 - (binBytes.Length % 4)) % 4 : 0;
-            int binChunkLength = binBytes.Length + binPadding;
+            using var fs = new FileStream(exportPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536);
 
-            uint totalLength = checked((uint)(12 + 8 + jsonChunkLength + (hasBin ? 8 + binChunkLength : 0)));
+            // Reserve 12-byte GLB header + 8-byte JSON chunk header, then stream JSON directly to disk (zero MemoryStream LOH copy).
+            Span<byte> placeholder = stackalloc byte[20];
+            placeholder.Clear();
+            fs.Write(placeholder);
 
-            using var fs = new FileStream(exportPath, FileMode.Create, FileAccess.Write, FileShare.None);
-            Span<byte> header = stackalloc byte[12];
-            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), GlbMagic);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), GlbVersion);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(8, 4), totalLength);
-            fs.Write(header);
+            WriteJsonToStream(fs, binLength, externalBinFileName: null, indented: false);
 
-            Span<byte> chunkHeader = stackalloc byte[8];
-            BinaryPrimitives.WriteUInt32LittleEndian(chunkHeader.Slice(0, 4), (uint)jsonChunkLength);
-            BinaryPrimitives.WriteUInt32LittleEndian(chunkHeader.Slice(4, 4), GlbChunkTypeJson);
-            fs.Write(chunkHeader);
-            fs.Write(jsonBytes);
-            for (int i = 0; i < jsonPadding; i++)
+            long jsonRawLength = fs.Position - 20L;
+            long jsonPadding = (4 - (jsonRawLength % 4)) % 4;
+            long jsonChunkLength = jsonRawLength + jsonPadding;
+            for (long i = 0; i < jsonPadding; i++)
             {
                 fs.WriteByte(0x20); // ASCII space padding for JSON chunk
             }
 
+            long totalLengthLong = 12L + 8L + jsonChunkLength + (hasBin ? 8L + binChunkLength : 0L);
+            if (totalLengthLong > uint.MaxValue)
+            {
+                throw new InvalidOperationException(
+                    $"GLB output size ({totalLengthLong:N0} bytes) exceeds the 4 GiB GLB v2 format limit. Export as separate .gltf + .bin instead.");
+            }
+            uint totalLength = (uint)totalLengthLong;
+
+            Span<byte> chunkHeader = stackalloc byte[8];
             if (hasBin)
             {
                 BinaryPrimitives.WriteUInt32LittleEndian(chunkHeader.Slice(0, 4), (uint)binChunkLength);
                 BinaryPrimitives.WriteUInt32LittleEndian(chunkHeader.Slice(4, 4), GlbChunkTypeBin);
                 fs.Write(chunkHeader);
-                fs.Write(binBytes);
-                for (int i = 0; i < binPadding; i++)
+                buffer.CopyTo(fs);
+                for (long i = 0; i < binPadding; i++)
                 {
                     fs.WriteByte(0x00); // Zero padding for BIN chunk
                 }
             }
+
+            // Patch GLB header + JSON chunk header at offset 0.
+            fs.Position = 0;
+            Span<byte> header = stackalloc byte[20];
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), GlbMagic);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), GlbVersion);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(8, 4), totalLength);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(12, 4), (uint)jsonChunkLength);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(16, 4), GlbChunkTypeJson);
+            fs.Write(header);
         }
 
-        private byte[] BuildJsonBytes(int binByteLength, string? externalBinFileName, bool indented)
+        private void WriteJsonToStream(Stream output, long binByteLength, string? externalBinFileName, bool indented)
         {
-            using var ms = new MemoryStream(4096);
-            using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = indented }))
+            using (var w = new Utf8JsonWriter(output, new JsonWriterOptions { Indented = indented }))
             {
                 w.WriteStartObject();
 
@@ -683,9 +698,8 @@ namespace AssetStudio
                 }
 
                 w.WriteEndObject();
+                w.Flush();
             }
-
-            return ms.ToArray();
         }
 
         private static void WriteNodeExtras(Utf8JsonWriter w, ImportedFrameExtras? extras, string? hiddenReason)

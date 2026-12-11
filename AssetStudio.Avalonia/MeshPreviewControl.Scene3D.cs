@@ -564,6 +564,7 @@ void main()
         private SceneUniqueGpuMesh[]? sceneUniqueGpuMeshes;
         private volatile Scene3DOccluderMesh?[]? sceneOccluderMeshes;
         private int sceneOccluderLoadId = -1;
+        private volatile bool sceneShaderGpuHiZActive;
         private readonly Scene3DOcclusionCuller sceneOcclusionCuller = new();
         private SceneOcclusionVisibilitySnapshot? latestSceneOcclusionSnapshot;
         private readonly List<int> sceneOccludedIndicesScratch = new(512);
@@ -701,6 +702,113 @@ void main()
             && activeSceneViewModel?.IsShaderViewEnabled == true
             && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode());
 
+        internal bool IsSceneShaderGpuHiZActive => sceneShaderGpuHiZActive;
+
+        internal bool ShouldRetainCpuOccluderMeshes() =>
+            !(sceneShaderGpuHiZActive
+              && isScene3DMode
+              && !isUnifiedAssetPreviewMode
+              && activeSceneViewModel?.IsShaderViewEnabled == true
+              && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()));
+
+        internal int RetainedCpuOccluderCount
+        {
+            get
+            {
+                var occluders = sceneOccluderMeshes;
+                if (occluders == null)
+                {
+                    return 0;
+                }
+                int count = 0;
+                for (int i = 0; i < occluders.Length; i++)
+                {
+                    if (occluders[i] != null)
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+
+        internal void SetSceneShaderGpuHiZActive(bool active)
+        {
+            bool changed = false;
+            bool cleared = false;
+            lock (scene3DUploadLock)
+            {
+                if (sceneShaderGpuHiZActive != active)
+                {
+                    sceneShaderGpuHiZActive = active;
+                    changed = true;
+                }
+
+                if (active && !ShouldRetainCpuOccluderMeshes() && sceneOccluderMeshes != null)
+                {
+                    sceneOccluderMeshes = null;
+                    sceneOccluderLoadId = -1;
+                    cleared = true;
+                }
+            }
+
+            if (cleared)
+            {
+                System.Threading.Interlocked.Increment(ref sceneOccluderMeshVersion);
+                InvalidateSceneOcclusionCuller();
+            }
+
+            if (changed && !active && isScene3DMode && activeSceneSnapshot != null)
+            {
+                EnsureDeferredGlMeshesWhenCpuOccludersNeeded();
+                RequestDeferredGlFallbackSyncIfNeeded();
+            }
+        }
+
+        private void ReleaseCpuOccludersIfShaderGpuHiZActive()
+        {
+            if (ShouldRetainCpuOccluderMeshes())
+            {
+                return;
+            }
+
+            bool cleared = false;
+            lock (scene3DUploadLock)
+            {
+                if (sceneOccluderMeshes != null)
+                {
+                    sceneOccluderMeshes = null;
+                    sceneOccluderLoadId = -1;
+                    cleared = true;
+                }
+            }
+
+            if (cleared)
+            {
+                System.Threading.Interlocked.Increment(ref sceneOccluderMeshVersion);
+                InvalidateSceneOcclusionCuller();
+            }
+        }
+
+        private void EnsureDeferredGlMeshesWhenCpuOccludersNeeded()
+        {
+            if (!ShouldRetainCpuOccluderMeshes())
+            {
+                return;
+            }
+
+            lock (scene3DUploadLock)
+            {
+                if (isScene3DMode
+                    && activeSceneSnapshot is { UniqueMeshCount: > 0 }
+                    && sceneOccluderMeshes == null
+                    && activeSceneViewModel?.EnableOcclusionCulling == true)
+                {
+                    scene3DGlMeshesDeferred = true;
+                }
+            }
+        }
+
         internal static bool ShouldWaitForSceneShaderFrame(Scene3DPreviewViewModel vm, bool unifiedPresented) =>
             vm.IsShaderViewEnabled && !unifiedPresented;
 
@@ -831,14 +939,14 @@ void main()
             Scene3DPreviewSnapshot snapshot,
             IReadOnlyList<(int MeshIndex, Scene3DOccluderMesh Occluder)> batch)
         {
-            if (batch == null || batch.Count == 0)
+            if (batch == null || batch.Count == 0 || !ShouldRetainCpuOccluderMeshes())
             {
                 return;
             }
 
             lock (scene3DUploadLock)
             {
-                if (!ReferenceEquals(activeSceneSnapshot, snapshot) || snapshot.UniqueMeshCount <= 0)
+                if (!ReferenceEquals(activeSceneSnapshot, snapshot) || snapshot.UniqueMeshCount <= 0 || !ShouldRetainCpuOccluderMeshes())
                 {
                     return;
                 }
@@ -921,7 +1029,12 @@ void main()
                 MarkSceneShaderDirty();
                 if (!IsSceneShaderCompositeAllowed(mode))
                 {
+                    EnsureDeferredGlMeshesWhenCpuOccludersNeeded();
                     RequestDeferredGlFallbackSyncIfNeeded();
+                }
+                else
+                {
+                    ReleaseCpuOccludersIfShaderGpuHiZActive();
                 }
             }
             if (IsUnifiedSceneRendererActive)
@@ -1903,7 +2016,7 @@ void main()
                         {
                             scene3DGlMeshDeferredWhileSyncing = true;
                         }
-                        if (maxIdx > 0)
+                        if (maxIdx > 0 && ShouldRetainCpuOccluderMeshes())
                         {
                             var occluders = EnsureOccluderArrayCapacityLocked(currentLoadId, maxIdx);
                             for (int i = 0; i < batch.Count; i++)
@@ -2123,7 +2236,12 @@ void main()
             activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
             if (!activeSceneViewModel.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
             {
+                EnsureDeferredGlMeshesWhenCpuOccludersNeeded();
                 RequestDeferredGlFallbackSyncIfNeeded();
+            }
+            else
+            {
+                ReleaseCpuOccludersIfShaderGpuHiZActive();
             }
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
@@ -2171,6 +2289,7 @@ void main()
             {
                 sceneOccluderMeshes = null;
                 sceneOccluderLoadId = -1;
+                sceneShaderGpuHiZActive = false;
             }
             sceneOccludedIndicesScratch.Clear();
             sceneFrustumVisibleScratch.Clear();

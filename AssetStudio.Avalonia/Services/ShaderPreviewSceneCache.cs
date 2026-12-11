@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -19,10 +20,16 @@ internal sealed class ShaderPreviewSceneCache
     internal const long DefaultMaxReaderBytes = 64L * 1024 * 1024;
     internal const int DefaultMaxTextureEntries = 1024;
     internal const long DefaultMaxTextureBytes = 128L * 1024 * 1024;
+    internal const long SharedMaxReaderBytes = 32L * 1024 * 1024;
+    internal const long SharedMaxTextureBytes = 64L * 1024 * 1024;
     internal const int MinLz4CompressionBytes = 256;
     internal const int Lz4MaxCompressedRatioPercent = 92;
 
-    internal static ShaderPreviewSceneCache Shared { get; } = new();
+    internal static ShaderPreviewSceneCache Shared { get; } = new(
+        maxReaderEntries: DefaultMaxReaderEntries,
+        maxTextureEntries: DefaultMaxTextureEntries,
+        maxTextureBytes: SharedMaxTextureBytes,
+        maxReaderBytes: SharedMaxReaderBytes);
 
     internal readonly record struct ReaderCacheKey(string SerializedFileName, long PathID);
     internal readonly record struct TextureCacheKey(string SerializedFileName, long PathID, bool LinearColorSpace);
@@ -401,7 +408,16 @@ internal sealed class ShaderPreviewSceneCache
     }
 
     internal static string BuildTextureAssetCacheKey(TextureCacheKey key, ShaderPreviewTextureDimension dimension) =>
-        $"{key.SerializedFileName}:{key.PathID}:{(int)dimension}:{(key.LinearColorSpace ? 1 : 0)}";
+        $"{key.SerializedFileName}:{key.PathID}:{(int)dimension}";
+
+    private static bool IsSrgbAuthoredTexture(Texture asset) => asset switch
+    {
+        Cubemap cubemap => cubemap.Image?.m_ColorSpace == 1,
+        Texture2D texture2D => texture2D.m_ColorSpace == 1,
+        Texture2DArray texture2DArray => texture2DArray.m_ColorSpace == 1,
+        Texture3D texture3D => texture3D.m_ColorSpace == 1,
+        _ => true
+    };
 
     internal bool TryGetReader(ReaderCacheKey key, out ShaderPreviewReader? reader)
     {
@@ -514,9 +530,10 @@ internal sealed class ShaderPreviewSceneCache
         ArgumentNullException.ThrowIfNull(asset);
         ShaderPreviewService.ValidateTextureDimension(asset, dimension);
 
-        if (!TryCreateTextureKey(asset, linearColorSpace, out var key))
+        bool effectiveLinear = linearColorSpace && IsSrgbAuthoredTexture(asset);
+        if (!TryCreateTextureKey(asset, effectiveLinear, out var key))
         {
-            return ShaderPreviewService.ReadTextureUncached(asset, dimension, linearColorSpace, assetCacheKey: null);
+            return ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey: null);
         }
 
         if (TryGetTextureCore(key, dimension, out var cached) && cached != null)
@@ -525,10 +542,10 @@ internal sealed class ShaderPreviewSceneCache
         }
 
         string assetCacheKey = BuildTextureAssetCacheKey(key, dimension);
-        var decoded = GetOrAddTexture(key, () => ShaderPreviewService.ReadTextureUncached(asset, dimension, linearColorSpace, assetCacheKey));
+        var decoded = GetOrAddTexture(key, () => ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey));
         return decoded.Dimension == dimension
             ? decoded
-            : ShaderPreviewService.ReadTextureUncached(asset, dimension, linearColorSpace, assetCacheKey);
+            : ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey);
     }
 
     internal ShaderPreviewTexture GetOrAddTexture(TextureCacheKey key, Func<ShaderPreviewTexture> factory)
@@ -646,6 +663,85 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
+    private static readonly object s_lz4ScratchLock = new();
+    private static readonly List<WeakReference<byte[]>> s_lz4ScratchPool = new(4);
+    private const int MaxPooledSohLz4ScratchBytes = 64 * 1024;
+    private const int MaxPooledLohLz4ScratchBytes = 16 * 1024 * 1024;
+
+    private static byte[] RentLz4EncodeScratch(int minLength, out bool fromSohPool)
+    {
+        if (minLength <= MaxPooledSohLz4ScratchBytes)
+        {
+            fromSohPool = true;
+            return ArrayPool<byte>.Shared.Rent(minLength);
+        }
+
+        fromSohPool = false;
+        if (minLength <= MaxPooledLohLz4ScratchBytes)
+        {
+            long maxAcceptable = (long)minLength * 2L;
+            lock (s_lz4ScratchLock)
+            {
+                byte[]? best = null;
+                int bestIdx = -1;
+                for (int i = 0; i < s_lz4ScratchPool.Count; i++)
+                {
+                    if (!s_lz4ScratchPool[i].TryGetTarget(out var buf))
+                    {
+                        // Forward scan: any prior bestIdx is strictly < i, so removing i never shifts bestIdx.
+                        s_lz4ScratchPool.RemoveAt(i);
+                        i--;
+                        continue;
+                    }
+
+                    if (buf.Length >= minLength && buf.Length <= maxAcceptable && (best == null || buf.Length < best.Length))
+                    {
+                        best = buf;
+                        bestIdx = i;
+                    }
+                }
+
+                if (best != null)
+                {
+                    s_lz4ScratchPool.RemoveAt(bestIdx);
+                    return best;
+                }
+            }
+        }
+
+        return new byte[minLength];
+    }
+
+    private static void ReturnLz4EncodeScratch(byte[] buffer, bool fromSohPool)
+    {
+        if (fromSohPool)
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            return;
+        }
+
+        if (buffer.Length > MaxPooledLohLz4ScratchBytes)
+        {
+            return;
+        }
+
+        lock (s_lz4ScratchLock)
+        {
+            for (int i = s_lz4ScratchPool.Count - 1; i >= 0; i--)
+            {
+                if (!s_lz4ScratchPool[i].TryGetTarget(out _))
+                {
+                    s_lz4ScratchPool.RemoveAt(i);
+                }
+            }
+
+            if (s_lz4ScratchPool.Count < 4)
+            {
+                s_lz4ScratchPool.Add(new WeakReference<byte[]>(buffer));
+            }
+        }
+    }
+
     private static TextureEntry CreateTextureEntry(TextureCacheKey key, ShaderPreviewTexture texture)
     {
         var rawPixels = texture.Pixels ?? Array.Empty<byte>();
@@ -654,20 +750,20 @@ internal sealed class ShaderPreviewSceneCache
         if (rawLength >= MinLz4CompressionBytes)
         {
             int maxEncoded = LZ4Codec.MaximumOutputSize(rawLength);
-            byte[] rented = BigArrayPool<byte>.Shared.Rent(maxEncoded);
+            byte[] encodeBuffer = RentLz4EncodeScratch(maxEncoded, out bool fromSohPool);
             try
             {
-                int encodedLen = LZ4Codec.Encode(rawPixels, 0, rawLength, rented, 0, maxEncoded, LZ4Level.L00_FAST);
+                int encodedLen = LZ4Codec.Encode(rawPixels, 0, rawLength, encodeBuffer, 0, maxEncoded, LZ4Level.L00_FAST);
                 if (encodedLen > 0 && (long)encodedLen * 100L < (long)rawLength * Lz4MaxCompressedRatioPercent)
                 {
                     var compressed = new byte[encodedLen];
-                    Buffer.BlockCopy(rented, 0, compressed, 0, encodedLen);
+                    Buffer.BlockCopy(encodeBuffer, 0, compressed, 0, encodedLen);
                     return TextureEntry.CreateCompressed(key, texture, compressed, rawLength);
                 }
             }
             finally
             {
-                BigArrayPool<byte>.Shared.Return(rented);
+                ReturnLz4EncodeScratch(encodeBuffer, fromSohPool);
             }
         }
 

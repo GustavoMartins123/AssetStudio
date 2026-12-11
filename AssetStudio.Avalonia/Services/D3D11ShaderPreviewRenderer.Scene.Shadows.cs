@@ -877,7 +877,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                         rebindPerDrawCbSlot, frameCtx, ref shadowDrawCtx, realMat.IsLinear, ref bindState, trackBindState: false, drawSeq, indexMap: culledSpan);
                                 }
 
-                                _device.DrawIndexedInstanced(mesh.Count, batchCount, 0, 0, 0);
+                                _device.DrawIndexedInstanced(mesh.Count, batchCount, ResolveDrawStartIndex(in mesh), 0, 0);
                                 LastFrameDirShadowDrawCount++;
                                 LastFrameDrawCallCount++;
                                 LastFrameInstancedDrawCallCount++;
@@ -983,7 +983,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 ref matrixCache, lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref perDrawCtx, realMat.IsLinear);
                         }
 
-                        _device.DrawIndexed(mesh.Count);
+                        _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
                         LastFrameDirShadowDrawCount++;
                         LastFrameDrawCallCount++;
                         drewRealShadowCaster = true;
@@ -1315,7 +1315,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ref _chunkMatrixCaches[k], lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], realMat.IsLinear, ref bindState, trackBindState: false, drawSeq);
                             }
 
-                            _device.DrawIndexedInstanced(mesh.Count, batchCount, 0, 0, 0);
+                            _device.DrawIndexedInstanced(mesh.Count, batchCount, ResolveDrawStartIndex(in mesh), 0, 0);
                             LastFrameDirShadowDrawCount++;
                             LastFrameDrawCallCount++;
                             LastFrameInstancedDrawCallCount++;
@@ -1349,7 +1349,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ref _chunkMatrixCaches[k], lightView, lightOrthoRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], realMat.IsLinear, ref bindState, trackBindState: false, drawSeq);
                             }
 
-                            _device.DrawIndexed(mesh.Count);
+                            _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
                             LastFrameDirShadowDrawCount++;
                             LastFrameDrawCallCount++;
                         }
@@ -1500,7 +1500,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 lastFallbackAlphaTex = alphaTex.Image;
             }
 
-            _device.DrawIndexed(mesh.Count);
+            _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
         }
 
         private void DrawFallbackShadowCasterInstancedBatch(
@@ -1591,7 +1591,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 lastFallbackAlphaTex = alphaTex.Image;
             }
 
-            _device.DrawIndexedInstanced(mesh.Count, instanceCount, 0, 0, 0);
+            _device.DrawIndexedInstanced(mesh.Count, instanceCount, ResolveDrawStartIndex(in mesh), 0, 0);
             LastFrameDirShadowDrawCount++;
             LastFrameDrawCallCount++;
             LastFrameInstancedDrawCallCount++;

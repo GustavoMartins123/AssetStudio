@@ -1,5 +1,6 @@
 using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
@@ -20,8 +21,9 @@ namespace AssetStudio
 
         private void EnsureVertexColorAccessorsForGeometry(
             ImportedMesh mesh,
+            ImportedFlatMeshData? flatData,
             int vertexCount,
-            List<(List<int> Indices, int MaxIndex, int? MaterialIndex)> primitivePayloads,
+            List<(List<int>? Indices, ReadOnlyMemory<int> FlatIndices, int MaxIndex, int? MaterialIndex)> primitivePayloads,
             SharedGeometryEntry cachedGeometry)
         {
             bool needsOpaque = false;
@@ -35,6 +37,20 @@ namespace AssetStudio
                     && string.Equals(_materials[matIdx.Value].AlphaMode, "BLEND", StringComparison.Ordinal);
                 if (isBlend) needsBlend = true;
                 else needsOpaque = true;
+            }
+
+            if (flatData != null && flatData.Colors != null)
+            {
+                if (needsOpaque && !cachedGeometry.OpaqueVertexColorAccessor.HasValue)
+                {
+                    cachedGeometry.OpaqueVertexColorAccessor = _buffer.AddColorsAccessorFromFlat(flatData.Colors, vertexCount, forceOpaqueAlpha: true, target: TargetArrayBuffer);
+                }
+
+                if (needsBlend && !cachedGeometry.BlendVertexColorAccessor.HasValue)
+                {
+                    cachedGeometry.BlendVertexColorAccessor = _buffer.AddColorsAccessorFromFlat(flatData.Colors, vertexCount, forceOpaqueAlpha: false, target: TargetArrayBuffer);
+                }
+                return;
             }
 
             if (needsOpaque && !cachedGeometry.OpaqueVertexColorAccessor.HasValue)
@@ -68,25 +84,73 @@ namespace AssetStudio
             }
         }
 
-        private string ComputeGeometryCacheKey(
-            ImportedMesh mesh,
-            List<(List<int> Indices, int MaxIndex, int? MaterialIndex)> primitivePayloads)
+        private string ComputeAssetGeometryCacheKeyFromCounts(
+            string geometryKey,
+            int vertexCount,
+            ReadOnlySpan<int> primitiveIndexCounts)
         {
             var exportColors = _exportVertexColors || ExportVertexColors;
+            var sb = new StringBuilder(geometryKey.Length + 48);
+            sb.Append("asset:");
+            sb.Append(geometryKey);
+            sb.Append("|v:");
+            sb.Append(vertexCount);
+            sb.Append("|vc:");
+            sb.Append(exportColors ? '1' : '0');
+            sb.Append("|p:");
+            for (int p = 0; p < primitiveIndexCounts.Length; p++)
+            {
+                if (p > 0) sb.Append(',');
+                sb.Append(primitiveIndexCounts[p]);
+            }
+            return sb.ToString();
+        }
+
+        private static string BuildMeshInstanceCacheKeyFromMaterials(
+            string geometryKey,
+            ReadOnlySpan<int> materialIndicesOrNegOne)
+        {
+            var sb = new StringBuilder(geometryKey.Length + materialIndicesOrNegOne.Length * 6 + 8);
+            sb.Append(geometryKey);
+            sb.Append("|m:");
+            for (int p = 0; p < materialIndicesOrNegOne.Length; p++)
+            {
+                if (p > 0) sb.Append(',');
+                int matIdx = materialIndicesOrNegOne[p];
+                if (matIdx >= 0)
+                {
+                    sb.Append(matIdx.ToString(CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    sb.Append('-');
+                }
+            }
+            return sb.ToString();
+        }
+
+        private string ComputeGeometryCacheKey(
+            ImportedMesh mesh,
+            ImportedFlatMeshData? flatData,
+            List<(List<int>? Indices, ReadOnlyMemory<int> FlatIndices, int MaxIndex, int? MaterialIndex)> primitivePayloads)
+        {
+            var exportColors = _exportVertexColors || ExportVertexColors;
+            int vertexCount = flatData != null ? flatData.VertexCount : mesh.VertexList.Count;
             if (!string.IsNullOrWhiteSpace(mesh.GeometryKey))
             {
                 var sb = new StringBuilder(mesh.GeometryKey.Length + 48);
                 sb.Append("asset:");
                 sb.Append(mesh.GeometryKey);
                 sb.Append("|v:");
-                sb.Append(mesh.VertexList.Count);
+                sb.Append(vertexCount);
                 sb.Append("|vc:");
                 sb.Append(exportColors ? '1' : '0');
                 sb.Append("|p:");
                 for (int p = 0; p < primitivePayloads.Count; p++)
                 {
                     if (p > 0) sb.Append(',');
-                    sb.Append(primitivePayloads[p].Indices.Count);
+                    var payload = primitivePayloads[p];
+                    sb.Append(payload.Indices != null ? payload.Indices.Count : payload.FlatIndices.Length);
                 }
                 return sb.ToString();
             }
@@ -108,7 +172,7 @@ namespace AssetStudio
                 hasher.AppendData(buf);
             }
 
-            AppendInt(mesh.VertexList.Count);
+            AppendInt(vertexCount);
             AppendInt((mesh.hasNormal ? 1 : 0) | (mesh.hasTangent ? 2 : 0) | (mesh.hasColor && exportColors ? 4 : 0));
             AppendInt(mesh.hasUV?.Length ?? 0);
             if (mesh.hasUV != null)
@@ -119,53 +183,130 @@ namespace AssetStudio
                 }
             }
 
-            for (int i = 0; i < mesh.VertexList.Count; i++)
+            if (flatData != null)
             {
-                var v = mesh.VertexList[i];
-                AppendFloat(v.Vertex.X);
-                AppendFloat(v.Vertex.Y);
-                AppendFloat(v.Vertex.Z);
-                if (mesh.hasNormal)
+                var pos = flatData.Positions;
+                var norms = flatData.Normals;
+                var tans = flatData.Tangents;
+                var cols = flatData.Colors;
+                var uvs = flatData.Uvs;
+                for (int i = 0; i < vertexCount; i++)
                 {
-                    AppendFloat(v.Normal.X);
-                    AppendFloat(v.Normal.Y);
-                    AppendFloat(v.Normal.Z);
-                }
-                if (mesh.hasTangent)
-                {
-                    AppendFloat(v.Tangent.X);
-                    AppendFloat(v.Tangent.Y);
-                    AppendFloat(v.Tangent.Z);
-                    AppendFloat(v.Tangent.W);
-                }
-                if (mesh.hasUV != null && v.UV != null)
-                {
-                    for (int u = 0; u < mesh.hasUV.Length; u++)
+                    int i3 = i * 3;
+                    int i4 = i * 4;
+                    int i2 = i * 2;
+                    AppendFloat(pos[i3]);
+                    AppendFloat(pos[i3 + 1]);
+                    AppendFloat(pos[i3 + 2]);
+                    if (mesh.hasNormal && norms != null)
                     {
-                        if (mesh.hasUV[u] && u < v.UV.Length && v.UV[u] != null && v.UV[u].Length > 0)
+                        AppendFloat(norms[i3]);
+                        AppendFloat(norms[i3 + 1]);
+                        AppendFloat(norms[i3 + 2]);
+                    }
+                    else if (mesh.hasNormal)
+                    {
+                        AppendFloat(0f); AppendFloat(0f); AppendFloat(0f);
+                    }
+                    if (mesh.hasTangent && tans != null)
+                    {
+                        AppendFloat(tans[i4]);
+                        AppendFloat(tans[i4 + 1]);
+                        AppendFloat(tans[i4 + 2]);
+                        AppendFloat(tans[i4 + 3]);
+                    }
+                    else if (mesh.hasTangent)
+                    {
+                        AppendFloat(0f); AppendFloat(0f); AppendFloat(0f); AppendFloat(0f);
+                    }
+                    if (mesh.hasUV != null && uvs != null)
+                    {
+                        for (int u = 0; u < mesh.hasUV.Length && u < uvs.Length; u++)
                         {
-                            AppendFloat(v.UV[u][0]);
-                            AppendFloat(v.UV[u].Length > 1 ? v.UV[u][1] : 0f);
+                            var uvArr = uvs[u];
+                            if (mesh.hasUV[u] && uvArr != null && i2 + 1 < uvArr.Length)
+                            {
+                                AppendFloat(uvArr[i2]);
+                                AppendFloat(uvArr[i2 + 1]);
+                            }
                         }
                     }
+                    if (exportColors && mesh.hasColor && cols != null)
+                    {
+                        AppendFloat(cols[i4]);
+                        AppendFloat(cols[i4 + 1]);
+                        AppendFloat(cols[i4 + 2]);
+                        AppendFloat(cols[i4 + 3]);
+                    }
+                    else if (exportColors && mesh.hasColor)
+                    {
+                        AppendFloat(0f); AppendFloat(0f); AppendFloat(0f); AppendFloat(0f);
+                    }
                 }
-                if (exportColors && mesh.hasColor)
+            }
+            else
+            {
+                for (int i = 0; i < vertexCount; i++)
                 {
-                    AppendFloat(v.Color.R);
-                    AppendFloat(v.Color.G);
-                    AppendFloat(v.Color.B);
-                    AppendFloat(v.Color.A);
+                    var v = mesh.VertexList[i];
+                    AppendFloat(v.Vertex.X);
+                    AppendFloat(v.Vertex.Y);
+                    AppendFloat(v.Vertex.Z);
+                    if (mesh.hasNormal)
+                    {
+                        AppendFloat(v.Normal.X);
+                        AppendFloat(v.Normal.Y);
+                        AppendFloat(v.Normal.Z);
+                    }
+                    if (mesh.hasTangent)
+                    {
+                        AppendFloat(v.Tangent.X);
+                        AppendFloat(v.Tangent.Y);
+                        AppendFloat(v.Tangent.Z);
+                        AppendFloat(v.Tangent.W);
+                    }
+                    if (mesh.hasUV != null && v.UV != null)
+                    {
+                        for (int u = 0; u < mesh.hasUV.Length; u++)
+                        {
+                            if (mesh.hasUV[u] && u < v.UV.Length && v.UV[u] != null && v.UV[u].Length > 0)
+                            {
+                                AppendFloat(v.UV[u][0]);
+                                AppendFloat(v.UV[u].Length > 1 ? v.UV[u][1] : 0f);
+                            }
+                        }
+                    }
+                    if (exportColors && mesh.hasColor)
+                    {
+                        AppendFloat(v.Color.R);
+                        AppendFloat(v.Color.G);
+                        AppendFloat(v.Color.B);
+                        AppendFloat(v.Color.A);
+                    }
                 }
             }
 
             AppendInt(primitivePayloads.Count);
             for (int p = 0; p < primitivePayloads.Count; p++)
             {
-                var idxList = primitivePayloads[p].Indices;
-                AppendInt(idxList.Count);
-                for (int k = 0; k < idxList.Count; k++)
+                var payload = primitivePayloads[p];
+                if (payload.Indices != null)
                 {
-                    AppendInt(idxList[k]);
+                    var idxList = payload.Indices;
+                    AppendInt(idxList.Count);
+                    for (int k = 0; k < idxList.Count; k++)
+                    {
+                        AppendInt(idxList[k]);
+                    }
+                }
+                else
+                {
+                    var span = payload.FlatIndices.Span;
+                    AppendInt(span.Length);
+                    for (int k = 0; k < span.Length; k++)
+                    {
+                        AppendInt(span[k]);
+                    }
                 }
             }
 
@@ -174,7 +315,7 @@ namespace AssetStudio
 
         private static string BuildMeshInstanceCacheKey(
             string geometryKey,
-            List<(List<int> Indices, int MaxIndex, int? MaterialIndex)> primitivePayloads)
+            List<(List<int>? Indices, ReadOnlyMemory<int> FlatIndices, int MaxIndex, int? MaterialIndex)> primitivePayloads)
         {
             var sb = new StringBuilder(geometryKey.Length + primitivePayloads.Count * 6 + 8);
             sb.Append(geometryKey);
@@ -342,8 +483,8 @@ namespace AssetStudio
 
         private sealed class GltfBufferView
         {
-            public int ByteOffset;
-            public int ByteLength;
+            public long ByteOffset;
+            public long ByteLength;
             public int? Target;
         }
 
@@ -404,65 +545,217 @@ namespace AssetStudio
             }
         }
 
-        private sealed class BufferBuilder
+        private sealed class BufferBuilder : IDisposable
         {
-            private readonly MemoryStream _stream = new MemoryStream(65536);
+            private const int StreamBufferSize = 65536;
+            private const int PackChunkBytes = 65536;
+
+            private Stream? _stream;
+            public string? TempFilePath { get; private set; }
+            public bool IsDiskBacked => _stream is FileStream;
+            public long ByteLength => _stream?.Length ?? 0;
             public List<GltfBufferView> BufferViews { get; } = new List<GltfBufferView>();
             public List<GltfAccessor> Accessors { get; } = new List<GltfAccessor>();
 
+            private Stream EnsureStream()
+            {
+                return _stream ??= new MemoryStream(65536);
+            }
+
+            public void BeginDiskBackedSession(string? tempDirectory = null)
+            {
+                DisposeStream();
+                BufferViews.Clear();
+                Accessors.Clear();
+
+                string dir = !string.IsNullOrWhiteSpace(tempDirectory) ? tempDirectory : Path.GetTempPath();
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, $"as_gltf_bin_{Guid.NewGuid():N}.tmp");
+                TempFilePath = path;
+                _stream = new FileStream(
+                    path,
+                    FileMode.CreateNew,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    StreamBufferSize,
+                    FileOptions.DeleteOnClose);
+            }
+
             public void Reset()
             {
-                _stream.SetLength(0);
+                DisposeStream();
                 BufferViews.Clear();
                 Accessors.Clear();
             }
 
-            public byte[] ToArray() => _stream.ToArray();
-
-            private void AlignTo4()
+            public void Dispose()
             {
-                int rem = (int)(_stream.Length % 4);
-                if (rem != 0)
+                DisposeStream();
+            }
+
+            private void DisposeStream()
+            {
+                var s = _stream;
+                _stream = null;
+                string? path = TempFilePath;
+                TempFilePath = null;
+
+                if (s != null)
                 {
-                    int pad = 4 - rem;
-                    for (int i = 0; i < pad; i++)
+                    try
                     {
-                        _stream.WriteByte(0);
+                        s.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(path))
+                {
+                    try
+                    {
+                        if (File.Exists(path))
+                        {
+                            File.Delete(path);
+                        }
+                    }
+                    catch
+                    {
                     }
                 }
             }
 
-            public int AddBufferView(ReadOnlySpan<byte> bytes, int? target)
+            public void CopyTo(Stream destination)
             {
-                AlignTo4();
-                int offset = checked((int)_stream.Length);
-                _stream.Write(bytes);
+                ArgumentNullException.ThrowIfNull(destination);
+                if (_stream == null || _stream.Length == 0)
+                {
+                    return;
+                }
 
+                _stream.Position = 0;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+                try
+                {
+                    int read;
+                    while ((read = _stream.Read(rented, 0, StreamBufferSize)) > 0)
+                    {
+                        destination.Write(rented, 0, read);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+
+            private void AlignTo4(Stream stream)
+            {
+                int rem = (int)(stream.Length & 3L);
+                if (rem != 0)
+                {
+                    int pad = 4 - rem;
+                    Span<byte> zeros = stackalloc byte[4];
+                    zeros.Clear();
+                    stream.Write(zeros.Slice(0, pad));
+                }
+            }
+
+            private int RegisterBufferView(long offset, long byteLength, int? target)
+            {
                 int idx = BufferViews.Count;
                 BufferViews.Add(new GltfBufferView
                 {
                     ByteOffset = offset,
-                    ByteLength = bytes.Length,
+                    ByteLength = byteLength,
                     Target = target
                 });
                 return idx;
             }
 
-            public int AddScalarFloatAccessor(ReadOnlySpan<float> values, bool includeMinMax, int? target)
+            public int AddBufferView(ReadOnlySpan<byte> bytes, int? target)
             {
-                var bytes = new byte[checked(values.Length * 4)];
-                float minVal = float.PositiveInfinity;
-                float maxVal = float.NegativeInfinity;
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+                stream.Write(bytes);
+                return RegisterBufferView(offset, bytes.Length, target);
+            }
 
-                for (int i = 0; i < values.Length; i++)
+            public int AddBufferViewFromTexture(ImportedTexture texture, int? target)
+            {
+                ArgumentNullException.ThrowIfNull(texture);
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+                texture.CopyDataTo(stream);
+                long byteLength = stream.Length - offset;
+                return RegisterBufferView(offset, byteLength, target);
+            }
+
+            public int AddBufferViewFromMemoryStream(MemoryStream source, int? target)
+            {
+                ArgumentNullException.ThrowIfNull(source);
+                if (source.TryGetBuffer(out ArraySegment<byte> seg))
                 {
-                    float v = SanitizeFloat(values[i]);
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(i * 4, 4), v);
-                    if (v < minVal) minVal = v;
-                    if (v > maxVal) maxVal = v;
+                    return AddBufferView(seg.AsSpan(), target);
                 }
 
-                int bv = AddBufferView(bytes, target);
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+                source.Position = 0;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int read;
+                    while ((read = source.Read(rented, 0, PackChunkBytes)) > 0)
+                    {
+                        stream.Write(rented, 0, read);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+                return RegisterBufferView(offset, stream.Length - offset, target);
+            }
+
+            public int AddScalarFloatAccessor(ReadOnlySpan<float> values, bool includeMinMax, int? target)
+            {
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                float minVal = float.PositiveInfinity;
+                float maxVal = float.NegativeInfinity;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int maxItemsPerChunk = PackChunkBytes / 4;
+                    int pos = 0;
+                    while (pos < values.Length)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, values.Length - pos);
+                        var span = rented.AsSpan(0, count * 4);
+                        for (int i = 0; i < count; i++)
+                        {
+                            float v = SanitizeFloat(values[pos + i]);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(i * 4, 4), v);
+                            if (v < minVal) minVal = v;
+                            if (v > maxVal) maxVal = v;
+                        }
+                        stream.Write(span);
+                        pos += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                int bv = RegisterBufferView(offset, (long)values.Length * 4L, target);
                 int accIdx = Accessors.Count;
                 Accessors.Add(new GltfAccessor
                 {
@@ -478,15 +771,36 @@ namespace AssetStudio
 
             public int AddVec2Accessor(ReadOnlySpan<System.Numerics.Vector2> values, int? target)
             {
-                var bytes = new byte[checked(values.Length * 8)];
-                for (int i = 0; i < values.Length; i++)
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
                 {
-                    int off = i * 8;
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off, 4), SanitizeFloat(values[i].X));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 4, 4), SanitizeFloat(values[i].Y));
+                    int maxItemsPerChunk = PackChunkBytes / 8;
+                    int pos = 0;
+                    while (pos < values.Length)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, values.Length - pos);
+                        var span = rented.AsSpan(0, count * 8);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int off = i * 8;
+                            var v = values[pos + i];
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), SanitizeFloat(v.X));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), SanitizeFloat(v.Y));
+                        }
+                        stream.Write(span);
+                        pos += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
 
-                int bv = AddBufferView(bytes, target);
+                int bv = RegisterBufferView(offset, (long)values.Length * 8L, target);
                 int accIdx = Accessors.Count;
                 Accessors.Add(new GltfAccessor
                 {
@@ -500,30 +814,51 @@ namespace AssetStudio
 
             public int AddVec3Accessor(ReadOnlySpan<System.Numerics.Vector3> values, bool includeMinMax, int? target)
             {
-                var bytes = new byte[checked(values.Length * 12)];
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
                 float minX = float.PositiveInfinity, minY = float.PositiveInfinity, minZ = float.PositiveInfinity;
                 float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity, maxZ = float.NegativeInfinity;
 
-                for (int i = 0; i < values.Length; i++)
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
                 {
-                    float x = SanitizeFloat(values[i].X);
-                    float y = SanitizeFloat(values[i].Y);
-                    float z = SanitizeFloat(values[i].Z);
+                    int maxItemsPerChunk = PackChunkBytes / 12;
+                    int pos = 0;
+                    while (pos < values.Length)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, values.Length - pos);
+                        var span = rented.AsSpan(0, count * 12);
+                        for (int i = 0; i < count; i++)
+                        {
+                            var v = values[pos + i];
+                            float x = SanitizeFloat(v.X);
+                            float y = SanitizeFloat(v.Y);
+                            float z = SanitizeFloat(v.Z);
 
-                    int off = i * 12;
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off, 4), x);
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 4, 4), y);
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 8, 4), z);
+                            int off = i * 12;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), x);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), y);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), z);
 
-                    if (x < minX) minX = x;
-                    if (y < minY) minY = y;
-                    if (z < minZ) minZ = z;
-                    if (x > maxX) maxX = x;
-                    if (y > maxY) maxY = y;
-                    if (z > maxZ) maxZ = z;
+                            if (x < minX) minX = x;
+                            if (y < minY) minY = y;
+                            if (z < minZ) minZ = z;
+                            if (x > maxX) maxX = x;
+                            if (y > maxY) maxY = y;
+                            if (z > maxZ) maxZ = z;
+                        }
+                        stream.Write(span);
+                        pos += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
 
-                int bv = AddBufferView(bytes, target);
+                int bv = RegisterBufferView(offset, (long)values.Length * 12L, target);
                 int accIdx = Accessors.Count;
                 Accessors.Add(new GltfAccessor
                 {
@@ -539,17 +874,38 @@ namespace AssetStudio
 
             public int AddVec4Accessor(ReadOnlySpan<System.Numerics.Vector4> values, int? target)
             {
-                var bytes = new byte[checked(values.Length * 16)];
-                for (int i = 0; i < values.Length; i++)
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
                 {
-                    int off = i * 16;
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off, 4), SanitizeFloat(values[i].X));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 4, 4), SanitizeFloat(values[i].Y));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 8, 4), SanitizeFloat(values[i].Z));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 12, 4), SanitizeFloat(values[i].W));
+                    int maxItemsPerChunk = PackChunkBytes / 16;
+                    int pos = 0;
+                    while (pos < values.Length)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, values.Length - pos);
+                        var span = rented.AsSpan(0, count * 16);
+                        for (int i = 0; i < count; i++)
+                        {
+                            var v = values[pos + i];
+                            int off = i * 16;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), SanitizeFloat(v.X));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), SanitizeFloat(v.Y));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), SanitizeFloat(v.Z));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 12, 4), SanitizeFloat(v.W));
+                        }
+                        stream.Write(span);
+                        pos += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
 
-                int bv = AddBufferView(bytes, target);
+                int bv = RegisterBufferView(offset, (long)values.Length * 16L, target);
                 int accIdx = Accessors.Count;
                 Accessors.Add(new GltfAccessor
                 {
@@ -561,16 +917,326 @@ namespace AssetStudio
                 return accIdx;
             }
 
+            public int AddPositionsAccessorFromFlat(
+                ReadOnlySpan<float> positions,
+                int vertexCount,
+                float scaleFactor,
+                bool applyMatrix,
+                System.Numerics.Matrix4x4 matrix,
+                int? target)
+            {
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                float minX = float.PositiveInfinity, minY = float.PositiveInfinity, minZ = float.PositiveInfinity;
+                float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity, maxZ = float.NegativeInfinity;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int maxItemsPerChunk = PackChunkBytes / 12;
+                    int idx = 0;
+                    while (idx < vertexCount)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, vertexCount - idx);
+                        var span = rented.AsSpan(0, count * 12);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int s3 = (idx + i) * 3;
+                            float px = SanitizeFloat(positions[s3] * scaleFactor);
+                            float py = SanitizeFloat(positions[s3 + 1] * scaleFactor);
+                            float pz = SanitizeFloat(positions[s3 + 2] * scaleFactor);
+                            if (applyMatrix)
+                            {
+                                var tp = System.Numerics.Vector3.Transform(new System.Numerics.Vector3(px, py, pz), matrix);
+                                px = SanitizeFloat(tp.X);
+                                py = SanitizeFloat(tp.Y);
+                                pz = SanitizeFloat(tp.Z);
+                            }
+
+                            int off = i * 12;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), px);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), py);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), pz);
+
+                            if (px < minX) minX = px;
+                            if (py < minY) minY = py;
+                            if (pz < minZ) minZ = pz;
+                            if (px > maxX) maxX = px;
+                            if (py > maxY) maxY = py;
+                            if (pz > maxZ) maxZ = pz;
+                        }
+                        stream.Write(span);
+                        idx += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                int bv = RegisterBufferView(offset, (long)vertexCount * 12L, target);
+                int accIdx = Accessors.Count;
+                Accessors.Add(new GltfAccessor
+                {
+                    BufferView = bv,
+                    ComponentType = ComponentTypeFloat,
+                    Count = vertexCount,
+                    Type = "VEC3",
+                    Min = vertexCount > 0 ? new[] { minX, minY, minZ } : null,
+                    Max = vertexCount > 0 ? new[] { maxX, maxY, maxZ } : null
+                });
+                return accIdx;
+            }
+
+            public int AddNormalsAccessorFromFlat(
+                ReadOnlySpan<float> normals,
+                int vertexCount,
+                bool applyMatrix,
+                System.Numerics.Matrix4x4 normalMatrix,
+                int? target)
+            {
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int maxItemsPerChunk = PackChunkBytes / 12;
+                    int idx = 0;
+                    while (idx < vertexCount)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, vertexCount - idx);
+                        var span = rented.AsSpan(0, count * 12);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int s3 = (idx + i) * 3;
+                            var nv = new System.Numerics.Vector3(
+                                SanitizeFloat(normals[s3]),
+                                SanitizeFloat(normals[s3 + 1]),
+                                SanitizeFloat(normals[s3 + 2]));
+                            if (applyMatrix)
+                            {
+                                nv = System.Numerics.Vector3.TransformNormal(nv, normalMatrix);
+                            }
+                            nv = NormalizeVector3Safe(nv, System.Numerics.Vector3.UnitY);
+
+                            int off = i * 12;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), nv.X);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), nv.Y);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), nv.Z);
+                        }
+                        stream.Write(span);
+                        idx += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                int bv = RegisterBufferView(offset, (long)vertexCount * 12L, target);
+                int accIdx = Accessors.Count;
+                Accessors.Add(new GltfAccessor
+                {
+                    BufferView = bv,
+                    ComponentType = ComponentTypeFloat,
+                    Count = vertexCount,
+                    Type = "VEC3"
+                });
+                return accIdx;
+            }
+
+            public int AddTangentsAccessorFromFlat(
+                ReadOnlySpan<float> tangents,
+                int vertexCount,
+                bool applyMatrix,
+                System.Numerics.Matrix4x4 matrix,
+                bool flipWinding,
+                int? target)
+            {
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int maxItemsPerChunk = PackChunkBytes / 16;
+                    int idx = 0;
+                    while (idx < vertexCount)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, vertexCount - idx);
+                        var span = rented.AsSpan(0, count * 16);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int s4 = (idx + i) * 4;
+                            var tv = new System.Numerics.Vector3(
+                                SanitizeFloat(tangents[s4]),
+                                SanitizeFloat(tangents[s4 + 1]),
+                                SanitizeFloat(tangents[s4 + 2]));
+                            if (applyMatrix)
+                            {
+                                tv = System.Numerics.Vector3.TransformNormal(tv, matrix);
+                            }
+                            var xyz = NormalizeVector3Safe(tv, System.Numerics.Vector3.UnitX);
+                            float w = SanitizeFloat(tangents[s4 + 3], 1f) < 0f ? -1f : 1f;
+                            if (flipWinding) w = -w;
+
+                            int off = i * 16;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), xyz.X);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), xyz.Y);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), xyz.Z);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 12, 4), w);
+                        }
+                        stream.Write(span);
+                        idx += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                int bv = RegisterBufferView(offset, (long)vertexCount * 16L, target);
+                int accIdx = Accessors.Count;
+                Accessors.Add(new GltfAccessor
+                {
+                    BufferView = bv,
+                    ComponentType = ComponentTypeFloat,
+                    Count = vertexCount,
+                    Type = "VEC4"
+                });
+                return accIdx;
+            }
+
+            public int AddUvsAccessorFromFlat(ReadOnlySpan<float> uvs, int vertexCount, int? target)
+            {
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int maxItemsPerChunk = PackChunkBytes / 8;
+                    int idx = 0;
+                    while (idx < vertexCount)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, vertexCount - idx);
+                        var span = rented.AsSpan(0, count * 8);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int s2 = (idx + i) * 2;
+                            float u = SanitizeFloat(uvs[s2]);
+                            float v = SanitizeFloat(1f - uvs[s2 + 1]);
+                            int off = i * 8;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), u);
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), v);
+                        }
+                        stream.Write(span);
+                        idx += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                int bv = RegisterBufferView(offset, (long)vertexCount * 8L, target);
+                int accIdx = Accessors.Count;
+                Accessors.Add(new GltfAccessor
+                {
+                    BufferView = bv,
+                    ComponentType = ComponentTypeFloat,
+                    Count = vertexCount,
+                    Type = "VEC2"
+                });
+                return accIdx;
+            }
+
+            public int AddColorsAccessorFromFlat(
+                ReadOnlySpan<float> colors,
+                int vertexCount,
+                bool forceOpaqueAlpha,
+                int? target)
+            {
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int maxItemsPerChunk = PackChunkBytes / 16;
+                    int idx = 0;
+                    while (idx < vertexCount)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, vertexCount - idx);
+                        var span = rented.AsSpan(0, count * 16);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int s4 = (idx + i) * 4;
+                            int off = i * 16;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), Clamp01(SanitizeFloat(colors[s4], 1f)));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), Clamp01(SanitizeFloat(colors[s4 + 1], 1f)));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), Clamp01(SanitizeFloat(colors[s4 + 2], 1f)));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 12, 4), forceOpaqueAlpha ? 1f : Clamp01(SanitizeFloat(colors[s4 + 3], 1f)));
+                        }
+                        stream.Write(span);
+                        idx += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                int bv = RegisterBufferView(offset, (long)vertexCount * 16L, target);
+                int accIdx = Accessors.Count;
+                Accessors.Add(new GltfAccessor
+                {
+                    BufferView = bv,
+                    ComponentType = ComponentTypeFloat,
+                    Count = vertexCount,
+                    Type = "VEC4"
+                });
+                return accIdx;
+            }
+
             public int AddUShort4Accessor(ReadOnlySpan<ushort> packedQuadValues, int? target)
             {
                 int vertexCount = packedQuadValues.Length / 4;
-                var bytes = new byte[checked(vertexCount * 8)];
-                for (int i = 0; i < vertexCount * 4; i++)
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
                 {
-                    BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(i * 2, 2), packedQuadValues[i]);
+                    int totalShorts = vertexCount * 4;
+                    int maxShortsPerChunk = PackChunkBytes / 2;
+                    int pos = 0;
+                    while (pos < totalShorts)
+                    {
+                        int count = Math.Min(maxShortsPerChunk, totalShorts - pos);
+                        var span = rented.AsSpan(0, count * 2);
+                        for (int i = 0; i < count; i++)
+                        {
+                            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(i * 2, 2), packedQuadValues[pos + i]);
+                        }
+                        stream.Write(span);
+                        pos += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
 
-                int bv = AddBufferView(bytes, target);
+                int bv = RegisterBufferView(offset, (long)vertexCount * 8L, target);
                 int accIdx = Accessors.Count;
                 Accessors.Add(new GltfAccessor
                 {
@@ -587,26 +1253,46 @@ namespace AssetStudio
                 // glTF 2.0 spec 3.7.2.1: UNSIGNED_SHORT must NOT contain 65535 (primitive restart).
                 bool useUInt16 = maxIndex < ushort.MaxValue;
                 int componentType = useUInt16 ? ComponentTypeUnsignedShort : ComponentTypeUnsignedInt;
-                byte[] bytes;
+                int stride = useUInt16 ? 2 : 4;
 
-                if (useUInt16)
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
                 {
-                    bytes = new byte[checked(indices.Count * 2)];
-                    for (int i = 0; i < indices.Count; i++)
+                    int maxItemsPerChunk = PackChunkBytes / stride;
+                    int pos = 0;
+                    int total = indices.Count;
+                    while (pos < total)
                     {
-                        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(i * 2, 2), (ushort)indices[i]);
+                        int count = Math.Min(maxItemsPerChunk, total - pos);
+                        var span = rented.AsSpan(0, count * stride);
+                        if (useUInt16)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(i * 2, 2), (ushort)indices[pos + i]);
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(i * 4, 4), (uint)indices[pos + i]);
+                            }
+                        }
+                        stream.Write(span);
+                        pos += count;
                     }
                 }
-                else
+                finally
                 {
-                    bytes = new byte[checked(indices.Count * 4)];
-                    for (int i = 0; i < indices.Count; i++)
-                    {
-                        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4, 4), (uint)indices[i]);
-                    }
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
 
-                int bv = AddBufferView(bytes, TargetElementArrayBuffer);
+                int bv = RegisterBufferView(offset, (long)indices.Count * stride, TargetElementArrayBuffer);
                 int accIdx = Accessors.Count;
                 Accessors.Add(new GltfAccessor
                 {
@@ -618,35 +1304,110 @@ namespace AssetStudio
                 return accIdx;
             }
 
-            public int AddMat4Accessor(ReadOnlySpan<System.Numerics.Matrix4x4> matrices)
+            public int AddIndicesAccessor(ReadOnlySpan<int> indices, int maxIndex)
             {
-                var bytes = new byte[checked(matrices.Length * 64)];
-                for (int i = 0; i < matrices.Length; i++)
+                bool useUInt16 = maxIndex < ushort.MaxValue;
+                int componentType = useUInt16 ? ComponentTypeUnsignedShort : ComponentTypeUnsignedInt;
+                int stride = useUInt16 ? 2 : 4;
+
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
                 {
-                    var m = matrices[i];
-                    int off = i * 64;
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 0, 4), SanitizeFloat(m.M11));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 4, 4), SanitizeFloat(m.M12));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 8, 4), SanitizeFloat(m.M13));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 12, 4), SanitizeFloat(m.M14));
-
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 16, 4), SanitizeFloat(m.M21));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 20, 4), SanitizeFloat(m.M22));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 24, 4), SanitizeFloat(m.M23));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 28, 4), SanitizeFloat(m.M24));
-
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 32, 4), SanitizeFloat(m.M31));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 36, 4), SanitizeFloat(m.M32));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 40, 4), SanitizeFloat(m.M33));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 44, 4), SanitizeFloat(m.M34));
-
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 48, 4), SanitizeFloat(m.M41));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 52, 4), SanitizeFloat(m.M42));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 56, 4), SanitizeFloat(m.M43));
-                    BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(off + 60, 4), SanitizeFloat(m.M44, 1f));
+                    int maxItemsPerChunk = PackChunkBytes / stride;
+                    int pos = 0;
+                    int total = indices.Length;
+                    while (pos < total)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, total - pos);
+                        var span = rented.AsSpan(0, count * stride);
+                        if (useUInt16)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(i * 2, 2), (ushort)indices[pos + i]);
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(i * 4, 4), (uint)indices[pos + i]);
+                            }
+                        }
+                        stream.Write(span);
+                        pos += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
 
-                int bv = AddBufferView(bytes, target: null);
+                int bv = RegisterBufferView(offset, (long)indices.Length * stride, TargetElementArrayBuffer);
+                int accIdx = Accessors.Count;
+                Accessors.Add(new GltfAccessor
+                {
+                    BufferView = bv,
+                    ComponentType = componentType,
+                    Count = indices.Length,
+                    Type = "SCALAR"
+                });
+                return accIdx;
+            }
+
+            public int AddMat4Accessor(ReadOnlySpan<System.Numerics.Matrix4x4> matrices)
+            {
+                var stream = EnsureStream();
+                AlignTo4(stream);
+                long offset = stream.Length;
+
+                byte[] rented = ArrayPool<byte>.Shared.Rent(PackChunkBytes);
+                try
+                {
+                    int maxItemsPerChunk = PackChunkBytes / 64;
+                    int pos = 0;
+                    while (pos < matrices.Length)
+                    {
+                        int count = Math.Min(maxItemsPerChunk, matrices.Length - pos);
+                        var span = rented.AsSpan(0, count * 64);
+                        for (int i = 0; i < count; i++)
+                        {
+                            var m = matrices[pos + i];
+                            int off = i * 64;
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 0, 4), SanitizeFloat(m.M11));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), SanitizeFloat(m.M12));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), SanitizeFloat(m.M13));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 12, 4), SanitizeFloat(m.M14));
+
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 16, 4), SanitizeFloat(m.M21));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 20, 4), SanitizeFloat(m.M22));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 24, 4), SanitizeFloat(m.M23));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 28, 4), SanitizeFloat(m.M24));
+
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 32, 4), SanitizeFloat(m.M31));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 36, 4), SanitizeFloat(m.M32));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 40, 4), SanitizeFloat(m.M33));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 44, 4), SanitizeFloat(m.M34));
+
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 48, 4), SanitizeFloat(m.M41));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 52, 4), SanitizeFloat(m.M42));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 56, 4), SanitizeFloat(m.M43));
+                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 60, 4), SanitizeFloat(m.M44, 1f));
+                        }
+                        stream.Write(span);
+                        pos += count;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                int bv = RegisterBufferView(offset, (long)matrices.Length * 64L, target: null);
                 int accIdx = Accessors.Count;
                 Accessors.Add(new GltfAccessor
                 {

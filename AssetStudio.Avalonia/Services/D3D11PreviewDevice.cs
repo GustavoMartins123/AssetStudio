@@ -13,7 +13,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         DxgiR32G8X24Typeless = 19, DxgiD32FloatS8X24Uint = 20, DxgiR32FloatX8X24Typeless = 21,
         DxgiRgba8 = 28, DxgiRgba8Srgb = 29, DxgiRg16Float = 34,
         DxgiR32Typeless = 39, DxgiD32Float = 40, DxgiR32Float = 41, DxgiR32Uint = 42, DxgiD24UnormS8Uint = 45,
-        DxgiRg8Unorm = 49, DxgiR16Float = 54, DxgiR16Unorm = 56, DxgiR8Unorm = 61, DxgiA8Unorm = 65,
+        DxgiRg8Unorm = 49, DxgiR16Float = 54, DxgiR16Unorm = 56, DxgiR16Uint = 57, DxgiR8Unorm = 61, DxgiA8Unorm = 65,
         DxgiBc1Unorm = 71, DxgiBc1UnormSrgb = 72, DxgiBc3Unorm = 77, DxgiBc3UnormSrgb = 78, DxgiBc4Unorm = 80, DxgiBc5Unorm = 83,
         DxgiB5G6R5Unorm = 85, DxgiBgra8Unorm = 87, DxgiBgra8UnormSrgb = 91, DxgiBc6hUf16 = 95, DxgiBc7Unorm = 98, DxgiBc7UnormSrgb = 99,
         DxgiB4G4R4A4Unorm = 115;
@@ -71,6 +71,8 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     private readonly uint[] _boundVbStrides = new uint[MaxShadowVertexStreams];
     private readonly uint[] _boundVbOffsets = new uint[MaxShadowVertexStreams];
     private int _boundIbId;
+    private uint _boundIbOffset;
+    private uint _boundIbFormat;
     private readonly BoundCbSlot[] _boundCbs = new BoundCbSlot[StageCount * ConstantBufferSlots];
     private readonly nint[] _boundSrvs = new nint[StageCount * ShaderResourceSlots];
     private readonly nint[] _boundSamplers = new nint[StageCount * SamplerSlots];
@@ -153,7 +155,9 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             ConstantBufferOffsetAlignment: 256,
             SupportsMapNoOverwriteCb: _context1 != 0 && supportsMapNoOverwriteCb,
             SupportsInstancedDrawing: true,
-            SupportsIndirectDrawing: true);
+            SupportsIndirectDrawing: true,
+            SupportsIndex16: true,
+            SupportsIndexBufferOffset: true);
     }
 
     public string BackendName => "Direct3D 11";
@@ -340,7 +344,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         uint bindFlags = kind switch
         {
             PreviewBufferKind.Vertex => BindVertexBuffer,
-            PreviewBufferKind.Index => BindIndexBuffer,
+            PreviewBufferKind.Index or PreviewBufferKind.Index16 => BindIndexBuffer,
             PreviewBufferKind.Constant => BindConstantBuffer,
             PreviewBufferKind.StructuredShaderResource => BindShaderResource,
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
@@ -900,6 +904,8 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         Array.Clear(_boundVbStrides);
         Array.Clear(_boundVbOffsets);
         _boundIbId = 0;
+        _boundIbOffset = 0;
+        _boundIbFormat = 0;
         Array.Clear(_boundCbs);
         Array.Clear(_boundSrvs);
         Array.Clear(_boundSamplers);
@@ -1135,7 +1141,29 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         _boundGraphicsPipelineId = pass.Pipeline.Id;
     }
 
-    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology)
+    private void BindIndexBufferInternal(GpuBufferHandle indexBuffer, int indexByteOffset)
+    {
+        if (indexByteOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(indexByteOffset), "Index buffer byte offset must be non-negative.");
+        }
+        var resource = GetBuffer(indexBuffer);
+        uint format = resource.Kind == PreviewBufferKind.Index16 ? (uint)DxgiR16Uint : (uint)DxgiR32Uint;
+        uint byteOffset = checked((uint)indexByteOffset);
+        if (_boundIbId != indexBuffer.Id || _boundIbOffset != byteOffset || _boundIbFormat != format)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, void>)Slot(_context, 19))(_context, resource.Buffer, format, byteOffset);
+            _shadowStats.IaSetIndexBufferCalls++;
+            _boundIbId = indexBuffer.Id;
+            _boundIbOffset = byteOffset;
+            _boundIbFormat = format;
+        }
+    }
+
+    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology) =>
+        SetGeometry(vertexBuffer, indexBuffer, vertexStride, topology, indexByteOffset: 0);
+
+    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology, int indexByteOffset)
     {
         uint stride = checked((uint)vertexStride);
         if (_boundVbIds[0] != vertexBuffer.Id || _boundVbStrides[0] != stride || _boundVbOffsets[0] != 0u)
@@ -1149,17 +1177,14 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             _boundVbStrides[0] = stride;
             _boundVbOffsets[0] = 0u;
         }
-        if (_boundIbId != indexBuffer.Id)
-        {
-            nint indices = GetBuffer(indexBuffer).Buffer;
-            ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, void>)Slot(_context, 19))(_context, indices, 42 /* R32_UINT */, 0);
-            _shadowStats.IaSetIndexBufferCalls++;
-            _boundIbId = indexBuffer.Id;
-        }
+        BindIndexBufferInternal(indexBuffer, indexByteOffset);
         SetTopology(topology);
     }
 
-    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer) =>
+        SetVertexStreams(streams, indexBuffer, indexByteOffset: 0);
+
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer, int indexByteOffset)
     {
         if (streams.Length > MaxShadowVertexStreams)
         {
@@ -1202,12 +1227,9 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             }
         }
 
-        if (indexBuffer.IsValid && _boundIbId != indexBuffer.Id)
+        if (indexBuffer.IsValid)
         {
-            nint indices = GetBuffer(indexBuffer).Buffer;
-            ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, void>)Slot(_context, 19))(_context, indices, 42 /* R32_UINT */, 0);
-            _shadowStats.IaSetIndexBufferCalls++;
-            _boundIbId = indexBuffer.Id;
+            BindIndexBufferInternal(indexBuffer, indexByteOffset);
         }
     }
 
@@ -2357,6 +2379,8 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             if (_boundIbId == handle.Id)
             {
                 _boundIbId = 0;
+                _boundIbOffset = 0;
+                _boundIbFormat = 0;
             }
             for (int i = 0; i < _boundCbs.Length; i++)
             {

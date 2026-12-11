@@ -67,7 +67,7 @@ namespace AssetStudio
             for (int m = 0; m < meshList.Count; m++)
             {
                 var mesh = meshList[m];
-                if (mesh == null || mesh.VertexList == null || mesh.VertexList.Count == 0 || !HasAnySubmeshFaces(mesh))
+                if (mesh == null || mesh.EffectiveVertexCount == 0 || !HasAnySubmeshFaces(mesh))
                 {
                     continue;
                 }
@@ -352,24 +352,7 @@ namespace AssetStudio
             }
         }
 
-        private static bool HasAnySubmeshFaces(ImportedMesh mesh)
-        {
-            if (mesh.SubmeshList == null || mesh.SubmeshList.Count == 0)
-            {
-                return false;
-            }
-
-            for (int i = 0; i < mesh.SubmeshList.Count; i++)
-            {
-                var faces = mesh.SubmeshList[i]?.FaceList;
-                if (faces != null && faces.Count > 0)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
+        private static bool HasAnySubmeshFaces(ImportedMesh mesh) => mesh.HasAnySubmeshFaces();
 
         private List<int> CollectJointRoots(HashSet<int> joints)
         {
@@ -542,64 +525,13 @@ namespace AssetStudio
             Dictionary<string, ImportedMorph> morphByPath,
             Dictionary<int, ImportedMorph> morphByNode)
         {
-            if (mesh == null || mesh.VertexList == null || mesh.VertexList.Count == 0)
+            if (mesh == null)
             {
                 return;
             }
 
-            int vertexCount = mesh.VertexList.Count;
-
-            // 1. Collect valid primitives per submesh first so we skip meshes with 0 valid triangles.
-            var submeshList = mesh.SubmeshList;
-            var primitivePayloads = new List<(List<int> Indices, int MaxIndex, int? MaterialIndex)>();
-
-            if (submeshList != null && submeshList.Count > 0)
-            {
-                for (int s = 0; s < submeshList.Count; s++)
-                {
-                    var sub = submeshList[s];
-                    var faceList = sub?.FaceList;
-                    if (faceList == null || faceList.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    var indices = new List<int>(faceList.Count * 3);
-                    int maxIdx = 0;
-                    int baseVertex = sub!.BaseVertex;
-
-                    for (int f = 0; f < faceList.Count; f++)
-                    {
-                        if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                        {
-                            continue;
-                        }
-
-                        // ModelConverter already reversed Unity CW -> Right-Handed CCW winding.
-                        indices.Add(i0);
-                        indices.Add(i1);
-                        indices.Add(i2);
-                        if (i0 > maxIdx) maxIdx = i0;
-                        if (i1 > maxIdx) maxIdx = i1;
-                        if (i2 > maxIdx) maxIdx = i2;
-                    }
-
-                    if (indices.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    int? matIdx = null;
-                    if (!string.IsNullOrEmpty(sub.Material) && _materialIndexByName.TryGetValue(sub.Material, out int foundMat))
-                    {
-                        matIdx = foundMat;
-                    }
-
-                    primitivePayloads.Add((indices, maxIdx, matIdx));
-                }
-            }
-
-            if (primitivePayloads.Count == 0)
+            int vertexCount = mesh.EffectiveVertexCount;
+            if (vertexCount == 0 || !mesh.HasAnySubmeshFaces())
             {
                 return;
             }
@@ -610,12 +542,271 @@ namespace AssetStudio
                     ? $"Mesh_{_meshes.Count}"
                     : mesh.Path.Substring(mesh.Path.LastIndexOf('/') + 1));
 
-            // 2. Resolve skinning joints, mesh attachment node, and optional Armature-space canonicalization.
             bool isSkinned = _exportSkins && mesh.BoneList != null && mesh.BoneList.Count > 0;
-            List<int>? skinJointNodes = null;
             int resolvedTargetNode = mesh.TargetFrame != null && _nodeByFrame.TryGetValue(mesh.TargetFrame, out int exactFrameNode)
                 ? exactFrameNode
                 : (TryResolveNodeIndex(mesh.Path, out int foundTargetNode) ? foundTargetNode : -1);
+
+            var normMeshPath = NormalizeFramePath(mesh.Path);
+            ImportedMorph? preResolvedMorph = null;
+            if (_exportBlendShape)
+            {
+                if (!morphByPath.TryGetValue(normMeshPath, out preResolvedMorph) && resolvedTargetNode >= 0)
+                {
+                    morphByNode.TryGetValue(resolvedTargetNode, out preResolvedMorph);
+                }
+            }
+            bool hasMorphChannels = preResolvedMorph != null && preResolvedMorph.Channels != null && preResolvedMorph.Channels.Count > 0;
+
+            // Zero-disk-read / zero-allocation instancing fast-path for repeated flat/spilled static meshes.
+            bool hasFlatData = mesh.HasFlatData;
+            if (hasFlatData
+                && _enableInstancing
+                && !isSkinned
+                && !hasMorphChannels
+                && !string.IsNullOrWhiteSpace(mesh.GeometryKey))
+            {
+                var flatSubs = mesh.GetFlatSubmeshes();
+                if (flatSubs != null && flatSubs.Length > 0)
+                {
+                    int validCount = 0;
+                    for (int s = 0; s < flatSubs.Length; s++)
+                    {
+                        if (flatSubs[s] != null && flatSubs[s].IndexCount >= 3)
+                        {
+                            validCount++;
+                        }
+                    }
+
+                    if (validCount > 0)
+                    {
+                        Span<int> counts = validCount <= 32 ? stackalloc int[validCount] : new int[validCount];
+                        Span<int> mats = validCount <= 32 ? stackalloc int[validCount] : new int[validCount];
+                        int vi = 0;
+                        for (int s = 0; s < flatSubs.Length; s++)
+                        {
+                            var fs = flatSubs[s];
+                            if (fs == null || fs.IndexCount < 3) continue;
+                            counts[vi] = (fs.IndexCount / 3) * 3;
+                            mats[vi] = !string.IsNullOrEmpty(fs.Material) && _materialIndexByName.TryGetValue(fs.Material, out int foundMat)
+                                ? foundMat
+                                : -1;
+                            vi++;
+                        }
+
+                        var fastGeomKey = ComputeAssetGeometryCacheKeyFromCounts(mesh.GeometryKey!, vertexCount, counts);
+                        var fastMeshKey = BuildMeshInstanceCacheKeyFromMaterials(fastGeomKey, mats);
+
+                        if (_sharedMeshIndexByInstanceKey.TryGetValue(fastMeshKey, out int fastExistingMeshIdx))
+                        {
+                            int fastNodeIdx = resolvedTargetNode >= 0
+                                ? (_nodes[resolvedTargetNode].Mesh.HasValue
+                                    ? CreateExtraNode($"{meshName}_Mesh", resolvedTargetNode)
+                                    : resolvedTargetNode)
+                                : CreateExtraNode(meshName, _sceneRootNodes.Count > 0 ? _sceneRootNodes[0] : -1);
+
+                            _nodes[fastNodeIdx].Mesh = fastExistingMeshIdx;
+                            _totalMeshInstances++;
+                            _reusedMeshCount++;
+                            _reusedGeometryCount++;
+                            return;
+                        }
+
+                        if (!((_exportVertexColors || ExportVertexColors) && mesh.hasColor)
+                            && _sharedGeometryByKey.TryGetValue(fastGeomKey, out var fastCachedGeom)
+                            && fastCachedGeom.PrimitiveIndicesAccessors.Count == validCount)
+                        {
+                            int fastNodeIdx = resolvedTargetNode >= 0
+                                ? (_nodes[resolvedTargetNode].Mesh.HasValue
+                                    ? CreateExtraNode($"{meshName}_Mesh", resolvedTargetNode)
+                                    : resolvedTargetNode)
+                                : CreateExtraNode(meshName, _sceneRootNodes.Count > 0 ? _sceneRootNodes[0] : -1);
+
+                            var variantMesh = new GltfMesh { Name = meshName };
+                            for (int p = 0; p < validCount; p++)
+                            {
+                                int? matIdx = mats[p] >= 0 ? mats[p] : (int?)null;
+                                variantMesh.Primitives.Add(new GltfPrimitive
+                                {
+                                    Attributes = new Dictionary<string, int>(fastCachedGeom.SharedAttributes, StringComparer.Ordinal),
+                                    Indices = fastCachedGeom.PrimitiveIndicesAccessors[p],
+                                    Material = matIdx
+                                });
+                            }
+
+                            int variantMeshIdx = _meshes.Count;
+                            _meshes.Add(variantMesh);
+                            _nodes[fastNodeIdx].Mesh = variantMeshIdx;
+                            _sharedMeshIndexByInstanceKey[fastMeshKey] = variantMeshIdx;
+                            _totalMeshInstances++;
+                            _reusedGeometryCount++;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            ImportedFlatMeshData? flatData = hasFlatData ? mesh.TryReadFlatData() : null;
+            if (flatData != null)
+            {
+                vertexCount = flatData.VertexCount;
+                if (vertexCount == 0)
+                {
+                    return;
+                }
+            }
+
+            // 1. Collect valid primitives per submesh first so we skip meshes with 0 valid triangles.
+            var primitivePayloads = new List<(List<int>? Indices, ReadOnlyMemory<int> FlatIndices, int MaxIndex, int? MaterialIndex)>();
+
+            if (flatData != null)
+            {
+                var flatSubs = flatData.Submeshes;
+                var flatIdx = flatData.Indices;
+                if (flatSubs != null && flatIdx != null)
+                {
+                    for (int s = 0; s < flatSubs.Length; s++)
+                    {
+                        var sub = flatSubs[s];
+                        if (sub == null || sub.IndexCount < 3)
+                        {
+                            continue;
+                        }
+
+                        int faceCount = sub.IndexCount / 3;
+                        int start = sub.IndexOffset;
+                        int availableFaces = start >= 0 && start < flatIdx.Length
+                            ? Math.Min(faceCount, (flatIdx.Length - start) / 3)
+                            : 0;
+                        if (availableFaces <= 0)
+                        {
+                            continue;
+                        }
+
+                        int count = availableFaces * 3;
+                        int? matIdx = null;
+                        if (!string.IsNullOrEmpty(sub.Material) && _materialIndexByName.TryGetValue(sub.Material, out int foundMat))
+                        {
+                            matIdx = foundMat;
+                        }
+
+                        if (sub.BaseVertex == 0)
+                        {
+                            bool allValid = true;
+                            int maxIdx = 0;
+                            for (int k = 0; k < count; k++)
+                            {
+                                int vIdx = flatIdx[start + k];
+                                if ((uint)vIdx >= (uint)vertexCount)
+                                {
+                                    allValid = false;
+                                    break;
+                                }
+                                if (vIdx > maxIdx) maxIdx = vIdx;
+                            }
+
+                            if (allValid)
+                            {
+                                primitivePayloads.Add((null, new ReadOnlyMemory<int>(flatIdx, start, count), maxIdx, matIdx));
+                                continue;
+                            }
+                        }
+
+                        var indices = new List<int>(count);
+                        int maxFallbackIdx = 0;
+                        int baseVertex = sub.BaseVertex;
+                        for (int f = 0; f < availableFaces; f++)
+                        {
+                            int off = start + f * 3;
+                            int r0 = flatIdx[off];
+                            int r1 = flatIdx[off + 1];
+                            int r2 = flatIdx[off + 2];
+                            int i0 = r0 + baseVertex;
+                            int i1 = r1 + baseVertex;
+                            int i2 = r2 + baseVertex;
+                            if ((uint)i0 >= (uint)vertexCount || (uint)i1 >= (uint)vertexCount || (uint)i2 >= (uint)vertexCount)
+                            {
+                                i0 = r0;
+                                i1 = r1;
+                                i2 = r2;
+                                if ((uint)i0 >= (uint)vertexCount || (uint)i1 >= (uint)vertexCount || (uint)i2 >= (uint)vertexCount)
+                                {
+                                    continue;
+                                }
+                            }
+
+                            indices.Add(i0);
+                            indices.Add(i1);
+                            indices.Add(i2);
+                            if (i0 > maxFallbackIdx) maxFallbackIdx = i0;
+                            if (i1 > maxFallbackIdx) maxFallbackIdx = i1;
+                            if (i2 > maxFallbackIdx) maxFallbackIdx = i2;
+                        }
+
+                        if (indices.Count > 0)
+                        {
+                            primitivePayloads.Add((indices, ReadOnlyMemory<int>.Empty, maxFallbackIdx, matIdx));
+                        }
+                    }
+                }
+            }
+            else
+            {
+                var submeshList = mesh.SubmeshList;
+                if (submeshList != null && submeshList.Count > 0)
+                {
+                    for (int s = 0; s < submeshList.Count; s++)
+                    {
+                        var sub = submeshList[s];
+                        var faceList = sub?.FaceList;
+                        if (faceList == null || faceList.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        var indices = new List<int>(faceList.Count * 3);
+                        int maxIdx = 0;
+                        int baseVertex = sub!.BaseVertex;
+
+                        for (int f = 0; f < faceList.Count; f++)
+                        {
+                            if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
+                            {
+                                continue;
+                            }
+
+                            // ModelConverter already reversed Unity CW -> Right-Handed CCW winding.
+                            indices.Add(i0);
+                            indices.Add(i1);
+                            indices.Add(i2);
+                            if (i0 > maxIdx) maxIdx = i0;
+                            if (i1 > maxIdx) maxIdx = i1;
+                            if (i2 > maxIdx) maxIdx = i2;
+                        }
+
+                        if (indices.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        int? matIdx = null;
+                        if (!string.IsNullOrEmpty(sub.Material) && _materialIndexByName.TryGetValue(sub.Material, out int foundMat))
+                        {
+                            matIdx = foundMat;
+                        }
+
+                        primitivePayloads.Add((indices, ReadOnlyMemory<int>.Empty, maxIdx, matIdx));
+                    }
+                }
+            }
+
+            if (primitivePayloads.Count == 0)
+            {
+                return;
+            }
+
+            // 2. Resolve skinning joints, mesh attachment node, and optional Armature-space canonicalization.
+            List<int>? skinJointNodes = null;
 
             if (isSkinned)
             {
@@ -889,7 +1080,18 @@ namespace AssetStudio
             {
                 for (int p = 0; p < primitivePayloads.Count; p++)
                 {
-                    var idxList = primitivePayloads[p].Indices;
+                    var payload = primitivePayloads[p];
+                    var idxList = payload.Indices;
+                    if (idxList == null)
+                    {
+                        var span = payload.FlatIndices.Span;
+                        idxList = new List<int>(span.Length);
+                        for (int k = 0; k < span.Length; k++)
+                        {
+                            idxList.Add(span[k]);
+                        }
+                        primitivePayloads[p] = (idxList, ReadOnlyMemory<int>.Empty, payload.MaxIndex, payload.MaterialIndex);
+                    }
                     for (int t = 0; t + 2 < idxList.Count; t += 3)
                     {
                         (idxList[t + 1], idxList[t + 2]) = (idxList[t + 2], idxList[t + 1]);
@@ -898,24 +1100,13 @@ namespace AssetStudio
             }
 
             // 2b. Check morph presence up front so non-skinned, non-morph meshes can reuse shared glTF meshes/buffers.
-            var normMeshPath = NormalizeFramePath(mesh.Path);
-            ImportedMorph? preResolvedMorph = null;
-            if (_exportBlendShape)
-            {
-                if (!morphByPath.TryGetValue(normMeshPath, out preResolvedMorph) && resolvedTargetNode >= 0)
-                {
-                    morphByNode.TryGetValue(resolvedTargetNode, out preResolvedMorph);
-                }
-            }
-
-            bool hasMorphChannels = preResolvedMorph != null && preResolvedMorph.Channels != null && preResolvedMorph.Channels.Count > 0;
             bool canUseInstancing = _enableInstancing && !isSkinned && !hasMorphChannels && !flipWinding;
             string? geometryCacheKey = null;
             string? meshInstanceCacheKey = null;
 
             if (canUseInstancing)
             {
-                geometryCacheKey = ComputeGeometryCacheKey(mesh, primitivePayloads);
+                geometryCacheKey = ComputeGeometryCacheKey(mesh, flatData, primitivePayloads);
                 meshInstanceCacheKey = BuildMeshInstanceCacheKey(geometryCacheKey, primitivePayloads);
 
                 // Tier 1: Exact same geometry + exact same materials -> direct glTF node mesh instancing!
@@ -939,7 +1130,7 @@ namespace AssetStudio
 
                     if ((_exportVertexColors || ExportVertexColors) && mesh.hasColor)
                     {
-                        EnsureVertexColorAccessorsForGeometry(mesh, vertexCount, primitivePayloads, cachedGeometry);
+                        EnsureVertexColorAccessorsForGeometry(mesh, flatData, vertexCount, primitivePayloads, cachedGeometry);
                     }
 
                     for (int p = 0; p < primitivePayloads.Count; p++)
@@ -981,151 +1172,225 @@ namespace AssetStudio
 
             // 3. Build shared vertex attribute accessors.
             var sharedAttributes = new Dictionary<string, int>(StringComparer.Ordinal);
-
-            var positions = new System.Numerics.Vector3[vertexCount];
-            for (int i = 0; i < vertexCount; i++)
-            {
-                var v = mesh.VertexList[i].Vertex;
-                var pos = new System.Numerics.Vector3(
-                    SanitizeFloat(v.X * _scaleFactor),
-                    SanitizeFloat(v.Y * _scaleFactor),
-                    SanitizeFloat(v.Z * _scaleFactor));
-                if (applyMeshToArmature)
-                {
-                    pos = System.Numerics.Vector3.Transform(pos, meshToArmature);
-                }
-                positions[i] = new System.Numerics.Vector3(
-                    SanitizeFloat(pos.X),
-                    SanitizeFloat(pos.Y),
-                    SanitizeFloat(pos.Z));
-            }
-            sharedAttributes["POSITION"] = _buffer.AddVec3Accessor(positions, includeMinMax: true, target: TargetArrayBuffer);
-
-            if (mesh.hasNormal)
-            {
-                var normals = new System.Numerics.Vector3[vertexCount];
-                for (int i = 0; i < vertexCount; i++)
-                {
-                    var n = mesh.VertexList[i].Normal;
-                    var nv = new System.Numerics.Vector3(SanitizeFloat(n.X), SanitizeFloat(n.Y), SanitizeFloat(n.Z));
-                    if (applyMeshToArmature)
-                    {
-                        nv = System.Numerics.Vector3.TransformNormal(nv, meshNormalMatrix);
-                    }
-                    normals[i] = NormalizeVector3Safe(nv, System.Numerics.Vector3.UnitY);
-                }
-                sharedAttributes["NORMAL"] = _buffer.AddVec3Accessor(normals, includeMinMax: false, target: TargetArrayBuffer);
-            }
-
-            if (mesh.hasTangent)
-            {
-                var tangents = new System.Numerics.Vector4[vertexCount];
-                for (int i = 0; i < vertexCount; i++)
-                {
-                    var t = mesh.VertexList[i].Tangent;
-                    var tv = new System.Numerics.Vector3(SanitizeFloat(t.X), SanitizeFloat(t.Y), SanitizeFloat(t.Z));
-                    if (applyMeshToArmature)
-                    {
-                        tv = System.Numerics.Vector3.TransformNormal(tv, meshToArmature);
-                    }
-                    var xyz = NormalizeVector3Safe(tv, System.Numerics.Vector3.UnitX);
-                    float w = SanitizeFloat(t.W, 1f) < 0f ? -1f : 1f;
-                    if (flipWinding) w = -w;
-                    tangents[i] = new System.Numerics.Vector4(xyz.X, xyz.Y, xyz.Z, w);
-                }
-                sharedAttributes["TANGENT"] = _buffer.AddVec4Accessor(tangents, target: TargetArrayBuffer);
-            }
-
-            if (mesh.hasUV != null)
-            {
-                int gltfTexCoordSlot = 0;
-                for (int uv = 0; uv < mesh.hasUV.Length; uv++)
-                {
-                    if (!mesh.hasUV[uv])
-                    {
-                        continue;
-                    }
-
-                    bool hasAnyUvData = false;
-                    var uvs = new System.Numerics.Vector2[vertexCount];
-                    for (int i = 0; i < vertexCount; i++)
-                    {
-                        var uvChannels = mesh.VertexList[i].UV;
-                        if (uvChannels != null && uv < uvChannels.Length && uvChannels[uv] != null && uvChannels[uv].Length >= 2)
-                        {
-                            hasAnyUvData = true;
-                            float u = SanitizeFloat(uvChannels[uv][0]);
-                            // Unity textures are exported flipped top-down (flip=true), and glTF (0,0) is TOP-LEFT:
-                            // v_gltf = 1 - v_unity.
-                            float v = SanitizeFloat(1f - uvChannels[uv][1]);
-                            uvs[i] = new System.Numerics.Vector2(u, v);
-                        }
-                        else if (uvChannels != null && uv < uvChannels.Length && uvChannels[uv] != null && uvChannels[uv].Length == 1)
-                        {
-                            hasAnyUvData = true;
-                            uvs[i] = new System.Numerics.Vector2(SanitizeFloat(uvChannels[uv][0]), 1f);
-                        }
-                    }
-
-                    if (hasAnyUvData)
-                    {
-                        sharedAttributes[$"TEXCOORD_{gltfTexCoordSlot}"] = _buffer.AddVec2Accessor(uvs, target: TargetArrayBuffer);
-                        gltfTexCoordSlot++;
-                    }
-                }
-            }
-
             int? opaqueVertexColorAccessor = null;
             int? blendVertexColorAccessor = null;
-            if ((_exportVertexColors || ExportVertexColors) && mesh.hasColor)
+
+            if (flatData != null)
             {
-                bool needsOpaqueColors = false;
-                bool needsBlendColors = false;
-                for (int p = 0; p < primitivePayloads.Count; p++)
+                sharedAttributes["POSITION"] = _buffer.AddPositionsAccessorFromFlat(
+                    flatData.Positions,
+                    vertexCount,
+                    _scaleFactor,
+                    applyMeshToArmature,
+                    meshToArmature,
+                    TargetArrayBuffer);
+
+                if (mesh.hasNormal && flatData.Normals != null && flatData.Normals.Length >= vertexCount * 3)
                 {
-                    var matIdx = primitivePayloads[p].MaterialIndex;
-                    bool isBlend = matIdx.HasValue
-                        && matIdx.Value >= 0
-                        && matIdx.Value < _materials.Count
-                        && string.Equals(_materials[matIdx.Value].AlphaMode, "BLEND", StringComparison.Ordinal);
-                    if (isBlend)
+                    sharedAttributes["NORMAL"] = _buffer.AddNormalsAccessorFromFlat(
+                        flatData.Normals,
+                        vertexCount,
+                        applyMeshToArmature,
+                        meshNormalMatrix,
+                        TargetArrayBuffer);
+                }
+
+                if (mesh.hasTangent && flatData.Tangents != null && flatData.Tangents.Length >= vertexCount * 4)
+                {
+                    sharedAttributes["TANGENT"] = _buffer.AddTangentsAccessorFromFlat(
+                        flatData.Tangents,
+                        vertexCount,
+                        applyMeshToArmature,
+                        meshToArmature,
+                        flipWinding,
+                        TargetArrayBuffer);
+                }
+
+                if (mesh.hasUV != null && flatData.Uvs != null)
+                {
+                    int gltfTexCoordSlot = 0;
+                    for (int uv = 0; uv < mesh.hasUV.Length && uv < flatData.Uvs.Length; uv++)
                     {
-                        needsBlendColors = true;
-                    }
-                    else
-                    {
-                        needsOpaqueColors = true;
+                        if (!mesh.hasUV[uv]) continue;
+                        var uvArr = flatData.Uvs[uv];
+                        if (uvArr != null && uvArr.Length >= vertexCount * 2)
+                        {
+                            sharedAttributes[$"TEXCOORD_{gltfTexCoordSlot}"] = _buffer.AddUvsAccessorFromFlat(uvArr, vertexCount, TargetArrayBuffer);
+                            gltfTexCoordSlot++;
+                        }
                     }
                 }
 
-                if (needsOpaqueColors)
+                if ((_exportVertexColors || ExportVertexColors) && mesh.hasColor && flatData.Colors != null && flatData.Colors.Length >= vertexCount * 4)
                 {
-                    var opaqueColors = new System.Numerics.Vector4[vertexCount];
+                    bool needsOpaqueColors = false;
+                    bool needsBlendColors = false;
+                    for (int p = 0; p < primitivePayloads.Count; p++)
+                    {
+                        var matIdx = primitivePayloads[p].MaterialIndex;
+                        bool isBlend = matIdx.HasValue
+                            && matIdx.Value >= 0
+                            && matIdx.Value < _materials.Count
+                            && string.Equals(_materials[matIdx.Value].AlphaMode, "BLEND", StringComparison.Ordinal);
+                        if (isBlend) needsBlendColors = true;
+                        else needsOpaqueColors = true;
+                    }
+
+                    if (needsOpaqueColors)
+                    {
+                        opaqueVertexColorAccessor = _buffer.AddColorsAccessorFromFlat(flatData.Colors, vertexCount, forceOpaqueAlpha: true, TargetArrayBuffer);
+                    }
+                    if (needsBlendColors)
+                    {
+                        blendVertexColorAccessor = _buffer.AddColorsAccessorFromFlat(flatData.Colors, vertexCount, forceOpaqueAlpha: false, TargetArrayBuffer);
+                    }
+                }
+            }
+            else
+            {
+                var positions = new System.Numerics.Vector3[vertexCount];
+                for (int i = 0; i < vertexCount; i++)
+                {
+                    var v = mesh.VertexList[i].Vertex;
+                    var pos = new System.Numerics.Vector3(
+                        SanitizeFloat(v.X * _scaleFactor),
+                        SanitizeFloat(v.Y * _scaleFactor),
+                        SanitizeFloat(v.Z * _scaleFactor));
+                    if (applyMeshToArmature)
+                    {
+                        pos = System.Numerics.Vector3.Transform(pos, meshToArmature);
+                    }
+                    positions[i] = new System.Numerics.Vector3(
+                        SanitizeFloat(pos.X),
+                        SanitizeFloat(pos.Y),
+                        SanitizeFloat(pos.Z));
+                }
+                sharedAttributes["POSITION"] = _buffer.AddVec3Accessor(positions, includeMinMax: true, target: TargetArrayBuffer);
+
+                if (mesh.hasNormal)
+                {
+                    var normals = new System.Numerics.Vector3[vertexCount];
                     for (int i = 0; i < vertexCount; i++)
                     {
-                        var c = mesh.VertexList[i].Color;
-                        opaqueColors[i] = new System.Numerics.Vector4(
-                            Clamp01(SanitizeFloat(c.R, 1f)),
-                            Clamp01(SanitizeFloat(c.G, 1f)),
-                            Clamp01(SanitizeFloat(c.B, 1f)),
-                            1f);
+                        var n = mesh.VertexList[i].Normal;
+                        var nv = new System.Numerics.Vector3(SanitizeFloat(n.X), SanitizeFloat(n.Y), SanitizeFloat(n.Z));
+                        if (applyMeshToArmature)
+                        {
+                            nv = System.Numerics.Vector3.TransformNormal(nv, meshNormalMatrix);
+                        }
+                        normals[i] = NormalizeVector3Safe(nv, System.Numerics.Vector3.UnitY);
                     }
-                    opaqueVertexColorAccessor = _buffer.AddVec4Accessor(opaqueColors, target: TargetArrayBuffer);
+                    sharedAttributes["NORMAL"] = _buffer.AddVec3Accessor(normals, includeMinMax: false, target: TargetArrayBuffer);
                 }
 
-                if (needsBlendColors)
+                if (mesh.hasTangent)
                 {
-                    var blendColors = new System.Numerics.Vector4[vertexCount];
+                    var tangents = new System.Numerics.Vector4[vertexCount];
                     for (int i = 0; i < vertexCount; i++)
                     {
-                        var c = mesh.VertexList[i].Color;
-                        blendColors[i] = new System.Numerics.Vector4(
-                            Clamp01(SanitizeFloat(c.R, 1f)),
-                            Clamp01(SanitizeFloat(c.G, 1f)),
-                            Clamp01(SanitizeFloat(c.B, 1f)),
-                            Clamp01(SanitizeFloat(c.A, 1f)));
+                        var t = mesh.VertexList[i].Tangent;
+                        var tv = new System.Numerics.Vector3(SanitizeFloat(t.X), SanitizeFloat(t.Y), SanitizeFloat(t.Z));
+                        if (applyMeshToArmature)
+                        {
+                            tv = System.Numerics.Vector3.TransformNormal(tv, meshToArmature);
+                        }
+                        var xyz = NormalizeVector3Safe(tv, System.Numerics.Vector3.UnitX);
+                        float w = SanitizeFloat(t.W, 1f) < 0f ? -1f : 1f;
+                        if (flipWinding) w = -w;
+                        tangents[i] = new System.Numerics.Vector4(xyz.X, xyz.Y, xyz.Z, w);
                     }
-                    blendVertexColorAccessor = _buffer.AddVec4Accessor(blendColors, target: TargetArrayBuffer);
+                    sharedAttributes["TANGENT"] = _buffer.AddVec4Accessor(tangents, target: TargetArrayBuffer);
+                }
+
+                if (mesh.hasUV != null)
+                {
+                    int gltfTexCoordSlot = 0;
+                    for (int uv = 0; uv < mesh.hasUV.Length; uv++)
+                    {
+                        if (!mesh.hasUV[uv])
+                        {
+                            continue;
+                        }
+
+                        bool hasAnyUvData = false;
+                        var uvs = new System.Numerics.Vector2[vertexCount];
+                        for (int i = 0; i < vertexCount; i++)
+                        {
+                            var uvChannels = mesh.VertexList[i].UV;
+                            if (uvChannels != null && uv < uvChannels.Length && uvChannels[uv] != null && uvChannels[uv].Length >= 2)
+                            {
+                                hasAnyUvData = true;
+                                float u = SanitizeFloat(uvChannels[uv][0]);
+                                // Unity textures are exported flipped top-down (flip=true), and glTF (0,0) is TOP-LEFT:
+                                // v_gltf = 1 - v_unity.
+                                float v = SanitizeFloat(1f - uvChannels[uv][1]);
+                                uvs[i] = new System.Numerics.Vector2(u, v);
+                            }
+                            else if (uvChannels != null && uv < uvChannels.Length && uvChannels[uv] != null && uvChannels[uv].Length == 1)
+                            {
+                                hasAnyUvData = true;
+                                uvs[i] = new System.Numerics.Vector2(SanitizeFloat(uvChannels[uv][0]), 1f);
+                            }
+                        }
+
+                        if (hasAnyUvData)
+                        {
+                            sharedAttributes[$"TEXCOORD_{gltfTexCoordSlot}"] = _buffer.AddVec2Accessor(uvs, target: TargetArrayBuffer);
+                            gltfTexCoordSlot++;
+                        }
+                    }
+                }
+
+                if ((_exportVertexColors || ExportVertexColors) && mesh.hasColor)
+                {
+                    bool needsOpaqueColors = false;
+                    bool needsBlendColors = false;
+                    for (int p = 0; p < primitivePayloads.Count; p++)
+                    {
+                        var matIdx = primitivePayloads[p].MaterialIndex;
+                        bool isBlend = matIdx.HasValue
+                            && matIdx.Value >= 0
+                            && matIdx.Value < _materials.Count
+                            && string.Equals(_materials[matIdx.Value].AlphaMode, "BLEND", StringComparison.Ordinal);
+                        if (isBlend)
+                        {
+                            needsBlendColors = true;
+                        }
+                        else
+                        {
+                            needsOpaqueColors = true;
+                        }
+                    }
+
+                    if (needsOpaqueColors)
+                    {
+                        var opaqueColors = new System.Numerics.Vector4[vertexCount];
+                        for (int i = 0; i < vertexCount; i++)
+                        {
+                            var c = mesh.VertexList[i].Color;
+                            opaqueColors[i] = new System.Numerics.Vector4(
+                                Clamp01(SanitizeFloat(c.R, 1f)),
+                                Clamp01(SanitizeFloat(c.G, 1f)),
+                                Clamp01(SanitizeFloat(c.B, 1f)),
+                                1f);
+                        }
+                        opaqueVertexColorAccessor = _buffer.AddVec4Accessor(opaqueColors, target: TargetArrayBuffer);
+                    }
+
+                    if (needsBlendColors)
+                    {
+                        var blendColors = new System.Numerics.Vector4[vertexCount];
+                        for (int i = 0; i < vertexCount; i++)
+                        {
+                            var c = mesh.VertexList[i].Color;
+                            blendColors[i] = new System.Numerics.Vector4(
+                                Clamp01(SanitizeFloat(c.R, 1f)),
+                                Clamp01(SanitizeFloat(c.G, 1f)),
+                                Clamp01(SanitizeFloat(c.B, 1f)),
+                                Clamp01(SanitizeFloat(c.A, 1f)));
+                        }
+                        blendVertexColorAccessor = _buffer.AddVec4Accessor(blendColors, target: TargetArrayBuffer);
+                    }
                 }
             }
 
@@ -1291,8 +1556,10 @@ namespace AssetStudio
             var primitiveIndicesAccessors = new List<int>(primitivePayloads.Count);
             for (int p = 0; p < primitivePayloads.Count; p++)
             {
-                var (indices, maxIdx, matIdx) = primitivePayloads[p];
-                int indicesAccessor = _buffer.AddIndicesAccessor(indices, maxIdx);
+                var (indices, flatIndices, maxIdx, matIdx) = primitivePayloads[p];
+                int indicesAccessor = indices != null
+                    ? _buffer.AddIndicesAccessor(indices, maxIdx)
+                    : _buffer.AddIndicesAccessor(flatIndices.Span, maxIdx);
                 primitiveIndicesAccessors.Add(indicesAccessor);
                 var primAttributes = new Dictionary<string, int>(sharedAttributes, StringComparer.Ordinal);
                 if (opaqueVertexColorAccessor.HasValue || blendVertexColorAccessor.HasValue)

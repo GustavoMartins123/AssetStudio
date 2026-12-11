@@ -69,6 +69,7 @@ public sealed class SceneGlbExportOptions
     public SceneScriptSpawnAnalysisOptions? ScriptSpawnAnalysisOptions { get; init; }
     public SceneScriptSpawnAnalysisResult? PreComputedScriptSpawnAnalysis { get; init; }
     public IReadOnlyList<SceneScriptSpawnAttachment>? PreResolvedScriptSpawnAttachments { get; init; }
+    public Action? OnConversionCompleted { get; init; }
 
     public static SceneGlbExportOptions FromSceneExportOptions(
         string outputPath,
@@ -1426,10 +1427,11 @@ public class SceneGlbExporter
                 IncludeNodeProvenanceExtras = true,
                 HideAuxiliaryAndShadowOnlyRenderers = options.HideAuxiliaryAndShadowOnlyRenderers,
                 ScriptSpawnAttachments = spawnAttachments,
-                MaxScriptSpawnInstances = effectiveMaxSpawnInstances
+                MaxScriptSpawnInstances = effectiveMaxSpawnInstances,
+                EnableTempSpillStorage = true
             };
 
-            var converted = ModelConverter.CreateForScene(
+            using var converted = ModelConverter.CreateForScene(
                 sceneName: options.SceneName,
                 rootGameObjects: rootGameObjects,
                 imageFormat: options.ImageFormat,
@@ -1448,19 +1450,30 @@ public class SceneGlbExporter
                 sceneOptions: conversionOptions);
             converted.IncludeSelectedAssets(options.SelectedMaterials, options.SelectedTextures, cancellationToken);
 
+            options.OnConversionCompleted?.Invoke();
+            if (conversionOptions.EnableTempSpillStorage)
+            {
+                SkiaSharp.SKGraphics.PurgeAllCaches();
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             progressCallback?.Invoke(85, 100, $"Writing {Path.GetFileName(fullOutputPath)} with glTF instancing...");
 
-            var stats = ModelExporter.ExportGltfWithStats(
-                path: fullOutputPath,
-                imported: converted,
+            var gltfExporter = new GltfExporter(
                 binary: options.Binary,
-                skins: options.ExportSkins,
-                animation: options.IncludeAnimations,
-                blendShape: options.ExportBlendShape,
                 scaleFactor: options.ScaleFactor,
-                combineMeshes: false,
-                enableInstancing: options.EnableInstancing);
+                exportSkins: options.ExportSkins,
+                exportAnimations: options.IncludeAnimations,
+                exportBlendShape: options.ExportBlendShape,
+                enableInstancing: options.EnableInstancing)
+            {
+                ReleaseImportedBuffersAfterEncode = true
+            };
+            gltfExporter.Export(converted, fullOutputPath);
+            var stats = gltfExporter.LastExportStats;
+            converted.Dispose();
 
             SceneExportManifest? manifest = null;
             if (options.WriteManifest)

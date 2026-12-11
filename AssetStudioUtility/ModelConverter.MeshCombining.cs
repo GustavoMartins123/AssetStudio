@@ -280,8 +280,8 @@ namespace AssetStudio
                     firstNonEmptyMeshPath = mesh.Path;
                 }
 
-                totalVertices += mesh.VertexList?.Count ?? 0;
-                totalSubmeshes += mesh.SubmeshList?.Count ?? 0;
+                totalVertices += mesh.EffectiveVertexCount;
+                totalSubmeshes += mesh.GetFlatSubmeshes()?.Length ?? (mesh.SubmeshList?.Count ?? 0);
                 if (mesh.hasNormal) anyNormal = true;
                 if (mesh.hasTangent) anyTangent = true;
                 if (mesh.hasColor) anyColor = true;
@@ -449,13 +449,19 @@ namespace AssetStudio
             for (int m = 0; m < meshes.Count; m++)
             {
                 var mesh = meshes[m];
-                if (mesh?.VertexList == null || mesh.VertexList.Count == 0)
+                if (mesh == null)
+                {
+                    continue;
+                }
+
+                var flat = mesh.HasFlatData ? mesh.TryReadFlatData() : null;
+                int srcVertCount = flat != null ? flat.VertexCount : (mesh.VertexList?.Count ?? 0);
+                if (srcVertCount == 0)
                 {
                     continue;
                 }
 
                 int vertexOffset = combinedVertices.Count;
-                int srcVertCount = mesh.VertexList.Count;
                 var relMatrix = partRelMatrices[m];
                 var normalMatrix = partNormalMatrices[m];
                 bool flipWinding = partFlipWinding[m];
@@ -470,9 +476,151 @@ namespace AssetStudio
                     relMatrix,
                     normalMatrix));
 
+                if (flat != null)
+                {
+                    var fPos = flat.Positions;
+                    var fNorm = flat.Normals;
+                    var fTan = flat.Tangents;
+                    var fCol = flat.Colors;
+                    var fUvs = flat.Uvs;
+
+                    for (int v = 0; v < srcVertCount; v++)
+                    {
+                        int v3 = v * 3;
+                        int v4 = v * 4;
+                        int v2 = v * 2;
+                        var dst = new ImportedVertex();
+
+                        var transformedPos = System.Numerics.Vector3.Transform(
+                            new System.Numerics.Vector3(fPos[v3], fPos[v3 + 1], fPos[v3 + 2]),
+                            relMatrix);
+                        dst.Vertex = new Vector3(
+                            SanitizeFloat(transformedPos.X, 0f),
+                            SanitizeFloat(transformedPos.Y, 0f),
+                            SanitizeFloat(transformedPos.Z, 0f));
+
+                        if (anyNormal)
+                        {
+                            dst.Normal = mesh.hasNormal && fNorm != null && v3 + 2 < fNorm.Length
+                                ? TransformDirectionNormalized(new Vector3(fNorm[v3], fNorm[v3 + 1], fNorm[v3 + 2]), normalMatrix)
+                                : new Vector3(0f, 1f, 0f);
+                        }
+
+                        dst.UV = new float[8][];
+                        for (int u = 0; u < 8; u++)
+                        {
+                            if (!anyUV[u]) continue;
+                            if (mesh.hasUV != null && u < mesh.hasUV.Length && mesh.hasUV[u]
+                                && fUvs != null && u < fUvs.Length && fUvs[u] != null && v2 + 1 < fUvs[u]!.Length)
+                            {
+                                dst.UV[u] = new[]
+                                {
+                                    SanitizeFloat(fUvs[u]![v2], 0f),
+                                    SanitizeFloat(fUvs[u]![v2 + 1], 0f)
+                                };
+                            }
+                            else
+                            {
+                                dst.UV[u] = new[] { 0f, 0f };
+                            }
+                        }
+
+                        if (anyTangent)
+                        {
+                            if (mesh.hasTangent && fTan != null && v4 + 3 < fTan.Length)
+                            {
+                                var transformedTangent = TransformDirectionNormalized(
+                                    new Vector3(fTan[v4], fTan[v4 + 1], fTan[v4 + 2]),
+                                    relMatrix);
+                                float tangentW = SanitizeFloat(fTan[v4 + 3], 1f);
+                                dst.Tangent = new Vector4(
+                                    transformedTangent.X,
+                                    transformedTangent.Y,
+                                    transformedTangent.Z,
+                                    flipWinding ? -tangentW : tangentW);
+                            }
+                            else
+                            {
+                                dst.Tangent = new Vector4(1f, 0f, 0f, 1f);
+                            }
+                        }
+
+                        if (anyColor)
+                        {
+                            dst.Color = mesh.hasColor && fCol != null && v4 + 3 < fCol.Length
+                                ? new Color(fCol[v4], fCol[v4 + 1], fCol[v4 + 2], fCol[v4 + 3])
+                                : new Color(1f, 1f, 1f, 1f);
+                        }
+
+                        if (hasAnySkinning)
+                        {
+                            dst.BoneIndices = new int[4];
+                            dst.Weights = new float[4];
+                            if (rigidBoneIdx >= 0)
+                            {
+                                dst.BoneIndices[0] = rigidBoneIdx;
+                                dst.Weights[0] = 1.0f;
+                            }
+                        }
+
+                        combinedVertices.Add(dst);
+                    }
+
+                    var flatSubs = flat.Submeshes;
+                    var flatIdx = flat.Indices;
+                    if (flatSubs != null && flatIdx != null)
+                    {
+                        for (int s = 0; s < flatSubs.Length; s++)
+                        {
+                            var srcSub = flatSubs[s];
+                            if (srcSub == null) continue;
+
+                            int faceCount = srcSub.IndexCount / 3;
+                            var dstSub = new ImportedSubmesh
+                            {
+                                Material = srcSub.Material,
+                                BaseVertex = 0,
+                                FaceList = new List<ImportedFace>(faceCount)
+                            };
+
+                            int end = Math.Min(srcSub.IndexOffset + faceCount * 3, flatIdx.Length);
+                            for (int idx = srcSub.IndexOffset; idx + 2 < end; idx += 3)
+                            {
+                                int r0 = flatIdx[idx];
+                                int r1 = flatIdx[idx + 1];
+                                int r2 = flatIdx[idx + 2];
+                                int i0 = r0 + srcSub.BaseVertex;
+                                int i1 = r1 + srcSub.BaseVertex;
+                                int i2 = r2 + srcSub.BaseVertex;
+                                if ((uint)i0 >= (uint)srcVertCount || (uint)i1 >= (uint)srcVertCount || (uint)i2 >= (uint)srcVertCount)
+                                {
+                                    i0 = r0;
+                                    i1 = r1;
+                                    i2 = r2;
+                                    if ((uint)i0 >= (uint)srcVertCount || (uint)i1 >= (uint)srcVertCount || (uint)i2 >= (uint)srcVertCount)
+                                    {
+                                        continue;
+                                    }
+                                }
+
+                                dstSub.FaceList.Add(new ImportedFace
+                                {
+                                    VertexIndices = flipWinding
+                                        ? new[] { i0 + vertexOffset, i2 + vertexOffset, i1 + vertexOffset }
+                                        : new[] { i0 + vertexOffset, i1 + vertexOffset, i2 + vertexOffset }
+                                });
+                            }
+
+                            combinedSubmeshes.Add(dstSub);
+                        }
+                    }
+
+                    continue;
+                }
+
                 for (int v = 0; v < srcVertCount; v++)
                 {
-                    var src = mesh.VertexList[v];
+                    var src = mesh.VertexList![v];
                     var dst = new ImportedVertex();
 
                     var transformedPos = System.Numerics.Vector3.Transform(

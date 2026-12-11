@@ -53,7 +53,7 @@ namespace AssetStudio
             }
         }
 
-        public readonly AssetLruCache LruCache = new AssetLruCache(500);
+        public readonly AssetLruCache LruCache = new AssetLruCache(500, AssetLruCache.DefaultMaxByteBudget);
 
         public AssetsManager()
         {
@@ -4143,6 +4143,153 @@ namespace AssetStudio
             }
         }
 
+        /// <summary>
+        /// Selectively unloads the specified <see cref="SerializedFile"/> instances (such as files
+        /// opened solely for a scene export) while keeping <see cref="ProjectIndex"/> intact and
+        /// preserving any files protected by <paramref name="shouldKeepFile"/> or
+        /// <see cref="ShouldKeepFileCallback"/>.
+        /// </summary>
+        public List<SerializedFile> UnloadSerializedFiles(
+            IEnumerable<SerializedFile> filesToUnload,
+            Func<SerializedFile, bool>? shouldKeepFile = null)
+        {
+            var unloaded = new List<SerializedFile>();
+            if (filesToUnload == null)
+            {
+                return unloaded;
+            }
+
+            var candidates = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+            foreach (var sf in filesToUnload)
+            {
+                if (sf != null)
+                {
+                    candidates.Add(sf);
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                return unloaded;
+            }
+
+            var readersToClose = new List<FileReader>();
+            var eventsToDispose = new List<ManualResetEventSlim>();
+
+            lock (loadLock)
+            {
+                foreach (var sf in candidates)
+                {
+                    if (shouldKeepFile != null && shouldKeepFile(sf))
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(sf.fileName)
+                        && ShouldKeepFileCallback != null
+                        && ShouldKeepFileCallback(sf.fileName))
+                    {
+                        continue;
+                    }
+
+                    var materialized = sf.SnapshotObjects();
+                    for (int i = 0; i < materialized.Length; i++)
+                    {
+                        if (materialized[i] is Mesh mesh)
+                        {
+                            mesh.ReleaseProcessedData();
+                        }
+                    }
+
+                    ProjectIndex.Arena.DetachSourceFile(sf);
+                    sf.ClearMaterializedObjects();
+                    sf.m_Objects?.Clear();
+                    sf.m_Objects?.TrimExcess();
+                    sf.ObjectInfoDic?.Clear();
+                    sf.ObjectInfoDic?.TrimExcess();
+
+                    bool removedFromList = assetsFileList.Remove(sf);
+                    var loadKey = GetFileLoadKey(sf);
+                    assetsFileListHash.TryRemove(loadKey, out _);
+                    if (!string.IsNullOrEmpty(sf.fullName))
+                    {
+                        assetsFileListHash.TryRemove(sf.fullName, out _);
+                    }
+
+                    if (assetsFileLoadEvents.TryRemove(loadKey, out var evt))
+                    {
+                        eventsToDispose.Add(evt);
+                    }
+
+                    if (!string.IsNullOrEmpty(sf.fileName))
+                    {
+                        bool anotherUsesName = false;
+                        for (int i = 0; i < assetsFileList.Count; i++)
+                        {
+                            if (string.Equals(assetsFileList[i]?.fileName, sf.fileName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                anotherUsesName = true;
+                                break;
+                            }
+                        }
+
+                        if (!anotherUsesName)
+                        {
+                            assetsFileListHash.TryRemove(sf.fileName, out _);
+                            if (assetsFileLoadEvents.TryRemove(sf.fileName, out var nameEvt) && !ReferenceEquals(nameEvt, evt))
+                            {
+                                eventsToDispose.Add(nameEvt);
+                            }
+                        }
+                    }
+
+                    if (sf.reader != null)
+                    {
+                        readersToClose.Add(sf.reader);
+                    }
+
+                    if (removedFromList || sf.reader != null)
+                    {
+                        unloaded.Add(sf);
+                    }
+                }
+
+                if (unloaded.Count > 0)
+                {
+                    InvalidateFileIndices();
+                }
+            }
+
+            foreach (var reader in readersToClose)
+            {
+                try
+                {
+                    reader.Close();
+                }
+                catch
+                {
+                }
+            }
+
+            foreach (var evt in eventsToDispose)
+            {
+                try
+                {
+                    evt.Dispose();
+                }
+                catch
+                {
+                }
+            }
+
+            if (unloaded.Count > 0)
+            {
+                LruCache.RemoveUnloaded();
+            }
+
+            return unloaded;
+        }
+
         public async System.Threading.Tasks.Task IndexSingleFileInWorkerAsync(string filePath, bool highPriority = false)
         {
             if (string.IsNullOrWhiteSpace(filePath))
@@ -5599,15 +5746,37 @@ namespace AssetStudio
 
         public class AssetLruCache
         {
+            public const long DefaultMaxByteBudget = 256L * 1024 * 1024;
+
+            private sealed class LruEntry
+            {
+                public readonly AssetHandle Handle;
+                public long EstimatedBytes;
+
+                public LruEntry(AssetHandle handle, long estimatedBytes)
+                {
+                    Handle = handle;
+                    EstimatedBytes = estimatedBytes;
+                }
+            }
+
             private readonly int maxCapacity;
-            private readonly LinkedList<AssetHandle> list = new LinkedList<AssetHandle>();
-            private readonly Dictionary<string, LinkedListNode<AssetHandle>> map = new Dictionary<string, LinkedListNode<AssetHandle>>(StringComparer.Ordinal);
+            private long maxByteBudget;
+            private long currentEstimatedBytes;
+            private readonly LinkedList<LruEntry> list = new LinkedList<LruEntry>();
+            private readonly Dictionary<string, LinkedListNode<LruEntry>> map = new Dictionary<string, LinkedListNode<LruEntry>>(StringComparer.Ordinal);
             private readonly object cacheLock = new object();
             private int evictionSuspendCount;
 
             public AssetLruCache(int capacity)
+                : this(capacity, DefaultMaxByteBudget)
             {
-                maxCapacity = capacity;
+            }
+
+            public AssetLruCache(int capacity, long maxByteBudget)
+            {
+                maxCapacity = Math.Max(1, capacity);
+                this.maxByteBudget = Math.Max(0, maxByteBudget);
             }
 
             public int Count
@@ -5621,27 +5790,104 @@ namespace AssetStudio
                 }
             }
 
+            public long MaxByteBudget
+            {
+                get
+                {
+                    lock (cacheLock)
+                    {
+                        return maxByteBudget;
+                    }
+                }
+                set
+                {
+                    lock (cacheLock)
+                    {
+                        maxByteBudget = Math.Max(0, value);
+                        if (evictionSuspendCount == 0)
+                        {
+                            EvictOverBudgetUnlocked(keepAtLeastOne: false);
+                        }
+                    }
+                }
+            }
+
+            public long EstimatedBytes
+            {
+                get
+                {
+                    lock (cacheLock)
+                    {
+                        return currentEstimatedBytes;
+                    }
+                }
+            }
+
+            public static long EstimateHandleBytes(AssetHandle handle)
+            {
+                if (handle == null)
+                {
+                    return 0;
+                }
+
+                var obj = handle.RealObject;
+                if (obj == null)
+                {
+                    return 0;
+                }
+
+                if (obj is Mesh mesh)
+                {
+                    return mesh.EstimateTotalRetainedByteSize();
+                }
+
+                if (obj is Texture2D tex)
+                {
+                    long rawBytes = tex.image_data != null ? Math.Max(0L, tex.image_data.Size) : 0L;
+                    return Math.Max(4096L, Math.Min(rawBytes, handle.ByteSize > 0 ? handle.ByteSize : rawBytes));
+                }
+
+                return Math.Max(256L, handle.ByteSize);
+            }
+
             public void RecordAccess(AssetHandle handle)
             {
                 if (handle == null || string.IsNullOrEmpty(handle.UniqueID)) return;
 
+                long estimatedBytes = EstimateHandleBytes(handle);
                 lock (cacheLock)
                 {
                     if (map.TryGetValue(handle.UniqueID, out var node))
                     {
+                        currentEstimatedBytes -= node.Value.EstimatedBytes;
+                        node.Value.EstimatedBytes = estimatedBytes;
+                        currentEstimatedBytes += estimatedBytes;
                         list.Remove(node);
                         list.AddFirst(node);
                     }
                     else
                     {
-                        if (evictionSuspendCount == 0 && list.Count >= maxCapacity)
-                        {
-                            EvictLeastRecentlyUsed();
-                        }
-
-                        var newNode = new LinkedListNode<AssetHandle>(handle);
+                        var newNode = new LinkedListNode<LruEntry>(new LruEntry(handle, estimatedBytes));
                         list.AddFirst(newNode);
                         map[handle.UniqueID] = newNode;
+                        currentEstimatedBytes += estimatedBytes;
+                    }
+
+                    if (evictionSuspendCount == 0)
+                    {
+                        EvictOverBudgetUnlocked(keepAtLeastOne: true);
+                    }
+                }
+            }
+
+            public void EvictToBudget()
+            {
+                lock (cacheLock)
+                {
+                    RecomputeEstimatedBytesUnlocked();
+                    if (evictionSuspendCount == 0)
+                    {
+                        EvictOverBudgetUnlocked(keepAtLeastOne: false);
                     }
                 }
             }
@@ -5665,26 +5911,65 @@ namespace AssetStudio
                         evictionSuspendCount--;
                     }
 
-                    while (evictionSuspendCount == 0 && list.Count > maxCapacity)
+                    if (evictionSuspendCount == 0)
                     {
-                        EvictLeastRecentlyUsed();
+                        if (maxByteBudget > 0)
+                        {
+                            RecomputeEstimatedBytesUnlocked();
+                        }
+                        EvictOverBudgetUnlocked(keepAtLeastOne: false);
                     }
                 }
+            }
+
+            private void RecomputeEstimatedBytesUnlocked()
+            {
+                long total = 0;
+                var node = list.First;
+                while (node != null)
+                {
+                    long est = EstimateHandleBytes(node.Value.Handle);
+                    node.Value.EstimatedBytes = est;
+                    total += est;
+                    node = node.Next;
+                }
+                currentEstimatedBytes = total;
+            }
+
+            private void EvictOverBudgetUnlocked(bool keepAtLeastOne)
+            {
+                int minRemaining = keepAtLeastOne ? 1 : 0;
+                while (list.Count > maxCapacity
+                    || (maxByteBudget > 0 && currentEstimatedBytes > maxByteBudget && list.Count > minRemaining))
+                {
+                    if (!EvictLastUnlocked())
+                    {
+                        break;
+                    }
+                }
+            }
+
+            private bool EvictLastUnlocked()
+            {
+                var lastNode = list.Last;
+                if (lastNode == null)
+                {
+                    return false;
+                }
+
+                var entry = lastNode.Value;
+                EvictHandle(entry.Handle);
+                list.RemoveLast();
+                map.Remove(entry.Handle.UniqueID);
+                currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
+                return true;
             }
 
             public void EvictLeastRecentlyUsed()
             {
                 lock (cacheLock)
                 {
-                    if (list.Count == 0) return;
-                    var lastNode = list.Last;
-                    if (lastNode != null)
-                    {
-                        var handle = lastNode.Value;
-                        EvictHandle(handle);
-                        list.RemoveLast();
-                        map.Remove(handle.UniqueID);
-                    }
+                    EvictLastUnlocked();
                 }
             }
 
@@ -5694,13 +5979,9 @@ namespace AssetStudio
                 {
                     for (int i = 0; i < count && list.Count > 0; i++)
                     {
-                        var lastNode = list.Last;
-                        if (lastNode != null)
+                        if (!EvictLastUnlocked())
                         {
-                            var handle = lastNode.Value;
-                            EvictHandle(handle);
-                            list.RemoveLast();
-                            map.Remove(handle.UniqueID);
+                            break;
                         }
                     }
                 }
@@ -5712,6 +5993,7 @@ namespace AssetStudio
                 {
                     list.Clear();
                     map.Clear();
+                    currentEstimatedBytes = 0;
                 }
             }
 
@@ -5723,11 +6005,13 @@ namespace AssetStudio
                     while (node != null)
                     {
                         var next = node.Next;
-                        var handle = node.Value;
+                        var entry = node.Value;
+                        var handle = entry.Handle;
                         if (handle.RealObject == null || handle.SourceFile == null)
                         {
                             list.Remove(node);
                             map.Remove(handle.UniqueID);
+                            currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
                         }
                         node = next;
                     }
@@ -5744,6 +6028,11 @@ namespace AssetStudio
                     if (handle.Tag is IAssetHandleTag tag)
                     {
                         tag.ClearAsset();
+                    }
+
+                    if (obj is Mesh mesh)
+                    {
+                        mesh.ReleaseProcessedData();
                     }
 
                     if (obj != null)

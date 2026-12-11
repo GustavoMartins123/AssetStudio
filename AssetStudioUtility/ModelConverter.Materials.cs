@@ -2020,7 +2020,9 @@ namespace AssetStudio
 
         private bool IsTextureNameAllocated(string name)
         {
-            return pendingTextureNames.Contains(name) || ImportedHelpers.FindTexture(name, TextureList) != null;
+            return pendingTextureNames.Contains(name)
+                || _allocatedTextureNames.Contains(name)
+                || ImportedHelpers.FindTexture(name, TextureList) != null;
         }
 
         private void ConvertTexture2D(Texture2D m_Texture2D, string name, string materialName, string propertyName, bool forceNormalMapUnpack = false)
@@ -2034,6 +2036,8 @@ namespace AssetStudio
             pendingTextures.Add((m_Texture2D, name, materialName, propertyName, forceNormalMapUnpack));
         }
 
+        private const int DiskSpillTextureByteThreshold = 64 * 1024;
+
         private void FlushPendingTextures()
         {
             if (pendingTextures.Count == 0)
@@ -2041,81 +2045,150 @@ namespace AssetStudio
                 return;
             }
 
-            // Step 1 (sequential, thread-safe on shared asset/resS streams): decode each Texture2D into an independent SKBitmap.
-            var decoded = new List<(string Name, string MaterialName, string PropertyName, SkiaSharp.SKBitmap Bitmap)>(pendingTextures.Count);
-            for (int i = 0; i < pendingTextures.Count; i++)
-            {
-                var item = pendingTextures[i];
-                SkiaSharp.SKBitmap? bitmap;
-                try
-                {
-                    bitmap = item.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: item.ForceNormalMapUnpack);
-                }
-                catch (Exception ex) when (ex is DllNotFoundException or TypeInitializationException or BadImageFormatException)
-                {
-                    Logger.Warning($"Unable to decode texture {item.Texture.m_Name} for material {item.MaterialName}, property {item.PropertyName}: native texture decoder unavailable ({ex.GetType().Name}).");
-                    continue;
-                }
-
-                if (bitmap == null)
-                {
-                    Logger.Warning($"Unable to convert texture {item.Texture.m_Name} for material {item.MaterialName}, property {item.PropertyName}.");
-                    continue;
-                }
-
-                decoded.Add((item.Name, item.MaterialName, item.PropertyName, bitmap));
-            }
-
+            var items = new List<(Texture2D Texture, string Name, string MaterialName, string PropertyName, bool ForceNormalMapUnpack)>(pendingTextures);
             pendingTextures.Clear();
             pendingTextureNames.Clear();
 
-            if (decoded.Count == 0)
+            // Process textures in small bounded batches so at most 2-4 decoded unmanaged SKBitmaps
+            // and their encoded streams exist in memory simultaneously (preventing multi-GB unmanaged + LOH peaks).
+            int batchSize = Math.Clamp(Environment.ProcessorCount, 2, 4);
+            var decodedBatch = new List<(string Name, string MaterialName, string PropertyName, SkiaSharp.SKBitmap Bitmap)>(batchSize);
+            var reusableStreams = new System.IO.MemoryStream[batchSize];
+            var encodedOk = new bool[batchSize];
+            for (int s = 0; s < batchSize; s++)
             {
-                return;
+                reusableStreams[s] = new System.IO.MemoryStream(65536);
             }
 
-            // Step 2 (parallel across CPU cores): encode each independent SKBitmap into PNG/JPEG/BMP/TGA.
-            var encodedStreams = new System.IO.MemoryStream?[decoded.Count];
-            if (decoded.Count == 1)
+            try
             {
-                using (decoded[0].Bitmap)
+                long transientEncodedBytesSinceGc = 0;
+                for (int batchStart = 0; batchStart < items.Count; batchStart += batchSize)
                 {
-                    encodedStreams[0] = decoded[0].Bitmap.ConvertToStream(imageFormat);
-                }
-            }
-            else
-            {
-                int maxParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8);
-                Parallel.For(0, decoded.Count, new ParallelOptions { MaxDegreeOfParallelism = maxParallelism }, i =>
-                {
-                    var entry = decoded[i];
-                    try
+                    int batchEnd = Math.Min(batchStart + batchSize, items.Count);
+                    decodedBatch.Clear();
+
+                    // Step 1 (sequential, thread-safe on shared asset/resS streams): decode only this small batch.
+                    for (int i = batchStart; i < batchEnd; i++)
                     {
-                        using (entry.Bitmap)
+                        var item = items[i];
+                        SkiaSharp.SKBitmap? bitmap;
+                        try
                         {
-                            encodedStreams[i] = entry.Bitmap.ConvertToStream(imageFormat);
+                            bitmap = item.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: item.ForceNormalMapUnpack);
+                        }
+                        catch (Exception ex) when (ex is DllNotFoundException or TypeInitializationException or BadImageFormatException)
+                        {
+                            Logger.Warning($"Unable to decode texture {item.Texture.m_Name} for material {item.MaterialName}, property {item.PropertyName}: native texture decoder unavailable ({ex.GetType().Name}).");
+                            continue;
+                        }
+
+                        if (bitmap == null)
+                        {
+                            Logger.Warning($"Unable to convert texture {item.Texture.m_Name} for material {item.MaterialName}, property {item.PropertyName}.");
+                            continue;
+                        }
+
+                        decodedBatch.Add((item.Name, item.MaterialName, item.PropertyName, bitmap));
+                    }
+
+                    int decodedCount = decodedBatch.Count;
+                    if (decodedCount == 0)
+                    {
+                        continue;
+                    }
+
+                    Array.Clear(encodedOk, 0, decodedCount);
+
+                    // Step 2 (bounded parallel across CPU cores): encode into reusable MemoryStreams & immediately Dispose() each SKBitmap!
+                    if (decodedCount == 1)
+                    {
+                        var entry = decodedBatch[0];
+                        try
+                        {
+                            using (entry.Bitmap)
+                            {
+                                var ms = reusableStreams[0];
+                                ms.SetLength(0);
+                                entry.Bitmap.WriteToStream(ms, imageFormat);
+                                encodedOk[0] = ms.Length > 0;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warning($"Unable to encode texture {entry.Name} for material {entry.MaterialName}, property {entry.PropertyName}: {ex.Message}");
                         }
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        Logger.Warning($"Unable to encode texture {entry.Name} for material {entry.MaterialName}, property {entry.PropertyName}: {ex.Message}");
+                        Parallel.For(0, decodedCount, new ParallelOptions { MaxDegreeOfParallelism = decodedCount }, i =>
+                        {
+                            var entry = decodedBatch[i];
+                            try
+                            {
+                                using (entry.Bitmap)
+                                {
+                                    var ms = reusableStreams[i];
+                                    ms.SetLength(0);
+                                    entry.Bitmap.WriteToStream(ms, imageFormat);
+                                    encodedOk[i] = ms.Length > 0;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.Warning($"Unable to encode texture {entry.Name} for material {entry.MaterialName}, property {entry.PropertyName}: {ex.Message}");
+                            }
+                        });
                     }
-                });
+
+                    // Step 3 (deterministic order): append to TextureList (spilling to temp blob store when enabled).
+                    for (int i = 0; i < decodedCount; i++)
+                    {
+                        if (!encodedOk[i])
+                        {
+                            continue;
+                        }
+
+                        var stream = reusableStreams[i];
+                        var texName = decodedBatch[i].Name;
+                        if (_tempBlobStore != null && stream.Length >= DiskSpillTextureByteThreshold)
+                        {
+                            var (offset, length) = _tempBlobStore.AppendFromMemoryStream(stream);
+                            TextureList.Add(new ImportedTexture(_tempBlobStore, offset, length, texName));
+                            transientEncodedBytesSinceGc += length;
+                        }
+                        else
+                        {
+                            TextureList.Add(new ImportedTexture(stream, texName));
+                        }
+                        _allocatedTextureNames.Add(texName);
+                        if (stream.Capacity > 4 * 1024 * 1024)
+                        {
+                            stream.Dispose();
+                            reusableStreams[i] = new MemoryStream(65536);
+                        }
+                        else
+                        {
+                            stream.SetLength(0);
+                        }
+                    }
+
+                    if (_tempBlobStore != null && transientEncodedBytesSinceGc >= 128L * 1024 * 1024)
+                    {
+                        transientEncodedBytesSinceGc = 0;
+                        SkiaSharp.SKGraphics.PurgeAllCaches();
+                        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    }
+                }
             }
-
-            // Step 3 (deterministic order): append to TextureList and dispose intermediate streams.
-            for (int i = 0; i < decoded.Count; i++)
+            finally
             {
-                var stream = encodedStreams[i];
-                if (stream == null)
+                for (int s = 0; s < reusableStreams.Length; s++)
                 {
-                    continue;
+                    reusableStreams[s].Dispose();
                 }
-
-                using (stream)
-                {
-                    TextureList.Add(new ImportedTexture(stream, decoded[i].Name));
-                }
+                SkiaSharp.SKGraphics.PurgeAllCaches();
             }
         }
 

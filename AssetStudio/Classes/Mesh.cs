@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -126,10 +127,14 @@ namespace AssetStudio
         public ChannelInfo[] m_Channels = Array.Empty<ChannelInfo>();
         public StreamInfo[] m_Streams = Array.Empty<StreamInfo>();
         public byte[] m_DataSize = Array.Empty<byte>();
+        internal long m_DeferredDataOffset = -1;
+        internal int m_DeferredDataByteSize;
 
         public VertexData() { }
 
-        public VertexData(ObjectReader reader)
+        public VertexData(ObjectReader reader) : this(reader, canDeferInlineData: false) { }
+
+        internal VertexData(ObjectReader reader, bool canDeferInlineData)
         {
             var version = reader.version;
 
@@ -179,7 +184,32 @@ namespace AssetStudio
                 GetStreams(version);
             }
 
-            m_DataSize = reader.ReadUInt8Array();
+            if (canDeferInlineData)
+            {
+                int dataLen = reader.ReadInt32();
+                reader.CheckArrayLength(dataLen);
+                long remainingInObject = reader.byteSize - (reader.Position - reader.byteStart);
+                const int DeferredThresholdBytes = 16384;
+                if (dataLen >= DeferredThresholdBytes
+                    && dataLen <= remainingInObject
+                    && reader.BaseStream.CanSeek
+                    && reader.Position >= 0
+                    && reader.Position + dataLen <= reader.BaseStream.Length)
+                {
+                    m_DeferredDataOffset = reader.Position;
+                    m_DeferredDataByteSize = dataLen;
+                    reader.Position += dataLen;
+                    m_DataSize = Array.Empty<byte>();
+                }
+                else
+                {
+                    m_DataSize = dataLen > 0 ? reader.ReadBytes(dataLen) : Array.Empty<byte>();
+                }
+            }
+            else
+            {
+                m_DataSize = reader.ReadUInt8Array();
+            }
             reader.AlignStream();
         }
 
@@ -467,6 +497,9 @@ namespace AssetStudio
         private bool m_Use16BitIndices = true;
         public SubMesh[] m_SubMeshes;
         private uint[] m_IndexBuffer = Array.Empty<uint>();
+        private long m_DeferredIndexBufferOffset = -1;
+        private int m_DeferredIndexBufferByteSize;
+        private EndianType m_DeferredReaderEndian = EndianType.LittleEndian;
         public BlendShapeData? m_Shapes;
         public Matrix4x4[]? m_BindPose;
         public uint[] m_BoneNameHashes = Array.Empty<uint>();
@@ -491,7 +524,40 @@ namespace AssetStudio
         public TuanjieVirtualGeometryData? TuanjieVirtualGeometry { get; set; }
         public TuanjieVirtualGeometryDecodedMesh? DecodedVirtualGeometry { get; private set; }
         private bool m_DataProcessed;
+        private bool m_CompressedColorsAdjusted;
+        private uint[]? m_OriginalSubMeshIndexCounts;
+        private SubMesh[]? m_OriginalSubMeshes;
         private object? m_ProcessLock = new object();
+
+        public bool IsDataProcessed => System.Threading.Volatile.Read(ref m_DataProcessed);
+
+        public bool CanReleaseProcessedData
+        {
+            get
+            {
+                bool hasInlineReader = assetsFile?.reader?.BaseStream != null
+                    && assetsFile.reader.BaseStream.CanRead
+                    && assetsFile.reader.BaseStream.CanSeek;
+                bool indexCanBeRestored = m_DeferredIndexBufferByteSize <= 0 || hasInlineReader;
+                if (!indexCanBeRestored)
+                {
+                    return false;
+                }
+
+                bool versionSupportsReprocess = version != null
+                    && version.Length >= 2
+                    && (version[0] > 3 || (version[0] == 3 && version[1] >= 5));
+                bool hasVertexDataSource = m_VertexData != null
+                    && (!string.IsNullOrEmpty(m_StreamData?.path)
+                        || (m_VertexData.m_DataSize != null && m_VertexData.m_DataSize.Length > 0)
+                        || (m_VertexData.m_DeferredDataByteSize > 0 && hasInlineReader));
+                bool hasCompressedSource = m_CompressedMesh != null
+                    && ((m_CompressedMesh.m_Vertices?.m_NumItems ?? 0) > 0
+                        || (m_CompressedMesh.m_Triangles?.m_NumItems ?? 0) > 0);
+                bool hasVgSource = TuanjieVirtualGeometry != null && TuanjieVirtualGeometry.HasClusterPages;
+                return (versionSupportsReprocess && hasVertexDataSource) || hasCompressedSource || hasVgSource;
+            }
+        }
 
         public List<uint> m_Indices = new List<uint>();
 
@@ -597,6 +663,13 @@ namespace AssetStudio
 
         public Mesh(ObjectReader reader) : base(reader)
         {
+            m_DeferredReaderEndian = reader.Endian;
+            bool canDeferInline = LazyLoadMeshData
+                && assetsFile?.reader?.BaseStream != null
+                && assetsFile.reader.BaseStream.CanSeek
+                && reader.BaseStream.CanSeek
+                && assetsFile.reader.BaseStream.Length == reader.BaseStream.Length;
+
             if (version[0] < 3 || (version[0] == 3 && version[1] < 5)) //3.5 down
             {
                 m_Use16BitIndices = reader.ReadInt32() > 0;
@@ -684,7 +757,23 @@ namespace AssetStudio
                 }
 
                 int m_IndexBuffer_size = reader.ReadInt32();
-                if (m_Use16BitIndices)
+                long remainingIdxObjectBytes = reader.byteSize - (reader.Position - reader.byteStart);
+                if (canDeferInline
+                    && m_IndexBuffer_size >= 16384
+                    && m_IndexBuffer_size <= remainingIdxObjectBytes
+                    && reader.Position >= 0
+                    && reader.Position + m_IndexBuffer_size <= reader.BaseStream.Length)
+                {
+                    m_DeferredIndexBufferOffset = reader.Position;
+                    m_DeferredIndexBufferByteSize = m_IndexBuffer_size;
+                    reader.Position += m_IndexBuffer_size;
+                    if (m_Use16BitIndices)
+                    {
+                        reader.AlignStream();
+                    }
+                    m_IndexBuffer = Array.Empty<uint>();
+                }
+                else if (m_Use16BitIndices)
                 {
                     m_IndexBuffer = new uint[m_IndexBuffer_size / 2];
                     for (int i = 0; i < m_IndexBuffer_size / 2; i++)
@@ -760,7 +849,7 @@ namespace AssetStudio
                     m_BindPose = reader.ReadMatrixArray();
                 }
 
-                m_VertexData = new VertexData(reader);
+                m_VertexData = new VertexData(reader, canDeferInline);
             }
 
             if (version[0] > 2 || (version[0] == 2 && version[1] >= 6)) //2.6.0 and later
@@ -854,7 +943,7 @@ namespace AssetStudio
 
         public void EnsureProcessed()
         {
-            if (m_DataProcessed)
+            if (System.Threading.Volatile.Read(ref m_DataProcessed))
             {
                 return;
             }
@@ -868,8 +957,129 @@ namespace AssetStudio
                 }
 
                 ProcessData();
-                m_DataProcessed = true;
+                System.Threading.Volatile.Write(ref m_DataProcessed, true);
             }
+        }
+
+        /// <summary>
+        /// Releases decoded CPU vertex/index/skin arrays while preserving the raw serialized vertex/index
+        /// metadata so a subsequent <see cref="EnsureProcessed"/> call can re-decode identically.
+        /// Returns <c>true</c> if processed buffers were released.
+        /// </summary>
+        public bool ReleaseProcessedData()
+        {
+            if (!System.Threading.Volatile.Read(ref m_DataProcessed))
+            {
+                return false;
+            }
+
+            var processLock = m_ProcessLock ??= new object();
+            lock (processLock)
+            {
+                if (!m_DataProcessed || !CanReleaseProcessedData)
+                {
+                    return false;
+                }
+
+                bool canReleaseSkin = (version != null && version.Length >= 2
+                        && (version[0] > 2018 || (version[0] == 2018 && version[1] >= 2)))
+                    || (m_CompressedMesh?.m_Weights?.m_NumItems ?? 0) > 0;
+
+                m_Vertices = null;
+                m_Normals = null;
+                m_Tangents = null;
+                m_Colors = null;
+                m_UV0 = Array.Empty<float>();
+                m_UV1 = null;
+                m_UV2 = null;
+                m_UV3 = null;
+                m_UV4 = null;
+                m_UV5 = null;
+                m_UV6 = null;
+                m_UV7 = null;
+                if (canReleaseSkin)
+                {
+                    m_Skin = null;
+                }
+
+                m_Indices.Clear();
+                m_Indices.TrimExcess();
+
+                bool canReReadInline = assetsFile?.reader?.BaseStream != null
+                    && assetsFile.reader.BaseStream.CanRead
+                    && assetsFile.reader.BaseStream.CanSeek;
+                if (m_VertexData != null
+                    && (!string.IsNullOrEmpty(m_StreamData?.path)
+                        || (m_VertexData.m_DeferredDataByteSize > 0 && canReReadInline)))
+                {
+                    m_VertexData.m_DataSize = Array.Empty<byte>();
+                }
+                if (m_DeferredIndexBufferByteSize > 0 && canReReadInline)
+                {
+                    m_IndexBuffer = Array.Empty<uint>();
+                }
+
+                if (m_OriginalSubMeshes != null)
+                {
+                    m_SubMeshes = m_OriginalSubMeshes;
+                }
+
+                if (m_OriginalSubMeshIndexCounts != null && m_SubMeshes != null)
+                {
+                    int restoreCount = Math.Min(m_OriginalSubMeshIndexCounts.Length, m_SubMeshes.Length);
+                    for (int i = 0; i < restoreCount; i++)
+                    {
+                        m_SubMeshes[i].indexCount = m_OriginalSubMeshIndexCounts[i];
+                    }
+                }
+
+                DecodedVirtualGeometry = null;
+                m_VertexCount = GetDeferredVertexCount();
+                System.Threading.Volatile.Write(ref m_DataProcessed, false);
+                return true;
+            }
+        }
+
+        public long EstimateProcessedByteSize()
+        {
+            long bytes = 0;
+            if (m_Vertices != null) bytes += (long)m_Vertices.Length * sizeof(float);
+            if (m_Normals != null) bytes += (long)m_Normals.Length * sizeof(float);
+            if (m_Tangents != null) bytes += (long)m_Tangents.Length * sizeof(float);
+            if (m_Colors != null) bytes += (long)m_Colors.Length * sizeof(float);
+            if (m_UV0 != null) bytes += (long)m_UV0.Length * sizeof(float);
+            if (m_UV1 != null) bytes += (long)m_UV1.Length * sizeof(float);
+            if (m_UV2 != null) bytes += (long)m_UV2.Length * sizeof(float);
+            if (m_UV3 != null) bytes += (long)m_UV3.Length * sizeof(float);
+            if (m_UV4 != null) bytes += (long)m_UV4.Length * sizeof(float);
+            if (m_UV5 != null) bytes += (long)m_UV5.Length * sizeof(float);
+            if (m_UV6 != null) bytes += (long)m_UV6.Length * sizeof(float);
+            if (m_UV7 != null) bytes += (long)m_UV7.Length * sizeof(float);
+            if (m_Indices != null) bytes += (long)m_Indices.Capacity * sizeof(uint);
+            if (m_Skin != null) bytes += (long)m_Skin.Length * 64L;
+            if ((!string.IsNullOrEmpty(m_StreamData?.path) || (m_VertexData?.m_DeferredDataByteSize ?? 0) > 0) && m_VertexData?.m_DataSize != null)
+            {
+                bytes += m_VertexData.m_DataSize.Length;
+            }
+            if (m_DeferredIndexBufferByteSize > 0 && m_IndexBuffer != null)
+            {
+                bytes += (long)m_IndexBuffer.Length * sizeof(uint);
+            }
+            return bytes;
+        }
+
+        public long EstimateTotalRetainedByteSize()
+        {
+            long bytes = EstimateProcessedByteSize() + 4096L;
+            if (m_DeferredIndexBufferByteSize <= 0 && m_IndexBuffer != null)
+            {
+                bytes += (long)m_IndexBuffer.Length * sizeof(uint);
+            }
+            if (string.IsNullOrEmpty(m_StreamData?.path) && (m_VertexData?.m_DeferredDataByteSize ?? 0) <= 0 && m_VertexData?.m_DataSize != null)
+            {
+                bytes += m_VertexData.m_DataSize.Length;
+            }
+            return bytes;
         }
 
         private int GetDeferredVertexCount()
@@ -890,6 +1100,69 @@ namespace AssetStudio
             if (m_DataProcessed)
             {
                 return;
+            }
+
+            bool needDeferredIndex = m_DeferredIndexBufferByteSize > 0 && m_IndexBuffer.Length == 0;
+            bool needDeferredVertex = string.IsNullOrEmpty(m_StreamData?.path)
+                && m_VertexData != null
+                && m_VertexData.m_DeferredDataByteSize > 0
+                && (m_VertexData.m_DataSize == null || m_VertexData.m_DataSize.Length == 0);
+            if ((needDeferredIndex || needDeferredVertex) && assetsFile.reader != null)
+            {
+                using var clone = assetsFile.reader.Clone();
+                clone.Endian = m_DeferredReaderEndian;
+                if (needDeferredIndex)
+                {
+                    clone.Position = m_DeferredIndexBufferOffset;
+                    if (m_Use16BitIndices)
+                    {
+                        int count = m_DeferredIndexBufferByteSize / 2;
+                        var indices = new uint[count];
+                        byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
+                        try
+                        {
+                            int idx = 0;
+                            int bytesRemaining = count * 2;
+                            bool littleEndian = m_DeferredReaderEndian == EndianType.LittleEndian;
+                            while (bytesRemaining > 0)
+                            {
+                                int toRead = Math.Min(bytesRemaining, 65536) & ~1;
+                                clone.BaseStream.ReadExactly(raw.AsSpan(0, toRead));
+                                int pairs = toRead / 2;
+                                if (littleEndian)
+                                {
+                                    for (int p = 0; p < pairs; p++)
+                                    {
+                                        indices[idx++] = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(p * 2, 2));
+                                    }
+                                }
+                                else
+                                {
+                                    for (int p = 0; p < pairs; p++)
+                                    {
+                                        indices[idx++] = BinaryPrimitives.ReadUInt16BigEndian(raw.AsSpan(p * 2, 2));
+                                    }
+                                }
+                                bytesRemaining -= toRead;
+                            }
+                        }
+                        finally
+                        {
+                            System.Buffers.ArrayPool<byte>.Shared.Return(raw);
+                        }
+                        m_IndexBuffer = indices;
+                    }
+                    else
+                    {
+                        m_IndexBuffer = clone.ReadUInt32Array(m_DeferredIndexBufferByteSize / 4);
+                    }
+                }
+
+                if (needDeferredVertex && m_VertexData != null)
+                {
+                    clone.Position = m_VertexData.m_DeferredDataOffset;
+                    m_VertexData.m_DataSize = clone.ReadBytes(m_VertexData.m_DeferredDataByteSize);
+                }
             }
 
             if (!string.IsNullOrEmpty(m_StreamData?.path))
@@ -940,7 +1213,11 @@ namespace AssetStudio
                     if (decodedVg.Normals.Length > 0) m_Normals = decodedVg.Normals;
                     if (decodedVg.UV0.Length > 0) m_UV0 = decodedVg.UV0;
                     m_Indices = new List<uint>(decodedVg.Indices);
-                    if (decodedVg.SubMeshes.Length > 0) m_SubMeshes = decodedVg.SubMeshes;
+                    if (decodedVg.SubMeshes.Length > 0)
+                    {
+                        m_OriginalSubMeshes ??= m_SubMeshes;
+                        m_SubMeshes = decodedVg.SubMeshes;
+                    }
                 }
                 else
                 {
@@ -976,32 +1253,16 @@ namespace AssetStudio
                         }
 
                         var vertexFormat = MeshHelper.ToVertexFormat(m_Channel.format, version);
-                        var componentByteSize = (int)MeshHelper.GetFormatSize(vertexFormat);
-                        var componentBytes = new byte[m_VertexCount * m_Channel.dimension * componentByteSize];
-                        for (int v = 0; v < m_VertexCount; v++)
-                        {
-                            var vertexOffset = (int)m_Stream.offset + m_Channel.offset + (int)m_Stream.stride * v;
-                            for (int d = 0; d < m_Channel.dimension; d++)
-                            {
-                                var componentOffset = vertexOffset + componentByteSize * d;
-                                Buffer.BlockCopy(m_VertexData.m_DataSize, componentOffset, componentBytes, componentByteSize * (v * m_Channel.dimension + d), componentByteSize);
-                            }
-                        }
-
-                        if (reader.Endian == EndianType.BigEndian && componentByteSize > 1) //swap bytes
-                        {
-                            for (var i = 0; i < componentBytes.Length / componentByteSize; i++)
-                            {
-                                Array.Reverse(componentBytes, i * componentByteSize, componentByteSize);
-                            }
-                        }
+                        int baseOffset = (int)m_Stream.offset + m_Channel.offset;
+                        int streamStride = (int)m_Stream.stride;
+                        bool isBigEndian = reader.Endian == EndianType.BigEndian;
 
                         int[]? componentsIntArray = null;
                         float[]? componentsFloatArray = null;
                         if (MeshHelper.IsIntFormat(vertexFormat))
-                            componentsIntArray = MeshHelper.BytesToIntArray(componentBytes, vertexFormat);
+                            componentsIntArray = MeshHelper.ReadStridedIntArray(m_VertexData.m_DataSize, m_VertexCount, baseOffset, streamStride, m_Channel.dimension, vertexFormat, isBigEndian);
                         else
-                            componentsFloatArray = MeshHelper.BytesToFloatArray(componentBytes, vertexFormat);
+                            componentsFloatArray = MeshHelper.ReadStridedFloatArray(m_VertexData.m_DataSize, m_VertexCount, baseOffset, streamStride, m_Channel.dimension, vertexFormat, isBigEndian);
 
                         if (version[0] >= 2018)
                         {
@@ -1373,8 +1634,12 @@ namespace AssetStudio
             //Color
             if (m_CompressedMesh.m_Colors?.m_NumItems > 0)
             {
-                m_CompressedMesh.m_Colors.m_NumItems *= 4;
-                m_CompressedMesh.m_Colors.m_BitSize /= 4;
+                if (!m_CompressedColorsAdjusted)
+                {
+                    m_CompressedMesh.m_Colors.m_NumItems *= 4;
+                    m_CompressedMesh.m_Colors.m_BitSize /= 4;
+                    m_CompressedColorsAdjusted = true;
+                }
                 var tempColors = m_CompressedMesh.m_Colors.UnpackInts();
                 m_Colors = new float[m_CompressedMesh.m_Colors.m_NumItems];
                 for (int v = 0; v < m_CompressedMesh.m_Colors.m_NumItems; v++)
@@ -1386,6 +1651,42 @@ namespace AssetStudio
 
         private void GetTriangles()
         {
+            m_Indices.Clear();
+            if (m_SubMeshes == null || m_SubMeshes.Length == 0)
+            {
+                return;
+            }
+
+            if (m_OriginalSubMeshIndexCounts == null)
+            {
+                bool hasNonTriangleTopology = false;
+                for (int i = 0; i < m_SubMeshes.Length; i++)
+                {
+                    if (m_SubMeshes[i].topology != GfxPrimitiveType.Triangles)
+                    {
+                        hasNonTriangleTopology = true;
+                        break;
+                    }
+                }
+
+                if (hasNonTriangleTopology)
+                {
+                    m_OriginalSubMeshIndexCounts = new uint[m_SubMeshes.Length];
+                    for (int i = 0; i < m_SubMeshes.Length; i++)
+                    {
+                        m_OriginalSubMeshIndexCounts[i] = m_SubMeshes[i].indexCount;
+                    }
+                }
+            }
+            else
+            {
+                int restoreCount = Math.Min(m_OriginalSubMeshIndexCounts.Length, m_SubMeshes.Length);
+                for (int i = 0; i < restoreCount; i++)
+                {
+                    m_SubMeshes[i].indexCount = m_OriginalSubMeshIndexCounts[i];
+                }
+            }
+
             foreach (var m_SubMesh in m_SubMeshes)
             {
                 var firstIndex = m_SubMesh.firstByte / 2;
@@ -1679,6 +1980,92 @@ namespace AssetStudio
         public static bool IsIntFormat(VertexFormat format)
         {
             return format >= VertexFormat.UInt8;
+        }
+
+        public static float[] ReadStridedFloatArray(
+            byte[] data,
+            int vertexCount,
+            int baseOffset,
+            int streamStride,
+            int dimension,
+            VertexFormat format,
+            bool bigEndian)
+        {
+            int componentByteSize = (int)GetFormatSize(format);
+            var result = new float[checked(vertexCount * dimension)];
+            ReadOnlySpan<byte> src = data;
+            int outIdx = 0;
+
+            for (int v = 0; v < vertexCount; v++)
+            {
+                int vOff = baseOffset + streamStride * v;
+                for (int d = 0; d < dimension; d++)
+                {
+                    int off = vOff + componentByteSize * d;
+                    result[outIdx++] = format switch
+                    {
+                        VertexFormat.Float => bigEndian
+                            ? BinaryPrimitives.ReadSingleBigEndian(src.Slice(off, 4))
+                            : BinaryPrimitives.ReadSingleLittleEndian(src.Slice(off, 4)),
+                        VertexFormat.Float16 => (float)(bigEndian
+                            ? BinaryPrimitives.ReadHalfBigEndian(src.Slice(off, 2))
+                            : BinaryPrimitives.ReadHalfLittleEndian(src.Slice(off, 2))),
+                        VertexFormat.UNorm8 => src[off] / 255f,
+                        VertexFormat.SNorm8 => Math.Max((sbyte)src[off] / 127f, -1f),
+                        VertexFormat.UNorm16 => (bigEndian
+                            ? BinaryPrimitives.ReadUInt16BigEndian(src.Slice(off, 2))
+                            : BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(off, 2))) / 65535f,
+                        VertexFormat.SNorm16 => Math.Max((bigEndian
+                            ? BinaryPrimitives.ReadInt16BigEndian(src.Slice(off, 2))
+                            : BinaryPrimitives.ReadInt16LittleEndian(src.Slice(off, 2))) / 32767f, -1f),
+                        _ => 0f
+                    };
+                }
+            }
+            return result;
+        }
+
+        public static int[] ReadStridedIntArray(
+            byte[] data,
+            int vertexCount,
+            int baseOffset,
+            int streamStride,
+            int dimension,
+            VertexFormat format,
+            bool bigEndian)
+        {
+            int componentByteSize = (int)GetFormatSize(format);
+            var result = new int[checked(vertexCount * dimension)];
+            ReadOnlySpan<byte> src = data;
+            int outIdx = 0;
+
+            for (int v = 0; v < vertexCount; v++)
+            {
+                int vOff = baseOffset + streamStride * v;
+                for (int d = 0; d < dimension; d++)
+                {
+                    int off = vOff + componentByteSize * d;
+                    result[outIdx++] = format switch
+                    {
+                        VertexFormat.UInt8 => src[off],
+                        VertexFormat.SInt8 => (sbyte)src[off],
+                        VertexFormat.UInt16 => bigEndian
+                            ? BinaryPrimitives.ReadUInt16BigEndian(src.Slice(off, 2))
+                            : BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(off, 2)),
+                        VertexFormat.SInt16 => bigEndian
+                            ? BinaryPrimitives.ReadInt16BigEndian(src.Slice(off, 2))
+                            : BinaryPrimitives.ReadInt16LittleEndian(src.Slice(off, 2)),
+                        VertexFormat.UInt32 => (int)(bigEndian
+                            ? BinaryPrimitives.ReadUInt32BigEndian(src.Slice(off, 4))
+                            : BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(off, 4))),
+                        VertexFormat.SInt32 => bigEndian
+                            ? BinaryPrimitives.ReadInt32BigEndian(src.Slice(off, 4))
+                            : BinaryPrimitives.ReadInt32LittleEndian(src.Slice(off, 4)),
+                        _ => 0
+                    };
+                }
+            }
+            return result;
         }
 
         public static float[] BytesToFloatArray(byte[] inputBytes, VertexFormat format)

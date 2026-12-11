@@ -933,7 +933,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
-            _device.DrawIndexed(mesh.Count);
+            _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
             LastFrameDrawCallCount++;
         }
 
@@ -1088,7 +1088,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
-            _device.DrawIndexedInstanced(mesh.Count, instanceCount, 0, 0, 0);
+            _device.DrawIndexedInstanced(mesh.Count, instanceCount, ResolveDrawStartIndex(in mesh), 0, 0);
             LastFrameDrawCallCount++;
             LastFrameInstancedDrawCallCount++;
             LastFrameInstancedInstanceCount += instanceCount;

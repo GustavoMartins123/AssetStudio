@@ -1,6 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace AssetStudio
 {
@@ -251,19 +253,725 @@ namespace AssetStudio
         }
     }
 
+    /// <summary>
+    /// Thread-safe append-only temporary disk store for large export payloads (encoded textures and
+    /// flat mesh geometry) so scene export does not pin gigabytes of LOH arrays in managed RAM.
+    /// </summary>
+    public sealed class ExportBinaryBlobStore : IDisposable
+    {
+        private const int BufferBytes = 65536;
+        private readonly object _ioLock = new object();
+        private FileStream? _stream;
+        private long _length;
+        private bool _disposed;
+
+        public string TempFilePath { get; }
+        public long TotalBytesWritten
+        {
+            get
+            {
+                lock (_ioLock)
+                {
+                    return _length;
+                }
+            }
+        }
+
+        public bool IsDisposed
+        {
+            get
+            {
+                lock (_ioLock)
+                {
+                    return _disposed;
+                }
+            }
+        }
+
+        public ExportBinaryBlobStore(string? tempDirectory = null)
+        {
+            var dir = !string.IsNullOrWhiteSpace(tempDirectory) ? tempDirectory : Path.GetTempPath();
+            Directory.CreateDirectory(dir);
+            TempFilePath = Path.Combine(dir, $"as_export_blob_{Guid.NewGuid():N}.tmp");
+            _stream = new FileStream(
+                TempFilePath,
+                FileMode.CreateNew,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                BufferBytes,
+                FileOptions.DeleteOnClose);
+        }
+
+        public (long Offset, int Length) Append(ReadOnlySpan<byte> bytes)
+        {
+            lock (_ioLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed || _stream == null, this);
+                long offset = _length;
+                if (bytes.Length > 0)
+                {
+                    if (_stream.Position != offset)
+                    {
+                        _stream.Position = offset;
+                    }
+                    _stream.Write(bytes);
+                    _length += bytes.Length;
+                }
+                return (offset, bytes.Length);
+            }
+        }
+
+        public (long Offset, int Length) AppendFromMemoryStream(MemoryStream source)
+        {
+            ArgumentNullException.ThrowIfNull(source);
+            if (source.TryGetBuffer(out ArraySegment<byte> segment))
+            {
+                return Append(segment.AsSpan());
+            }
+
+            long savedPos = source.Position;
+            source.Position = 0;
+            try
+            {
+                return AppendFromStream(source);
+            }
+            finally
+            {
+                source.Position = savedPos;
+            }
+        }
+
+        public (long Offset, int Length) AppendFromStream(Stream source)
+        {
+            ArgumentNullException.ThrowIfNull(source);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(BufferBytes);
+            try
+            {
+                lock (_ioLock)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed || _stream == null, this);
+                    long offset = _length;
+                    if (_stream.Position != offset)
+                    {
+                        _stream.Position = offset;
+                    }
+
+                    long written = 0;
+                    int read;
+                    while ((read = source.Read(rented, 0, BufferBytes)) > 0)
+                    {
+                        _stream.Write(rented, 0, read);
+                        written += read;
+                    }
+
+                    _length += written;
+                    return (offset, checked((int)written));
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
+        public long AppendFlatMeshData(ImportedFlatMeshData flatData)
+        {
+            ArgumentNullException.ThrowIfNull(flatData);
+            lock (_ioLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed || _stream == null, this);
+                long offset = _length;
+                if (_stream.Position != offset)
+                {
+                    _stream.Position = offset;
+                }
+
+                void WriteFloats(float[]? arr)
+                {
+                    if (arr != null && arr.Length > 0)
+                    {
+                        var bytes = MemoryMarshal.AsBytes(arr.AsSpan());
+                        _stream.Write(bytes);
+                        _length += bytes.Length;
+                    }
+                }
+
+                WriteFloats(flatData.Positions);
+                WriteFloats(flatData.Normals);
+                WriteFloats(flatData.Tangents);
+                WriteFloats(flatData.Colors);
+                if (flatData.Uvs != null)
+                {
+                    for (int u = 0; u < flatData.Uvs.Length; u++)
+                    {
+                        WriteFloats(flatData.Uvs[u]);
+                    }
+                }
+                if (flatData.Indices != null && flatData.Indices.Length > 0)
+                {
+                    var idxBytes = MemoryMarshal.AsBytes(flatData.Indices.AsSpan());
+                    _stream.Write(idxBytes);
+                    _length += idxBytes.Length;
+                }
+
+                return offset;
+            }
+        }
+
+        public ImportedFlatMeshData ReadFlatMeshData(ImportedSpilledFlatMesh descriptor)
+        {
+            ArgumentNullException.ThrowIfNull(descriptor);
+            int vertexCount = descriptor.VertexCount;
+            int indexCount = descriptor.IndexCount;
+
+            var positions = new float[checked(vertexCount * 3)];
+            float[]? normals = descriptor.HasNormals ? new float[checked(vertexCount * 3)] : null;
+            float[]? tangents = descriptor.HasTangents ? new float[checked(vertexCount * 4)] : null;
+            float[]? colors = descriptor.HasColors ? new float[checked(vertexCount * 4)] : null;
+            float[]?[]? uvs = null;
+            if (descriptor.UvMask != 0)
+            {
+                uvs = new float[8][];
+                for (int u = 0; u < 8; u++)
+                {
+                    if ((descriptor.UvMask & (1 << u)) != 0)
+                    {
+                        uvs[u] = new float[checked(vertexCount * 2)];
+                    }
+                }
+            }
+            var indices = new int[indexCount];
+
+            lock (_ioLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed || _stream == null, this);
+                _stream.Position = descriptor.Offset;
+
+                void ReadFloats(float[]? arr)
+                {
+                    if (arr != null && arr.Length > 0)
+                    {
+                        _stream.ReadExactly(MemoryMarshal.AsBytes(arr.AsSpan()));
+                    }
+                }
+
+                ReadFloats(positions);
+                ReadFloats(normals);
+                ReadFloats(tangents);
+                ReadFloats(colors);
+                if (uvs != null)
+                {
+                    for (int u = 0; u < 8; u++)
+                    {
+                        ReadFloats(uvs[u]);
+                    }
+                }
+                if (indices.Length > 0)
+                {
+                    _stream.ReadExactly(MemoryMarshal.AsBytes(indices.AsSpan()));
+                }
+            }
+
+            return new ImportedFlatMeshData
+            {
+                VertexCount = vertexCount,
+                Positions = positions,
+                Normals = normals,
+                Tangents = tangents,
+                Colors = colors,
+                Uvs = uvs,
+                Indices = indices,
+                Submeshes = descriptor.Submeshes
+            };
+        }
+
+        public int ReadInto(long offset, Span<byte> destination)
+        {
+            if (destination.Length == 0)
+            {
+                return 0;
+            }
+
+            lock (_ioLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed || _stream == null, this);
+                if (offset < 0 || offset >= _length)
+                {
+                    return 0;
+                }
+
+                int toRead = (int)Math.Min(destination.Length, _length - offset);
+                _stream.Position = offset;
+                int totalRead = 0;
+                while (totalRead < toRead)
+                {
+                    int read = _stream.Read(destination.Slice(totalRead, toRead - totalRead));
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+                    totalRead += read;
+                }
+                return totalRead;
+            }
+        }
+
+        public byte[] ReadBytes(long offset, int length)
+        {
+            if (length <= 0)
+            {
+                return Array.Empty<byte>();
+            }
+
+            var bytes = new byte[length];
+            int read = ReadInto(offset, bytes);
+            if (read != length)
+            {
+                throw new EndOfStreamException($"Expected {length} bytes from export blob store at offset {offset}, read {read}.");
+            }
+            return bytes;
+        }
+
+        public void CopySliceTo(long offset, long length, Stream destination)
+        {
+            ArgumentNullException.ThrowIfNull(destination);
+            if (length <= 0)
+            {
+                return;
+            }
+
+            int chunkSize = (int)Math.Min(BufferBytes, length);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(chunkSize);
+            try
+            {
+                lock (_ioLock)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed || _stream == null, this);
+                    _stream.Position = offset;
+                    long remaining = length;
+                    while (remaining > 0)
+                    {
+                        int toRead = (int)Math.Min(chunkSize, remaining);
+                        int read = _stream.Read(rented, 0, toRead);
+                        if (read <= 0)
+                        {
+                            throw new EndOfStreamException($"Unexpected end of export blob store while copying {length} bytes from offset {offset}.");
+                        }
+                        destination.Write(rented, 0, read);
+                        remaining -= read;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
+        public void Dispose()
+        {
+            FileStream? streamToDispose;
+            lock (_ioLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+                streamToDispose = _stream;
+                _stream = null;
+            }
+
+            try
+            {
+                streamToDispose?.Dispose();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (!string.IsNullOrEmpty(TempFilePath) && File.Exists(TempFilePath))
+                {
+                    File.Delete(TempFilePath);
+                }
+            }
+            catch
+            {
+            }
+
+            GC.SuppressFinalize(this);
+        }
+
+        ~ExportBinaryBlobStore()
+        {
+            try
+            {
+                _stream?.Dispose();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (!string.IsNullOrEmpty(TempFilePath) && File.Exists(TempFilePath))
+                {
+                    File.Delete(TempFilePath);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    public sealed class ImportedFlatSubmesh
+    {
+        public string Material { get; set; } = string.Empty;
+        public int BaseVertex { get; set; }
+        public int IndexOffset { get; set; }
+        public int IndexCount { get; set; }
+    }
+
+    public sealed class ImportedFlatMeshData
+    {
+        public int VertexCount { get; set; }
+        public float[] Positions { get; set; } = Array.Empty<float>();
+        public float[]? Normals { get; set; }
+        public float[]? Tangents { get; set; }
+        public float[]? Colors { get; set; }
+        public float[]?[]? Uvs { get; set; }
+        public int[] Indices { get; set; } = Array.Empty<int>();
+        public ImportedFlatSubmesh[] Submeshes { get; set; } = Array.Empty<ImportedFlatSubmesh>();
+
+        public long EstimateByteSize()
+        {
+            long bytes = 0;
+            if (Positions != null) bytes += (long)Positions.Length * sizeof(float);
+            if (Normals != null) bytes += (long)Normals.Length * sizeof(float);
+            if (Tangents != null) bytes += (long)Tangents.Length * sizeof(float);
+            if (Colors != null) bytes += (long)Colors.Length * sizeof(float);
+            if (Uvs != null)
+            {
+                for (int u = 0; u < Uvs.Length; u++)
+                {
+                    if (Uvs[u] != null) bytes += (long)Uvs[u]!.Length * sizeof(float);
+                }
+            }
+            if (Indices != null) bytes += (long)Indices.Length * sizeof(int);
+            return bytes;
+        }
+    }
+
+    public sealed class ImportedSpilledFlatMesh
+    {
+        public ExportBinaryBlobStore Store { get; }
+        public long Offset { get; }
+        public int VertexCount { get; }
+        public int IndexCount { get; }
+        public bool HasNormals { get; }
+        public bool HasTangents { get; }
+        public bool HasColors { get; }
+        public byte UvMask { get; }
+        public ImportedFlatSubmesh[] Submeshes { get; }
+
+        private ImportedSpilledFlatMesh(
+            ExportBinaryBlobStore store,
+            long offset,
+            int vertexCount,
+            int indexCount,
+            bool hasNormals,
+            bool hasTangents,
+            bool hasColors,
+            byte uvMask,
+            ImportedFlatSubmesh[] submeshes)
+        {
+            Store = store;
+            Offset = offset;
+            VertexCount = vertexCount;
+            IndexCount = indexCount;
+            HasNormals = hasNormals;
+            HasTangents = hasTangents;
+            HasColors = hasColors;
+            UvMask = uvMask;
+            Submeshes = submeshes;
+        }
+
+        public static ImportedSpilledFlatMesh Spill(ExportBinaryBlobStore store, ImportedFlatMeshData flatData)
+        {
+            ArgumentNullException.ThrowIfNull(store);
+            ArgumentNullException.ThrowIfNull(flatData);
+
+            byte uvMask = 0;
+            if (flatData.Uvs != null)
+            {
+                int uvLen = Math.Min(8, flatData.Uvs.Length);
+                for (int u = 0; u < uvLen; u++)
+                {
+                    if (flatData.Uvs[u] != null && flatData.Uvs[u]!.Length > 0)
+                    {
+                        uvMask |= (byte)(1 << u);
+                    }
+                }
+            }
+
+            long offset = store.AppendFlatMeshData(flatData);
+            return new ImportedSpilledFlatMesh(
+                store,
+                offset,
+                flatData.VertexCount,
+                flatData.Indices?.Length ?? 0,
+                flatData.Normals != null && flatData.Normals.Length > 0,
+                flatData.Tangents != null && flatData.Tangents.Length > 0,
+                flatData.Colors != null && flatData.Colors.Length > 0,
+                uvMask,
+                flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>());
+        }
+
+        public ImportedSpilledFlatMesh WithSubmeshes(ImportedFlatSubmesh[] submeshes)
+        {
+            return new ImportedSpilledFlatMesh(
+                Store,
+                Offset,
+                VertexCount,
+                IndexCount,
+                HasNormals,
+                HasTangents,
+                HasColors,
+                UvMask,
+                submeshes ?? Array.Empty<ImportedFlatSubmesh>());
+        }
+
+        public ImportedFlatMeshData ReadFlatData() => Store.ReadFlatMeshData(this);
+    }
+
     public class ImportedMesh
     {
+        private List<ImportedVertex>? _vertexList;
+        private List<ImportedSubmesh>? _submeshList;
+
         public string Path { get; set; } = string.Empty;
         public string? SourceMeshName { get; set; }
         public string? GeometryKey { get; set; }
         public ImportedFrame? TargetFrame { get; set; }
-        public List<ImportedVertex> VertexList { get; set; } = new List<ImportedVertex>();
-        public List<ImportedSubmesh> SubmeshList { get; set; } = new List<ImportedSubmesh>();
+        public ImportedFlatMeshData? FlatData { get; set; }
+        public ImportedSpilledFlatMesh? SpilledFlatData { get; set; }
+        public bool HasFlatData => FlatData != null || SpilledFlatData != null;
+
+        public int EffectiveVertexCount =>
+            FlatData?.VertexCount
+            ?? SpilledFlatData?.VertexCount
+            ?? _vertexList?.Count
+            ?? 0;
+
+        public List<ImportedVertex> VertexList
+        {
+            get
+            {
+                if (_vertexList == null)
+                {
+                    if (HasFlatData)
+                    {
+                        MaterializeLegacyListsFromFlatData();
+                    }
+                    else
+                    {
+                        _vertexList = new List<ImportedVertex>();
+                    }
+                }
+                return _vertexList!;
+            }
+            set
+            {
+                _vertexList = value;
+                FlatData = null;
+                SpilledFlatData = null;
+            }
+        }
+
+        public List<ImportedSubmesh> SubmeshList
+        {
+            get
+            {
+                if (_submeshList == null)
+                {
+                    if (HasFlatData)
+                    {
+                        MaterializeLegacyListsFromFlatData();
+                    }
+                    else
+                    {
+                        _submeshList = new List<ImportedSubmesh>();
+                    }
+                }
+                return _submeshList!;
+            }
+            set
+            {
+                _submeshList = value;
+                FlatData = null;
+                SpilledFlatData = null;
+            }
+        }
+
         public List<ImportedBone>? BoneList { get; set; }
         public bool hasNormal { get; set; }
         public bool[] hasUV { get; set; } = Array.Empty<bool>();
         public bool hasTangent { get; set; }
         public bool hasColor { get; set; }
+
+        public ImportedFlatSubmesh[]? GetFlatSubmeshes() => FlatData?.Submeshes ?? SpilledFlatData?.Submeshes;
+
+        public ImportedFlatMeshData? TryReadFlatData()
+        {
+            if (FlatData != null)
+            {
+                return FlatData;
+            }
+            return SpilledFlatData?.ReadFlatData();
+        }
+
+        public bool HasAnySubmeshFaces()
+        {
+            var flatSubs = GetFlatSubmeshes();
+            if (flatSubs != null)
+            {
+                for (int i = 0; i < flatSubs.Length; i++)
+                {
+                    if (flatSubs[i] != null && flatSubs[i].IndexCount >= 3)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if (_submeshList == null || _submeshList.Count == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < _submeshList.Count; i++)
+            {
+                var faces = _submeshList[i]?.FaceList;
+                if (faces != null && faces.Count > 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public void SetFlatData(ImportedFlatMeshData flatData)
+        {
+            FlatData = flatData ?? throw new ArgumentNullException(nameof(flatData));
+            SpilledFlatData = null;
+            _vertexList = null;
+            _submeshList = null;
+        }
+
+        public void SetSpilledFlatData(ImportedSpilledFlatMesh spilledData)
+        {
+            SpilledFlatData = spilledData ?? throw new ArgumentNullException(nameof(spilledData));
+            FlatData = null;
+            _vertexList = null;
+            _submeshList = null;
+        }
+
+        public void ReleaseMeshPayload()
+        {
+            FlatData = null;
+            SpilledFlatData = null;
+            _vertexList = null;
+            _submeshList = null;
+        }
+
+        private void MaterializeLegacyListsFromFlatData()
+        {
+            var flat = TryReadFlatData();
+            if (flat == null)
+            {
+                _vertexList ??= new List<ImportedVertex>();
+                _submeshList ??= new List<ImportedSubmesh>();
+                return;
+            }
+
+            int vertexCount = flat.VertexCount;
+            var vertices = new List<ImportedVertex>(vertexCount);
+            var pos = flat.Positions;
+            var norms = flat.Normals;
+            var tans = flat.Tangents;
+            var cols = flat.Colors;
+            var uvs = flat.Uvs;
+
+            for (int i = 0; i < vertexCount; i++)
+            {
+                int i3 = i * 3;
+                int i4 = i * 4;
+                var v = new ImportedVertex
+                {
+                    Vertex = new Vector3(pos[i3], pos[i3 + 1], pos[i3 + 2]),
+                    UV = new float[8][]
+                };
+                if (norms != null && i3 + 2 < norms.Length)
+                {
+                    v.Normal = new Vector3(norms[i3], norms[i3 + 1], norms[i3 + 2]);
+                }
+                if (tans != null && i4 + 3 < tans.Length)
+                {
+                    v.Tangent = new Vector4(tans[i4], tans[i4 + 1], tans[i4 + 2], tans[i4 + 3]);
+                }
+                if (cols != null && i4 + 3 < cols.Length)
+                {
+                    v.Color = new Color(cols[i4], cols[i4 + 1], cols[i4 + 2], cols[i4 + 3]);
+                }
+                if (uvs != null)
+                {
+                    int i2 = i * 2;
+                    for (int u = 0; u < 8 && u < uvs.Length; u++)
+                    {
+                        var uvArr = uvs[u];
+                        if (uvArr != null && i2 + 1 < uvArr.Length)
+                        {
+                            v.UV[u] = new[] { uvArr[i2], uvArr[i2 + 1] };
+                        }
+                    }
+                }
+                vertices.Add(v);
+            }
+
+            var flatSubs = flat.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
+            var submeshes = new List<ImportedSubmesh>(flatSubs.Length);
+            var indices = flat.Indices ?? Array.Empty<int>();
+            for (int s = 0; s < flatSubs.Length; s++)
+            {
+                var fs = flatSubs[s];
+                int faceCount = fs.IndexCount / 3;
+                var faces = new List<ImportedFace>(faceCount);
+                int end = Math.Min(fs.IndexOffset + faceCount * 3, indices.Length);
+                for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
+                {
+                    faces.Add(new ImportedFace
+                    {
+                        VertexIndices = new[] { indices[idx], indices[idx + 1], indices[idx + 2] }
+                    });
+                }
+                submeshes.Add(new ImportedSubmesh
+                {
+                    Material = fs.Material,
+                    BaseVertex = fs.BaseVertex,
+                    FaceList = faces
+                });
+            }
+
+            _vertexList = vertices;
+            _submeshList = submeshes;
+            FlatData = null;
+            SpilledFlatData = null;
+        }
     }
 
     public class ImportedSubmesh
@@ -343,14 +1051,114 @@ namespace AssetStudio
 
     public class ImportedTexture
     {
+        private byte[]? _data;
+        private ExportBinaryBlobStore? _blobStore;
+        private long _blobOffset;
+        private int _blobLength;
+
         public bool ExplicitlySelected { get; set; }
         public string Name { get; set; }
-        public byte[]? Data { get; set; }
+
+        public bool HasData => (_data != null && _data.Length > 0) || (_blobStore != null && _blobLength > 0);
+        public int DataLength => _data != null ? _data.Length : (_blobStore != null ? _blobLength : 0);
+        public bool IsDiskBacked => _blobStore != null && _data == null;
+
+        public byte[]? Data
+        {
+            get
+            {
+                if (_data != null)
+                {
+                    return _data;
+                }
+                if (_blobStore != null && _blobLength > 0)
+                {
+                    return _blobStore.ReadBytes(_blobOffset, _blobLength);
+                }
+                return null;
+            }
+            set
+            {
+                _data = value;
+                _blobStore = null;
+                _blobOffset = 0;
+                _blobLength = 0;
+            }
+        }
 
         public ImportedTexture(MemoryStream stream, string name)
         {
             Name = name;
-            Data = stream.ToArray();
+            _data = stream.ToArray();
+        }
+
+        public ImportedTexture(byte[] data, string name)
+        {
+            Name = name;
+            _data = data;
+        }
+
+        public ImportedTexture(ExportBinaryBlobStore blobStore, long offset, int length, string name)
+        {
+            _blobStore = blobStore ?? throw new ArgumentNullException(nameof(blobStore));
+            _blobOffset = offset;
+            _blobLength = length;
+            Name = name;
+        }
+
+        public int ReadHeader(Span<byte> buffer)
+        {
+            if (buffer.Length == 0)
+            {
+                return 0;
+            }
+            if (_data != null)
+            {
+                int count = Math.Min(buffer.Length, _data.Length);
+                _data.AsSpan(0, count).CopyTo(buffer);
+                return count;
+            }
+            if (_blobStore != null && _blobLength > 0)
+            {
+                int count = Math.Min(buffer.Length, _blobLength);
+                return _blobStore.ReadInto(_blobOffset, buffer.Slice(0, count));
+            }
+            return 0;
+        }
+
+        public void CopyDataTo(Stream destination)
+        {
+            ArgumentNullException.ThrowIfNull(destination);
+            if (_data != null)
+            {
+                destination.Write(_data, 0, _data.Length);
+                return;
+            }
+            if (_blobStore != null && _blobLength > 0)
+            {
+                _blobStore.CopySliceTo(_blobOffset, _blobLength, destination);
+            }
+        }
+
+        public byte[]? ReadBytesTransient()
+        {
+            if (_data != null)
+            {
+                return _data;
+            }
+            if (_blobStore != null && _blobLength > 0)
+            {
+                return _blobStore.ReadBytes(_blobOffset, _blobLength);
+            }
+            return null;
+        }
+
+        public void ReleaseData()
+        {
+            _data = null;
+            _blobStore = null;
+            _blobOffset = 0;
+            _blobLength = 0;
         }
     }
 

@@ -64,6 +64,10 @@ namespace AssetStudio
                         if (!_largeBuffers[i].TryGetTarget(out var candidate))
                         {
                             _largeBuffers.RemoveAt(i);
+                            if (bestIndex > i)
+                            {
+                                bestIndex--;
+                            }
                             continue;
                         }
 

@@ -141,7 +141,8 @@ internal enum PreviewBufferKind
     Vertex,
     Index,
     Constant,
-    StructuredShaderResource
+    StructuredShaderResource,
+    Index16
 }
 
 [Flags]
@@ -174,7 +175,9 @@ internal sealed record PreviewDeviceCapabilities(
     int ConstantBufferOffsetAlignment = 256,
     bool SupportsMapNoOverwriteCb = false,
     bool SupportsInstancedDrawing = false,
-    bool SupportsIndirectDrawing = false);
+    bool SupportsIndirectDrawing = false,
+    bool SupportsIndex16 = false,
+    bool SupportsIndexBufferOffset = false);
 
 internal readonly record struct GpuBufferHandle(int Id)
 {
@@ -407,6 +410,15 @@ internal interface IShaderPreviewDevice : IDisposable
 
     void SetRenderPass(PreviewRenderPassDesc pass);
     void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology);
+    void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology, int indexByteOffset)
+    {
+        if (indexByteOffset == 0)
+        {
+            SetGeometry(vertexBuffer, indexBuffer, vertexStride, topology);
+            return;
+        }
+        throw new NotSupportedException($"{BackendName} does not support index buffer byte offsets.");
+    }
     void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
     {
         if (streams.Length == 1 && streams[0].Offset == 0)
@@ -415,6 +427,15 @@ internal interface IShaderPreviewDevice : IDisposable
             return;
         }
         throw new NotSupportedException($"{BackendName} does not support multi-stream vertex bindings.");
+    }
+    void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer, int indexByteOffset)
+    {
+        if (indexByteOffset == 0)
+        {
+            SetVertexStreams(streams, indexBuffer);
+            return;
+        }
+        throw new NotSupportedException($"{BackendName} does not support index buffer byte offsets.");
     }
     void SetTopology(PreviewPrimitiveTopology topology);
     void BindComputePipeline(GpuComputePipelineHandle pipeline);

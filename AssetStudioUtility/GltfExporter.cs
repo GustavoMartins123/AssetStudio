@@ -88,8 +88,11 @@ namespace AssetStudio
         private readonly bool _enableInstancing;
 
         public bool ExportVertexColors { get; set; }
+        public bool ReleaseImportedBuffersAfterEncode { get; set; }
         public GltfExportStatistics LastExportStats { get; private set; } = new GltfExportStatistics();
         internal Func<string, string>? StageOutputPath { get; init; }
+        internal string? LastTempBinPathForTests { get; private set; }
+        internal bool LastExportUsedDiskBackedBinBuffer { get; private set; }
 
         private readonly BufferBuilder _buffer = new BufferBuilder();
         private readonly List<GltfNode> _nodes = new List<GltfNode>();
@@ -169,6 +172,9 @@ namespace AssetStudio
                 System.Threading.Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
 
                 ResetState();
+                _buffer.BeginDiskBackedSession();
+                LastTempBinPathForTests = _buffer.TempFilePath;
+                LastExportUsedDiskBackedBinBuffer = _buffer.IsDiskBacked;
 
                 _exportDirectory = Path.GetDirectoryName(exportPath) ?? string.Empty;
                 if (!string.IsNullOrEmpty(_exportDirectory))
@@ -210,14 +216,47 @@ namespace AssetStudio
                         throw new InvalidDataException($"Cannot write selected glTF texture '{texture.Name}'.");
                 }
 
+                if (ReleaseImportedBuffersAfterEncode)
+                {
+                    if (imported.TextureList != null)
+                    {
+                        for (int i = 0; i < imported.TextureList.Count; i++)
+                        {
+                            imported.TextureList[i]?.ReleaseData();
+                        }
+                    }
+                    _sourceTextureMap.Clear();
+                    _sourceTextureMapIgnoreCase.Clear();
+                    SKGraphics.PurgeAllCaches();
+                }
+
                 var (morphByPath, morphByNode) = BuildMorphLookup(imported.MorphList);
 
                 if (imported.MeshList != null)
                 {
                     BuildSkeletonGroups(imported.MeshList);
+                    long encodedFlatBytesSinceGc = 0;
                     for (int i = 0; i < imported.MeshList.Count; i++)
                     {
-                        ExportMesh(imported.MeshList[i], i, morphByPath, morphByNode);
+                        var mesh = imported.MeshList[i];
+                        long meshEstBytes = mesh?.SpilledFlatData != null
+                            ? (long)mesh.EffectiveVertexCount * 48L
+                            : 0L;
+                        ExportMesh(mesh, i, morphByPath, morphByNode);
+                        if (ReleaseImportedBuffersAfterEncode && mesh != null)
+                        {
+                            mesh.ReleaseMeshPayload();
+                        }
+                        if (ReleaseImportedBuffersAfterEncode && meshEstBytes > 0)
+                        {
+                            encodedFlatBytesSinceGc += meshEstBytes;
+                            if (encodedFlatBytesSinceGc >= 128L * 1024 * 1024)
+                            {
+                                encodedFlatBytesSinceGc = 0;
+                                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                            }
+                        }
                     }
                 }
 
@@ -288,6 +327,7 @@ namespace AssetStudio
             }
             finally
             {
+                _buffer.Dispose();
                 System.Threading.Thread.CurrentThread.CurrentCulture = currentCulture;
                 System.Threading.Thread.CurrentThread.CurrentUICulture = currentUICulture;
             }

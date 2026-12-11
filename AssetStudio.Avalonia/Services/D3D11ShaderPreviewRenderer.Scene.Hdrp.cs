@@ -5187,7 +5187,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     frameCtx, ref shadowDrawCtx, mat.IsLinear, ref bindState, trackBindState: false, drawSeq, indexMap: indicesSpan);
                             }
 
-                            _device.DrawIndexedInstanced(mesh.Count, batchCount, 0, 0, 0);
+                            _device.DrawIndexedInstanced(mesh.Count, batchCount, ResolveDrawStartIndex(in mesh), 0, 0);
                             LastFrameHdrpShadowDrawCount++;
                             LastFrameDrawCallCount++;
                             LastFrameInstancedDrawCallCount++;
@@ -5296,7 +5296,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             ref matrixCache, lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref shadowDrawCtx, mat.IsLinear, ref bindState, drawSeq);
                     }
 
-                    _device.DrawIndexed(mesh.Count);
+                    _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
                     LastFrameHdrpShadowDrawCount++;
                     LastFrameDrawCallCount++;
                 }
@@ -5587,7 +5587,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: false, drawSeq);
                             }
 
-                            _device.DrawIndexedInstanced(mesh.Count, batchCount, 0, 0, 0);
+                            _device.DrawIndexedInstanced(mesh.Count, batchCount, ResolveDrawStartIndex(in mesh), 0, 0);
                             LastFrameHdrpShadowDrawCount++;
                             LastFrameDrawCallCount++;
                             LastFrameInstancedDrawCallCount++;
@@ -5621,7 +5621,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     ref _chunkMatrixCaches[k], lightViewPureRot, lightProjRev, rebindPerDrawCbSlot, frameCtx, ref _chunkDrawContexts[k], mat.IsLinear, ref bindState, trackBindState: false, drawSeq);
                             }
 
-                            _device.DrawIndexed(mesh.Count);
+                            _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
                             LastFrameHdrpShadowDrawCount++;
                             LastFrameDrawCallCount++;
                         }

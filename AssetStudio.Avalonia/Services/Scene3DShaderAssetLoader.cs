@@ -7,6 +7,8 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using NumericsVector2 = System.Numerics.Vector2;
+using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
@@ -21,6 +23,54 @@ internal sealed record PreparedScene3DShaderMesh(ShaderPreviewRenderer.Vertex[] 
     public bool HasFullVertexData { get; init; } = true;
     public Scene3DOccluderMesh? Occluder { get; init; }
     public ShaderPreviewRenderer.PrepackedSplitSceneMesh? PrepackedSplit { get; init; }
+}
+
+internal sealed class PreparedSharedScene3DShaderMeshGroup : IDisposable
+{
+    private ShaderPreviewRenderer.PositionUv0Vertex[]? _stream0;
+    private ShaderPreviewRenderer.ShadingVertex[]? _stream1;
+    private ShaderPreviewRenderer.ExtendedVertex[]? _stream2;
+    private uint[]? _combinedIndices;
+    private int _disposed;
+
+    public PreparedSharedScene3DShaderMeshGroup(
+        ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+        ShaderPreviewRenderer.ShadingVertex[] stream1,
+        ShaderPreviewRenderer.ExtendedVertex[]? stream2,
+        uint[] combinedIndices,
+        int vertexCount,
+        int indexCount,
+        D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] slices)
+    {
+        _stream0 = stream0;
+        _stream1 = stream1;
+        _stream2 = stream2;
+        _combinedIndices = combinedIndices;
+        VertexCount = vertexCount;
+        IndexCount = indexCount;
+        Slices = slices;
+    }
+
+    public int VertexCount { get; }
+    public int IndexCount { get; }
+    public bool HasExtendedStream => _stream2 != null;
+    public D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[] Slices { get; }
+    public ReadOnlySpan<ShaderPreviewRenderer.PositionUv0Vertex> Stream0Span => (_stream0 ?? Array.Empty<ShaderPreviewRenderer.PositionUv0Vertex>()).AsSpan(0, VertexCount);
+    public ReadOnlySpan<ShaderPreviewRenderer.ShadingVertex> Stream1Span => (_stream1 ?? Array.Empty<ShaderPreviewRenderer.ShadingVertex>()).AsSpan(0, VertexCount);
+    public ReadOnlySpan<ShaderPreviewRenderer.ExtendedVertex> Stream2Span => _stream2 != null ? _stream2.AsSpan(0, VertexCount) : ReadOnlySpan<ShaderPreviewRenderer.ExtendedVertex>.Empty;
+    public ReadOnlySpan<uint> CombinedIndicesSpan => (_combinedIndices ?? Array.Empty<uint>()).AsSpan(0, IndexCount);
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        Interlocked.Exchange(ref _stream0, null);
+        Interlocked.Exchange(ref _stream1, null);
+        Interlocked.Exchange(ref _stream2, null);
+        Interlocked.Exchange(ref _combinedIndices, null);
+    }
 }
 
 internal sealed record FastMeshHeaderBounds(
@@ -47,7 +97,6 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private const int MaxVariantParentDepth = 8;
     private const int MaxShaderDependencyDepth = 4;
     private const int MaxLoggedWarningsPerSession = 12;
-    private const int MaxWorkerScopesPerThread = 4;
 
     private readonly record struct ResourceRegistration(BinaryReader Reader, string?[] Keys);
 
@@ -185,6 +234,8 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private int _totalShaderDiskDecodeCount;
     private int _lastBatchUniqueMeshDecodeCount;
     private int _lastBatchPreparedSliceCount;
+    private int _lastBatchSharedGroupCount;
+    private int _lastBatchSharedSliceCount;
     private int _lastBatchUniqueTerrainDecodeCount;
     private int _totalTerrainDataDecodeCount;
     private volatile bool _disposed;
@@ -234,8 +285,29 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     internal int TotalShaderDiskDecodeCount => Volatile.Read(ref _totalShaderDiskDecodeCount);
     internal int LastBatchUniqueMeshDecodeCount => Volatile.Read(ref _lastBatchUniqueMeshDecodeCount);
     internal int LastBatchPreparedSliceCount => Volatile.Read(ref _lastBatchPreparedSliceCount);
+    internal int LastBatchSharedGroupCount => Volatile.Read(ref _lastBatchSharedGroupCount);
+    internal int LastBatchSharedSliceCount => Volatile.Read(ref _lastBatchSharedSliceCount);
     internal int LastBatchUniqueTerrainDecodeCount => Volatile.Read(ref _lastBatchUniqueTerrainDecodeCount);
     internal int TotalTerrainDataDecodeCount => Volatile.Read(ref _totalTerrainDataDecodeCount);
+
+    internal int OpenStandaloneFileCount
+    {
+        get
+        {
+            lock (_bundleTableLock)
+            {
+                int count = 0;
+                for (var node = _lruList.First; node != null; node = node.Next)
+                {
+                    if (node.Value.IsStandaloneFileStreamAssets)
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+    }
 
     private bool NeedsLruTrim()
     {
@@ -1109,7 +1181,24 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)> requests,
         CancellationToken cancellationToken,
         int maxDegreeOfParallelism = 0,
-        Action<int, PreparedScene3DShaderMesh>? onMeshPrepared = null)
+        Action<int, PreparedScene3DShaderMesh>? onMeshPrepared = null) =>
+        PrepareSplitMeshesBatch(
+            snapshot,
+            requests,
+            cancellationToken,
+            maxDegreeOfParallelism,
+            onMeshPrepared,
+            onSharedGroupPrepared: null,
+            retainResultMap: true);
+
+    internal Dictionary<int, PreparedScene3DShaderMesh> PrepareSplitMeshesBatch(
+        Scene3DPreviewSnapshot snapshot,
+        IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)> requests,
+        CancellationToken cancellationToken,
+        int maxDegreeOfParallelism,
+        Action<int, PreparedScene3DShaderMesh>? onMeshPrepared,
+        Action<PreparedSharedScene3DShaderMeshGroup>? onSharedGroupPrepared,
+        bool retainResultMap = true)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(requests);
@@ -1117,6 +1206,8 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
         Volatile.Write(ref _lastBatchUniqueMeshDecodeCount, 0);
         Volatile.Write(ref _lastBatchPreparedSliceCount, 0);
+        Volatile.Write(ref _lastBatchSharedGroupCount, 0);
+        Volatile.Write(ref _lastBatchSharedSliceCount, 0);
         Volatile.Write(ref _lastBatchUniqueTerrainDecodeCount, 0);
 
         var resultMap = new Dictionary<int, PreparedScene3DShaderMesh>();
@@ -1167,10 +1258,12 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
             var metaByMesh = GetOrBuildSnapshotMeshMetadata(snapshot);
             var workGroups = BuildMeshBatchWorkGroups(uniqueRequests, metaByMesh);
-            var preparedSlots = new PreparedScene3DShaderMesh?[uniqueRequests.Count];
+            var preparedSlots = retainResultMap ? new PreparedScene3DShaderMesh?[uniqueRequests.Count] : null;
             int uniqueMeshDecodes = 0;
             int uniqueTerrainDecodes = 0;
             int preparedSlices = 0;
+            int sharedGroupCount = 0;
+            int sharedSliceCount = 0;
 
             int effectiveParallelism = maxDegreeOfParallelism > 0
                 ? maxDegreeOfParallelism
@@ -1179,7 +1272,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
             if (effectiveParallelism <= 1)
             {
-                using var workerCtx = new ThreadLocalMeshWorkerContext(_mainAssetsManager);
+                using var workerCtx = new ThreadLocalMeshWorkerContext();
                 for (int i = 0; i < workGroups.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1188,9 +1281,12 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                         workerCtx,
                         preparedSlots,
                         onMeshPrepared,
+                        onSharedGroupPrepared,
                         ref uniqueMeshDecodes,
                         ref uniqueTerrainDecodes,
                         ref preparedSlices,
+                        ref sharedGroupCount,
+                        ref sharedSliceCount,
                         cancellationToken);
                 }
             }
@@ -1205,7 +1301,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     0,
                     workGroups.Count,
                     parallelOptions,
-                    () => new ThreadLocalMeshWorkerContext(_mainAssetsManager),
+                    () => new ThreadLocalMeshWorkerContext(),
                     (groupIndex, _, workerCtx) =>
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -1214,9 +1310,12 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                             workerCtx,
                             preparedSlots,
                             onMeshPrepared,
+                            onSharedGroupPrepared,
                             ref uniqueMeshDecodes,
                             ref uniqueTerrainDecodes,
                             ref preparedSlices,
+                            ref sharedGroupCount,
+                            ref sharedSliceCount,
                             cancellationToken);
                         return workerCtx;
                     },
@@ -1226,14 +1325,19 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             Volatile.Write(ref _lastBatchUniqueMeshDecodeCount, uniqueMeshDecodes);
             Volatile.Write(ref _lastBatchUniqueTerrainDecodeCount, uniqueTerrainDecodes);
             Volatile.Write(ref _lastBatchPreparedSliceCount, preparedSlices);
+            Volatile.Write(ref _lastBatchSharedGroupCount, sharedGroupCount);
+            Volatile.Write(ref _lastBatchSharedSliceCount, sharedSliceCount);
 
-            resultMap.EnsureCapacity(preparedSlices);
-            for (int i = 0; i < uniqueRequests.Count; i++)
+            if (preparedSlots != null)
             {
-                var prepared = preparedSlots[i];
-                if (prepared != null)
+                resultMap.EnsureCapacity(preparedSlices);
+                for (int i = 0; i < uniqueRequests.Count; i++)
                 {
-                    resultMap[uniqueRequests[i].MeshIndex] = prepared;
+                    var prepared = preparedSlots[i];
+                    if (prepared != null)
+                    {
+                        resultMap[uniqueRequests[i].MeshIndex] = prepared;
+                    }
                 }
             }
 
@@ -1277,67 +1381,25 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         public List<MeshBatchSlice> Slices { get; } = new(2);
     }
 
+    /// <summary>
+    /// Holds only lightweight thread-local cloned <see cref="FileReader"/> handles (~64 KB per open file)
+    /// against shared read-only <see cref="SerializedFile"/> metadata headers owned by the session or main
+    /// <see cref="AssetsManager"/>. Never re-parses <see cref="SerializedFile"/> object tables per thread,
+    /// eliminating multi-thread LOH spikes on large standalone <c>.assets</c> files.
+    /// </summary>
     private sealed class ThreadLocalMeshWorkerContext : IDisposable
     {
-        private readonly AssetsManager _mainAssetsManager;
-        private readonly Dictionary<string, LinkedListNode<(string Path, Scene3DEphemeralBundleScope Scope)>> _scopesByPath = new(StringComparer.OrdinalIgnoreCase);
-        private readonly LinkedList<(string Path, Scene3DEphemeralBundleScope Scope)> _scopeLru = new();
-        private readonly Dictionary<SerializedFile, FileReader> _mainClonedReaders = new(ReferenceEqualityComparer.Instance);
-        private readonly HashSet<string> _failedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<SerializedFile, FileReader> _clonedReaders = new(ReferenceEqualityComparer.Instance);
 
-        public ThreadLocalMeshWorkerContext(AssetsManager mainAssetsManager)
-        {
-            _mainAssetsManager = mainAssetsManager;
-        }
-
-        public Scene3DEphemeralBundleScope? GetOrOpenScope(string fullDiskPath)
-        {
-            if (string.IsNullOrWhiteSpace(fullDiskPath) || _failedDiskPaths.Contains(fullDiskPath))
-            {
-                return null;
-            }
-
-            if (_scopesByPath.TryGetValue(fullDiskPath, out var existingNode))
-            {
-                if (!ReferenceEquals(_scopeLru.First, existingNode))
-                {
-                    _scopeLru.Remove(existingNode);
-                    _scopeLru.AddFirst(existingNode);
-                }
-                return existingNode.Value.Scope;
-            }
-
-            var scope = Scene3DEphemeralBundleReader.Open(
-                fullDiskPath,
-                projectRoot: _mainAssetsManager.ProjectRoot,
-                specifyUnityVersion: _mainAssetsManager.SpecifyUnityVersion,
-                externalTypeTreeStore: _mainAssetsManager.TypeTreeStore,
-                serializedFilesOnly: false,
-                lazyBlockDecompression: true);
-            if (scope == null)
-            {
-                _failedDiskPaths.Add(fullDiskPath);
-                return null;
-            }
-
-            while (_scopesByPath.Count >= MaxWorkerScopesPerThread && _scopeLru.Last != null)
-            {
-                var victim = _scopeLru.Last;
-                _scopeLru.RemoveLast();
-                _scopesByPath.Remove(victim.Value.Path);
-                victim.Value.Scope.Dispose();
-            }
-
-            var node = _scopeLru.AddFirst((fullDiskPath, scope));
-            _scopesByPath[fullDiskPath] = node;
-            return scope;
-        }
-
-        public T? TryMaterializeFromMainFile<T>(SerializedFile sf, long pathId, out bool decodedFromStream)
+        public T? TryMaterializeFromSharedFile<T>(
+            SerializedFile sf,
+            long pathId,
+            bool allowCachedObject,
+            out bool decodedFromStream)
             where T : AssetStudio.Object
         {
             decodedFromStream = false;
-            if (sf.TryGetObject(pathId, out var existing))
+            if (allowCachedObject && sf.TryGetObject(pathId, out var existing))
             {
                 return existing as T;
             }
@@ -1350,10 +1412,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
             try
             {
-                if (!_mainClonedReaders.TryGetValue(sf, out var localReader))
+                if (!_clonedReaders.TryGetValue(sf, out var localReader))
                 {
                     localReader = reader.Clone();
-                    _mainClonedReaders[sf] = localReader;
+                    _clonedReaders[sf] = localReader;
                 }
                 var objectReader = new ObjectReader(localReader, sf, info);
                 var created = AssetsManager.CreateObjectFromReader(objectReader) as T;
@@ -1371,20 +1433,67 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
         public void Dispose()
         {
-            for (var node = _scopeLru.First; node != null; node = node.Next)
-            {
-                try { node.Value.Scope.Dispose(); } catch { }
-            }
-            _scopeLru.Clear();
-            _scopesByPath.Clear();
-
-            foreach (var reader in _mainClonedReaders.Values)
+            foreach (var reader in _clonedReaders.Values)
             {
                 try { reader.Dispose(); } catch { }
             }
-            _mainClonedReaders.Clear();
-            _failedDiskPaths.Clear();
+            _clonedReaders.Clear();
         }
+    }
+
+    private static SerializedFile? FindSerializedFileInEntry(
+        CachedBundleEntry entry,
+        long pathId,
+        string? primaryFileName,
+        string? secondaryFileName = null,
+        string? tertiaryFileName = null)
+    {
+        var files = entry.SerializedFiles;
+        if (files.Count == 0)
+        {
+            return null;
+        }
+
+        SerializedFile? MatchByName(string? targetName)
+        {
+            if (string.IsNullOrWhiteSpace(targetName))
+            {
+                return null;
+            }
+            string targetLeaf = ExtractLeafFileName(targetName);
+            for (int i = 0; i < files.Count; i++)
+            {
+                var sf = files[i];
+                if (sf?.ObjectInfoDic == null || !sf.ObjectInfoDic.ContainsKey(pathId))
+                {
+                    continue;
+                }
+                if (string.Equals(sf.fileName, targetName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ExtractLeafFileName(sf.fileName), targetLeaf, StringComparison.OrdinalIgnoreCase))
+                {
+                    return sf;
+                }
+            }
+            return null;
+        }
+
+        var matched = MatchByName(primaryFileName)
+            ?? MatchByName(secondaryFileName)
+            ?? MatchByName(tertiaryFileName);
+        if (matched != null)
+        {
+            return matched;
+        }
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            var sf = files[i];
+            if (sf?.ObjectInfoDic != null && sf.ObjectInfoDic.ContainsKey(pathId))
+            {
+                return sf;
+            }
+        }
+        return null;
     }
 
     private List<MeshBatchWorkGroup> BuildMeshBatchWorkGroups(
@@ -1560,11 +1669,14 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private void ExecuteMeshBatchWorkGroup(
         MeshBatchWorkGroup group,
         ThreadLocalMeshWorkerContext workerCtx,
-        PreparedScene3DShaderMesh?[] preparedSlots,
+        PreparedScene3DShaderMesh?[]? preparedSlots,
         Action<int, PreparedScene3DShaderMesh>? onMeshPrepared,
+        Action<PreparedSharedScene3DShaderMeshGroup>? onSharedGroupPrepared,
         ref int uniqueMeshDecodes,
         ref int uniqueTerrainDecodes,
         ref int preparedSlices,
+        ref int sharedGroupCount,
+        ref int sharedSliceCount,
         CancellationToken cancellationToken)
     {
         switch (group.Kind)
@@ -1581,7 +1693,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     var fallback = TryBuildSplitMeshFromFallbackPayload(slice.FallbackPayload ?? slice.Unique.PreparedGeometry);
                     if (fallback != null)
                     {
-                        preparedSlots[slice.SlotIndex] = fallback;
+                        if (preparedSlots != null) preparedSlots[slice.SlotIndex] = fallback;
                         Interlocked.Increment(ref preparedSlices);
                         onMeshPrepared?.Invoke(slice.MeshIndex, fallback);
                     }
@@ -1592,24 +1704,31 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 if (group.DirectSourceMesh != null)
                 {
                     group.DirectSourceMesh.EnsureProcessed();
-                    for (int i = 0; i < group.Slices.Count; i++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var slice = group.Slices[i];
-                        PreparedScene3DShaderMesh? built = TryBuildDirectSplitFromMesh(group.DirectSourceMesh, slice.Unique.FirstSubMesh, slice.Unique.SubMeshCount)
-                            ?? TryBuildSplitMeshFromFallbackPayload(slice.FallbackPayload ?? slice.Unique.PreparedGeometry);
-                        if (built != null)
-                        {
-                            preparedSlots[slice.SlotIndex] = built;
-                            Interlocked.Increment(ref preparedSlices);
-                            onMeshPrepared?.Invoke(slice.MeshIndex, built);
-                        }
-                    }
+                    EmitSlicesFromProcessedMesh(
+                        group.DirectSourceMesh,
+                        group.Slices,
+                        preparedSlots,
+                        onMeshPrepared,
+                        onSharedGroupPrepared,
+                        ref preparedSlices,
+                        ref sharedGroupCount,
+                        ref sharedSliceCount,
+                        cancellationToken);
                 }
                 return;
 
             case MeshWorkGroupKind.DiskOrMainMesh:
-                ExecuteDiskOrMainMeshGroup(group, workerCtx, preparedSlots, onMeshPrepared, ref uniqueMeshDecodes, ref preparedSlices, cancellationToken);
+                ExecuteDiskOrMainMeshGroup(
+                    group,
+                    workerCtx,
+                    preparedSlots,
+                    onMeshPrepared,
+                    onSharedGroupPrepared,
+                    ref uniqueMeshDecodes,
+                    ref preparedSlices,
+                    ref sharedGroupCount,
+                    ref sharedSliceCount,
+                    cancellationToken);
                 return;
         }
     }
@@ -1617,7 +1736,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private void ExecuteTerrainPatchGroup(
         MeshBatchWorkGroup group,
         ThreadLocalMeshWorkerContext workerCtx,
-        PreparedScene3DShaderMesh?[] preparedSlots,
+        PreparedScene3DShaderMesh?[]? preparedSlots,
         Action<int, PreparedScene3DShaderMesh>? onMeshPrepared,
         ref int uniqueTerrainDecodes,
         ref int preparedSlices,
@@ -1646,15 +1765,19 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             {
                 if (!string.IsNullOrEmpty(group.FullDiskPath))
                 {
-                    var scope = workerCtx.GetOrOpenScope(group.FullDiskPath);
-                    terrainData = scope?.MaterializeObject<TerrainData>(group.EffectiveFileName, group.PathId, cacheInSerializedFile: false);
+                    var entry = EnsureDiskFileLoadedInSession(group.FullDiskPath, cancellationToken);
+                    var sessionSf = entry != null ? FindSerializedFileInEntry(entry, group.PathId, group.EffectiveFileName) : null;
+                    if (sessionSf != null)
+                    {
+                        terrainData = workerCtx.TryMaterializeFromSharedFile<TerrainData>(sessionSf, group.PathId, allowCachedObject: false, out _);
+                    }
                 }
                 if (terrainData == null)
                 {
                     var sf = FindSerializedFileReadOnly(_mainAssetsManager, group.EffectiveFileName, group.PathId, ClassIDType.TerrainData, group.IndexedOriginalPath);
                     if (sf != null)
                     {
-                        terrainData = workerCtx.TryMaterializeFromMainFile<TerrainData>(sf, group.PathId, out _);
+                        terrainData = workerCtx.TryMaterializeFromSharedFile<TerrainData>(sf, group.PathId, allowCachedObject: true, out _);
                     }
                 }
                 if (terrainData == null)
@@ -1681,7 +1804,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             var built = TryBuildSplitMeshFromFallbackPayload(payload, hasFullVertexData: true);
             if (built != null)
             {
-                preparedSlots[slice.SlotIndex] = built;
+                if (preparedSlots != null) preparedSlots[slice.SlotIndex] = built;
                 Interlocked.Increment(ref preparedSlices);
                 onMeshPrepared?.Invoke(slice.MeshIndex, built);
             }
@@ -1691,60 +1814,24 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private void ExecuteDiskOrMainMeshGroup(
         MeshBatchWorkGroup group,
         ThreadLocalMeshWorkerContext workerCtx,
-        PreparedScene3DShaderMesh?[] preparedSlots,
+        PreparedScene3DShaderMesh?[]? preparedSlots,
         Action<int, PreparedScene3DShaderMesh>? onMeshPrepared,
+        Action<PreparedSharedScene3DShaderMeshGroup>? onSharedGroupPrepared,
         ref int uniqueMeshDecodes,
         ref int preparedSlices,
+        ref int sharedGroupCount,
+        ref int sharedSliceCount,
         CancellationToken cancellationToken)
     {
         Mesh? resolvedMesh = null;
-        bool loadedFromDiskScope = false;
+        bool loadedFromSessionEntry = false;
 
-        // 1. Prefer an already-materialized Mesh in main AssetsManager (0 disk I/O), or disk thread-local scope
-        //    so parallel workers never contend on a shared UnityFsBlockStream SyncRoot.
+        // 1. Prefer an already-materialized Mesh in main AssetsManager (0 disk I/O), or materialize from an
+        //    already-open main SerializedFile header via a lightweight thread-local cloned FileReader (~64 KB).
+        SerializedFile? mainSf = null;
         if (!string.IsNullOrEmpty(group.EffectiveFileName))
         {
-            var mainSf = FindSerializedFileReadOnly(_mainAssetsManager, group.EffectiveFileName, group.PathId, ClassIDType.Mesh, group.IndexedOriginalPath);
-            if (mainSf != null && mainSf.TryGetObject(group.PathId, out var existingObj) && existingObj is Mesh existingMainMesh)
-            {
-                resolvedMesh = existingMainMesh;
-            }
-        }
-
-        if (resolvedMesh == null && !string.IsNullOrEmpty(group.FullDiskPath))
-        {
-            var scope = workerCtx.GetOrOpenScope(group.FullDiskPath);
-            if (scope != null)
-            {
-                resolvedMesh = scope.MaterializeObject<Mesh>(group.EffectiveFileName, group.PathId, cacheInSerializedFile: false);
-                if (resolvedMesh == null
-                    && group.IndexedOriginalPath == null
-                    && !string.IsNullOrWhiteSpace(group.RawFileName)
-                    && !string.Equals(group.RawFileName, group.EffectiveFileName, StringComparison.OrdinalIgnoreCase))
-                {
-                    resolvedMesh = scope.MaterializeObject<Mesh>(group.RawFileName, group.PathId, cacheInSerializedFile: false);
-                }
-                if (resolvedMesh == null
-                    && group.IndexedOriginalPath == null
-                    && !string.IsNullOrWhiteSpace(group.FallbackSceneFileName)
-                    && !string.Equals(group.FallbackSceneFileName, group.EffectiveFileName, StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(group.FallbackSceneFileName, group.RawFileName, StringComparison.OrdinalIgnoreCase))
-                {
-                    resolvedMesh = scope.MaterializeObject<Mesh>(group.FallbackSceneFileName, group.PathId, cacheInSerializedFile: false);
-                }
-
-                if (resolvedMesh != null)
-                {
-                    loadedFromDiskScope = true;
-                    Interlocked.Increment(ref uniqueMeshDecodes);
-                }
-            }
-        }
-
-        // 2. Pure in-memory main AssetsManager fallback (using thread-local cloned reader, 1 decode for all slices).
-        if (resolvedMesh == null && !string.IsNullOrEmpty(group.EffectiveFileName))
-        {
-            var mainSf = FindSerializedFileReadOnly(_mainAssetsManager, group.EffectiveFileName, group.PathId, ClassIDType.Mesh, group.IndexedOriginalPath);
+            mainSf = FindSerializedFileReadOnly(_mainAssetsManager, group.EffectiveFileName, group.PathId, ClassIDType.Mesh, group.IndexedOriginalPath);
             if (mainSf == null
                 && group.IndexedOriginalPath == null
                 && !string.IsNullOrWhiteSpace(group.RawFileName)
@@ -1752,13 +1839,53 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             {
                 mainSf = FindSerializedFileReadOnly(_mainAssetsManager, group.RawFileName, group.PathId, ClassIDType.Mesh);
             }
-            if (mainSf != null)
+            if (mainSf != null && mainSf.TryGetObject(group.PathId, out var existingObj) && existingObj is Mesh existingMainMesh)
             {
-                resolvedMesh = workerCtx.TryMaterializeFromMainFile<Mesh>(mainSf, group.PathId, out bool decodedFromStream);
-                if (resolvedMesh != null && decodedFromStream)
+                resolvedMesh = existingMainMesh;
+            }
+        }
+
+        // 2. Share ONE session-cached SerializedFile metadata header across all worker threads
+        //    and give each worker ONLY a lightweight cloned FileReader (~64 KB) to read object bytes directly.
+        if (resolvedMesh == null && !string.IsNullOrEmpty(group.FullDiskPath))
+        {
+            var entry = EnsureDiskFileLoadedInSession(group.FullDiskPath, cancellationToken);
+            if (entry != null)
+            {
+                string? secondary = group.IndexedOriginalPath == null
+                    && !string.IsNullOrWhiteSpace(group.RawFileName)
+                    && !string.Equals(group.RawFileName, group.EffectiveFileName, StringComparison.OrdinalIgnoreCase)
+                    ? group.RawFileName
+                    : null;
+                string? tertiary = group.IndexedOriginalPath == null
+                    && !string.IsNullOrWhiteSpace(group.FallbackSceneFileName)
+                    && !string.Equals(group.FallbackSceneFileName, group.EffectiveFileName, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(group.FallbackSceneFileName, group.RawFileName, StringComparison.OrdinalIgnoreCase)
+                    ? group.FallbackSceneFileName
+                    : null;
+                var sessionSf = FindSerializedFileInEntry(entry, group.PathId, group.EffectiveFileName, secondary, tertiary);
+                if (sessionSf != null)
                 {
-                    Interlocked.Increment(ref uniqueMeshDecodes);
+                    resolvedMesh = workerCtx.TryMaterializeFromSharedFile<Mesh>(sessionSf, group.PathId, allowCachedObject: false, out bool decodedFromSession);
+                    if (resolvedMesh != null)
+                    {
+                        loadedFromSessionEntry = true;
+                        if (decodedFromSession)
+                        {
+                            Interlocked.Increment(ref uniqueMeshDecodes);
+                        }
+                    }
                 }
+            }
+        }
+
+        // 3. Pure in-memory main AssetsManager fallback (using thread-local cloned reader, 1 decode for all slices).
+        if (resolvedMesh == null && mainSf != null)
+        {
+            resolvedMesh = workerCtx.TryMaterializeFromSharedFile<Mesh>(mainSf, group.PathId, allowCachedObject: true, out bool decodedFromStream);
+            if (resolvedMesh != null && decodedFromStream)
+            {
+                Interlocked.Increment(ref uniqueMeshDecodes);
             }
         }
 
@@ -1777,44 +1904,1081 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             }
         }
 
-        // If an in-memory main Mesh lacked .resS stream data, retry ONCE via the thread-local disk scope.
-        if (!processed && !loadedFromDiskScope && !string.IsNullOrEmpty(group.FullDiskPath))
+        // If an in-memory main Mesh lacked .resS stream data, retry ONCE via the shared session file entry.
+        if (!processed && !loadedFromSessionEntry && !string.IsNullOrEmpty(group.FullDiskPath))
         {
-            var scope = workerCtx.GetOrOpenScope(group.FullDiskPath);
-            var diskMesh = scope?.MaterializeObject<Mesh>(group.EffectiveFileName, group.PathId, cacheInSerializedFile: false);
-            if (diskMesh != null)
+            var entry = EnsureDiskFileLoadedInSession(group.FullDiskPath, cancellationToken);
+            var sessionSf = entry != null ? FindSerializedFileInEntry(entry, group.PathId, group.EffectiveFileName, group.RawFileName, group.FallbackSceneFileName) : null;
+            if (sessionSf != null)
             {
-                loadedFromDiskScope = true;
-                Interlocked.Increment(ref uniqueMeshDecodes);
-                try
+                var diskMesh = workerCtx.TryMaterializeFromSharedFile<Mesh>(sessionSf, group.PathId, allowCachedObject: false, out bool decodedRetry);
+                if (diskMesh != null)
                 {
-                    diskMesh.EnsureProcessed();
-                    resolvedMesh = diskMesh;
-                    processed = true;
-                }
-                catch (Exception ex) when (ex is InvalidDataException or IOException or ObjectDisposedException)
-                {
-                    processed = false;
+                    loadedFromSessionEntry = true;
+                    if (decodedRetry)
+                    {
+                        Interlocked.Increment(ref uniqueMeshDecodes);
+                    }
+                    try
+                    {
+                        diskMesh.EnsureProcessed();
+                        resolvedMesh = diskMesh;
+                        processed = true;
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or IOException or ObjectDisposedException)
+                    {
+                        processed = false;
+                    }
                 }
             }
+        }
+
+        if (processed && resolvedMesh != null)
+        {
+            EmitSlicesFromProcessedMesh(
+                resolvedMesh,
+                group.Slices,
+                preparedSlots,
+                onMeshPrepared,
+                onSharedGroupPrepared,
+                ref preparedSlices,
+                ref sharedGroupCount,
+                ref sharedSliceCount,
+                cancellationToken);
+            return;
         }
 
         for (int i = 0; i < group.Slices.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var slice = group.Slices[i];
-            PreparedScene3DShaderMesh? prepared = null;
-            if (processed && resolvedMesh != null)
+            var fallback = TryBuildSplitMeshFromFallbackPayload(slice.FallbackPayload ?? slice.Unique.PreparedGeometry);
+            if (fallback != null)
             {
-                prepared = TryBuildDirectSplitFromMesh(resolvedMesh, slice.Unique.FirstSubMesh, slice.Unique.SubMeshCount);
+                if (preparedSlots != null) preparedSlots[slice.SlotIndex] = fallback;
+                Interlocked.Increment(ref preparedSlices);
+                onMeshPrepared?.Invoke(slice.MeshIndex, fallback);
             }
-            prepared ??= TryBuildSplitMeshFromFallbackPayload(slice.FallbackPayload ?? slice.Unique.PreparedGeometry);
+        }
+    }
+
+    private static void EmitSlicesFromProcessedMesh(
+        Mesh mesh,
+        List<MeshBatchSlice> slices,
+        PreparedScene3DShaderMesh?[]? preparedSlots,
+        Action<int, PreparedScene3DShaderMesh>? onMeshPrepared,
+        Action<PreparedSharedScene3DShaderMeshGroup>? onSharedGroupPrepared,
+        ref int preparedSlices,
+        ref int sharedGroupCount,
+        ref int sharedSliceCount,
+        CancellationToken cancellationToken)
+    {
+        if (onSharedGroupPrepared != null && slices.Count > 1 && preparedSlots == null)
+        {
+            var handled = new bool[slices.Count];
+            var sharedGroups = TryBuildSharedSplitGroupsFromMesh(mesh, slices, handled, cancellationToken);
+            if (sharedGroups is { Count: > 0 })
+            {
+                for (int g = 0; g < sharedGroups.Count; g++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var grp = sharedGroups[g];
+                    Interlocked.Increment(ref sharedGroupCount);
+                    Interlocked.Add(ref sharedSliceCount, grp.Slices.Length);
+                    Interlocked.Add(ref preparedSlices, grp.Slices.Length);
+                    onSharedGroupPrepared(grp);
+                }
+
+                for (int i = 0; i < slices.Count; i++)
+                {
+                    if (handled[i])
+                    {
+                        continue;
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var slice = slices[i];
+                    var single = TryBuildDirectSplitFromMesh(mesh, slice.Unique.FirstSubMesh, slice.Unique.SubMeshCount)
+                        ?? TryBuildSplitMeshFromFallbackPayload(slice.FallbackPayload ?? slice.Unique.PreparedGeometry);
+                    if (single != null)
+                    {
+                        Interlocked.Increment(ref preparedSlices);
+                        onMeshPrepared?.Invoke(slice.MeshIndex, single);
+                    }
+                }
+                return;
+            }
+        }
+
+        for (int i = 0; i < slices.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var slice = slices[i];
+            var prepared = TryBuildDirectSplitFromMesh(mesh, slice.Unique.FirstSubMesh, slice.Unique.SubMeshCount)
+                ?? TryBuildSplitMeshFromFallbackPayload(slice.FallbackPayload ?? slice.Unique.PreparedGeometry);
             if (prepared != null)
             {
-                preparedSlots[slice.SlotIndex] = prepared;
+                if (preparedSlots != null) preparedSlots[slice.SlotIndex] = prepared;
                 Interlocked.Increment(ref preparedSlices);
                 onMeshPrepared?.Invoke(slice.MeshIndex, prepared);
             }
+        }
+    }
+
+    private static List<PreparedSharedScene3DShaderMeshGroup>? TryBuildSharedSplitGroupsFromMesh(
+        Mesh mesh,
+        List<MeshBatchSlice> slices,
+        bool[] handledSlices,
+        CancellationToken cancellationToken)
+    {
+        if (mesh.m_VertexCount <= 0 || mesh.m_Vertices == null || mesh.m_Indices == null || mesh.m_Indices.Count < 3)
+        {
+            return null;
+        }
+
+        var sourceVertices = mesh.m_Vertices;
+        int posStride = sourceVertices.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        int vCount = Math.Min(mesh.m_VertexCount, sourceVertices.Length / posStride);
+        if (vCount <= 0)
+        {
+            return null;
+        }
+
+        var sourceNormals = mesh.m_Normals;
+        int normStride = sourceNormals != null && sourceNormals.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        bool hasNormals = sourceNormals != null && sourceNormals.Length >= vCount * normStride;
+
+        int meshVertexCount = mesh.m_VertexCount;
+        var tangents = mesh.m_Tangents;
+        bool hasTangents = tangents != null && meshVertexCount > 0 && tangents.Length >= meshVertexCount * 4;
+        var colors = mesh.m_Colors;
+        bool hasColors = colors != null && meshVertexCount > 0 && colors.Length >= meshVertexCount * 4;
+        var skin = mesh.m_Skin;
+        bool hasSkin = skin is { Length: > 0 };
+
+        var channels = new (float[]? Values, int Stride)[8];
+        if (meshVertexCount > 0)
+        {
+            for (int ch = 0; ch < channels.Length; ch++)
+            {
+                var values = mesh.GetUV(ch);
+                if (values == null || values.Length == 0 || values.Length % meshVertexCount != 0)
+                {
+                    continue;
+                }
+                int stride = values.Length / meshVertexCount;
+                if (stride is < 1 or > 4)
+                {
+                    continue;
+                }
+                channels[ch] = (values, stride);
+            }
+        }
+
+        bool anyExtendedCandidate = hasColors || hasSkin
+            || (channels[0].Values != null && channels[0].Stride > 2)
+            || (channels[1].Values != null && channels[1].Stride > 2);
+        if (!anyExtendedCandidate)
+        {
+            for (int ch = 2; ch < 8; ch++)
+            {
+                if (channels[ch].Values != null)
+                {
+                    anyExtendedCandidate = true;
+                    break;
+                }
+            }
+        }
+
+        int uvStride = mesh.Uv0Stride;
+        bool hasAnyInvalidUv0 = false;
+        if (uvStride != 0)
+        {
+            for (int v = 0; v < vCount; v++)
+            {
+                if (!mesh.HasFiniteUv0(v, uvStride))
+                {
+                    hasAnyInvalidUv0 = true;
+                    break;
+                }
+            }
+        }
+
+        var compactIndices = new List<(int SliceOrdinal, uint[] RawIndices)>(slices.Count);
+        var extendedIndices = new List<(int SliceOrdinal, uint[] RawIndices)>();
+
+        for (int i = 0; i < slices.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var slice = slices[i];
+            int firstSub = slice.Unique.FirstSubMesh;
+            int subCount = slice.Unique.SubMeshCount;
+            bool filterUv = subCount > 0 && mesh.m_SubMeshes is { Length: > 1 }
+                ? uvStride != 0
+                : hasAnyInvalidUv0;
+
+            var rawIndices = ExtractMeshSubMeshIndicesForSharedGroup(mesh, firstSub, subCount, vCount, filterUv, uvStride);
+            if (rawIndices.Length < 3)
+            {
+                continue;
+            }
+
+            bool sliceExtended = anyExtendedCandidate && CheckSliceRequiresExtendedStream(
+                rawIndices,
+                meshVertexCount,
+                channels,
+                colors,
+                hasColors,
+                skin,
+                hasSkin);
+            if (sliceExtended)
+            {
+                extendedIndices.Add((i, rawIndices));
+            }
+            else
+            {
+                compactIndices.Add((i, rawIndices));
+            }
+        }
+
+        List<PreparedSharedScene3DShaderMeshGroup>? results = null;
+
+        void TryPackPartition(List<(int SliceOrdinal, uint[] RawIndices)> partition, bool isExtended)
+        {
+            if (partition.Count < 2)
+            {
+                return;
+            }
+
+            var built = BuildSharedPartitionFromMesh(
+                mesh,
+                slices,
+                partition,
+                isExtended,
+                sourceVertices,
+                posStride,
+                sourceNormals,
+                normStride,
+                hasNormals,
+                meshVertexCount,
+                tangents,
+                hasTangents,
+                colors,
+                hasColors,
+                skin,
+                hasSkin,
+                channels,
+                uvStride,
+                cancellationToken);
+            if (built == null)
+            {
+                return;
+            }
+
+            results ??= new List<PreparedSharedScene3DShaderMeshGroup>(2);
+            results.Add(built);
+            for (int p = 0; p < partition.Count; p++)
+            {
+                handledSlices[partition[p].SliceOrdinal] = true;
+            }
+        }
+
+        TryPackPartition(compactIndices, isExtended: false);
+        TryPackPartition(extendedIndices, isExtended: true);
+        return results;
+    }
+
+    private static PreparedSharedScene3DShaderMeshGroup? BuildSharedPartitionFromMesh(
+        Mesh mesh,
+        List<MeshBatchSlice> allSlices,
+        List<(int SliceOrdinal, uint[] RawIndices)> partition,
+        bool isExtended,
+        float[] sourceVertices,
+        int posStride,
+        float[]? sourceNormals,
+        int normStride,
+        bool hasNormals,
+        int meshVertexCount,
+        float[]? tangents,
+        bool hasTangents,
+        float[]? colors,
+        bool hasColors,
+        BoneWeights4[]? skin,
+        bool hasSkin,
+        (float[]? Values, int Stride)[] channels,
+        int uvStride,
+        CancellationToken cancellationToken)
+    {
+        int minSrc = int.MaxValue;
+        int maxSrc = int.MinValue;
+        int totalIndices = 0;
+        for (int p = 0; p < partition.Count; p++)
+        {
+            var raw = partition[p].RawIndices;
+            totalIndices += raw.Length;
+            for (int k = 0; k < raw.Length; k++)
+            {
+                int v = (int)raw[k];
+                if (v < minSrc) minSrc = v;
+                if (v > maxSrc) maxSrc = v;
+            }
+        }
+        if (totalIndices < 3 || minSrc > maxSrc)
+        {
+            return null;
+        }
+
+        int rangeLen = maxSrc - minSrc + 1;
+        var remap = new int[rangeLen];
+        var ownerSlicePlusOne = new int[rangeLen];
+        int packedVertexCount = 0;
+        bool hasSharedVertices = false;
+
+        for (int p = 0; p < partition.Count; p++)
+        {
+            int sliceTag = p + 1;
+            var raw = partition[p].RawIndices;
+            for (int k = 0; k < raw.Length; k++)
+            {
+                int slot = (int)raw[k] - minSrc;
+                if (remap[slot] == 0)
+                {
+                    remap[slot] = ++packedVertexCount;
+                    ownerSlicePlusOne[slot] = sliceTag;
+                }
+                else if (ownerSlicePlusOne[slot] != sliceTag)
+                {
+                    hasSharedVertices = true;
+                }
+            }
+        }
+        if (packedVertexCount <= 0)
+        {
+            return null;
+        }
+
+        var sourceVertexIndices = new int[packedVertexCount];
+        var combinedIndices = new uint[totalIndices];
+        var sliceStarts = new int[partition.Count];
+        var sliceCounts = new int[partition.Count];
+        int cursor = 0;
+        for (int p = 0; p < partition.Count; p++)
+        {
+            var raw = partition[p].RawIndices;
+            sliceStarts[p] = cursor;
+            sliceCounts[p] = raw.Length;
+            for (int k = 0; k < raw.Length; k++)
+            {
+                int srcV = (int)raw[k];
+                int packed = remap[srcV - minSrc] - 1;
+                sourceVertexIndices[packed] = srcV;
+                combinedIndices[cursor + k] = (uint)packed;
+            }
+            cursor += raw.Length;
+        }
+
+        var stream0 = new ShaderPreviewRenderer.PositionUv0Vertex[packedVertexCount];
+        var stream1 = new ShaderPreviewRenderer.ShadingVertex[packedVertexCount];
+        var stream2 = isExtended ? new ShaderPreviewRenderer.ExtendedVertex[packedVertexCount] : null;
+        var validAuthoredTangents = hasTangents ? new bool[packedVertexCount] : null;
+        var sliceValidNormals = new int[partition.Count];
+        var sliceMissingTangent = new bool[partition.Count];
+        bool anyMissingTangentGlobal = !hasTangents;
+
+        var (uv0Values, uv0ChStride) = channels[0];
+        var (uv1Values, uv1ChStride) = channels[1];
+
+        for (int v = 0; v < packedVertexCount; v++)
+        {
+            if ((v & 4095) == 0) cancellationToken.ThrowIfCancellationRequested();
+            int srcV = sourceVertexIndices[v];
+            bool validSource = (uint)srcV < (uint)meshVertexCount;
+            int ownerP = ownerSlicePlusOne[srcV - minSrc] - 1;
+
+            int po = srcV * posStride;
+            float vx = sourceVertices[po + 0];
+            float vy = sourceVertices[po + 1];
+            float vz = sourceVertices[po + 2];
+            float rhX = float.IsFinite(vx) ? -vx : 0f;
+            float rhY = float.IsFinite(vy) ? vy : 0f;
+            float rhZ = float.IsFinite(vz) ? vz : 0f;
+            var pos = new NumericsVector3(-rhX, rhY, rhZ);
+
+            float rhNx = 0f, rhNy = 1f, rhNz = 0f;
+            if (hasNormals)
+            {
+                int no = srcV * normStride;
+                float nx = sourceNormals![no + 0];
+                float ny = sourceNormals[no + 1];
+                float nz = sourceNormals[no + 2];
+                if (float.IsFinite(nx) && float.IsFinite(ny) && float.IsFinite(nz))
+                {
+                    float lenSq = nx * nx + ny * ny + nz * nz;
+                    if (lenSq > 1e-8f)
+                    {
+                        float invLen = 1f / MathF.Sqrt(lenSq);
+                        rhNx = -nx * invLen;
+                        rhNy = ny * invLen;
+                        rhNz = nz * invLen;
+                        if ((uint)ownerP < (uint)sliceValidNormals.Length)
+                        {
+                            sliceValidNormals[ownerP]++;
+                        }
+                    }
+                }
+            }
+            var normal = new NumericsVector3(-rhNx, rhNy, rhNz);
+
+            var tangent = new NumericsVector4(1f, 0f, 0f, 1f);
+            if (hasTangents && validSource)
+            {
+                int to = srcV * 4;
+                float tx = tangents![to], ty = tangents[to + 1], tz = tangents[to + 2], tw = tangents[to + 3];
+                if (float.IsFinite(tx) && float.IsFinite(ty) && float.IsFinite(tz) && float.IsFinite(tw)
+                    && (tx * tx + ty * ty + tz * tz) > 1e-8f)
+                {
+                    tangent = new NumericsVector4(tx, ty, tz, tw == 0f ? 1f : tw);
+                    validAuthoredTangents![v] = true;
+                }
+                else
+                {
+                    anyMissingTangentGlobal = true;
+                    if ((uint)ownerP < (uint)sliceMissingTangent.Length)
+                    {
+                        sliceMissingTangent[ownerP] = true;
+                    }
+                }
+            }
+            else if ((uint)ownerP < (uint)sliceMissingTangent.Length)
+            {
+                sliceMissingTangent[ownerP] = true;
+            }
+
+            var color = NumericsVector4.One;
+            if (hasColors && validSource)
+            {
+                int co = srcV * 4;
+                float cr = colors![co], cg = colors[co + 1], cb = colors[co + 2], ca = colors[co + 3];
+                if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
+                {
+                    color = new NumericsVector4(cr, cg, cb, ca);
+                }
+            }
+
+            NumericsVector4 uv0 = default;
+            if (uv0Values != null && validSource)
+            {
+                uv0 = ReadSharedUvChannelVector4(uv0Values, uv0ChStride, srcV);
+            }
+            else if (uvStride != 0 && mesh.HasFiniteUv0(srcV, uvStride))
+            {
+                int uo = srcV * uvStride;
+                uv0 = new NumericsVector4(mesh.m_UV0![uo + 0], mesh.m_UV0[uo + 1], 0f, 0f);
+            }
+
+            NumericsVector4 uv1 = uv1Values != null && validSource
+                ? ReadSharedUvChannelVector4(uv1Values, uv1ChStride, srcV)
+                : default;
+
+            stream0[v] = new ShaderPreviewRenderer.PositionUv0Vertex(pos, new NumericsVector2(uv0.X, uv0.Y));
+            stream1[v] = new ShaderPreviewRenderer.ShadingVertex(normal, tangent, ShaderPreviewRenderer.PackColorRgba8(color), new NumericsVector2(uv1.X, uv1.Y));
+
+            if (stream2 != null)
+            {
+                NumericsVector4 uv2 = channels[2].Values != null && validSource ? ReadSharedUvChannelVector4(channels[2].Values!, channels[2].Stride, srcV) : default;
+                NumericsVector4 uv3 = channels[3].Values != null && validSource ? ReadSharedUvChannelVector4(channels[3].Values!, channels[3].Stride, srcV) : default;
+                NumericsVector4 uv4 = channels[4].Values != null && validSource ? ReadSharedUvChannelVector4(channels[4].Values!, channels[4].Stride, srcV) : default;
+                NumericsVector4 uv5 = channels[5].Values != null && validSource ? ReadSharedUvChannelVector4(channels[5].Values!, channels[5].Stride, srcV) : default;
+                NumericsVector4 uv6 = channels[6].Values != null && validSource ? ReadSharedUvChannelVector4(channels[6].Values!, channels[6].Stride, srcV) : default;
+                NumericsVector4 uv7 = channels[7].Values != null && validSource ? ReadSharedUvChannelVector4(channels[7].Values!, channels[7].Stride, srcV) : default;
+
+                ReadSharedSkinAttributes(skin, hasSkin, validSource, srcV, out var weights, out var indicesAsUint, out var indicesAsFloat);
+                ShaderPreviewRenderer.UInt4 boneIndices = indicesAsUint != default
+                    ? new ShaderPreviewRenderer.UInt4(
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.X),
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.Y),
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.Z),
+                        BitConverter.SingleToUInt32Bits(indicesAsUint.W))
+                    : indicesAsFloat != default
+                        ? new ShaderPreviewRenderer.UInt4(
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.X)),
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Y)),
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.Z)),
+                            (uint)Math.Max(0, (int)MathF.Round(indicesAsFloat.W)))
+                        : default;
+
+                stream2[v] = new ShaderPreviewRenderer.ExtendedVertex(
+                    color, uv0, uv1, uv2, uv3, uv4, uv5, uv6, uv7, weights, boneIndices);
+            }
+        }
+
+        // If vertices are shared across submeshes AND normals or tangents require triangle-based synthesis,
+        // fall back to per-slice packing so seam vertices remain bit-for-bit identical to standalone BuildDirectSplitSceneMesh.
+        if (hasSharedVertices)
+        {
+            bool anySliceNeedsNormalSynth = false;
+            if (!hasNormals)
+            {
+                anySliceNeedsNormalSynth = true;
+            }
+            else
+            {
+                for (int p = 0; p < partition.Count; p++)
+                {
+                    if (sliceValidNormals[p] == 0)
+                    {
+                        anySliceNeedsNormalSynth = true;
+                        break;
+                    }
+                }
+            }
+            if (anySliceNeedsNormalSynth || anyMissingTangentGlobal)
+            {
+                return null;
+            }
+        }
+
+        var sliceDescs = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc[partition.Count];
+        var visitedMark = new int[packedVertexCount];
+        var uniqueSliceVerts = new List<int>(256);
+
+        for (int p = 0; p < partition.Count; p++)
+        {
+            int mark = p + 1;
+            int start = sliceStarts[p];
+            int count = sliceCounts[p];
+            var sliceSpan = combinedIndices.AsSpan(start, count);
+
+            uniqueSliceVerts.Clear();
+            var localMin = new NumericsVector3(float.PositiveInfinity);
+            var localMax = new NumericsVector3(float.NegativeInfinity);
+            for (int k = 0; k < count; k++)
+            {
+                int vi = (int)sliceSpan[k];
+                if (visitedMark[vi] != mark)
+                {
+                    visitedMark[vi] = mark;
+                    uniqueSliceVerts.Add(vi);
+                    var pos = stream0[vi].Position;
+                    localMin = NumericsVector3.Min(localMin, pos);
+                    localMax = NumericsVector3.Max(localMax, pos);
+                }
+            }
+            if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+            {
+                localMin = new NumericsVector3(-0.5f);
+                localMax = new NumericsVector3(0.5f);
+            }
+
+            if (sliceValidNormals[p] == 0)
+            {
+                ComputeSmoothNormalsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts);
+            }
+            else
+            {
+                EnsureTriangleWindingMatchesVertexNormalsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts, packedVertexCount);
+            }
+
+            if (sliceMissingTangent[p])
+            {
+                SynthesizeUvSpaceTangentsForSlice(stream0, stream1, sliceSpan, uniqueSliceVerts, validAuthoredTangents);
+            }
+
+            var batchSlice = allSlices[partition[p].SliceOrdinal];
+            sliceDescs[p] = new D3D11ShaderPreviewRenderer.SceneRenderer.SharedMeshSliceDesc(
+                MeshKey: batchSlice.MeshIndex,
+                StartIndex: start,
+                IndexCount: count,
+                LocalMin: localMin,
+                LocalMax: localMax);
+        }
+
+        return new PreparedSharedScene3DShaderMeshGroup(
+            stream0,
+            stream1,
+            stream2,
+            combinedIndices,
+            packedVertexCount,
+            totalIndices,
+            sliceDescs);
+    }
+
+    private static uint[] ExtractMeshSubMeshIndicesForSharedGroup(
+        Mesh mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        int vertexCount,
+        bool filterNonFiniteUv0,
+        int uvStride)
+    {
+        var src = mesh.m_Indices;
+        if (src == null || src.Count < 3)
+        {
+            return Array.Empty<uint>();
+        }
+
+        bool IsValidVertex(ulong idx) =>
+            idx < (ulong)vertexCount && (!filterNonFiniteUv0 || mesh.HasFiniteUv0((int)idx, uvStride));
+
+        if (mesh.m_SubMeshes is { Length: > 0 })
+        {
+            int startSub = subMeshCount > 0 ? Math.Max(0, firstSubMesh) : 0;
+            if (subMeshCount > 0 && startSub >= mesh.m_SubMeshes.Length)
+            {
+                return Array.Empty<uint>();
+            }
+            int endSub = subMeshCount > 0
+                ? Math.Min(mesh.m_SubMeshes.Length, startSub + subMeshCount)
+                : mesh.m_SubMeshes.Length;
+
+            int indexCursor = 0;
+            var sliced = new List<uint>(subMeshCount > 0 ? Math.Min(src.Count, 1024) : src.Count);
+            for (int s = 0; s < endSub; s++)
+            {
+                int count = (int)mesh.m_SubMeshes[s].indexCount;
+                uint baseV = mesh.m_SubMeshes[s].baseVertex;
+                if (s >= startSub && count >= 3)
+                {
+                    int limit = Math.Min(src.Count, indexCursor + count);
+                    for (int i = indexCursor; i + 2 < limit; i += 3)
+                    {
+                        ulong i0 = (ulong)src[i + 0] + baseV;
+                        ulong i1 = (ulong)src[i + 1] + baseV;
+                        ulong i2 = (ulong)src[i + 2] + baseV;
+                        if (i0 != i1 && i1 != i2 && i2 != i0
+                            && IsValidVertex(i0) && IsValidVertex(i1) && IsValidVertex(i2))
+                        {
+                            sliced.Add((uint)i0);
+                            sliced.Add((uint)i2);
+                            sliced.Add((uint)i1);
+                        }
+                    }
+                }
+                indexCursor += count;
+            }
+            if (subMeshCount > 0 || indexCursor > 0)
+            {
+                return sliced.ToArray();
+            }
+        }
+
+        var all = new List<uint>(src.Count);
+        for (int i = 0; i + 2 < src.Count; i += 3)
+        {
+            ulong i0 = src[i + 0];
+            ulong i1 = src[i + 1];
+            ulong i2 = src[i + 2];
+            if (i0 != i1 && i1 != i2 && i2 != i0
+                && IsValidVertex(i0) && IsValidVertex(i1) && IsValidVertex(i2))
+            {
+                all.Add((uint)i0);
+                all.Add((uint)i2);
+                all.Add((uint)i1);
+            }
+        }
+        return all.ToArray();
+    }
+
+    private static bool CheckSliceRequiresExtendedStream(
+        uint[] rawIndices,
+        int meshVertexCount,
+        (float[]? Values, int Stride)[] channels,
+        float[]? colors,
+        bool hasColors,
+        BoneWeights4[]? skin,
+        bool hasSkin)
+    {
+        bool hasUv2To7 = false;
+        for (int ch = 2; ch < 8; ch++)
+        {
+            if (channels[ch].Values != null)
+            {
+                hasUv2To7 = true;
+                break;
+            }
+        }
+        bool hasUv0Ext = channels[0].Values != null && channels[0].Stride > 2;
+        bool hasUv1Ext = channels[1].Values != null && channels[1].Stride > 2;
+        if (!hasUv2To7 && !hasUv0Ext && !hasUv1Ext && !hasColors && !hasSkin)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < rawIndices.Length; i++)
+        {
+            int srcV = (int)rawIndices[i];
+            if ((uint)srcV >= (uint)meshVertexCount)
+            {
+                continue;
+            }
+
+            if (hasUv2To7)
+            {
+                for (int ch = 2; ch < 8; ch++)
+                {
+                    var (values, stride) = channels[ch];
+                    if (values == null) continue;
+                    int baseIdx = srcV * stride;
+                    for (int c = 0; c < stride; c++)
+                    {
+                        float val = values[baseIdx + c];
+                        if (float.IsFinite(val) && val != 0f) return true;
+                    }
+                }
+            }
+            if (hasUv0Ext)
+            {
+                var (values, stride) = channels[0];
+                int baseIdx = srcV * stride;
+                for (int c = 2; c < stride; c++)
+                {
+                    float val = values![baseIdx + c];
+                    if (float.IsFinite(val) && val != 0f) return true;
+                }
+            }
+            if (hasUv1Ext)
+            {
+                var (values, stride) = channels[1];
+                int baseIdx = srcV * stride;
+                for (int c = 2; c < stride; c++)
+                {
+                    float val = values![baseIdx + c];
+                    if (float.IsFinite(val) && val != 0f) return true;
+                }
+            }
+            if (hasColors)
+            {
+                int co = srcV * 4;
+                float cr = colors![co], cg = colors[co + 1], cb = colors[co + 2], ca = colors[co + 3];
+                if (float.IsFinite(cr) && float.IsFinite(cg) && float.IsFinite(cb) && float.IsFinite(ca))
+                {
+                    if (!ShaderPreviewRenderer.IsExactRgba8Unorm(new NumericsVector4(cr, cg, cb, ca))) return true;
+                }
+            }
+            if (hasSkin)
+            {
+                ReadSharedSkinAttributes(skin, hasSkin, validSource: true, srcV, out var weights, out var indicesAsUint, out var indicesAsFloat);
+                if (indicesAsUint != default
+                    || indicesAsFloat != default
+                    || (weights != default && weights != NumericsVector4.UnitX))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static NumericsVector4 ReadSharedUvChannelVector4(float[] values, int stride, int vertexIndex)
+    {
+        NumericsVector4 coordinate = default;
+        int baseIdx = vertexIndex * stride;
+        for (int c = 0; c < stride; c++)
+        {
+            float val = values[baseIdx + c];
+            coordinate[c] = float.IsFinite(val) ? val : 0f;
+        }
+        return coordinate;
+    }
+
+    private static void ReadSharedSkinAttributes(
+        BoneWeights4[]? skin,
+        bool hasSkin,
+        bool validSource,
+        int srcV,
+        out NumericsVector4 weights,
+        out NumericsVector4 indicesAsUint,
+        out NumericsVector4 indicesAsFloat)
+    {
+        weights = NumericsVector4.UnitX;
+        indicesAsUint = default;
+        indicesAsFloat = default;
+        if (hasSkin && validSource && srcV < skin!.Length && skin[srcV] is { } bones
+            && bones.weight != null && bones.boneIndex != null)
+        {
+            int count = Math.Min(4, Math.Min(bones.weight.Length, bones.boneIndex.Length));
+            if (count > 0)
+            {
+                weights = default;
+                for (int c = 0; c < count; c++)
+                {
+                    float bw = bones.weight[c];
+                    weights[c] = float.IsFinite(bw) ? bw : 0f;
+                    int bi = bones.boneIndex[c];
+                    indicesAsFloat[c] = bi;
+                    indicesAsUint[c] = BitConverter.Int32BitsToSingle(bi);
+                }
+            }
+        }
+    }
+
+    private static void ComputeSmoothNormalsForSlice(
+        ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+        ShaderPreviewRenderer.ShadingVertex[] stream1,
+        ReadOnlySpan<uint> indices,
+        List<int> sliceVerts)
+    {
+        for (int k = 0; k < sliceVerts.Count; k++)
+        {
+            int v = sliceVerts[k];
+            stream1[v] = stream1[v] with { Normal = NumericsVector3.Zero };
+        }
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            int ia = (int)indices[i];
+            int ib = (int)indices[i + 1];
+            int ic = (int)indices[i + 2];
+
+            var pa = stream0[ia].Position;
+            var pb = stream0[ib].Position;
+            var pc = stream0[ic].Position;
+
+            float ax = -pa.X, ay = pa.Y, az = pa.Z;
+            float bx = -pb.X, by = pb.Y, bz = pb.Z;
+            float cx = -pc.X, cy = pc.Y, cz = pc.Z;
+
+            float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+            float e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+
+            var faceNormal = new NumericsVector3(
+                e1y * e2z - e1z * e2y,
+                e1z * e2x - e1x * e2z,
+                e1x * e2y - e1y * e2x);
+
+            stream1[ia] = stream1[ia] with { Normal = stream1[ia].Normal + faceNormal };
+            stream1[ib] = stream1[ib] with { Normal = stream1[ib].Normal + faceNormal };
+            stream1[ic] = stream1[ic] with { Normal = stream1[ic].Normal + faceNormal };
+        }
+
+        for (int k = 0; k < sliceVerts.Count; k++)
+        {
+            int v = sliceVerts[k];
+            var n = stream1[v].Normal;
+            float len = MathF.Sqrt(n.X * n.X + n.Y * n.Y + n.Z * n.Z);
+            var unityNormal = len > 1e-6f
+                ? new NumericsVector3(-(n.X / len), n.Y / len, n.Z / len)
+                : new NumericsVector3(-0f, 1f, 0f);
+            stream1[v] = stream1[v] with { Normal = unityNormal };
+        }
+    }
+
+    private static void EnsureTriangleWindingMatchesVertexNormalsForSlice(
+        ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+        ShaderPreviewRenderer.ShadingVertex[] stream1,
+        Span<uint> indices,
+        List<int> sliceVerts,
+        int vertCount)
+    {
+        float cxSum = 0f, cySum = 0f, czSum = 0f;
+        int sampledPos = 0;
+        for (int k = 0; k < sliceVerts.Count; k++)
+        {
+            var p = stream0[sliceVerts[k]].Position;
+            float px = -p.X, py = p.Y, pz = p.Z;
+            if (float.IsFinite(px) && float.IsFinite(py) && float.IsFinite(pz))
+            {
+                cxSum += px;
+                cySum += py;
+                czSum += pz;
+                sampledPos++;
+            }
+        }
+        if (sampledPos < 4)
+        {
+            return;
+        }
+
+        float invSampled = 1f / sampledPos;
+        float centX = cxSum * invSampled;
+        float centY = cySum * invSampled;
+        float centZ = czSum * invSampled;
+
+        int validTriCount = 0;
+        int posCount = 0;
+        int strictAntiParallelCount = 0;
+        bool hasPosX = false, hasNegX = false;
+        bool hasPosY = false, hasNegY = false;
+        bool hasPosZ = false, hasNegZ = false;
+        double signedVolume6 = 0.0;
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            uint i0 = indices[i];
+            uint i1 = indices[i + 1];
+            uint i2 = indices[i + 2];
+            if (i0 >= (uint)vertCount || i1 >= (uint)vertCount || i2 >= (uint)vertCount)
+            {
+                continue;
+            }
+
+            var pa = stream0[i0].Position;
+            var pb = stream0[i1].Position;
+            var pc = stream0[i2].Position;
+
+            float ax = -pa.X - centX, ay = pa.Y - centY, az = pa.Z - centZ;
+            float bx = -pb.X - centX, by = pb.Y - centY, bz = pb.Z - centZ;
+            float cxp = -pc.X - centX, cyp = pc.Y - centY, czp = pc.Z - centZ;
+
+            float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+            float e2x = cxp - ax, e2y = cyp - ay, e2z = czp - az;
+
+            float crx = e1y * e2z - e1z * e2y;
+            float cry = e1z * e2x - e1x * e2z;
+            float crz = e1x * e2y - e1y * e2x;
+            float crossLenSq = crx * crx + cry * cry + crz * crz;
+            if (crossLenSq <= 1e-12f)
+            {
+                continue;
+            }
+
+            signedVolume6 += (double)ax * ((double)by * czp - (double)bz * cyp)
+                + (double)ay * ((double)bz * cxp - (double)bx * czp)
+                + (double)az * ((double)bx * cyp - (double)by * cxp);
+
+            var na = stream1[i0].Normal;
+            var nb = stream1[i1].Normal;
+            var nc = stream1[i2].Normal;
+            float nx = (-na.X) + (-nb.X) + (-nc.X);
+            float ny = na.Y + nb.Y + nc.Y;
+            float nz = na.Z + nb.Z + nc.Z;
+            float normLenSq = nx * nx + ny * ny + nz * nz;
+            if (normLenSq <= 1e-12f)
+            {
+                continue;
+            }
+
+            validTriCount++;
+            float invNormLen = 1f / MathF.Sqrt(normLenSq);
+            float unx = nx * invNormLen, uny = ny * invNormLen, unz = nz * invNormLen;
+            if (unx > 0.25f) hasPosX = true;
+            if (unx < -0.25f) hasNegX = true;
+            if (uny > 0.25f) hasPosY = true;
+            if (uny < -0.25f) hasNegY = true;
+            if (unz > 0.25f) hasPosZ = true;
+            if (unz < -0.25f) hasNegZ = true;
+
+            float dot = crx * nx + cry * ny + crz * nz;
+            if (dot > 1e-9f)
+            {
+                posCount++;
+                return;
+            }
+
+            float cosAngle = dot / MathF.Sqrt(crossLenSq * normLenSq);
+            if (cosAngle < -0.95f)
+            {
+                strictAntiParallelCount++;
+            }
+        }
+
+        if (validTriCount >= 12
+            && posCount == 0
+            && strictAntiParallelCount == validTriCount
+            && hasPosX && hasNegX && hasPosY && hasNegY && hasPosZ && hasNegZ
+            && signedVolume6 < -1e-4)
+        {
+            for (int i = 0; i + 2 < indices.Length; i += 3)
+            {
+                (indices[i + 1], indices[i + 2]) = (indices[i + 2], indices[i + 1]);
+            }
+        }
+    }
+
+    private static void SynthesizeUvSpaceTangentsForSlice(
+        ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+        ShaderPreviewRenderer.ShadingVertex[] stream1,
+        ReadOnlySpan<uint> indices,
+        List<int> sliceVerts,
+        bool[]? preserveAuthored)
+    {
+        if (sliceVerts.Count == 0)
+        {
+            return;
+        }
+
+        int minV = int.MaxValue;
+        int maxV = int.MinValue;
+        for (int k = 0; k < sliceVerts.Count; k++)
+        {
+            int v = sliceVerts[k];
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+        }
+        int spanLen = maxV - minV + 1;
+        var tan1 = new NumericsVector3[spanLen];
+        var tan2 = new NumericsVector3[spanLen];
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            int i0 = (int)indices[i];
+            int i1 = (int)indices[i + 1];
+            int i2 = (int)indices[i + 2];
+
+            var p0 = stream0[i0].Position;
+            var p1 = stream0[i1].Position;
+            var p2 = stream0[i2].Position;
+            var w0 = stream0[i0].Uv0;
+            var w1 = stream0[i1].Uv0;
+            var w2 = stream0[i2].Uv0;
+
+            float x1 = p1.X - p0.X, y1 = p1.Y - p0.Y, z1 = p1.Z - p0.Z;
+            float x2 = p2.X - p0.X, y2 = p2.Y - p0.Y, z2 = p2.Z - p0.Z;
+            float s1 = w1.X - w0.X, t1 = w1.Y - w0.Y;
+            float s2 = w2.X - w0.X, t2 = w2.Y - w0.Y;
+
+            float det = s1 * t2 - s2 * t1;
+            if (!float.IsFinite(det) || MathF.Abs(det) <= 1e-12f)
+            {
+                continue;
+            }
+
+            float r = 1f / det;
+            var sdir = new NumericsVector3((t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r);
+            var tdir = new NumericsVector3((s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r, (s1 * z2 - s2 * z1) * r);
+            if (!float.IsFinite(sdir.X) || !float.IsFinite(sdir.Y) || !float.IsFinite(sdir.Z)
+                || !float.IsFinite(tdir.X) || !float.IsFinite(tdir.Y) || !float.IsFinite(tdir.Z))
+            {
+                continue;
+            }
+
+            tan1[i0 - minV] += sdir;
+            tan1[i1 - minV] += sdir;
+            tan1[i2 - minV] += sdir;
+            tan2[i0 - minV] += tdir;
+            tan2[i1 - minV] += tdir;
+            tan2[i2 - minV] += tdir;
+        }
+
+        for (int k = 0; k < sliceVerts.Count; k++)
+        {
+            int v = sliceVerts[k];
+            if (preserveAuthored != null && preserveAuthored[v])
+            {
+                continue;
+            }
+
+            var n = stream1[v].Normal;
+            float nLenSq = n.LengthSquared();
+            n = float.IsFinite(nLenSq) && nLenSq > 1e-12f ? n / MathF.Sqrt(nLenSq) : NumericsVector3.UnitY;
+
+            var t1 = tan1[v - minV];
+            var t = t1 - n * NumericsVector3.Dot(n, t1);
+            float tLenSq = t.LengthSquared();
+            NumericsVector4 synthesized;
+            if (float.IsFinite(tLenSq) && tLenSq > 1e-10f)
+            {
+                t /= MathF.Sqrt(tLenSq);
+                float handedness = NumericsVector3.Dot(NumericsVector3.Cross(n, t), tan2[v - minV]) < 0f ? -1f : 1f;
+                synthesized = new NumericsVector4(t, handedness);
+            }
+            else
+            {
+                var refAxis = MathF.Abs(n.Y) < 0.99f ? NumericsVector3.UnitY : NumericsVector3.UnitX;
+                t = NumericsVector3.Normalize(NumericsVector3.Cross(refAxis, n));
+                synthesized = new NumericsVector4(t, 1f);
+            }
+
+            stream1[v] = stream1[v] with { Tangent = synthesized };
         }
     }
 
@@ -5020,83 +6184,163 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     return;
                 }
 
-                // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
-                // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
-                var wrapperEntries = new List<CachedBundleEntry>();
-                for (var node = _lruList.First; node != null; node = node.Next)
-                {
-                    if (node.Value.UsesWrapperManagerResources)
-                    {
-                        wrapperEntries.Add(node.Value);
-                    }
-                }
-
-                for (int i = 0; i < wrapperEntries.Count; i++)
-                {
-                    var wrapper = wrapperEntries[i];
-                    if (wrapper.LruNode != null)
-                    {
-                        _lruList.Remove(wrapper.LruNode);
-                    }
-                    _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
-                    UnregisterFileNameMappingsLocked(wrapper);
-                    Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
-                    wrapper.Dispose();
-                    Interlocked.Increment(ref _totalEvictedBundleCount);
-                }
-
-                var oldManager = _activeManager;
-                var freshManager = CreateEphemeralAssetsManager();
-
-                long recalculatedBytes = 0;
-                lock (freshManager.loadLock)
-                {
-                    for (var node = _lruList.First; node != null; node = node.Next)
-                    {
-                        var kept = node.Value;
-                        recalculatedBytes += kept.EstimatedMemoryBytes;
-                        for (int i = 0; i < kept.SerializedFiles.Count; i++)
-                        {
-                            var sf = kept.SerializedFiles[i];
-                            sf.ClearMaterializedObjects();
-                            sf.assetsManager = freshManager;
-                            freshManager.assetsFileList.Add(sf);
-                            IndexRelevantObjectsForShaderResolution(freshManager, sf);
-                        }
-
-                        for (int i = 0; i < kept.ResourceRegistrations.Count; i++)
-                        {
-                            var reg = kept.ResourceRegistrations[i];
-                            freshManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
-                        }
-                    }
-                }
-
-                _activeManager = freshManager;
-                Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
-                Volatile.Write(ref _openBundleEstimatedBytes, recalculatedBytes);
-                Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
-
-                if (oldManager != null)
-                {
-                    // Detach metadata without calling oldManager.Dispose() so process-global
-                    // decryption/source-hash caches stay intact and live kept readers stay open.
-                    lock (oldManager.loadLock)
-                    {
-                        oldManager.assetsFileList.Clear();
-                    }
-                    oldManager.ProjectIndex.Clear();
-                    oldManager.LruCache.Clear();
-                    while (oldManager.bundleStreams.TryTake(out var wrapperStream))
-                    {
-                        try { wrapperStream.Dispose(); } catch { }
-                    }
-                }
+                RebuildActiveManagerAfterEvictionLocked();
             }
         }
         finally
         {
             _evictionLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
+    /// Releases all standalone FileStream-backed <c>.assets</c> file headers (such as large <c>resources.assets</c>
+    /// object tables exempted by <see cref="StandaloneFileStreamAssetsLruFloor"/> during active prep waves)
+    /// once scene preparation goes idle. Subsequent queries transparently re-open any needed file on demand.
+    /// </summary>
+    internal int ReleaseIdleStandaloneFileHeaders()
+    {
+        if (_disposed)
+        {
+            return 0;
+        }
+
+        _evictionLock.EnterWriteLock();
+        try
+        {
+            if (_disposed)
+            {
+                return 0;
+            }
+
+            lock (_bundleTableLock)
+            {
+                if (_disposed || _lruList.Count == 0)
+                {
+                    return 0;
+                }
+
+                List<CachedBundleEntry>? victims = null;
+                for (var node = _lruList.First; node != null; node = node.Next)
+                {
+                    if (node.Value.IsStandaloneFileStreamAssets)
+                    {
+                        victims ??= new List<CachedBundleEntry>(4);
+                        victims.Add(node.Value);
+                    }
+                }
+
+                if (victims == null || victims.Count == 0)
+                {
+                    return 0;
+                }
+
+                for (int i = 0; i < victims.Count; i++)
+                {
+                    var victim = victims[i];
+                    if (victim.LruNode != null)
+                    {
+                        _lruList.Remove(victim.LruNode);
+                    }
+                    _bundlesByDiskPath.Remove(victim.FullDiskPath);
+                    UnregisterFileNameMappingsLocked(victim);
+                    Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
+                    victim.Dispose();
+                    Interlocked.Increment(ref _totalEvictedBundleCount);
+                }
+
+                RebuildActiveManagerAfterEvictionLocked();
+                return victims.Count;
+            }
+        }
+        finally
+        {
+            _evictionLock.ExitWriteLock();
+        }
+    }
+
+    private void RebuildActiveManagerAfterEvictionLocked()
+    {
+        // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
+        // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
+        var wrapperEntries = new List<CachedBundleEntry>();
+        for (var node = _lruList.First; node != null; node = node.Next)
+        {
+            if (node.Value.UsesWrapperManagerResources)
+            {
+                wrapperEntries.Add(node.Value);
+            }
+        }
+
+        for (int i = 0; i < wrapperEntries.Count; i++)
+        {
+            var wrapper = wrapperEntries[i];
+            if (wrapper.LruNode != null)
+            {
+                _lruList.Remove(wrapper.LruNode);
+            }
+            _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
+            UnregisterFileNameMappingsLocked(wrapper);
+            Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
+            wrapper.Dispose();
+            Interlocked.Increment(ref _totalEvictedBundleCount);
+        }
+
+        var oldManager = _activeManager;
+        if (_lruList.Count == 0)
+        {
+            _activeManager = null;
+            Volatile.Write(ref _openBundleCount, 0);
+            Volatile.Write(ref _openBundleEstimatedBytes, 0L);
+            Volatile.Write(ref _openByteCapUsedBytes, 0L);
+        }
+        else
+        {
+            var freshManager = CreateEphemeralAssetsManager();
+            long recalculatedBytes = 0;
+            lock (freshManager.loadLock)
+            {
+                for (var node = _lruList.First; node != null; node = node.Next)
+                {
+                    var kept = node.Value;
+                    recalculatedBytes += kept.EstimatedMemoryBytes;
+                    for (int i = 0; i < kept.SerializedFiles.Count; i++)
+                    {
+                        var sf = kept.SerializedFiles[i];
+                        sf.ClearMaterializedObjects();
+                        sf.assetsManager = freshManager;
+                        freshManager.assetsFileList.Add(sf);
+                        IndexRelevantObjectsForShaderResolution(freshManager, sf);
+                    }
+
+                    for (int i = 0; i < kept.ResourceRegistrations.Count; i++)
+                    {
+                        var reg = kept.ResourceRegistrations[i];
+                        freshManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
+                    }
+                }
+            }
+
+            _activeManager = freshManager;
+            Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
+            Volatile.Write(ref _openBundleEstimatedBytes, recalculatedBytes);
+            Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
+        }
+
+        if (oldManager != null)
+        {
+            // Detach metadata without calling oldManager.Dispose() so process-global
+            // decryption/source-hash caches stay intact and live kept readers stay open.
+            lock (oldManager.loadLock)
+            {
+                oldManager.assetsFileList.Clear();
+            }
+            oldManager.ProjectIndex.Clear();
+            oldManager.LruCache.Clear();
+            while (oldManager.bundleStreams.TryTake(out var wrapperStream))
+            {
+                try { wrapperStream.Dispose(); } catch { }
+            }
         }
     }
 

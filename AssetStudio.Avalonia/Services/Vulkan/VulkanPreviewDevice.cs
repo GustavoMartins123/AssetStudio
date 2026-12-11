@@ -53,6 +53,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly BoundVertexStream[] _boundVertexStreams = new BoundVertexStream[8];
     private int _boundVertexStreamCount;
     private VkBufferResource? _boundIndexBuffer;
+    private int _boundIndexByteOffset;
     private PreviewPrimitiveTopology _activeTopology = PreviewPrimitiveTopology.TriangleList;
 
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundConstantBuffer> _boundConstantBuffers = new();
@@ -101,7 +102,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             SupportsConstantBufferRange: true,
             ConstantBufferOffsetAlignment: uboAlignment,
             SupportsMapNoOverwriteCb: true,
-            SupportsInstancedDrawing: true);
+            SupportsInstancedDrawing: true,
+            SupportsIndex16: true,
+            SupportsIndexBufferOffset: true);
 
         try
         {
@@ -1200,6 +1203,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         Array.Clear(_boundVertexStreams);
         _boundVertexStreamCount = 0;
         _boundIndexBuffer = null;
+        _boundIndexByteOffset = 0;
         _activeGraphicsPipeline = null;
         _activeComputePipeline = null;
         _activeRenderPass = default;
@@ -1484,8 +1488,15 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology)
+    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology) =>
+        SetGeometry(vertexBuffer, indexBuffer, vertexStride, topology, indexByteOffset: 0);
+
+    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology, int indexByteOffset)
     {
+        if (indexByteOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(indexByteOffset), "Index buffer byte offset must be non-negative.");
+        }
         if (vertexBuffer.IsValid)
         {
             _boundVertexStreams[0] = new BoundVertexStream(GetBuffer(vertexBuffer), vertexStride, 0);
@@ -1497,11 +1508,19 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             _boundVertexStreamCount = 0;
         }
         _boundIndexBuffer = indexBuffer.IsValid ? GetBuffer(indexBuffer) : null;
+        _boundIndexByteOffset = indexBuffer.IsValid ? indexByteOffset : 0;
         _activeTopology = topology;
     }
 
-    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer) =>
+        SetVertexStreams(streams, indexBuffer, indexByteOffset: 0);
+
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer, int indexByteOffset)
     {
+        if (indexByteOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(indexByteOffset), "Index buffer byte offset must be non-negative.");
+        }
         if (streams.Length > _boundVertexStreams.Length)
         {
             throw new ArgumentOutOfRangeException(nameof(streams),
@@ -1516,6 +1535,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         if (indexBuffer.IsValid)
         {
             _boundIndexBuffer = GetBuffer(indexBuffer);
+            _boundIndexByteOffset = indexByteOffset;
         }
     }
 
@@ -1787,7 +1807,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
             if (indexed)
             {
-                _dev.CmdBindIndexBuffer(cmd, _boundIndexBuffer!.Buffer, 0, VK_INDEX_TYPE_UINT32);
+                uint indexType = _boundIndexBuffer!.Kind == PreviewBufferKind.Index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+                _dev.CmdBindIndexBuffer(cmd, _boundIndexBuffer.Buffer, (ulong)_boundIndexByteOffset, indexType);
                 _dev.CmdDrawIndexed(cmd, (uint)count, checked((uint)instanceCount), (uint)startIndex, baseVertex, checked((uint)startInstance));
             }
             else
@@ -3702,7 +3723,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private static uint MapBufferUsage(PreviewBufferKind kind) => kind switch
     {
         PreviewBufferKind.Vertex => VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        PreviewBufferKind.Index => VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        PreviewBufferKind.Index or PreviewBufferKind.Index16 => VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         PreviewBufferKind.Constant => VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         PreviewBufferKind.StructuredShaderResource => VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
@@ -3830,6 +3851,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         if (ReferenceEquals(_boundIndexBuffer, resource))
         {
             _boundIndexBuffer = null;
+            _boundIndexByteOffset = 0;
         }
 
         _ = _dev.DeviceWaitIdle(_context.Device);

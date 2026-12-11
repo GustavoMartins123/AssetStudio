@@ -1,5 +1,6 @@
 using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
@@ -798,7 +799,7 @@ namespace AssetStudio
         {
             metallicRoughnessTexIdx = -1;
             occlusionTexIdx = -1;
-            if (maskSource.Data == null || maskSource.Data.Length == 0)
+            if (!maskSource.HasData)
             {
                 return false;
             }
@@ -819,7 +820,13 @@ namespace AssetStudio
                 return true;
             }
 
-            using var bmp = DecodeAnyToBgra(maskSource.Data);
+            var maskBytes = maskSource.ReadBytesTransient();
+            if (maskBytes == null || maskBytes.Length == 0)
+            {
+                return false;
+            }
+
+            using var bmp = DecodeAnyToBgra(maskBytes);
             if (bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
             {
                 return false;
@@ -828,59 +835,62 @@ namespace AssetStudio
             int width = bmp.Width;
             int height = bmp.Height;
             int pixelCount = checked(width * height);
-            var srcBgra = new byte[checked(pixelCount * 4)];
-            bmp.CopyBgraPixelsTo(srcBgra);
-
-            var mrBgra = new byte[checked(pixelCount * 4)];
-            var aoBgra = new byte[checked(pixelCount * 4)];
-            bool hasNonTrivialAo = false;
-
-            for (int p = 0; p < pixelCount; p++)
+            int byteCount = checked(pixelCount * 4);
+            var srcBgra = new byte[byteCount];
+            var mrBgra = new byte[byteCount];
+            var aoBgra = new byte[byteCount];
             {
-                int off = p * 4;
-                // BGRA layout: [0]=B (Detail), [1]=G (AO), [2]=R (Metallic), [3]=A (Smoothness)
-                float mNorm = srcBgra[off + 2] / 255f;
-                float aoNorm = srcBgra[off + 1] / 255f;
-                float smNorm = srcBgra[off + 3] / 255f;
+                bmp.CopyBgraPixelsTo(srcBgra);
 
-                float metallic = Clamp01(metallicRemapMin + (metallicRemapMax - metallicRemapMin) * mNorm);
-                float ao = Clamp01(aoRemapMin + (aoRemapMax - aoRemapMin) * aoNorm);
-                float smoothness = Clamp01(smoothnessRemapMin + (smoothnessRemapMax - smoothnessRemapMin) * smNorm);
-                float roughness = Clamp01(1f - smoothness);
+                bool hasNonTrivialAo = false;
 
-                byte mByte = (byte)Math.Clamp((int)MathF.Round(metallic * 255f), 0, 255);
-                byte rByte = (byte)Math.Clamp((int)MathF.Round(roughness * 255f), 0, 255);
-                byte aoByte = (byte)Math.Clamp((int)MathF.Round(ao * 255f), 0, 255);
-                if (aoByte < 250)
+                for (int p = 0; p < pixelCount; p++)
                 {
-                    hasNonTrivialAo = true;
+                    int off = p * 4;
+                    // BGRA layout: [0]=B (Detail), [1]=G (AO), [2]=R (Metallic), [3]=A (Smoothness)
+                    float mNorm = srcBgra[off + 2] / 255f;
+                    float aoNorm = srcBgra[off + 1] / 255f;
+                    float smNorm = srcBgra[off + 3] / 255f;
+
+                    float metallic = Clamp01(metallicRemapMin + (metallicRemapMax - metallicRemapMin) * mNorm);
+                    float ao = Clamp01(aoRemapMin + (aoRemapMax - aoRemapMin) * aoNorm);
+                    float smoothness = Clamp01(smoothnessRemapMin + (smoothnessRemapMax - smoothnessRemapMin) * smNorm);
+                    float roughness = Clamp01(1f - smoothness);
+
+                    byte mByte = (byte)Math.Clamp((int)MathF.Round(metallic * 255f), 0, 255);
+                    byte rByte = (byte)Math.Clamp((int)MathF.Round(roughness * 255f), 0, 255);
+                    byte aoByte = (byte)Math.Clamp((int)MathF.Round(ao * 255f), 0, 255);
+                    if (aoByte < 250)
+                    {
+                        hasNonTrivialAo = true;
+                    }
+
+                    // glTF metallicRoughnessTexture: G=Roughness, B=Metallic
+                    mrBgra[off + 0] = mByte;
+                    mrBgra[off + 1] = rByte;
+                    mrBgra[off + 2] = 255;
+                    mrBgra[off + 3] = 255;
+
+                    aoBgra[off + 0] = aoByte;
+                    aoBgra[off + 1] = aoByte;
+                    aoBgra[off + 2] = aoByte;
+                    aoBgra[off + 3] = 255;
                 }
 
-                // glTF metallicRoughnessTexture: G=Roughness, B=Metallic
-                mrBgra[off + 0] = mByte;
-                mrBgra[off + 1] = rByte;
-                mrBgra[off + 2] = 255;
-                mrBgra[off + 3] = 255;
+                using var mrBitmap = ImageExtensions.CreateBgraUnpremulBitmap(mrBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
+                using var mrStream = mrBitmap.ConvertToStream(ImageFormat.Png);
+                metallicRoughnessTexIdx = RegisterEncodedTextureFromStream(mrKey, $"{matName}_hdrpMetallicRoughness", mrStream, "image/png", ".png");
 
-                aoBgra[off + 0] = aoByte;
-                aoBgra[off + 1] = aoByte;
-                aoBgra[off + 2] = aoByte;
-                aoBgra[off + 3] = 255;
-            }
-
-            using var mrBitmap = ImageExtensions.CreateBgraUnpremulBitmap(mrBgra, width, height, flipVertical: false);
-            using var mrStream = mrBitmap.ConvertToStream(ImageFormat.Png);
-            metallicRoughnessTexIdx = RegisterEncodedTexture(mrKey, $"{matName}_hdrpMetallicRoughness", mrStream.ToArray(), "image/png", ".png");
-
-            if (hasNonTrivialAo)
-            {
-                using var aoBitmap = ImageExtensions.CreateBgraUnpremulBitmap(aoBgra, width, height, flipVertical: false);
-                using var aoStream = aoBitmap.ConvertToStream(ImageFormat.Png);
-                occlusionTexIdx = RegisterEncodedTexture(aoKey, $"{matName}_hdrpOcclusion", aoStream.ToArray(), "image/png", ".png");
-            }
-            else
-            {
-                _textureIndexByKey[aoKey] = -1;
+                if (hasNonTrivialAo)
+                {
+                    using var aoBitmap = ImageExtensions.CreateBgraUnpremulBitmap(aoBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
+                    using var aoStream = aoBitmap.ConvertToStream(ImageFormat.Png);
+                    occlusionTexIdx = RegisterEncodedTextureFromStream(aoKey, $"{matName}_hdrpOcclusion", aoStream, "image/png", ".png");
+                }
+                else
+                {
+                    _textureIndexByKey[aoKey] = -1;
+                }
             }
 
             return true;
@@ -924,7 +934,7 @@ namespace AssetStudio
         {
             textureIndex = -1;
             var source = FindSourceTexture(textureName);
-            if (source == null || source.Data == null || source.Data.Length == 0)
+            if (source == null || !source.HasData)
             {
                 return false;
             }
@@ -935,17 +945,103 @@ namespace AssetStudio
                 return true;
             }
 
-            if (!TrySanitizeImageBytes(source.Data, out var encodedBytes, out var mimeType, out var extension))
+            // Stream PNG/JPEG directly from source (including disk-backed ImportedTexture) into the BIN FileStream
+            // with ZERO LOH byte[] materialization.
+            Span<byte> header = stackalloc byte[8];
+            int headerLen = source.ReadHeader(header);
+            var headerSlice = header.Slice(0, headerLen);
+            if (IsPng(headerSlice))
+            {
+                textureIndex = RegisterStreamingSourceTexture(cacheKey, source, "image/png", ".png");
+                return true;
+            }
+            if (IsJpeg(headerSlice))
+            {
+                textureIndex = RegisterStreamingSourceTexture(cacheKey, source, "image/jpeg", ".jpg");
+                return true;
+            }
+
+            var rawBytes = source.ReadBytesTransient();
+            if (rawBytes == null || rawBytes.Length == 0)
+            {
+                return false;
+            }
+
+            using var bitmap = DecodeAnyToBgra(rawBytes);
+            if (bitmap == null)
             {
                 Logger.Warning($"Skipping glTF texture '{source.Name}': unable to decode or transcode image to PNG/JPEG.");
                 return false;
             }
 
-            textureIndex = RegisterEncodedTexture(cacheKey, source.Name, encodedBytes, mimeType, extension);
+            using var ms = bitmap.ConvertToStream(ImageFormat.Png);
+            if (ms.Length == 0)
+            {
+                Logger.Warning($"Skipping glTF texture '{source.Name}': unable to decode or transcode image to PNG/JPEG.");
+                return false;
+            }
+
+            textureIndex = RegisterEncodedTextureFromStream(cacheKey, source.Name, ms, "image/png", ".png");
             return true;
         }
 
-        private int RegisterEncodedTexture(string cacheKey, string displayName, byte[] encodedBytes, string mimeType, string extension)
+        private int RegisterStreamingSourceTexture(string cacheKey, ImportedTexture source, string mimeType, string extension)
+        {
+            if (_textureIndexByKey.TryGetValue(cacheKey, out int existing))
+            {
+                return existing;
+            }
+
+            string cleanName = Path.GetFileNameWithoutExtension(source.Name);
+            if (string.IsNullOrWhiteSpace(cleanName))
+            {
+                cleanName = $"texture_{_images.Count}";
+            }
+
+            int imageIdx = _images.Count;
+            if (_binary)
+            {
+                int bvIdx = _buffer.AddBufferViewFromTexture(source, target: null);
+                _images.Add(new GltfImage
+                {
+                    Name = cleanName,
+                    MimeType = mimeType,
+                    BufferView = bvIdx
+                });
+            }
+            else
+            {
+                string fileName = AllocateUniqueExternalTextureFileName(cleanName, extension);
+                string fullPath = string.IsNullOrEmpty(_exportDirectory)
+                    ? fileName
+                    : Path.Combine(_exportDirectory, fileName);
+                string targetPath = StageOutputPath?.Invoke(fullPath) ?? fullPath;
+                using (var fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 262144))
+                {
+                    source.CopyDataTo(fs);
+                }
+
+                _images.Add(new GltfImage
+                {
+                    Name = cleanName,
+                    MimeType = mimeType,
+                    Uri = Uri.EscapeDataString(fileName)
+                });
+            }
+
+            int texIdx = _textures.Count;
+            _textures.Add(new GltfTexture
+            {
+                Name = cleanName,
+                Sampler = 0,
+                Source = imageIdx
+            });
+
+            _textureIndexByKey[cacheKey] = texIdx;
+            return texIdx;
+        }
+
+        private int RegisterEncodedTextureFromStream(string cacheKey, string displayName, MemoryStream encodedStream, string mimeType, string extension)
         {
             if (_textureIndexByKey.TryGetValue(cacheKey, out int existing))
             {
@@ -961,7 +1057,7 @@ namespace AssetStudio
             int imageIdx = _images.Count;
             if (_binary)
             {
-                int bvIdx = _buffer.AddBufferView(encodedBytes, target: null);
+                int bvIdx = _buffer.AddBufferViewFromMemoryStream(encodedStream, target: null);
                 _images.Add(new GltfImage
                 {
                     Name = cleanName,
@@ -975,7 +1071,19 @@ namespace AssetStudio
                 string fullPath = string.IsNullOrEmpty(_exportDirectory)
                     ? fileName
                     : Path.Combine(_exportDirectory, fileName);
-                File.WriteAllBytes(StageOutputPath?.Invoke(fullPath) ?? fullPath, encodedBytes);
+                string targetPath = StageOutputPath?.Invoke(fullPath) ?? fullPath;
+                using (var fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 262144))
+                {
+                    if (encodedStream.TryGetBuffer(out ArraySegment<byte> seg))
+                    {
+                        fs.Write(seg.AsSpan());
+                    }
+                    else
+                    {
+                        encodedStream.Position = 0;
+                        encodedStream.CopyTo(fs);
+                    }
+                }
 
                 _images.Add(new GltfImage
                 {
@@ -1043,8 +1151,10 @@ namespace AssetStudio
                 return true;
             }
 
-            using var metalBmp = metallicSource?.Data != null ? DecodeAnyToBgra(metallicSource.Data) : null;
-            using var roughBmp = roughnessSource?.Data != null ? DecodeAnyToBgra(roughnessSource.Data) : null;
+            var metalRaw = metallicSource != null && metallicSource.HasData ? metallicSource.ReadBytesTransient() : null;
+            var roughRaw = roughnessSource != null && roughnessSource.HasData ? roughnessSource.ReadBytesTransient() : null;
+            using var metalBmp = metalRaw != null ? DecodeAnyToBgra(metalRaw) : null;
+            using var roughBmp = roughRaw != null ? DecodeAnyToBgra(roughRaw) : null;
 
             if (metalBmp == null && roughBmp == null)
             {
@@ -1055,6 +1165,9 @@ namespace AssetStudio
             int height = metalBmp?.Height ?? roughBmp!.Height;
 
             SKBitmap? resizedRough = null;
+            byte[]? metalPixels = null;
+            byte[]? roughPixels = null;
+            byte[]? packedBgra = null;
             try
             {
                 var effectiveRough = roughBmp;
@@ -1065,13 +1178,14 @@ namespace AssetStudio
                     effectiveRough = resizedRough ?? roughBmp;
                 }
 
-                byte[]? metalPixels = null;
+                int pixelCount = checked(width * height);
+                int byteCount = checked(pixelCount * 4);
                 bool metalHasSmoothnessInAlpha = false;
                 if (metalBmp != null)
                 {
-                    metalPixels = new byte[checked(width * height * 4)];
+                    metalPixels = new byte[byteCount];
                     metalBmp.CopyBgraPixelsTo(metalPixels);
-                    for (int i = 3; i < metalPixels.Length; i += 4)
+                    for (int i = 3; i < byteCount; i += 4)
                     {
                         if (metalPixels[i] < 255)
                         {
@@ -1081,11 +1195,10 @@ namespace AssetStudio
                     }
                 }
 
-                byte[]? roughPixels = null;
                 bool roughIsSmoothness = false;
                 if (effectiveRough != null && effectiveRough.Width == width && effectiveRough.Height == height)
                 {
-                    roughPixels = new byte[checked(width * height * 4)];
+                    roughPixels = new byte[byteCount];
                     effectiveRough.CopyBgraPixelsTo(roughPixels);
                     if (!string.IsNullOrEmpty(roughnessTexName))
                     {
@@ -1098,8 +1211,7 @@ namespace AssetStudio
                 hasMetallicMap = metalPixels != null;
                 hasRoughnessMap = roughPixels != null || (metalPixels != null && metalHasSmoothnessInAlpha);
 
-                int pixelCount = checked(width * height);
-                var packedBgra = new byte[checked(pixelCount * 4)];
+                packedBgra = new byte[byteCount];
 
                 for (int p = 0; p < pixelCount; p++)
                 {
@@ -1129,11 +1241,10 @@ namespace AssetStudio
                     packedBgra[off + 3] = 255;   // A = opaque
                 }
 
-                using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra, width, height, flipVertical: false);
+                using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
                 using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
-                var pngBytes = ms.ToArray();
 
-                textureIndex = RegisterEncodedTexture(cacheKey, $"{matName}_metallicRoughness", pngBytes, "image/png", ".png");
+                textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_metallicRoughness", ms, "image/png", ".png");
                 _packedMrCache[cacheKey] = (textureIndex, hasMetallicMap, hasRoughnessMap);
                 return true;
             }
@@ -1146,7 +1257,7 @@ namespace AssetStudio
         private bool TryPackSpecularGlossToRoughnessTexture(string matName, ImportedTexture specSource, out int textureIndex)
         {
             textureIndex = -1;
-            if (specSource.Data == null || specSource.Data.Length == 0)
+            if (!specSource.HasData)
             {
                 return false;
             }
@@ -1157,7 +1268,13 @@ namespace AssetStudio
                 return true;
             }
 
-            using var specBmp = DecodeAnyToBgra(specSource.Data);
+            var specBytes = specSource.ReadBytesTransient();
+            if (specBytes == null || specBytes.Length == 0)
+            {
+                return false;
+            }
+
+            using var specBmp = DecodeAnyToBgra(specBytes);
             if (specBmp == null)
             {
                 return false;
@@ -1165,11 +1282,13 @@ namespace AssetStudio
 
             int width = specBmp.Width;
             int height = specBmp.Height;
-            var pixels = new byte[checked(width * height * 4)];
+            int pixelCount = checked(width * height);
+            int byteCount = checked(pixelCount * 4);
+            var pixels = new byte[byteCount];
             specBmp.CopyBgraPixelsTo(pixels);
 
             bool hasAlphaSmoothness = false;
-            for (int i = 3; i < pixels.Length; i += 4)
+            for (int i = 3; i < byteCount; i += 4)
             {
                 if (pixels[i] < 255)
                 {
@@ -1183,8 +1302,7 @@ namespace AssetStudio
                 return false;
             }
 
-            int pixelCount = checked(width * height);
-            var packedBgra = new byte[checked(pixelCount * 4)];
+            var packedBgra = new byte[byteCount];
             for (int p = 0; p < pixelCount; p++)
             {
                 int off = p * 4;
@@ -1194,9 +1312,9 @@ namespace AssetStudio
                 packedBgra[off + 3] = 255;
             }
 
-            using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra, width, height, flipVertical: false);
+            using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
             using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
-            textureIndex = RegisterEncodedTexture(cacheKey, $"{matName}_roughness", ms.ToArray(), "image/png", ".png");
+            textureIndex = RegisterEncodedTextureFromStream(cacheKey, $"{matName}_roughness", ms, "image/png", ".png");
             return true;
         }
 
@@ -1204,7 +1322,7 @@ namespace AssetStudio
         {
             textureIndex = -1;
             var source = FindSourceTexture(textureName);
-            if (source == null || source.Data == null || source.Data.Length == 0)
+            if (source == null || !source.HasData)
             {
                 return false;
             }
@@ -1215,13 +1333,15 @@ namespace AssetStudio
                 return textureIndex >= 0;
             }
 
-            using var bmp = DecodeAnyToBgra(source.Data);
+            var sourceBytes = source.ReadBytesTransient();
+            using var bmp = sourceBytes != null ? DecodeAnyToBgra(sourceBytes) : null;
             if (bmp != null && bmp.Width > 0 && bmp.Height > 0)
             {
                 int width = bmp.Width;
                 int height = bmp.Height;
                 int pixelCount = checked(width * height);
-                var pixels = new byte[checked(pixelCount * 4)];
+                int byteCount = checked(pixelCount * 4);
+                var pixels = new byte[byteCount];
                 bmp.CopyBgraPixelsTo(pixels);
 
                 long sumR = 0;
@@ -1264,7 +1384,7 @@ namespace AssetStudio
                         return false;
                     }
 
-                    var packedBgra = new byte[checked(pixelCount * 4)];
+                    var packedBgra = new byte[byteCount];
                     for (int p = 0; p < pixelCount; p++)
                     {
                         int off = p * 4;
@@ -1275,9 +1395,9 @@ namespace AssetStudio
                         packedBgra[off + 3] = 255;
                     }
 
-                    using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra, width, height, flipVertical: false);
+                    using var packedBitmap = ImageExtensions.CreateBgraUnpremulBitmap(packedBgra.AsSpan(0, byteCount), width, height, flipVertical: false);
                     using var ms = packedBitmap.ConvertToStream(ImageFormat.Png);
-                    textureIndex = RegisterEncodedTexture(packedCacheKey, $"{matName}_occlusion", ms.ToArray(), "image/png", ".png");
+                    textureIndex = RegisterEncodedTextureFromStream(packedCacheKey, $"{matName}_occlusion", ms, "image/png", ".png");
                     return true;
                 }
             }
@@ -1285,48 +1405,14 @@ namespace AssetStudio
             return TryRegisterTexture(textureName, out textureIndex);
         }
 
-        private static bool TrySanitizeImageBytes(byte[] rawBytes, out byte[] encodedBytes, out string mimeType, out string extension)
-        {
-            if (IsPng(rawBytes))
-            {
-                encodedBytes = rawBytes;
-                mimeType = "image/png";
-                extension = ".png";
-                return true;
-            }
-
-            if (IsJpeg(rawBytes))
-            {
-                encodedBytes = rawBytes;
-                mimeType = "image/jpeg";
-                extension = ".jpg";
-                return true;
-            }
-
-            using var bitmap = DecodeAnyToBgra(rawBytes);
-            if (bitmap == null)
-            {
-                encodedBytes = Array.Empty<byte>();
-                mimeType = string.Empty;
-                extension = string.Empty;
-                return false;
-            }
-
-            using var ms = bitmap.ConvertToStream(ImageFormat.Png);
-            encodedBytes = ms.ToArray();
-            mimeType = "image/png";
-            extension = ".png";
-            return encodedBytes.Length > 0;
-        }
-
-        private static bool IsPng(byte[] data)
+        private static bool IsPng(ReadOnlySpan<byte> data)
         {
             return data.Length >= 8
                 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
                 && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A;
         }
 
-        private static bool IsJpeg(byte[] data)
+        private static bool IsJpeg(ReadOnlySpan<byte> data)
         {
             return data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
         }

@@ -64,6 +64,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     private readonly BoundVertexStream[] _boundVertexStreams = new BoundVertexStream[8];
     private int _boundVertexStreamCount;
     private GlBufferResource? _boundIndexBuffer;
+    private int _boundIndexByteOffset;
     private PreviewPrimitiveTopology _activeTopology = PreviewPrimitiveTopology.TriangleList;
 
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundConstantBuffer> _boundConstantBuffers = new();
@@ -174,7 +175,9 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
             SupportsConstantBufferRange: true,
             ConstantBufferOffsetAlignment: uboAlignment,
             SupportsMapNoOverwriteCb: true,
-            SupportsInstancedDrawing: true);
+            SupportsInstancedDrawing: true,
+            SupportsIndex16: true,
+            SupportsIndexBufferOffset: true);
     }
 
     public IDisposable EnterContextScope() => _context.EnterScope();
@@ -967,6 +970,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         Array.Clear(_boundVertexStreams);
         _boundVertexStreamCount = 0;
         _boundIndexBuffer = null;
+        _boundIndexByteOffset = 0;
         _gl.UseProgram(0);
     }
 
@@ -1236,16 +1240,31 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         _gl.UseProgram(pipeline.Program);
     }
 
-    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology)
+    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology) =>
+        SetGeometry(vertexBuffer, indexBuffer, vertexStride, topology, indexByteOffset: 0);
+
+    public void SetGeometry(GpuBufferHandle vertexBuffer, GpuBufferHandle indexBuffer, int vertexStride, PreviewPrimitiveTopology topology, int indexByteOffset)
     {
+        if (indexByteOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(indexByteOffset), "Index buffer byte offset must be non-negative.");
+        }
         _boundVertexStreams[0] = new BoundVertexStream(GetBuffer(vertexBuffer), vertexStride, 0);
         _boundVertexStreamCount = 1;
         _boundIndexBuffer = GetBuffer(indexBuffer);
+        _boundIndexByteOffset = indexByteOffset;
         _activeTopology = topology;
     }
 
-    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer)
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer) =>
+        SetVertexStreams(streams, indexBuffer, indexByteOffset: 0);
+
+    public void SetVertexStreams(ReadOnlySpan<GpuVertexStreamBinding> streams, GpuBufferHandle indexBuffer, int indexByteOffset)
     {
+        if (indexByteOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(indexByteOffset), "Index buffer byte offset must be non-negative.");
+        }
         if (streams.Length > _boundVertexStreams.Length)
         {
             throw new ArgumentOutOfRangeException(nameof(streams),
@@ -1260,6 +1279,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         if (indexBuffer.IsValid)
         {
             _boundIndexBuffer = GetBuffer(indexBuffer);
+            _boundIndexByteOffset = indexByteOffset;
         }
     }
 
@@ -1320,8 +1340,11 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         BindPipelineVao(pipeline, _boundIndexBuffer);
         PrepareTopology(_activeTopology, pipeline.Translated.TessellationControlPoints);
 
-        nuint indexByteOffset = (nuint)(startIndex * sizeof(uint));
-        _gl.DrawElements(MapTopology(_activeTopology), indexCount, GlDispatchTable.GL_UNSIGNED_INT, (void*)indexByteOffset);
+        bool is16Bit = _boundIndexBuffer.Kind == PreviewBufferKind.Index16;
+        uint indexType = is16Bit ? GlDispatchTable.GL_UNSIGNED_SHORT : GlDispatchTable.GL_UNSIGNED_INT;
+        int indexStride = is16Bit ? sizeof(ushort) : sizeof(uint);
+        nuint indexByteOffset = checked((nuint)(_boundIndexByteOffset + startIndex * indexStride));
+        _gl.DrawElements(MapTopology(_activeTopology), indexCount, indexType, (void*)indexByteOffset);
         _gl.BindVertexArray(0);
         if (_activeAppendTarget.IsValid && _gl.MemoryBarrier != null)
         {
@@ -1346,20 +1369,23 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         PrepareTopology(_activeTopology, pipeline.Translated.TessellationControlPoints);
 
         uint mode = MapTopology(_activeTopology);
-        void* indexByteOffset = (void*)(nuint)(startIndex * sizeof(uint));
+        bool is16Bit = _boundIndexBuffer.Kind == PreviewBufferKind.Index16;
+        uint indexType = is16Bit ? GlDispatchTable.GL_UNSIGNED_SHORT : GlDispatchTable.GL_UNSIGNED_INT;
+        int indexStride = is16Bit ? sizeof(ushort) : sizeof(uint);
+        void* indexByteOffset = (void*)checked((nuint)(_boundIndexByteOffset + startIndex * indexStride));
         if (startInstance != 0 && _gl.DrawElementsInstancedBaseVertexBaseInstance != null)
         {
-            _gl.DrawElementsInstancedBaseVertexBaseInstance(mode, indexCount, GlDispatchTable.GL_UNSIGNED_INT,
+            _gl.DrawElementsInstancedBaseVertexBaseInstance(mode, indexCount, indexType,
                 indexByteOffset, instanceCount, baseVertex, checked((uint)startInstance));
         }
         else if (baseVertex != 0)
         {
-            _gl.DrawElementsInstancedBaseVertex(mode, indexCount, GlDispatchTable.GL_UNSIGNED_INT,
+            _gl.DrawElementsInstancedBaseVertex(mode, indexCount, indexType,
                 indexByteOffset, instanceCount, baseVertex);
         }
         else
         {
-            _gl.DrawElementsInstanced(mode, indexCount, GlDispatchTable.GL_UNSIGNED_INT,
+            _gl.DrawElementsInstanced(mode, indexCount, indexType,
                 indexByteOffset, instanceCount);
         }
         _gl.BindVertexArray(0);
@@ -2160,6 +2186,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         if (ReferenceEquals(_boundIndexBuffer, resource))
         {
             _boundIndexBuffer = null;
+            _boundIndexByteOffset = 0;
         }
 
         if (resource.TboTexture != 0)
@@ -2619,7 +2646,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     private uint MapBufferTarget(PreviewBufferKind kind) => kind switch
     {
         PreviewBufferKind.Vertex => GlDispatchTable.GL_ARRAY_BUFFER,
-        PreviewBufferKind.Index => GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER,
+        PreviewBufferKind.Index or PreviewBufferKind.Index16 => GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER,
         PreviewBufferKind.Constant => GlDispatchTable.GL_UNIFORM_BUFFER,
         PreviewBufferKind.StructuredShaderResource => _profile.SupportsShaderStorageBuffers
             ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER
