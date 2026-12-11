@@ -1910,6 +1910,8 @@ public partial class MainWindow : Window
                 localContainers.Clear();
 
                 PublishStructureStage(3, "Indexing arena records");
+                var projectIndex = assetsManager.ProjectIndex;
+                var arena = projectIndex.Arena;
                 _ = projectIndex.DrainPendingIndices();
                 var totalCount = arena.Count;
                 var localExportable = new List<int>(totalCount);
