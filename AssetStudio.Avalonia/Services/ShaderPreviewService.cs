@@ -38,6 +38,9 @@ public sealed record Scene3DShaderPrepareOptions(
     }
     internal bool? Use2DRenderer { get; init; }
     internal Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
+    internal Scene3DUrpRendererSettings? UrpSettings { get; init; }
+    internal int AdditionalLightCount { get; init; }
+    internal int ReflectionProbeCount { get; init; }
     internal IReadOnlyDictionary<string, NumericsVector4>? ShaderVectors { get; init; }
     internal bool HasHeightFogVolumes { get; init; }
     internal bool HasSceneShadowmask { get; init; }
@@ -51,7 +54,8 @@ public sealed record Scene3DShaderPrepareOptions(
                 HdrpSettings = environment.HdrpSettings, ShaderVectors = environment.ShaderVectors,
                 HasHeightFogVolumes = environment.HeightFog is { Volumes.Length: > 0 } };
         if (environment?.UsesUniversalPipeline != true) return options;
-        return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Urp, ShaderVectors = environment.ShaderVectors,
+        return (options ?? Default) with { ScenePipeline = RenderPipelineKind.Urp, UrpSettings = environment.UrpSettings,
+            ShaderVectors = environment.ShaderVectors,
             Use2DRenderer = options?.Use2DRenderer ?? (environment.DefaultRenderer == PlayerRenderPipelineSettings.Renderer2D) };
     }
 }
@@ -139,6 +143,7 @@ internal sealed record ShaderPreviewScene(
     internal bool UniversalPipeline { get; init; }
     internal bool HasHeightFogVolumes { get; init; }
     internal Scene3DHdrpFrameSettings? HdrpSettings { get; init; }
+    internal Scene3DUrpRendererSettings? UrpSettings { get; init; }
     internal int RenderQueue { get; init; } = 2000;
     internal RenderPipelineKind PipelineKind { get; init; } = RenderPipelineKind.BuiltIn;
     internal IRenderPipelineProvider? PipelineProvider { get; init; }
@@ -147,10 +152,28 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewDraw? HdrpDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalBufferDepthDraw { get; init; }
     internal ShaderPreviewDraw? HdrpDecalEmissiveDraw { get; init; }
+    internal ShaderPreviewDraw? UrpDepthNormalsDraw { get; init; }
+    internal LegacyShaderPreviewPass? UrpDepthNormalsPass => UrpDepthNormalsDraw?.Pass;
+    internal ShaderPreviewDraw? UrpDecalEmissiveDraw { get; init; }
     internal bool IsHdrpDistortionOnly { get; init; }
     internal ShaderPreviewDraw? HdrpDistortionDraw { get; init; }
     internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
+}
+
+internal enum UrpDynamicTextureKind : byte
+{
+    None = 0,
+    UrpDBuffer0 = 1,
+    UrpDBuffer1 = 2,
+    UrpDBuffer2 = 3,
+    CameraNormalsTexture = 4,
+    RenderingLayersTexture = 5,
+    ScreenSpaceOcclusion = 6,
+    SpecCube0 = 7,
+    SpecCube1 = 8,
+    GlossyEnvironmentCube = 9,
+    ReflectionProbeAtlas = 10
 }
 
 internal sealed record ShaderPreviewTexture(
@@ -398,6 +421,122 @@ internal static partial class ShaderPreviewService
             isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass);
     }
 
+    internal static UrpDynamicTextureKind ClassifyUrpDynamicTexture(string name, ShaderPreviewTextureDimension dimension)
+    {
+        if (dimension == ShaderPreviewTextureDimension.Cube)
+        {
+            return name switch
+            {
+                "unity_SpecCube0" => UrpDynamicTextureKind.SpecCube0,
+                "unity_SpecCube1" => UrpDynamicTextureKind.SpecCube1,
+                "_GlossyEnvironmentCubeMap" => UrpDynamicTextureKind.GlossyEnvironmentCube,
+                _ => UrpDynamicTextureKind.None
+            };
+        }
+
+        if (dimension == ShaderPreviewTextureDimension.Texture2D)
+        {
+            return name switch
+            {
+                "_DBufferTexture0" => UrpDynamicTextureKind.UrpDBuffer0,
+                "_DBufferTexture1" => UrpDynamicTextureKind.UrpDBuffer1,
+                "_DBufferTexture2" => UrpDynamicTextureKind.UrpDBuffer2,
+                "_CameraNormalsTexture" => UrpDynamicTextureKind.CameraNormalsTexture,
+                "_RenderingLayersTexture" or "_CameraRenderingLayersTexture" => UrpDynamicTextureKind.RenderingLayersTexture,
+                "_ScreenSpaceOcclusionTexture" => UrpDynamicTextureKind.ScreenSpaceOcclusion,
+                "urp_ReflProbes_Atlas" => UrpDynamicTextureKind.ReflectionProbeAtlas,
+                _ => UrpDynamicTextureKind.None
+            };
+        }
+
+        return UrpDynamicTextureKind.None;
+    }
+
+    internal static bool IsRuntimeRenderTextureReference(
+        PPtr<Texture> reference,
+        SerializedFile? source,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        CancellationToken token)
+    {
+        if (reference.IsNull || source == null)
+            return false;
+
+        if (!reference.TryGetAssetsFile(out var target) && source.assetsManager?.LazyLoading == true)
+        {
+            loadExternalSources(source, token);
+            reference.ResetCache();
+            reference.TryGetAssetsFile(out target);
+        }
+
+        if (target == null)
+            return false;
+
+        if (target.ObjectInfoDic != null
+            && target.ObjectInfoDic.TryGetValue(reference.m_PathID, out var info)
+            && info != null
+            && (ClassIDType)info.classID is ClassIDType.RenderTexture or ClassIDType.CustomRenderTexture)
+        {
+            return true;
+        }
+
+        if (target.TryGetObject(reference.m_PathID, out var obj)
+            && obj != null
+            && obj.type is ClassIDType.RenderTexture or ClassIDType.CustomRenderTexture)
+        {
+            return true;
+        }
+
+        var handle = source.assetsManager?.ProjectIndex.GetHandle(target, reference.m_PathID);
+        return handle?.Type is ClassIDType.RenderTexture or ClassIDType.CustomRenderTexture;
+    }
+
+    internal static ShaderPreviewScene PrepareUrpDecalProjectorFromReader(ShaderPreviewReader reader,
+        Material? material = null,
+        IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null,
+        CancellationToken cancellationToken = default,
+        bool sceneCameraTextures = true,
+        ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        var effectiveOptions = (sceneOptions ?? Scene3DShaderPrepareOptions.Default) with { ScenePipeline = RenderPipelineKind.Urp };
+        return PrepareCore(shader: null, reader, material,
+            static (_, _) => { },
+            static _ => null,
+            cancellationToken,
+            lights,
+            pipelineRegistry ?? RenderPipelineRegistry.Default,
+            sceneCameraTextures,
+            cache ?? ShaderPreviewSceneCache.Shared,
+            effectiveOptions,
+            forceLinearSkybox: false,
+            isPassCompatible: isPassCompatible,
+            urpDecalProjector: true);
+    }
+
+    internal static ShaderPreviewScene PrepareUrpDecalProjectorForScene3D(Shader shader, Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
+        RenderPipelineRegistry? pipelineRegistry = null, ShaderPreviewSceneCache? cache = null,
+        Scene3DShaderPrepareOptions? sceneOptions = null,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+    {
+        ArgumentNullException.ThrowIfNull(shader);
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateMaterialShaderReference(shader, material);
+
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        var effectiveOptions = (sceneOptions ?? Scene3DShaderPrepareOptions.Default) with { ScenePipeline = RenderPipelineKind.Urp };
+        return PrepareCore(shader, reader, material, loadExternalSources, resolveAsset, cancellationToken,
+            lights, pipelineRegistry ?? RenderPipelineRegistry.Default, sceneCameraTextures: true, effectiveCache,
+            effectiveOptions, forceLinearSkybox: false,
+            isPassCompatible: isPassCompatible ?? IsSceneCompatiblePass,
+            urpDecalProjector: true);
+    }
+
     internal static ShaderPreviewScene PrepareHdrpDecalProjectorForScene3D(Shader shader, Material? material,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
         CancellationToken cancellationToken, IReadOnlyList<ShaderPreviewLight>? lights = null,
@@ -465,7 +604,8 @@ internal static partial class ShaderPreviewService
         Scene3DShaderPrepareOptions? sceneOptions, bool forceLinearSkybox,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null,
         RenderPipelineKind? fallbackPipelineHint = null,
-        bool hdrpDecalProjector = false)
+        bool hdrpDecalProjector = false,
+        bool urpDecalProjector = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         bool unity2019_3 = shader?.version is [2019, 3, ..];
@@ -673,7 +813,11 @@ internal static partial class ShaderPreviewService
                 ? HdrpRenderPipelineProvider.SelectDecalProjectorPass(reader.Name, allPassDefinitions, sceneOptions?.HdrpSettings)
                 : HdrpRenderPipelineProvider.SelectColorPass(reader.Name, allPassDefinitions, values, renderQueue, sceneOptions?.HdrpSettings))
             : null;
+        var urpDecalPass = urpDecalProjector && pipelineProvider.Kind == RenderPipelineKind.Urp
+            ? UrpRenderPipelineProvider.SelectDecalProjectorPass(reader.Name, allPassDefinitions, sceneOptions?.UrpSettings, material)
+            : null;
         bool rendering2D = sceneOptions is { UseUniversalPipeline: true, Use2DRenderer: true }
+            && !urpDecalProjector
             && geometry != ShaderPreviewGeometry.Skybox;
         var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(allPassDefinitions
             .Where(p => !IsShaderPassDisabled(material, p.Name) && !IsShaderPassDisabled(material, p.LightMode))) : null;
@@ -750,6 +894,7 @@ internal static partial class ShaderPreviewService
                 continue;
             }
             bool isColorPass = hdrpColorPass != null ? ReferenceEquals(definition, hdrpColorPass)
+                : urpDecalPass != null ? ReferenceEquals(definition, urpDecalPass)
                 : rendering2D ? ReferenceEquals(definition, renderer2DPass) : WithReaderLock(owner, () =>
                 pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count));
             if (!isColorPass
@@ -764,16 +909,29 @@ internal static partial class ShaderPreviewService
                 IReadOnlySet<string> basePassKeywords = serialized && isBuiltInPipeline
                     ? UnityChanToonPreview.PassKeywords(owner, definition, values, enabled)
                     : enabled;
-                var pass = hdrpColorPass != null
-                    ? WithReaderLock(owner, () => hdrpDecalProjector
+                LegacyShaderPreviewPass pass;
+                if (hdrpColorPass != null)
+                {
+                    pass = WithReaderLock(owner, () => hdrpDecalProjector
                         ? HdrpRenderPipelineProvider.PrepareDecalProjectorPass(
                             owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings)
                         : HdrpRenderPipelineProvider.PreparePass(
-                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions, renderQueue))
-                    : PrepareColorPassWithFallback(
+                            owner, ownerSub, definition, basePassKeywords, values, effectivePassPredicate, sceneOptions?.HdrpSettings, sceneOptions, renderQueue));
+                }
+                else if (urpDecalPass != null)
+                {
+                    var (decalKw, decalAllowed) = WithReaderLock(owner, () =>
+                        UrpRenderPipelineProvider.BuildDecalProjectorPassKeywords(owner, definition, basePassKeywords, sceneOptions?.UrpSettings));
+                    pass = WithReaderLock(owner, () =>
+                        PrepareUniversalPassBestMatch(owner, ownerSub, definition, decalKw, values, decalAllowed, effectivePassPredicate));
+                }
+                else
+                {
+                    pass = PrepareColorPassWithFallback(
                         owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
                         forceLinearSkybox ? null : sceneOptions,
                         forceLinearSkybox ? null : effectivePassPredicate);
+                }
                 if (additive)
                 {
                     for (int i = 1; i < lights.Count; i++)
@@ -787,6 +945,7 @@ internal static partial class ShaderPreviewService
                     bool eligibleForInstancing = sceneOptions != null
                         && !forceLinearSkybox
                         && !hdrpDecalProjector
+                        && !urpDecalProjector
                         && renderQueue <= 2500
                         && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles
                         && sceneOptions.TerrainLayers == null
@@ -1178,6 +1337,8 @@ internal static partial class ShaderPreviewService
         ShaderPreviewDraw? hdrpDepthDraw = null;
         ShaderPreviewDraw? hdrpDecalBufferDepthDraw = null;
         ShaderPreviewDraw? hdrpDecalEmissiveDraw = null;
+        ShaderPreviewDraw? urpDepthNormalsDraw = null;
+        ShaderPreviewDraw? urpDecalEmissiveDraw = null;
         bool isHdrpDistortionOnly = hdrpColorPass != null && IsMode(hdrpColorPass, "DistortionVectors");
         ShaderPreviewDraw? hdrpDistortionDraw = isHdrpDistortionOnly && preparedDraws.Length > 0 ? preparedDraws[0] : null;
         if (hdrpDecalProjector && values.TryGetValue("_AffectEmission", out var affectEmission) && affectEmission.X != 0f)
@@ -1191,6 +1352,66 @@ internal static partial class ShaderPreviewService
                     emissiveDef.Reader, emissiveDef.Sub, emissiveDef.Pass, enabled, values, effectivePassPredicate, sceneOptions?.HdrpSettings));
                 hdrpDecalEmissiveDraw = new(emissivePass, lights[0]);
                 PrepareInputs(hdrpDecalEmissiveDraw, output: null);
+            }
+        }
+        if (urpDecalProjector && urpDecalPass != null && !IsMode(urpDecalPass, "DecalProjectorForwardEmissive")
+            && (sceneOptions?.UrpSettings is null or { DecalTechnique: not 2 })
+            && (!values.TryGetValue("_AffectEmission", out var urpAffectEmission) || urpAffectEmission.X != 0f))
+        {
+            var emissiveDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+                IsMode(p.Pass, "DecalProjectorForwardEmissive") &&
+                !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
+            if (emissiveDef.Pass != null)
+            {
+                try
+                {
+                    var (emissiveKw, emissiveAllowed) = WithReaderLock(emissiveDef.Reader, () =>
+                        UrpRenderPipelineProvider.BuildDecalProjectorPassKeywords(emissiveDef.Reader, emissiveDef.Pass, enabled, sceneOptions?.UrpSettings));
+                    var emissivePass = WithReaderLock(emissiveDef.Reader, () =>
+                        PrepareUniversalPassBestMatch(emissiveDef.Reader, emissiveDef.Sub, emissiveDef.Pass, emissiveKw, values, emissiveAllowed, effectivePassPredicate));
+                    var candidateEmissive = new ShaderPreviewDraw(emissivePass, lights[0]);
+                    PrepareInputs(candidateEmissive, output: null);
+                    urpDecalEmissiveDraw = candidateEmissive;
+                }
+                catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+                {
+                    urpDecalEmissiveDraw = null;
+                }
+            }
+        }
+        if (!hdrpDecalProjector && !urpDecalProjector && !forceLinearSkybox
+            && pipelineProvider.Kind == RenderPipelineKind.Urp
+            && sceneOptions?.UrpSettings is { RequiresDepthNormalsPrepass: true } urpPrepassSettings
+            && renderQueue <= 2500)
+        {
+            var depthNormalsDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11
+                && (IsMode(p.Pass, "DepthNormals") || IsMode(p.Pass, "DepthNormalsOnly"))
+                && !IsShaderPassDisabled(material, p.Pass.Name)
+                && !IsShaderPassDisabled(material, p.Pass.LightMode));
+            if (depthNormalsDef.Pass != null)
+            {
+                try
+                {
+                    var dnKeywords = new HashSet<string>(enabled, StringComparer.Ordinal);
+                    var dnAllowed = new HashSet<string>(StringComparer.Ordinal);
+                    var dnDeclared = WithReaderLock(depthNormalsDef.Reader, () => depthNormalsDef.Reader.GetDeclaredKeywords(depthNormalsDef.Pass));
+                    if (urpPrepassSettings.DecalLayers && dnDeclared.Contains("_WRITE_RENDERING_LAYERS"))
+                    {
+                        dnKeywords.Add("_WRITE_RENDERING_LAYERS");
+                        dnAllowed.Add("_WRITE_RENDERING_LAYERS");
+                    }
+                    var dnPass = WithReaderLock(depthNormalsDef.Reader, () =>
+                        PrepareUniversalPassBestMatch(depthNormalsDef.Reader, depthNormalsDef.Sub, depthNormalsDef.Pass, dnKeywords, values, dnAllowed, effectivePassPredicate));
+                    var instancedDnPass = TryPrepareInstancedPassVariant(
+                        depthNormalsDef.Reader, depthNormalsDef.Sub, depthNormalsDef.Pass, dnPass, values, effectivePassPredicate);
+                    var candidateDn = new ShaderPreviewDraw(dnPass, lights[0]) { InstancedPass = instancedDnPass };
+                    PrepareInputs(candidateDn, output: null);
+                    urpDepthNormalsDraw = EnsureInstancedDrawInputs(candidateDn);
+                }
+                catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
+                {
+                    urpDepthNormalsDraw = null;
+                }
             }
         }
         if (!hdrpDecalProjector && !isHdrpDistortionOnly && sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp
@@ -1280,7 +1501,7 @@ internal static partial class ShaderPreviewService
                 }
             }
         }
-        if (!hdrpDecalProjector && sceneOptions != null && !forceLinearSkybox
+        if (!hdrpDecalProjector && !urpDecalProjector && sceneOptions != null && !forceLinearSkybox
             && geometry is ShaderPreviewGeometry.Sphere or ShaderPreviewGeometry.Plane or ShaderPreviewGeometry.Terrain or ShaderPreviewGeometry.Particles)
         {
             if (!IsShaderPassDisabled(material, "ShadowCaster"))
@@ -1302,6 +1523,7 @@ internal static partial class ShaderPreviewService
             MotionPreview.UsesHistory(imageEffect) ||
             geometry == ShaderPreviewGeometry.Particles || HasAnimatedOperations(operations) ||
             (hdrpDecalEmissiveDraw != null && HasAnimatedOperations([hdrpDecalEmissiveDraw])) ||
+            (urpDecalEmissiveDraw != null && HasAnimatedOperations([urpDecalEmissiveDraw])) ||
             (hdrpDistortionDraw != null && !isHdrpDistortionOnly && HasAnimatedOperations([hdrpDistortionDraw]));
 
         if (shadowCasterDraw != null)
@@ -1338,6 +1560,7 @@ internal static partial class ShaderPreviewService
             TerrainMesh = terrainMesh, SampleFontName = sampleFontName,
             UniversalPipeline = detectedPipelineKind == RenderPipelineKind.Urp,
             HdrpSettings = sceneOptions?.HdrpSettings,
+            UrpSettings = sceneOptions?.UrpSettings,
             HasHeightFogVolumes = sceneOptions?.HasHeightFogVolumes == true,
             RenderQueue = renderQueue,
             PipelineKind = detectedPipelineKind, PipelineProvider = pipelineProvider,
@@ -1346,6 +1569,8 @@ internal static partial class ShaderPreviewService
             HdrpDepthDraw = hdrpDepthDraw,
             HdrpDecalBufferDepthDraw = hdrpDecalBufferDepthDraw,
             HdrpDecalEmissiveDraw = hdrpDecalEmissiveDraw,
+            UrpDepthNormalsDraw = urpDepthNormalsDraw,
+            UrpDecalEmissiveDraw = urpDecalEmissiveDraw,
             IsHdrpDistortionOnly = isHdrpDistortionOnly,
             HdrpDistortionDraw = hdrpDistortionDraw,
             ShadowCasterDraw = shadowCasterDraw,
@@ -1459,32 +1684,45 @@ internal static partial class ShaderPreviewService
             ShaderPreviewTexture? texture = null;
             if (hasBoundMaterialTexture && material != null && textureSlots.TryGetValue(name, out var slot))
             {
-                try
+                if (IsRuntimeRenderTextureReference(slot.m_Texture, material.assetsFile, loadExternalSources, cancellationToken))
                 {
-                    var asset = Resolve(material.assetsFile, slot.m_Texture);
-                    if (shader?.version is [7000, 0, ..] && reader.Name == "GUI/Text Shader" && image && name == "_MainTex" &&
-                        asset is Texture2D { m_Width: 0, m_Height: 0, m_TextureFormat: TextureFormat.Alpha8, image_data.Size: 0 } atlas)
-                    {
-                        var font = DynamicFontMaterialPreview.FindOwner(material, atlas, resolveAsset, cancellationToken);
-                        texture = DynamicFontMaterialPreview.CreateSample(font);
-                        sampleFontName = font.m_Name;
-                        geometry = ShaderPreviewGeometry.Plane;
-                    }
-                    else
-                    {
-                        texture = ReadTexture(asset, dimension, linearColorSpace: linearColorSpace, cache: cache);
-                    }
+                    // Runtime RenderTexture slots (ClassID 84/86) carry no static pixel data on disk;
+                    // bind a safe neutral fallback texture matching the shader's declared default instead of failing the material.
+                    texture = reader.TextureDefaults.TryGetValue(name, out string? rtDeclared)
+                        ? CreateDeclaredTexture(name, rtDeclared, dimension, linearColorSpace, pipelineProvider, sceneCameraTextures)
+                        : (dimension == ShaderPreviewTextureDimension.Texture2D
+                            ? CreateSolidTexture([128, 128, 128, 255], 1)
+                            : SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, sceneCameraTextures));
                 }
-                catch (Exception ex) when (sceneCameraTextures && ex is IOException or InvalidDataException or NotSupportedException)
+                else
                 {
-                    throw new Scene3DMaterialTextureException(
-                        $"Material '{material.m_Name}', texture '{name}' (FileID {slot.m_Texture.m_FileID}, PathID {slot.m_Texture.m_PathID}): {ex.Message}", ex);
-                }
-                catch (Exception ex) when (pipelineProvider.Kind != RenderPipelineKind.Hdrp
-                    && ex is NotSupportedException or InvalidDataException
-                    && (pipelineProvider.AllowSoftUniformFallbacks || !IsPrimaryColorTexture(name)))
-                {
-                    Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                    try
+                    {
+                        var asset = Resolve(material.assetsFile, slot.m_Texture);
+                        if (shader?.version is [7000, 0, ..] && reader.Name == "GUI/Text Shader" && image && name == "_MainTex" &&
+                            asset is Texture2D { m_Width: 0, m_Height: 0, m_TextureFormat: TextureFormat.Alpha8, image_data.Size: 0 } atlas)
+                        {
+                            var font = DynamicFontMaterialPreview.FindOwner(material, atlas, resolveAsset, cancellationToken);
+                            texture = DynamicFontMaterialPreview.CreateSample(font);
+                            sampleFontName = font.m_Name;
+                            geometry = ShaderPreviewGeometry.Plane;
+                        }
+                        else
+                        {
+                            texture = ReadTexture(asset, dimension, linearColorSpace: linearColorSpace, cache: cache);
+                        }
+                    }
+                    catch (Exception ex) when (sceneCameraTextures && ex is IOException or InvalidDataException or NotSupportedException)
+                    {
+                        throw new Scene3DMaterialTextureException(
+                            $"Material '{material.m_Name}', texture '{name}' (FileID {slot.m_Texture.m_FileID}, PathID {slot.m_Texture.m_PathID}): {ex.Message}", ex);
+                    }
+                    catch (Exception ex) when (pipelineProvider.Kind != RenderPipelineKind.Hdrp
+                        && ex is NotSupportedException or InvalidDataException
+                        && (pipelineProvider.AllowSoftUniformFallbacks || !IsPrimaryColorTexture(name)))
+                    {
+                        Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                    }
                 }
             }
             bool useReversedZDefaults = sceneCameraTextures;
@@ -1721,7 +1959,8 @@ internal static partial class ShaderPreviewService
 
     private static bool HasAnySceneRuntimeFeature(Scene3DShaderPrepareOptions options) =>
         options.EnableShadows || options.EnableAdditionalLights || options.EnableLightmap
-        || options.EnableDirLightmap || options.EnableShadowmask || options.FogMode != 0;
+        || options.EnableDirLightmap || options.EnableShadowmask || options.FogMode != 0
+        || options.UrpSettings.HasValue || options.ReflectionProbeCount > 0 || options.AdditionalLightCount > 0;
 
     private static readonly Scene3DShaderPrepareOptions MinimalScene3DOptions = new(
         EnableShadows: false,
@@ -1897,7 +2136,7 @@ internal static partial class ShaderPreviewService
         return false;
     }
 
-    private static (HashSet<string> Keywords, HashSet<string> AllowedRuntime) BuildScene3DPassKeywords(
+    internal static (HashSet<string> Keywords, HashSet<string> AllowedRuntime) BuildScene3DPassKeywords(
         ShaderPreviewReader reader,
         ShaderPreviewPassDefinition pass,
         RenderPipelineKind pipelineKind,
@@ -1977,13 +2216,55 @@ internal static partial class ShaderPreviewService
             keywords.Add("SHADOWS_OFF");
         }
 
-        // 2. Additional Lights (+ clean Forward+ / vertex-lights fallback when non-Forward+ is stripped)
+        // 2. Additional Lights & URP Forward+ / Cluster Light Loop
         // On Built-in ForwardBase, LIGHTMAP_ON and VERTEXLIGHT_ON are mutually exclusive in Unity's multi_compile_fwdbase.
         bool builtInLightmapActive = pipelineKind == RenderPipelineKind.BuiltIn
             && options.EnableLightmap
             && passDeclared.Contains("LIGHTMAP_ON");
 
-        if (options.EnableAdditionalLights)
+        var urpSettings = pipelineKind == RenderPipelineKind.Urp ? options.UrpSettings : null;
+        bool shaderHasForwardPlus = passDeclared.Contains("_CLUSTER_LIGHT_LOOP") || passDeclared.Contains("_FORWARD_PLUS");
+        bool preferForwardPlus = pipelineKind == RenderPipelineKind.Urp
+            && shaderHasForwardPlus
+            && (urpSettings is { RenderingMode: 2 }
+                || options.AdditionalLightCount > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
+                || options.ReflectionProbeCount > 2);
+
+        if (preferForwardPlus)
+        {
+            keywords.Remove("_ADDITIONAL_LIGHTS");
+            keywords.Remove("_ADDITIONAL_LIGHTS_VERTEX");
+            if (passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
+            {
+                keywords.Add("_CLUSTER_LIGHT_LOOP");
+                allowed.Add("_CLUSTER_LIGHT_LOOP");
+            }
+            if (passDeclared.Contains("_FORWARD_PLUS"))
+            {
+                allowed.Add("_FORWARD_PLUS");
+                if (!passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
+                {
+                    keywords.Add("_FORWARD_PLUS");
+                }
+            }
+            if (passDeclared.Contains("_REFLECTION_PROBE_ATLAS"))
+            {
+                keywords.Add("_REFLECTION_PROBE_ATLAS");
+                allowed.Add("_REFLECTION_PROBE_ATLAS");
+            }
+            if ((urpSettings?.ReflectionProbeBlending ?? true))
+            {
+                EnableIfDeclared("_REFLECTION_PROBE_BLENDING");
+                EnableIfDeclared("REFLECTION_PROBE_BLENDING");
+            }
+            if ((urpSettings?.ReflectionProbeBoxProjection ?? true))
+            {
+                EnableIfDeclared("_REFLECTION_PROBE_BOX_PROJECTION");
+                EnableIfDeclared("REFLECTION_PROBE_BOX_PROJECTION");
+            }
+            EnableIfDeclared("REFLECTION_PROBE_ROTATION");
+        }
+        else if (options.EnableAdditionalLights)
         {
             if (pipelineKind != RenderPipelineKind.BuiltIn)
             {
@@ -2001,13 +2282,18 @@ internal static partial class ShaderPreviewService
                     keywords.Add("_ADDITIONAL_LIGHTS");
                     allowed.Add("_ADDITIONAL_LIGHTS");
                 }
-                else if (passDeclared.Contains("_FORWARD_PLUS"))
-                {
-                    keywords.Add("_FORWARD_PLUS");
-                }
                 else if (passDeclared.Contains("_CLUSTER_LIGHT_LOOP"))
                 {
                     keywords.Add("_CLUSTER_LIGHT_LOOP");
+                    if (passDeclared.Contains("_REFLECTION_PROBE_ATLAS"))
+                    {
+                        keywords.Add("_REFLECTION_PROBE_ATLAS");
+                        allowed.Add("_REFLECTION_PROBE_ATLAS");
+                    }
+                }
+                else if (passDeclared.Contains("_FORWARD_PLUS"))
+                {
+                    keywords.Add("_FORWARD_PLUS");
                 }
                 else if (passDeclared.Contains("_ADDITIONAL_LIGHTS_VERTEX"))
                 {
@@ -2032,6 +2318,72 @@ internal static partial class ShaderPreviewService
             keywords.Remove("_FORWARD_PLUS");
             keywords.Remove("_CLUSTER_LIGHT_LOOP");
             keywords.Remove("VERTEXLIGHT_ON");
+        }
+
+        // 2b. URP Forward Reflection Probe Blending / Box Projection / Atlas, Decals, and SSAO
+        if (pipelineKind == RenderPipelineKind.Urp)
+        {
+            if (!preferForwardPlus && (urpSettings.HasValue || options.ReflectionProbeCount > 0))
+            {
+                bool enableBlending = (urpSettings?.ReflectionProbeBlending ?? true)
+                    && (options.ReflectionProbeCount >= 2 || (urpSettings is { ReflectionProbeBlending: true } && options.ReflectionProbeCount != 1));
+                bool enableBoxProj = (urpSettings?.ReflectionProbeBoxProjection ?? true)
+                    && (options.ReflectionProbeCount > 0 || urpSettings is { ReflectionProbeBoxProjection: true });
+                if (enableBlending)
+                {
+                    EnableIfDeclared("_REFLECTION_PROBE_BLENDING");
+                    EnableIfDeclared("REFLECTION_PROBE_BLENDING");
+                }
+                if (enableBoxProj)
+                {
+                    EnableIfDeclared("_REFLECTION_PROBE_BOX_PROJECTION");
+                    EnableIfDeclared("REFLECTION_PROBE_BOX_PROJECTION");
+                }
+                if (options.ReflectionProbeCount > 0 || urpSettings is { ReflectionProbeAtlas: true })
+                {
+                    EnableIfDeclared("REFLECTION_PROBE_ROTATION");
+                }
+                if (urpSettings is { ReflectionProbeAtlas: true })
+                {
+                    EnableIfDeclared("_REFLECTION_PROBE_ATLAS");
+                }
+            }
+
+            // Decals (DBuffer MRT1/2/3, DecalLayers, WriteRenderingLayers)
+            keywords.Remove("_DBUFFER_MRT1");
+            keywords.Remove("_DBUFFER_MRT2");
+            keywords.Remove("_DBUFFER_MRT3");
+            keywords.Remove("_DECAL_LAYERS");
+            keywords.Remove("_WRITE_RENDERING_LAYERS");
+            if (urpSettings is { DecalTechnique: 1 } dBufferUrp)
+            {
+                string mrtKeyword = dBufferUrp.DBufferSurfaceData switch
+                {
+                    1 => "_DBUFFER_MRT2",
+                    2 => "_DBUFFER_MRT3",
+                    _ => "_DBUFFER_MRT1"
+                };
+                EnableIfDeclared(mrtKeyword);
+                if (dBufferUrp.DecalLayers)
+                {
+                    EnableIfDeclared("_DECAL_LAYERS");
+                    EnableIfDeclared("_WRITE_RENDERING_LAYERS");
+                }
+            }
+            else if (urpSettings is { DecalTechnique: 2, DecalLayers: true })
+            {
+                EnableIfDeclared("_WRITE_RENDERING_LAYERS");
+            }
+
+            // SSAO
+            if (urpSettings is { SsaoEnabled: true })
+            {
+                EnableIfDeclared("_SCREEN_SPACE_OCCLUSION");
+            }
+            else
+            {
+                keywords.Remove("_SCREEN_SPACE_OCCLUSION");
+            }
         }
 
         // 3. Lightmaps
@@ -2084,6 +2436,15 @@ internal static partial class ShaderPreviewService
         }
 
         return (keywords, allowed);
+
+        void EnableIfDeclared(string keyword)
+        {
+            if (passDeclared.Contains(keyword))
+            {
+                keywords.Add(keyword);
+                allowed.Add(keyword);
+            }
+        }
     }
 
     private static string? GetFogKeyword(int fogMode) => fogMode switch
@@ -3774,7 +4135,7 @@ internal static partial class ShaderPreviewService
                 "unity_SpecCube0_ProbePosition" or "unity_SpecCube1_ProbePosition" => NumericsVector4.Zero,
                 "unity_SpecCube0_BoxMin" or "unity_SpecCube1_BoxMin" => new NumericsVector4(-1, -1, -1, 1),
                 "unity_SpecCube0_BoxMax" or "unity_SpecCube1_BoxMax" => new NumericsVector4(1, 1, 1, 1),
-                "unity_SpecCube0_Rotation" or "unity_SpecCube1_Rotation" => NumericsVector4.UnitW,
+                "unity_SpecCube0_Rotation" or "unity_SpecCube0_ProbeRotation" or "unity_SpecCube1_Rotation" or "unity_SpecCube1_ProbeRotation" => NumericsVector4.UnitW,
                 "unity_LODFade" => new NumericsVector4(1f, 16f, 0f, 0f),
                 _ => null
             };

@@ -124,7 +124,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 30;
+        internal const int Scene3DLayoutCacheFormatVersion = 31;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -701,6 +701,8 @@ namespace AssetStudio.Indexing
                 .Concat(snapshot.UniqueMeshes.Select(mesh => mesh.MeshOriginalPath ?? string.Empty))
                 .Concat(snapshot.Environment?.HdrpDecalProjectors?.Select(decal => decal.MaterialOriginalPath ?? string.Empty)
                     ?? Array.Empty<string>())
+                .Concat(snapshot.Environment?.UrpDecalProjectors?.Select(decal => decal.MaterialOriginalPath ?? string.Empty)
+                    ?? Array.Empty<string>())
                 .Distinct(StringComparer.Ordinal).ToArray();
             var originIndices = assetOrigins.Select((value, index) => (value, index))
                 .ToDictionary(pair => pair.value, pair => pair.index, StringComparer.Ordinal);
@@ -786,6 +788,16 @@ namespace AssetStudio.Indexing
                     for (int d = 0; d < preDecals.Count; d++)
                     {
                         var decal = preDecals[d];
+                        InternFileName(decal.SourceFileName);
+                        InternFileName(decal.MaterialSourceFileName);
+                        InternMaterialName(decal.MaterialName);
+                    }
+                }
+                if (preEnv.UrpDecalProjectors is { Count: > 0 } preUrpDecals)
+                {
+                    for (int d = 0; d < preUrpDecals.Count; d++)
+                    {
+                        var decal = preUrpDecals[d];
                         InternFileName(decal.SourceFileName);
                         InternFileName(decal.MaterialSourceFileName);
                         InternMaterialName(decal.MaterialName);
@@ -1129,6 +1141,12 @@ namespace AssetStudio.Indexing
                     WriteCameraVolumes(bw, env.CameraVolumes);
                     WriteHdrpVolumes(bw, env.HdrpVolumes, InternFileName);
                     WriteHdrpDecalProjectors(bw, env.HdrpDecalProjectors, InternFileName, InternMaterialName, originIndices);
+                    WriteUrpSettings(bw, env.UrpSettings);
+                    bw.Write(env.UrpDecalProjectors != null);
+                    if (env.UrpDecalProjectors != null)
+                    {
+                        WriteHdrpDecalProjectors(bw, env.UrpDecalProjectors, InternFileName, InternMaterialName, originIndices);
+                    }
                     WriteShaderVectors(bw, env.ShaderVectors);
                     bw.Write(env.HeightFog != null);
                     if (env.HeightFog is { } fog)
@@ -1694,6 +1712,10 @@ namespace AssetStudio.Indexing
                 var cameraVolumes = ReadCameraVolumes(br);
                 var hdrpVolumes = ReadHdrpVolumes(br, fileNames);
                 var hdrpDecalProjectors = ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins);
+                var urpSettings = ReadUrpSettings(br);
+                Scene3DHdrpDecalProjectorInfo[]? urpDecalProjectors = br.ReadBoolean()
+                    ? ReadHdrpDecalProjectors(br, fileNames, materialNames, assetOrigins)
+                    : null;
                 var shaderVectors = ReadShaderVectors(br);
                 Scene3DHeightFog? fog = null;
                 if (br.ReadBoolean())
@@ -1749,6 +1771,8 @@ namespace AssetStudio.Indexing
                     HdrpSettings = hdrp,
                     HdrpVolumes = hdrpVolumes,
                     HdrpDecalProjectors = hdrpDecalProjectors,
+                    UrpSettings = urpSettings,
+                    UrpDecalProjectors = urpDecalProjectors,
                     HeightFog = fog,
                     Cameras = cameras,
                     GroupSelectors = groupSelectors,
@@ -2198,32 +2222,148 @@ namespace AssetStudio.Indexing
             return new(br.ReadUInt32(), br.ReadBoolean() ? ReadVec3(br) : null);
         }
 
+        private static void WriteUrpSettings(BinaryWriter bw, Scene3DUrpRendererSettings? settings)
+        {
+            bw.Write(settings.HasValue);
+            if (settings is not { } urp) return;
+            bw.Write(urp.RenderingMode);
+            bw.Write(urp.DecalTechnique);
+            bw.Write(urp.DBufferSurfaceData);
+            bw.Write(urp.DecalLayers);
+            bw.Write(urp.DecalNormalBlend);
+            bw.Write(urp.DecalMaxDrawDistance);
+            bw.Write(urp.SsaoEnabled);
+            bw.Write(urp.SsaoIntensity);
+            bw.Write(urp.SsaoRadius);
+            bw.Write(urp.SsaoDirectLightingStrength);
+            bw.Write(urp.ReflectionProbeBlending);
+            bw.Write(urp.ReflectionProbeBoxProjection);
+            bw.Write(urp.ReflectionProbeAtlas);
+        }
+
+        private static Scene3DUrpRendererSettings? ReadUrpSettings(BinaryReader br)
+        {
+            if (!br.ReadBoolean()) return null;
+            int renderingMode = br.ReadInt32();
+            int decalTechnique = br.ReadInt32();
+            int dBufferSurfaceData = br.ReadInt32();
+            bool decalLayers = br.ReadBoolean();
+            int decalNormalBlend = br.ReadInt32();
+            float decalMaxDrawDistance = br.ReadSingle();
+            bool ssaoEnabled = br.ReadBoolean();
+            float ssaoIntensity = br.ReadSingle();
+            float ssaoRadius = br.ReadSingle();
+            float ssaoDirectLightingStrength = br.ReadSingle();
+            bool reflectionProbeBlending = br.ReadBoolean();
+            bool reflectionProbeBoxProjection = br.ReadBoolean();
+            bool reflectionProbeAtlas = br.ReadBoolean();
+            if (renderingMode is < 0 or > 2
+                || decalTechnique is < 0 or > 2
+                || dBufferSurfaceData is < 0 or > 2
+                || decalNormalBlend is < 0 or > 2)
+            {
+                throw new InvalidDataException("Invalid URP renderer settings layout.");
+            }
+            return new Scene3DUrpRendererSettings(
+                RenderingMode: renderingMode,
+                DecalTechnique: decalTechnique,
+                DBufferSurfaceData: dBufferSurfaceData,
+                DecalLayers: decalLayers,
+                DecalNormalBlend: decalNormalBlend,
+                DecalMaxDrawDistance: decalMaxDrawDistance,
+                SsaoEnabled: ssaoEnabled,
+                SsaoIntensity: ssaoIntensity,
+                SsaoRadius: ssaoRadius,
+                SsaoDirectLightingStrength: ssaoDirectLightingStrength,
+                ReflectionProbeBlending: reflectionProbeBlending,
+                ReflectionProbeBoxProjection: reflectionProbeBoxProjection,
+                ReflectionProbeAtlas: reflectionProbeAtlas);
+        }
+
         private static void WriteCameraVolumes(BinaryWriter bw, Scene3DCameraVolumeStack? stack)
         {
             bw.Write(stack != null);
             if (stack == null) return;
             bw.Write(stack.HdrGrading);
             WriteGrading(bw, stack.InspectionGrading);
+            bw.Write(stack.DefaultProfile != null);
+            if (stack.DefaultProfile is { } defaultProfile)
+            {
+                WriteColorVolume(bw, defaultProfile);
+            }
             bw.Write(stack.Volumes.Count);
             foreach (var volume in stack.Volumes)
             {
-                bw.Write(volume.Layer);
-                WriteGroups(bw, volume.Groups);
-                bw.Write(volume.Weight);
-                bw.Write(volume.BlendDistance);
-                WriteOverride(volume.PostExposure);
-                WriteOverride(volume.Contrast);
-                WriteOverride(volume.Saturation);
-                bw.Write(volume.Tonemapping is { } mode ? (int)mode : -1);
-                bw.Write(volume.Colliders?.Length ?? -1);
-                if (volume.Colliders == null) continue;
+                WriteColorVolume(bw, volume);
+            }
+        }
+
+        private static void WriteColorVolume(BinaryWriter bw, Scene3DColorVolume volume)
+        {
+            bw.Write(volume.Layer);
+            WriteGroups(bw, volume.Groups);
+            bw.Write(volume.Weight);
+            bw.Write(volume.BlendDistance);
+            WriteNullableFloat(bw, volume.PostExposure);
+            WriteNullableFloat(bw, volume.Contrast);
+            WriteNullableFloat(bw, volume.Saturation);
+            bw.Write(volume.Tonemapping is { } mode ? (int)mode : -1);
+            bw.Write(volume.Colliders?.Length ?? -1);
+            if (volume.Colliders != null)
+            {
                 foreach (var collider in volume.Colliders) WriteCollider(bw, collider);
             }
 
-            void WriteOverride(float? value)
+            byte extFlags = 0;
+            if (volume.ColorFilter.HasValue) extFlags |= 1 << 0;
+            if (volume.HueShift.HasValue) extFlags |= 1 << 1;
+            if (volume.Bloom != null) extFlags |= 1 << 2;
+            if (volume.Vignette != null) extFlags |= 1 << 3;
+            if (volume.WhiteBalance != null) extFlags |= 1 << 4;
+            if (volume.LiftGammaGain != null) extFlags |= 1 << 5;
+            if (volume.ShadowsMidtonesHighlights != null) extFlags |= 1 << 6;
+            bw.Write(extFlags);
+
+            if (volume.ColorFilter is { } colorFilter) WriteVec3(bw, colorFilter);
+            if (volume.HueShift is { } hueShift) bw.Write(hueShift);
+            if (volume.Bloom is { } bloom)
             {
-                bw.Write(value.HasValue);
-                if (value is { } v) bw.Write(v);
+                WriteNullableBool(bw, bloom.Enabled);
+                WriteNullableFloat(bw, bloom.Threshold);
+                WriteNullableFloat(bw, bloom.Intensity);
+                WriteNullableFloat(bw, bloom.Scatter);
+                WriteNullableFloat(bw, bloom.Clamp);
+                WriteNullableVec3(bw, bloom.TintLinear);
+            }
+            if (volume.Vignette is { } vignette)
+            {
+                WriteNullableBool(bw, vignette.Enabled);
+                WriteNullableVec3(bw, vignette.ColorLinear);
+                WriteNullableVec2(bw, vignette.Center);
+                WriteNullableFloat(bw, vignette.Intensity);
+                WriteNullableFloat(bw, vignette.Smoothness);
+                WriteNullableBool(bw, vignette.Rounded);
+            }
+            if (volume.WhiteBalance is { } wb)
+            {
+                WriteNullableFloat(bw, wb.Temperature);
+                WriteNullableFloat(bw, wb.Tint);
+            }
+            if (volume.LiftGammaGain is { } lgg)
+            {
+                WriteNullableVec4(bw, lgg.Lift);
+                WriteNullableVec4(bw, lgg.Gamma);
+                WriteNullableVec4(bw, lgg.Gain);
+            }
+            if (volume.ShadowsMidtonesHighlights is { } smh)
+            {
+                WriteNullableVec4(bw, smh.Shadows);
+                WriteNullableVec4(bw, smh.Midtones);
+                WriteNullableVec4(bw, smh.Highlights);
+                WriteNullableFloat(bw, smh.ShadowsStart);
+                WriteNullableFloat(bw, smh.ShadowsEnd);
+                WriteNullableFloat(bw, smh.HighlightsStart);
+                WriteNullableFloat(bw, smh.HighlightsEnd);
             }
         }
 
@@ -2232,31 +2372,100 @@ namespace AssetStudio.Indexing
             if (!br.ReadBoolean()) return null;
             bool hdr = br.ReadBoolean();
             var grading = ReadGrading(br);
+            Scene3DColorVolume? defaultProfile = br.ReadBoolean() ? ReadColorVolume(br) : null;
             int count = br.ReadInt32();
-            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 23)
+            if (count < 0 || count > (br.BaseStream.Length - br.BaseStream.Position) / 24)
                 throw new InvalidDataException("Invalid scene volume count.");
             var volumes = new Scene3DColorVolume[count];
             for (int i = 0; i < count; i++)
             {
-                int layer = br.ReadInt32();
-                if ((uint)layer >= 32) throw new InvalidDataException("Invalid scene volume layer.");
-                var groups = ReadGroups(br);
-                float weight = br.ReadSingle(), blendDistance = br.ReadSingle();
-                float? exposure = ReadOverride(), contrast = ReadOverride(), saturation = ReadOverride();
-                int mode = br.ReadInt32();
-                int n = br.ReadInt32();
-                if (mode < -1 || mode > (int)Scene3DTonemapping.Aces ||
-                    n < -1 || n > (br.BaseStream.Length - br.BaseStream.Position) / 44)
-                    throw new InvalidDataException("Invalid scene color volume.");
-                var colliders = n >= 0 ? new Scene3DVolumeCollider[n] : null;
-                for (int j = 0; j < n; j++)
-                    colliders![j] = ReadCollider(br);
-                volumes[i] = new(weight, blendDistance, colliders, exposure, contrast, saturation,
-                    mode < 0 ? null : (Scene3DTonemapping)mode) { Layer = layer, Groups = groups };
+                volumes[i] = ReadColorVolume(br);
             }
-            return new(hdr, grading, volumes);
+            return new(hdr, grading, volumes) { DefaultProfile = defaultProfile };
+        }
 
-            float? ReadOverride() => br.ReadBoolean() ? br.ReadSingle() : null;
+        private static Scene3DColorVolume ReadColorVolume(BinaryReader br)
+        {
+            int layer = br.ReadInt32();
+            if ((uint)layer >= 32) throw new InvalidDataException("Invalid scene volume layer.");
+            var groups = ReadGroups(br);
+            float weight = br.ReadSingle(), blendDistance = br.ReadSingle();
+            float? exposure = ReadNullableFloat(br), contrast = ReadNullableFloat(br), saturation = ReadNullableFloat(br);
+            int mode = br.ReadInt32();
+            int n = br.ReadInt32();
+            if (mode < -1 || mode > (int)Scene3DTonemapping.Aces ||
+                n < -1 || n > (br.BaseStream.Length - br.BaseStream.Position) / 44)
+                throw new InvalidDataException("Invalid scene color volume.");
+            var colliders = n >= 0 ? new Scene3DVolumeCollider[n] : null;
+            for (int j = 0; j < n; j++)
+                colliders![j] = ReadCollider(br);
+
+            byte extFlags = br.ReadByte();
+            System.Numerics.Vector3? colorFilter = (extFlags & (1 << 0)) != 0 ? ReadVec3(br) : null;
+            float? hueShift = (extFlags & (1 << 1)) != 0 ? br.ReadSingle() : null;
+            Scene3DUrpBloomOverride? bloom = null;
+            if ((extFlags & (1 << 2)) != 0)
+            {
+                bloom = new Scene3DUrpBloomOverride(
+                    Enabled: ReadNullableBool(br),
+                    Threshold: ReadNullableFloat(br),
+                    Intensity: ReadNullableFloat(br),
+                    Scatter: ReadNullableFloat(br),
+                    Clamp: ReadNullableFloat(br),
+                    TintLinear: ReadNullableVec3(br));
+            }
+            Scene3DUrpVignetteOverride? vignette = null;
+            if ((extFlags & (1 << 3)) != 0)
+            {
+                vignette = new Scene3DUrpVignetteOverride(
+                    Enabled: ReadNullableBool(br),
+                    ColorLinear: ReadNullableVec3(br),
+                    Center: ReadNullableVec2(br),
+                    Intensity: ReadNullableFloat(br),
+                    Smoothness: ReadNullableFloat(br),
+                    Rounded: ReadNullableBool(br));
+            }
+            Scene3DUrpWhiteBalanceOverride? whiteBalance = null;
+            if ((extFlags & (1 << 4)) != 0)
+            {
+                whiteBalance = new Scene3DUrpWhiteBalanceOverride(
+                    Temperature: ReadNullableFloat(br),
+                    Tint: ReadNullableFloat(br));
+            }
+            Scene3DUrpLiftGammaGainOverride? lgg = null;
+            if ((extFlags & (1 << 5)) != 0)
+            {
+                lgg = new Scene3DUrpLiftGammaGainOverride(
+                    Lift: ReadNullableVec4(br),
+                    Gamma: ReadNullableVec4(br),
+                    Gain: ReadNullableVec4(br));
+            }
+            Scene3DUrpShadowsMidtonesHighlightsOverride? smh = null;
+            if ((extFlags & (1 << 6)) != 0)
+            {
+                smh = new Scene3DUrpShadowsMidtonesHighlightsOverride(
+                    Shadows: ReadNullableVec4(br),
+                    Midtones: ReadNullableVec4(br),
+                    Highlights: ReadNullableVec4(br),
+                    ShadowsStart: ReadNullableFloat(br),
+                    ShadowsEnd: ReadNullableFloat(br),
+                    HighlightsStart: ReadNullableFloat(br),
+                    HighlightsEnd: ReadNullableFloat(br));
+            }
+
+            return new(weight, blendDistance, colliders, exposure, contrast, saturation,
+                mode < 0 ? null : (Scene3DTonemapping)mode)
+            {
+                Layer = layer,
+                Groups = groups,
+                ColorFilter = colorFilter,
+                HueShift = hueShift,
+                Bloom = bloom,
+                Vignette = vignette,
+                WhiteBalance = whiteBalance,
+                LiftGammaGain = lgg,
+                ShadowsMidtonesHighlights = smh
+            };
         }
 
         private static void WriteHdrpVolumes(BinaryWriter bw, Scene3DHdrpVolumeStack? stack, Func<string?, short> internFileName)
@@ -2928,6 +3137,14 @@ namespace AssetStudio.Indexing
         }
 
         private static System.Numerics.Vector3? ReadNullableVec3(BinaryReader br) => br.ReadBoolean() ? ReadVec3(br) : null;
+
+        private static void WriteNullableVec4(BinaryWriter bw, System.Numerics.Vector4? value)
+        {
+            bw.Write(value.HasValue);
+            if (value is { } v) WriteVec4(bw, v);
+        }
+
+        private static System.Numerics.Vector4? ReadNullableVec4(BinaryReader br) => br.ReadBoolean() ? ReadVec4(br) : null;
 
         private static void WriteCollider(BinaryWriter bw, Scene3DVolumeCollider collider)
         {

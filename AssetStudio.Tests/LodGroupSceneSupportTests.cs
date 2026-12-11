@@ -852,7 +852,8 @@ public sealed class LodGroupSceneSupportTests
     [Fact]
     public void SqliteScene3DLayoutCacheV30_RoundTripsLodGroups_AndPrunesObsoleteVersionRowsByPrefix()
     {
-        Assert.Equal(30, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        int currentVersion = SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion;
+        Assert.True(currentVersion >= 30);
 
         string tempRoot = Path.Combine(Path.GetTempPath(), "AssetStudio_LodV30_" + Guid.NewGuid().ToString("N"));
         string cacheDir = Path.Combine(tempRoot, "cache");
@@ -893,7 +894,7 @@ public sealed class LodGroupSceneSupportTests
 
                 SeedRow("path:Assets/Scenes/Zone_A.unity", 22);
                 SeedRow("path:Assets/Scenes/Zone_A.unity|orig:1111111111111111", 29);
-                SeedRow("path:Assets/Scenes/Zone_A.unity|orig:2222222222222222", 30);
+                SeedRow("path:Assets/Scenes/Zone_A.unity|orig:2222222222222222", currentVersion);
                 SeedRow("path:Assets/Scenes/Zone_A.unity_Extra", 22);
             }
 
@@ -994,8 +995,8 @@ public sealed class LodGroupSceneSupportTests
 
                 Assert.False(remaining.ContainsKey("path:Assets/Scenes/Zone_A.unity"));
                 Assert.False(remaining.ContainsKey("path:Assets/Scenes/Zone_A.unity|orig:1111111111111111"));
-                Assert.Equal(30, remaining["path:Assets/Scenes/Zone_A.unity|orig:2222222222222222"]);
-                Assert.Equal(30, remaining[currentKey]);
+                Assert.Equal(currentVersion, remaining["path:Assets/Scenes/Zone_A.unity|orig:2222222222222222"]);
+                Assert.Equal(currentVersion, remaining[currentKey]);
                 Assert.Equal(22, remaining["path:Assets/Scenes/Zone_A.unity_Extra"]);
             }
         }

@@ -1114,6 +1114,21 @@ namespace AssetStudio
                 _containerDirIds[index] = dirId;
                 _containerLeafIds[index] = leafId;
                 _containerPriorities[index] = container.Priority;
+
+                if ((ClassIDType)_classIds[index] == ClassIDType.Material)
+                {
+                    string currentName = _stringPool.GetString(_nameIds[index]);
+                    if (string.IsNullOrEmpty(currentName)
+                        || currentName.StartsWith("Unnamed_Material_", StringComparison.Ordinal))
+                    {
+                        ReadOnlySpan<char> matName = System.IO.Path.GetFileNameWithoutExtension(container.Path.AsSpan());
+                        if (!matName.IsEmpty)
+                        {
+                            _nameIds[index] = _stringPool.GetOrAdd(matName);
+                        }
+                    }
+                }
+
                 return true;
             }
         }

@@ -4,9 +4,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
 using Mono.Cecil;
 using Matrix = System.Numerics.Matrix4x4;
 using Quat = System.Numerics.Quaternion;
+using Vec2 = System.Numerics.Vector2;
 using Vec3 = System.Numerics.Vector3;
 using Vec4 = System.Numerics.Vector4;
 
@@ -16,7 +18,9 @@ internal sealed record SceneCameraData(Scene3DCameraInfo[] Cameras, Scene3DCamer
     Scene3DNearestGroupSelector[] Selectors, Dictionary<string, Vec4> ShaderVectors, string? ShaderError = null,
     string DefaultRenderer = "", string? ActiveRenderPipeline = null, Scene3DHdrpFrameSettings? HdrpSettings = null,
     Scene3DHeightFog? HeightFog = null, Scene3DHdrpVolumeStack? HdrpVolumes = null,
-    Scene3DHdrpDecalProjectorInfo[]? HdrpDecalProjectors = null);
+    Scene3DHdrpDecalProjectorInfo[]? HdrpDecalProjectors = null,
+    Scene3DUrpRendererSettings? UrpSettings = null,
+    Scene3DHdrpDecalProjectorInfo[]? UrpDecalProjectors = null);
 
 /// <summary>Reads native viewpoints and dispatches the active player pipeline while its assets are open.</summary>
 internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDiskPath, TypeTreeStore typeTrees, CancellationToken token,
@@ -84,6 +88,8 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         // without a camera. A camera component alone can also be left over from a different pipeline.
         var settings = FindPlayerSettings(files[0]);
         MonoBehaviour? pipelineAsset = null;
+        MonoScript? pipelineScript = null;
+        IDictionary? pipelineFields = null;
         PPtr<MonoBehaviour>[] renderers = [];
         int defaultIndex = 0;
         bool strippedUniversalPipeline = false;
@@ -93,19 +99,20 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         {
             if (pipeline.IsNull) return new(cameras, null, [], [], ActiveRenderPipeline: "Built-in");
             pipelineAsset = Resolve(settings, pipeline);
-            var pipelineScript = Script(pipelineAsset);
+            pipelineScript = Script(pipelineAsset);
             if (PlayerRenderPipelineSettings.PipelineName(pipelineScript) == PlayerRenderPipelineSettings.HighDefinition)
                 return ReadHdrpScene(files, sources, cameras, sceneLights, reflectionProbes, settings, pipelineAsset, pipelineScript);
             if (pipelineScript is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
                 return new(cameras, null, [], [], ActiveRenderPipeline: PlayerRenderPipelineSettings.PipelineName(pipelineScript));
             try
             {
-                (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, Fields(pipelineAsset, pipelineScript));
+                pipelineFields = Fields(pipelineAsset, pipelineScript);
+                (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, pipelineFields);
             }
             catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(pipelineAsset))
             {
                 strippedUniversalPipeline = true;
-                if (PlayerRenderPipelineSettings.TryReadStrippedUniversalPipeline(pipelineAsset, out var decoded))
+                if (PlayerRenderPipelineSettings.TryReadStrippedUniversalPipeline(pipelineAsset, pipelineScript, out var decoded))
                 {
                     strippedPipelineData = decoded;
                     renderers = decoded.Renderers;
@@ -142,6 +149,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         bool hasUrpCamera = false;
         uint layers = 0;
         bool post = false;
+        int? inspectionRendererIndex = null;
         for (int i = 0; i < sources.Count; i++)
         {
             token.ThrowIfCancellationRequested();
@@ -150,6 +158,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             hasUrpCamera |= hasData;
             cameras[i] = source.Info with { IsOverlay = overlay, Grading = grading,
                 Renderer = rendererIndex is null or -1 ? defaultRenderer : RendererAt(rendererIndex.Value) };
+            if (source.Info.IsActive && !overlay && rendererIndex is >= 0)
+            {
+                if (source.Info.IsMain || !inspectionRendererIndex.HasValue)
+                    inspectionRendererIndex = rendererIndex.Value;
+            }
             if (grading.HasValue)
             {
                 layers |= grading.Value.LayerMask;
@@ -167,19 +180,38 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         var tagged = bases.Where(c => c.IsMain).ToArray();
         var inspection = tagged.Length == 1 ? tagged[0] : bases.Length == 1 ? bases[0] : null;
         bool hdr = post && ReadHdrGrading(pipelineAsset, strippedPipelineData, strippedUniversalPipeline);
+        var urpSettings = ReadUrpRendererSettings(
+            pipelineAsset,
+            pipelineFields,
+            strippedPipelineData,
+            renderers,
+            inspectionRendererIndex ?? defaultIndex);
+        var defaultVolumeProfile = ReadUrpDefaultVolumeProfile(settings, pipelineAsset, pipelineFields, strippedPipelineData);
+
         var selectors = new List<Scene3DNearestGroupSelector>();
         var volumes = new List<MonoBehaviour>();
+        var urpDecalComponents = new List<(MonoBehaviour Component, MonoScript Script)>();
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
         foreach (var file in files)
-            CollectSceneComponents(file, layers != 0, volumes, selectors, vectors);
-        var stack = new Scene3DCameraVolumeStack(hdr, inspection?.Grading, ReadVolumes(layers, volumes));
+            CollectSceneComponents(file, layers != 0, volumes, urpDecalComponents, selectors, vectors);
+        var stack = new Scene3DCameraVolumeStack(hdr, inspection?.Grading, ReadVolumes(layers, volumes))
+        {
+            DefaultProfile = defaultVolumeProfile
+        };
+        var urpDecalProjectors = urpDecalComponents.Count > 0
+            ? ReadUrpDecalProjectors(urpDecalComponents)
+            : null;
         if (selectors.Count > 0)
         {
             var grouped = new List<Scene3DLightInfo>(sceneLights);
             ApplyLightGroups(grouped, files);
             for (int i = 0; i < grouped.Count; i++) sceneLights[i] = grouped[i];
         }
-        return new(cameras, stack, selectors.ToArray(), vectors, DefaultRenderer: defaultRenderer, ActiveRenderPipeline: PlayerRenderPipelineSettings.Universal);
+        return new(cameras, stack, selectors.ToArray(), vectors,
+            DefaultRenderer: defaultRenderer,
+            ActiveRenderPipeline: PlayerRenderPipelineSettings.Universal,
+            UrpSettings: urpSettings,
+            UrpDecalProjectors: urpDecalProjectors);
     }
 
     private List<CameraSource> ReadCameras(SerializedFile[] files)
@@ -247,8 +279,29 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             }
             catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(data))
             {
-                if (PlayerRenderPipelineSettings.TryReadStrippedUniversalCameraData(data, out var cameraData))
-                    return (cameraData.IsOverlay, null, true, cameraData.RendererIndex);
+                if (PlayerRenderPipelineSettings.TryReadStrippedUniversalCameraData(data, script, out var cameraData))
+                {
+                    Scene3DCameraGrading? strippedGrading = null;
+                    if (cameraData.RenderPostProcessing)
+                    {
+                        Vec3? strippedTrigger = null;
+                        if (cameraData.VolumeTrigger is { IsNull: false } triggerPtr)
+                        {
+                            try
+                            {
+                                var anchor = Resolve(owner.assetsFile, triggerPtr);
+                                if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
+                                    strippedTrigger = World(anchor).Translation;
+                            }
+                            catch (Exception ex) when (ex is InvalidDataException or IOException)
+                            {
+                                strippedTrigger = null;
+                            }
+                        }
+                        strippedGrading = new(cameraData.VolumeLayerMask, strippedTrigger);
+                    }
+                    return (cameraData.IsOverlay, strippedGrading, true, cameraData.RendererIndex);
+                }
                 return (false, null, true, null);
             }
             if (fields["m_CameraType"] is not int kind || kind is not (0 or 1)) throw Missing(data, "m_CameraType");
@@ -272,6 +325,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
     }
 
     private void CollectSceneComponents(SerializedFile file, bool post, List<MonoBehaviour> volumes,
+        List<(MonoBehaviour Component, MonoScript Script)> urpDecals,
         List<Scene3DNearestGroupSelector> selectors, Dictionary<string, Vec4> vectors)
     {
         var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
@@ -282,12 +336,15 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             var script = ComponentScript(file, info, scriptsByType, out var component);
             if (script == null) continue;
             bool isVolume = post && script is { m_Namespace: Rendering, m_ClassName: "Volume" };
+            bool isUrpDecal = script is { m_Namespace: Universal, m_ClassName: "DecalProjector" };
             var (groups, bindings) = GetLayouts(file, script);
-            if (!isVolume && groups == null && bindings.Length == 0) continue;
+            if (!isVolume && !isUrpDecal && groups == null && bindings.Length == 0) continue;
             component ??= ObjectAt<MonoBehaviour>(file, info.m_PathID);
             if (component.m_Enabled == 0 || component.m_GameObject.IsNull) continue;
             if (isVolume)
                 volumes.Add(component);
+            if (isUrpDecal && IsActive(Resolve(file, component.m_GameObject)))
+                urpDecals.Add((component, script));
             if ((groups != null || bindings.Length > 0) && IsActive(Resolve(file, component.m_GameObject)))
             {
                 if (groups != null) ReadGroupSelector(component, script, groups, selectors);
@@ -411,92 +468,1033 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         foreach (var behaviour in components)
         {
             token.ThrowIfCancellationRequested();
-            var file = behaviour.assetsFile;
-            var owner = Resolve(file, behaviour.m_GameObject);
-            if ((uint)owner.m_Layer >= 32 || (layers & (1u << owner.m_Layer)) == 0)
-                continue;
-            var activation = ReadActivation(owner);
-            if (!activation.Active) continue;
-            IDictionary fields;
             try
             {
-                fields = Fields(behaviour, Script(behaviour));
+                var file = behaviour.assetsFile;
+                var owner = Resolve(file, behaviour.m_GameObject);
+                if ((uint)owner.m_Layer >= 32 || (layers & (1u << owner.m_Layer)) == 0)
+                    continue;
+                var activation = ReadActivation(owner);
+                if (!activation.Active) continue;
+                if (!TryReadUrpVolumeHeader(behaviour, out bool isGlobal, out float priority, out float blendDistance, out float weight, out var profile))
+                    continue;
+                weight = float.IsFinite(weight) ? Math.Clamp(weight, 0f, 1f) : 0f;
+                if (weight <= 0f || profile.IsNull) continue;
+                float safeBlend = float.IsFinite(blendDistance) ? MathF.Max(0f, blendDistance) : 0f;
+                float safePriority = float.IsFinite(priority) ? priority : 0f;
+
+                Scene3DVolumeCollider[]? colliders = null;
+                if (!isGlobal)
+                {
+                    colliders = ReadLocalColliders(owner);
+                    if (colliders.Length == 0)
+                        continue;
+                }
+
+                var volume = ReadProfile(Resolve(file, profile), weight, safeBlend);
+                if (volume == null) continue;
+                volumes.Add((safePriority, volume with
+                {
+                    Colliders = colliders,
+                    Layer = owner.m_Layer,
+                    Groups = activation.Groups
+                }));
             }
-            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(behaviour))
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
             {
-                continue;
+                Logger.Warning($"URP volume '{behaviour.assetsFile.fileName}#{behaviour.m_PathID}' skipped: {ex.Message}");
             }
-            float weight = Math.Clamp(EffectPreviewAssets.Float(fields, "weight"), 0f, 1f);
-            var profile = Pointer<MonoBehaviour>(fields["sharedProfile"], file);
-            if (weight == 0 || profile.IsNull) continue;
-            var volume = ReadProfile(Resolve(file, profile), weight, EffectPreviewAssets.Float(fields, "blendDistance"));
-            if (volume == null) continue;
-            // Volume.isGlobal is serialized directly in older SRP packages; newer ones serialize its backing field.
-            if (!Flag(fields, fields.Contains("isGlobal") ? "isGlobal" : "m_IsGlobal"))
-                volume = volume with { Colliders = ReadLocalColliders(owner) };
-            volumes.Add((EffectPreviewAssets.Float(fields, "priority"), volume with { Layer = owner.m_Layer, Groups = activation.Groups }));
         }
 
         // OrderBy is stable. Unity applies volumes of equal priority in registration order.
         return volumes.OrderBy(v => v.Priority).Select(v => v.Volume).ToArray();
     }
 
+    private bool TryReadUrpVolumeHeader(
+        MonoBehaviour behaviour,
+        out bool isGlobal,
+        out float priority,
+        out float blendDistance,
+        out float weight,
+        out PPtr<MonoBehaviour> sharedProfile)
+    {
+        isGlobal = true;
+        priority = 0f;
+        blendDistance = 0f;
+        weight = 0f;
+        sharedProfile = new PPtr<MonoBehaviour>(0, 0, behaviour.assetsFile);
+
+        var script = Script(behaviour);
+        if (TryReadFields(behaviour, script, out var fields) && fields != null)
+        {
+            isGlobal = Flag(fields, fields.Contains("isGlobal") ? "isGlobal" : "m_IsGlobal");
+            priority = EffectPreviewAssets.Float(fields, "priority");
+            blendDistance = EffectPreviewAssets.Float(fields, "blendDistance");
+            weight = EffectPreviewAssets.Float(fields, "weight");
+            sharedProfile = Pointer<MonoBehaviour>(fields["sharedProfile"], behaviour.assetsFile);
+            return true;
+        }
+
+        if (script is not { m_Namespace: Rendering, m_ClassName: "Volume" })
+            return false;
+
+        // Stripped IL2CPP Volume (28B across URP 10-17):
+        // isGlobal(4B), priority(4F), blendDistance(4F), weight(4F), sharedProfile(12B PPtr).
+        var parsed = ReadBinaryBody(behaviour, static (reader, end) =>
+        {
+            if (end - reader.Position != 28)
+                return ((bool IsGlobal, float Priority, float BlendDistance, float Weight, PPtr<MonoBehaviour> Profile)?)null;
+            bool g = ReadAlignedBool(reader, end);
+            float p = reader.ReadSingle();
+            float bd = reader.ReadSingle();
+            float w = reader.ReadSingle();
+            var prof = new PPtr<MonoBehaviour>(reader);
+            return (g, p, bd, w, prof);
+        });
+        if (!parsed.HasValue)
+            return false;
+        (isGlobal, priority, blendDistance, weight, sharedProfile) = parsed.Value;
+        return true;
+    }
+
     private Scene3DColorVolume? ReadProfile(MonoBehaviour profile, float weight, float blendDistance)
     {
-        float? exposure = null, contrast = null, saturation = null;
+        float? exposure = null, contrast = null, saturation = null, hueShift = null;
+        Vec3? colorFilter = null;
         Scene3DTonemapping? tonemapping = null;
+        Scene3DUrpBloomOverride? bloom = null;
+        Scene3DUrpVignetteOverride? vignette = null;
+        Scene3DUrpWhiteBalanceOverride? whiteBalance = null;
+        Scene3DUrpLiftGammaGainOverride? liftGammaGain = null;
+        Scene3DUrpShadowsMidtonesHighlightsOverride? smh = null;
+
         if (Script(profile) is not { m_Namespace: Rendering, m_ClassName: "VolumeProfile" } script)
             throw Missing(profile, "VolumeProfile.components");
-        IDictionary profileFields;
-        try
+
+        List<PPtr<MonoBehaviour>> componentPtrs;
+        if (TryReadFields(profile, script, out var profileFields) && profileFields != null)
         {
-            profileFields = Fields(profile, script);
+            if (profileFields["components"] is not IList components)
+                throw Missing(profile, "VolumeProfile.components");
+            componentPtrs = new List<PPtr<MonoBehaviour>>(components.Count);
+            foreach (var value in components)
+                componentPtrs.Add(Pointer<MonoBehaviour>(value, profile.assetsFile));
         }
-        catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(profile))
+        else
         {
-            return null;
+            // Stripped IL2CPP VolumeProfile: count(4I) + count*12B PPtr.
+            var parsedPtrs = ReadBinaryBody(profile, static (reader, end) =>
+            {
+                if (end - reader.Position < sizeof(int))
+                    return null;
+                int count = reader.ReadInt32();
+                if (count < 0 || count > 256 || (long)count * 12 > end - reader.Position)
+                    return null;
+                var list = new List<PPtr<MonoBehaviour>>(count);
+                for (int i = 0; i < count; i++)
+                    list.Add(new PPtr<MonoBehaviour>(reader));
+                return list;
+            });
+            if (parsedPtrs == null)
+                return null;
+            componentPtrs = parsedPtrs;
         }
-        if (profileFields["components"] is not IList components)
-            throw Missing(profile, "VolumeProfile.components");
-        foreach (var value in components)
+
+        foreach (var ptr in componentPtrs)
         {
-            var ptr = Pointer<MonoBehaviour>(value, profile.assetsFile);
             if (ptr.IsNull)
                 continue;
-            var component = Resolve(profile.assetsFile, ptr);
-            var kind = Script(component);
-            if (kind.m_Namespace != Universal || kind.m_ClassName is not ("ColorAdjustments" or "Tonemapping"))
-                continue;
-            IDictionary fields;
+            MonoBehaviour component;
+            MonoScript kind;
             try
             {
-                fields = Fields(component, kind);
+                component = Resolve(profile.assetsFile, ptr);
+                kind = Script(component);
             }
-            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(component))
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
             {
                 continue;
             }
-            if (!Flag(fields, "active"))
+
+            if (kind.m_Namespace != Universal)
                 continue;
-            if (kind.m_ClassName == "ColorAdjustments")
+
+            try
             {
-                exposure = ReadOverride(fields, "postExposure");
-                contrast = ReadOverride(fields, "contrast");
-                saturation = ReadOverride(fields, "saturation");
-            }
-            else
-            {
-                var mode = EffectPreviewAssets.Fields(fields, "mode");
-                if (Flag(mode, "m_OverrideState"))
+                switch (kind.m_ClassName)
                 {
-                    if (mode["m_Value"] is not int valueMode || !Enum.IsDefined((Scene3DTonemapping)valueMode))
-                        throw Missing(component, "Tonemapping.mode");
-                    tonemapping = (Scene3DTonemapping)valueMode;
+                    case "ColorAdjustments":
+                        ReadUrpColorAdjustments(component, kind, ref exposure, ref contrast, ref colorFilter, ref hueShift, ref saturation);
+                        break;
+                    case "Tonemapping":
+                        if (ReadUrpTonemapping(component, kind) is { } tm)
+                            tonemapping = tm;
+                        break;
+                    case "Bloom":
+                        if (ReadUrpBloom(component, kind) is { HasAnyOverride: true } bl)
+                            bloom = bl;
+                        break;
+                    case "Vignette":
+                        if (ReadUrpVignette(component, kind) is { HasAnyOverride: true } vig)
+                            vignette = vig;
+                        break;
+                    case "WhiteBalance":
+                        if (ReadUrpWhiteBalance(component, kind) is { HasAnyOverride: true } wb)
+                            whiteBalance = wb;
+                        break;
+                    case "LiftGammaGain":
+                        if (ReadUrpLiftGammaGain(component, kind) is { HasAnyOverride: true } lgg)
+                            liftGammaGain = lgg;
+                        break;
+                    case "ShadowsMidtonesHighlights":
+                        if (ReadUrpShadowsMidtonesHighlights(component, kind) is { HasAnyOverride: true } smhVal)
+                            smh = smhVal;
+                        break;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+            {
+                Logger.Warning($"URP Volume component '{kind.m_ClassName}' skipped: {ex.Message}");
+            }
+        }
+
+        var volume = new Scene3DColorVolume(weight, blendDistance, null, exposure, contrast, saturation, tonemapping)
+        {
+            ColorFilter = colorFilter,
+            HueShift = hueShift,
+            Bloom = bloom,
+            Vignette = vignette,
+            WhiteBalance = whiteBalance,
+            LiftGammaGain = liftGammaGain,
+            ShadowsMidtonesHighlights = smh
+        };
+        return volume.HasAnyOverride ? volume : null;
+    }
+
+    private void ReadUrpColorAdjustments(
+        MonoBehaviour comp,
+        MonoScript script,
+        ref float? exposure,
+        ref float? contrast,
+        ref Vec3? colorFilter,
+        ref float? hueShift,
+        ref float? saturation)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return;
+            if (ReadOptionalFloatOverride(fields, "postExposure") is { } pe) exposure = pe;
+            if (ReadOptionalFloatOverride(fields, "contrast") is { } ct) contrast = ct;
+            if (ReadColorRgbOverride(fields, "colorFilter") is { } cf) colorFilter = cf;
+            if (ReadOptionalFloatOverride(fields, "hueShift") is { } hs) hueShift = hs;
+            if (ReadOptionalFloatOverride(fields, "saturation") is { } sat) saturation = sat;
+            return;
+        }
+
+        // Stripped IL2CPP ColorAdjustments:
+        // URP 12-17 (56B): active(4), postExposure(8), contrast(8), colorFilter(20), hueShift(8), saturation(8).
+        // URP 10 (84B-96B): ClampedFloatParameter includes min/max (+8B each), ColorParameter includes flags.
+        var parsed = ReadBinaryBody(comp, static (reader, end) =>
+        {
+            long bodyStart = reader.Position;
+            long bodySize = end - bodyStart;
+            if (bodySize < 56)
+                return ((float? Pe, float? Ct, Vec3? Cf, float? Hs, float? Sat)?)null;
+            if (!ReadAlignedBool(reader, end))
+                return null;
+
+            if (bodySize == 56)
+            {
+                float? pe = ReadBinaryFloatParam(reader, end);
+                float? ct = ReadBinaryFloatParam(reader, end);
+                Vec3? cf = ReadBinaryColorRgbParam(reader, end);
+                float? hs = ReadBinaryFloatParam(reader, end);
+                float? sat = ReadBinaryFloatParam(reader, end);
+                return (pe, ct, cf, hs, sat);
+            }
+
+            if (bodySize is >= 84 and <= 104)
+            {
+                float? pe = ReadBinaryFloatParam(reader, end);
+                float? ct = ReadBinaryFloatParam(reader, end);
+                float ctMin = reader.ReadSingle();
+                float ctMax = reader.ReadSingle();
+                if (MathF.Abs(ctMin - (-100f)) > 1e-3f || MathF.Abs(ctMax - 100f) > 1e-3f)
+                    return null;
+                Vec3? cf = ReadBinaryColorRgbParam(reader, end);
+                // Jump to trailing hueShift(16B) + saturation(16B) at end - 32 to handle 84B/92B/96B URP 10 variants.
+                reader.Position = end - 32;
+                float? hs = ReadBinaryFloatParam(reader, end);
+                float hsMin = reader.ReadSingle();
+                float hsMax = reader.ReadSingle();
+                float? sat = ReadBinaryFloatParam(reader, end);
+                float satMin = reader.ReadSingle();
+                float satMax = reader.ReadSingle();
+                if (MathF.Abs(hsMin - (-180f)) > 1e-3f || MathF.Abs(hsMax - 180f) > 1e-3f
+                    || MathF.Abs(satMin - (-100f)) > 1e-3f || MathF.Abs(satMax - 100f) > 1e-3f)
+                {
+                    return null;
+                }
+                return (pe, ct, cf, hs, sat);
+            }
+
+            return null;
+        });
+
+        if (parsed.HasValue)
+        {
+            if (parsed.Value.Pe.HasValue) exposure = parsed.Value.Pe;
+            if (parsed.Value.Ct.HasValue) contrast = parsed.Value.Ct;
+            if (parsed.Value.Cf.HasValue) colorFilter = parsed.Value.Cf;
+            if (parsed.Value.Hs.HasValue) hueShift = parsed.Value.Hs;
+            if (parsed.Value.Sat.HasValue) saturation = parsed.Value.Sat;
+        }
+    }
+
+    private Scene3DTonemapping? ReadUrpTonemapping(MonoBehaviour comp, MonoScript script)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return null;
+            var mode = EffectPreviewAssets.Fields(fields, "mode");
+            if (!Flag(mode, "m_OverrideState")) return null;
+            if (mode["m_Value"] is not int valueMode || !Enum.IsDefined((Scene3DTonemapping)valueMode))
+                throw Missing(comp, "Tonemapping.mode");
+            return (Scene3DTonemapping)valueMode;
+        }
+
+        // Stripped IL2CPP Tonemapping: 12B (URP 12) or 76B (URP 14-17), identical first 12B.
+        return ReadBinaryBody(comp, static (reader, end) =>
+        {
+            long bodySize = end - reader.Position;
+            if (bodySize < 12 || bodySize > 128)
+                return (Scene3DTonemapping?)null;
+            if (!ReadAlignedBool(reader, end))
+                return null;
+            return ReadBinaryEnumParam<Scene3DTonemapping>(reader, end);
+        });
+    }
+
+    private Scene3DUrpBloomOverride? ReadUrpBloom(MonoBehaviour comp, MonoScript script)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return null;
+            var ov = new Scene3DUrpBloomOverride(
+                Enabled: true,
+                Threshold: ReadOptionalFloatOverride(fields, "threshold"),
+                Intensity: ReadOptionalFloatOverride(fields, "intensity"),
+                Scatter: ReadOptionalFloatOverride(fields, "scatter"),
+                Clamp: ReadOptionalFloatOverride(fields, "clamp"),
+                TintLinear: ReadColorRgbSrgbToLinearOverride(fields, "tint"));
+            return ov.Threshold.HasValue || ov.Intensity.HasValue || ov.Scatter.HasValue || ov.Clamp.HasValue || ov.TintLinear.HasValue
+                ? ov : null;
+        }
+
+        // Stripped IL2CPP Bloom:
+        // URP 12 (100B): active(4), threshold(8), intensity(8), scatter(8), clamp(8), tint(20), highQualityFiltering(8), skipIterations(8), dirtTexture(20), dirtIntensity(8).
+        // URP 14/17.0 (116B) & URP 17.3-17.4 (124B, adds filter(8) after highQualityFiltering):
+        //   active(4), skipIterations(8), threshold(8), intensity(8), scatter(8), clamp(8), tint(20), ...
+        return ReadBinaryBody(comp, static (reader, end) =>
+        {
+            long bodySize = end - reader.Position;
+            if (bodySize is not (100 or 116 or 124))
+                return null;
+            if (!ReadAlignedBool(reader, end))
+                return null;
+            if (bodySize is 116 or 124)
+            {
+                SkipBytes(reader, end, 8); // obsolete skipIterations
+            }
+            float? threshold = ReadBinaryFloatParam(reader, end);
+            float? intensity = ReadBinaryFloatParam(reader, end);
+            float? scatter = ReadBinaryFloatParam(reader, end);
+            float? clamp = ReadBinaryFloatParam(reader, end);
+            Vec3? tintLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
+            if (!threshold.HasValue && !intensity.HasValue && !scatter.HasValue && !clamp.HasValue && !tintLinear.HasValue)
+                return null;
+            return new Scene3DUrpBloomOverride(true, threshold, intensity, scatter, clamp, tintLinear);
+        });
+    }
+
+    private Scene3DUrpVignetteOverride? ReadUrpVignette(MonoBehaviour comp, MonoScript script)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return null;
+            var ov = new Scene3DUrpVignetteOverride(
+                Enabled: true,
+                ColorLinear: ReadColorRgbSrgbToLinearOverride(fields, "color"),
+                Center: ReadOptionalVec2Override(fields, "center"),
+                Intensity: ReadOptionalFloatOverride(fields, "intensity"),
+                Smoothness: ReadOptionalFloatOverride(fields, "smoothness"),
+                Rounded: ReadOptionalBoolOverride(fields, "rounded"));
+            return ov.ColorLinear.HasValue || ov.Center.HasValue || ov.Intensity.HasValue || ov.Smoothness.HasValue || ov.Rounded.HasValue
+                ? ov : null;
+        }
+
+        // Stripped IL2CPP Vignette (60B across URP 12-17):
+        // active(4), color(20), center(12), intensity(8), smoothness(8), rounded(8).
+        return ReadBinaryBody(comp, static (reader, end) =>
+        {
+            if (end - reader.Position != 60)
+                return null;
+            if (!ReadAlignedBool(reader, end))
+                return null;
+            Vec3? colorLinear = ReadBinaryColorRgbSrgbToLinearParam(reader, end);
+            Vec2? center = ReadBinaryVec2Param(reader, end);
+            float? intensity = ReadBinaryFloatParam(reader, end);
+            float? smoothness = ReadBinaryFloatParam(reader, end);
+            bool? rounded = ReadBinaryBoolParam(reader, end);
+            if (!colorLinear.HasValue && !center.HasValue && !intensity.HasValue && !smoothness.HasValue && !rounded.HasValue)
+                return null;
+            return new Scene3DUrpVignetteOverride(true, colorLinear, center, intensity, smoothness, rounded);
+        });
+    }
+
+    private Scene3DUrpWhiteBalanceOverride? ReadUrpWhiteBalance(MonoBehaviour comp, MonoScript script)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return null;
+            var ov = new Scene3DUrpWhiteBalanceOverride(
+                Temperature: ReadOptionalFloatOverride(fields, "temperature"),
+                Tint: ReadOptionalFloatOverride(fields, "tint"));
+            return ov.HasAnyOverride ? ov : null;
+        }
+
+        // Stripped IL2CPP WhiteBalance (20B across URP 12-17): active(4), temperature(8), tint(8).
+        return ReadBinaryBody(comp, static (reader, end) =>
+        {
+            if (end - reader.Position != 20)
+                return null;
+            if (!ReadAlignedBool(reader, end))
+                return null;
+            var ov = new Scene3DUrpWhiteBalanceOverride(
+                ReadBinaryFloatParam(reader, end),
+                ReadBinaryFloatParam(reader, end));
+            return ov.HasAnyOverride ? ov : null;
+        });
+    }
+
+    private Scene3DUrpLiftGammaGainOverride? ReadUrpLiftGammaGain(MonoBehaviour comp, MonoScript script)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return null;
+            var ov = new Scene3DUrpLiftGammaGainOverride(
+                Lift: ReadOptionalVec4Override(fields, "lift"),
+                Gamma: ReadOptionalVec4Override(fields, "gamma"),
+                Gain: ReadOptionalVec4Override(fields, "gain"));
+            return ov.HasAnyOverride ? ov : null;
+        }
+
+        // Stripped IL2CPP LiftGammaGain (64B across URP 12-17): active(4), lift(20), gamma(20), gain(20).
+        return ReadBinaryBody(comp, static (reader, end) =>
+        {
+            if (end - reader.Position != 64)
+                return null;
+            if (!ReadAlignedBool(reader, end))
+                return null;
+            var ov = new Scene3DUrpLiftGammaGainOverride(
+                ReadBinaryVec4Param(reader, end),
+                ReadBinaryVec4Param(reader, end),
+                ReadBinaryVec4Param(reader, end));
+            return ov.HasAnyOverride ? ov : null;
+        });
+    }
+
+    private Scene3DUrpShadowsMidtonesHighlightsOverride? ReadUrpShadowsMidtonesHighlights(MonoBehaviour comp, MonoScript script)
+    {
+        if (TryReadFields(comp, script, out var fields) && fields != null)
+        {
+            if (!Flag(fields, "active")) return null;
+            var ov = new Scene3DUrpShadowsMidtonesHighlightsOverride(
+                Shadows: ReadOptionalVec4Override(fields, "shadows"),
+                Midtones: ReadOptionalVec4Override(fields, "midtones"),
+                Highlights: ReadOptionalVec4Override(fields, "highlights"),
+                ShadowsStart: ReadOptionalFloatOverride(fields, "shadowsStart"),
+                ShadowsEnd: ReadOptionalFloatOverride(fields, "shadowsEnd"),
+                HighlightsStart: ReadOptionalFloatOverride(fields, "highlightsStart"),
+                HighlightsEnd: ReadOptionalFloatOverride(fields, "highlightsEnd"));
+            return ov.HasAnyOverride ? ov : null;
+        }
+
+        // Stripped IL2CPP ShadowsMidtonesHighlights (96B across URP 12-17):
+        // active(4), shadows(20), midtones(20), highlights(20), shadowsStart(8), shadowsEnd(8), highlightsStart(8), highlightsEnd(8).
+        return ReadBinaryBody(comp, static (reader, end) =>
+        {
+            if (end - reader.Position != 96)
+                return null;
+            if (!ReadAlignedBool(reader, end))
+                return null;
+            var ov = new Scene3DUrpShadowsMidtonesHighlightsOverride(
+                ReadBinaryVec4Param(reader, end),
+                ReadBinaryVec4Param(reader, end),
+                ReadBinaryVec4Param(reader, end),
+                ReadBinaryFloatParam(reader, end),
+                ReadBinaryFloatParam(reader, end),
+                ReadBinaryFloatParam(reader, end),
+                ReadBinaryFloatParam(reader, end));
+            return ov.HasAnyOverride ? ov : null;
+        });
+    }
+
+    private Scene3DUrpRendererSettings ReadUrpRendererSettings(
+        MonoBehaviour pipelineAsset,
+        IDictionary? pipelineFields,
+        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData,
+        PPtr<MonoBehaviour>[] renderers,
+        int activeRendererIndex)
+    {
+        bool probeBlending = true;
+        bool probeBoxProjection = true;
+        bool probeAtlas = false;
+        if (pipelineFields != null)
+        {
+            if (pipelineFields.Contains("m_ReflectionProbeBlending"))
+                probeBlending = ReadOptionalFlag(pipelineFields, "m_ReflectionProbeBlending", true);
+            if (pipelineFields.Contains("m_ReflectionProbeBoxProjection"))
+                probeBoxProjection = ReadOptionalFlag(pipelineFields, "m_ReflectionProbeBoxProjection", true);
+            if (pipelineFields.Contains("m_ReflectionProbeAtlas"))
+                probeAtlas = ReadOptionalFlag(pipelineFields, "m_ReflectionProbeAtlas", false);
+        }
+        else if (strippedPipelineData.HasValue)
+        {
+            probeBlending = strippedPipelineData.Value.ReflectionProbeBlending;
+            probeBoxProjection = strippedPipelineData.Value.ReflectionProbeBoxProjection;
+            probeAtlas = strippedPipelineData.Value.ReflectionProbeAtlas;
+        }
+
+        int renderingMode = 0;
+        int decalTechnique = 0;
+        int dBufferSurfaceData = 0;
+        bool decalLayers = false;
+        int decalNormalBlend = 0;
+        float decalMaxDrawDistance = 1000f;
+        bool ssaoEnabled = false;
+        float ssaoIntensity = 0f;
+        float ssaoRadius = 0.35f;
+        float ssaoDirectLightingStrength = 0.25f;
+
+        if ((uint)activeRendererIndex < (uint)renderers.Length && !renderers[activeRendererIndex].IsNull)
+        {
+            try
+            {
+                var rendererObj = Resolve(pipelineAsset.assetsFile, renderers[activeRendererIndex]);
+                var rendererScript = Script(rendererObj);
+                var featurePtrs = new List<PPtr<MonoBehaviour>>();
+
+                if (TryReadFields(rendererObj, rendererScript, out var rendererFields) && rendererFields != null)
+                {
+                    if (rendererFields.Contains("m_RenderingMode") && rendererFields["m_RenderingMode"] is int mode && mode is >= 0 and <= 2)
+                        renderingMode = mode;
+                    if (rendererFields.Contains("m_RendererFeatures") && rendererFields["m_RendererFeatures"] is IList list)
+                    {
+                        foreach (var item in list)
+                        {
+                            var ptr = Pointer<MonoBehaviour>(item, rendererObj.assetsFile);
+                            if (!ptr.IsNull) featurePtrs.Add(ptr);
+                        }
+                    }
+                }
+                else if (PlayerRenderPipelineSettings.TryReadStrippedUniversalRendererData(rendererObj, rendererScript, out var strippedRenderer))
+                {
+                    renderingMode = strippedRenderer.RenderingMode;
+                    foreach (var ptr in strippedRenderer.RendererFeatures)
+                    {
+                        if (!ptr.IsNull) featurePtrs.Add(ptr);
+                    }
+                }
+
+                if (renderingMode == 2 && !probeAtlas)
+                {
+                    probeAtlas = true;
+                }
+
+                foreach (var featurePtr in featurePtrs)
+                {
+                    token.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var featureObj = Resolve(rendererObj.assetsFile, featurePtr);
+                        var featureScript = Script(featureObj);
+                        if (featureScript is { m_Namespace: Universal, m_ClassName: "DecalRendererFeature" })
+                        {
+                            ReadUrpDecalRendererFeature(
+                                featureObj,
+                                featureScript,
+                                ref decalTechnique,
+                                ref dBufferSurfaceData,
+                                ref decalLayers,
+                                ref decalNormalBlend,
+                                ref decalMaxDrawDistance);
+                        }
+                        else if (featureScript is { m_Namespace: Universal, m_ClassName: "ScreenSpaceAmbientOcclusion" })
+                        {
+                            ReadUrpSsaoFeature(
+                                featureObj,
+                                featureScript,
+                                ref ssaoEnabled,
+                                ref ssaoIntensity,
+                                ref ssaoRadius,
+                                ref ssaoDirectLightingStrength);
+                        }
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+                    {
+                        Logger.Warning($"URP RendererFeature skipped: {ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+            {
+                Logger.Warning($"URP UniversalRendererData metadata skipped: {ex.Message}");
+            }
+        }
+
+        return new Scene3DUrpRendererSettings(
+            RenderingMode: renderingMode,
+            DecalTechnique: decalTechnique,
+            DBufferSurfaceData: dBufferSurfaceData,
+            DecalLayers: decalLayers,
+            DecalNormalBlend: decalNormalBlend,
+            DecalMaxDrawDistance: decalMaxDrawDistance,
+            SsaoEnabled: ssaoEnabled,
+            SsaoIntensity: ssaoIntensity,
+            SsaoRadius: ssaoRadius,
+            SsaoDirectLightingStrength: ssaoDirectLightingStrength,
+            ReflectionProbeBlending: probeBlending,
+            ReflectionProbeBoxProjection: probeBoxProjection,
+            ReflectionProbeAtlas: probeAtlas);
+    }
+
+    private void ReadUrpDecalRendererFeature(
+        MonoBehaviour feature,
+        MonoScript script,
+        ref int decalTechnique,
+        ref int dBufferSurfaceData,
+        ref bool decalLayers,
+        ref int decalNormalBlend,
+        ref float decalMaxDrawDistance)
+    {
+        if (TryReadFields(feature, script, out var fields) && fields != null)
+        {
+            bool active = !fields.Contains("m_Active") || ReadOptionalFlag(fields, "m_Active", true);
+            if (!active) return;
+            var settingsDict = fields.Contains("m_Settings") && fields["m_Settings"] is IDictionary s ? s : fields;
+            int rawTech = settingsDict.Contains("technique") && settingsDict["technique"] is int t ? t : 0;
+            // URP Automatic(0) resolves to DBuffer(1) on desktop DX11.
+            decalTechnique = rawTech == 2 ? 2 : 1;
+            float maxDist = ReadOptionalFloat(settingsDict, "maxDrawDistance", 1000f);
+            decalMaxDrawDistance = float.IsFinite(maxDist) && maxDist > 0f ? maxDist : 1000f;
+            decalLayers = ReadOptionalFlag(settingsDict, "decalLayers", false);
+            if (settingsDict.Contains("dBufferSettings") && settingsDict["dBufferSettings"] is IDictionary db
+                && db.Contains("surfaceData") && db["surfaceData"] is int sd && sd is >= 0 and <= 2)
+            {
+                dBufferSurfaceData = sd;
+            }
+            if (settingsDict.Contains("screenSpaceSettings") && settingsDict["screenSpaceSettings"] is IDictionary ss
+                && ss.Contains("normalBlend") && ss["normalBlend"] is int nb && nb is >= 0 and <= 2)
+            {
+                decalNormalBlend = nb;
+            }
+            return;
+        }
+
+        if (PlayerRenderPipelineSettings.TryReadStrippedUrpDecalRendererFeature(feature, script, out var stripped)
+            && stripped.Active)
+        {
+            decalTechnique = stripped.Technique == 2 ? 2 : 1;
+            decalMaxDrawDistance = stripped.MaxDrawDistance > 0f ? stripped.MaxDrawDistance : 1000f;
+            decalLayers = stripped.DecalLayers;
+            dBufferSurfaceData = stripped.DBufferSurfaceData;
+            decalNormalBlend = stripped.ScreenSpaceNormalBlend;
+        }
+    }
+
+    private void ReadUrpSsaoFeature(
+        MonoBehaviour feature,
+        MonoScript script,
+        ref bool ssaoEnabled,
+        ref float ssaoIntensity,
+        ref float ssaoRadius,
+        ref float ssaoDirectLightingStrength)
+    {
+        if (TryReadFields(feature, script, out var fields) && fields != null)
+        {
+            bool active = !fields.Contains("m_Active") || ReadOptionalFlag(fields, "m_Active", true);
+            if (!active) return;
+            var s = fields.Contains("m_Settings") && fields["m_Settings"] is IDictionary d ? d : fields;
+            float intensity = ReadOptionalFloat(s, s.Contains("Intensity") ? "Intensity" : "m_Intensity", 0.5f);
+            float radius = ReadOptionalFloat(s, s.Contains("Radius") ? "Radius" : "m_Radius", 0.35f);
+            float direct = ReadOptionalFloat(s, s.Contains("DirectLightingStrength") ? "DirectLightingStrength" : "m_DirectLightingStrength", 0.25f);
+            ssaoEnabled = true;
+            ssaoIntensity = float.IsFinite(intensity) ? Math.Clamp(intensity, 0f, 4f) : 0.5f;
+            ssaoRadius = float.IsFinite(radius) ? Math.Clamp(radius, 0.01f, 5f) : 0.35f;
+            ssaoDirectLightingStrength = float.IsFinite(direct) ? Math.Clamp(direct, 0f, 1f) : 0.25f;
+            return;
+        }
+
+        if (PlayerRenderPipelineSettings.TryReadStrippedUrpSsaoFeature(feature, script, out var stripped)
+            && stripped.Active)
+        {
+            ssaoEnabled = true;
+            ssaoIntensity = Math.Clamp(stripped.Intensity, 0f, 4f);
+            ssaoRadius = Math.Clamp(stripped.Radius, 0.01f, 5f);
+            ssaoDirectLightingStrength = Math.Clamp(stripped.DirectLightingStrength, 0f, 1f);
+        }
+    }
+
+    private Scene3DColorVolume? ReadUrpDefaultVolumeProfile(
+        SerializedFile? playerSettings,
+        MonoBehaviour pipelineAsset,
+        IDictionary? pipelineFields,
+        PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData)
+    {
+        Scene3DColorVolume? defaultProfile = null;
+
+        // 1. Global URP 17 DefaultVolumeProfile from UniversalRenderPipelineGlobalSettings.
+        if (playerSettings != null)
+        {
+            try
+            {
+                var globalRef = PlayerRenderPipelineSettings.ReadGlobalSettings(
+                    playerSettings, typeTrees, PlayerRenderPipelineSettings.UniversalPipelineType);
+                if (globalRef is { IsNull: false })
+                {
+                    var globals = Resolve(playerSettings, globalRef);
+                    var globalScript = Script(globals);
+                    if (globalScript is { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineGlobalSettings" })
+                    {
+                        var globalProfilePtr = new PPtr<MonoBehaviour>(0, 0, globals.assetsFile);
+                        if (TryReadFields(globals, globalScript, out var globalFields) && globalFields != null)
+                        {
+                            if (HdrpFrameSettings.FindManagedReferenceData(globalFields, "URPDefaultVolumeProfileSettings") is { } refData
+                                && refData.Contains("m_VolumeProfile"))
+                            {
+                                globalProfilePtr = Pointer<MonoBehaviour>(refData["m_VolumeProfile"], globals.assetsFile);
+                            }
+                            else if (globalFields.Contains("m_DefaultVolumeProfile"))
+                            {
+                                globalProfilePtr = Pointer<MonoBehaviour>(globalFields["m_DefaultVolumeProfile"], globals.assetsFile);
+                            }
+                            else if (globalFields.Contains("m_VolumeProfile"))
+                            {
+                                globalProfilePtr = Pointer<MonoBehaviour>(globalFields["m_VolumeProfile"], globals.assetsFile);
+                            }
+                        }
+                        else if (PlayerRenderPipelineSettings.TryReadStrippedUrpGlobalSettingsDefaultProfile(globals, globalScript, out var strippedPtr))
+                        {
+                            globalProfilePtr = strippedPtr;
+                        }
+
+                        if (!globalProfilePtr.IsNull)
+                        {
+                            defaultProfile = ReadProfile(Resolve(globals.assetsFile, globalProfilePtr), weight: 1f, blendDistance: 0f);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+            {
+                Logger.Warning($"URP global DefaultVolumeProfile skipped: {ex.Message}");
+            }
+        }
+
+        // 2. Per-quality-level URP 17 UniversalRenderPipelineAsset.m_VolumeProfile override.
+        try
+        {
+            PPtr<MonoBehaviour>? assetProfilePtr = null;
+            if (pipelineFields != null && pipelineFields.Contains("m_VolumeProfile"))
+            {
+                assetProfilePtr = Pointer<MonoBehaviour>(pipelineFields["m_VolumeProfile"], pipelineAsset.assetsFile);
+            }
+            else if (strippedPipelineData?.DefaultVolumeProfile is { IsNull: false } strippedAssetProfile)
+            {
+                assetProfilePtr = strippedAssetProfile;
+            }
+
+            if (assetProfilePtr is { IsNull: false })
+            {
+                var assetProfile = ReadProfile(Resolve(pipelineAsset.assetsFile, assetProfilePtr), weight: 1f, blendDistance: 0f);
+                if (assetProfile != null)
+                {
+                    defaultProfile = defaultProfile == null
+                        ? assetProfile
+                        : MergeUrpColorVolumes(defaultProfile, assetProfile);
                 }
             }
         }
-        return exposure == null && contrast == null && saturation == null && tonemapping == null
-            ? null : new(weight, blendDistance, null, exposure, contrast, saturation, tonemapping);
+        catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+        {
+            Logger.Warning($"URP pipeline asset VolumeProfile override skipped: {ex.Message}");
+        }
+
+        return defaultProfile;
+    }
+
+    private static Scene3DColorVolume MergeUrpColorVolumes(Scene3DColorVolume baseVolume, Scene3DColorVolume overlay) =>
+        new(
+            Weight: 1f,
+            BlendDistance: 0f,
+            Colliders: null,
+            PostExposure: overlay.PostExposure ?? baseVolume.PostExposure,
+            Contrast: overlay.Contrast ?? baseVolume.Contrast,
+            Saturation: overlay.Saturation ?? baseVolume.Saturation,
+            Tonemapping: overlay.Tonemapping ?? baseVolume.Tonemapping)
+        {
+            ColorFilter = overlay.ColorFilter ?? baseVolume.ColorFilter,
+            HueShift = overlay.HueShift ?? baseVolume.HueShift,
+            Bloom = MergeBloom(baseVolume.Bloom, overlay.Bloom),
+            Vignette = MergeVignette(baseVolume.Vignette, overlay.Vignette),
+            WhiteBalance = MergeWhiteBalance(baseVolume.WhiteBalance, overlay.WhiteBalance),
+            LiftGammaGain = MergeLiftGammaGain(baseVolume.LiftGammaGain, overlay.LiftGammaGain),
+            ShadowsMidtonesHighlights = MergeSmh(baseVolume.ShadowsMidtonesHighlights, overlay.ShadowsMidtonesHighlights)
+        };
+
+    private static Scene3DUrpBloomOverride? MergeBloom(Scene3DUrpBloomOverride? a, Scene3DUrpBloomOverride? b) =>
+        a == null ? b : b == null ? a : new(
+            Enabled: b.Enabled ?? a.Enabled,
+            Threshold: b.Threshold ?? a.Threshold,
+            Intensity: b.Intensity ?? a.Intensity,
+            Scatter: b.Scatter ?? a.Scatter,
+            Clamp: b.Clamp ?? a.Clamp,
+            TintLinear: b.TintLinear ?? a.TintLinear);
+
+    private static Scene3DUrpVignetteOverride? MergeVignette(Scene3DUrpVignetteOverride? a, Scene3DUrpVignetteOverride? b) =>
+        a == null ? b : b == null ? a : new(
+            Enabled: b.Enabled ?? a.Enabled,
+            ColorLinear: b.ColorLinear ?? a.ColorLinear,
+            Center: b.Center ?? a.Center,
+            Intensity: b.Intensity ?? a.Intensity,
+            Smoothness: b.Smoothness ?? a.Smoothness,
+            Rounded: b.Rounded ?? a.Rounded);
+
+    private static Scene3DUrpWhiteBalanceOverride? MergeWhiteBalance(Scene3DUrpWhiteBalanceOverride? a, Scene3DUrpWhiteBalanceOverride? b) =>
+        a == null ? b : b == null ? a : new(
+            Temperature: b.Temperature ?? a.Temperature,
+            Tint: b.Tint ?? a.Tint);
+
+    private static Scene3DUrpLiftGammaGainOverride? MergeLiftGammaGain(Scene3DUrpLiftGammaGainOverride? a, Scene3DUrpLiftGammaGainOverride? b) =>
+        a == null ? b : b == null ? a : new(
+            Lift: b.Lift ?? a.Lift,
+            Gamma: b.Gamma ?? a.Gamma,
+            Gain: b.Gain ?? a.Gain);
+
+    private static Scene3DUrpShadowsMidtonesHighlightsOverride? MergeSmh(
+        Scene3DUrpShadowsMidtonesHighlightsOverride? a,
+        Scene3DUrpShadowsMidtonesHighlightsOverride? b) =>
+        a == null ? b : b == null ? a : new(
+            Shadows: b.Shadows ?? a.Shadows,
+            Midtones: b.Midtones ?? a.Midtones,
+            Highlights: b.Highlights ?? a.Highlights,
+            ShadowsStart: b.ShadowsStart ?? a.ShadowsStart,
+            ShadowsEnd: b.ShadowsEnd ?? a.ShadowsEnd,
+            HighlightsStart: b.HighlightsStart ?? a.HighlightsStart,
+            HighlightsEnd: b.HighlightsEnd ?? a.HighlightsEnd);
+
+    private Scene3DHdrpDecalProjectorInfo[] ReadUrpDecalProjectors(
+        List<(MonoBehaviour Component, MonoScript Script)> decalComponents)
+    {
+        var result = new List<Scene3DHdrpDecalProjectorInfo>(decalComponents.Count);
+        foreach (var (component, script) in decalComponents)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var file = component.assetsFile;
+                if (!TryReadUrpDecalProjectorData(component, script, out var data))
+                    continue;
+                if (data.Material.IsNull)
+                    continue;
+
+                var matMeta = ResolveMaterialMetadata(file, data.Material);
+                if (string.IsNullOrWhiteSpace(matMeta.SourceFileName) && matMeta.PathId == 0)
+                    continue;
+
+                var owner = Resolve(file, component.m_GameObject);
+                var transform = TransformOf(owner);
+                var world = World(transform);
+                var wPos = world.Translation;
+                var wRot = WorldRotation(transform);
+                var rMat = Matrix.CreateFromQuaternion(wRot);
+                var lossyScale = new Vec3(
+                    Vec3.Dot(new Vec3(world.M11, world.M12, world.M13), new Vec3(rMat.M11, rMat.M12, rMat.M13)),
+                    Vec3.Dot(new Vec3(world.M21, world.M22, world.M23), new Vec3(rMat.M21, rMat.M22, rMat.M23)),
+                    Vec3.Dot(new Vec3(world.M31, world.M32, world.M33), new Vec3(rMat.M31, rMat.M32, rMat.M33)));
+
+                HdrpVolumeSettings.ComputeDecalProjectorTransform(
+                    wPos,
+                    wRot,
+                    lossyScale,
+                    data.ScaleMode,
+                    data.Size,
+                    data.Offset,
+                    out var decalToWorldLH,
+                    out var resolvedRotLH,
+                    out var boundsMinLH,
+                    out var boundsMaxLH,
+                    out var boundingCenterLH,
+                    out float boundingRadius);
+
+                float drawDistance = float.IsFinite(data.DrawDistance) ? MathF.Max(0f, data.DrawDistance) : 1000f;
+                float fadeScale = float.IsFinite(data.FadeScale) ? Math.Clamp(data.FadeScale, 0f, 1f) : 0.9f;
+                float startAngleFade = float.IsFinite(data.StartAngleFade) ? Math.Clamp(data.StartAngleFade, 0f, 180f) : 180f;
+                float endAngleFade = float.IsFinite(data.EndAngleFade) ? Math.Clamp(data.EndAngleFade, 0f, 180f) : 180f;
+                float fadeFactor = float.IsFinite(data.FadeFactor) ? Math.Clamp(data.FadeFactor, 0f, 1f) : 1f;
+                var uvScale = new Vec2(
+                    float.IsFinite(data.UVScale.X) ? data.UVScale.X : 1f,
+                    float.IsFinite(data.UVScale.Y) ? data.UVScale.Y : 1f);
+                var uvBias = new Vec2(
+                    float.IsFinite(data.UVBias.X) ? data.UVBias.X : 0f,
+                    float.IsFinite(data.UVBias.Y) ? data.UVBias.Y : 0f);
+                string ownerName = !string.IsNullOrWhiteSpace(owner.m_Name) ? owner.m_Name : "URP Decal Projector";
+                string normalizedSourceFile = Scene3DSceneBuilder.NormalizeSceneFileName(file.fileName);
+
+                result.Add(new Scene3DHdrpDecalProjectorInfo(
+                    Name: ownerName,
+                    GameObjectPathId: owner.m_PathID,
+                    Layer: Math.Clamp(owner.m_Layer, 0, 31),
+                    MaterialName: matMeta.Name,
+                    MaterialSourceFileName: matMeta.SourceFileName,
+                    MaterialOriginalPath: matMeta.OriginalPath,
+                    MaterialPathId: matMeta.PathId,
+                    DecalToWorldLH: decalToWorldLH,
+                    ResolvedRotationLH: resolvedRotLH,
+                    WorldBoundsMinLH: boundsMinLH,
+                    WorldBoundsMaxLH: boundsMaxLH,
+                    BoundingCenterLH: boundingCenterLH,
+                    BoundingRadius: boundingRadius,
+                    DrawDistance: drawDistance,
+                    FadeScale: fadeScale,
+                    StartAngleFade: startAngleFade,
+                    EndAngleFade: endAngleFade,
+                    UVScale: uvScale,
+                    UVBias: uvBias,
+                    FadeFactor: fadeFactor,
+                    DecalLayerMask: data.DecalLayerMask,
+                    AffectsTransparency: false,
+                    ScaleMode: data.ScaleMode,
+                    Size: data.Size,
+                    Offset: data.Offset,
+                    SourceFileName: normalizedSourceFile));
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+            {
+                Logger.Warning($"URP DecalProjector '{component.assetsFile.fileName}#{component.m_PathID}' could not be read: {ex.Message}");
+            }
+        }
+
+        return result.Count > 0 ? result.ToArray() : Array.Empty<Scene3DHdrpDecalProjectorInfo>();
+    }
+
+    private bool TryReadUrpDecalProjectorData(MonoBehaviour component, MonoScript script, out ParsedDecalProjectorData parsed)
+    {
+        parsed = default;
+        if (TryReadFields(component, script, out var fields) && fields != null)
+        {
+            var matPtr = fields.Contains("m_Material")
+                ? Pointer<Material>(fields["m_Material"], component.assetsFile)
+                : new PPtr<Material>(0, 0, component.assetsFile);
+            uint renderingLayerMask = ReadLayerMaskField(fields, "m_RenderingLayerMask")
+                ?? ReadLayerMaskField(fields, "m_DecalLayerMask")
+                ?? 1u;
+            int scaleMode = fields.Contains("m_ScaleMode") && fields["m_ScaleMode"] is int sm ? sm : 0;
+            parsed = new ParsedDecalProjectorData(
+                Material: matPtr,
+                DrawDistance: ReadOptionalFloat(fields, "m_DrawDistance", 1000f),
+                FadeScale: ReadOptionalFloat(fields, "m_FadeScale", 0.9f),
+                StartAngleFade: ReadOptionalFloat(fields, "m_StartAngleFade", 180f),
+                EndAngleFade: ReadOptionalFloat(fields, "m_EndAngleFade", 180f),
+                UVScale: ReadVec2(fields, "m_UVScale", Vec2.One),
+                UVBias: ReadVec2(fields, "m_UVBias", Vec2.Zero),
+                AffectsTransparency: false,
+                DecalLayerMask: renderingLayerMask,
+                ScaleMode: scaleMode,
+                Offset: ReadVec3(fields, "m_Offset", Vec3.Zero),
+                Size: ReadVec3(fields, "m_Size", Vec3.One),
+                FadeFactor: ReadOptionalFloat(fields, "m_FadeFactor", 1f));
+            return true;
+        }
+
+        if (script is not { m_Namespace: Universal, m_ClassName: "DecalProjector" })
+            return false;
+
+        // Stripped IL2CPP URP DecalProjector: 80B (URP 14) / 88B (URP 17).
+        // m_Material(12), drawDistance(4), fadeScale(4), startAngleFade(4), endAngleFade(4),
+        // uvScale(8), uvBias(8), renderingLayerMask/decalLayerMask(4U), scaleMode(4), offset(12), size(12), fadeFactor(4)
+        // (+ URP 17 tail: version(4), decalLayerMask(4U)).
+        var decoded = ReadBinaryBody(component, static (reader, end) =>
+        {
+            long bodySize = end - reader.Position;
+            if (bodySize is not (80 or 88))
+                return (ParsedDecalProjectorData?)null;
+            var matPtr = new PPtr<Material>(reader);
+            float drawDistance = reader.ReadSingle();
+            float fadeScale = reader.ReadSingle();
+            float startAngleFade = reader.ReadSingle();
+            float endAngleFade = reader.ReadSingle();
+            var uvScale = new Vec2(reader.ReadSingle(), reader.ReadSingle());
+            var uvBias = new Vec2(reader.ReadSingle(), reader.ReadSingle());
+            uint layerMask = reader.ReadUInt32();
+            int scaleMode = reader.ReadInt32();
+            var offset = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            var size = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+            float fadeFactor = reader.ReadSingle();
+            if (bodySize == 88)
+            {
+                _ = reader.ReadInt32(); // m_Version
+                uint legacyMask = reader.ReadUInt32();
+                if (layerMask == 0u && legacyMask != 0u)
+                    layerMask = legacyMask;
+            }
+            if (scaleMode is < 0 or > 1)
+                return null;
+            return new ParsedDecalProjectorData(
+                matPtr, drawDistance, fadeScale, startAngleFade, endAngleFade,
+                uvScale, uvBias, false, layerMask, scaleMode, offset, size, fadeFactor);
+        });
+        if (!decoded.HasValue)
+            return false;
+        parsed = decoded.Value;
+        return true;
+
+        static uint? ReadLayerMaskField(IDictionary fields, string name)
+        {
+            if (!fields.Contains(name)) return null;
+            return fields[name] switch
+            {
+                uint u => u,
+                int i => unchecked((uint)i),
+                IDictionary d when d.Contains("m_Bits") && d["m_Bits"] is uint b => b,
+                IDictionary d when d.Contains("m_Bits") && d["m_Bits"] is int bi => unchecked((uint)bi),
+                _ => null
+            };
+        }
+    }
+
+    private static Vec4? ReadOptionalVec4Override(IDictionary fields, string name)
+    {
+        if (!fields.Contains(name) || fields[name] is not IDictionary param) return null;
+        if (!ReadOptionalFlag(param, "m_OverrideState", false)) return null;
+        if (!param.Contains("m_Value") || param["m_Value"] is not IDictionary v) return null;
+        return new Vec4(
+            ReadOptionalFloat(v, "x", 0f),
+            ReadOptionalFloat(v, "y", 0f),
+            ReadOptionalFloat(v, "z", 0f),
+            ReadOptionalFloat(v, "w", 0f));
+    }
+
+    private static Vec4? ReadBinaryVec4Param(ObjectReader reader, long end)
+    {
+        RequireBytes(reader, end, 20);
+        bool ov = ReadAlignedBool(reader, end);
+        float x = reader.ReadSingle();
+        float y = reader.ReadSingle();
+        float z = reader.ReadSingle();
+        float w = reader.ReadSingle();
+        return ov ? new Vec4(x, y, z, w) : null;
     }
 
     private SerializedFile? FindPlayerSettings(SerializedFile scene)
@@ -536,14 +1534,120 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             var type = (ClassIDType)info.classID;
             if (type is not (ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider or ClassIDType.MeshCollider))
                 continue;
-            var fields = ReadLocalColliderFields(ReaderFor(owner.assetsFile, info), typeTrees);
+            if (type == ClassIDType.MeshCollider)
+            {
+                // Skip unsupported MeshCollider per-volume instead of throwing and wiping Volumes = null for the whole scene.
+                Logger.Warning($"Skipping unsupported MeshCollider on local volume '{owner.m_Name}'.");
+                continue;
+            }
+            if (!TryReadLocalColliderFieldsVersionSafe(ReaderFor(owner.assetsFile, info), typeTrees, out var fields) || fields == null)
+            {
+                Logger.Warning($"Skipping unrecognized {type} layout on local volume '{owner.m_Name}'.");
+                continue;
+            }
             if (!Flag(fields, "m_Enabled"))
                 continue;
-            if (type == ClassIDType.MeshCollider)
-                throw new NotSupportedException($"Distance to the MeshCollider of local volume '{owner.m_Name}' is unsupported.");
-            colliders.Add(ReadColliderShape(world, type, fields));
+            try
+            {
+                colliders.Add(ReadColliderShape(world, type, fields));
+            }
+            catch (InvalidDataException ex)
+            {
+                Logger.Warning($"Skipping invalid {type} on local volume '{owner.m_Name}': {ex.Message}");
+            }
         }
         return colliders.ToArray();
+    }
+
+    internal static bool TryReadLocalColliderFieldsVersionSafe(ObjectReader reader, TypeTreeStore typeTrees, out IDictionary? fields)
+    {
+        fields = null;
+        try
+        {
+            fields = ReadLocalColliderFields(reader, typeTrees);
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            // Fall through to Unity 2019-6000 version/size-based stripped collider decoding.
+        }
+
+        if (reader.type is not (ClassIDType.BoxCollider or ClassIDType.SphereCollider or ClassIDType.CapsuleCollider))
+            return false;
+
+        // Unity 2022.2-6000.x adds m_IncludeLayers(4), m_ExcludeLayers(4), m_LayerOverridePriority(4) (+12B -> 44B prefix).
+        // Unity 2019-2022.1 has 32B prefix: GameObject(12), Material(12), m_IsTrigger(4B aligned), m_Enabled(4B aligned).
+        int payloadSize = reader.type switch
+        {
+            ClassIDType.BoxCollider => 24,     // m_Size(12) + m_Center(12)
+            ClassIDType.SphereCollider => 16,  // m_Radius(4) + m_Center(12)
+            ClassIDType.CapsuleCollider => 24, // m_Radius(4) + m_Height(4) + m_Direction(4) + m_Center(12)
+            _ => -1
+        };
+        if (payloadSize < 0)
+            return false;
+
+        int prefixBytes;
+        if (reader.byteSize == 44 + payloadSize)
+        {
+            prefixBytes = 44;
+        }
+        else if (reader.byteSize == 32 + payloadSize)
+        {
+            prefixBytes = 32;
+        }
+        else
+        {
+            return false;
+        }
+
+        long enabledOffset = prefixBytes - 4;
+        reader.Position = reader.byteStart + enabledOffset;
+        byte enabled = reader.ReadByte();
+        if (enabled > 1)
+            return false;
+        reader.Position = reader.byteStart + prefixBytes;
+
+        var decoded = new Dictionary<string, object> { ["m_Enabled"] = enabled };
+        if (reader.type == ClassIDType.BoxCollider)
+        {
+            if (!TryReadFiniteVector(reader, out var size)) return false;
+            decoded["m_Size"] = size;
+        }
+        else
+        {
+            float radius = reader.ReadSingle();
+            if (!float.IsFinite(radius) || radius < 0f) return false;
+            decoded["m_Radius"] = radius;
+            if (reader.type == ClassIDType.CapsuleCollider)
+            {
+                float height = reader.ReadSingle();
+                int direction = reader.ReadInt32();
+                if (!float.IsFinite(height) || height < 0f || direction is < 0 or > 2) return false;
+                decoded["m_Height"] = height;
+                decoded["m_Direction"] = direction;
+            }
+        }
+
+        if (!TryReadFiniteVector(reader, out var center))
+            return false;
+        decoded["m_Center"] = center;
+        fields = decoded;
+        return true;
+
+        static bool TryReadFiniteVector(ObjectReader r, out Dictionary<string, float> vec)
+        {
+            float x = r.ReadSingle();
+            float y = r.ReadSingle();
+            float z = r.ReadSingle();
+            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+            {
+                vec = null!;
+                return false;
+            }
+            vec = new Dictionary<string, float> { ["x"] = x, ["y"] = y, ["z"] = z };
+            return true;
+        }
     }
 
     internal static IDictionary ReadLocalColliderFields(ObjectReader reader, TypeTreeStore typeTrees)
@@ -629,12 +1733,6 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         ?? throw Missing(owner, "Transform");
 
     private Matrix World(Transform transform) => Scene3DSceneBuilder.ResolveWorldMatrix(transform, matrices, visiting);
-
-    private static float? ReadOverride(IDictionary fields, string name)
-    {
-        var parameter = EffectPreviewAssets.Fields(fields, name);
-        return Flag(parameter, "m_OverrideState") ? EffectPreviewAssets.Float(parameter, "m_Value") : null;
-    }
 
     private static bool Flag(IDictionary fields, string name) => fields[name] switch {
         bool flag => flag, byte b when b <= 1 => b != 0,

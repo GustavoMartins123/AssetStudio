@@ -11,6 +11,7 @@ VERSION="${RELEASE_VERSION:-}"
 SKIP_NATIVE="false"
 SKIP_FFMPEG="false"
 SKIP_FFMPEG_DOWNLOAD="${SKIP_FFMPEG_DOWNLOAD:-0}"
+STAGE_FFMPEG_ONLY="false"
 FFMPEG_SOURCE_OVERRIDE="${FFMPEG_LINUX_DIR:-${ASSETSTUDIO_FFMPEG_SOURCE_DIR:-}}"
 
 # Pinned official FFmpeg-Builds (formerly BtbN/FFmpeg-Builds) 8.1 LGPL shared Linux x64 release.
@@ -49,7 +50,7 @@ is_truthy() {
 
 print_usage() {
     cat <<EOF
-Usage: $0 [-c Release|Debug] [-f net10.0] [-r linux-x64] [--self-contained true|false] [-o output-dir] [--version VER] [--skip-native] [--skip-ffmpeg] [--skip-ffmpeg-download] [--ffmpeg-dir DIR]
+Usage: $0 [-c Release|Debug] [-f net10.0] [-r linux-x64] [--self-contained true|false] [-o output-dir] [--version VER] [--skip-native] [--skip-ffmpeg] [--skip-ffmpeg-download] [--stage-ffmpeg-only] [--ffmpeg-dir DIR]
 
 Options:
   -c, --configuration CFG   Build configuration (default: Release)
@@ -61,6 +62,7 @@ Options:
   --skip-native             Skip building/copying Texture2DDecoderNative
   --skip-ffmpeg             Do not bundle FFmpeg shared libraries (rely on system FFmpeg)
   --skip-ffmpeg-download    Skip automatic FFmpeg download (use pre-staged libs or system FFmpeg)
+  --stage-ffmpeg-only       Only download/stage Linux FFmpeg shared libraries into AssetStudio.Avalonia/Libraries/x64/ffmpeg and exit
   --ffmpeg-dir DIR          Copy Linux FFmpeg shared libraries from a local directory
   --ffmpeg-source DIR       Alias for --ffmpeg-dir
 
@@ -120,6 +122,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-ffmpeg-download)
             SKIP_FFMPEG_DOWNLOAD="1"
+            shift
+            ;;
+        --stage-ffmpeg-only)
+            STAGE_FFMPEG_ONLY="true"
             shift
             ;;
         --ffmpeg-dir|--ffmpeg-source)
@@ -249,43 +255,45 @@ resolve_release_version() {
 
 RESOLVED_VERSION="$(resolve_release_version "${VERSION:-${RELEASE_VERSION:-}}")"
 
-if [[ -n "$RESOLVED_VERSION" ]]; then
-    echo "Publishing AssetStudio.Avalonia ($CONFIGURATION, $FRAMEWORK, $RUNTIME, self-contained=$SELF_CONTAINED, version=$RESOLVED_VERSION)"
-else
-    echo "Publishing AssetStudio.Avalonia ($CONFIGURATION, $FRAMEWORK, $RUNTIME, self-contained=$SELF_CONTAINED)"
-fi
-
-if [[ "$SKIP_NATIVE" != "true" ]]; then
-    echo "Building Texture2DDecoderNative.so..."
-    mkdir -p "$NATIVE_BUILD_DIR"
-    cmake -S "$REPO_ROOT/Texture2DDecoderNative" -B "$NATIVE_BUILD_DIR" -DCMAKE_BUILD_TYPE="$CONFIGURATION"
-    cmake --build "$NATIVE_BUILD_DIR"
-fi
-
-PUBLISH_ARGS=(
-    "$REPO_ROOT/AssetStudio.Avalonia/AssetStudio.Avalonia.csproj"
-    -c "$CONFIGURATION"
-    -f "$FRAMEWORK"
-    -r "$RUNTIME"
-    --self-contained "$SELF_CONTAINED"
-    -m:1
-    -o "$PUBLISH_DIR"
-)
-if [[ -n "$RESOLVED_VERSION" ]]; then
-    PUBLISH_ARGS+=("-p:ReleaseVersion=$RESOLVED_VERSION")
-fi
-
-dotnet publish "${PUBLISH_ARGS[@]}"
-
-if [[ "$SKIP_NATIVE" != "true" ]]; then
-    if [[ ! -f "$NATIVE_BUILD_DIR/libTexture2DDecoderNative.so" ]]; then
-        echo "libTexture2DDecoderNative.so is required for texture export. Build Texture2DDecoderNative or rerun with --skip-native to publish the managed app only." >&2
-        exit 1
+if [[ "$STAGE_FFMPEG_ONLY" != "true" ]]; then
+    if [[ -n "$RESOLVED_VERSION" ]]; then
+        echo "Publishing AssetStudio.Avalonia ($CONFIGURATION, $FRAMEWORK, $RUNTIME, self-contained=$SELF_CONTAINED, version=$RESOLVED_VERSION)"
+    else
+        echo "Publishing AssetStudio.Avalonia ($CONFIGURATION, $FRAMEWORK, $RUNTIME, self-contained=$SELF_CONTAINED)"
     fi
-    mkdir -p "$NATIVE_TARGET_DIR"
-    cp "$NATIVE_BUILD_DIR/libTexture2DDecoderNative.so" "$NATIVE_TARGET_DIR/"
-    cp "$NATIVE_BUILD_DIR/libTexture2DDecoderNative.so" "$PUBLISH_DIR/"
-    echo "Copied libTexture2DDecoderNative.so to $NATIVE_TARGET_DIR and $PUBLISH_DIR"
+
+    if [[ "$SKIP_NATIVE" != "true" ]]; then
+        echo "Building Texture2DDecoderNative.so..."
+        mkdir -p "$NATIVE_BUILD_DIR"
+        cmake -S "$REPO_ROOT/Texture2DDecoderNative" -B "$NATIVE_BUILD_DIR" -DCMAKE_BUILD_TYPE="$CONFIGURATION"
+        cmake --build "$NATIVE_BUILD_DIR"
+    fi
+
+    PUBLISH_ARGS=(
+        "$REPO_ROOT/AssetStudio.Avalonia/AssetStudio.Avalonia.csproj"
+        -c "$CONFIGURATION"
+        -f "$FRAMEWORK"
+        -r "$RUNTIME"
+        --self-contained "$SELF_CONTAINED"
+        -m:1
+        -o "$PUBLISH_DIR"
+    )
+    if [[ -n "$RESOLVED_VERSION" ]]; then
+        PUBLISH_ARGS+=("-p:ReleaseVersion=$RESOLVED_VERSION")
+    fi
+
+    dotnet publish "${PUBLISH_ARGS[@]}"
+
+    if [[ "$SKIP_NATIVE" != "true" ]]; then
+        if [[ ! -f "$NATIVE_BUILD_DIR/libTexture2DDecoderNative.so" ]]; then
+            echo "libTexture2DDecoderNative.so is required for texture export. Build Texture2DDecoderNative or rerun with --skip-native to publish the managed app only." >&2
+            exit 1
+        fi
+        mkdir -p "$NATIVE_TARGET_DIR"
+        cp "$NATIVE_BUILD_DIR/libTexture2DDecoderNative.so" "$NATIVE_TARGET_DIR/"
+        cp "$NATIVE_BUILD_DIR/libTexture2DDecoderNative.so" "$PUBLISH_DIR/"
+        echo "Copied libTexture2DDecoderNative.so to $NATIVE_TARGET_DIR and $PUBLISH_DIR"
+    fi
 fi
 
 has_required_ffmpeg_libs() {
@@ -456,6 +464,20 @@ ensure_linux_ffmpeg_bundle() {
     return 0
 }
 
+if [[ "$STAGE_FFMPEG_ONLY" == "true" ]]; then
+    if [[ -n "$FFMPEG_SOURCE_OVERRIDE" ]]; then
+        if ! copy_ffmpeg_libs "$FFMPEG_SOURCE_OVERRIDE" "$FFMPEG_SOURCE_DIR"; then
+            echo "FFmpeg libraries were not found in --ffmpeg-dir '$FFMPEG_SOURCE_OVERRIDE'." >&2
+            exit 1
+        fi
+        echo "Staged Linux x64 FFmpeg libraries into $FFMPEG_SOURCE_DIR"
+        exit 0
+    fi
+
+    ensure_linux_ffmpeg_bundle
+    exit 0
+fi
+
 ensure_ffmpeg_libs() {
     if [[ "$RUNTIME" != "linux-x64" || "$SKIP_FFMPEG" == "true" ]]; then
         return
@@ -491,6 +513,20 @@ ensure_ffmpeg_libs() {
     echo "Use --skip-ffmpeg or --skip-ffmpeg-download to rely on system FFmpeg." >&2
     exit 1
 }
+
+if [[ "$STAGE_FFMPEG_ONLY" == "true" ]]; then
+    if [[ -n "$FFMPEG_SOURCE_OVERRIDE" ]]; then
+        if ! copy_ffmpeg_libs "$FFMPEG_SOURCE_OVERRIDE" "$FFMPEG_SOURCE_DIR"; then
+            echo "FFmpeg libraries were not found in --ffmpeg-dir '$FFMPEG_SOURCE_OVERRIDE'." >&2
+            exit 1
+        fi
+        echo "Staged Linux x64 FFmpeg libraries into $FFMPEG_SOURCE_DIR"
+        exit 0
+    fi
+
+    ensure_linux_ffmpeg_bundle
+    exit 0
+fi
 
 ensure_ffmpeg_libs
 

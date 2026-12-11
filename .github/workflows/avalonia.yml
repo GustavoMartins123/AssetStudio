@@ -32,10 +32,21 @@ jobs:
           cmake --build Texture2DDecoderNative/build --parallel
 
       # Linux FFmpeg shared libraries (AssetStudio.Avalonia/Libraries/x64/ffmpeg/) are
-      # intentionally omitted from Git and fetched on demand by scripts/publish-linux.sh
-      # during Linux release packaging; the managed + native decoder CI build works without them.
+      # omitted from Git and staged on demand by scripts/publish-linux.sh so tests and
+      # Linux packaging have the exact FFmpeg 8.x ABI required by FFmpegVideoPlayer.Core.
       - name: Validate Linux packaging scripts
         run: bash -n scripts/publish-linux.sh scripts/package-linux.sh scripts/smoke-test-cli.sh
+
+      - name: Cache Linux FFmpeg shared libraries
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: AssetStudio.Avalonia/Libraries/x64/ffmpeg
+          key: ffmpeg-linux-x64-${{ hashFiles('scripts/publish-linux.sh') }}
+
+      - name: Set up Linux FFmpeg shared libraries
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: bash scripts/publish-linux.sh --stage-ffmpeg-only
 
       - name: Restore Avalonia
         run: dotnet restore AssetStudio.Avalonia/AssetStudio.Avalonia.csproj --locked-mode

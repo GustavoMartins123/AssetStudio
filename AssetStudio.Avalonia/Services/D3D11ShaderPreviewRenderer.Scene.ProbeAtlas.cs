@@ -82,6 +82,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector4[] Position { get; } = new NumericsVector4[count];
             public NumericsVector4[] Rotation { get; } = new NumericsVector4[count];
             public NumericsVector4[] ScaleOffsets { get; } = new NumericsVector4[count * MipsPerAtlasProbe];
+            public Pipelines.ForwardPlusProbeBounds[] ClusterBounds { get; } = new Pipelines.ForwardPlusProbeBounds[count];
         }
 
         private ProbeAtlas? _probeAtlas;
@@ -105,9 +106,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             // The cluster iterator gives earlier intersecting probes priority when blending.
+            // Match Unity ForwardLights.cs: importance descending, then box volume ascending (smaller inner probe wins).
             var probes = _reflectionProbes
                 .OrderByDescending(static p => p.Importance)
-                .ThenBy(static p => (p.BoxMaxUnity - p.BoxMinUnity).LengthSquared())
+                .ThenBy(static p =>
+                {
+                    var size = p.BoxMaxUnity - p.BoxMinUnity;
+                    return MathF.Abs(size.X * size.Y * size.Z);
+                })
                 .Take(64)
                 .ToArray();
             var atlas = new ProbeAtlas(probes.Length);
@@ -117,11 +123,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var probe = probes[i];
                 int mips = Math.Clamp(probe.MipCount, 1, MipsPerAtlasProbe);
                 int faceSize = Math.Max(1, probe.FaceSize);
+                float safeBlendDistance = float.IsFinite(probe.BlendDistance)
+                    ? MathF.Max(probe.BlendDistance, 1e-4f)
+                    : 1e-4f;
                 probeSizes[i] = (faceSize, mips);
                 atlas.BoxMin[i] = new NumericsVector4(probe.BoxMinUnity, probe.Importance);
-                atlas.BoxMax[i] = new NumericsVector4(probe.BoxMaxUnity, probe.BlendDistance);
+                atlas.BoxMax[i] = new NumericsVector4(probe.BoxMaxUnity, safeBlendDistance);
                 atlas.Position[i] = new NumericsVector4(probe.WorldPositionUnity, probe.BoxProjection ? mips : -mips);
                 atlas.Rotation[i] = probe.Rotation;
+                var pad = new System.Numerics.Vector3(safeBlendDistance);
+                atlas.ClusterBounds[i] = new Pipelines.ForwardPlusProbeBounds(probe.BoxMinUnity - pad, probe.BoxMaxUnity + pad);
             }
 
             var (width, height, _, locations, tiles) = ComputeProbeAtlasLayout(probeSizes, MaxProbeAtlasDimension);

@@ -1,12 +1,15 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
@@ -705,17 +708,499 @@ namespace AssetStudio.Tests
             Assert.Same(mat, SceneGlbExportService.SelectMaterialForSlot(new Material?[] { mat }, 0));
         }
 
-        private static SerializedFile CreateSyntheticSerializedFile(AssetsManager manager, string fileName)
+        [Fact]
+        public void SceneScriptSpawnAnalyzer_IntraSceneComponentPPtrs_NeverInvokeExternalResolver_AndSnapshotFilesOnce()
+        {
+            using var am = new AssetsManager();
+            var sceneFile = CreateSyntheticSerializedFile(am, "CAB-scene-main");
+            var prefabFile = CreateSyntheticSerializedFile(am, "CAB-prefab-ext");
+            sceneFile.m_Externals.Add(new FileIdentifier { fileName = prefabFile.fileName, pathName = prefabFile.fileName });
+
+            // Add 25 unrelated loaded SerializedFiles to prove RegisterSerializedFiles is O(unique managers), not O(GOs * files).
+            for (int f = 0; f < 25; f++)
+            {
+                CreateSyntheticSerializedFile(am, $"CAB-extra-{f}");
+            }
+
+            // Build external prefab target + external non-GameObject component target in prefabFile.
+            var extPrefabGo = CreateSyntheticGameObject(prefabFile, 5001, "ExternalPropPrefab", isActive: true);
+            var extPrefabTr = CreateSyntheticTransform(prefabFile, 5002, extPrefabGo, father: null, position: Vector3.Zero);
+            AttachComponentsOnly(extPrefabGo, extPrefabTr);
+
+            var extMeshRenderer = CreateSyntheticMeshRenderer(prefabFile, 5010, extPrefabGo, enabled: true, Array.Empty<PPtr<Material>>());
+
+            // Build scene hierarchy with 150 GameObjects + intra-scene MeshRenderer, Light, and MonoBehaviour targets.
+            var rootGo = CreateSyntheticGameObject(sceneFile, 100, "Root", isActive: true);
+            var rootTr = CreateSyntheticTransform(sceneFile, 101, rootGo, father: null, position: Vector3.Zero);
+            var childTransforms = new List<PPtr<Transform>>();
+
+            var intraMr = CreateSyntheticMeshRenderer(sceneFile, 200, rootGo, enabled: true, Array.Empty<PPtr<Material>>());
+            var intraLight = (Light)RuntimeHelpers.GetUninitializedObject(typeof(Light));
+            intraLight.assetsFile = sceneFile;
+            intraLight.m_PathID = 201;
+            intraLight.m_GameObject = CreatePPtr<GameObject>(sceneFile, 0, rootGo.m_PathID);
+            sceneFile.AddObject(intraLight);
+
+            var intraMb = (MonoBehaviour)RuntimeHelpers.GetUninitializedObject(typeof(MonoBehaviour));
+            intraMb.assetsFile = sceneFile;
+            intraMb.m_PathID = 202;
+            intraMb.m_Enabled = 1;
+            intraMb.m_Name = "IntraTargetBehaviour";
+            intraMb.m_GameObject = CreatePPtr<GameObject>(sceneFile, 0, rootGo.m_PathID);
+            intraMb.m_Script = CreatePPtr<MonoScript>(sceneFile, 0, 0);
+            sceneFile.AddObject(intraMb);
+
+            // Also register an unmaterialized intra-scene ParticleSystem in ObjectInfoDic.
+            const long unmaterializedParticlePathId = 203;
+            sceneFile.ObjectInfoDic[unmaterializedParticlePathId] = new ObjectInfo
+            {
+                m_PathID = unmaterializedParticlePathId,
+                classID = (int)ClassIDType.ParticleSystem
+            };
+
+            var spawnerMb = (MonoBehaviour)RuntimeHelpers.GetUninitializedObject(typeof(MonoBehaviour));
+            spawnerMb.assetsFile = sceneFile;
+            spawnerMb.m_PathID = 204;
+            spawnerMb.m_Enabled = 1;
+            spawnerMb.m_Name = "SceneController";
+            spawnerMb.m_GameObject = CreatePPtr<GameObject>(sceneFile, 0, rootGo.m_PathID);
+            spawnerMb.m_Script = CreatePPtr<MonoScript>(sceneFile, 0, 0);
+            sceneFile.AddObject(spawnerMb);
+
+            AttachComponentsOnly(rootGo, rootTr, intraMr, intraLight, intraMb, spawnerMb);
+
+            for (int i = 0; i < 150; i++)
+            {
+                long baseId = 1000 + i * 2;
+                var childGo = CreateSyntheticGameObject(sceneFile, baseId, $"Node_{i}", isActive: true);
+                var childTr = CreateSyntheticTransform(sceneFile, baseId + 1, childGo, father: rootTr, position: new Vector3(i, 0f, 0f));
+                AttachComponentsOnly(childGo, childTr);
+                childTransforms.Add(CreatePPtr<Transform>(sceneFile, 0, childTr.m_PathID));
+            }
+            rootTr.m_Children = childTransforms.ToArray();
+
+            var fields = new OrderedDictionary
+            {
+                ["meshRendererRef"] = new OrderedDictionary { ["m_FileID"] = 0, ["m_PathID"] = intraMr.m_PathID },
+                ["lightRef"] = new OrderedDictionary { ["m_FileID"] = 0, ["m_PathID"] = intraLight.m_PathID },
+                ["behaviourRef"] = new OrderedDictionary { ["m_FileID"] = 0, ["m_PathID"] = intraMb.m_PathID },
+                ["particleRef"] = new OrderedDictionary { ["m_FileID"] = 0, ["m_PathID"] = unmaterializedParticlePathId },
+                ["externalRendererRef"] = new OrderedDictionary { ["m_FileID"] = 1, ["m_PathID"] = extMeshRenderer.m_PathID },
+                ["propPrefab"] = new OrderedDictionary { ["m_FileID"] = 1, ["m_PathID"] = extPrefabGo.m_PathID }
+            };
+
+            int externalResolverCalls = 0;
+            var analyzer = new SceneScriptSpawnAnalyzer();
+            var analysis = analyzer.AnalyzeScene(
+                new[] { rootGo },
+                new SceneScriptSpawnAnalysisOptions
+                {
+                    EnableMonoIlConfidenceBoost = false,
+                    CustomFieldProvider = mb => ReferenceEquals(mb, spawnerMb) ? (fields, null) : (null, null),
+                    ExternalGameObjectResolver = (_, _) =>
+                    {
+                        externalResolverCalls++;
+                        return null;
+                    }
+                });
+
+            Assert.Equal(0, externalResolverCalls);
+            Assert.Equal(1, analyzer.LastSerializedFilesSnapshotCount);
+            var spawn = Assert.Single(analysis.ResolvedSpawns);
+            Assert.Equal("propPrefab", spawn.FieldPath);
+            Assert.Same(extPrefabGo, spawn.ResolvedPrefabRoot);
+        }
+
+        [Fact]
+        public void PPtrComponentTryGet_OnPlainObjectBoxAndMeshCollider_NeverCallsResolveHandle()
+        {
+            using var am = new AssetsManager { LazyLoading = true };
+            var countingStream = new CountingReadStream(new byte[64]);
+            var sf = CreateSyntheticSerializedFile(am, "CAB-collider-test", countingStream);
+            countingStream.ResetReadCount();
+
+            // 1. Already-materialized plain AssetStudio.Object representing BoxCollider (not a Component subclass).
+            const long boxColliderPathId = 3001;
+            var boxColliderObj = (AssetStudio.Object)RuntimeHelpers.GetUninitializedObject(typeof(AssetStudio.Object));
+            boxColliderObj.assetsFile = sf;
+            boxColliderObj.m_PathID = boxColliderPathId;
+            boxColliderObj.type = ClassIDType.BoxCollider;
+            sf.AddObject(boxColliderObj);
+            sf.ObjectInfoDic[boxColliderPathId] = new ObjectInfo
+            {
+                m_PathID = boxColliderPathId,
+                classID = (int)ClassIDType.BoxCollider,
+                byteStart = 0,
+                byteSize = 32
+            };
+
+            var boxHandle = new AssetHandle
+            {
+                SerializedFileName = sf.fileName,
+                OriginalPath = sf.originalPath,
+                PathID = boxColliderPathId,
+                Name = "BoxCollider",
+                Type = ClassIDType.BoxCollider,
+                ByteStart = 0,
+                ByteSize = 32,
+                SourceFile = sf,
+                UniqueID = AssetHandle.BuildUniqueID(sf, boxColliderPathId)
+            };
+            am.ProjectIndex.AddHandle(boxHandle);
+
+            // 2. Unmaterialized MeshCollider in ObjectInfoDic + ProjectIndex.
+            const long meshColliderPathId = 3002;
+            sf.ObjectInfoDic[meshColliderPathId] = new ObjectInfo
+            {
+                m_PathID = meshColliderPathId,
+                classID = (int)ClassIDType.MeshCollider,
+                byteStart = 0,
+                byteSize = 32
+            };
+            var meshColHandle = new AssetHandle
+            {
+                SerializedFileName = sf.fileName,
+                OriginalPath = sf.originalPath,
+                PathID = meshColliderPathId,
+                Name = "MeshCollider",
+                Type = ClassIDType.MeshCollider,
+                ByteStart = 0,
+                ByteSize = 32,
+                SourceFile = sf,
+                UniqueID = AssetHandle.BuildUniqueID(sf, meshColliderPathId)
+            };
+            am.ProjectIndex.AddHandle(meshColHandle);
+
+            // 3. Unmaterialized MeshRenderer queried specifically as LODGroup must also fast-reject without ResolveHandle.
+            const long meshRendererPathId = 3003;
+            sf.ObjectInfoDic[meshRendererPathId] = new ObjectInfo
+            {
+                m_PathID = meshRendererPathId,
+                classID = (int)ClassIDType.MeshRenderer,
+                byteStart = 0,
+                byteSize = 32
+            };
+            var mrHandle = new AssetHandle
+            {
+                SerializedFileName = sf.fileName,
+                OriginalPath = sf.originalPath,
+                PathID = meshRendererPathId,
+                Name = "MeshRenderer",
+                Type = ClassIDType.MeshRenderer,
+                ByteStart = 0,
+                ByteSize = 32,
+                SourceFile = sf,
+                UniqueID = AssetHandle.BuildUniqueID(sf, meshRendererPathId)
+            };
+            am.ProjectIndex.AddHandle(mrHandle);
+
+            var boxPtr = CreatePPtr<Component>(sf, 0, boxColliderPathId);
+            Assert.False(boxPtr.TryGet(out var boxComp));
+            Assert.Null(boxComp);
+            Assert.Null(boxHandle.RealObject);
+
+            var meshColPtr = CreatePPtr<Component>(sf, 0, meshColliderPathId);
+            Assert.False(meshColPtr.TryGet(out var meshColComp));
+            Assert.Null(meshColComp);
+            Assert.Null(meshColHandle.RealObject);
+
+            var lodPtr = CreatePPtr<LODGroup>(sf, 0, meshRendererPathId);
+            Assert.False(lodPtr.TryGet(out var lodComp));
+            Assert.Null(lodComp);
+            Assert.Null(mrHandle.RealObject);
+
+            Assert.Equal(0, countingStream.ReadCount);
+        }
+
+        [Fact]
+        public void AssetsManagerResolveHandle_AlreadyMaterializedObject_ReusesTryGetObjectWithoutCloningReader()
+        {
+            using var am = new AssetsManager { LazyLoading = true };
+            var throwingStream = new ThrowingOnReadStream();
+            var sf = CreateSyntheticSerializedFile(am, "CAB-resolve-reuse", throwingStream);
+            throwingStream.Arm();
+
+            var existingMesh = CreateSyntheticTwoSubmeshMesh(sf, 4001, "ExistingMesh");
+            var handle = new AssetHandle
+            {
+                SerializedFileName = sf.fileName,
+                OriginalPath = sf.originalPath,
+                PathID = existingMesh.m_PathID,
+                Name = existingMesh.m_Name,
+                Type = ClassIDType.Mesh,
+                ByteStart = 0,
+                ByteSize = 64,
+                SourceFile = sf,
+                RealObject = null,
+                UniqueID = AssetHandle.BuildUniqueID(sf, existingMesh.m_PathID)
+            };
+
+            var resolved = am.ResolveHandle(handle);
+
+            Assert.Same(existingMesh, resolved);
+            Assert.Same(existingMesh, handle.RealObject);
+            Assert.Equal(0, throwingStream.ReadAttempts);
+        }
+
+        [Fact]
+        public async Task ExportSelectedSceneFromHierarchyAsync_PreselectsUnhydratedLazySceneWithoutExpandingHierarchy()
+        {
+            using var am = new AssetsManager { LazyLoading = true };
+            var stubDialog = new CapturingSceneExportDialogService();
+            using var vm = new MainWindowViewModel(dialogService: stubDialog);
+
+            var window = CreateHeadlessMainWindowForExportTests(am, vm);
+
+            var scene1Node = new GameObjectNode
+            {
+                Name = "SceneAlpha",
+                IsLazySceneRoot = true,
+                IsSceneLoaded = false,
+                IsExpanded = false,
+                LazyScene = new LazySceneDescriptor
+                {
+                    Id = "lazy:alpha",
+                    Name = "SceneAlpha",
+                    ScenePath = "Assets/Scenes/SceneAlpha.unity",
+                    BuildIndex = 0,
+                    SourceKind = "AssetBundle",
+                    SerializedFileName = "CAB-scene-alpha",
+                    OriginalPath = "scene_alpha.bundle",
+                    GameObjectCount = 1200,
+                    RendererCount = 400
+                }
+            };
+            var scene2Node = new GameObjectNode
+            {
+                Name = "SceneBeta",
+                IsLazySceneRoot = true,
+                IsSceneLoaded = false,
+                IsExpanded = false,
+                LazyScene = new LazySceneDescriptor
+                {
+                    Id = "lazy:beta",
+                    Name = "SceneBeta",
+                    ScenePath = "Assets/Scenes/SceneBeta.unity",
+                    BuildIndex = 1,
+                    SourceKind = "AssetBundle",
+                    SerializedFileName = "CAB-scene-beta",
+                    OriginalPath = "scene_beta.bundle",
+                    GameObjectCount = 49019,
+                    RendererCount = 36074
+                }
+            };
+
+            // Add unexpanded lazy roots to SceneHierarchy.Nodes (NOT sceneTreeNodes) to verify direct lookup.
+            vm.SceneHierarchy.SetLazySceneRoots(new[] { scene1Node, scene2Node }, realGeometrySceneCount: 2);
+
+            int expandCalls = 0;
+            vm.SceneHierarchy.ExpandLazySceneHandlerAsync = _ =>
+            {
+                expandCalls++;
+                return Task.CompletedTask;
+            };
+
+            // 1. Right-click GLB export preselects scene2Node WITHOUT expanding or loading UI hierarchy.
+            await window.ExportSelectedSceneFromHierarchyAsync(scene2Node);
+
+            Assert.Equal(0, expandCalls);
+            Assert.False(scene2Node.IsExpanded);
+            Assert.False(scene2Node.IsSceneLoaded);
+            Assert.NotNull(stubDialog.LastRequest);
+            Assert.Equal(2, stubDialog.LastRequest!.Scenes.Count);
+            Assert.Equal("SceneBeta", stubDialog.LastRequest.Scenes[0].Name);
+            Assert.True(stubDialog.LastRequest.Scenes[0].IsPreselected);
+            Assert.False(stubDialog.LastRequest.Scenes[1].IsPreselected);
+
+            // 2. Right-click Unity Project & .unitypackage handlers also preselect without expanding UI tree.
+            stubDialog.LastRequest = null;
+            await window.ExportSelectedSceneUnityProjectFromHierarchyAsync(scene2Node);
+            Assert.False(scene2Node.IsExpanded);
+            Assert.NotNull(stubDialog.LastRequest);
+            Assert.Equal("SceneBeta", stubDialog.LastRequest!.Scenes[0].Name);
+            Assert.True(stubDialog.LastRequest.Scenes[0].IsPreselected);
+
+            stubDialog.LastRequest = null;
+            await window.ExportSelectedSceneUnityPackageFromHierarchyAsync(scene1Node);
+            Assert.False(scene1Node.IsExpanded);
+            Assert.NotNull(stubDialog.LastRequest);
+            Assert.Equal("SceneAlpha", stubDialog.LastRequest!.Scenes[0].Name);
+            Assert.True(stubDialog.LastRequest.Scenes[0].IsPreselected);
+
+            // 3. When nothing is selected in SceneHierarchy while 3D preview is active, match active 3D preview scene.
+            vm.SceneHierarchy.SelectedNode = null;
+            vm.Scene3DPreview.IsSceneModeActive = true;
+            typeof(Scene3DPreviewViewModel)
+                .GetField("_currentSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(vm.Scene3DPreview, new Scene3DPreviewSnapshot
+                {
+                    SceneTitle = "SceneBeta",
+                    Items = new[] { new Scene3DRenderItem { SourceFileName = "CAB-scene-beta" } }
+                });
+
+            var (previewCandidates, _) = window.GatherAvailableSceneExportCandidates(preselectedSceneNode: null);
+            Assert.Equal("SceneBeta", previewCandidates[0].Name);
+            Assert.True(previewCandidates[0].IsPreselected);
+            Assert.False(previewCandidates[1].IsPreselected);
+
+            // 4. Verify right-click SceneHierarchyViewModel commands invoke their handlers cleanly.
+            GameObjectNode? unityProjTarget = null;
+            GameObjectNode? unityPkgTarget = null;
+            vm.SceneHierarchy.SelectedNode = scene2Node;
+            vm.SceneHierarchy.ExportSelectedSceneUnityProjectHandlerAsync = node =>
+            {
+                unityProjTarget = node;
+                return Task.CompletedTask;
+            };
+            vm.SceneHierarchy.ExportSelectedSceneUnityPackageHandlerAsync = node =>
+            {
+                unityPkgTarget = node;
+                return Task.CompletedTask;
+            };
+
+            await vm.SceneHierarchy.ExportSelectedSceneUnityProjectCommand.ExecuteAsync(null);
+            await vm.SceneHierarchy.ExportSelectedSceneUnityPackageCommand.ExecuteAsync(null);
+            Assert.Same(scene2Node, unityProjTarget);
+            Assert.Same(scene2Node, unityPkgTarget);
+        }
+
+        private static MainWindow CreateHeadlessMainWindowForExportTests(AssetsManager manager, MainWindowViewModel viewModel)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var window = (MainWindow)RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
+            typeof(MainWindow).GetField("<ViewModel>k__BackingField", flags)!.SetValue(window, viewModel);
+            typeof(MainWindow).GetField("assetsManager", flags)!.SetValue(window, manager);
+            typeof(MainWindow).GetField("appSettings", flags)!.SetValue(window, new AppSettings());
+            typeof(MainWindow).GetField("sceneTreeNodes", flags)!.SetValue(window, new List<GameObjectNode>());
+            typeof(MainWindow).GetField("exportOptions", flags)!.SetValue(window, new ExportOptionsState());
+            typeof(MainWindow).GetField("_lastSceneExportOptions", flags)!.SetValue(window, new SceneExportOptions());
+            typeof(MainWindow).GetField("_sceneGlbExportService", flags)!.SetValue(window, new SceneGlbExportService());
+            typeof(MainWindow).GetField("previewCacheLock", flags)!.SetValue(window, new object());
+            typeof(MainWindow).GetField("lazySourcePathBySerializedFile", flags)!.SetValue(window, new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+            typeof(MainWindow).GetField("lazySourceFileSearchCache", flags)!.SetValue(window, new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+            typeof(MainWindow).GetField("resolvedSourcePathCache", flags)!.SetValue(window, new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+            typeof(MainWindow).GetField("_sceneDependencyDiskPathCacheResetLock", flags)!.SetValue(window, new object());
+            typeof(MainWindow).GetField("_sceneDependencyDiskPathCacheRoot", flags)!.SetValue(window, string.Empty);
+            var cacheField = typeof(MainWindow).GetField("_sceneDependencyDiskPathCache", flags)!;
+            cacheField.SetValue(window, Activator.CreateInstance(cacheField.FieldType, StringComparer.OrdinalIgnoreCase));
+            return window;
+        }
+
+        private sealed class CountingReadStream : Stream
+        {
+            private readonly byte[] _data;
+            private long _position;
+
+            public int ReadCount { get; private set; }
+
+            public CountingReadStream(byte[] data) => _data = data;
+
+            public void ResetReadCount() => ReadCount = 0;
+
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => _data.Length;
+            public override long Position { get => _position; set => _position = value; }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                ReadCount++;
+                int available = (int)Math.Min(count, Math.Max(0, _data.Length - _position));
+                if (available > 0)
+                {
+                    Buffer.BlockCopy(_data, (int)_position, buffer, offset, available);
+                    _position += available;
+                }
+                return available;
+            }
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                _position = origin switch
+                {
+                    SeekOrigin.Begin => offset,
+                    SeekOrigin.Current => _position + offset,
+                    SeekOrigin.End => _data.Length + offset,
+                    _ => _position
+                };
+                return _position;
+            }
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
+        private sealed class ThrowingOnReadStream : Stream
+        {
+            private bool _armed;
+
+            public int ReadAttempts { get; private set; }
+
+            public void Arm()
+            {
+                ReadAttempts = 0;
+                _armed = true;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => 64;
+            public override long Position
+            {
+                get => 0;
+                set { }
+            }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (!_armed)
+                {
+                    return 0;
+                }
+
+                ReadAttempts++;
+                throw new InvalidOperationException("Stream read / FileReader.Clone() must not be invoked when object is already materialized.");
+            }
+            public override long Seek(long offset, SeekOrigin origin) => 0;
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
+        private sealed class CapturingSceneExportDialogService : IDialogService
+        {
+            public SceneExportDialogRequest? LastRequest { get; set; }
+
+            public Task<IReadOnlyList<string>> PickOpenFilesAsync(FilePickerRequest request) => Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
+            public Task<string?> PickOpenFolderAsync(FolderPickerRequest request) => Task.FromResult<string?>(null);
+            public Task<string?> PickSaveFileAsync(SaveFilePickerRequest request) => Task.FromResult<string?>(null);
+            public Task ShowMessageAsync(string title, string message) => Task.CompletedTask;
+            public Task ShowErrorAsync(string title, string message) => Task.CompletedTask;
+            public Task<bool> ConfirmAsync(string title, string message) => Task.FromResult(false);
+            public Task<RiskyLoadChoice> ShowRiskyLoadDialogAsync(string title, string message) => Task.FromResult(RiskyLoadChoice.Cancel);
+            public Task<bool> ShowExportOptionsAsync(AppSettings settings) => Task.FromResult(false);
+            public Task<ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath) => Task.FromResult<ProjectManagerDialogResult?>(null);
+            public Task<bool> CopyTextToClipboardAsync(string text) => Task.FromResult(false);
+            public Task<bool> OpenPathInExplorerAsync(string path) => Task.FromResult(false);
+            public Task<bool> OpenUrlAsync(string url) => Task.FromResult(false);
+            public Task<SceneExportDialogResult?> ShowSceneExportDialogAsync(SceneExportDialogRequest request)
+            {
+                LastRequest = request;
+                return Task.FromResult<SceneExportDialogResult?>(null);
+            }
+        }
+
+        private static SerializedFile CreateSyntheticSerializedFile(AssetsManager manager, string fileName, Stream? stream = null)
         {
             var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
             sf.assetsManager = manager;
             sf.fileName = fileName;
             sf.fullName = fileName;
             sf.originalPath = fileName;
-            sf.reader = new FileReader(fileName, new MemoryStream(Array.Empty<byte>()));
+            sf.reader = new FileReader(fileName, stream ?? new MemoryStream(Array.Empty<byte>()));
             sf.version = new[] { 2022, 3, 56, 1 };
             sf.Objects = new List<AssetStudio.Object>();
             sf.ObjectsDic = new Dictionary<long, AssetStudio.Object>();
+            sf.ObjectInfoDic = new Dictionary<long, ObjectInfo>();
             sf.m_Objects = new List<ObjectInfo>();
             sf.m_Externals = new List<FileIdentifier>();
             typeof(SerializedFile)

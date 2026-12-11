@@ -33,9 +33,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         // --- Half-Res SSAO ---
         private GpuTextureHandle _hdrpAoScratch;
         private GpuTextureHandle _hdrpAoTexture;
+        private GpuTextureHandle _urpAoTexture;
         private GpuTextureHandle _hdrpBlack2DArray;
         private int _hdrpAoWidth;
         private int _hdrpAoHeight;
+        private int _urpAoWidth;
+        private int _urpAoHeight;
         private GpuGraphicsPipelineHandle _hdrpSsaoPipeline;
         private GpuGraphicsPipelineHandle _hdrpSsaoBlurPipeline;
         private GpuBufferHandle _hdrpSsaoCb;
@@ -416,6 +419,105 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             frameCtx.HdrpSsaoReady = true;
         }
 
+        private void EnsureUrpSsaoResources(int width, int height)
+        {
+            EnsureHdrpSsaoResources(width, height);
+            int halfW = Math.Max(1, width / 2);
+            int halfH = Math.Max(1, height / 2);
+            if (!_urpAoTexture.IsValid || _urpAoWidth != halfW || _urpAoHeight != halfH)
+            {
+                ReleaseTexture(_urpAoTexture);
+                _urpAoTexture = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: halfW,
+                    Height: halfH,
+                    Format: PreviewTextureFormat.R8Unorm,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _urpAoWidth = halfW;
+                _urpAoHeight = halfH;
+            }
+        }
+
+        private void RenderUrpSsao(SceneFrameContext frameCtx, Scene3DUrpRendererSettings urpSettings)
+        {
+            if (frameCtx.IsHdrpScene || !urpSettings.SsaoEnabled || urpSettings.SsaoIntensity <= 0.001f || !_depthTexture.IsValid)
+            {
+                frameCtx.UrpSsaoReady = false;
+                frameCtx.UrpSsaoDirectLightingStrength = 0f;
+                return;
+            }
+
+            EnsureUrpSsaoResources(frameCtx.Width, frameCtx.Height);
+
+            var relView = HdrpDeferredLighting.RelativeView(frameCtx.View);
+            if (!Mat4.Invert(relView * frameCtx.RenderProjection, out var invVp))
+            {
+                frameCtx.UrpSsaoReady = false;
+                frameCtx.UrpSsaoDirectLightingStrength = 0f;
+                return;
+            }
+
+            bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
+            float projScale = 0.5f * frameCtx.Height * MathF.Abs(frameCtx.RenderProjection.M22);
+            if (!float.IsFinite(projScale) || projScale <= 1e-4f)
+            {
+                projScale = 0.5f * frameCtx.Height;
+            }
+
+            float radius = float.IsFinite(urpSettings.SsaoRadius) && urpSettings.SsaoRadius > 0.02f
+                ? Math.Clamp(urpSettings.SsaoRadius, 0.05f, 10f)
+                : 0.35f;
+            float maxRadiusPx = 40f;
+            float intensity = Math.Clamp(urpSettings.SsaoIntensity, 0f, 4f);
+
+            // Pass 1: Half-res 8-tap hemisphere occlusion into _hdrpAoScratch (inverse AO: 0=open, 1=occluded)
+            var ssaoCb = new HdrpSsaoCb
+            {
+                InvViewProj = invVp,
+                ScreenSize = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, 1f / frameCtx.Height),
+                Params0 = new Vec4(projScale, radius, maxRadiusPx, intensity),
+                Params1 = new Vec4(1f / _urpAoWidth, 1f / _urpAoHeight, -25f, isOrtho ? 1f : 0f)
+            };
+            _device.UpdateBuffer<HdrpSsaoCb>(_hdrpSsaoCb, [ssaoCb]);
+
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _hdrpAoScratch,
+                DepthTarget: default,
+                Pipeline: _hdrpSsaoPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: _urpAoWidth,
+                ViewportHeight: _urpAoHeight));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpSsaoCb.Slot, _hdrpSsaoCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _depthTexture);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _hdrpPointClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+
+            // Pass 2: 5-tap depth-aware bilateral blur into _urpAoTexture (Texture2D R8Unorm, negative Params1.z => URP direct AO: 1=open, 0=occluded)
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _urpAoTexture,
+                DepthTarget: default,
+                Pipeline: _hdrpSsaoBlurPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: _urpAoWidth,
+                ViewportHeight: _urpAoHeight));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpSsaoCb.Slot, _hdrpSsaoCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _depthTexture);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _hdrpAoScratch);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _hdrpPointClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+
+            frameCtx.UrpSsaoReady = true;
+            frameCtx.UrpSsaoDirectLightingStrength = float.IsFinite(urpSettings.SsaoDirectLightingStrength)
+                ? Math.Clamp(urpSettings.SsaoDirectLightingStrength, 0f, 1f)
+                : 0.25f;
+        }
+
         // --- 3. 4-Pass Zero-Compute GPU Auto-Exposure (Automatic / AutomaticHistogram) ---
 
         private void EnsureHdrpAutoExposureResources()
@@ -765,19 +867,39 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            EnsureHdrpBloomResources(frameCtx.Width, frameCtx.Height);
-
             var bloom = frameCtx.HdrpVolumeState.Bloom;
-            ComputeHdrpBloomThresholdCurve(bloom.Threshold, out float lthresh, out var curve);
             float scatterLerp = 0.05f + 0.90f * Math.Clamp(bloom.Scatter, 0f, 1f);
             bool useAutoExp = frameCtx.HdrpAutoExposureActive && frameCtx.HdrpAutoExposureStateTex.IsValid;
+            RenderPostFxBloom(frameCtx, bloom.Threshold, scatterLerp, clampMax: 0f, useAutoExp: useAutoExp);
+        }
+
+        private void RenderUrpBloom(SceneFrameContext frameCtx, Scene3DUrpBloomState bloom)
+        {
+            frameCtx.HdrpBloomTexture = default;
+            if (!bloom.Enabled || !float.IsFinite(bloom.Intensity) || bloom.Intensity <= 0.001f)
+            {
+                return;
+            }
+
+            float scatterLerp = float.IsFinite(bloom.Scatter) ? Math.Clamp(bloom.Scatter, 0.05f, 0.95f) : 0.7f;
+            float clampMax = float.IsFinite(bloom.Clamp) && bloom.Clamp > 0f
+                ? Math.Clamp(bloom.Clamp, 1e-4f, 65472f)
+                : 65472f;
+            RenderPostFxBloom(frameCtx, bloom.Threshold, scatterLerp, clampMax: clampMax, useAutoExp: false);
+        }
+
+        private void RenderPostFxBloom(SceneFrameContext frameCtx, float threshold, float scatterLerp, float clampMax, bool useAutoExp)
+        {
+            EnsureHdrpBloomResources(frameCtx.Width, frameCtx.Height);
+
+            ComputeHdrpBloomThresholdCurve(threshold, out float lthresh, out var curve);
             var autoExpTex = useAutoExp ? frameCtx.HdrpAutoExposureStateTex : EnsureHdrpNeutralAutoExpTexture();
 
             // 1. Prefilter: full-res HDR -> half-res _hdrpBloomDown[0]
             var prefilterCb = new HdrpBloomCb
             {
                 Params0 = new Vec4(lthresh, curve.X, curve.Y, curve.Z),
-                Params1 = new Vec4(1f / frameCtx.Width, 1f / frameCtx.Height, scatterLerp, useAutoExp ? 1f : 0f)
+                Params1 = new Vec4(1f / frameCtx.Width, 1f / frameCtx.Height, clampMax, useAutoExp ? 1f : 0f)
             };
             _device.UpdateBuffer<HdrpBloomCb>(_hdrpBloomCb, [prefilterCb]);
 
@@ -867,12 +989,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             ReleaseTexture(_hdrpAoScratch);
             ReleaseTexture(_hdrpAoTexture);
+            ReleaseTexture(_urpAoTexture);
             ReleaseBuffer(_hdrpSsaoCb);
             _hdrpAoScratch = default;
             _hdrpAoTexture = default;
+            _urpAoTexture = default;
             _hdrpBlack2DArray = default;
             _hdrpAoWidth = 0;
             _hdrpAoHeight = 0;
+            _urpAoWidth = 0;
+            _urpAoHeight = 0;
             _hdrpSsaoPipeline = default;
             _hdrpSsaoBlurPipeline = default;
             _hdrpSsaoCb = default;

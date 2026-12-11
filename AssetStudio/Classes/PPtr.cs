@@ -141,15 +141,56 @@ namespace AssetStudio
 
             // SerializedFile.TryGetObject synchronizes on the file's internal objectCollectionLock,
             // the same lock used by AddObject/RemoveObject (lazy materialization / LRU eviction).
-            if (sourceFile.TryGetObject(m_PathID, out var existing) && existing is TObject existingObject)
+            // If the target object is already materialized in sourceFile with an incompatible runtime type
+            // (for example a BoxCollider/MeshCollider instantiated as plain Object queried as Component),
+            // return false immediately without falling through to ProjectIndex.GetHandle / ResolveHandle.
+            if (sourceFile.TryGetObject(m_PathID, out var existing) && existing != null)
             {
-                result = existingObject;
-                return true;
+                if (existing is TObject existingObject)
+                {
+                    result = existingObject;
+                    return true;
+                }
+
+                result = null!;
+                return false;
+            }
+
+            // Fast-reject unmaterialized objects whose ClassID cannot instantiate a TObject subclass
+            // before touching ProjectIndex or cloning a FileReader.
+            if (typeof(TObject) != typeof(Object)
+                && sourceFile.ObjectInfoDic != null
+                && sourceFile.ObjectInfoDic.TryGetValue(m_PathID, out var objectInfo)
+                && objectInfo != null
+                && !AssetsManager.IsClassIdCompatibleWith<TObject>(ClassIDTypeHelper.FromClassId(objectInfo.classID)))
+            {
+                result = null!;
+                return false;
             }
 
             var handle = sourceFile.assetsManager?.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(sourceFile, m_PathID));
             if (handle != null && sourceFile.assetsManager != null)
             {
+                if (handle.RealObject != null)
+                {
+                    if (handle.RealObject is TObject cachedObject)
+                    {
+                        result = cachedObject;
+                        return true;
+                    }
+
+                    result = null!;
+                    return false;
+                }
+
+                if (typeof(TObject) != typeof(Object)
+                    && handle.Type != ClassIDType.UnknownType
+                    && !AssetsManager.IsClassIdCompatibleWith<TObject>(handle.Type))
+                {
+                    result = null!;
+                    return false;
+                }
+
                 var obj = sourceFile.assetsManager.ResolveHandle(handle);
                 if (obj is TObject variable)
                 {

@@ -1820,10 +1820,13 @@ namespace AssetStudio.Tests
 
         private static string? TryLocateBlenderExecutable()
         {
-            var envPath = Environment.GetEnvironmentVariable("ASSETSTUDIO_BLENDER_EXE");
-            if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+            foreach (var envVar in new[] { "ASSETSTUDIO_BLENDER_EXE", "BLENDER_PATH" })
             {
-                return envPath;
+                var envPath = Environment.GetEnvironmentVariable(envVar);
+                if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+                {
+                    return envPath;
+                }
             }
 
             var pathVar = Environment.GetEnvironmentVariable("PATH");

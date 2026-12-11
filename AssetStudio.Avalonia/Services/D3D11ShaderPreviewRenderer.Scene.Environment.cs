@@ -597,6 +597,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return skyProj;
         }
 
+        private GpuSamplerHandle EnsureLinearClampSampler()
+        {
+            if (!_cubemapLinearClampSampler.IsValid)
+            {
+                _cubemapLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 1));
+            }
+            return _cubemapLinearClampSampler;
+        }
+
         private void EnsureCubemapBakeResources()
         {
             if (_cubemapBakeResourcesInitialized)
@@ -622,7 +631,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 MipLevels: SkyboxCubemapMips,
                 ArraySize: 6));
 
-            _cubemapLinearClampSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 2, WrapMode: 1));
+            _ = EnsureLinearClampSampler();
             _cubemapPrefilterPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.CubemapPrefilterVs),
                 Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.CubemapPrefilterPs),
@@ -1080,48 +1089,73 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.LightmapST = new NumericsVector4(1f, 1f, 0f, 0f);
             }
 
-            // ReflectionProbe selection
-            CompiledReflectionProbe? selectedProbe = null;
+            // ReflectionProbe selection (dual-probe unity_SpecCube0 + unity_SpecCube1 blending)
+            CompiledReflectionProbe? probe0 = null;
+            CompiledReflectionProbe? probe1 = null;
+            float blendWeight0 = 1f;
+
             if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
             {
-                selectedProbe = _reflectionProbes[draw.ReflectionProbeIndex];
+                probe0 = _reflectionProbes[draw.ReflectionProbeIndex];
+                if (draw.SecondaryReflectionProbeIndex >= 0
+                    && draw.SecondaryReflectionProbeIndex < _reflectionProbes.Count
+                    && draw.SecondaryReflectionProbeIndex != draw.ReflectionProbeIndex)
+                {
+                    probe1 = _reflectionProbes[draw.SecondaryReflectionProbeIndex];
+                    blendWeight0 = float.IsFinite(draw.ReflectionProbeBlendWeight)
+                        ? Math.Clamp(draw.ReflectionProbeBlendWeight, 0f, 1f)
+                        : 1f;
+                }
             }
             else if (_reflectionProbes.Count > 0)
             {
-                int bestImportance = int.MinValue;
-                float bestDistSq = float.PositiveInfinity;
-                var center = drawCtx.WorldCenterLH;
-                for (int i = 0; i < _reflectionProbes.Count; i++)
-                {
-                    var probe = _reflectionProbes[i];
-                    var pad = new NumericsVector3(probe.BlendDistance);
-                    var min = probe.BoxMinUnity - pad;
-                    var max = probe.BoxMaxUnity + pad;
-                    if (center.X >= min.X && center.X <= max.X
-                        && center.Y >= min.Y && center.Y <= max.Y
-                        && center.Z >= min.Z && center.Z <= max.Z)
-                    {
-                        float distSq = NumericsVector3.DistanceSquared(center, probe.WorldPositionUnity);
-                        if (probe.Importance > bestImportance || (probe.Importance == bestImportance && distSq < bestDistSq))
-                        {
-                            bestImportance = probe.Importance;
-                            bestDistSq = distSq;
-                            selectedProbe = probe;
-                        }
-                    }
-                }
+                SelectDualReflectionProbesAtPoint(drawCtx.WorldCenterLH, out probe0, out probe1, out blendWeight0);
             }
 
-            if (selectedProbe != null)
+            if (probe0 != null)
             {
-                drawCtx.SpecCube = selectedProbe.Cubemap;
-                drawCtx.SpecCubeHdrLinear = selectedProbe.HdrLinear;
-                drawCtx.SpecCubeHdrGamma = selectedProbe.HdrGamma;
-                drawCtx.SpecCubeHdrFallback = selectedProbe.HdrFallback;
-                drawCtx.SpecCubeBoxMin = new NumericsVector4(selectedProbe.BoxMinUnity, selectedProbe.Importance);
-                drawCtx.SpecCubeBoxMax = new NumericsVector4(selectedProbe.BoxMaxUnity, selectedProbe.BlendDistance);
-                drawCtx.SpecCubeProbePos = new NumericsVector4(selectedProbe.WorldPositionUnity, selectedProbe.BoxProjection ? 1f : 0f);
-                drawCtx.SpecCubeRotation = selectedProbe.Rotation;
+                bool hasSecond = probe1 != null;
+                var q0 = new System.Numerics.Quaternion(probe0.Rotation.X, probe0.Rotation.Y, probe0.Rotation.Z, probe0.Rotation.W);
+                var q1 = hasSecond
+                    ? new System.Numerics.Quaternion(probe1!.Rotation.X, probe1.Rotation.Y, probe1.Rotation.Z, probe1.Rotation.W)
+                    : q0;
+
+                var packedLinear = UrpRenderPipelineProvider.PackDualReflectionProbeUniforms(
+                    boxMin0LH: probe0.BoxMinUnity,
+                    boxMax0LH: probe0.BoxMaxUnity,
+                    probePos0LH: probe0.WorldPositionUnity,
+                    rotation0: q0,
+                    blendDistance0: probe0.BlendDistance,
+                    boxProjection0: probe0.BoxProjection,
+                    importance0: probe0.Importance,
+                    hdr0: probe0.HdrLinear,
+                    hasSecondProbe: hasSecond,
+                    boxMin1LH: hasSecond ? probe1!.BoxMinUnity : probe0.BoxMinUnity,
+                    boxMax1LH: hasSecond ? probe1!.BoxMaxUnity : probe0.BoxMaxUnity,
+                    probePos1LH: hasSecond ? probe1!.WorldPositionUnity : probe0.WorldPositionUnity,
+                    rotation1: q1,
+                    blendDistance1: hasSecond ? probe1!.BlendDistance : probe0.BlendDistance,
+                    boxProjection1: hasSecond ? probe1!.BoxProjection : probe0.BoxProjection,
+                    importance1: hasSecond ? probe1!.Importance : probe0.Importance,
+                    hdr1: hasSecond ? probe1!.HdrLinear : probe0.HdrLinear,
+                    blendWeight0: blendWeight0);
+
+                drawCtx.SpecCube = probe0.Cubemap;
+                drawCtx.SpecCubeHdrLinear = packedLinear.SpecCube0Hdr;
+                drawCtx.SpecCubeHdrGamma = probe0.HdrGamma;
+                drawCtx.SpecCubeHdrFallback = probe0.HdrFallback;
+                drawCtx.SpecCubeBoxMin = packedLinear.SpecCube0BoxMin;
+                drawCtx.SpecCubeBoxMax = packedLinear.SpecCube0BoxMax;
+                drawCtx.SpecCubeProbePos = packedLinear.SpecCube0ProbePosition;
+                drawCtx.SpecCubeRotation = packedLinear.SpecCube0Rotation;
+
+                drawCtx.SpecCube1 = hasSecond ? probe1!.Cubemap : probe0.Cubemap;
+                drawCtx.SpecCube1HdrLinear = packedLinear.SpecCube1Hdr;
+                drawCtx.SpecCube1HdrGamma = hasSecond ? probe1!.HdrGamma : probe0.HdrGamma;
+                drawCtx.SpecCube1BoxMin = packedLinear.SpecCube1BoxMin;
+                drawCtx.SpecCube1BoxMax = packedLinear.SpecCube1BoxMax;
+                drawCtx.SpecCube1ProbePos = packedLinear.SpecCube1ProbePosition;
+                drawCtx.SpecCube1Rotation = packedLinear.SpecCube1Rotation;
             }
             else
             {
@@ -1129,11 +1163,137 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.SpecCubeHdrLinear = frameCtx.DefaultSpecCubeHdrLinear;
                 drawCtx.SpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrGamma;
                 drawCtx.SpecCubeHdrFallback = frameCtx.DefaultSpecCubeHdrFallback;
-                drawCtx.SpecCubeBoxMin = new NumericsVector4(-1000f, -1000f, -1000f, 0f);
-                drawCtx.SpecCubeBoxMax = new NumericsVector4(1000f, 1000f, 1000f, 0f);
+                drawCtx.SpecCubeBoxMin = new NumericsVector4(-1000f, -1000f, -1000f, 1f);
+                drawCtx.SpecCubeBoxMax = new NumericsVector4(1000f, 1000f, 1000f, 1e-4f);
                 drawCtx.SpecCubeProbePos = NumericsVector4.Zero;
                 drawCtx.SpecCubeRotation = NumericsVector4.UnitW;
+
+                drawCtx.SpecCube1 = frameCtx.DefaultSpecCube;
+                drawCtx.SpecCube1HdrLinear = frameCtx.DefaultSpecCubeHdrLinear;
+                drawCtx.SpecCube1HdrGamma = frameCtx.DefaultSpecCubeHdrGamma;
+                drawCtx.SpecCube1BoxMin = new NumericsVector4(-1000f, -1000f, -1000f, 0f);
+                drawCtx.SpecCube1BoxMax = new NumericsVector4(1000f, 1000f, 1000f, 1e-4f);
+                drawCtx.SpecCube1ProbePos = NumericsVector4.Zero;
+                drawCtx.SpecCube1Rotation = NumericsVector4.UnitW;
             }
+        }
+
+        private void SelectDualReflectionProbesAtPoint(
+            NumericsVector3 center,
+            out CompiledReflectionProbe? primary,
+            out CompiledReflectionProbe? secondary,
+            out float primaryBlendWeight)
+        {
+            primary = null;
+            secondary = null;
+            primaryBlendWeight = 1f;
+
+            int best0Importance = int.MinValue;
+            float best0Shell = -1f;
+            float best0Vol = float.PositiveInfinity;
+            float best0DistSq = float.PositiveInfinity;
+
+            int best1Importance = int.MinValue;
+            float best1Shell = -1f;
+            float best1Vol = float.PositiveInfinity;
+            float best1DistSq = float.PositiveInfinity;
+
+            for (int i = 0; i < _reflectionProbes.Count; i++)
+            {
+                var probe = _reflectionProbes[i];
+                var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
+                var point = center;
+                var r = probe.Rotation;
+                if (r.LengthSquared() > 1e-8f && r != NumericsVector4.UnitW)
+                {
+                    var q = new System.Numerics.Quaternion(r.X, r.Y, r.Z, r.W);
+                    point = NumericsVector3.Transform(center - boxCenter, q) + boxCenter;
+                }
+
+                float blendDist = float.IsFinite(probe.BlendDistance) && probe.BlendDistance > 1e-4f
+                    ? probe.BlendDistance
+                    : 0f;
+                var pad = new NumericsVector3(blendDist);
+                var expMin = probe.BoxMinUnity - pad;
+                var expMax = probe.BoxMaxUnity + pad;
+                if (point.X < expMin.X || point.X > expMax.X
+                    || point.Y < expMin.Y || point.Y > expMax.Y
+                    || point.Z < expMin.Z || point.Z > expMax.Z)
+                {
+                    continue;
+                }
+
+                float shellWeight;
+                if (blendDist <= 1e-4f)
+                {
+                    shellWeight = 1f;
+                }
+                else
+                {
+                    var dLow = point - expMin;
+                    var dHigh = expMax - point;
+                    float minEdge = MathF.Min(
+                        MathF.Min(dLow.X, dHigh.X),
+                        MathF.Min(MathF.Min(dLow.Y, dHigh.Y), MathF.Min(dLow.Z, dHigh.Z)));
+                    shellWeight = Math.Clamp(minEdge / blendDist, 0f, 1f);
+                }
+
+                var size = probe.BoxMaxUnity - probe.BoxMinUnity;
+                float vol = MathF.Abs(size.X * size.Y * size.Z);
+                float distSq = NumericsVector3.DistanceSquared(center, boxCenter);
+
+                bool betterThan0 = IsBetterProbeCandidate(
+                    probe.Importance, shellWeight, vol, distSq,
+                    best0Importance, best0Shell, best0Vol, best0DistSq);
+                if (betterThan0)
+                {
+                    secondary = primary;
+                    best1Importance = best0Importance;
+                    best1Shell = best0Shell;
+                    best1Vol = best0Vol;
+                    best1DistSq = best0DistSq;
+
+                    primary = probe;
+                    best0Importance = probe.Importance;
+                    best0Shell = shellWeight;
+                    best0Vol = vol;
+                    best0DistSq = distSq;
+                }
+                else if (IsBetterProbeCandidate(
+                    probe.Importance, shellWeight, vol, distSq,
+                    best1Importance, best1Shell, best1Vol, best1DistSq))
+                {
+                    secondary = probe;
+                    best1Importance = probe.Importance;
+                    best1Shell = shellWeight;
+                    best1Vol = vol;
+                    best1DistSq = distSq;
+                }
+            }
+
+            if (primary != null && secondary != null)
+            {
+                if (best0Importance > best1Importance)
+                {
+                    primaryBlendWeight = Math.Clamp(best0Shell, 0f, 1f);
+                }
+                else
+                {
+                    float s0 = MathF.Max(best0Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best0DistSq)) + 0.05f);
+                    float s1 = MathF.Max(best1Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best1DistSq)) + 0.05f);
+                    primaryBlendWeight = Math.Clamp(s0 / MathF.Max(s0 + s1, 1e-5f), 0f, 1f);
+                }
+            }
+        }
+
+        private static bool IsBetterProbeCandidate(
+            int importance, float shell, float vol, float distSq,
+            int otherImportance, float otherShell, float otherVol, float otherDistSq)
+        {
+            if (importance != otherImportance) return importance > otherImportance;
+            if (MathF.Abs(shell - otherShell) > 1e-4f) return shell > otherShell;
+            if (MathF.Abs(vol - otherVol) > 1e-3f) return vol < otherVol;
+            return distSq < otherDistSq;
         }
 
         private static NumericsVector3 SrgbVectorToLinear(NumericsVector3 srgb) => new(

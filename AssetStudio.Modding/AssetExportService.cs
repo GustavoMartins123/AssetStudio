@@ -1726,7 +1726,10 @@ namespace AssetStudio.Modding
                             try
                             {
                                 var exportPath = GetExportDirectory(savePath, asset, options.ExportOptions.AssetGrouping);
-                                conversionContext.EnsureExportDirectory(exportPath);
+                                if (options.CustomItemExporter != null || options.ConvertAssetExporter != null || mode != ExportMode.Convert)
+                                {
+                                    conversionContext.EnsureExportDirectory(exportPath);
+                                }
                                 var fileName = FixFileName(asset.Name);
                                 bool itemExported = false;
 
@@ -1906,16 +1909,23 @@ namespace AssetStudio.Modding
 
             var cancellationToken = conversionContext.CancellationToken;
             cancellationToken.ThrowIfCancellationRequested();
-            conversionContext.EnsureExportDirectory(exportPath);
             var fileName = FixFileName(GetExportFileName(item));
 
             bool ExportFile(string name, string extension, Func<string, bool> write, Action<string>? writeMetadata = null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!conversionContext.TryGetAssetFilePath(exportPath, name, extension, item, out var path)
-                    || (!conversionContext.DryRun && !write(path)))
+                if (!conversionContext.TryGetAssetFilePath(exportPath, name, extension, item, out var path))
                 {
                     return false;
+                }
+
+                if (!conversionContext.DryRun)
+                {
+                    conversionContext.EnsureExportDirectory(exportPath);
+                    if (!write(path))
+                    {
+                        return false;
+                    }
                 }
 
                 conversionContext.FileExported?.Invoke(item, path);
@@ -1986,15 +1996,37 @@ namespace AssetStudio.Modding
                 {
                     bool isKnownNormalMap = !conversionContext.DryRun && conversionContext.IsKnownNormalMap(m_Texture2D);
                     var extension = exportOptions.ConvertTexture ? exportOptions.ConvertTextureFormat.GetFileExtension() : ".tex";
-                    return ExportFile(fileName, extension, path =>
+                    if (!exportOptions.ConvertTexture)
                     {
-                        if (!exportOptions.ConvertTexture)
+                        return ExportFile(fileName, extension, path =>
                         {
                             WriteBytesExport(path, m_Texture2D.image_data.GetData());
                             return true;
+                        }, path => AssetExportHelper.WriteTextureMetaIfMissing(path, m_Texture2D, isKnownNormalMap));
+                    }
+
+                    using var image = conversionContext.DryRun
+                        ? null
+                        : m_Texture2D.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: isKnownNormalMap);
+                    if (!conversionContext.DryRun && image == null)
+                    {
+                        return false;
+                    }
+
+                    return ExportFile(fileName, extension, path =>
+                    {
+                        SafePathValidator.ValidateWritableOutputFilePath(path);
+                        try
+                        {
+                            using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                            image!.WriteToStream(file, exportOptions.ConvertTextureFormat, exportOptions.WebpQuality, exportOptions.WebpLossless);
+                            return true;
                         }
-                        return AssetExportHelper.ExportTextureToFile(m_Texture2D, path, exportOptions.ConvertTextureFormat,
-                            isKnownNormalMap, exportOptions.WebpQuality, exportOptions.WebpLossless);
+                        catch
+                        {
+                            TryDeletePartialExport(path);
+                            throw;
+                        }
                     }, path => AssetExportHelper.WriteTextureMetaIfMissing(path, m_Texture2D, isKnownNormalMap));
                 }
 
@@ -2020,7 +2052,16 @@ namespace AssetStudio.Modding
                     var format = exportOptions.ConvertTextureFormat;
                     var fileExported = conversionContext.FileExported;
                     return AssetExportHelper.ExportTextureSlices(converter, fileName, format,
-                        name => conversionContext.TryGetAssetFilePath(exportPath, name, format.GetFileExtension(), item, out var path) ? path : null,
+                        name =>
+                        {
+                            if (!conversionContext.TryGetAssetFilePath(exportPath, name, format.GetFileExtension(), item, out var path))
+                            {
+                                return null;
+                            }
+
+                            conversionContext.EnsureExportDirectory(exportPath);
+                            return path;
+                        },
                         exportOptions.WebpQuality, exportOptions.WebpLossless, conversionContext.DryRun,
                         fileExported != null ? path => fileExported(item, path) : null, cancellationToken) > 0;
                 }
@@ -2557,9 +2598,16 @@ TextureImporter:
                         && !ownerByMesh.ContainsKey(mfMesh)
                         && mf.m_GameObject != null
                         && mf.m_GameObject.TryGet(out var mfGo)
-                        && mfGo?.m_MeshRenderer != null)
+                        && mfGo != null)
                     {
-                        ownerByMesh[mfMesh] = (mfGo.m_MeshRenderer, mfGo);
+                        if (mfGo.m_MeshRenderer == null)
+                        {
+                            ModelConverter.HydrateGameObjectComponents(mfGo);
+                        }
+                        if (mfGo.m_MeshRenderer != null)
+                        {
+                            ownerByMesh[mfMesh] = (mfGo.m_MeshRenderer, mfGo);
+                        }
                     }
                 }
             }
@@ -2575,8 +2623,8 @@ TextureImporter:
             foreach (var kvp in ownerByMesh)
             {
                 visited.Clear();
-                var root = FindHierarchyModelRoot(kvp.Key, kvp.Value.OwnerGo, visited);
-                result[kvp.Key] = BuildHierarchyModelGroup(kvp.Key, kvp.Value.OwnerRenderer, root, subtreeCacheByRoot);
+                var root = FindHierarchyModelRoot(kvp.Key, kvp.Value.OwnerGo, visited, ModelConverter.HydrateGameObjectComponents);
+                result[kvp.Key] = BuildHierarchyModelGroup(kvp.Key, kvp.Value.OwnerRenderer, root, subtreeCacheByRoot, ModelConverter.HydrateGameObjectComponents);
             }
 
             return result;
@@ -2858,6 +2906,7 @@ TextureImporter:
 
         private static int CountRenderersInSubtree(GameObject root, int maxCount, Action<GameObject>? hydrateComponents)
         {
+            hydrateComponents?.Invoke(root);
             int count = 0;
             var visited = new HashSet<Transform>();
             var stack = new Stack<Transform>();
@@ -2901,6 +2950,7 @@ TextureImporter:
         internal static void CollectSubtreeMeshesAndRenderers(
             GameObject root, List<Mesh> meshes, List<Renderer> renderers, Action<GameObject>? hydrateComponents = null)
         {
+            hydrateComponents?.Invoke(root);
             var visited = new HashSet<Transform>();
             var stack = new Stack<Transform>();
             if (root.m_Transform != null)

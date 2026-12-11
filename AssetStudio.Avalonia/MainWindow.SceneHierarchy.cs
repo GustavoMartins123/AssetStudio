@@ -88,6 +88,8 @@ public partial class MainWindow
         SceneHierarchy.ExpandLazySceneHandlerAsync = ExpandLazySceneNodeAsync;
         SceneHierarchy.RefreshHandlerAsync = RefreshActiveSceneHierarchyModeAsync;
         SceneHierarchy.ExportSelectedSceneHandlerAsync = ExportSelectedSceneFromHierarchyAsync;
+        SceneHierarchy.ExportSelectedSceneUnityProjectHandlerAsync = ExportSelectedSceneUnityProjectFromHierarchyAsync;
+        SceneHierarchy.ExportSelectedSceneUnityPackageHandlerAsync = ExportSelectedSceneUnityPackageFromHierarchyAsync;
         SceneHierarchy.PreviewSelectedScene3DHandlerAsync = PreviewSceneHierarchyNodeIn3DAsync;
         SceneHierarchy.ShowContainerAssetInListHandlerAsync = ShowContainerLeafInAssetListAsync;
         SceneHierarchy.CopyContainerPathHandlerAsync = CopyContainerNodePathAsync;
@@ -785,39 +787,55 @@ public partial class MainWindow
         }
     }
 
-    private async Task ExportSelectedSceneFromHierarchyAsync(GameObjectNode? selectedNode)
+    internal async Task ExportSelectedSceneFromHierarchyAsync(GameObjectNode? selectedNode)
     {
         if (IsWindowClosingOrClosed)
         {
             return;
         }
 
-        var targetNode = selectedNode ?? SceneTreeView?.SelectedItem as GameObjectNode;
+        var targetNode = ResolveTargetSceneNodeForExport(selectedNode);
+        await ExportSceneGlbCommandHandlerAsync(preselectedSceneNode: targetNode);
+    }
+
+    internal async Task ExportSelectedSceneUnityProjectFromHierarchyAsync(GameObjectNode? selectedNode)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        var targetNode = ResolveTargetSceneNodeForExport(selectedNode);
+        await ExportSceneToUnityProjectCommandHandlerAsync(preselectedSceneNode: targetNode);
+    }
+
+    internal async Task ExportSelectedSceneUnityPackageFromHierarchyAsync(GameObjectNode? selectedNode)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        var targetNode = ResolveTargetSceneNodeForExport(selectedNode);
+        await ExportSceneToUnityPackageCommandHandlerAsync(preselectedSceneNode: targetNode);
+    }
+
+    private GameObjectNode? ResolveTargetSceneNodeForExport(GameObjectNode? selectedNode)
+    {
+        var targetNode = selectedNode
+            ?? SceneTreeView?.SelectedItem as GameObjectNode
+            ?? SceneHierarchy.SelectedNode;
         while (targetNode != null && targetNode.IsPlaceholder)
         {
             targetNode = targetNode.Parent;
         }
 
-        if (targetNode != null)
+        if (targetNode != null && SceneTreeView != null && !ReferenceEquals(SceneTreeView.SelectedItem, targetNode))
         {
-            var sceneRoot = SceneGlbExportService.FindSceneRootNode(targetNode);
-            if (sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
-            {
-                sceneRoot.IsExpanded = true;
-                await ExpandLazySceneNodeAsync(sceneRoot);
-                if (IsWindowClosingOrClosed)
-                {
-                    return;
-                }
-            }
-
-            if (SceneTreeView != null && !ReferenceEquals(SceneTreeView.SelectedItem, targetNode))
-            {
-                SceneTreeView.SelectedItem = targetNode;
-            }
+            SceneTreeView.SelectedItem = targetNode;
         }
 
-        await ExportSceneGlbCommandHandlerAsync();
+        return targetNode;
     }
 
     private async Task ExportSelectedSubtreeGlbWithLazySupportAsync()
@@ -827,7 +845,7 @@ public partial class MainWindow
             return;
         }
 
-        var selectedNode = SceneTreeView?.SelectedItem as GameObjectNode;
+        var selectedNode = SceneTreeView?.SelectedItem as GameObjectNode ?? SceneHierarchy.SelectedNode;
         while (selectedNode != null && selectedNode.IsPlaceholder)
         {
             selectedNode = selectedNode.Parent;
@@ -840,6 +858,13 @@ public partial class MainWindow
             {
                 selectedNode = checkedNodes[0];
             }
+        }
+
+        // Full lazy scene root: route directly to unified scene export without expanding 49k+ UI nodes.
+        if (selectedNode != null && selectedNode.GameObject == null && selectedNode.IsLazySceneRoot)
+        {
+            await ExportSceneGlbCommandHandlerAsync(preselectedSceneNode: selectedNode);
+            return;
         }
 
         List<GameObject>? hydratedRoots = null;

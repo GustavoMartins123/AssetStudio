@@ -41,7 +41,13 @@ public partial class MainWindow
         System.Numerics.Vector3 BoxMaxUnity,
         System.Numerics.Vector3 WorldPositionUnity,
         int Importance,
-        System.Numerics.Quaternion WorldToProbeRotationUnity = default);
+        System.Numerics.Quaternion WorldToProbeRotationUnity = default,
+        float BlendDistance = 1f);
+
+    internal readonly record struct Scene3DDualReflectionProbeSelection(
+        int PrimaryIndex,
+        int SecondaryIndex,
+        float BlendWeight);
 
     internal readonly record struct Scene3DFallbackTextureMetadata(
         int Width,
@@ -150,12 +156,13 @@ public partial class MainWindow
 
             int length = maxIndex >= 0 && maxIndex < 1_048_576 ? maxIndex + 1 : 0;
             RealMaterialKeys = length > 0 ? new int[length] : Array.Empty<int>();
-            StaticProbeIndexNoRot = length > 0 ? new int[length] : Array.Empty<int>();
-            StaticProbeIndexWithRot = length > 0 ? new int[length] : Array.Empty<int>();
+            StaticDualProbesNoRot = length > 0 ? new Scene3DDualReflectionProbeSelection[length] : Array.Empty<Scene3DDualReflectionProbeSelection>();
+            StaticDualProbesWithRot = length > 0 ? new Scene3DDualReflectionProbeSelection[length] : Array.Empty<Scene3DDualReflectionProbeSelection>();
             if (length > 0)
             {
-                Array.Fill(StaticProbeIndexNoRot, UncachedProbe);
-                Array.Fill(StaticProbeIndexWithRot, UncachedProbe);
+                var uncached = new Scene3DDualReflectionProbeSelection(UncachedProbe, -1, 1f);
+                Array.Fill(StaticDualProbesNoRot, uncached);
+                Array.Fill(StaticDualProbesWithRot, uncached);
             }
         }
 
@@ -164,8 +171,8 @@ public partial class MainWindow
         public bool Uses2DRenderer { get; }
         public Scene3DReflectionProbeBounds[] ReflectionProbes { get; }
         public int[] RealMaterialKeys { get; }
-        public int[] StaticProbeIndexNoRot { get; }
-        public int[] StaticProbeIndexWithRot { get; }
+        public Scene3DDualReflectionProbeSelection[] StaticDualProbesNoRot { get; }
+        public Scene3DDualReflectionProbeSelection[] StaticDualProbesWithRot { get; }
     }
 
     private sealed class Scene3DShaderDrawStateSnapshot
@@ -2105,6 +2112,8 @@ public partial class MainWindow
             hash.Add(draw.ReceiveShadows);
             hash.Add(draw.LightmapIndex);
             hash.Add(draw.ReflectionProbeIndex);
+            hash.Add(draw.SecondaryReflectionProbeIndex);
+            hash.Add(draw.ReflectionProbeBlendWeight);
             hash.Add(draw.ShadowPassOnly);
             hash.Add(draw.RenderingLayerMask);
             hash.Add(draw.WorldUnity);
@@ -2171,8 +2180,8 @@ public partial class MainWindow
                 request.Uses2DRenderer,
                 probes);
             var denseMatKeys = denseCache.RealMaterialKeys;
-            var denseProbesNoRot = denseCache.StaticProbeIndexNoRot;
-            var denseProbesWithRot = denseCache.StaticProbeIndexWithRot;
+            var denseProbesNoRot = denseCache.StaticDualProbesNoRot;
+            var denseProbesWithRot = denseCache.StaticDualProbesWithRot;
             var liveEdited = request.LiveEditedItemIndices;
             bool hasLiveEdited = liveEdited != null && liveEdited.Count > 0;
             bool hasProbes = probes.Length > 0;
@@ -2295,10 +2304,10 @@ public partial class MainWindow
                     continue;
                 }
 
-                int probeIdx;
+                Scene3DDualReflectionProbeSelection probeSel;
                 if (item.ReflectionProbeUsage == 0 || !hasProbes)
                 {
-                    probeIdx = -1;
+                    probeSel = new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
                 }
                 else
                 {
@@ -2306,20 +2315,20 @@ public partial class MainWindow
                     if (!hasEffectiveBounds && (uint)item.Index < (uint)denseProbesNoRot.Length)
                     {
                         var probeArr = useProbeRotation ? denseProbesWithRot : denseProbesNoRot;
-                        int cachedProbe = probeArr[item.Index];
-                        if (cachedProbe != Scene3DShaderItemDenseCache.UncachedProbe)
+                        var cachedProbe = probeArr[item.Index];
+                        if (cachedProbe.PrimaryIndex != Scene3DShaderItemDenseCache.UncachedProbe)
                         {
-                            probeIdx = cachedProbe;
+                            probeSel = cachedProbe;
                         }
                         else
                         {
-                            probeIdx = SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation);
-                            probeArr[item.Index] = probeIdx;
+                            probeSel = SelectDualReflectionProbes(worldCenterUnity, probes, useProbeRotation);
+                            probeArr[item.Index] = probeSel;
                         }
                     }
                     else
                     {
-                        probeIdx = SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation);
+                        probeSel = SelectDualReflectionProbes(worldCenterUnity, probes, useProbeRotation);
                     }
                 }
 
@@ -2334,12 +2343,14 @@ public partial class MainWindow
                     ReceiveShadows: item.ReceiveShadows,
                     LightmapIndex: lightmapIdx,
                     LightmapScaleOffset: item.LightmapScaleOffset,
-                    ReflectionProbeIndex: probeIdx,
+                    ReflectionProbeIndex: probeSel.PrimaryIndex,
                     WorldCenterUnity: worldCenterUnity,
                     WorldBoundsExtentUnity: worldBoundsExtentUnity,
                     ShadowPassOnly: visible.IsShadowOnlyCapture,
                     RenderingLayerMask: item.RenderingLayerMask,
-                    HeightFog: itemHeightFog));
+                    HeightFog: itemHeightFog,
+                    SecondaryReflectionProbeIndex: probeSel.SecondaryIndex,
+                    ReflectionProbeBlendWeight: probeSel.BlendWeight));
 
                 if (!isShadowOnly)
                 {
@@ -2582,6 +2593,27 @@ public partial class MainWindow
         }, DispatcherPriority.Render);
     }
 
+    private static string FormatScene3DShaderEnvException(Exception ex)
+    {
+        string? topFrame = null;
+        if (!string.IsNullOrWhiteSpace(ex.StackTrace))
+        {
+            using var reader = new StringReader(ex.StackTrace);
+            while (reader.ReadLine() is { } line)
+            {
+                var trimmed = line.Trim();
+                if (trimmed.Length > 0)
+                {
+                    topFrame = trimmed;
+                    break;
+                }
+            }
+        }
+        return topFrame != null
+            ? $"{ex.GetType().Name}: {ex.Message} @ {topFrame}"
+            : $"{ex.GetType().Name}: {ex.Message}";
+    }
+
     private void StartScene3DShaderEnvironmentLoadAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
@@ -2593,6 +2625,7 @@ public partial class MainWindow
         bool hasEnv = snapshot.Environment != null;
         bool hasLightmaps = snapshot.Lightmaps is { Count: > 0 };
         bool hasProbes = snapshot.ReflectionProbes is { Count: > 0 };
+        bool hasUrpDecals = snapshot.Environment?.UrpDecalProjectors is { Count: > 0 };
         bool hasHdrpCookies = false;
         if (snapshot.SceneLights is { Count: > 0 } snapshotLights)
         {
@@ -2605,7 +2638,7 @@ public partial class MainWindow
                 }
             }
         }
-        if (!hasEnv && !hasLightmaps && !hasProbes && !hasHdrpCookies)
+        if (!hasEnv && !hasLightmaps && !hasProbes && !hasHdrpCookies && !hasUrpDecals)
         {
             _scene3DShaderEnvironmentLoadCompleted = true;
             return;
@@ -2648,7 +2681,8 @@ public partial class MainWindow
                     }
                     catch (Exception ex)
                     {
-                        LogScene3DShaderWarningOnce("env:skybox", ex.Message, $"Scene skybox could not be prepared: {ex.Message}");
+                        LogScene3DShaderWarningOnce("env:skybox", ex.Message,
+                            $"Scene skybox could not be prepared: {FormatScene3DShaderEnvException(ex)}");
                     }
                 }
 
@@ -2656,94 +2690,30 @@ public partial class MainWindow
                 if (env?.HdrpVolumes is { } hdrpVolumes)
                 {
                     prepToken.ThrowIfCancellationRequested();
-                    var hdrpSkyCubemaps = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
-
-                    void TryLoadHdrpSkyCubemap(Scene3DAssetRef? maybeRef)
+                    try
                     {
-                        if (maybeRef is not { IsValid: true } cubeRef)
-                        {
-                            return;
-                        }
+                        var hdrpSkyCubemaps = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
 
-                        string key = cubeRef.EffectiveUniqueId;
-                        if (string.IsNullOrWhiteSpace(key) || hdrpSkyCubemaps.ContainsKey(key))
+                        void TryLoadHdrpSkyCubemap(Scene3DAssetRef? maybeRef)
                         {
-                            return;
-                        }
-
-                        prepToken.ThrowIfCancellationRequested();
-                        try
-                        {
-                            var cubeTex = session.TryPrepareTexture(cubeRef, linearColorSpace: true, cache, prepToken, out _);
-                            if (cubeTex is { Dimension: ShaderPreviewTextureDimension.Cube })
+                            if (maybeRef is not { IsValid: true } cubeRef)
                             {
-                                hdrpSkyCubemaps[key] = cubeTex;
-                            }
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                        {
-                            fatalError = ex.Message;
-                            throw;
-                        }
-                        catch (Exception ex)
-                        {
-                            LogScene3DShaderWarningOnce($"env:hdrpsky:{key}", ex.Message, $"HDRP sky cubemap skipped: {ex.Message}");
-                        }
-                    }
-
-                    TryLoadHdrpSkyCubemap(hdrpVolumes.DefaultProfile?.HdriSky?.Cubemap);
-                    if (hdrpVolumes.Volumes != null)
-                    {
-                        for (int i = 0; i < hdrpVolumes.Volumes.Count; i++)
-                        {
-                            TryLoadHdrpSkyCubemap(hdrpVolumes.Volumes[i]?.HdriSky?.Cubemap);
-                        }
-                    }
-
-                    await worker.EnqueueUploadAsync(r => r.SetHdrpSkyCubemaps(hdrpSkyCubemaps), prepToken).ConfigureAwait(false);
-                    if (hdrpSkyCubemaps.Count > 0)
-                    {
-                        anyEnvUploaded = true;
-                    }
-
-                    if (HasHdrpVolumeSky(env))
-                    {
-                        hasSkybox = true;
-                        anyEnvUploaded = true;
-                    }
-                }
-
-                // 1c. HDRP Light Cookies (2D / Cube cookies attached to HDAdditionalLightData)
-                if (hasHdrpCookies || env?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
-                {
-                    prepToken.ThrowIfCancellationRequested();
-                    var hdrpLightCookies = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
-                    if (snapshot.SceneLights is { Count: > 0 } lights)
-                    {
-                        for (int i = 0; i < lights.Count; i++)
-                        {
-                            if (lights[i].Hdrp?.CookieTextureRef is not { IsValid: true } cookieRef)
-                            {
-                                continue;
+                                return;
                             }
 
-                            string key = cookieRef.EffectiveUniqueId;
-                            if (string.IsNullOrWhiteSpace(key) || hdrpLightCookies.ContainsKey(key))
+                            string key = cubeRef.EffectiveUniqueId;
+                            if (string.IsNullOrWhiteSpace(key) || hdrpSkyCubemaps.ContainsKey(key))
                             {
-                                continue;
+                                return;
                             }
 
                             prepToken.ThrowIfCancellationRequested();
                             try
                             {
-                                var cookieTex = session.TryPrepareTexture(cookieRef, linearColorSpace: true, cache, prepToken, out _);
-                                if (cookieTex is { Dimension: ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Cube })
+                                var cubeTex = session.TryPrepareTexture(cubeRef, linearColorSpace: true, cache, prepToken, out _);
+                                if (cubeTex is { Dimension: ShaderPreviewTextureDimension.Cube })
                                 {
-                                    hdrpLightCookies[key] = cookieTex;
+                                    hdrpSkyCubemaps[key] = cubeTex;
                                 }
                             }
                             catch (OperationCanceledException)
@@ -2757,15 +2727,115 @@ public partial class MainWindow
                             }
                             catch (Exception ex)
                             {
-                                LogScene3DShaderWarningOnce($"env:hdrpcookie:{key}", ex.Message, $"HDRP light cookie skipped: {ex.Message}");
+                                LogScene3DShaderWarningOnce($"env:hdrpsky:{key}", ex.Message,
+                                    $"HDRP sky cubemap skipped: {FormatScene3DShaderEnvException(ex)}");
                             }
                         }
-                    }
 
-                    await worker.EnqueueUploadAsync(r => r.SetHdrpLightCookies(hdrpLightCookies), prepToken).ConfigureAwait(false);
-                    if (hdrpLightCookies.Count > 0)
+                        TryLoadHdrpSkyCubemap(hdrpVolumes.DefaultProfile?.HdriSky?.Cubemap);
+                        if (hdrpVolumes.Volumes != null)
+                        {
+                            for (int i = 0; i < hdrpVolumes.Volumes.Count; i++)
+                            {
+                                TryLoadHdrpSkyCubemap(hdrpVolumes.Volumes[i]?.HdriSky?.Cubemap);
+                            }
+                        }
+
+                        await worker.EnqueueUploadAsync(r => r.SetHdrpSkyCubemaps(hdrpSkyCubemaps), prepToken).ConfigureAwait(false);
+                        if (hdrpSkyCubemaps.Count > 0)
+                        {
+                            anyEnvUploaded = true;
+                        }
+
+                        if (HasHdrpVolumeSky(env))
+                        {
+                            hasSkybox = true;
+                            anyEnvUploaded = true;
+                        }
+                    }
+                    catch (OperationCanceledException)
                     {
-                        anyEnvUploaded = true;
+                        throw;
+                    }
+                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                    {
+                        fatalError = ex.Message;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogScene3DShaderWarningOnce("env:hdrpsky:stage", ex.Message,
+                            $"HDRP volume sky stage skipped: {FormatScene3DShaderEnvException(ex)}");
+                    }
+                }
+
+                // 1c. HDRP Light Cookies (2D / Cube cookies attached to HDAdditionalLightData)
+                if (hasHdrpCookies || env?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition)
+                {
+                    prepToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var hdrpLightCookies = new Dictionary<string, ShaderPreviewTexture>(StringComparer.OrdinalIgnoreCase);
+                        if (snapshot.SceneLights is { Count: > 0 } lights)
+                        {
+                            for (int i = 0; i < lights.Count; i++)
+                            {
+                                if (lights[i].Hdrp?.CookieTextureRef is not { IsValid: true } cookieRef)
+                                {
+                                    continue;
+                                }
+
+                                string key = cookieRef.EffectiveUniqueId;
+                                if (string.IsNullOrWhiteSpace(key) || hdrpLightCookies.ContainsKey(key))
+                                {
+                                    continue;
+                                }
+
+                                prepToken.ThrowIfCancellationRequested();
+                                try
+                                {
+                                    var cookieTex = session.TryPrepareTexture(cookieRef, linearColorSpace: true, cache, prepToken, out _);
+                                    if (cookieTex is { Dimension: ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Cube })
+                                    {
+                                        hdrpLightCookies[key] = cookieTex;
+                                    }
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                                {
+                                    fatalError = ex.Message;
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    LogScene3DShaderWarningOnce($"env:hdrpcookie:{key}", ex.Message,
+                                        $"HDRP light cookie skipped: {FormatScene3DShaderEnvException(ex)}");
+                                }
+                            }
+                        }
+
+                        await worker.EnqueueUploadAsync(r => r.SetHdrpLightCookies(hdrpLightCookies), prepToken).ConfigureAwait(false);
+                        if (hdrpLightCookies.Count > 0)
+                        {
+                            anyEnvUploaded = true;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                    {
+                        fatalError = ex.Message;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogScene3DShaderWarningOnce("env:hdrpcookie:stage", ex.Message,
+                            $"HDRP light cookies stage skipped: {FormatScene3DShaderEnvException(ex)}");
                     }
                 }
 
@@ -2773,14 +2843,14 @@ public partial class MainWindow
                 if (env != null)
                 {
                     prepToken.ThrowIfCancellationRequested();
-                    Scene3DAssetRef reflRef = env.DefaultReflectionMode == 1 && env.CustomReflectionTexture.IsValid
-                        ? env.CustomReflectionTexture
-                        : (env.GeneratedSkyboxReflectionTexture.IsValid
-                            ? env.GeneratedSkyboxReflectionTexture
-                            : env.CustomReflectionTexture);
-                    if (reflRef.IsValid)
+                    try
                     {
-                        try
+                        Scene3DAssetRef reflRef = env.DefaultReflectionMode == 1 && env.CustomReflectionTexture.IsValid
+                            ? env.CustomReflectionTexture
+                            : (env.GeneratedSkyboxReflectionTexture.IsValid
+                                ? env.GeneratedSkyboxReflectionTexture
+                                : env.CustomReflectionTexture);
+                        if (reflRef.IsValid)
                         {
                             var reflTex = session.TryPrepareTexture(reflRef, linearColorSpace: true, cache, prepToken, out var reflFormat);
                             if (reflTex is { Dimension: ShaderPreviewTextureDimension.Cube })
@@ -2793,178 +2863,180 @@ public partial class MainWindow
                                 anyEnvUploaded = true;
                             }
                         }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                        {
-                            fatalError = ex.Message;
-                            throw;
-                        }
-                        catch (Exception ex)
-                        {
-                            LogScene3DShaderWarningOnce("env:reflection", ex.Message, $"Scene environment reflection cubemap skipped: {ex.Message}");
-                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                    {
+                        fatalError = ex.Message;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogScene3DShaderWarningOnce("env:reflection", ex.Message,
+                            $"Scene environment reflection cubemap skipped: {FormatScene3DShaderEnvException(ex)}");
                     }
                 }
 
                 // 3. Lightmaps (Color, Dir, ShadowMask)
                 if (snapshot.Lightmaps is { Count: > 0 } lightmaps)
                 {
-                    var depths = new Dictionary<int, float>();
-                    foreach (var visible in request.Items)
+                    prepToken.ThrowIfCancellationRequested();
+                    try
                     {
-                        int index = visible.Item.LightmapIndex;
-                        if (index >= 0 && (!depths.TryGetValue(index, out float depth) || visible.ViewDepth < depth))
-                            depths[index] = visible.ViewDepth;
-                    }
-                    foreach (var entry in lightmaps.Where(lm => lm != null && lm.Index >= 0 && lm.ColorLightmap.IsValid)
-                        .OrderBy(lm => depths.GetValueOrDefault(lm.Index, float.PositiveInfinity)))
-                    {
-                        prepToken.ThrowIfCancellationRequested();
-                        try
+                        var depths = new Dictionary<int, float>();
+                        foreach (var visible in request.Items)
                         {
-                            var colorTex = session.TryPrepareTexture(entry.ColorLightmap, linearColorSpace: true, cache, prepToken, out var colorFormat);
-                            if (colorTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
-                                throw new InvalidDataException("Missing color lightmap texture.");
-
-                            var dirTex = entry.DirLightmap.IsValid
-                                ? session.TryPrepareTexture(entry.DirLightmap, linearColorSpace: true, cache, prepToken, out _)
-                                : null;
-                            if (entry.DirLightmap.IsValid && dirTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
-                                throw new InvalidDataException("Missing directional lightmap texture.");
-
-                            var maskTex = entry.ShadowMask.IsValid
-                                ? session.TryPrepareTexture(entry.ShadowMask, linearColorSpace: true, cache, prepToken, out _)
-                                : null;
-                            if (entry.ShadowMask.IsValid && maskTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
-                                throw new InvalidDataException("Missing shadow mask texture.");
-
-                            var gpuEntry = new Scene3DLightmapGpuEntry(entry.Index, colorTex, colorFormat, dirTex, maskTex);
-                            await worker.EnqueueUploadAsync(r => r.AddLightmap(gpuEntry), prepToken).ConfigureAwait(false);
-                            int loadedLmIdx = entry.Index;
-                            Dispatcher.UIThread.Post(() =>
+                            int index = visible.Item.LightmapIndex;
+                            if (index >= 0 && (!depths.TryGetValue(index, out float depth) || visible.ViewDepth < depth))
+                                depths[index] = visible.ViewDepth;
+                        }
+                        foreach (var entry in lightmaps.Where(lm => lm != null && lm.Index >= 0 && lm.ColorLightmap.IsValid)
+                            .OrderBy(lm => depths.GetValueOrDefault(lm.Index, float.PositiveInfinity)))
+                        {
+                            prepToken.ThrowIfCancellationRequested();
+                            try
                             {
-                                if (generation != _scene3DShaderGeneration || IsWindowClosingOrClosed) return;
-                                _scene3DShaderLoadedLightmapIndices.Add(loadedLmIdx);
-                                _scene3DShaderFailedLightmapIndices.Remove(loadedLmIdx);
-                                _scene3DShaderDrawStateDirty = true;
-                                _scene3DShaderAssetsChanged = true;
-                                TickScene3DShaderView();
-                            }, Scene3DShaderWaveCompletionPriority);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (!IsFatalShaderDeviceException(ex))
-                        {
-                            LogScene3DShaderWarningOnce($"env:lm:{entry.Index}", ex.Message, $"Scene lightmap {entry.Index} skipped: {ex.Message}");
-                            int failedLmIdx = entry.Index;
-                            Dispatcher.UIThread.Post(
-                                () => MarkScene3DShaderLightmapFailedOnUiThread(generation, failedLmIdx),
-                                Scene3DShaderWaveCompletionPriority);
+                                var colorTex = session.TryPrepareTexture(entry.ColorLightmap, linearColorSpace: true, cache, prepToken, out var colorFormat);
+                                if (colorTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
+                                    throw new InvalidDataException("Missing color lightmap texture.");
+
+                                var dirTex = entry.DirLightmap.IsValid
+                                    ? session.TryPrepareTexture(entry.DirLightmap, linearColorSpace: true, cache, prepToken, out _)
+                                    : null;
+                                if (entry.DirLightmap.IsValid && dirTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
+                                    throw new InvalidDataException("Missing directional lightmap texture.");
+
+                                var maskTex = entry.ShadowMask.IsValid
+                                    ? session.TryPrepareTexture(entry.ShadowMask, linearColorSpace: true, cache, prepToken, out _)
+                                    : null;
+                                if (entry.ShadowMask.IsValid && maskTex is not { Dimension: ShaderPreviewTextureDimension.Texture2D })
+                                    throw new InvalidDataException("Missing shadow mask texture.");
+
+                                var gpuEntry = new Scene3DLightmapGpuEntry(entry.Index, colorTex, colorFormat, dirTex, maskTex);
+                                await worker.EnqueueUploadAsync(r => r.AddLightmap(gpuEntry), prepToken).ConfigureAwait(false);
+                                int loadedLmIdx = entry.Index;
+                                Dispatcher.UIThread.Post(() =>
+                                {
+                                    if (generation != _scene3DShaderGeneration || IsWindowClosingOrClosed) return;
+                                    _scene3DShaderLoadedLightmapIndices.Add(loadedLmIdx);
+                                    _scene3DShaderFailedLightmapIndices.Remove(loadedLmIdx);
+                                    _scene3DShaderDrawStateDirty = true;
+                                    _scene3DShaderAssetsChanged = true;
+                                    TickScene3DShaderView();
+                                }, Scene3DShaderWaveCompletionPriority);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                            {
+                                fatalError = ex.Message;
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                LogScene3DShaderWarningOnce($"env:lm:{entry.Index}", ex.Message,
+                                    $"Scene lightmap {entry.Index} skipped: {FormatScene3DShaderEnvException(ex)}");
+                                int failedLmIdx = entry.Index;
+                                Dispatcher.UIThread.Post(
+                                    () => MarkScene3DShaderLightmapFailedOnUiThread(generation, failedLmIdx),
+                                    Scene3DShaderWaveCompletionPriority);
+                            }
                         }
                     }
-
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                    {
+                        fatalError = ex.Message;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogScene3DShaderWarningOnce("env:lm:stage", ex.Message,
+                            $"Scene lightmaps stage skipped: {FormatScene3DShaderEnvException(ex)}");
+                    }
                 }
 
                 // 4. ReflectionProbes (RH -> Unity LH -X bounds)
                 if (snapshot.ReflectionProbes is { Count: > 0 } probes)
                 {
-                    var gpuProbes = new List<Scene3DReflectionProbeGpuEntry>(probes.Count);
-                    for (int i = 0; i < probes.Count; i++)
+                    prepToken.ThrowIfCancellationRequested();
+                    try
                     {
-                        prepToken.ThrowIfCancellationRequested();
-                        var probe = probes[i];
-                        if (probe == null || !probe.IsEnabled || !probe.EffectiveTexture.IsValid)
+                        var gpuProbes = new List<Scene3DReflectionProbeGpuEntry>(probes.Count);
+                        for (int i = 0; i < probes.Count; i++)
                         {
-                            continue;
-                        }
-
-                        try
-                        {
-                            var cubeTex = session.TryPrepareTexture(probe.EffectiveTexture, linearColorSpace: true, cache, prepToken, out var cubeFormat);
-                            if (cubeTex is not { Dimension: ShaderPreviewTextureDimension.Cube })
+                            prepToken.ThrowIfCancellationRequested();
+                            var probe = probes[i];
+                            if (probe == null || !probe.IsEnabled || !probe.EffectiveTexture.IsValid)
                             {
                                 continue;
                             }
 
-                            var gpuEntry = ConvertReflectionProbeToGpuEntry(probe, cubeTex, cubeFormat, out var bounds);
-                            gpuProbes.Add(gpuEntry);
-                            probeBoundsList.Add(bounds);
+                            try
+                            {
+                                var cubeTex = session.TryPrepareTexture(probe.EffectiveTexture, linearColorSpace: true, cache, prepToken, out var cubeFormat);
+                                if (cubeTex is not { Dimension: ShaderPreviewTextureDimension.Cube })
+                                {
+                                    continue;
+                                }
+
+                                var gpuEntry = ConvertReflectionProbeToGpuEntry(probe, cubeTex, cubeFormat, out var bounds);
+                                gpuProbes.Add(gpuEntry);
+                                probeBoundsList.Add(bounds);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                            {
+                                fatalError = ex.Message;
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                LogScene3DShaderWarningOnce($"env:probe:{i}", ex.Message,
+                                    $"Reflection probe '{probe.Name}' skipped: {FormatScene3DShaderEnvException(ex)}");
+                            }
                         }
-                        catch (OperationCanceledException)
+
+                        if (gpuProbes.Count > 0)
                         {
-                            throw;
-                        }
-                        catch (Exception ex)
-                        {
-                            LogScene3DShaderWarningOnce($"env:probe:{i}", ex.Message, $"Reflection probe '{probe.Name}' skipped: {ex.Message}");
+                            await worker.EnqueueUploadAsync(r => r.SetReflectionProbes(gpuProbes), prepToken).ConfigureAwait(false);
+                            anyEnvUploaded = true;
                         }
                     }
-
-                    if (gpuProbes.Count > 0)
+                    catch (OperationCanceledException)
                     {
-                        await worker.EnqueueUploadAsync(r => r.SetReflectionProbes(gpuProbes), prepToken).ConfigureAwait(false);
-                        anyEnvUploaded = true;
+                        throw;
+                    }
+                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                    {
+                        fatalError = ex.Message;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogScene3DShaderWarningOnce("env:probe:stage", ex.Message,
+                            $"Reflection probes stage skipped: {FormatScene3DShaderEnvException(ex)}");
                     }
                 }
 
                 // 5. HDRP DecalProjector Materials & Descriptors
                 if (env?.HdrpDecalProjectors is { Count: > 0 } decalProjectors)
                 {
-                    var uniqueMaterials = new Dictionary<(string File, long PathId), Scene3DHdrpDecalProjectorInfo>();
-                    for (int i = 0; i < decalProjectors.Count; i++)
+                    prepToken.ThrowIfCancellationRequested();
+                    try
                     {
-                        var proj = decalProjectors[i];
-                        if (proj == null || proj.MaterialPathId == 0)
-                        {
-                            continue;
-                        }
-                        string matFile = string.IsNullOrEmpty(proj.MaterialSourceFileName)
-                            ? proj.SourceFileName
-                            : proj.MaterialSourceFileName;
-                        var matId = (matFile.ToLowerInvariant(), proj.MaterialPathId);
-                        uniqueMaterials.TryAdd(matId, proj);
-                    }
-
-                    var uploadedMatKeys = new Dictionary<(string File, long PathId), int>(uniqueMaterials.Count);
-                    foreach (var (matId, sampleProj) in uniqueMaterials)
-                    {
-                        prepToken.ThrowIfCancellationRequested();
-                        try
-                        {
-                            var decalScene = session.TryPrepareHdrpDecalProjectorMaterial(env, sampleProj, prepToken, cache);
-                            if (decalScene == null || !D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out _))
-                            {
-                                continue;
-                            }
-
-                            int matKey = Interlocked.Increment(ref _scene3DShaderNextMaterialKey);
-                            await worker.EnqueueUploadAsync(r => r.AddMaterial(matKey, decalScene), prepToken).ConfigureAwait(false);
-                            uploadedMatKeys[matId] = matKey;
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                        {
-                            fatalError = ex.Message;
-                            throw;
-                        }
-                        catch (Exception ex)
-                        {
-                            LogScene3DShaderWarningOnce($"env:decal:{matId.File}:{matId.PathId}", ex.Message,
-                                $"HDRP DecalProjector material '{sampleProj.MaterialName}' skipped: {ex.Message}");
-                        }
-                    }
-
-                    if (uploadedMatKeys.Count > 0)
-                    {
-                        var projectorDraws = new List<Scene3DHdrpDecalProjectorDraw>(decalProjectors.Count);
+                        var uniqueMaterials = new Dictionary<(string File, long PathId), Scene3DHdrpDecalProjectorInfo>();
                         for (int i = 0; i < decalProjectors.Count; i++)
                         {
                             var proj = decalProjectors[i];
@@ -2976,21 +3048,189 @@ public partial class MainWindow
                                 ? proj.SourceFileName
                                 : proj.MaterialSourceFileName;
                             var matId = (matFile.ToLowerInvariant(), proj.MaterialPathId);
-                            if (uploadedMatKeys.TryGetValue(matId, out int matKey))
+                            uniqueMaterials.TryAdd(matId, proj);
+                        }
+
+                        var uploadedMatKeys = new Dictionary<(string File, long PathId), int>(uniqueMaterials.Count);
+                        foreach (var (matId, sampleProj) in uniqueMaterials)
+                        {
+                            prepToken.ThrowIfCancellationRequested();
+                            try
                             {
-                                projectorDraws.Add(new Scene3DHdrpDecalProjectorDraw(matKey, proj));
+                                var decalScene = session.TryPrepareHdrpDecalProjectorMaterial(env, sampleProj, prepToken, cache);
+                                if (decalScene == null || !D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out _))
+                                {
+                                    continue;
+                                }
+
+                                int matKey = Interlocked.Increment(ref _scene3DShaderNextMaterialKey);
+                                await worker.EnqueueUploadAsync(r => r.AddMaterial(matKey, decalScene), prepToken).ConfigureAwait(false);
+                                uploadedMatKeys[matId] = matKey;
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                            {
+                                fatalError = ex.Message;
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                LogScene3DShaderWarningOnce($"env:decal:{matId.File}:{matId.PathId}", ex.Message,
+                                    $"HDRP DecalProjector material '{sampleProj.MaterialName}' skipped: {FormatScene3DShaderEnvException(ex)}");
                             }
                         }
 
-                        if (projectorDraws.Count > 0)
+                        if (uploadedMatKeys.Count > 0)
                         {
-                            await worker.EnqueueUploadAsync(r => r.SetHdrpDecalProjectors(projectorDraws), prepToken).ConfigureAwait(false);
-                            anyEnvUploaded = true;
+                            var projectorDraws = new List<Scene3DHdrpDecalProjectorDraw>(decalProjectors.Count);
+                            for (int i = 0; i < decalProjectors.Count; i++)
+                            {
+                                var proj = decalProjectors[i];
+                                if (proj == null || proj.MaterialPathId == 0)
+                                {
+                                    continue;
+                                }
+                                string matFile = string.IsNullOrEmpty(proj.MaterialSourceFileName)
+                                    ? proj.SourceFileName
+                                    : proj.MaterialSourceFileName;
+                                var matId = (matFile.ToLowerInvariant(), proj.MaterialPathId);
+                                if (uploadedMatKeys.TryGetValue(matId, out int matKey))
+                                {
+                                    projectorDraws.Add(new Scene3DHdrpDecalProjectorDraw(matKey, proj));
+                                }
+                            }
+
+                            if (projectorDraws.Count > 0)
+                            {
+                                await worker.EnqueueUploadAsync(r => r.SetHdrpDecalProjectors(projectorDraws), prepToken).ConfigureAwait(false);
+                                anyEnvUploaded = true;
+                            }
                         }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                    {
+                        fatalError = ex.Message;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogScene3DShaderWarningOnce("env:hdrpdecal:stage", ex.Message,
+                            $"HDRP DecalProjector stage skipped: {FormatScene3DShaderEnvException(ex)}");
                     }
                 }
 
-                session.TrimToCapacity();
+                // 6. URP DecalProjector Materials & Descriptors (DBuffer / Screen-Space / ForwardEmissive)
+                if (env?.UrpDecalProjectors is { Count: > 0 } urpDecalProjectors)
+                {
+                    prepToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var uniqueUrpMaterials = new Dictionary<(string File, long PathId), Scene3DHdrpDecalProjectorInfo>();
+                        for (int i = 0; i < urpDecalProjectors.Count; i++)
+                        {
+                            var proj = urpDecalProjectors[i];
+                            if (proj == null || proj.MaterialPathId == 0)
+                            {
+                                continue;
+                            }
+                            string matFile = string.IsNullOrEmpty(proj.MaterialSourceFileName)
+                                ? proj.SourceFileName
+                                : proj.MaterialSourceFileName;
+                            var matId = (matFile.ToLowerInvariant(), proj.MaterialPathId);
+                            uniqueUrpMaterials.TryAdd(matId, proj);
+                        }
+
+                        var uploadedUrpMatKeys = new Dictionary<(string File, long PathId), int>(uniqueUrpMaterials.Count);
+                        foreach (var (matId, sampleProj) in uniqueUrpMaterials)
+                        {
+                            prepToken.ThrowIfCancellationRequested();
+                            try
+                            {
+                                var decalScene = session.TryPrepareUrpDecalProjectorMaterial(env, sampleProj, prepToken, cache);
+                                if (decalScene == null || !D3D11ShaderPreviewRenderer.SupportsSceneRendering(decalScene, out _))
+                                {
+                                    continue;
+                                }
+
+                                int matKey = Interlocked.Increment(ref _scene3DShaderNextMaterialKey);
+                                await worker.EnqueueUploadAsync(r => r.AddMaterial(matKey, decalScene), prepToken).ConfigureAwait(false);
+                                uploadedUrpMatKeys[matId] = matKey;
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                            {
+                                fatalError = ex.Message;
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                LogScene3DShaderWarningOnce($"env:urpdecal:{matId.File}:{matId.PathId}", ex.Message,
+                                    $"URP DecalProjector material '{sampleProj.MaterialName}' skipped: {FormatScene3DShaderEnvException(ex)}");
+                            }
+                        }
+
+                        if (uploadedUrpMatKeys.Count > 0)
+                        {
+                            var projectorDraws = new List<Scene3DHdrpDecalProjectorDraw>(urpDecalProjectors.Count);
+                            for (int i = 0; i < urpDecalProjectors.Count; i++)
+                            {
+                                var proj = urpDecalProjectors[i];
+                                if (proj == null || proj.MaterialPathId == 0)
+                                {
+                                    continue;
+                                }
+                                string matFile = string.IsNullOrEmpty(proj.MaterialSourceFileName)
+                                    ? proj.SourceFileName
+                                    : proj.MaterialSourceFileName;
+                                var matId = (matFile.ToLowerInvariant(), proj.MaterialPathId);
+                                if (uploadedUrpMatKeys.TryGetValue(matId, out int matKey))
+                                {
+                                    projectorDraws.Add(new Scene3DHdrpDecalProjectorDraw(matKey, proj));
+                                }
+                            }
+
+                            if (projectorDraws.Count > 0)
+                            {
+                                await worker.EnqueueUploadAsync(r => r.SetUrpDecalProjectors(projectorDraws), prepToken).ConfigureAwait(false);
+                                anyEnvUploaded = true;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                    {
+                        fatalError = ex.Message;
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogScene3DShaderWarningOnce("env:urpdecal:stage", ex.Message,
+                            $"URP DecalProjector stage skipped: {FormatScene3DShaderEnvException(ex)}");
+                    }
+                }
+
+                try
+                {
+                    session.TrimToCapacity();
+                }
+                catch (Exception ex)
+                {
+                    LogScene3DShaderWarningOnce("env:trim", ex.Message,
+                        $"Scene environment cache trim skipped: {FormatScene3DShaderEnvException(ex)}");
+                }
             }
             catch (OperationCanceledException)
             {
@@ -3002,7 +3242,8 @@ public partial class MainWindow
             }
             catch (Exception ex)
             {
-                LogScene3DShaderWarningOnce("env:load", ex.Message, $"Scene environment setup skipped: {ex.Message}");
+                LogScene3DShaderWarningOnce("env:load", ex.Message,
+                    $"Scene environment setup skipped: {FormatScene3DShaderEnvException(ex)}");
             }
 
             string? capturedFatal = fatalError;
@@ -3774,6 +4015,9 @@ public partial class MainWindow
                 RequiresFullAttributes: requiresFull);
         }
 
+        int additionalLightCount = CountSceneAdditionalLights(snapshot.SceneLights);
+        int reflectionProbeCount = CountEnabledReflectionProbes(snapshot.ReflectionProbes);
+
         int TryAddMaterial(
             Scene3DRenderItem item,
             bool hasRealMaterialKey,
@@ -3800,7 +4044,12 @@ public partial class MainWindow
                     EnableLightmap: isLightmapped,
                     EnableDirLightmap: hasDirLightmap,
                     EnableShadowmask: hasShadowMask,
-                    FogMode: effectiveFogMode) { Use2DRenderer = uses2DRenderer };
+                    FogMode: effectiveFogMode)
+                {
+                    Use2DRenderer = uses2DRenderer,
+                    AdditionalLightCount = additionalLightCount,
+                    ReflectionProbeCount = reflectionProbeCount
+                };
                 waveMaterials.Add(new Scene3DShaderMaterialPrepWork(materialKey, item, prepareOptions));
                 return 1;
             }
@@ -5365,7 +5614,7 @@ public partial class MainWindow
         {
             q = System.Numerics.Quaternion.Identity;
         }
-        bounds = new Scene3DReflectionProbeBounds(boxMinUnity, boxMaxUnity, worldPosUnity, probe.Importance, q);
+        bounds = new Scene3DReflectionProbeBounds(boxMinUnity, boxMaxUnity, worldPosUnity, probe.Importance, q, probe.BlendDistance);
         return new Scene3DReflectionProbeGpuEntry(
             WorldPositionUnity: worldPosUnity,
             BoxMinUnity: boxMinUnity,
@@ -5416,6 +5665,51 @@ public partial class MainWindow
         return false;
     }
 
+    private static int CountSceneAdditionalLights(IReadOnlyList<Scene3DLightInfo>? lights)
+    {
+        if (lights == null || lights.Count == 0)
+        {
+            return 0;
+        }
+
+        int enabledTotal = 0;
+        bool hasDirectional = false;
+        for (int i = 0; i < lights.Count; i++)
+        {
+            var l = lights[i];
+            if (l == null || !l.IsEnabled)
+            {
+                continue;
+            }
+            enabledTotal++;
+            if (l.Kind == LightType.Directional)
+            {
+                hasDirectional = true;
+            }
+        }
+
+        return hasDirectional ? Math.Max(0, enabledTotal - 1) : enabledTotal;
+    }
+
+    private static int CountEnabledReflectionProbes(IReadOnlyList<Scene3DReflectionProbeInfo>? probes)
+    {
+        if (probes == null || probes.Count == 0)
+        {
+            return 0;
+        }
+
+        int count = 0;
+        for (int i = 0; i < probes.Count; i++)
+        {
+            var p = probes[i];
+            if (p != null && p.IsEnabled && p.EffectiveTexture.IsValid)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
     internal static int SelectReflectionProbeIndex(
         System.Numerics.Vector3 worldCenterUnity,
         IReadOnlyList<Scene3DReflectionProbeBounds>? probes,
@@ -5457,6 +5751,131 @@ public partial class MainWindow
         }
 
         return bestIndex;
+    }
+
+    internal static Scene3DDualReflectionProbeSelection SelectDualReflectionProbes(
+        System.Numerics.Vector3 worldCenterUnity,
+        IReadOnlyList<Scene3DReflectionProbeBounds>? probes,
+        bool useProbeRotation = false)
+    {
+        if (probes == null || probes.Count == 0)
+        {
+            return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
+        }
+
+        int best0Index = -1;
+        int best0Importance = int.MinValue;
+        float best0Shell = -1f;
+        float best0Vol = float.PositiveInfinity;
+        float best0DistSq = float.PositiveInfinity;
+
+        int best1Index = -1;
+        int best1Importance = int.MinValue;
+        float best1Shell = -1f;
+        float best1Vol = float.PositiveInfinity;
+        float best1DistSq = float.PositiveInfinity;
+
+        for (int i = 0; i < probes.Count; i++)
+        {
+            var probe = probes[i];
+            var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
+            var point = worldCenterUnity;
+            if (useProbeRotation && probe.WorldToProbeRotationUnity.LengthSquared() > 1e-8f)
+            {
+                point = System.Numerics.Vector3.Transform(worldCenterUnity - boxCenter, probe.WorldToProbeRotationUnity) + boxCenter;
+            }
+
+            float blendDist = float.IsFinite(probe.BlendDistance) && probe.BlendDistance > 1e-4f
+                ? probe.BlendDistance
+                : 0f;
+            var pad = new System.Numerics.Vector3(blendDist);
+            var expMin = probe.BoxMinUnity - pad;
+            var expMax = probe.BoxMaxUnity + pad;
+            if (point.X < expMin.X || point.X > expMax.X
+                || point.Y < expMin.Y || point.Y > expMax.Y
+                || point.Z < expMin.Z || point.Z > expMax.Z)
+            {
+                continue;
+            }
+
+            float shellWeight;
+            if (blendDist <= 1e-4f)
+            {
+                shellWeight = 1f;
+            }
+            else
+            {
+                var dLow = point - expMin;
+                var dHigh = expMax - point;
+                float minEdge = MathF.Min(
+                    MathF.Min(dLow.X, dHigh.X),
+                    MathF.Min(MathF.Min(dLow.Y, dHigh.Y), MathF.Min(dLow.Z, dHigh.Z)));
+                shellWeight = Math.Clamp(minEdge / blendDist, 0f, 1f);
+            }
+
+            var size = probe.BoxMaxUnity - probe.BoxMinUnity;
+            float vol = MathF.Abs(size.X * size.Y * size.Z);
+            float distSq = System.Numerics.Vector3.DistanceSquared(worldCenterUnity, boxCenter);
+
+            if (IsBetterDualProbeCandidate(probe.Importance, shellWeight, vol, distSq,
+                    best0Importance, best0Shell, best0Vol, best0DistSq))
+            {
+                best1Index = best0Index;
+                best1Importance = best0Importance;
+                best1Shell = best0Shell;
+                best1Vol = best0Vol;
+                best1DistSq = best0DistSq;
+
+                best0Index = i;
+                best0Importance = probe.Importance;
+                best0Shell = shellWeight;
+                best0Vol = vol;
+                best0DistSq = distSq;
+            }
+            else if (IsBetterDualProbeCandidate(probe.Importance, shellWeight, vol, distSq,
+                best1Importance, best1Shell, best1Vol, best1DistSq))
+            {
+                best1Index = i;
+                best1Importance = probe.Importance;
+                best1Shell = shellWeight;
+                best1Vol = vol;
+                best1DistSq = distSq;
+            }
+        }
+
+        if (best0Index < 0)
+        {
+            return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
+        }
+
+        if (best1Index < 0)
+        {
+            return new Scene3DDualReflectionProbeSelection(best0Index, -1, 1f);
+        }
+
+        float blendWeight;
+        if (best0Importance > best1Importance)
+        {
+            blendWeight = Math.Clamp(best0Shell, 0f, 1f);
+        }
+        else
+        {
+            float s0 = MathF.Max(best0Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best0DistSq)) + 0.05f);
+            float s1 = MathF.Max(best1Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best1DistSq)) + 0.05f);
+            blendWeight = Math.Clamp(s0 / MathF.Max(s0 + s1, 1e-5f), 0f, 1f);
+        }
+
+        return new Scene3DDualReflectionProbeSelection(best0Index, best1Index, blendWeight);
+
+        static bool IsBetterDualProbeCandidate(
+            int importance, float shell, float vol, float distSq,
+            int otherImportance, float otherShell, float otherVol, float otherDistSq)
+        {
+            if (importance != otherImportance) return importance > otherImportance;
+            if (MathF.Abs(shell - otherShell) > 1e-4f) return shell > otherShell;
+            if (MathF.Abs(vol - otherVol) > 1e-3f) return vol < otherVol;
+            return distSq < otherDistSq;
+        }
     }
 
     private static FallbackPbrMaterialData BuildFallbackPbrMaterialData(
@@ -5713,7 +6132,36 @@ public partial class MainWindow
         out Scene3DHeightFog? heightFog)
     {
         heightFog = environment?.HeightFog is { } fog && fog.Owns(item) ? fog : null;
-        return heightFog != null && !enableFog;
+        if (heightFog != null)
+        {
+            return !enableFog;
+        }
+
+        // Full-scene Atmospheric Height Fog spheres rely on runtime AHF_* shader globals.
+        // When the scene environment did not populate HeightFog / AHF_FogIntensity (e.g. URP/stripped scenes),
+        // drawing the inverted sphere with zeroed uniforms covers the viewport in solid black.
+        if (IsUnpopulatedAtmosphericHeightFogItem(environment, item))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsUnpopulatedAtmosphericHeightFogItem(Scene3DEnvironmentInfo? environment, Scene3DRenderItem item)
+    {
+        if (item == null || string.IsNullOrEmpty(item.ShaderName))
+        {
+            return false;
+        }
+
+        if (!item.ShaderName.Contains("Height Fog Global", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return environment?.ShaderVectors == null
+            || !environment.ShaderVectors.ContainsKey("AHF_FogIntensity");
     }
 
     internal static string FormatScene3DShaderStatusText(

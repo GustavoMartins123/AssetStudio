@@ -286,6 +286,7 @@ namespace AssetStudio
             public readonly bool AllowExternalCascadeGuard;
             public readonly bool SerializedFilesOnly;
             public readonly bool SkipDecompressionCache;
+            public readonly bool LazyBlockDecompression;
             public readonly AssetReaderLimits Limits;
             public readonly CancellationToken CancellationToken;
             public readonly long SessionGeneration;
@@ -391,6 +392,7 @@ namespace AssetStudio
                 bool allowExternalCascadeGuard = false,
                 bool serializedFilesOnly = false,
                 bool skipDecompressionCache = false,
+                bool lazyBlockDecompression = false,
                 AssetReaderLimits? limits = null,
                 CancellationToken cancellationToken = default,
                 long sessionGeneration = 0,
@@ -404,6 +406,7 @@ namespace AssetStudio
                 AllowExternalCascadeGuard = allowExternalCascadeGuard;
                 SerializedFilesOnly = serializedFilesOnly;
                 SkipDecompressionCache = skipDecompressionCache;
+                LazyBlockDecompression = lazyBlockDecompression;
                 Limits = limits ?? AssetReaderLimits.Default;
                 CancellationToken = cancellationToken;
                 SessionGeneration = sessionGeneration;
@@ -697,6 +700,14 @@ namespace AssetStudio
             return false;
         }
 
+        public SerializedFile[] SnapshotAssetsFiles()
+        {
+            lock (loadLock)
+            {
+                return assetsFileList.ToArray();
+            }
+        }
+
         public bool TryFindSerializedFile(string? serializedFileName, string? originalPath, out SerializedFile result)
         {
             lock (loadLock)
@@ -899,14 +910,25 @@ namespace AssetStudio
 
         public void LoadFilesForPreview(params string?[] files)
         {
-            LoadFilesAsync(true, files, CancellationToken.None).GetAwaiter().GetResult();
+            LoadFilesAsync(true, files, CancellationToken.None, includeCatalogDependenciesWhenLazy: false, lazyBlockDecompression: false).GetAwaiter().GetResult();
+        }
+
+        public void LoadFilesForPreview(string? file, bool lazyBlockDecompression)
+        {
+            LoadFilesAsync(true, new[] { file }, CancellationToken.None, includeCatalogDependenciesWhenLazy: false, lazyBlockDecompression: lazyBlockDecompression).GetAwaiter().GetResult();
+        }
+
+        public void LoadFilesForPreview(string?[] files, bool lazyBlockDecompression)
+        {
+            LoadFilesAsync(true, files, CancellationToken.None, includeCatalogDependenciesWhenLazy: false, lazyBlockDecompression: lazyBlockDecompression).GetAwaiter().GetResult();
         }
 
         private async System.Threading.Tasks.Task LoadFilesAsync(
             bool highPriority,
             string?[] files,
             CancellationToken cancellationToken = default,
-            bool includeCatalogDependenciesWhenLazy = false)
+            bool includeCatalogDependenciesWhenLazy = false,
+            bool lazyBlockDecompression = false)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -972,7 +994,8 @@ namespace AssetStudio
                 allowExternalCascadeGuard: !LazyLoading,
                 explicitInput: toReadFile.Length == 1 ? toReadFile[0] : null,
                 cancellationToken: cancellationToken,
-                startGeneration: startGeneration);
+                startGeneration: startGeneration,
+                lazyBlockDecompression: lazyBlockDecompression);
         }
 
         public void LoadFolder(string path)
@@ -1141,7 +1164,8 @@ namespace AssetStudio
             bool skipDecompressionCache = false,
             string? explicitInput = null,
             CancellationToken cancellationToken = default,
-            long? startGeneration = null)
+            long? startGeneration = null,
+            bool lazyBlockDecompression = false)
         {
             long generation = startGeneration ?? SessionGeneration;
             LastSkippedExternalDependencyCount = 0;
@@ -1152,6 +1176,7 @@ namespace AssetStudio
                 allowExternalCascadeGuard: allowExternalCascadeGuard,
                 serializedFilesOnly: serializedFilesOnly,
                 skipDecompressionCache: skipDecompressionCache,
+                lazyBlockDecompression: lazyBlockDecompression,
                 limits: ReaderLimits,
                 cancellationToken: cancellationToken,
                 sessionGeneration: generation,
@@ -1691,7 +1716,12 @@ namespace AssetStudio
             }
             LoadFile(reader, context, containerDepth: 0);
             ResolveExternalTypeTrees(context.LoadedAssetsFiles, context);
-            if (assetsFileList.Count == 0)
+            int loadedCount;
+            lock (loadLock)
+            {
+                loadedCount = assetsFileList.Count;
+            }
+            if (loadedCount == 0)
                 throw new InvalidDataException("The input contains no serialized asset files.");
         }
 
@@ -2284,11 +2314,11 @@ namespace AssetStudio
                 {
                     bundleFile = new BundleFile(
                         reader,
-                        decompressionCache: skipDecompressionCache ? null : DecompressionCache,
+                        decompressionCache: (skipDecompressionCache || context.LazyBlockDecompression) ? null : DecompressionCache,
                         allowParallelDecompression: true,
                         lowMemoryThresholdOverride: null,
                         serializedFilesOnly: serializedFilesOnly,
-                        lazyBlockDecompression: false,
+                        lazyBlockDecompression: context.LazyBlockDecompression,
                         limits: bundleLimits,
                         memoryBudget: MemoryBudget,
                         readLargeBundlesInPlace: true);
@@ -4585,6 +4615,65 @@ namespace AssetStudio
             }
         }
 
+        public static Type GetObjectRuntimeType(ClassIDType classId) => classId switch
+        {
+            ClassIDType.Animation => typeof(Animation),
+            ClassIDType.AnimationClip => typeof(AnimationClip),
+            ClassIDType.Animator => typeof(Animator),
+            ClassIDType.AnimatorController => typeof(AnimatorController),
+            ClassIDType.AnimatorOverrideController => typeof(AnimatorOverrideController),
+            ClassIDType.AssetBundle => typeof(AssetBundle),
+            ClassIDType.AudioClip => typeof(AudioClip),
+            ClassIDType.Avatar => typeof(Avatar),
+            ClassIDType.BuildSettings => typeof(BuildSettings),
+            ClassIDType.Camera => typeof(Camera),
+            ClassIDType.Font => typeof(Font),
+            ClassIDType.GameObject => typeof(GameObject),
+            ClassIDType.Light => typeof(Light),
+            ClassIDType.LightmapSettings => typeof(LightmapSettings),
+            ClassIDType.LightProbes => typeof(LightProbes),
+            ClassIDType.LODGroup => typeof(LODGroup),
+            ClassIDType.Material => typeof(Material),
+            ClassIDType.Mesh => typeof(Mesh),
+            ClassIDType.MeshFilter => typeof(MeshFilter),
+            ClassIDType.MeshRenderer => typeof(MeshRenderer),
+            ClassIDType.MonoBehaviour => typeof(MonoBehaviour),
+            ClassIDType.MonoScript => typeof(MonoScript),
+            ClassIDType.MovieTexture => typeof(MovieTexture),
+            ClassIDType.PlayerSettings => typeof(PlayerSettings),
+            ClassIDType.RectTransform => typeof(RectTransform),
+            ClassIDType.ReflectionProbe => typeof(ReflectionProbe),
+            ClassIDType.RenderSettings => typeof(RenderSettings),
+            ClassIDType.Shader => typeof(Shader),
+            ClassIDType.SkinnedMeshRenderer => typeof(SkinnedMeshRenderer),
+            ClassIDType.SpriteRenderer => typeof(SpriteRenderer),
+            ClassIDType.Sprite => typeof(Sprite),
+            ClassIDType.SpriteAtlas => typeof(SpriteAtlas),
+            ClassIDType.Terrain => typeof(Terrain),
+            ClassIDType.TerrainData => typeof(TerrainData),
+            ClassIDType.TerrainLayer => typeof(TerrainLayer),
+            ClassIDType.TextAsset => typeof(TextAsset),
+            ClassIDType.Texture2D => typeof(Texture2D),
+            ClassIDType.Texture2DArray => typeof(Texture2DArray),
+            ClassIDType.Texture3D => typeof(Texture3D),
+            ClassIDType.Cubemap => typeof(Cubemap),
+            ClassIDType.Transform => typeof(Transform),
+            ClassIDType.VideoClip => typeof(VideoClip),
+            ClassIDType.VideoPlayer => typeof(VideoPlayer),
+            ClassIDType.ResourceManager => typeof(ResourceManager),
+            _ => typeof(Object)
+        };
+
+        public static bool IsClassIdCompatibleWith<TObject>(ClassIDType classId) where TObject : Object
+        {
+            if (typeof(TObject) == typeof(Object))
+            {
+                return true;
+            }
+
+            return typeof(TObject).IsAssignableFrom(GetObjectRuntimeType(classId));
+        }
+
         private static bool IsKnownResourceFileName(string? name)
         {
             return !string.IsNullOrEmpty(name)
@@ -4642,7 +4731,23 @@ namespace AssetStudio
                 try
                 {
                     var assetsFile = handle.SourceFile;
-                    if (assetsFile?.reader == null)
+                    if (assetsFile == null)
+                    {
+                        return null;
+                    }
+
+                    // Check already-materialized objects BEFORE cloning FileReader / opening OS streams.
+                    if (assetsFile.TryGetObject(handle.PathID, out var alreadyInFile) && alreadyInFile != null)
+                    {
+                        handle.RealObject = alreadyInFile;
+                        if (LazyLoading)
+                        {
+                            LruCache.RecordAccess(handle);
+                        }
+                        return alreadyInFile;
+                    }
+
+                    if (assetsFile.reader == null)
                     {
                         return null;
                     }

@@ -43,6 +43,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 {
     internal const int DefaultMaxOpenBundles = 10;
     internal const long DefaultMaxOpenBundleBytes = 128L * 1024 * 1024;
+    internal const int StandaloneFileStreamAssetsLruFloor = 3;
     private const int MaxVariantParentDepth = 8;
     private const int MaxShaderDependencyDepth = 4;
     private const int MaxLoggedWarningsPerSession = 12;
@@ -110,6 +111,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         public List<BinaryReader> ResourceReaders { get; } = new(2);
         public List<ResourceRegistration> ResourceRegistrations { get; } = new(2);
         public bool UsesWrapperManagerResources { get; set; }
+        public bool IsStandaloneFileStreamAssets { get; set; }
         public long EstimatedMemoryBytes { get; set; }
         public LinkedListNode<CachedBundleEntry>? LruNode { get; set; }
 
@@ -120,8 +122,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 var sf = SerializedFiles[i];
                 try
                 {
-                    sf.Objects?.Clear();
-                    sf.ObjectsDic?.Clear();
+                    sf.ClearMaterializedObjects();
                     sf.reader?.Close();
                 }
                 catch
@@ -174,6 +175,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private AssetsManager? _activeManager;
     private int _openBundleCount;
     private long _openBundleEstimatedBytes;
+    private long _openByteCapUsedBytes;
     private int _totalBundleOpenCount;
     private int _totalEvictedBundleCount;
     private int _emittedWarningCount;
@@ -221,6 +223,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
     internal int OpenBundleCount => Volatile.Read(ref _openBundleCount);
     internal long OpenBundleEstimatedBytes => Volatile.Read(ref _openBundleEstimatedBytes);
+    internal long OpenByteCapUsedBytes => Volatile.Read(ref _openByteCapUsedBytes);
     internal long MaxOpenBundleBytes => _maxOpenBundleBytes;
     internal int TotalBundleOpenCount => Volatile.Read(ref _totalBundleOpenCount);
     internal int TotalEvictedBundleCount => Volatile.Read(ref _totalEvictedBundleCount);
@@ -243,7 +246,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         }
         return _maxOpenBundleBytes > 0
             && openCount > 1
-            && Volatile.Read(ref _openBundleEstimatedBytes) > _maxOpenBundleBytes;
+            && Volatile.Read(ref _openByteCapUsedBytes) > _maxOpenBundleBytes;
     }
 
     internal static bool ShouldCacheObjectInEphemeralFile(ClassIDType type) => type is not (
@@ -515,6 +518,116 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 return null;
             }
             return PrepareSkyboxMaterialInEphemeralManager(ephemeralMaterial, effectiveCache, cancellationToken, options);
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && NeedsLruTrim())
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// On-demand URP <c>DecalProjector</c> material preparation (<c>DBufferProjector</c> + optional
+    /// <c>DecalProjectorForwardEmissive</c>, or <c>DecalScreenSpaceProjector</c>), supporting Material Variant chains and cross-bundle textures.
+    /// </summary>
+    public ShaderPreviewScene? TryPrepareUrpDecalProjectorMaterial(
+        Scene3DEnvironmentInfo environment,
+        Scene3DHdrpDecalProjectorInfo projector,
+        CancellationToken cancellationToken,
+        ShaderPreviewSceneCache? cache = null)
+    {
+        ArgumentNullException.ThrowIfNull(environment);
+        ArgumentNullException.ThrowIfNull(projector);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (_disposed || projector.MaterialPathId == 0)
+        {
+            return null;
+        }
+
+        string rawFileName = string.IsNullOrEmpty(projector.MaterialSourceFileName)
+            ? projector.SourceFileName
+            : projector.MaterialSourceFileName;
+        var materialRef = new Scene3DAssetRef(rawFileName, projector.MaterialPathId);
+        if (!materialRef.IsValid)
+        {
+            return null;
+        }
+
+        var options = Scene3DShaderPrepareOptions.ForEnvironment(null, environment);
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        _evictionLock.EnterReadLock();
+        try
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            string effectiveFileName = rawFileName;
+            string? indexedOriginalPath = projector.MaterialOriginalPath;
+            if (TryGetAssetSource(materialRef, ClassIDType.Material, out var resolvedFile, out var resolvedPath))
+            {
+                effectiveFileName = resolvedFile;
+                indexedOriginalPath ??= resolvedPath;
+            }
+            if (string.IsNullOrWhiteSpace(effectiveFileName))
+            {
+                return null;
+            }
+
+            var mainMaterial = TryGetObjectReadOnly<Material>(
+                _mainAssetsManager, effectiveFileName, projector.MaterialPathId, ClassIDType.Material, indexedOriginalPath);
+            if (mainMaterial != null
+                && (mainMaterial.m_Parent == null || mainMaterial.m_Parent.IsNull)
+                && mainMaterial.m_Shader != null
+                && !mainMaterial.m_Shader.IsNull
+                && mainMaterial.assetsFile != null
+                && TryResolveShaderInMainReadOnly(mainMaterial, out var mainShader)
+                && mainShader != null
+                && AreAllExternalAssetsResolvableInMain(_mainAssetsManager, mainMaterial, mainShader))
+            {
+                return PrepareUrpDecalProjectorCore(
+                    mainShader,
+                    mainMaterial,
+                    loadExternalSources: static (_, _) => { },
+                    resolveAsset: ResolveHandleReadOnlyFromMain,
+                    effectiveCache,
+                    cancellationToken,
+                    options);
+            }
+
+            var ephemeralMaterial = TryLoadObjectEphemerally<Material>(
+                effectiveFileName,
+                projector.MaterialPathId,
+                ClassIDType.Material,
+                cancellationToken,
+                preferredDiskPath: indexedOriginalPath);
+            if (ephemeralMaterial != null)
+            {
+                return PrepareUrpDecalProjectorInEphemeralManager(ephemeralMaterial, effectiveCache, cancellationToken, options);
+            }
+
+            if (mainMaterial != null && TryResolveShaderInMainReadOnly(mainMaterial, out var fallbackShader) && fallbackShader != null)
+            {
+                return PrepareUrpDecalProjectorCore(
+                    fallbackShader,
+                    mainMaterial,
+                    loadExternalSources: static (_, _) => { },
+                    resolveAsset: ResolveHandleReadOnlyFromMain,
+                    effectiveCache,
+                    cancellationToken,
+                    options);
+            }
+
+            LogWarningOnce(
+                $"{effectiveFileName}#{projector.MaterialPathId}",
+                "urp-decal-projector-unavailable",
+                $"Real shader view: could not load URP DecalProjector material '{projector.MaterialName}' (#{projector.MaterialPathId}) from '{effectiveFileName}'.");
+            return null;
         }
         finally
         {
@@ -2686,6 +2799,90 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             options);
     }
 
+    private ShaderPreviewScene? PrepareUrpDecalProjectorInEphemeralManager(
+        Material material,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (material.assetsFile == null)
+        {
+            return null;
+        }
+
+        SerializedFile shaderOwnerFile = material.assetsFile;
+        Dictionary<UnityTexEnv, SerializedFile>? texEnvOwners = null;
+        if (material.m_Parent != null && !material.m_Parent.IsNull)
+        {
+            MergeMaterialVariantInheritanceEphemeral(material, ref shaderOwnerFile, out texEnvOwners, cancellationToken);
+        }
+
+        if (material.m_Shader == null || material.m_Shader.IsNull)
+        {
+            return null;
+        }
+
+        var shader = ResolvePPtrEphemerally<Shader>(
+            shaderOwnerFile,
+            material.m_Shader,
+            ClassIDType.Shader,
+            cacheInFile: false,
+            cancellationToken);
+        if (shader == null)
+        {
+            return null;
+        }
+
+        PreloadReferencedExternalsInEphemeral(material, shader, texEnvOwners, cancellationToken);
+        material.m_Shader.ResetCache();
+
+        return PrepareUrpDecalProjectorCore(
+            shader,
+            material,
+            loadExternalSources: static (_, _) => { },
+            resolveAsset: ResolveHandleEphemerally,
+            cache,
+            cancellationToken,
+            options);
+    }
+
+    private ShaderPreviewScene? PrepareUrpDecalProjectorCore(
+        Shader shader,
+        Material material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        ShaderPreviewSceneCache cache,
+        CancellationToken cancellationToken,
+        Scene3DShaderPrepareOptions? options)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!ShaderPreviewService.UsesShaderPreview(shader.version))
+        {
+            return null;
+        }
+
+        try
+        {
+            return ShaderPreviewService.PrepareUrpDecalProjectorForScene3D(
+                shader,
+                material,
+                loadExternalSources,
+                resolveAsset,
+                cancellationToken,
+                cache: cache,
+                sceneOptions: options);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            LogWarningOnce(
+                BuildMaterialWarningKey(material),
+                "urp-decal-projector-unsupported",
+                $"Real shader view: URP DecalProjector material '{material.m_Name}' could not be prepared: {ex.Message}");
+            return null;
+        }
+    }
+
     private ShaderPreviewScene? PrepareHdrpDecalProjectorCore(
         Shader shader,
         Material material,
@@ -3133,7 +3330,8 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         {
             if (target.ObjectInfoDic.ContainsKey(reference.m_PathID)
                 || reference.m_FileID == 0
-                || sourceFile.GetStandaloneExternalPath(sourceFile.m_Externals[reference.m_FileID - 1]) != null)
+                || (reference.m_FileID > 0 && sourceFile.m_Externals != null && reference.m_FileID <= sourceFile.m_Externals.Count
+                    && sourceFile.GetStandaloneExternalPath(sourceFile.m_Externals[reference.m_FileID - 1]) != null))
             {
                 return target;
             }
@@ -3184,7 +3382,14 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 if (!targetFile.TryGetObject(texPtr.m_PathID, out _)
                     && mainManager.ProjectIndex.GetHandle(targetFile, texPtr.m_PathID) == null)
                 {
-                    return false;
+                    bool isRuntimeRenderTexture = targetFile.ObjectInfoDic != null
+                        && targetFile.ObjectInfoDic.TryGetValue(texPtr.m_PathID, out var texInfo)
+                        && texInfo != null
+                        && (ClassIDType)texInfo.classID is ClassIDType.RenderTexture or ClassIDType.CustomRenderTexture;
+                    if (!isRuntimeRenderTexture)
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -3601,7 +3806,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         if (reference.TryGetAssetsFile(out var target) && target != null)
         {
             var resolved = MaterializeFromEphemeralFile<T>(target, reference.m_PathID, cacheInFile);
-            if (resolved != null || reference.m_FileID == 0 || sourceFile.GetStandaloneExternalPath(sourceFile.m_Externals[reference.m_FileID - 1]) != null)
+            if (resolved != null
+                || reference.m_FileID == 0
+                || (reference.m_FileID > 0 && sourceFile.m_Externals != null && reference.m_FileID <= sourceFile.m_Externals.Count
+                    && sourceFile.GetStandaloneExternalPath(sourceFile.m_Externals[reference.m_FileID - 1]) != null))
             {
                 return resolved;
             }
@@ -4066,17 +4274,21 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             }
 
             // Before indexing completes, accept only a file with the requested identity.
+            SerializedFile[] mainFiles;
             lock (_mainAssetsManager.loadLock)
             {
-                foreach (var file in _mainAssetsManager.assetsFileList)
+                mainFiles = _mainAssetsManager.assetsFileList.ToArray();
+            }
+            for (int f = 0; f < mainFiles.Length; f++)
+            {
+                var file = mainFiles[f];
+                if (file != null
+                    && string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase)
+                    && AssetHandle.BuildUniqueID(file, pathId) == assetId)
                 {
-                    if (string.Equals(file.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase)
-                        && AssetHandle.BuildUniqueID(file, pathId) == assetId)
-                    {
-                        originSerializedFileName = file.fileName;
-                        originDiskPath = string.IsNullOrEmpty(file.originalPath) ? file.fullName : file.originalPath;
-                        return true;
-                    }
+                    originSerializedFileName = file.fileName;
+                    originDiskPath = string.IsNullOrEmpty(file.originalPath) ? file.fullName : file.originalPath;
+                    return true;
                 }
             }
             var diskPath = ResolveDiskPathForSerializedFileName(serializedFileName);
@@ -4400,10 +4612,12 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 case FileType.AssetsFile:
                     try
                     {
+                        bool isFileStreamBacked = reader.BaseStream is FileStream;
                         var sf = new SerializedFile(reader, activeManager);
                         sf.originalPath = fullPath;
                         ApplyVersionAndTypeTrees(sf, bundleUnityRevision: null);
                         entry.SerializedFiles.Add(sf);
+                        entry.IsStandaloneFileStreamAssets = isFileStreamBacked && entry.Streams.Count == 0;
                     }
                     catch
                     {
@@ -4440,27 +4654,30 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         entry.UsesWrapperManagerResources = true;
         lock (_bundleTableLock)
         {
-            int before;
+            HashSet<SerializedFile> beforeFiles;
             lock (activeManager.loadLock)
             {
-                before = activeManager.assetsFileList.Count;
+                beforeFiles = new HashSet<SerializedFile>(activeManager.assetsFileList, ReferenceEqualityComparer.Instance);
             }
 
             activeManager.LoadFilesForPreview(fullPath);
 
+            SerializedFile[] afterFiles;
             lock (activeManager.loadLock)
             {
-                for (int i = before; i < activeManager.assetsFileList.Count; i++)
-                {
-                    var sf = activeManager.assetsFileList[i];
-                    if (sf == null)
-                    {
-                        continue;
-                    }
+                afterFiles = activeManager.assetsFileList.ToArray();
+            }
 
-                    ApplyVersionAndTypeTrees(sf, bundleUnityRevision: null);
-                    entry.SerializedFiles.Add(sf);
+            for (int i = 0; i < afterFiles.Length; i++)
+            {
+                var sf = afterFiles[i];
+                if (sf == null || beforeFiles.Contains(sf))
+                {
+                    continue;
                 }
+
+                ApplyVersionAndTypeTrees(sf, bundleUnityRevision: null);
+                entry.SerializedFiles.Add(sf);
             }
         }
     }
@@ -4594,7 +4811,53 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         _bundlesByDiskPath[entry.FullDiskPath] = entry;
         Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
         Interlocked.Add(ref _openBundleEstimatedBytes, entry.EstimatedMemoryBytes);
+        Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
         Interlocked.Increment(ref _totalBundleOpenCount);
+    }
+
+    private long ComputeByteCapUsedLocked()
+    {
+        // Exempt up to StandaloneFileStreamAssetsLruFloor (3) MRU FileStream-backed standalone .assets
+        // headers (zero MemoryStream payload) from byte-cap eviction so huge standalone resources.assets
+        // files do not thrash-evict every 2 file opens.
+        int exemptedStandalone = 0;
+        long total = 0;
+        for (var node = _lruList.First; node != null; node = node.Next)
+        {
+            var entry = node.Value;
+            if (entry.IsStandaloneFileStreamAssets && exemptedStandalone < StandaloneFileStreamAssetsLruFloor)
+            {
+                exemptedStandalone++;
+                continue;
+            }
+            total += entry.EstimatedMemoryBytes;
+        }
+        return total;
+    }
+
+    private LinkedListNode<CachedBundleEntry>? FindOldestByteEvictableNodeLocked()
+    {
+        HashSet<CachedBundleEntry>? exempt = null;
+        int exemptedStandalone = 0;
+        for (var node = _lruList.First; node != null && exemptedStandalone < StandaloneFileStreamAssetsLruFloor; node = node.Next)
+        {
+            if (node.Value.IsStandaloneFileStreamAssets)
+            {
+                exempt ??= new HashSet<CachedBundleEntry>(ReferenceEqualityComparer.Instance);
+                exempt.Add(node.Value);
+                exemptedStandalone++;
+            }
+        }
+
+        for (var node = _lruList.Last; node != null; node = node.Previous)
+        {
+            if (exempt == null || !exempt.Contains(node.Value))
+            {
+                return node;
+            }
+        }
+
+        return null;
     }
 
     private static long EstimateBundleEntryMemoryBytes(CachedBundleEntry entry)
@@ -4685,6 +4948,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         {
             _lruList.Remove(entry.LruNode);
             _lruList.AddFirst(entry.LruNode);
+            Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
         }
     }
 
@@ -4705,101 +4969,128 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
         try
         {
-            bool exceedsCount = _bundlesByDiskPath.Count > _maxOpenBundles;
-            bool exceedsBytes = _maxOpenBundleBytes > 0
-                && _bundlesByDiskPath.Count > 1
-                && Volatile.Read(ref _openBundleEstimatedBytes) > _maxOpenBundleBytes;
-            if (_disposed || (!exceedsCount && !exceedsBytes))
+            lock (_bundleTableLock)
             {
-                return;
-            }
-
-            bool evictedAny = false;
-            while (_lruList.Last != null
-                && (_bundlesByDiskPath.Count > _maxOpenBundles
-                    || (_maxOpenBundleBytes > 0
-                        && _bundlesByDiskPath.Count > 1
-                        && Volatile.Read(ref _openBundleEstimatedBytes) > _maxOpenBundleBytes)))
-            {
-                var victim = _lruList.Last.Value;
-                _lruList.RemoveLast();
-                _bundlesByDiskPath.Remove(victim.FullDiskPath);
-                UnregisterFileNameMappingsLocked(victim);
-                Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
-                victim.Dispose();
-                Interlocked.Increment(ref _totalEvictedBundleCount);
-                evictedAny = true;
-            }
-
-            if (!evictedAny)
-            {
-                return;
-            }
-
-            // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
-            // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
-            var wrapperEntries = new List<CachedBundleEntry>();
-            for (var node = _lruList.First; node != null; node = node.Next)
-            {
-                if (node.Value.UsesWrapperManagerResources)
+                long byteCapUsed = ComputeByteCapUsedLocked();
+                Volatile.Write(ref _openByteCapUsedBytes, byteCapUsed);
+                bool exceedsCount = _bundlesByDiskPath.Count > _maxOpenBundles;
+                bool exceedsBytes = _maxOpenBundleBytes > 0
+                    && _bundlesByDiskPath.Count > 1
+                    && byteCapUsed > _maxOpenBundleBytes;
+                if (_disposed || (!exceedsCount && !exceedsBytes))
                 {
-                    wrapperEntries.Add(node.Value);
-                }
-            }
-
-            for (int i = 0; i < wrapperEntries.Count; i++)
-            {
-                var wrapper = wrapperEntries[i];
-                if (wrapper.LruNode != null)
-                {
-                    _lruList.Remove(wrapper.LruNode);
-                }
-                _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
-                UnregisterFileNameMappingsLocked(wrapper);
-                Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
-                wrapper.Dispose();
-                Interlocked.Increment(ref _totalEvictedBundleCount);
-            }
-
-            var oldManager = _activeManager;
-            var freshManager = CreateEphemeralAssetsManager();
-
-            long recalculatedBytes = 0;
-            for (var node = _lruList.First; node != null; node = node.Next)
-            {
-                var kept = node.Value;
-                recalculatedBytes += kept.EstimatedMemoryBytes;
-                for (int i = 0; i < kept.SerializedFiles.Count; i++)
-                {
-                    var sf = kept.SerializedFiles[i];
-                    sf.Objects?.Clear();
-                    sf.ObjectsDic?.Clear();
-                    sf.assetsManager = freshManager;
-                    freshManager.assetsFileList.Add(sf);
-                    IndexRelevantObjectsForShaderResolution(freshManager, sf);
+                    return;
                 }
 
-                for (int i = 0; i < kept.ResourceRegistrations.Count; i++)
+                bool evictedAny = false;
+                while (_lruList.Last != null && _bundlesByDiskPath.Count > _maxOpenBundles)
                 {
-                    var reg = kept.ResourceRegistrations[i];
-                    freshManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
+                    var victim = _lruList.Last.Value;
+                    _lruList.RemoveLast();
+                    _bundlesByDiskPath.Remove(victim.FullDiskPath);
+                    UnregisterFileNameMappingsLocked(victim);
+                    Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
+                    victim.Dispose();
+                    Interlocked.Increment(ref _totalEvictedBundleCount);
+                    evictedAny = true;
                 }
-            }
 
-            _activeManager = freshManager;
-            Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
-            Volatile.Write(ref _openBundleEstimatedBytes, recalculatedBytes);
-
-            if (oldManager != null)
-            {
-                // Detach metadata without calling oldManager.Dispose() so process-global
-                // decryption/source-hash caches stay intact and live kept readers stay open.
-                oldManager.assetsFileList.Clear();
-                oldManager.ProjectIndex.Clear();
-                oldManager.LruCache.Clear();
-                while (oldManager.bundleStreams.TryTake(out var wrapperStream))
+                while (_maxOpenBundleBytes > 0
+                    && _bundlesByDiskPath.Count > 1
+                    && ComputeByteCapUsedLocked() > _maxOpenBundleBytes)
                 {
-                    try { wrapperStream.Dispose(); } catch { }
+                    var victimNode = FindOldestByteEvictableNodeLocked();
+                    if (victimNode == null)
+                    {
+                        break;
+                    }
+                    var victim = victimNode.Value;
+                    _lruList.Remove(victimNode);
+                    _bundlesByDiskPath.Remove(victim.FullDiskPath);
+                    UnregisterFileNameMappingsLocked(victim);
+                    Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
+                    victim.Dispose();
+                    Interlocked.Increment(ref _totalEvictedBundleCount);
+                    evictedAny = true;
+                }
+
+                if (!evictedAny)
+                {
+                    Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
+                    return;
+                }
+
+                // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
+                // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
+                var wrapperEntries = new List<CachedBundleEntry>();
+                for (var node = _lruList.First; node != null; node = node.Next)
+                {
+                    if (node.Value.UsesWrapperManagerResources)
+                    {
+                        wrapperEntries.Add(node.Value);
+                    }
+                }
+
+                for (int i = 0; i < wrapperEntries.Count; i++)
+                {
+                    var wrapper = wrapperEntries[i];
+                    if (wrapper.LruNode != null)
+                    {
+                        _lruList.Remove(wrapper.LruNode);
+                    }
+                    _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
+                    UnregisterFileNameMappingsLocked(wrapper);
+                    Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
+                    wrapper.Dispose();
+                    Interlocked.Increment(ref _totalEvictedBundleCount);
+                }
+
+                var oldManager = _activeManager;
+                var freshManager = CreateEphemeralAssetsManager();
+
+                long recalculatedBytes = 0;
+                lock (freshManager.loadLock)
+                {
+                    for (var node = _lruList.First; node != null; node = node.Next)
+                    {
+                        var kept = node.Value;
+                        recalculatedBytes += kept.EstimatedMemoryBytes;
+                        for (int i = 0; i < kept.SerializedFiles.Count; i++)
+                        {
+                            var sf = kept.SerializedFiles[i];
+                            sf.ClearMaterializedObjects();
+                            sf.assetsManager = freshManager;
+                            freshManager.assetsFileList.Add(sf);
+                            IndexRelevantObjectsForShaderResolution(freshManager, sf);
+                        }
+
+                        for (int i = 0; i < kept.ResourceRegistrations.Count; i++)
+                        {
+                            var reg = kept.ResourceRegistrations[i];
+                            freshManager.RegisterResourceFileReader(reg.Reader, reg.Keys);
+                        }
+                    }
+                }
+
+                _activeManager = freshManager;
+                Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
+                Volatile.Write(ref _openBundleEstimatedBytes, recalculatedBytes);
+                Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
+
+                if (oldManager != null)
+                {
+                    // Detach metadata without calling oldManager.Dispose() so process-global
+                    // decryption/source-hash caches stay intact and live kept readers stay open.
+                    lock (oldManager.loadLock)
+                    {
+                        oldManager.assetsFileList.Clear();
+                    }
+                    oldManager.ProjectIndex.Clear();
+                    oldManager.LruCache.Clear();
+                    while (oldManager.bundleStreams.TryTake(out var wrapperStream))
+                    {
+                        try { wrapperStream.Dispose(); } catch { }
+                    }
                 }
             }
         }
@@ -4838,7 +5129,8 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
     private static void IndexRelevantObjectsForShaderResolution(AssetsManager ephemeral, SerializedFile sf)
     {
-        if (sf.m_Objects == null || sf.m_Objects.Count == 0)
+        var objects = sf.m_Objects;
+        if (objects == null || objects.Count == 0)
         {
             return;
         }
@@ -4849,9 +5141,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             ? sf.originalPath
             : (sf.fullName ?? string.Empty);
 
-        for (int i = 0; i < sf.m_Objects.Count; i++)
+        var snapshot = objects.ToArray();
+        for (int i = 0; i < snapshot.Length; i++)
         {
-            var info = sf.m_Objects[i];
+            var info = snapshot[i];
             if (info == null || !IsShaderResolutionAssetClass(info.classID))
             {
                 continue;
@@ -4921,50 +5214,52 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         SerializedFile? matchedByName = null;
         string? matchedOriginalPath = null;
 
+        SerializedFile[] list;
         lock (manager.loadLock)
         {
-            var list = manager.assetsFileList;
-            for (int i = 0; i < list.Count; i++)
+            list = manager.assetsFileList.ToArray();
+        }
+
+        for (int i = 0; i < list.Length; i++)
+        {
+            var candidate = list[i];
+            if (candidate == null || (!string.IsNullOrEmpty(originalPath)
+                && !string.Equals(string.IsNullOrEmpty(candidate.originalPath) ? candidate.fullName : candidate.originalPath,
+                    originalPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
             {
-                var candidate = list[i];
-                if (candidate == null || (!string.IsNullOrEmpty(originalPath)
-                    && !string.Equals(string.IsNullOrEmpty(candidate.originalPath) ? candidate.fullName : candidate.originalPath,
-                        originalPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                continue;
+            }
+
+            if (string.Equals(candidate.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+            {
+                if (pathId == 0 || MatchesObjectInfo(candidate, pathId, expectedClassId))
+                {
+                    return candidate;
+                }
+
+                matchedByName ??= candidate;
+                if (matchedOriginalPath == null && !string.IsNullOrWhiteSpace(candidate.originalPath))
+                {
+                    matchedOriginalPath = candidate.originalPath;
+                }
+            }
+        }
+
+        // Sibling serialized file fallback inside the same loaded bundle.
+        if (string.IsNullOrEmpty(originalPath) && pathId != 0 && !string.IsNullOrWhiteSpace(matchedOriginalPath))
+        {
+            for (int i = 0; i < list.Length; i++)
+            {
+                var sibling = list[i];
+                if (sibling == null || ReferenceEquals(sibling, matchedByName))
                 {
                     continue;
                 }
 
-                if (string.Equals(candidate.fileName, leaf, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(sibling.originalPath, matchedOriginalPath, StringComparison.OrdinalIgnoreCase)
+                    && MatchesObjectInfo(sibling, pathId, expectedClassId))
                 {
-                    if (pathId == 0 || MatchesObjectInfo(candidate, pathId, expectedClassId))
-                    {
-                        return candidate;
-                    }
-
-                    matchedByName ??= candidate;
-                    if (matchedOriginalPath == null && !string.IsNullOrWhiteSpace(candidate.originalPath))
-                    {
-                        matchedOriginalPath = candidate.originalPath;
-                    }
-                }
-            }
-
-            // Sibling serialized file fallback inside the same loaded bundle.
-            if (string.IsNullOrEmpty(originalPath) && pathId != 0 && !string.IsNullOrWhiteSpace(matchedOriginalPath))
-            {
-                for (int i = 0; i < list.Count; i++)
-                {
-                    var sibling = list[i];
-                    if (sibling == null || ReferenceEquals(sibling, matchedByName))
-                    {
-                        continue;
-                    }
-
-                    if (string.Equals(sibling.originalPath, matchedOriginalPath, StringComparison.OrdinalIgnoreCase)
-                        && MatchesObjectInfo(sibling, pathId, expectedClassId))
-                    {
-                        return sibling;
-                    }
+                    return sibling;
                 }
             }
         }
@@ -5223,6 +5518,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 _inFlightOpens.Clear();
                 Volatile.Write(ref _openBundleCount, 0);
                 Volatile.Write(ref _openBundleEstimatedBytes, 0);
+                Volatile.Write(ref _openByteCapUsedBytes, 0);
             }
 
             lock (_terrainDataCacheLock)
@@ -5241,7 +5537,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     // Clean up local manager resources without calling manager.Dispose(), which resets
                     // process-global decryption and source-hash caches. ClearLoadedFilesKeepIndex closes
                     // any wrapper resource readers/streams safely without touching global session caches.
-                    manager.assetsFileList.Clear();
+                    lock (manager.loadLock)
+                    {
+                        manager.assetsFileList.Clear();
+                    }
                     manager.ClearLoadedFilesKeepIndex();
                     manager.ProjectIndex.Clear();
                 }

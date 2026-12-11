@@ -652,6 +652,10 @@
                                         <Separator />
                                         <MenuItem Header="Export Selected Scene to .glb (Instanced)..."
                                                   Command="{Binding SceneHierarchy.ExportSelectedSceneGlbCommand}" />
+                                        <MenuItem Header="Export Selected Scene to Unity Project (.unity)..."
+                                                  Command="{Binding SceneHierarchy.ExportSelectedSceneUnityProjectCommand}" />
+                                        <MenuItem Header="Export Selected Scene to .unitypackage..."
+                                                  Command="{Binding SceneHierarchy.ExportSelectedSceneUnityPackageCommand}" />
                                         <MenuItem Header="Export Selected Subtree to .glb (Instanced)..."
                                                   Command="{Binding ExportSelectedSubtreeGlbCommand}" />
                                         <MenuItem Header="Export Selected as Unity Prefab (.prefab)..."
@@ -659,8 +663,6 @@
                                         <MenuItem Header="Export Selected Prefab as .unitypackage..."
                                                   Command="{Binding ExportSelectedPrefabToUnityPackageCommand}" />
                                         <Separator />
-                                        <MenuItem Header="Export Scene(s) Dialog..."
-                                                  Command="{Binding ExportSceneGlbCommand}" />
                                         <MenuItem Header="Expand Loaded Subtree"
                                                   Command="{Binding SceneHierarchy.ExpandSelectedSubtreeCommand}" />
                                         <MenuItem Header="Collapse Subtree"

@@ -44,14 +44,17 @@ public partial class MainWindow
         public IReadOnlyList<(string SerializedFileName, string OriginalPath)>? CompanionStageFiles { get; init; }
     }
 
-    private async Task ExportSceneGlbCommandHandlerAsync()
+    private Task ExportSceneGlbCommandHandlerAsync()
+        => ExportSceneGlbCommandHandlerAsync(preselectedSceneNode: null);
+
+    internal async Task ExportSceneGlbCommandHandlerAsync(GameObjectNode? preselectedSceneNode)
     {
         if (IsWindowClosingOrClosed)
         {
             return;
         }
 
-        var (candidates, bindingMap) = GatherAvailableSceneExportCandidates();
+        var (candidates, bindingMap) = GatherAvailableSceneExportCandidates(preselectedSceneNode);
         if (candidates.Count == 0)
         {
             await ViewModel.DialogService.ShowMessageAsync(
@@ -154,7 +157,8 @@ public partial class MainWindow
                     cacheSignature,
                     projectRoot,
                     includeInactiveRoots: sceneExportOptions.IncludeInactive,
-                    ctsToken);
+                    ctsToken,
+                    includeColliders: false);
 
                 if (prepared.RootGameObjects.Count == 0)
                 {
@@ -260,22 +264,25 @@ public partial class MainWindow
             required.Add(ClassIDType.SphereCollider);
             required.Add(ClassIDType.CapsuleCollider);
             required.Add(ClassIDType.MeshCollider);
+            required.Add(ClassIDType.TerrainCollider);
         }
 
         return required;
     }
 
-    internal async Task ExportSceneToUnityProjectCommandHandlerAsync()
-    {
-        await ExportSceneToUnityProjectCoreAsync(packageOnlyMode: false);
-    }
+    internal Task ExportSceneToUnityProjectCommandHandlerAsync()
+        => ExportSceneToUnityProjectCommandHandlerAsync(preselectedSceneNode: null);
 
-    internal async Task ExportSceneToUnityPackageCommandHandlerAsync()
-    {
-        await ExportSceneToUnityProjectCoreAsync(packageOnlyMode: true);
-    }
+    internal Task ExportSceneToUnityProjectCommandHandlerAsync(GameObjectNode? preselectedSceneNode)
+        => ExportSceneToUnityProjectCoreAsync(packageOnlyMode: false, preselectedSceneNode: preselectedSceneNode);
 
-    private async Task ExportSceneToUnityProjectCoreAsync(bool packageOnlyMode)
+    internal Task ExportSceneToUnityPackageCommandHandlerAsync()
+        => ExportSceneToUnityPackageCommandHandlerAsync(preselectedSceneNode: null);
+
+    internal Task ExportSceneToUnityPackageCommandHandlerAsync(GameObjectNode? preselectedSceneNode)
+        => ExportSceneToUnityProjectCoreAsync(packageOnlyMode: true, preselectedSceneNode: preselectedSceneNode);
+
+    private async Task ExportSceneToUnityProjectCoreAsync(bool packageOnlyMode, GameObjectNode? preselectedSceneNode = null)
     {
         if (IsWindowClosingOrClosed)
         {
@@ -283,7 +290,7 @@ public partial class MainWindow
         }
 
         var actionTitle = packageOnlyMode ? "Export Scene to .unitypackage" : "Export Scene to Unity Project";
-        var (candidates, bindingMap) = GatherAvailableSceneExportCandidates();
+        var (candidates, bindingMap) = GatherAvailableSceneExportCandidates(preselectedSceneNode);
         if (candidates.Count == 0)
         {
             await ViewModel.DialogService.ShowMessageAsync(
@@ -432,7 +439,8 @@ public partial class MainWindow
                     cacheSignature,
                     projectRoot,
                     includeInactiveRoots: sceneExportOptions.IncludeInactive,
-                    ctsToken);
+                    ctsToken,
+                    includeColliders: true);
 
                 if (prepared.RootGameObjects.Count == 0)
                 {
@@ -657,24 +665,20 @@ public partial class MainWindow
                         resolveStaticScriptSpawns: true,
                         includeUnityProjectExtras: true);
 
-                    depClosure = SceneGlbExportService.ResolveAndLoadSceneDependencies(
-                        assetsManager: assetsManager,
+                    depClosure = ResolveAndMaterializeSceneDependenciesDemandDriven(
                         seedFiles: new[] { prefabRoot.assetsFile },
-                        sqliteCache: _sqliteCache,
-                        cacheFolderPath: cacheFolder,
+                        companionFiles: null,
+                        requiredObjectTypes: requiredObjectTypes,
+                        includeColliders: true,
+                        includeAnimations: exportOptions.ExportAnimations,
+                        includeScriptSpawns: true,
+                        cacheFolder: cacheFolder,
                         cacheSignature: cacheSignature,
                         projectRoot: projectRoot,
-                        resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
-                        beforeLoadFile: RemovePendingFileFromProgressiveQueue,
-                        maxDepth: _lastSceneExportOptions.MaxExternalDependencyDepth,
                         maxAdditionalFiles: _lastSceneExportOptions.MaxExternalFilesToLoad,
+                        reportProgress: ReportSceneExportProgress,
+                        displayLabel: prefabName,
                         cancellationToken: ctsToken);
-
-                    ReportSceneExportProgress(16, $"Materializing prefab components ({depClosure.AllLoadedFiles.Count} file(s))...");
-                    foreach (var sf in depClosure.AllLoadedFiles)
-                    {
-                        MaterializeSceneObjectsForSerializedFile(sf, requiredObjectTypes, ctsToken);
-                    }
                 }
 
                 SceneGlbExportService.EnsureGameObjectComponentsLinked(prefabRoot);
@@ -1204,30 +1208,25 @@ public partial class MainWindow
             ? assetsManager.ProjectRoot
             : cacheFolder;
 
-        if (reportProgress != null)
-        {
-            var label = string.IsNullOrWhiteSpace(displayLabel) ? "selection" : $"'{displayLabel}'";
-            reportProgress(8, $"Resolving cross-bundle dependencies for {label}...");
-        }
+        var includeAnimations = requiredObjectTypes.Contains(ClassIDType.AnimationClip)
+            || requiredObjectTypes.Contains(ClassIDType.AnimatorController);
+        var includeScriptSpawns = requiredObjectTypes.Contains(ClassIDType.MonoBehaviour);
+        var includeColliders = requiredObjectTypes.Contains(ClassIDType.Texture2D);
 
-        var closure = SceneGlbExportService.ResolveAndLoadSceneDependencies(
-            assetsManager: assetsManager,
+        var closure = ResolveAndMaterializeSceneDependenciesDemandDriven(
             seedFiles: seedFiles,
-            sqliteCache: _sqliteCache,
-            cacheFolderPath: cacheFolder,
+            companionFiles: null,
+            requiredObjectTypes: requiredObjectTypes,
+            includeColliders: includeColliders,
+            includeAnimations: includeAnimations,
+            includeScriptSpawns: includeScriptSpawns,
+            cacheFolder: cacheFolder,
             cacheSignature: cacheSignature,
             projectRoot: projectRoot,
-            resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
-            beforeLoadFile: RemovePendingFileFromProgressiveQueue,
-            maxDepth: _lastSceneExportOptions.MaxExternalDependencyDepth,
             maxAdditionalFiles: _lastSceneExportOptions.MaxExternalFilesToLoad,
+            reportProgress: reportProgress,
+            displayLabel: displayLabel,
             cancellationToken: cancellationToken);
-
-        reportProgress?.Invoke(16, $"Materializing hierarchy & components ({closure.AllLoadedFiles.Count} file(s))...");
-        for (var i = 0; i < closure.AllLoadedFiles.Count; i++)
-        {
-            MaterializeSceneObjectsForSerializedFile(closure.AllLoadedFiles[i], requiredObjectTypes, cancellationToken);
-        }
 
         for (var i = 0; i < rootGameObjects.Count; i++)
         {
@@ -1250,7 +1249,8 @@ public partial class MainWindow
         string? cacheSignature,
         string? projectRoot,
         bool includeInactiveRoots,
-        CancellationToken ctsToken)
+        CancellationToken ctsToken,
+        bool includeColliders = false)
     {
         var rootGameObjects = new List<GameObject>();
         var seenRoots = new HashSet<GameObject>();
@@ -1331,7 +1331,14 @@ public partial class MainWindow
                     if (!assetsManager.TryFindSerializedFile(compSfName, null, out var existingComp) || existingComp?.reader == null)
                     {
                         RemovePendingFileFromProgressiveQueue(compDiskPath);
-                        assetsManager.LoadFilesForPreview(compDiskPath);
+                        if (assetsManager.LazyLoading)
+                        {
+                            assetsManager.LoadFilesForPreview(compDiskPath, lazyBlockDecompression: true);
+                        }
+                        else
+                        {
+                            assetsManager.LoadFilesForPreview(compDiskPath);
+                        }
                         if (!string.IsNullOrWhiteSpace(compSfName))
                         {
                             assetsManager.WaitForAssetsFileLoaded(compSfName, 5000);
@@ -1355,7 +1362,8 @@ public partial class MainWindow
             }
         }
 
-        // Step 2: Transitive cross-bundle dependency closure (SQLite SourceFileExternals BFS + levelN<->sharedassetsN + Addressables).
+        // Step 2: Demand-driven asset dependency chasing (loads only referenced bundles with lazy LZ4 block
+        // decompression and materializes only exact referenced Meshes/Materials/Textures/Shaders/Terrains).
         var closureSeeds = companionSerializedFilesSet.Count > 0
             ? seedSerializedFiles.Concat(companionSerializedFilesSet).Distinct().ToList()
             : seedSerializedFiles;
@@ -1363,38 +1371,25 @@ public partial class MainWindow
         SceneDependencyClosureResult? dependencyClosure = null;
         if (closureSeeds.Count > 0)
         {
-            ReportSceneExportProgress(10, $"Resolving cross-bundle dependencies for '{displaySceneName}'...");
-            dependencyClosure = SceneGlbExportService.ResolveAndLoadSceneDependencies(
-                assetsManager: assetsManager,
+            var includeAnimations = requiredObjectTypes.Contains(ClassIDType.AnimationClip)
+                || requiredObjectTypes.Contains(ClassIDType.AnimatorController);
+            var includeScriptSpawns = sceneExportOptions.ResolveStaticScriptSpawns
+                || requiredObjectTypes.Contains(ClassIDType.MonoBehaviour);
+
+            dependencyClosure = ResolveAndMaterializeSceneDependenciesDemandDriven(
                 seedFiles: closureSeeds,
-                sqliteCache: _sqliteCache,
-                cacheFolderPath: cacheFolder,
+                companionFiles: companionSerializedFilesSet,
+                requiredObjectTypes: requiredObjectTypes,
+                includeColliders: includeColliders,
+                includeAnimations: includeAnimations,
+                includeScriptSpawns: includeScriptSpawns,
+                cacheFolder: cacheFolder,
                 cacheSignature: cacheSignature,
                 projectRoot: projectRoot,
-                resolveSourcePathByFileName: ResolveSceneDependencyDiskPath,
-                beforeLoadFile: RemovePendingFileFromProgressiveQueue,
-                maxDepth: sceneExportOptions.MaxExternalDependencyDepth,
                 maxAdditionalFiles: sceneExportOptions.MaxExternalFilesToLoad,
+                reportProgress: ReportSceneExportProgress,
+                displayLabel: displaySceneName,
                 cancellationToken: ctsToken);
-
-            HashSet<ClassIDType>? companionObjectTypes = null;
-            if (companionSerializedFilesSet.Count > 0)
-            {
-                companionObjectTypes = new HashSet<ClassIDType>(requiredObjectTypes)
-                {
-                    ClassIDType.MonoBehaviour,
-                    ClassIDType.MonoScript
-                };
-            }
-
-            ReportSceneExportProgress(16, $"Materializing hierarchy & components ({dependencyClosure.AllLoadedFiles.Count} file(s))...");
-            foreach (var sf in dependencyClosure.AllLoadedFiles)
-            {
-                var typesForSf = companionObjectTypes != null && companionSerializedFilesSet.Contains(sf)
-                    ? companionObjectTypes
-                    : requiredObjectTypes;
-                MaterializeSceneObjectsForSerializedFile(sf, typesForSf, ctsToken);
-            }
         }
 
         // Step 3: Collect roots for any lazily loaded scene files not already coming from hydrated SceneTreeNodes.
@@ -1655,26 +1650,105 @@ public partial class MainWindow
         await CompleteSceneGlbExportUiAsync(result, exportFolder);
     }
 
-    internal (List<SceneExportCandidate> Candidates, Dictionary<string, SceneCandidateBinding> Bindings) GatherAvailableSceneExportCandidates()
+    internal (List<SceneExportCandidate> Candidates, Dictionary<string, SceneCandidateBinding> Bindings) GatherAvailableSceneExportCandidates(
+        GameObjectNode? preselectedSceneNode = null)
     {
         var candidates = new List<SceneExportCandidate>();
         var bindings = new Dictionary<string, SceneCandidateBinding>(StringComparer.Ordinal);
         var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Pre-select ONLY if the user explicitly selected a scene root in Scene Hierarchy.
-        // Never bind or pre-select unrelated items highlighted in Asset List (meshes, textures, prefabs, etc.).
-        GameObjectNode? activeSceneRoot = null;
-        if (SceneTreeView?.SelectedItem is GameObjectNode selectedNode)
+        // Collect all Scene Hierarchy roots from both SceneHierarchy.Nodes (unexpanded lazy roots)
+        // and code-behind sceneTreeNodes (eager/headless tests), deduplicated by reference.
+        var hierarchyRoots = new List<GameObjectNode>(SceneHierarchy.Nodes.Count + sceneTreeNodes.Count);
+        var seenHierarchyRoots = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < SceneHierarchy.Nodes.Count; i++)
         {
-            activeSceneRoot = SceneGlbExportService.FindSceneRootNode(selectedNode);
+            var node = SceneHierarchy.Nodes[i];
+            if (node != null && seenHierarchyRoots.Add(node))
+            {
+                hierarchyRoots.Add(node);
+            }
         }
-        else
+        for (var i = 0; i < sceneTreeNodes.Count; i++)
+        {
+            var node = sceneTreeNodes[i];
+            if (node != null && seenHierarchyRoots.Add(node))
+            {
+                hierarchyRoots.Add(node);
+            }
+        }
+
+        // Pre-select ONLY from an explicit Scene Hierarchy target/selection, checked hierarchy node,
+        // or the currently active Full-Scene 3D Preview scene — never unrelated Asset List items.
+        GameObjectNode? targetSelection = preselectedSceneNode
+            ?? SceneTreeView?.SelectedItem as GameObjectNode
+            ?? SceneHierarchy.SelectedNode;
+        while (targetSelection != null && targetSelection.IsPlaceholder)
+        {
+            targetSelection = targetSelection.Parent;
+        }
+
+        GameObjectNode? activeSceneRoot = targetSelection != null
+            ? SceneGlbExportService.FindSceneRootNode(targetSelection)
+            : null;
+        if (activeSceneRoot == null)
         {
             var checkedNodes = GetSelectedParentNodes();
             if (checkedNodes.Count > 0)
             {
                 activeSceneRoot = SceneGlbExportService.FindSceneRootNode(checkedNodes[0]);
             }
+        }
+
+        string? activePreviewSourceFile = null;
+        string? activePreviewTitle = null;
+        if (activeSceneRoot == null && ViewModel.Scene3DPreview.IsSceneModeActive)
+        {
+            var previewSnapshot = ViewModel.Scene3DPreview.CurrentSnapshot;
+            activePreviewTitle = !string.IsNullOrWhiteSpace(previewSnapshot?.SceneTitle)
+                ? previewSnapshot.SceneTitle
+                : ViewModel.Scene3DPreview.SceneTitle;
+            if (previewSnapshot?.Items != null)
+            {
+                for (var i = 0; i < previewSnapshot.Items.Count; i++)
+                {
+                    var sfName = previewSnapshot.Items[i]?.SourceFileName;
+                    if (!string.IsNullOrWhiteSpace(sfName))
+                    {
+                        activePreviewSourceFile = sfName;
+                        break;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(activePreviewSourceFile) || !string.IsNullOrWhiteSpace(activePreviewTitle))
+            {
+                for (var i = 0; i < hierarchyRoots.Count; i++)
+                {
+                    var candidateRoot = hierarchyRoots[i];
+                    var lazy = candidateRoot.LazyScene;
+                    if (!string.IsNullOrWhiteSpace(activePreviewSourceFile)
+                        && lazy != null
+                        && string.Equals(lazy.SerializedFileName, activePreviewSourceFile, StringComparison.OrdinalIgnoreCase))
+                    {
+                        activeSceneRoot = candidateRoot;
+                        break;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(activePreviewTitle)
+                        && (string.Equals(candidateRoot.Name, activePreviewTitle, StringComparison.OrdinalIgnoreCase)
+                            || (lazy != null && string.Equals(lazy.Name, activePreviewTitle, StringComparison.OrdinalIgnoreCase))))
+                    {
+                        activeSceneRoot = candidateRoot;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (activeSceneRoot != null && seenHierarchyRoots.Add(activeSceneRoot))
+        {
+            hierarchyRoots.Add(activeSceneRoot);
         }
 
         // Fetch indexed scenes from SQLite v16 cache (if available) + live discovery.
@@ -1825,16 +1899,48 @@ public partial class MainWindow
             };
         }
 
-        // 1. Loaded Scene Hierarchy roots (Eager mode or already-loaded scene roots).
-        for (var i = 0; i < sceneTreeNodes.Count; i++)
+        static bool IsSameSceneRootNode(GameObjectNode candidateRoot, GameObjectNode? activeRoot)
         {
-            var rootNode = sceneTreeNodes[i];
+            if (activeRoot == null)
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(candidateRoot, activeRoot))
+            {
+                return true;
+            }
+
+            if (candidateRoot.LazyScene is { } leftLazy && activeRoot.LazyScene is { } rightLazy)
+            {
+                if (!string.IsNullOrWhiteSpace(leftLazy.ScenePath)
+                    && !string.IsNullOrWhiteSpace(rightLazy.ScenePath)
+                    && string.Equals(leftLazy.ScenePath, rightLazy.ScenePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(leftLazy.SerializedFileName)
+                    && !string.IsNullOrWhiteSpace(rightLazy.SerializedFileName)
+                    && string.Equals(leftLazy.SerializedFileName, rightLazy.SerializedFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // 1. Scene Hierarchy roots (Eager mode, loaded scenes, and unexpanded lazy scene roots).
+        for (var i = 0; i < hierarchyRoots.Count; i++)
+        {
+            var rootNode = hierarchyRoots[i];
             if (rootNode == null)
             {
                 continue;
             }
 
-            var isPreselected = ReferenceEquals(rootNode, activeSceneRoot);
+            var isPreselected = IsSameSceneRootNode(rootNode, activeSceneRoot);
             var hasUnhydratedCachedNodes = SceneRootHasUnhydratedCachedNodes(rootNode);
             var hydratedRoots = hasUnhydratedCachedNodes
                 ? null
@@ -1942,7 +2048,12 @@ public partial class MainWindow
             }
 
             var (goCount, rendererCount) = LookupSceneStats(rec.EntrySerializedFileName, rec.EntryOriginalPath);
-            var matchActive = !hasPreselected && IsMatchingActiveSceneRoot(activeSceneRoot, rec);
+            var matchActive = !hasPreselected && (IsMatchingActiveSceneRoot(activeSceneRoot, rec)
+                || (activeSceneRoot == null
+                    && ((!string.IsNullOrWhiteSpace(activePreviewSourceFile)
+                            && string.Equals(rec.EntrySerializedFileName, activePreviewSourceFile, StringComparison.OrdinalIgnoreCase))
+                        || (!string.IsNullOrWhiteSpace(activePreviewTitle)
+                            && string.Equals(rec.Name, activePreviewTitle, StringComparison.OrdinalIgnoreCase)))));
             if (matchActive)
             {
                 hasPreselected = true;
@@ -2082,18 +2193,59 @@ public partial class MainWindow
 
         var loadedExtraPrefabBundles = 0;
         const int maxExtraPrefabBundles = 32;
+        var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+        var materializedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var materializedSerializedFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        var loadedPrefabDiskPaths = new HashSet<string>(pathComparer);
+        var resolvedFileCache = new Dictionary<string, SerializedFile?>(StringComparer.OrdinalIgnoreCase);
+        var externalGoCache = new Dictionary<(string FileName, long PathId), GameObject?>();
+        var addressablesPrefabCache = new Dictionary<string, GameObject?>(StringComparer.OrdinalIgnoreCase);
 
-        SerializedFile? EnsureExternalPrefabFileLoaded(string targetFileName)
+        void MaterializePrefabFileOnce(SerializedFile sf)
+        {
+            if (sf == null)
+            {
+                return;
+            }
+
+            var alreadyByRef = !materializedSerializedFiles.Add(sf);
+            var fileName = sf.fileName ?? string.Empty;
+            var alreadyByName = !string.IsNullOrEmpty(fileName) && !materializedFiles.Add(fileName);
+            if (alreadyByRef || alreadyByName)
+            {
+                return;
+            }
+
+            MaterializeSceneObjectsForSerializedFile(sf, requiredObjectTypes, cancellationToken);
+        }
+
+        SerializedFile? EnsureExternalPrefabFileLoaded(string targetFileName, long targetPathId)
         {
             if (string.IsNullOrWhiteSpace(targetFileName))
             {
                 return null;
             }
 
+            if (resolvedFileCache.TryGetValue(targetFileName, out var cachedSf))
+            {
+                return cachedSf;
+            }
+
             if (assetsManager.TryFindSerializedFile(targetFileName, null, out var existing) && existing?.reader != null)
             {
-                MaterializeSceneObjectsForSerializedFile(existing, requiredObjectTypes, cancellationToken);
+                resolvedFileCache[targetFileName] = existing;
                 return existing;
+            }
+
+            // Before loading an unloaded bundle from disk, check the project index to skip non-GameObject/Transform targets.
+            if (targetPathId != 0
+                && assetsManager.TryFindIndexedAssetByFileNameAndPathId(targetFileName, targetPathId, out _, out var indexedType, out _, out _)
+                && indexedType != ClassIDType.UnknownType
+                && indexedType != ClassIDType.GameObject
+                && indexedType != ClassIDType.Transform
+                && indexedType != ClassIDType.RectTransform)
+            {
+                return null;
             }
 
             if (loadedExtraPrefabBundles >= maxExtraPrefabBundles)
@@ -2104,20 +2256,32 @@ public partial class MainWindow
             var diskPath = ResolveSceneDependencyDiskPath(targetFileName);
             if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
             {
+                resolvedFileCache[targetFileName] = null;
                 return null;
             }
 
             try
             {
                 AssetsManager.ThrowIfMemoryPressureTooHigh("script-spawn prefab loading");
-                RemovePendingFileFromProgressiveQueue(diskPath);
-                assetsManager.LoadFilesForPreview(diskPath);
-                assetsManager.WaitForAssetsFileLoaded(targetFileName, 3000);
-                loadedExtraPrefabBundles++;
+                var fullDiskPath = Path.GetFullPath(diskPath);
+                if (loadedPrefabDiskPaths.Add(fullDiskPath))
+                {
+                    RemovePendingFileFromProgressiveQueue(fullDiskPath);
+                    if (assetsManager.LazyLoading)
+                    {
+                        assetsManager.LoadFilesForPreview(fullDiskPath, lazyBlockDecompression: true);
+                    }
+                    else
+                    {
+                        assetsManager.LoadFilesForPreview(fullDiskPath);
+                    }
+                    assetsManager.WaitForAssetsFileLoaded(targetFileName, 3000);
+                    loadedExtraPrefabBundles++;
+                }
 
                 if (assetsManager.TryFindSerializedFile(targetFileName, null, out var loaded) && loaded?.reader != null)
                 {
-                    MaterializeSceneObjectsForSerializedFile(loaded, requiredObjectTypes, cancellationToken);
+                    resolvedFileCache[targetFileName] = loaded;
                     return loaded;
                 }
             }
@@ -2126,38 +2290,119 @@ public partial class MainWindow
                 Logger.Warning($"Script-spawn resolver failed to load '{targetFileName}': {ex.Message}");
             }
 
+            resolvedFileCache[targetFileName] = null;
             return null;
         }
 
         GameObject? ResolveExternalPrefabGameObject(string targetFileName, long targetPathId)
         {
-            var sf = EnsureExternalPrefabFileLoaded(targetFileName);
-            if (sf == null)
+            if (string.IsNullOrWhiteSpace(targetFileName) || targetPathId == 0)
             {
                 return null;
             }
 
-            if (sf.TryGetObject(targetPathId, out var obj))
+            var lookupKey = (targetFileName.ToLowerInvariant(), targetPathId);
+            if (externalGoCache.TryGetValue(lookupKey, out var cachedGo))
             {
-                if (obj is GameObject go)
+                return cachedGo;
+            }
+
+            GameObject? resolved = null;
+            var sf = EnsureExternalPrefabFileLoaded(targetFileName, targetPathId);
+            if (sf != null)
+            {
+                // Check already-materialized object first.
+                if (sf.TryGetObject(targetPathId, out var existingObj) && existingObj != null)
                 {
-                    SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
-                    return go;
+                    if (existingObj is GameObject existingGo)
+                    {
+                        SceneGlbExportService.EnsureGameObjectComponentsLinked(existingGo);
+                        resolved = existingGo;
+                    }
+                    else if (existingObj is Transform existingTr
+                        && existingTr.m_GameObject != null
+                        && existingTr.m_GameObject.TryGet(out var existingTrGo)
+                        && existingTrGo != null)
+                    {
+                        SceneGlbExportService.EnsureGameObjectComponentsLinked(existingTrGo);
+                        resolved = existingTrGo;
+                    }
+
+                    externalGoCache[lookupKey] = resolved;
+                    return resolved;
                 }
-                if (obj is Transform tr && tr.m_GameObject != null && tr.m_GameObject.TryGet(out var trGo) && trGo != null)
+
+                // Check ObjectInfoDic BEFORE materializing the entire file: only materialize if target is GameObject/Transform!
+                var shouldMaterialize = true;
+                if (sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(targetPathId, out var oi) && oi != null)
                 {
-                    SceneGlbExportService.EnsureGameObjectComponentsLinked(trGo);
-                    return trGo;
+                    var classId = ClassIDTypeHelper.FromClassId(oi.classID);
+                    shouldMaterialize = classId == ClassIDType.GameObject
+                        || classId == ClassIDType.Transform
+                        || classId == ClassIDType.RectTransform;
+                }
+
+                if (shouldMaterialize)
+                {
+                    MaterializePrefabFileOnce(sf);
+
+                    if (sf.TryGetObject(targetPathId, out var obj) && obj != null)
+                    {
+                        if (obj is GameObject go)
+                        {
+                            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+                            resolved = go;
+                        }
+                        else if (obj is Transform tr && tr.m_GameObject != null && tr.m_GameObject.TryGet(out var trGo) && trGo != null)
+                        {
+                            SceneGlbExportService.EnsureGameObjectComponentsLinked(trGo);
+                            resolved = trGo;
+                        }
+                    }
                 }
             }
 
-            return null;
+            externalGoCache[lookupKey] = resolved;
+            return resolved;
+        }
+
+        bool IsBundlePathAlreadyLoaded(string bundlePath)
+        {
+            var fullPath = Path.GetFullPath(bundlePath);
+            if (loadedPrefabDiskPaths.Contains(fullPath))
+            {
+                return true;
+            }
+
+            var loadedSnapshot = GetLoadedFilesSnapshot();
+            for (var i = 0; i < loadedSnapshot.Count; i++)
+            {
+                var sf = loadedSnapshot[i];
+                if (sf?.reader != null && (IsSameLazySource(sf.originalPath, fullPath) || IsSameLazySource(sf.fullName, fullPath)))
+                {
+                    loadedPrefabDiskPaths.Add(fullPath);
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         GameObject? ResolveAddressablesPrefab(string guid, CatalogAssetEntry entry)
         {
-            if (catalogs == null || catalogs.Count == 0 || loadedExtraPrefabBundles >= maxExtraPrefabBundles)
+            if (string.IsNullOrWhiteSpace(guid))
             {
+                return null;
+            }
+
+            if (addressablesPrefabCache.TryGetValue(guid, out var cachedPrefab))
+            {
+                return cachedPrefab;
+            }
+
+            if (catalogs == null || catalogs.Count == 0)
+            {
+                addressablesPrefabCache[guid] = null;
                 return null;
             }
 
@@ -2168,31 +2413,65 @@ public partial class MainWindow
                     projectRoot)
                 || matches.Count == 0)
             {
+                addressablesPrefabCache[guid] = null;
                 return null;
             }
 
             var match = matches[0];
             if (string.IsNullOrWhiteSpace(match.PrimaryBundlePath) || !File.Exists(match.PrimaryBundlePath))
             {
+                addressablesPrefabCache[guid] = null;
                 return null;
             }
 
             try
             {
-                AssetsManager.ThrowIfMemoryPressureTooHigh("addressables script-spawn prefab loading");
-                RemovePendingFileFromProgressiveQueue(match.PrimaryBundlePath);
-                assetsManager.LoadFilesForPreview(match.PrimaryBundlePath);
-                loadedExtraPrefabBundles++;
+                if (!IsBundlePathAlreadyLoaded(match.PrimaryBundlePath))
+                {
+                    if (loadedExtraPrefabBundles >= maxExtraPrefabBundles)
+                    {
+                        addressablesPrefabCache[guid] = null;
+                        return null;
+                    }
+
+                    AssetsManager.ThrowIfMemoryPressureTooHigh("addressables script-spawn prefab loading");
+                    var fullPrimary = Path.GetFullPath(match.PrimaryBundlePath);
+                    RemovePendingFileFromProgressiveQueue(fullPrimary);
+                    if (assetsManager.LazyLoading)
+                    {
+                        assetsManager.LoadFilesForPreview(fullPrimary, lazyBlockDecompression: true);
+                    }
+                    else
+                    {
+                        assetsManager.LoadFilesForPreview(fullPrimary);
+                    }
+                    loadedPrefabDiskPaths.Add(fullPrimary);
+                    loadedExtraPrefabBundles++;
+                }
 
                 foreach (var depPath in match.DependencyBundlePaths)
                 {
-                    if (loadedExtraPrefabBundles >= maxExtraPrefabBundles || !File.Exists(depPath))
+                    if (loadedExtraPrefabBundles >= maxExtraPrefabBundles || string.IsNullOrWhiteSpace(depPath) || !File.Exists(depPath))
                     {
                         break;
                     }
 
-                    RemovePendingFileFromProgressiveQueue(depPath);
-                    assetsManager.LoadFilesForPreview(depPath);
+                    if (IsBundlePathAlreadyLoaded(depPath))
+                    {
+                        continue;
+                    }
+
+                    var fullDep = Path.GetFullPath(depPath);
+                    RemovePendingFileFromProgressiveQueue(fullDep);
+                    if (assetsManager.LazyLoading)
+                    {
+                        assetsManager.LoadFilesForPreview(fullDep, lazyBlockDecompression: true);
+                    }
+                    else
+                    {
+                        assetsManager.LoadFilesForPreview(fullDep);
+                    }
+                    loadedPrefabDiskPaths.Add(fullDep);
                     loadedExtraPrefabBundles++;
                 }
 
@@ -2203,7 +2482,7 @@ public partial class MainWindow
 
                 foreach (var sf in bundleFiles)
                 {
-                    MaterializeSceneObjectsForSerializedFile(sf, requiredObjectTypes, cancellationToken);
+                    MaterializePrefabFileOnce(sf);
                 }
 
                 // Try matching AssetBundle.m_Container by entry.InternalId or PrimaryKey first.
@@ -2229,6 +2508,7 @@ public partial class MainWindow
                                         && targetObj is GameObject prefabGo)
                                     {
                                         SceneGlbExportService.EnsureGameObjectComponentsLinked(prefabGo);
+                                        addressablesPrefabCache[guid] = prefabGo;
                                         return prefabGo;
                                     }
                                 }
@@ -2239,11 +2519,14 @@ public partial class MainWindow
 
                 // Fallback to the first root GameObject in the prefab bundle.
                 var roots = SceneGlbExportService.CollectRootGameObjectsWithInactiveFallback(bundleFiles, out _);
-                return roots.FirstOrDefault();
+                var fallbackRoot = roots.FirstOrDefault();
+                addressablesPrefabCache[guid] = fallbackRoot;
+                return fallbackRoot;
             }
             catch (Exception ex)
             {
                 Logger.Warning($"Addressables script-spawn prefab resolver failed for GUID '{guid}': {ex.Message}");
+                addressablesPrefabCache[guid] = null;
                 return null;
             }
         }
@@ -2594,7 +2877,14 @@ public partial class MainWindow
         if (!string.IsNullOrWhiteSpace(srcPath) && File.Exists(srcPath))
         {
             RemovePendingFileFromProgressiveQueue(srcPath);
-            assetsManager.LoadFilesForPreview(srcPath);
+            if (assetsManager.LazyLoading)
+            {
+                assetsManager.LoadFilesForPreview(srcPath, lazyBlockDecompression: true);
+            }
+            else
+            {
+                assetsManager.LoadFilesForPreview(srcPath);
+            }
             if (!string.IsNullOrWhiteSpace(binding.Candidate.SerializedFileName))
             {
                 assetsManager.WaitForAssetsFileLoaded(binding.Candidate.SerializedFileName, 5000);
@@ -2923,13 +3213,1080 @@ public partial class MainWindow
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, sourceFile, objectTypes, cancellationToken);
+    }
 
-        if (assetsManager.LazyLoading)
+    private sealed class DemandDrivenRefKeyComparer : IEqualityComparer<(string FileName, long PathId)>
+    {
+        public static readonly DemandDrivenRefKeyComparer Instance = new();
+
+        public bool Equals((string FileName, long PathId) x, (string FileName, long PathId) y)
+            => x.PathId == y.PathId && string.Equals(x.FileName, y.FileName, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string FileName, long PathId) obj)
+            => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FileName ?? string.Empty), obj.PathId);
+    }
+
+    internal SceneDependencyClosureResult ResolveAndMaterializeSceneDependenciesDemandDriven(
+        IReadOnlyList<SerializedFile> seedFiles,
+        HashSet<SerializedFile>? companionFiles,
+        HashSet<ClassIDType> requiredObjectTypes,
+        bool includeColliders,
+        bool includeAnimations,
+        bool includeScriptSpawns,
+        string? cacheFolder,
+        string? cacheSignature,
+        string? projectRoot,
+        int maxAdditionalFiles,
+        Action<int, string>? reportProgress,
+        string? displayLabel,
+        CancellationToken cancellationToken)
+    {
+        var result = new SceneDependencyClosureResult();
+        if (seedFiles == null || seedFiles.Count == 0)
         {
-            MaterializeReferenceObjects(sourceFile, objectTypes, diagnostics: null, cancellationToken);
+            return result;
         }
 
-        SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, sourceFile, objectTypes, cancellationToken);
+        var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+        var effectiveBudget = Math.Max(0, maxAdditionalFiles);
+        var validSeeds = seedFiles.Where(static sf => sf != null).Distinct().ToList();
+        if (validSeeds.Count == 0)
+        {
+            return result;
+        }
+
+        var seedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var loadedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var loadedDiskPaths = new HashSet<string>(pathComparer);
+        var initialDiskPaths = new List<string>();
+        var searchDirectories = new HashSet<string>(pathComparer);
+        var trackedFilesSet = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        var resolvedDepsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var missingDepsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var externalPathHints = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        var newlyLoadedDiskFiles = 0;
+
+        static string SafeFullPath(string path)
+        {
+            try { return Path.GetFullPath(path); }
+            catch { return path; }
+        }
+
+        static bool IsStreamingSidecar(string name)
+            => name.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".resource", StringComparison.OrdinalIgnoreCase);
+
+        void TrackLoadedFile(SerializedFile sf, bool isSeed)
+        {
+            if (sf == null)
+            {
+                return;
+            }
+
+            if (trackedFilesSet.Add(sf))
+            {
+                result.AllLoadedFiles.Add(sf);
+            }
+
+            if (!string.IsNullOrWhiteSpace(sf.fileName))
+            {
+                loadedFileNames.Add(sf.fileName);
+                if (isSeed)
+                {
+                    seedFileNames.Add(sf.fileName);
+                }
+                else if (!seedFileNames.Contains(sf.fileName))
+                {
+                    resolvedDepsSet.Add(sf.fileName);
+                }
+            }
+
+            var diskPath = TryResolveExistingPath(sf.originalPath) ?? TryResolveExistingPath(sf.fullName);
+            if (!string.IsNullOrWhiteSpace(diskPath))
+            {
+                var full = SafeFullPath(diskPath);
+                loadedDiskPaths.Add(full);
+                var dir = Path.GetDirectoryName(full);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    searchDirectories.Add(dir);
+                }
+            }
+        }
+
+        var loadedFilesByName = new Dictionary<string, SerializedFile>(StringComparer.OrdinalIgnoreCase);
+        void RefreshLoadedFilesIndex()
+        {
+            var snapshot = assetsManager.SnapshotAssetsFiles();
+            for (var i = 0; i < snapshot.Length; i++)
+            {
+                var sf = snapshot[i];
+                if (sf?.reader != null && !string.IsNullOrWhiteSpace(sf.fileName))
+                {
+                    loadedFilesByName[sf.fileName] = sf;
+                }
+            }
+        }
+
+        RefreshLoadedFilesIndex();
+
+        if (!string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
+        {
+            searchDirectories.Add(SafeFullPath(projectRoot));
+        }
+
+        foreach (var seed in validSeeds)
+        {
+            TrackLoadedFile(seed, isSeed: true);
+            if (!string.IsNullOrWhiteSpace(seed.fileName))
+            {
+                loadedFilesByName[seed.fileName] = seed;
+            }
+            var seedDisk = TryResolveExistingPath(seed.originalPath) ?? TryResolveExistingPath(seed.fullName);
+            if (!string.IsNullOrWhiteSpace(seedDisk))
+            {
+                initialDiskPaths.Add(SafeFullPath(seedDisk));
+            }
+        }
+
+        string? TryFindBuiltInOrSiblingPath(string externalLeaf, string? externalPathName)
+        {
+            foreach (var dir in searchDirectories)
+            {
+                if (string.IsNullOrWhiteSpace(dir))
+                {
+                    continue;
+                }
+
+                var direct = TryResolveExistingPath(Path.Combine(dir, externalLeaf));
+                if (!string.IsNullOrEmpty(direct))
+                {
+                    return direct;
+                }
+
+                if (IsBuiltInUnityVirtualResourceName(externalLeaf))
+                {
+                    var directResources = TryResolveExistingPath(Path.Combine(dir, "Resources", externalLeaf));
+                    if (!string.IsNullOrEmpty(directResources))
+                    {
+                        return directResources;
+                    }
+
+                    try
+                    {
+                        if (Directory.Exists(dir))
+                        {
+                            foreach (var dataDir in Directory.EnumerateDirectories(dir, "*_Data", SearchOption.TopDirectoryOnly))
+                            {
+                                var dataResources = TryResolveExistingPath(Path.Combine(dataDir, "Resources", externalLeaf));
+                                if (!string.IsNullOrEmpty(dataResources))
+                                {
+                                    return dataResources;
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    try
+                    {
+                        var parent = Directory.GetParent(dir);
+                        for (var depth = 0; depth < 4 && parent != null; depth++, parent = parent.Parent)
+                        {
+                            var ancestorResources = TryResolveExistingPath(Path.Combine(parent.FullName, "Resources", externalLeaf));
+                            if (!string.IsNullOrEmpty(ancestorResources))
+                            {
+                                return ancestorResources;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        if (Directory.Exists(dir))
+                        {
+                            foreach (var dataDir in Directory.EnumerateDirectories(dir, "*_Data", SearchOption.TopDirectoryOnly))
+                            {
+                                var inDataDir = TryResolveExistingPath(Path.Combine(dataDir, externalLeaf));
+                                if (!string.IsNullOrEmpty(inDataDir))
+                                {
+                                    return inDataDir;
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(externalPathName))
+            {
+                var directPath = TryResolveExistingPath(externalPathName);
+                if (!string.IsNullOrEmpty(directPath))
+                {
+                    return directPath;
+                }
+            }
+
+            return null;
+        }
+
+        void EnsureExternalFilesLoaded(IEnumerable<string> requestedFileNames)
+        {
+            var toResolve = new List<string>();
+            var seenRequested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var rawName in requestedFileNames)
+            {
+                if (string.IsNullOrWhiteSpace(rawName) || IsStreamingSidecar(rawName) || !seenRequested.Add(rawName))
+                {
+                    continue;
+                }
+
+                if (loadedFilesByName.TryGetValue(rawName, out var alreadyInRam))
+                {
+                    TrackLoadedFile(alreadyInRam, isSeed: false);
+                    continue;
+                }
+
+                toResolve.Add(rawName);
+            }
+
+            if (toResolve.Count == 0)
+            {
+                return;
+            }
+
+            // Batch-query SQLite once for all unresolved CAB names in this wave.
+            Dictionary<string, string>? sqliteBatchPaths = null;
+            if (_sqliteCache != null
+                && !string.IsNullOrWhiteSpace(cacheFolder)
+                && !string.IsNullOrWhiteSpace(cacheSignature))
+            {
+                var queryCandidates = new List<string>(toResolve.Count * 2);
+                for (var i = 0; i < toResolve.Count; i++)
+                {
+                    var name = toResolve[i];
+                    queryCandidates.Add(name);
+                    if (name.StartsWith("cab-", StringComparison.OrdinalIgnoreCase) && !name.StartsWith("CAB-", StringComparison.Ordinal))
+                    {
+                        queryCandidates.Add("CAB-" + name[4..]);
+                    }
+                }
+                sqliteBatchPaths = _sqliteCache.GetSourceFilePathsByNames(cacheFolder, cacheSignature, queryCandidates);
+            }
+
+            // Map each needed CAB -> distinct physical disk bundle path so multi-CAB bundles load at most once.
+            var diskPathToNames = new Dictionary<string, List<string>>(pathComparer);
+            for (var i = 0; i < toResolve.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var extName = toResolve[i];
+                var isBuiltIn = IsBuiltInUnityVirtualResourceName(extName);
+                externalPathHints.TryGetValue(extName, out var extPathHint);
+
+                string? diskPath = null;
+                if (sqliteBatchPaths != null)
+                {
+                    if (sqliteBatchPaths.TryGetValue(extName, out var fromSqlite) && File.Exists(fromSqlite))
+                    {
+                        diskPath = fromSqlite;
+                    }
+                    else if (extName.StartsWith("cab-", StringComparison.OrdinalIgnoreCase)
+                        && sqliteBatchPaths.TryGetValue("CAB-" + extName[4..], out var fromSqliteUpper)
+                        && File.Exists(fromSqliteUpper))
+                    {
+                        diskPath = fromSqliteUpper;
+                    }
+                }
+
+                diskPath ??= ResolveSceneDependencyDiskPath(extName);
+                if (string.IsNullOrWhiteSpace(diskPath) && !string.IsNullOrWhiteSpace(extPathHint))
+                {
+                    var altLeaf = SceneGlbExportService.NormalizeExternalLeafName(extPathHint);
+                    if (!string.IsNullOrEmpty(altLeaf) && !string.Equals(altLeaf, extName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        diskPath = ResolveSceneDependencyDiskPath(altLeaf);
+                    }
+                }
+                diskPath ??= TryFindBuiltInOrSiblingPath(extName, extPathHint);
+
+                if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
+                {
+                    if (!isBuiltIn)
+                    {
+                        missingDepsSet.Add(extName);
+                    }
+                    continue;
+                }
+
+                var fullDiskPath = SafeFullPath(diskPath);
+                if (loadedDiskPaths.Contains(fullDiskPath))
+                {
+                    RefreshLoadedFilesIndex();
+                    if (loadedFilesByName.TryGetValue(extName, out var loadedAlready))
+                    {
+                        TrackLoadedFile(loadedAlready, isSeed: false);
+                    }
+                    continue;
+                }
+
+                if (!diskPathToNames.TryGetValue(fullDiskPath, out var names))
+                {
+                    names = new List<string>(2);
+                    diskPathToNames[fullDiskPath] = names;
+                }
+                names.Add(extName);
+            }
+
+            if (diskPathToNames.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var kvp in diskPathToNames)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var fullDiskPath = kvp.Key;
+                var expectedNames = kvp.Value;
+
+                if (loadedDiskPaths.Contains(fullDiskPath))
+                {
+                    continue;
+                }
+
+                if (newlyLoadedDiskFiles >= effectiveBudget)
+                {
+                    foreach (var missed in expectedNames)
+                    {
+                        if (!IsBuiltInUnityVirtualResourceName(missed))
+                        {
+                            missingDepsSet.Add(missed);
+                        }
+                    }
+                    continue;
+                }
+
+                try
+                {
+                    AssetsManager.ThrowIfMemoryPressureTooHigh("demand-driven scene dependency loading");
+                }
+                catch (MemoryPressureException)
+                {
+                    foreach (var missed in expectedNames)
+                    {
+                        if (!IsBuiltInUnityVirtualResourceName(missed))
+                        {
+                            missingDepsSet.Add(missed);
+                        }
+                    }
+                    break;
+                }
+
+                try
+                {
+                    RemovePendingFileFromProgressiveQueue(fullDiskPath);
+                    if (assetsManager.LazyLoading)
+                    {
+                        assetsManager.LoadFilesForPreview(fullDiskPath, lazyBlockDecompression: true);
+                    }
+                    else
+                    {
+                        assetsManager.LoadFiles(fullDiskPath);
+                    }
+
+                    if (expectedNames.Count > 0 && !string.IsNullOrWhiteSpace(expectedNames[0]))
+                    {
+                        assetsManager.WaitForAssetsFileLoaded(expectedNames[0], 3000);
+                    }
+
+                    newlyLoadedDiskFiles++;
+                    loadedDiskPaths.Add(fullDiskPath);
+
+                    var dir = Path.GetDirectoryName(fullDiskPath);
+                    if (!string.IsNullOrWhiteSpace(dir))
+                    {
+                        searchDirectories.Add(dir);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Scene export could not load dependency '{Path.GetFileName(fullDiskPath)}': {ex.Message}");
+                    foreach (var missed in expectedNames)
+                    {
+                        if (!IsBuiltInUnityVirtualResourceName(missed))
+                        {
+                            missingDepsSet.Add(missed);
+                        }
+                    }
+                }
+            }
+
+            RefreshLoadedFilesIndex();
+            foreach (var kvp in diskPathToNames)
+            {
+                foreach (var extName in kvp.Value)
+                {
+                    if (loadedFilesByName.TryGetValue(extName, out var loadedSf))
+                    {
+                        TrackLoadedFile(loadedSf, isSeed: false);
+                        missingDepsSet.Remove(extName);
+                    }
+                }
+            }
+        }
+
+        void TryAddPPtrRef(SerializedFile? ownerFile, int fileId, long pathId, HashSet<(string FileName, long PathId)> target)
+        {
+            if (ownerFile == null || pathId == 0 || fileId < 0)
+            {
+                return;
+            }
+
+            if (fileId == 0)
+            {
+                if (!string.IsNullOrWhiteSpace(ownerFile.fileName))
+                {
+                    target.Add((ownerFile.fileName, pathId));
+                }
+                return;
+            }
+
+            var externals = ownerFile.m_Externals;
+            if (externals == null || fileId - 1 >= externals.Count)
+            {
+                return;
+            }
+
+            var ext = externals[fileId - 1];
+            if (ext == null)
+            {
+                return;
+            }
+
+            var leaf = SceneGlbExportService.NormalizeExternalLeafName(
+                !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName);
+            if (string.IsNullOrWhiteSpace(leaf) || IsStreamingSidecar(leaf))
+            {
+                return;
+            }
+
+            target.Add((leaf, pathId));
+            if (!string.IsNullOrWhiteSpace(ext.pathName))
+            {
+                externalPathHints.TryAdd(leaf, ext.pathName);
+            }
+        }
+
+        static List<AssetStudio.Object> SnapshotMaterializedObjects(SerializedFile sf)
+        {
+            var list = new List<AssetStudio.Object>();
+            var infos = sf.m_Objects;
+            if (infos != null && infos.Count > 0)
+            {
+                for (var i = 0; i < infos.Count; i++)
+                {
+                    var info = infos[i];
+                    if (info != null && sf.TryGetObject(info.m_PathID, out var obj) && obj != null)
+                    {
+                        list.Add(obj);
+                    }
+                }
+                return list;
+            }
+
+            lock (sf)
+            {
+                if (sf.Objects != null)
+                {
+                    list.AddRange(sf.Objects);
+                }
+            }
+            return list;
+        }
+
+        Dictionary<string, List<long>> GroupByFileName(IEnumerable<(string FileName, long PathId)> refs)
+        {
+            var grouped = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (fileName, pathId) in refs)
+            {
+                if (string.IsNullOrWhiteSpace(fileName) || pathId == 0)
+                {
+                    continue;
+                }
+
+                if (!grouped.TryGetValue(fileName, out var list))
+                {
+                    list = new List<long>();
+                    grouped[fileName] = list;
+                }
+                list.Add(pathId);
+            }
+            return grouped;
+        }
+
+        // Phase 1: Materialize ONLY scene-file graph & component types on seed files.
+        var labelText = string.IsNullOrWhiteSpace(displayLabel) ? "scene" : $"'{displayLabel}'";
+        reportProgress?.Invoke(8, $"Materializing scene graph for {labelText}...");
+
+        var sceneGraphTypes = new HashSet<ClassIDType>
+        {
+            ClassIDType.GameObject,
+            ClassIDType.Transform,
+            ClassIDType.RectTransform,
+            ClassIDType.MeshFilter,
+            ClassIDType.MeshRenderer,
+            ClassIDType.SkinnedMeshRenderer,
+            ClassIDType.SpriteRenderer,
+            ClassIDType.LODGroup,
+            ClassIDType.Terrain,
+            ClassIDType.Animator,
+            ClassIDType.Animation,
+            ClassIDType.RenderSettings,
+            ClassIDType.LightmapSettings
+        };
+
+        if (requiredObjectTypes.Contains(ClassIDType.Camera))
+        {
+            sceneGraphTypes.Add(ClassIDType.Camera);
+        }
+        if (requiredObjectTypes.Contains(ClassIDType.Light))
+        {
+            sceneGraphTypes.Add(ClassIDType.Light);
+        }
+        if (includeColliders)
+        {
+            sceneGraphTypes.Add(ClassIDType.BoxCollider);
+            sceneGraphTypes.Add(ClassIDType.SphereCollider);
+            sceneGraphTypes.Add(ClassIDType.CapsuleCollider);
+            sceneGraphTypes.Add(ClassIDType.MeshCollider);
+            sceneGraphTypes.Add(ClassIDType.TerrainCollider);
+        }
+        if (includeScriptSpawns || requiredObjectTypes.Contains(ClassIDType.MonoBehaviour))
+        {
+            sceneGraphTypes.Add(ClassIDType.MonoBehaviour);
+            sceneGraphTypes.Add(ClassIDType.MonoScript);
+            sceneGraphTypes.Add(ClassIDType.AssetBundle);
+        }
+
+        HashSet<ClassIDType>? companionGraphTypes = null;
+        if (companionFiles != null && companionFiles.Count > 0)
+        {
+            companionGraphTypes = new HashSet<ClassIDType>(sceneGraphTypes)
+            {
+                ClassIDType.MonoBehaviour,
+                ClassIDType.MonoScript,
+                ClassIDType.AssetBundle
+            };
+        }
+
+        var graphFiles = new List<SerializedFile>(validSeeds.Count);
+        var seenGraphFiles = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < validSeeds.Count; i++)
+        {
+            var sf = validSeeds[i];
+            var types = companionGraphTypes != null && companionFiles!.Contains(sf)
+                ? companionGraphTypes
+                : sceneGraphTypes;
+            SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, sf, types, cancellationToken);
+            if (seenGraphFiles.Add(sf))
+            {
+                graphFiles.Add(sf);
+            }
+        }
+
+        // Companion stage presets can reference prefabs stored in their direct m_Externals; load & materialize
+        // those direct companion externals so ResolveCompanionStagePresetAttachments & asset chasing see them.
+        if (companionFiles != null && companionFiles.Count > 0)
+        {
+            var companionDirectExternals = new List<string>();
+            foreach (var compSf in companionFiles)
+            {
+                if (compSf?.m_Externals == null) continue;
+                for (var e = 0; e < compSf.m_Externals.Count; e++)
+                {
+                    var ext = compSf.m_Externals[e];
+                    if (ext == null) continue;
+                    var leaf = SceneGlbExportService.NormalizeExternalLeafName(
+                        !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName);
+                    if (!string.IsNullOrWhiteSpace(leaf) && !IsStreamingSidecar(leaf))
+                    {
+                        companionDirectExternals.Add(leaf);
+                        if (!string.IsNullOrWhiteSpace(ext.pathName))
+                        {
+                            externalPathHints.TryAdd(leaf, ext.pathName);
+                        }
+                    }
+                }
+            }
+
+            if (companionDirectExternals.Count > 0)
+            {
+                EnsureExternalFilesLoaded(companionDirectExternals);
+                foreach (var extName in companionDirectExternals)
+                {
+                    if (loadedFilesByName.TryGetValue(extName, out var extSf) && seenGraphFiles.Add(extSf))
+                    {
+                        SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, extSf, companionGraphTypes!, cancellationToken);
+                        graphFiles.Add(extSf);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Collect exact referenced (FileName, PathID) sets from all materialized scene/companion objects.
+        var meshRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var materialRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var terrainDataRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var spriteRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var avatarRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var controllerRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var animClipRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var monoScriptRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var wantMonoScripts = includeScriptSpawns || requiredObjectTypes.Contains(ClassIDType.MonoScript)
+            || (companionFiles != null && companionFiles.Count > 0);
+
+        for (var f = 0; f < graphFiles.Count; f++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var sf = graphFiles[f];
+            var objs = SnapshotMaterializedObjects(sf);
+            for (var i = 0; i < objs.Count; i++)
+            {
+                var obj = objs[i];
+                switch (obj)
+                {
+                    case MeshFilter mf:
+                        if (mf.m_Mesh != null && !mf.m_Mesh.IsNull)
+                        {
+                            TryAddPPtrRef(mf.assetsFile, mf.m_Mesh.m_FileID, mf.m_Mesh.m_PathID, meshRefs);
+                        }
+                        break;
+                    case SkinnedMeshRenderer smr:
+                        if (smr.m_Mesh != null && !smr.m_Mesh.IsNull)
+                        {
+                            TryAddPPtrRef(smr.assetsFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, meshRefs);
+                        }
+                        if (smr.m_Materials != null)
+                        {
+                            for (var m = 0; m < smr.m_Materials.Length; m++)
+                            {
+                                var matPtr = smr.m_Materials[m];
+                                if (matPtr != null && !matPtr.IsNull)
+                                {
+                                    TryAddPPtrRef(smr.assetsFile, matPtr.m_FileID, matPtr.m_PathID, materialRefs);
+                                }
+                            }
+                        }
+                        break;
+                    case SpriteRenderer sr:
+                        if (sr.m_Sprite != null && !sr.m_Sprite.IsNull)
+                        {
+                            TryAddPPtrRef(sr.assetsFile, sr.m_Sprite.m_FileID, sr.m_Sprite.m_PathID, spriteRefs);
+                        }
+                        if (sr.m_Materials != null)
+                        {
+                            for (var m = 0; m < sr.m_Materials.Length; m++)
+                            {
+                                var matPtr = sr.m_Materials[m];
+                                if (matPtr != null && !matPtr.IsNull)
+                                {
+                                    TryAddPPtrRef(sr.assetsFile, matPtr.m_FileID, matPtr.m_PathID, materialRefs);
+                                }
+                            }
+                        }
+                        break;
+                    case Renderer rend:
+                        if (rend.m_Materials != null)
+                        {
+                            for (var m = 0; m < rend.m_Materials.Length; m++)
+                            {
+                                var matPtr = rend.m_Materials[m];
+                                if (matPtr != null && !matPtr.IsNull)
+                                {
+                                    TryAddPPtrRef(rend.assetsFile, matPtr.m_FileID, matPtr.m_PathID, materialRefs);
+                                }
+                            }
+                        }
+                        break;
+                    case Terrain terrain:
+                        if (terrain.m_TerrainData != null && !terrain.m_TerrainData.IsNull)
+                        {
+                            TryAddPPtrRef(terrain.assetsFile, terrain.m_TerrainData.m_FileID, terrain.m_TerrainData.m_PathID, terrainDataRefs);
+                        }
+                        if (terrain.m_MaterialTemplate != null && !terrain.m_MaterialTemplate.IsNull)
+                        {
+                            TryAddPPtrRef(terrain.assetsFile, terrain.m_MaterialTemplate.m_FileID, terrain.m_MaterialTemplate.m_PathID, materialRefs);
+                        }
+                        break;
+                    case Animator animator:
+                        if (animator.m_Avatar != null && !animator.m_Avatar.IsNull)
+                        {
+                            TryAddPPtrRef(animator.assetsFile, animator.m_Avatar.m_FileID, animator.m_Avatar.m_PathID, avatarRefs);
+                        }
+                        if (includeAnimations && animator.m_Controller != null && !animator.m_Controller.IsNull)
+                        {
+                            TryAddPPtrRef(animator.assetsFile, animator.m_Controller.m_FileID, animator.m_Controller.m_PathID, controllerRefs);
+                        }
+                        break;
+                    case Animation anim:
+                        if (includeAnimations && anim.m_Animations != null)
+                        {
+                            for (var a = 0; a < anim.m_Animations.Length; a++)
+                            {
+                                var clipPtr = anim.m_Animations[a];
+                                if (clipPtr != null && !clipPtr.IsNull)
+                                {
+                                    TryAddPPtrRef(anim.assetsFile, clipPtr.m_FileID, clipPtr.m_PathID, animClipRefs);
+                                }
+                            }
+                        }
+                        break;
+                    case MonoBehaviour mb:
+                        if (wantMonoScripts && mb.m_Script != null && !mb.m_Script.IsNull)
+                        {
+                            TryAddPPtrRef(mb.assetsFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID, monoScriptRefs);
+                        }
+                        break;
+                    case RenderSettings rs:
+                        if (rs.m_SkyboxMaterial != null && !rs.m_SkyboxMaterial.IsNull)
+                        {
+                            TryAddPPtrRef(rs.assetsFile, rs.m_SkyboxMaterial.m_FileID, rs.m_SkyboxMaterial.m_PathID, materialRefs);
+                        }
+                        break;
+                    default:
+                        if (includeColliders
+                            && obj.type == ClassIDType.MeshCollider
+                            && ColliderMeshConverter.TryExtractColliderProperties(obj, fieldProvider: null, out var colProps)
+                            && colProps.MeshPathId != 0)
+                        {
+                            TryAddPPtrRef(obj.assetsFile, colProps.MeshFileId, colProps.MeshPathId, meshRefs);
+                        }
+                        break;
+                }
+            }
+        }
+
+        // Phase 3: Load ONLY the distinct disk bundles owning the primary referenced CABs with lazy block decompression.
+        reportProgress?.Invoke(11, $"Loading referenced asset bundles for {labelText}...");
+        var primaryAssetFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void CollectFileNames(IEnumerable<(string FileName, long PathId)> refs, HashSet<string> dest)
+        {
+            foreach (var r in refs)
+            {
+                if (!string.IsNullOrWhiteSpace(r.FileName))
+                {
+                    dest.Add(r.FileName);
+                }
+            }
+        }
+
+        CollectFileNames(meshRefs, primaryAssetFileNames);
+        CollectFileNames(materialRefs, primaryAssetFileNames);
+        CollectFileNames(terrainDataRefs, primaryAssetFileNames);
+        CollectFileNames(spriteRefs, primaryAssetFileNames);
+        CollectFileNames(avatarRefs, primaryAssetFileNames);
+        CollectFileNames(controllerRefs, primaryAssetFileNames);
+        CollectFileNames(animClipRefs, primaryAssetFileNames);
+        CollectFileNames(monoScriptRefs, primaryAssetFileNames);
+        EnsureExternalFilesLoaded(primaryAssetFileNames);
+
+        // Phase 4: Materialize ONLY referenced Materials (chasing m_Parent variants up to depth 8) + collect Shaders & Textures.
+        var shaderRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var textureRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+        var visitedMaterialKeys = new HashSet<(string FileName, long PathId)>(materialRefs, DemandDrivenRefKeyComparer.Instance);
+        var currentMaterialWave = new List<(string FileName, long PathId)>(materialRefs);
+
+        for (var variantDepth = 0; variantDepth <= 8 && currentMaterialWave.Count > 0; variantDepth++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (variantDepth > 0)
+            {
+                var parentFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                CollectFileNames(currentMaterialWave, parentFiles);
+                EnsureExternalFilesLoaded(parentFiles);
+            }
+
+            var nextMaterialWave = new List<(string FileName, long PathId)>();
+            var groupedMats = GroupByFileName(currentMaterialWave);
+            foreach (var kvp in groupedMats)
+            {
+                if (!loadedFilesByName.TryGetValue(kvp.Key, out var matSf))
+                {
+                    continue;
+                }
+
+                SceneGlbExportService.MaterializeSpecificObjectsForFile(assetsManager, matSf, kvp.Value, cancellationToken);
+                for (var i = 0; i < kvp.Value.Count; i++)
+                {
+                    if (!matSf.TryGetObject(kvp.Value[i], out var matObj) || matObj is not Material mat)
+                    {
+                        continue;
+                    }
+
+                    if (mat.m_Shader != null && !mat.m_Shader.IsNull)
+                    {
+                        TryAddPPtrRef(mat.assetsFile, mat.m_Shader.m_FileID, mat.m_Shader.m_PathID, shaderRefs);
+                    }
+
+                    var texEnvs = mat.m_SavedProperties?.m_TexEnvs;
+                    if (texEnvs != null)
+                    {
+                        for (var t = 0; t < texEnvs.Length; t++)
+                        {
+                            var texPtr = texEnvs[t].Value?.m_Texture;
+                            if (texPtr != null && !texPtr.IsNull)
+                            {
+                                TryAddPPtrRef(mat.assetsFile, texPtr.m_FileID, texPtr.m_PathID, textureRefs);
+                            }
+                        }
+                    }
+
+                    if (mat.m_Parent != null && !mat.m_Parent.IsNull)
+                    {
+                        var tempParent = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+                        TryAddPPtrRef(mat.assetsFile, mat.m_Parent.m_FileID, mat.m_Parent.m_PathID, tempParent);
+                        foreach (var parentKey in tempParent)
+                        {
+                            if (visitedMaterialKeys.Add(parentKey))
+                            {
+                                nextMaterialWave.Add(parentKey);
+                            }
+                        }
+                    }
+                }
+            }
+
+            currentMaterialWave = nextMaterialWave;
+        }
+
+        // Phase 4b: Materialize referenced TerrainData -> chase TerrainLayers & splat/alpha Textures.
+        if (terrainDataRefs.Count > 0)
+        {
+            var terrainLayerRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+            foreach (var kvp in GroupByFileName(terrainDataRefs))
+            {
+                if (!loadedFilesByName.TryGetValue(kvp.Key, out var tdSf)) continue;
+                SceneGlbExportService.MaterializeSpecificObjectsForFile(assetsManager, tdSf, kvp.Value, cancellationToken);
+                for (var i = 0; i < kvp.Value.Count; i++)
+                {
+                    if (!tdSf.TryGetObject(kvp.Value[i], out var tdObj) || tdObj is not TerrainData td) continue;
+                    var splatDb = td.m_SplatDatabase;
+                    if (splatDb == null) continue;
+                    if (splatDb.m_TerrainLayers != null)
+                    {
+                        for (var l = 0; l < splatDb.m_TerrainLayers.Count; l++)
+                        {
+                            var lp = splatDb.m_TerrainLayers[l];
+                            if (lp != null && !lp.IsNull) TryAddPPtrRef(td.assetsFile, lp.m_FileID, lp.m_PathID, terrainLayerRefs);
+                        }
+                    }
+                    if (splatDb.m_AlphaTextures != null)
+                    {
+                        for (var a = 0; a < splatDb.m_AlphaTextures.Count; a++)
+                        {
+                            var ap = splatDb.m_AlphaTextures[a];
+                            if (ap != null && !ap.IsNull) TryAddPPtrRef(td.assetsFile, ap.m_FileID, ap.m_PathID, textureRefs);
+                        }
+                    }
+                    if (splatDb.m_Splats != null)
+                    {
+                        for (var s = 0; s < splatDb.m_Splats.Count; s++)
+                        {
+                            var sp = splatDb.m_Splats[s];
+                            if (sp?.texture != null && !sp.texture.IsNull) TryAddPPtrRef(td.assetsFile, sp.texture.m_FileID, sp.texture.m_PathID, textureRefs);
+                            if (sp?.normalMap != null && !sp.normalMap.IsNull) TryAddPPtrRef(td.assetsFile, sp.normalMap.m_FileID, sp.normalMap.m_PathID, textureRefs);
+                        }
+                    }
+                }
+            }
+
+            if (terrainLayerRefs.Count > 0)
+            {
+                var layerFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                CollectFileNames(terrainLayerRefs, layerFiles);
+                EnsureExternalFilesLoaded(layerFiles);
+                foreach (var kvp in GroupByFileName(terrainLayerRefs))
+                {
+                    if (!loadedFilesByName.TryGetValue(kvp.Key, out var tlSf)) continue;
+                    SceneGlbExportService.MaterializeSpecificObjectsForFile(assetsManager, tlSf, kvp.Value, cancellationToken);
+                    for (var i = 0; i < kvp.Value.Count; i++)
+                    {
+                        if (!tlSf.TryGetObject(kvp.Value[i], out var tlObj) || tlObj is not TerrainLayer tl) continue;
+                        if (tl.m_DiffuseTexture != null && !tl.m_DiffuseTexture.IsNull) TryAddPPtrRef(tl.assetsFile, tl.m_DiffuseTexture.m_FileID, tl.m_DiffuseTexture.m_PathID, textureRefs);
+                        if (tl.m_NormalMapTexture != null && !tl.m_NormalMapTexture.IsNull) TryAddPPtrRef(tl.assetsFile, tl.m_NormalMapTexture.m_FileID, tl.m_NormalMapTexture.m_PathID, textureRefs);
+                        if (tl.m_MaskMapTexture != null && !tl.m_MaskMapTexture.IsNull) TryAddPPtrRef(tl.assetsFile, tl.m_MaskMapTexture.m_FileID, tl.m_MaskMapTexture.m_PathID, textureRefs);
+                    }
+                }
+            }
+        }
+
+        // Phase 4c: Materialize referenced Sprites -> chase SpriteAtlas & Textures.
+        if (spriteRefs.Count > 0)
+        {
+            var spriteAtlasRefs = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+            foreach (var kvp in GroupByFileName(spriteRefs))
+            {
+                if (!loadedFilesByName.TryGetValue(kvp.Key, out var spSf)) continue;
+                SceneGlbExportService.MaterializeSpecificObjectsForFile(assetsManager, spSf, kvp.Value, cancellationToken);
+                for (var i = 0; i < kvp.Value.Count; i++)
+                {
+                    if (!spSf.TryGetObject(kvp.Value[i], out var spObj) || spObj is not Sprite sp) continue;
+                    if (sp.m_RD?.texture != null && !sp.m_RD.texture.IsNull) TryAddPPtrRef(sp.assetsFile, sp.m_RD.texture.m_FileID, sp.m_RD.texture.m_PathID, textureRefs);
+                    if (sp.m_RD?.alphaTexture != null && !sp.m_RD.alphaTexture.IsNull) TryAddPPtrRef(sp.assetsFile, sp.m_RD.alphaTexture.m_FileID, sp.m_RD.alphaTexture.m_PathID, textureRefs);
+                    if (sp.m_SpriteAtlas != null && !sp.m_SpriteAtlas.IsNull) TryAddPPtrRef(sp.assetsFile, sp.m_SpriteAtlas.m_FileID, sp.m_SpriteAtlas.m_PathID, spriteAtlasRefs);
+                }
+            }
+
+            if (spriteAtlasRefs.Count > 0)
+            {
+                var atlasFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                CollectFileNames(spriteAtlasRefs, atlasFiles);
+                EnsureExternalFilesLoaded(atlasFiles);
+                foreach (var kvp in GroupByFileName(spriteAtlasRefs))
+                {
+                    if (!loadedFilesByName.TryGetValue(kvp.Key, out var saSf)) continue;
+                    SceneGlbExportService.MaterializeSpecificObjectsForFile(assetsManager, saSf, kvp.Value, cancellationToken);
+                    for (var i = 0; i < kvp.Value.Count; i++)
+                    {
+                        if (!saSf.TryGetObject(kvp.Value[i], out var saObj) || saObj is not SpriteAtlas sa || sa.m_RenderDataMap == null) continue;
+                        foreach (var data in sa.m_RenderDataMap.Values)
+                        {
+                            if (data?.texture != null && !data.texture.IsNull) TryAddPPtrRef(sa.assetsFile, data.texture.m_FileID, data.texture.m_PathID, textureRefs);
+                            if (data?.alphaTexture != null && !data.alphaTexture.IsNull) TryAddPPtrRef(sa.assetsFile, data.alphaTexture.m_FileID, data.alphaTexture.m_PathID, textureRefs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 4d: If animations are enabled, materialize referenced AnimatorControllers/Overrides -> chase AnimationClips.
+        if (includeAnimations && controllerRefs.Count > 0)
+        {
+            var visitedControllers = new HashSet<(string FileName, long PathId)>(controllerRefs, DemandDrivenRefKeyComparer.Instance);
+            var currentControllers = new List<(string FileName, long PathId)>(controllerRefs);
+            for (var ctrlDepth = 0; ctrlDepth <= 4 && currentControllers.Count > 0; ctrlDepth++)
+            {
+                if (ctrlDepth > 0)
+                {
+                    var nextCtrlFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    CollectFileNames(currentControllers, nextCtrlFiles);
+                    EnsureExternalFilesLoaded(nextCtrlFiles);
+                }
+
+                var nextControllers = new List<(string FileName, long PathId)>();
+                foreach (var kvp in GroupByFileName(currentControllers))
+                {
+                    if (!loadedFilesByName.TryGetValue(kvp.Key, out var acSf)) continue;
+                    SceneGlbExportService.MaterializeSpecificObjectsForFile(assetsManager, acSf, kvp.Value, cancellationToken);
+                    for (var i = 0; i < kvp.Value.Count; i++)
+                    {
+                        if (!acSf.TryGetObject(kvp.Value[i], out var acObj)) continue;
+                        if (acObj is AnimatorController ac && ac.m_AnimationClips != null)
+                        {
+                            for (var c = 0; c < ac.m_AnimationClips.Length; c++)
+                            {
+                                var clipPtr = ac.m_AnimationClips[c];
+                                if (clipPtr != null && !clipPtr.IsNull) TryAddPPtrRef(ac.assetsFile, clipPtr.m_FileID, clipPtr.m_PathID, animClipRefs);
+                            }
+                        }
+                        else if (acObj is AnimatorOverrideController aoc)
+                        {
+                            if (aoc.m_Clips != null)
+                            {
+                                for (var c = 0; c < aoc.m_Clips.Length; c++)
+                                {
+                                    var overPtr = aoc.m_Clips[c]?.m_OverrideClip;
+                                    if (overPtr != null && !overPtr.IsNull) TryAddPPtrRef(aoc.assetsFile, overPtr.m_FileID, overPtr.m_PathID, animClipRefs);
+                                    var origPtr = aoc.m_Clips[c]?.m_OriginalClip;
+                                    if (origPtr != null && !origPtr.IsNull) TryAddPPtrRef(aoc.assetsFile, origPtr.m_FileID, origPtr.m_PathID, animClipRefs);
+                                }
+                            }
+                            if (aoc.m_Controller != null && !aoc.m_Controller.IsNull)
+                            {
+                                var tempBase = new HashSet<(string FileName, long PathId)>(DemandDrivenRefKeyComparer.Instance);
+                                TryAddPPtrRef(aoc.assetsFile, aoc.m_Controller.m_FileID, aoc.m_Controller.m_PathID, tempBase);
+                                foreach (var baseKey in tempBase)
+                                {
+                                    if (visitedControllers.Add(baseKey)) nextControllers.Add(baseKey);
+                                }
+                            }
+                        }
+                    }
+                }
+                currentControllers = nextControllers;
+            }
+        }
+
+        // Phase 5: Load ONLY distinct texture/shader/clip bundles with lazy block decompression, then
+        // materialize ONLY the exact referenced Meshes, Textures, Shaders, Avatars, AnimationClips, and MonoScripts!
+        reportProgress?.Invoke(15, $"Materializing referenced meshes, textures & shaders for {labelText}...");
+        var secondaryAssetFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectFileNames(textureRefs, secondaryAssetFileNames);
+        CollectFileNames(shaderRefs, secondaryAssetFileNames);
+        CollectFileNames(animClipRefs, secondaryAssetFileNames);
+        EnsureExternalFilesLoaded(secondaryAssetFileNames);
+
+        var finalRefsByFile = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+        void MergeFinalRefs(IEnumerable<(string FileName, long PathId)> refs)
+        {
+            foreach (var (fileName, pathId) in refs)
+            {
+                if (string.IsNullOrWhiteSpace(fileName) || pathId == 0) continue;
+                if (!finalRefsByFile.TryGetValue(fileName, out var set))
+                {
+                    set = new HashSet<long>();
+                    finalRefsByFile[fileName] = set;
+                }
+                set.Add(pathId);
+            }
+        }
+
+        MergeFinalRefs(meshRefs);
+        MergeFinalRefs(textureRefs);
+        MergeFinalRefs(shaderRefs);
+        MergeFinalRefs(avatarRefs);
+        MergeFinalRefs(animClipRefs);
+        MergeFinalRefs(monoScriptRefs);
+
+        foreach (var kvp in finalRefsByFile)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (loadedFilesByName.TryGetValue(kvp.Key, out var targetSf))
+            {
+                SceneGlbExportService.MaterializeSpecificObjectsForFile(assetsManager, targetSf, kvp.Value, cancellationToken);
+            }
+        }
+
+        // Phase 6: Lightweight Addressables catalog metadata load (no blind bundle loading) so
+        // SceneScriptSpawnAnalyzer can resolve m_AssetGUID on demand if ResolveStaticScriptSpawns is enabled.
+        if (initialDiskPaths.Count > 0 || !string.IsNullOrWhiteSpace(projectRoot))
+        {
+            var catalogs = AddressablesCatalogDependencyResolver.LoadCatalogsForFiles(initialDiskPaths, projectRoot);
+            if (catalogs.Count > 0)
+            {
+                result.AddressablesCatalogs.AddRange(catalogs);
+            }
+        }
+
+        foreach (var loadedName in loadedFileNames)
+        {
+            missingDepsSet.Remove(loadedName);
+        }
+
+        result.ResolvedDependencies.AddRange(resolvedDepsSet.OrderBy(static s => s, StringComparer.Ordinal));
+        result.MissingDependencies.AddRange(missingDepsSet.OrderBy(static s => s, StringComparer.Ordinal));
+        return result;
     }
 
     private Mesh? ResolveSceneMeshForRenderer(Renderer renderer, SceneExportResolverContext context)

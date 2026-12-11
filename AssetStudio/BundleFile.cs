@@ -1305,11 +1305,11 @@ namespace AssetStudio
             {
                 throw new EndOfStreamException($"Compressed blocks info size {compressedSize} exceeds remaining bundle stream.");
             }
-            else if (m_Header.size < headerEnd || compressedSize > m_Header.size - headerEnd)
+            else if (m_Header.size != 0 && (m_Header.size < headerEnd || compressedSize > m_Header.size - headerEnd))
             {
                 throw new InvalidDataException("Compressed blocks info extends beyond the declared UnityFS bundle.");
             }
-            if (uncompressedSize < minTableSize || (stored && compressedSize != uncompressedSize))
+            if (stored && compressedSize != uncompressedSize)
             {
                 throw new InvalidDataException($"Invalid UnityFS blocks info sizes (compressed {compressedSize}, uncompressed {uncompressedSize}).");
             }
@@ -1326,7 +1326,7 @@ namespace AssetStudio
 
             // Reserve for the buffers and worst-case object expansion in one lease.
             // Both entry types cost more per input byte than UTF-16 paths.
-            long entryBytes = uncompressedSize - minTableSize;
+            long entryBytes = Math.Max(0, uncompressedSize - minTableSize);
             long maxMaterializationBytes = tableOverheadBytes + Math.Max(
                 entryBytes * blockEntryMemoryBytes / entrySize, entryBytes * nodeEntryMemoryBytes / minNodeEntrySize);
             int pooledBufferBytes = budgeted && tableBufferBytes <= maxSharedPoolBufferBytes

@@ -18,11 +18,11 @@ namespace AssetStudio.Tests
         private const string RunEnvVar = "ASSETSTUDIO_RUN_UNITY_IMPORT_TESTS";
         private const string FilterEnvVar = "ASSETSTUDIO_UNITY_EDITOR_FILTER";
         private const string HubRootEnvVar = "ASSETSTUDIO_UNITY_HUB_ROOT";
+        private const string AltHubRootEnvVar = "UNITY_HUB_EDITOR_ROOT";
+        private const string UnityEditorPathEnvVar = "UNITY_EDITOR_PATH";
         private const string TuanjieRootEnvVar = "ASSETSTUDIO_TUANJIE_ROOT";
+        private const string AltTuanjieRootEnvVar = "TUANJIE_HUB_EDITOR_ROOT";
         private const string WorkRootEnvVar = "ASSETSTUDIO_UNITY_IMPORT_WORK_ROOT";
-
-        private const string DefaultUnityHubRoot = @"F:\Unity\Hub\Editor";
-        private const string DefaultTuanjieRoot = @"F:\Unity\Tuanjie";
 
         private static readonly TimeSpan PerEditorTimeout = TimeSpan.FromSeconds(240);
 
@@ -68,15 +68,26 @@ namespace AssetStudio.Tests
             string? tuanjieRoot = null)
         {
             var results = new List<InstalledUnityEditor>();
+            var seenExecutables = new HashSet<string>(
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-            string hubRoot = string.IsNullOrWhiteSpace(unityHubRoot) ? DefaultUnityHubRoot : unityHubRoot;
-            if (Directory.Exists(hubRoot))
+            bool explicitHubRoot = !string.IsNullOrWhiteSpace(unityHubRoot);
+            bool explicitTuanjieRoot = !string.IsNullOrWhiteSpace(tuanjieRoot);
+
+            string? hubRoot = explicitHubRoot
+                ? unityHubRoot
+                : FirstNonEmpty(
+                    Environment.GetEnvironmentVariable(HubRootEnvVar),
+                    Environment.GetEnvironmentVariable(AltHubRootEnvVar),
+                    GetDefaultUnityHubRoot());
+
+            if (!string.IsNullOrWhiteSpace(hubRoot) && Directory.Exists(hubRoot))
             {
                 foreach (string versionDir in Directory.GetDirectories(hubRoot).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
                 {
                     string version = Path.GetFileName(versionDir);
-                    string exePath = Path.Combine(versionDir, "Editor", "Unity.exe");
-                    if (File.Exists(exePath))
+                    string? exePath = TryFindEditorExecutable(versionDir, isTuanjie: false);
+                    if (exePath != null && seenExecutables.Add(Path.GetFullPath(exePath)))
                     {
                         results.Add(new InstalledUnityEditor(
                             DisplayName: $"Unity {version}",
@@ -87,16 +98,38 @@ namespace AssetStudio.Tests
                 }
             }
 
-            string tjRoot = string.IsNullOrWhiteSpace(tuanjieRoot) ? DefaultTuanjieRoot : tuanjieRoot;
-            if (Directory.Exists(tjRoot))
+            if (!explicitHubRoot)
+            {
+                string? directUnityExe = Environment.GetEnvironmentVariable(UnityEditorPathEnvVar);
+                if (!string.IsNullOrWhiteSpace(directUnityExe) && File.Exists(directUnityExe))
+                {
+                    string fullExe = Path.GetFullPath(directUnityExe);
+                    if (seenExecutables.Add(fullExe))
+                    {
+                        string version = InferEditorVersionFromExecutablePath(fullExe);
+                        results.Add(new InstalledUnityEditor(
+                            DisplayName: $"Unity {version}",
+                            Version: version,
+                            IsTuanjie: false,
+                            ExecutablePath: fullExe));
+                    }
+                }
+            }
+
+            string? tjRoot = explicitTuanjieRoot
+                ? tuanjieRoot
+                : FirstNonEmpty(
+                    Environment.GetEnvironmentVariable(TuanjieRootEnvVar),
+                    Environment.GetEnvironmentVariable(AltTuanjieRootEnvVar),
+                    GetDefaultTuanjieRoot());
+
+            if (!string.IsNullOrWhiteSpace(tjRoot) && Directory.Exists(tjRoot))
             {
                 foreach (string versionDir in Directory.GetDirectories(tjRoot).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
                 {
                     string version = Path.GetFileName(versionDir);
-                    string tuanjieExe = Path.Combine(versionDir, "Editor", "Tuanjie.exe");
-                    string unityExe = Path.Combine(versionDir, "Editor", "Unity.exe");
-                    string? exePath = File.Exists(tuanjieExe) ? tuanjieExe : (File.Exists(unityExe) ? unityExe : null);
-                    if (exePath != null)
+                    string? exePath = TryFindEditorExecutable(versionDir, isTuanjie: true);
+                    if (exePath != null && seenExecutables.Add(Path.GetFullPath(exePath)))
                     {
                         results.Add(new InstalledUnityEditor(
                             DisplayName: $"Tuanjie {version}",
@@ -108,6 +141,123 @@ namespace AssetStudio.Tests
             }
 
             return results;
+        }
+
+        private static string? FirstNonEmpty(params string?[] candidates)
+        {
+            foreach (string? candidate in candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(candidate))
+                {
+                    return candidate.Trim();
+                }
+            }
+
+            return null;
+        }
+
+        private static string? GetDefaultUnityHubRoot()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                return string.IsNullOrWhiteSpace(programFiles)
+                    ? null
+                    : Path.Combine(programFiles, "Unity", "Hub", "Editor");
+            }
+
+            if (OperatingSystem.IsMacOS())
+            {
+                return "/Applications/Unity/Hub/Editor";
+            }
+
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return string.IsNullOrWhiteSpace(userProfile)
+                ? null
+                : Path.Combine(userProfile, "Unity", "Hub", "Editor");
+        }
+
+        private static string? GetDefaultTuanjieRoot()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                return string.IsNullOrWhiteSpace(programFiles)
+                    ? null
+                    : Path.Combine(programFiles, "Tuanjie", "Hub", "Editor");
+            }
+
+            if (OperatingSystem.IsMacOS())
+            {
+                return "/Applications/Tuanjie/Hub/Editor";
+            }
+
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return string.IsNullOrWhiteSpace(userProfile)
+                ? null
+                : Path.Combine(userProfile, "Tuanjie", "Hub", "Editor");
+        }
+
+        private static string? TryFindEditorExecutable(string versionDir, bool isTuanjie)
+        {
+            string[] candidates;
+            if (OperatingSystem.IsWindows())
+            {
+                candidates = isTuanjie
+                    ? new[]
+                    {
+                        Path.Combine(versionDir, "Editor", "Tuanjie.exe"),
+                        Path.Combine(versionDir, "Editor", "Unity.exe")
+                    }
+                    : new[] { Path.Combine(versionDir, "Editor", "Unity.exe") };
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                candidates = isTuanjie
+                    ? new[]
+                    {
+                        Path.Combine(versionDir, "Tuanjie.app", "Contents", "MacOS", "Tuanjie"),
+                        Path.Combine(versionDir, "Unity.app", "Contents", "MacOS", "Unity")
+                    }
+                    : new[] { Path.Combine(versionDir, "Unity.app", "Contents", "MacOS", "Unity") };
+            }
+            else
+            {
+                candidates = isTuanjie
+                    ? new[]
+                    {
+                        Path.Combine(versionDir, "Editor", "Tuanjie"),
+                        Path.Combine(versionDir, "Editor", "Unity")
+                    }
+                    : new[] { Path.Combine(versionDir, "Editor", "Unity") };
+            }
+
+            foreach (string candidate in candidates)
+            {
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
+        }
+
+        private static string InferEditorVersionFromExecutablePath(string executablePath)
+        {
+            string? dir = Path.GetDirectoryName(executablePath);
+            for (int depth = 0; depth < 4 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string name = Path.GetFileName(dir);
+                if (Regex.IsMatch(name, @"^\d+\.\d+"))
+                {
+                    return name;
+                }
+
+                dir = Path.GetDirectoryName(dir);
+            }
+
+            return "custom";
         }
 
         private static string FindUnityFixture(params string[] relativeParts)

@@ -952,6 +952,8 @@ public class SceneGlbExporter
         cancellationToken.ThrowIfCancellationRequested();
 
         FileReader? localReader = null;
+        var projectIndex = assetsManager?.ProjectIndex;
+        var fileOrigin = projectIndex != null ? AssetHandleOrigin.Intern(sourceFile) : null;
         try
         {
             var infos = sourceFile.m_Objects;
@@ -986,13 +988,16 @@ public class SceneGlbExporter
                     var obj = AssetsManager.CreateObjectFromReader(objectReader);
                     sourceFile.AddObject(obj);
 
-                    var handle = assetsManager?.ProjectIndex?.GetHandle(sourceFile, objectInfo.m_PathID);
-                    if (handle != null)
+                    if (projectIndex != null && fileOrigin != null)
                     {
-                        handle.RealObject = obj;
-                        if (assetsManager!.LazyLoading)
+                        var handle = projectIndex.GetHandle(new AssetHandleKey(fileOrigin.KeyOriginId, objectInfo.m_PathID));
+                        if (handle != null)
                         {
-                            assetsManager.LruCache.RecordAccess(handle);
+                            handle.RealObject = obj;
+                            if (assetsManager!.LazyLoading)
+                            {
+                                assetsManager.LruCache.RecordAccess(handle);
+                            }
                         }
                     }
                 }
@@ -1014,6 +1019,84 @@ public class SceneGlbExporter
                 EnsureGameObjectComponentsLinked(go);
             }
         }
+    }
+
+    public static int MaterializeSpecificObjectsForFile(
+        AssetsManager? assetsManager,
+        SerializedFile sourceFile,
+        IReadOnlyCollection<long> pathIds,
+        CancellationToken cancellationToken = default)
+    {
+        if (sourceFile?.reader == null || pathIds == null || pathIds.Count == 0 || sourceFile.ObjectInfoDic == null)
+        {
+            return 0;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        int materializedCount = 0;
+        FileReader? localReader = null;
+        var projectIndex = assetsManager?.ProjectIndex;
+        var fileOrigin = projectIndex != null ? AssetHandleOrigin.Intern(sourceFile) : null;
+        try
+        {
+            int checkedCount = 0;
+            foreach (var pathId in pathIds)
+            {
+                if ((checkedCount++ & 63) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                if (pathId == 0)
+                {
+                    continue;
+                }
+
+                if (sourceFile.TryGetObject(pathId, out var existing) && existing != null)
+                {
+                    continue;
+                }
+
+                if (!sourceFile.ObjectInfoDic.TryGetValue(pathId, out var objectInfo) || objectInfo == null)
+                {
+                    continue;
+                }
+
+                localReader ??= sourceFile.reader.Clone();
+                try
+                {
+                    var objectReader = new ObjectReader(localReader, sourceFile, objectInfo);
+                    var obj = AssetsManager.CreateObjectFromReader(objectReader);
+                    sourceFile.AddObject(obj);
+                    materializedCount++;
+
+                    if (projectIndex != null && fileOrigin != null)
+                    {
+                        var handle = projectIndex.GetHandle(new AssetHandleKey(fileOrigin.KeyOriginId, objectInfo.m_PathID));
+                        if (handle != null)
+                        {
+                            handle.RealObject = obj;
+                            if (assetsManager!.LazyLoading)
+                            {
+                                assetsManager.LruCache.RecordAccess(handle);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    var classId = ClassIDTypeHelper.FromClassId(objectInfo.classID);
+                    Logger.Warning($"Scene export skipped object {classId} PathID={objectInfo.m_PathID} in '{sourceFile.fileName}': {ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            localReader?.Dispose();
+        }
+
+        return materializedCount;
     }
 
     /// <summary>
@@ -1122,9 +1205,71 @@ public class SceneGlbExporter
             return;
         }
 
-        foreach (var compPtr in go.m_Components)
+        var ownerFile = go.assetsFile;
+        var ownerInfoDic = ownerFile?.ObjectInfoDic;
+        for (int i = 0; i < go.m_Components.Length; i++)
         {
-            if (compPtr == null || compPtr.IsNull || !compPtr.TryGet(out var comp) || comp == null)
+            var compPtr = go.m_Components[i];
+            if (compPtr == null || compPtr.IsNull)
+            {
+                continue;
+            }
+
+            SerializedFile? sourceFile = compPtr.m_FileID == 0
+                ? ownerFile
+                : (compPtr.TryGetAssetsFile(out var extFile) ? extFile : null);
+
+            var infoDic = ReferenceEquals(sourceFile, ownerFile) ? ownerInfoDic : sourceFile?.ObjectInfoDic;
+            if (infoDic != null && infoDic.TryGetValue(compPtr.m_PathID, out var info) && info != null)
+            {
+                var classId = ClassIDTypeHelper.FromClassId(info.classID);
+                switch (classId)
+                {
+                    case ClassIDType.Transform:
+                    case ClassIDType.RectTransform:
+                        if (go.m_Transform != null) continue;
+                        break;
+                    case ClassIDType.MeshRenderer:
+                        if (go.m_MeshRenderer != null) continue;
+                        break;
+                    case ClassIDType.MeshFilter:
+                        if (go.m_MeshFilter != null) continue;
+                        break;
+                    case ClassIDType.SkinnedMeshRenderer:
+                        if (go.m_SkinnedMeshRenderer != null) continue;
+                        break;
+                    case ClassIDType.SpriteRenderer:
+                        if (go.m_SpriteRenderer != null) continue;
+                        break;
+                    case ClassIDType.Animator:
+                        if (go.m_Animator != null) continue;
+                        break;
+                    case ClassIDType.Animation:
+                        if (go.m_Animation != null) continue;
+                        break;
+                    default:
+                        continue;
+                }
+            }
+
+            Component? comp = null;
+            if (compPtr.m_FileID == 0 && ownerFile != null)
+            {
+                if (ownerFile.TryGetObject(compPtr.m_PathID, out var localObj))
+                {
+                    comp = localObj as Component;
+                }
+                else
+                {
+                    compPtr.TryGet(out comp);
+                }
+            }
+            else
+            {
+                compPtr.TryGet(out comp);
+            }
+
+            if (comp == null)
             {
                 continue;
             }

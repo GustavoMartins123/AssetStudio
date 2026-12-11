@@ -37,37 +37,48 @@ internal static class FFmpegRuntime
         return null;
     }
 
-    private static string[] GetCandidateDirectories(string baseDir)
+    private static System.Collections.Generic.IEnumerable<string> GetCandidateDirectories(string baseDir)
     {
+        foreach (var envVar in new[] { "ASSETSTUDIO_FFMPEG_DIR", "FFMPEG_LINUX_DIR", "ASSETSTUDIO_FFMPEG_SOURCE_DIR" })
+        {
+            var overrideDir = Environment.GetEnvironmentVariable(envVar);
+            if (!string.IsNullOrWhiteSpace(overrideDir))
+                yield return overrideDir.Trim();
+        }
+
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            return new[]
-            {
-                baseDir,
-                Path.Combine(baseDir, Environment.Is64BitProcess ? "x64" : "x86"),
-                Path.Combine(baseDir, "ffmpeg"),
-                Path.Combine(baseDir, "runtimes", Environment.Is64BitProcess ? "win-x64" : "win-x86", "native")
-            };
+            yield return baseDir;
+            yield return Path.Combine(baseDir, Environment.Is64BitProcess ? "x64" : "x86");
+            yield return Path.Combine(baseDir, "ffmpeg");
+            yield return Path.Combine(baseDir, "runtimes", Environment.Is64BitProcess ? "win-x64" : "win-x86", "native");
+            yield break;
         }
 
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
         {
-            return new[]
-            {
-                baseDir,
-                Path.Combine(baseDir, "x64", "ffmpeg"),
-                Path.Combine(baseDir, "ffmpeg"),
-                Path.Combine(baseDir, "runtimes", "linux-x64", "native")
-            };
+            string archFolder = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64";
+            string ridFolder = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "linux-arm64" : "linux-x64";
+
+            yield return baseDir;
+            yield return Path.Combine(baseDir, archFolder, "ffmpeg");
+            yield return Path.Combine(baseDir, "x64", "ffmpeg");
+            yield return Path.Combine(baseDir, "ffmpeg");
+            yield return Path.Combine(baseDir, "runtimes", ridFolder, "native");
+            yield return Path.Combine(baseDir, "runtimes", "linux-x64", "native");
+            yield return Path.Combine(baseDir, "runtimes", "linux-arm64", "native");
+            yield return "/usr/lib/x86_64-linux-gnu";
+            yield return "/usr/lib/aarch64-linux-gnu";
+            yield return "/usr/lib64";
+            yield return "/usr/lib";
+            yield return "/usr/local/lib";
+            yield break;
         }
 
-        return new[]
-        {
-            baseDir,
-            Path.Combine(baseDir, "ffmpeg"),
-            Path.Combine(baseDir, "runtimes", "osx-x64", "native"),
-            Path.Combine(baseDir, "runtimes", "osx-arm64", "native")
-        };
+        yield return baseDir;
+        yield return Path.Combine(baseDir, "ffmpeg");
+        yield return Path.Combine(baseDir, "runtimes", "osx-x64", "native");
+        yield return Path.Combine(baseDir, "runtimes", "osx-arm64", "native");
     }
 
     private static bool HasRequiredLibraries(string directory)

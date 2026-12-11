@@ -69,7 +69,29 @@ public sealed class SceneScriptSpawnAnalyzer
         "MonoScript",
         "VideoClip",
         "PhysicMaterial",
-        "PhysicsMaterial2D"
+        "PhysicsMaterial2D",
+        "MeshRenderer",
+        "SkinnedMeshRenderer",
+        "Renderer",
+        "MeshFilter",
+        "ParticleSystem",
+        "ParticleSystemRenderer",
+        "Light",
+        "Camera",
+        "Animator",
+        "Animation",
+        "AudioSource",
+        "Collider",
+        "BoxCollider",
+        "MeshCollider",
+        "SphereCollider",
+        "CapsuleCollider",
+        "Rigidbody",
+        "Canvas",
+        "VolumeProfile",
+        "TerrainData",
+        "LightProbes",
+        "ReflectionProbe"
     };
 
     private static readonly string[] NonPrefabAssetExtensions =
@@ -96,7 +118,11 @@ public sealed class SceneScriptSpawnAnalyzer
         public required Dictionary<string, MonoIlScriptSignals?> IlSignalCache { get; init; }
         public required IReadOnlyList<SerializedFile> LoadedSerializedFiles { get; init; }
         public required HashSet<string> ActivePrefabChain { get; init; }
+        public Dictionary<TypeTree, Dictionary<string, string>> TopLevelFieldTypeCache { get; } = new(ReferenceEqualityComparer.Instance);
+        public Dictionary<TypeTree, Dictionary<string, string>> TypeTreePathTypeCache { get; } = new(ReferenceEqualityComparer.Instance);
     }
+
+    internal int LastSerializedFilesSnapshotCount { get; private set; }
 
     public SceneScriptSpawnAnalysisResult AnalyzeScene(
         IReadOnlyList<GameObject> sceneRootGameObjects,
@@ -118,6 +144,8 @@ public sealed class SceneScriptSpawnAnalyzer
         var loadedFiles = new List<SerializedFile>();
         var seenFiles = new HashSet<SerializedFile>();
 
+        LastSerializedFilesSnapshotCount = 0;
+        int snapshotCount = 0;
         CollectHierarchy(
             sceneRootGameObjects,
             effectiveOptions.IncludeInactiveGameObjects,
@@ -126,7 +154,9 @@ public sealed class SceneScriptSpawnAnalyzer
             sceneTransformIds,
             loadedFiles,
             seenFiles,
+            ref snapshotCount,
             cancellationToken);
+        LastSerializedFilesSnapshotCount = snapshotCount;
 
         var ctx = new ExtractionContext
         {
@@ -168,11 +198,13 @@ public sealed class SceneScriptSpawnAnalyzer
         List<(GameObject GameObject, string Path)> orderedOut,
         HashSet<(string FileName, long PathId)> goIdsOut,
         HashSet<(string FileName, long PathId)> trIdsOut,
-        List<SerializedFile> loadedFilesOut,
-        HashSet<SerializedFile> seenFiles,
+        List<SerializedFile>? loadedFilesOut,
+        HashSet<SerializedFile>? seenFiles,
+        ref int snapshotCount,
         CancellationToken cancellationToken)
     {
         var visited = new HashSet<GameObject>();
+        var uniqueSourceFiles = loadedFilesOut != null ? new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance) : null;
         var stack = new Stack<(GameObject Go, string ParentPath)>();
 
         for (int i = roots.Count - 1; i >= 0; i--)
@@ -197,7 +229,10 @@ public sealed class SceneScriptSpawnAnalyzer
                 continue;
             }
 
-            RegisterSerializedFiles(go.assetsFile, loadedFilesOut, seenFiles);
+            if (uniqueSourceFiles != null && go.assetsFile != null)
+            {
+                uniqueSourceFiles.Add(go.assetsFile);
+            }
             EnsureTransformLinked(go);
 
             var name = string.IsNullOrWhiteSpace(go.m_Name) ? $"GameObject_{go.m_PathID}" : go.m_Name;
@@ -234,12 +269,23 @@ public sealed class SceneScriptSpawnAnalyzer
                 }
             }
         }
+
+        if (uniqueSourceFiles != null && loadedFilesOut != null && seenFiles != null)
+        {
+            var seenManagers = new HashSet<AssetsManager>(ReferenceEqualityComparer.Instance);
+            foreach (var sf in uniqueSourceFiles)
+            {
+                RegisterSerializedFiles(sf, loadedFilesOut, seenFiles, seenManagers, ref snapshotCount);
+            }
+        }
     }
 
     private static void RegisterSerializedFiles(
         SerializedFile? file,
         List<SerializedFile> loadedFilesOut,
-        HashSet<SerializedFile> seenFiles)
+        HashSet<SerializedFile> seenFiles,
+        HashSet<AssetsManager> seenManagers,
+        ref int snapshotCount)
     {
         if (file != null && seenFiles.Add(file))
         {
@@ -247,16 +293,13 @@ public sealed class SceneScriptSpawnAnalyzer
         }
 
         var manager = file?.assetsManager;
-        if (manager == null)
+        if (manager == null || !seenManagers.Add(manager))
         {
             return;
         }
 
-        SerializedFile[] snapshot;
-        lock (manager.loadLock)
-        {
-            snapshot = manager.assetsFileList.ToArray();
-        }
+        var snapshot = manager.SnapshotAssetsFiles();
+        snapshotCount++;
 
         for (int i = 0; i < snapshot.Length; i++)
         {
@@ -278,7 +321,7 @@ public sealed class SceneScriptSpawnAnalyzer
         for (int i = 0; i < go.m_Components.Length; i++)
         {
             var compPtr = go.m_Components[i];
-            if (compPtr != null && !compPtr.IsNull && compPtr.TryGet(out var comp) && comp is Transform tr)
+            if (compPtr != null && !compPtr.IsNull && compPtr.TryGet<Transform>(out var tr) && tr != null)
             {
                 go.m_Transform = tr;
                 break;
@@ -302,6 +345,8 @@ public sealed class SceneScriptSpawnAnalyzer
 
         EnsureTransformLinked(go);
 
+        var ownerFile = go.assetsFile;
+        var ownerInfoDic = ownerFile?.ObjectInfoDic;
         for (int i = 0; i < go.m_Components.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -317,7 +362,16 @@ public sealed class SceneScriptSpawnAnalyzer
                 continue;
             }
 
-            if (!compPtr.TryGet(out var comp) || comp is not MonoBehaviour mb)
+            if (compPtr.m_FileID == 0
+                && ownerInfoDic != null
+                && ownerInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                && compInfo != null
+                && compInfo.classID != (int)ClassIDType.MonoBehaviour)
+            {
+                continue;
+            }
+
+            if (!compPtr.TryGet<MonoBehaviour>(out var mb) || mb == null)
             {
                 continue;
             }
@@ -357,12 +411,22 @@ public sealed class SceneScriptSpawnAnalyzer
             : $"{scriptNamespace}.{scriptClassName}";
 
         var (fields, typeTree) = ReadMonoBehaviourFields(mb, ctx.Options);
-        var fieldTypeMap = typeTree != null
-            ? TypeTreeScriptReconstructor.ExtractTopLevelFieldTypes(typeTree)
-            : null;
-        var pptrFieldTypeByPath = typeTree != null
-            ? ExtractTypeTreeFieldTypes(typeTree)
-            : null;
+        Dictionary<string, string>? fieldTypeMap = null;
+        Dictionary<string, string>? pptrFieldTypeByPath = null;
+        if (typeTree != null)
+        {
+            if (!ctx.TopLevelFieldTypeCache.TryGetValue(typeTree, out fieldTypeMap))
+            {
+                fieldTypeMap = TypeTreeScriptReconstructor.ExtractTopLevelFieldTypes(typeTree);
+                ctx.TopLevelFieldTypeCache[typeTree] = fieldTypeMap;
+            }
+
+            if (!ctx.TypeTreePathTypeCache.TryGetValue(typeTree, out pptrFieldTypeByPath))
+            {
+                pptrFieldTypeByPath = ExtractTypeTreeFieldTypes(typeTree);
+                ctx.TypeTreePathTypeCache[typeTree] = pptrFieldTypeByPath;
+            }
+        }
 
         MonoIlScriptSignals? ilSignals = null;
         if (ctx.Options.EnableMonoIlConfidenceBoost
@@ -942,8 +1006,7 @@ public sealed class SceneScriptSpawnAnalyzer
             var prefabSubtree = new List<(GameObject GameObject, string Path)>();
             var dummyGoIds = new HashSet<(string, long)>();
             var dummyTrIds = new HashSet<(string, long)>();
-            var dummyFiles = new List<SerializedFile>();
-            var dummySeen = new HashSet<SerializedFile>();
+            int ignoredSnapshotCount = 0;
 
             CollectHierarchy(
                 new[] { prefabRoot },
@@ -951,8 +1014,9 @@ public sealed class SceneScriptSpawnAnalyzer
                 prefabSubtree,
                 dummyGoIds,
                 dummyTrIds,
-                dummyFiles,
-                dummySeen,
+                loadedFilesOut: null,
+                seenFiles: null,
+                ref ignoredSnapshotCount,
                 cancellationToken);
 
             for (int i = 0; i < prefabSubtree.Count; i++)
@@ -1133,7 +1197,84 @@ public sealed class SceneScriptSpawnAnalyzer
     {
         if (sourceFile != null)
         {
+            // Intra-file reference (fileId == 0): target lives in sourceFile itself.
+            // Never invoke ExternalGameObjectResolver and immediately reject non-GameObject/non-Transform targets.
+            if (fileId == 0)
+            {
+                if (sourceFile.TryGetObject(pathId, out var localObj) && localObj != null)
+                {
+                    if (localObj is GameObject localGo)
+                    {
+                        return localGo;
+                    }
+                    if (localObj is Transform localTr && localTr.m_GameObject != null && localTr.m_GameObject.TryGet(out var localTrGo))
+                    {
+                        return localTrGo;
+                    }
+                    return null;
+                }
+
+                if (sourceFile.ObjectInfoDic != null
+                    && sourceFile.ObjectInfoDic.TryGetValue(pathId, out var localInfo)
+                    && localInfo != null)
+                {
+                    var localClassId = ClassIDTypeHelper.FromClassId(localInfo.classID);
+                    if (localClassId != ClassIDType.GameObject
+                        && localClassId != ClassIDType.Transform
+                        && localClassId != ClassIDType.RectTransform)
+                    {
+                        return null;
+                    }
+                }
+
+                var localPptr = new PPtr<Object>(0, pathId, sourceFile);
+                if (localPptr.TryGet(out var resolvedLocalObj) && resolvedLocalObj != null)
+                {
+                    if (resolvedLocalObj is GameObject resolvedLocalGo)
+                    {
+                        return resolvedLocalGo;
+                    }
+                    if (resolvedLocalObj is Transform resolvedLocalTr
+                        && resolvedLocalTr.m_GameObject != null
+                        && resolvedLocalTr.m_GameObject.TryGet(out var resolvedLocalTrGo))
+                    {
+                        return resolvedLocalTrGo;
+                    }
+                }
+
+                return null;
+            }
+
             var pptr = new PPtr<Object>(fileId, pathId, sourceFile);
+            if (pptr.TryGetAssetsFile(out var targetFile) && targetFile != null)
+            {
+                if (targetFile.TryGetObject(pathId, out var existingExt) && existingExt != null)
+                {
+                    if (existingExt is GameObject extGo)
+                    {
+                        return extGo;
+                    }
+                    if (existingExt is Transform extTr && extTr.m_GameObject != null && extTr.m_GameObject.TryGet(out var extTrGo))
+                    {
+                        return extTrGo;
+                    }
+                    return null;
+                }
+
+                if (targetFile.ObjectInfoDic != null
+                    && targetFile.ObjectInfoDic.TryGetValue(pathId, out var extInfo)
+                    && extInfo != null)
+                {
+                    var extClassId = ClassIDTypeHelper.FromClassId(extInfo.classID);
+                    if (extClassId != ClassIDType.GameObject
+                        && extClassId != ClassIDType.Transform
+                        && extClassId != ClassIDType.RectTransform)
+                    {
+                        return null;
+                    }
+                }
+            }
+
             if (pptr.TryGet(out var resolvedObj) && resolvedObj != null)
             {
                 if (resolvedObj is GameObject go)
@@ -1144,10 +1285,14 @@ public sealed class SceneScriptSpawnAnalyzer
                 {
                     return trGo;
                 }
+
+                // Target resolved to a valid non-GameObject/non-Transform object (e.g. MeshRenderer, Light,
+                // ParticleSystem, MonoBehaviour, Material) — never fall through to ExternalGameObjectResolver.
+                return null;
             }
         }
 
-        if (ctx.Options.ExternalGameObjectResolver != null)
+        if (fileId != 0 && ctx.Options.ExternalGameObjectResolver != null)
         {
             var customResolved = ctx.Options.ExternalGameObjectResolver(targetFileName, pathId);
             if (customResolved != null)
@@ -1156,7 +1301,7 @@ public sealed class SceneScriptSpawnAnalyzer
             }
         }
 
-        if (!string.IsNullOrEmpty(targetFileName))
+        if (fileId != 0 && !string.IsNullOrEmpty(targetFileName))
         {
             for (int i = 0; i < ctx.LoadedSerializedFiles.Count; i++)
             {
@@ -1170,6 +1315,7 @@ public sealed class SceneScriptSpawnAnalyzer
                 {
                     if (obj is GameObject go) return go;
                     if (obj is Transform tr && tr.m_GameObject != null && tr.m_GameObject.TryGet(out var trGo)) return trGo;
+                    return null;
                 }
             }
         }

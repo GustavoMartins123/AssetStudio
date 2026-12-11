@@ -727,7 +727,7 @@ namespace AssetStudio
                     continue;
                 }
 
-                if (!TryResolveComponent(go, compPtr, out var comp) || comp is not LODGroup lodGroup)
+                if (!TryResolveComponentOfType<LODGroup>(go, compPtr, out var lodGroup))
                 {
                     continue;
                 }
@@ -1002,18 +1002,79 @@ namespace AssetStudio
 
         private static bool TryResolveComponent(GameObject ownerGo, PPtr<Component> compPtr, [NotNullWhen(true)] out Component? component)
         {
+            return TryResolveComponentOfType(ownerGo, compPtr, out component);
+        }
+
+        private static bool TryResolveComponentOfType<TComp>(GameObject ownerGo, PPtr<Component> compPtr, [NotNullWhen(true)] out TComp? component)
+            where TComp : Component
+        {
             component = null;
-            if (compPtr.TryGet(out component) && component != null)
+            if (compPtr == null || compPtr.IsNull)
+            {
+                return false;
+            }
+
+            var ownerFile = ownerGo.assetsFile;
+            if (compPtr.m_FileID == 0 && ownerFile != null)
+            {
+                if (ownerFile.TryGetObject(compPtr.m_PathID, out var localObj) && localObj != null)
+                {
+                    if (localObj is TComp localComp)
+                    {
+                        component = localComp;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (ownerFile.ObjectInfoDic != null
+                    && ownerFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var localInfo)
+                    && localInfo != null
+                    && !AssetsManager.IsClassIdCompatibleWith<TComp>(ClassIDTypeHelper.FromClassId(localInfo.classID)))
+                {
+                    return false;
+                }
+
+                return compPtr.TryGet<TComp>(out component) && component != null;
+            }
+
+            if (compPtr.TryGetAssetsFile(out var targetFile) && targetFile != null)
+            {
+                if (targetFile.TryGetObject(compPtr.m_PathID, out var targetObj) && targetObj != null)
+                {
+                    if (targetObj is TComp targetComp)
+                    {
+                        component = targetComp;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (targetFile.ObjectInfoDic != null
+                    && targetFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var targetInfo)
+                    && targetInfo != null
+                    && !AssetsManager.IsClassIdCompatibleWith<TComp>(ClassIDTypeHelper.FromClassId(targetInfo.classID)))
+                {
+                    return false;
+                }
+            }
+
+            if (compPtr.TryGet<TComp>(out component) && component != null)
             {
                 return true;
             }
 
-            foreach (var sf in SnapshotAssetsFiles(ownerGo.assetsFile?.assetsManager))
+            if (compPtr.m_FileID > 0)
             {
-                if (sf.TryGetObject(compPtr.m_PathID, out var obj) && obj is Component foundComp)
+                foreach (var sf in SnapshotAssetsFiles(ownerFile?.assetsManager))
                 {
-                    component = foundComp;
-                    return true;
+                    if (sf.TryGetObject(compPtr.m_PathID, out var obj) && obj is TComp foundComp)
+                    {
+                        component = foundComp;
+                        return true;
+                    }
                 }
             }
 
@@ -1022,16 +1083,43 @@ namespace AssetStudio
 
         private static Renderer? TryResolveRenderer(LODGroup lodGroup, PPtr<Renderer> rendPtr)
         {
+            if (rendPtr == null || rendPtr.IsNull)
+            {
+                return null;
+            }
+
+            var ownerFile = lodGroup.assetsFile;
+            if (rendPtr.m_FileID == 0 && ownerFile != null)
+            {
+                if (ownerFile.TryGetObject(rendPtr.m_PathID, out var localObj) && localObj != null)
+                {
+                    return localObj as Renderer;
+                }
+
+                if (ownerFile.ObjectInfoDic != null
+                    && ownerFile.ObjectInfoDic.TryGetValue(rendPtr.m_PathID, out var localInfo)
+                    && localInfo != null
+                    && !AssetsManager.IsClassIdCompatibleWith<Renderer>(ClassIDTypeHelper.FromClassId(localInfo.classID)))
+                {
+                    return null;
+                }
+
+                return rendPtr.TryGet(out var localRend) ? localRend : null;
+            }
+
             if (rendPtr.TryGet(out var renderer) && renderer != null)
             {
                 return renderer;
             }
 
-            foreach (var sf in SnapshotAssetsFiles(lodGroup.assetsFile?.assetsManager))
+            if (rendPtr.m_FileID > 0)
             {
-                if (sf.TryGetObject(rendPtr.m_PathID, out var obj) && obj is Renderer foundRend)
+                foreach (var sf in SnapshotAssetsFiles(ownerFile?.assetsManager))
                 {
-                    return foundRend;
+                    if (sf.TryGetObject(rendPtr.m_PathID, out var obj) && obj is Renderer foundRend)
+                    {
+                        return foundRend;
+                    }
                 }
             }
 
@@ -1060,12 +1148,7 @@ namespace AssetStudio
             for (int i = 0; i < gameObject.m_Components.Length; i++)
             {
                 var compPtr = gameObject.m_Components[i];
-                if (compPtr == null || compPtr.IsNull || !TryResolveComponent(gameObject, compPtr, out var comp))
-                {
-                    continue;
-                }
-
-                if (comp is not Terrain terrain)
+                if (compPtr == null || compPtr.IsNull || !TryResolveComponentOfType<Terrain>(gameObject, compPtr, out var terrain))
                 {
                     continue;
                 }
@@ -1161,10 +1244,30 @@ namespace AssetStudio
                 ? $"GameObject_{gameObject.m_PathID}"
                 : gameObject.m_Name;
 
+            var ownerFile = gameObject.assetsFile;
+            var ownerInfoDic = ownerFile?.ObjectInfoDic;
             for (int i = 0; i < gameObject.m_Components.Length; i++)
             {
                 var compPtr = gameObject.m_Components[i];
-                if (compPtr == null || compPtr.IsNull || !TryResolveComponent(gameObject, compPtr, out var comp))
+                if (compPtr == null || compPtr.IsNull)
+                {
+                    continue;
+                }
+
+                SerializedFile? sourceFile = compPtr.m_FileID == 0
+                    ? ownerFile
+                    : (compPtr.TryGetAssetsFile(out var extFile) ? extFile : null);
+                var infoDic = ReferenceEquals(sourceFile, ownerFile) ? ownerInfoDic : sourceFile?.ObjectInfoDic;
+                if (infoDic != null && infoDic.TryGetValue(compPtr.m_PathID, out var info) && info != null)
+                {
+                    var classId = ClassIDTypeHelper.FromClassId(info.classID);
+                    if (classId != ClassIDType.Camera && classId != ClassIDType.Light)
+                    {
+                        continue;
+                    }
+                }
+
+                if (!TryResolveComponent(gameObject, compPtr, out var comp))
                 {
                     continue;
                 }
@@ -3485,10 +3588,67 @@ namespace AssetStudio
                 return;
             }
 
+            var ownerFile = go.assetsFile;
+            var ownerInfoDic = ownerFile?.ObjectInfoDic;
             for (int i = 0; i < go.m_Components.Length; i++)
             {
                 var compPtr = go.m_Components[i];
-                if (compPtr == null || compPtr.IsNull || !compPtr.TryGet(out var comp))
+                if (compPtr == null || compPtr.IsNull)
+                {
+                    continue;
+                }
+
+                SerializedFile? sourceFile = compPtr.m_FileID == 0
+                    ? ownerFile
+                    : (compPtr.TryGetAssetsFile(out var extFile) ? extFile : null);
+                var infoDic = ReferenceEquals(sourceFile, ownerFile) ? ownerInfoDic : sourceFile?.ObjectInfoDic;
+                if (infoDic != null && infoDic.TryGetValue(compPtr.m_PathID, out var info) && info != null)
+                {
+                    var classId = ClassIDTypeHelper.FromClassId(info.classID);
+                    switch (classId)
+                    {
+                        case ClassIDType.Transform:
+                        case ClassIDType.RectTransform:
+                            if (go.m_Transform != null) continue;
+                            break;
+                        case ClassIDType.MeshRenderer:
+                            if (go.m_MeshRenderer != null) continue;
+                            break;
+                        case ClassIDType.MeshFilter:
+                            if (go.m_MeshFilter != null) continue;
+                            break;
+                        case ClassIDType.SkinnedMeshRenderer:
+                            if (go.m_SkinnedMeshRenderer != null) continue;
+                            break;
+                        case ClassIDType.Animator:
+                            if (go.m_Animator != null) continue;
+                            break;
+                        case ClassIDType.Animation:
+                            if (go.m_Animation != null) continue;
+                            break;
+                        default:
+                            continue;
+                    }
+                }
+
+                Component? comp = null;
+                if (compPtr.m_FileID == 0 && ownerFile != null)
+                {
+                    if (ownerFile.TryGetObject(compPtr.m_PathID, out var localObj))
+                    {
+                        comp = localObj as Component;
+                    }
+                    else
+                    {
+                        compPtr.TryGet(out comp);
+                    }
+                }
+                else
+                {
+                    compPtr.TryGet(out comp);
+                }
+
+                if (comp == null)
                 {
                     continue;
                 }

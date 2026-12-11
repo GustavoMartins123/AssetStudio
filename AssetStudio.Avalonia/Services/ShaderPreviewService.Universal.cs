@@ -45,6 +45,7 @@ internal static partial class ShaderPreviewService
         "_FORWARD_PLUS", "_CLUSTER_LIGHT_LOOP", "_ADDITIONAL_LIGHTS_VERTEX",
         "PROBE_VOLUMES_L1", "PROBE_VOLUMES_L2",
         "_LIGHT_LAYERS", "_DBUFFER_MRT1", "_DBUFFER_MRT2", "_DBUFFER_MRT3",
+        "_DECAL_LAYERS", "_SCREEN_SPACE_OCCLUSION",
         "_LIGHT_COOKIES", "_WRITE_RENDERING_LAYERS",
         "_SPOT", "_POINT",
         "_MAIN_LIGHT_SHADOWS", "_MAIN_LIGHT_SHADOWS_CASCADE", "_MAIN_LIGHT_SHADOWS_SCREEN",
@@ -151,6 +152,26 @@ internal static partial class ShaderPreviewService
                     {
                         primaryUniversalForwardFailed = true;
                     }
+                }
+            }
+        }
+
+        if (operations.Count == 0)
+        {
+            foreach (var definition in subShader.Passes.Where(pass =>
+                pass.Type == PassType.Normal && pass.HasDirect3D11
+                && UrpRenderPipelineProvider.Instance.IsColorPass(reader, pass, subShader.Passes, BuiltInLightingPass.None, 1)
+                && !IsShaderPassDisabled(material, pass.Name)
+                && !IsShaderPassDisabled(material, pass.LightMode)))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    operations.Add(new ShaderPreviewDraw(PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values), light));
+                }
+                catch (Exception error) when (error is NotSupportedException or System.IO.InvalidDataException)
+                {
+                    errors.Add($"{definition.DisplayName}: {error.Message}");
                 }
             }
         }
@@ -455,14 +476,21 @@ internal static partial class ShaderPreviewService
     {
         if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
         {
-            try
+            if (IsRuntimeRenderTextureReference(slot.m_Texture, material.assetsFile, loadExternalSources, cancellationToken))
             {
-                var asset = ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
-                return ReadTexture(asset, dimension, linearColorSpace: true, cache: cache);
+                // Runtime RenderTexture slots have no baked pixels on disk; fall through to declared/neutral fallback.
             }
-            catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
+            else
             {
-                Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                try
+                {
+                    var asset = ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
+                    return ReadTexture(asset, dimension, linearColorSpace: true, cache: cache);
+                }
+                catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
+                {
+                    Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                }
             }
         }
 
@@ -544,7 +572,7 @@ internal static partial class ShaderPreviewService
             "_GlossyEnvironmentColor" or "glossyEnvironmentColor" => new NumericsVector4(scene.AmbientLinear, 1),
             "_GlossyEnvironmentCubeMap_HDR" or "unity_SpecCube0_HDR" or "unity_SpecCube1_HDR"
                 or "unity_Lightmap_HDR" or "unity_DynamicLightmap_HDR" => new NumericsVector4(1, 1, 0, 0),
-            "unity_SpecCube0_Rotation" or "unity_SpecCube1_Rotation" or "urp_ReflProbes_Rotation" => NumericsVector4.UnitW,
+            "unity_SpecCube0_Rotation" or "unity_SpecCube0_ProbeRotation" or "unity_SpecCube1_Rotation" or "unity_SpecCube1_ProbeRotation" or "urp_ReflProbes_Rotation" => NumericsVector4.UnitW,
             "urp_ReflProbes_Count" => NumericsVector4.Zero,
             "_EnableProbeVolumes" => NumericsVector4.Zero,
             "_PoolDim_CellInMeters" or "_IndicesDim_IndexChunkSize" => NumericsVector4.One,
@@ -575,7 +603,7 @@ internal static partial class ShaderPreviewService
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat),
-            "_MainLightLayerMask" => new NumericsVector4(UrpRenderPipelineProvider.AllLightLayerMaskFloat, 0, 0, 0),
+            "_MainLightLayerMask" or "_DecalLayerMaskFromDecal" => new NumericsVector4(UrpRenderPipelineProvider.AllLightLayerMaskFloat, 0, 0, 0),
             "unity_WorldTransformParams" => new NumericsVector4(0f, 0f, 0f, UrpRenderPipelineProvider.ComputeWorldTransformSign(draw.Matrices)),
             "_ProjectionParams" => new NumericsVector4(-1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, 1f / ShaderPreviewCamera.Far),
             "_ZBufferParams" => DepthParameters(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far),

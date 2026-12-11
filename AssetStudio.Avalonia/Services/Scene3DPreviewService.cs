@@ -1644,7 +1644,11 @@ public static class Scene3DSceneBuilder
             reflectionProbes, resolveRef, resolveMaterialMeta, alreadyOpenScope: alreadyOpenScope);
         if (rs == null && lms == null && cameraData.Cameras.Length == 0 && cameraData.Volumes == null && cameraData.HdrpVolumes == null
             && cameraData.HdrpDecalProjectors is not { Length: > 0 }
-            && cameraData.ShaderError == null && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition)
+            && cameraData.UrpSettings == null
+            && cameraData.UrpDecalProjectors is not { Length: > 0 }
+            && cameraData.ShaderError == null
+            && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition
+            && cameraData.ActiveRenderPipeline != PlayerRenderPipelineSettings.Universal)
         {
             return;
         }
@@ -1685,6 +1689,8 @@ public static class Scene3DSceneBuilder
             ActiveRenderPipeline = cameraData.ActiveRenderPipeline,
             DefaultRenderer = cameraData.DefaultRenderer,
             CameraVolumes = cameraData.Volumes,
+            UrpSettings = cameraData.UrpSettings,
+            UrpDecalProjectors = cameraData.UrpDecalProjectors ?? Array.Empty<Scene3DHdrpDecalProjectorInfo>(),
             OriginalShaderError = cameraData.ShaderError,
             GroupSelectors = cameraData.Selectors,
             ShaderVectors = cameraData.ShaderVectors,
