@@ -129,7 +129,15 @@ public static class Scene3DMeshGeometryBuilder
     }
 
     public static Scene3DMeshGeometryPayload BuildFromMesh(Mesh? mesh, int firstSubMesh = 0, int subMeshCount = 0)
-        => BuildFromMesh(mesh, firstSubMesh, subMeshCount, null, null, deformedFrame: false);
+        => BuildFromMesh(mesh, firstSubMesh, subMeshCount, null, null, deformedFrame: false, out _, directReadContext: null);
+
+    public static Scene3DMeshGeometryPayload BuildFromMesh(
+        Mesh? mesh,
+        int firstSubMesh,
+        int subMeshCount,
+        MeshDirectSceneReadContext? directReadContext,
+        bool cacheBuffersForMultiSlice = true)
+        => BuildFromMesh(mesh, firstSubMesh, subMeshCount, null, null, deformedFrame: false, out _, directReadContext, cacheBuffersForMultiSlice);
 
     public static Scene3DMeshGeometryPayload BuildFromMesh(
         Mesh? mesh,
@@ -138,7 +146,7 @@ public static class Scene3DMeshGeometryBuilder
         float[]? positionOverride,
         float[]? normalOverride,
         bool deformedFrame)
-        => BuildFromMesh(mesh, firstSubMesh, subMeshCount, positionOverride, normalOverride, deformedFrame, out _);
+        => BuildFromMesh(mesh, firstSubMesh, subMeshCount, positionOverride, normalOverride, deformedFrame, out _, directReadContext: null);
 
     internal static Scene3DMeshGeometryPayload BuildFromMesh(
         Mesh? mesh,
@@ -147,12 +155,55 @@ public static class Scene3DMeshGeometryBuilder
         float[]? positionOverride,
         float[]? normalOverride,
         bool deformedFrame,
-        out int[]? sourceVertexIndices)
+        out int[]? sourceVertexIndices,
+        MeshDirectSceneReadContext? directReadContext = null,
+        bool cacheBuffersForMultiSlice = true)
     {
         sourceVertexIndices = null;
         if (mesh == null)
         {
             return Scene3DMeshGeometryPayload.Empty;
+        }
+
+        // Direct memory-less fast path: decode ONLY Position, Normal, UV0 (+ optional UV1) and target
+        // submesh indices directly from raw vertex/index buffers without calling mesh.EnsureProcessed()
+        // (avoids allocating unused m_Tangents, m_Colors, m_UV2..7, m_Skin/BoneWeights4[], and List<uint> m_Indices).
+        if (positionOverride == null && normalOverride == null && !deformedFrame
+            && mesh.TryExtractDirectSceneGeometry(
+                firstSubMesh,
+                subMeshCount,
+                directReadContext,
+                out var directVerts,
+                out var directUv1,
+                out var directIndices,
+                out int directValidNormalCount,
+                out sourceVertexIndices,
+                cacheBuffersForMultiSlice))
+        {
+            if (directIndices.Length < 3 || directVerts.Length < VertexFloatStride)
+            {
+                return Scene3DMeshGeometryPayload.Empty;
+            }
+
+            if (directValidNormalCount == 0)
+            {
+                ComputeSmoothNormalsInPlace(directVerts, directIndices);
+            }
+            else
+            {
+                EnsureTriangleWindingMatchesVertexNormals(directVerts, directIndices);
+            }
+
+            var directOccluder = Scene3DOccluderMesh.FromInterleavedPosNormUv(directVerts, directIndices, VertexFloatStride);
+            return new Scene3DMeshGeometryPayload
+            {
+                InterleavedPosNormUv = directVerts,
+                Uv1 = directUv1,
+                Indices = directIndices,
+                OccluderMesh = directOccluder.IsValid ? directOccluder : null,
+                FirstSubMesh = firstSubMesh,
+                SubMeshCount = subMeshCount
+            };
         }
 
         mesh.EnsureProcessed();
@@ -2068,7 +2119,8 @@ public static class Scene3DSceneBuilder
         Dictionary<Transform, Matrix4x4>? worldMatrixCache = null,
         HashSet<Transform>? visitingScratch = null,
         bool traverseChildren = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Scene3DFlatTransformSolver? transformSolver = null)
     {
         if (gameObjects == null || gameObjects.Count == 0)
         {
@@ -2201,13 +2253,22 @@ public static class Scene3DSceneBuilder
                     continue;
                 }
 
-                matrixCache ??= new Dictionary<Transform, Matrix4x4>(64, ReferenceEqualityComparer.Instance);
-                visitSet ??= new HashSet<Transform>(ReferenceEqualityComparer.Instance);
-
                 Transform? tr = ResolveTransform(go);
-                Matrix4x4 worldLH = tr != null
-                    ? ResolveWorldMatrix(tr, matrixCache, visitSet)
-                    : Matrix4x4.Identity;
+                Matrix4x4 worldLH;
+                if (tr == null)
+                {
+                    worldLH = Matrix4x4.Identity;
+                }
+                else if (transformSolver != null)
+                {
+                    worldLH = transformSolver.ResolveWorldMatrixLH(tr);
+                }
+                else
+                {
+                    matrixCache ??= new Dictionary<Transform, Matrix4x4>(64, ReferenceEqualityComparer.Instance);
+                    visitSet ??= new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+                    worldLH = ResolveWorldMatrix(tr, matrixCache, visitSet);
+                }
 
                 var localRefLH = new System.Numerics.Vector3(
                     float.IsFinite(lodGroup.m_LocalReferencePoint.X) ? lodGroup.m_LocalReferencePoint.X : 0f,
@@ -2876,11 +2937,8 @@ public static class Scene3DSceneBuilder
         var textureKeyToIndex = new Dictionary<(string AssetId, bool PreserveAlpha, bool IsNormalMap), int>();
         var directTexturesByIndex = new Dictionary<int, Texture2D>();
         var items = new List<Scene3DRenderItem>(Math.Max(64, gameObjects.Count / 3));
-        var worldMatrixCache = new Dictionary<Transform, Matrix4x4>(Math.Max(64, gameObjects.Count / 2), ReferenceEqualityComparer.Instance);
-        var hierarchyPathCache = new Dictionary<Transform, string>(Math.Max(64, gameObjects.Count / 3), ReferenceEqualityComparer.Instance);
-        var activeHierarchyCache = new Dictionary<Transform, bool>(Math.Max(64, gameObjects.Count / 2), ReferenceEqualityComparer.Instance);
+        var transformSolver = new Scene3DFlatTransformSolver(Math.Max(64, gameObjects.Count / 2));
         var materialColorCache = new Dictionary<Material, System.Numerics.Vector4>(128, ReferenceEqualityComparer.Instance);
-        var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
         var stringPool = new Scene3DStringPool(256);
         var layerCounts = new int[32];
         var collectedLights = new List<Scene3DLightInfo>(32);
@@ -2896,10 +2954,11 @@ public static class Scene3DSceneBuilder
 
         lodExtraction ??= ExtractSceneLodGroups(
             gameObjects,
-            worldMatrixCache,
-            visitingScratch,
+            worldMatrixCache: null,
+            visitingScratch: null,
             traverseChildren: false,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            transformSolver: transformSolver);
 
         int secondaryTextureCount = 0;
 
@@ -3032,10 +3091,14 @@ public static class Scene3DSceneBuilder
 
             Transform? transform = ResolveTransform(go);
             Matrix4x4 world = transform != null
-                ? ConvertLeftHandedMatrixToRightHanded(ResolveWorldMatrix(transform, worldMatrixCache, visitingScratch))
+                ? transformSolver.ResolveWorldMatrixRH(transform)
                 : Matrix4x4.Identity;
-            string path = stringPool.Intern(transform != null ? ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject"));
-            bool effectiveActive = transform != null ? ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
+            string path = transform != null
+                ? transformSolver.ResolveHierarchyPath(transform, stringPool)
+                : stringPool.Intern(go.m_Name ?? "GameObject");
+            bool effectiveActive = transform != null
+                ? transformSolver.ResolveEffectiveActive(go, transform)
+                : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string layerName = GetUnityLayerName(layer);
             string sourceFile = stringPool.Intern(go.assetsFile?.fileName);
@@ -4632,15 +4695,7 @@ public static class Scene3DSceneBuilder
     }
 
     private static Matrix4x4 BuildLocalMatrix(Transform tr)
-    {
-        var s = Matrix4x4.CreateScale(tr.m_LocalScale.X, tr.m_LocalScale.Y, tr.m_LocalScale.Z);
-        var q = new System.Numerics.Quaternion(tr.m_LocalRotation.X, tr.m_LocalRotation.Y, tr.m_LocalRotation.Z, tr.m_LocalRotation.W);
-        if (q.LengthSquared() < 1e-8f) q = System.Numerics.Quaternion.Identity;
-        else q = System.Numerics.Quaternion.Normalize(q);
-        var r = Matrix4x4.CreateFromQuaternion(q);
-        var t = Matrix4x4.CreateTranslation(tr.m_LocalPosition.X, tr.m_LocalPosition.Y, tr.m_LocalPosition.Z);
-        return s * r * t;
-    }
+        => Scene3DFlatTransformSolver.BuildLocalMatrixDirect(tr);
 
     internal static string ResolveHierarchyPath(Transform tr, Dictionary<Transform, string> cache, HashSet<Transform> visiting)
     {

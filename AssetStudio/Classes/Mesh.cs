@@ -521,7 +521,7 @@ namespace AssetStudio
         }
     }
 
-    public sealed class Mesh : NamedObject
+    public sealed partial class Mesh : NamedObject
     {
         public static bool LazyLoadMeshData { get; set; } = true;
 

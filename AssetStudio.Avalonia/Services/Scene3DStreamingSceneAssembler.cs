@@ -738,7 +738,8 @@ public static class Scene3DStreamingSceneAssembler
                 lazyBlockBundleCount++;
             }
 
-            // Group slices by (SourceFileName, PathId) so static-batched multi-submesh Meshes are processed ONCE!
+            // Group slices by (SourceFileName, PathId) so static-batched multi-submesh Meshes are processed ONCE,
+            // and sort by (FileOrder, ByteStart) ascending so UnityFsBlockStream reads strictly forward (zero LRU thrashing).
             var byMeshKey = new Dictionary<AssetRefKey, List<Scene3DUniqueMesh>>(AssetRefKeyComparer.Instance);
             for (int i = 0; i < entries.Count; i++)
             {
@@ -752,14 +753,30 @@ public static class Scene3DStreamingSceneAssembler
                 sliceList.Add(entry);
             }
 
+            var orderedMeshEntries = new List<(AssetRefKey Key, List<Scene3DUniqueMesh> Slices, int FileOrder, long ByteStart)>(byMeshKey.Count);
             foreach (var meshKvp in byMeshKey)
             {
+                scope.TryGetObjectSortKey(meshKvp.Key.FileName, meshKvp.Key.PathId, out int fileOrder, out long byteStart);
+                orderedMeshEntries.Add((meshKvp.Key, meshKvp.Value, fileOrder, byteStart));
+            }
+            if (orderedMeshEntries.Count > 1)
+            {
+                orderedMeshEntries.Sort(static (a, b) =>
+                {
+                    int cmp = a.FileOrder.CompareTo(b.FileOrder);
+                    return cmp != 0 ? cmp : a.ByteStart.CompareTo(b.ByteStart);
+                });
+            }
+
+            using var sharedDirectReadCtx = new MeshDirectSceneReadContext();
+            for (int mIdx = 0; mIdx < orderedMeshEntries.Count; mIdx++)
+            {
                 cancellationToken.ThrowIfCancellationRequested();
-                var slices = meshKvp.Value;
+                var (meshKey, slices, _, _) = orderedMeshEntries[mIdx];
                 if (slices[0].TerrainPatch.HasValue)
                 {
-                    var data = scope.MaterializeObject<TerrainData>(meshKvp.Key.FileName, meshKvp.Key.PathId)
-                        ?? throw new InvalidDataException($"Cannot read TerrainData '{meshKvp.Key.FileName}#{meshKvp.Key.PathId}'.");
+                    var data = scope.MaterializeObject<TerrainData>(meshKey.FileName, meshKey.PathId)
+                        ?? throw new InvalidDataException($"Cannot read TerrainData '{meshKey.FileName}#{meshKey.PathId}'.");
                     foreach (var entry in slices)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -768,17 +785,24 @@ public static class Scene3DStreamingSceneAssembler
                     continue;
                 }
                 // cacheInSerializedFile: false -> Mesh becomes GC-eligible immediately after packing its slices!
-                var mesh = scope.MaterializeObject<Mesh>(meshKvp.Key.FileName, meshKvp.Key.PathId, cacheInSerializedFile: false);
+                var mesh = scope.MaterializeObject<Mesh>(meshKey.FileName, meshKey.PathId, cacheInSerializedFile: false);
                 if (mesh == null)
                 {
                     continue;
                 }
 
+                // Reuse cloned FileReaders across ALL meshes in this bundle via sharedDirectReadCtx,
+                // and cache raw vertex/index buffers across slices when slices.Count > 1.
+                bool multiSlice = slices.Count > 1;
                 for (int s = 0; s < slices.Count; s++)
                 {
                     var um = slices[s];
-                    var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount);
+                    var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount, sharedDirectReadCtx, cacheBuffersForMultiSlice: multiSlice);
                     Queue(um, payload);
+                }
+                if (multiSlice)
+                {
+                    sharedDirectReadCtx.ResetMeshBuffers();
                 }
             }
 
@@ -789,6 +813,30 @@ public static class Scene3DStreamingSceneAssembler
         }
 
         // In-memory fallback (for already-loaded non-disk serialized files, e.g., unit tests or memory streams)
+        if (inMemoryFallback.Count > 1)
+        {
+            inMemoryFallback.Sort((a, b) =>
+            {
+                int fileCmp = StringComparer.OrdinalIgnoreCase.Compare(a.MeshSourceFileName, b.MeshSourceFileName);
+                if (fileCmp != 0) return fileCmp;
+                long offA = long.MaxValue;
+                long offB = long.MaxValue;
+                if (!string.IsNullOrWhiteSpace(a.MeshSourceFileName)
+                    && mainAssetsManager.TryFindSerializedFile(a.MeshSourceFileName, a.MeshOriginalPath, out var sfA)
+                    && sfA != null)
+                {
+                    sfA.TryGetObjectMetadata(a.MeshPathId, out offA, out _, out _, out _);
+                }
+                if (!string.IsNullOrWhiteSpace(b.MeshSourceFileName)
+                    && mainAssetsManager.TryFindSerializedFile(b.MeshSourceFileName, b.MeshOriginalPath, out var sfB)
+                    && sfB != null)
+                {
+                    sfB.TryGetObjectMetadata(b.MeshPathId, out offB, out _, out _, out _);
+                }
+                return offA.CompareTo(offB);
+            });
+        }
+
         for (int i = 0; i < inMemoryFallback.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -960,20 +1008,18 @@ public static class Scene3DStreamingSceneAssembler
             cancellationToken,
             preopenedSceneScope);
 
-        var worldMatrixCache = new Dictionary<Transform, Matrix4x4>(Math.Max(64, collected.Count / 2), ReferenceEqualityComparer.Instance);
-        var hierarchyPathCache = new Dictionary<Transform, string>(Math.Max(64, collected.Count / 3), ReferenceEqualityComparer.Instance);
-        var activeHierarchyCache = new Dictionary<Transform, bool>(Math.Max(64, collected.Count / 2), ReferenceEqualityComparer.Instance);
-        var visitingScratch = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+        var transformSolver = new Scene3DFlatTransformSolver(Math.Max(64, collected.Count / 2));
         var pptrCache = new Dictionary<PPtrCacheKey, AssetRefKey>(256);
         var singleMaterialArrayCache = new Dictionary<AssetRefKey, AssetRefKey[]>(64, AssetRefKeyComparer.Instance);
 
         var lodExtraction = hasAnyLodGroup
             ? Scene3DSceneBuilder.ExtractSceneLodGroups(
                 collected,
-                worldMatrixCache,
-                visitingScratch,
+                worldMatrixCache: null,
+                visitingScratch: null,
                 traverseChildren: false,
-                cancellationToken: cancellationToken)
+                cancellationToken: cancellationToken,
+                transformSolver: transformSolver)
             : Scene3DLodGroupExtractionResult.Empty;
         extractedLodGroups = lodExtraction.LodGroups;
         _ = skippedLodCount;
@@ -1084,10 +1130,14 @@ public static class Scene3DStreamingSceneAssembler
 
             var transform = Scene3DSceneBuilder.ResolveTransform(go);
             Matrix4x4 world = transform != null
-                ? Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(Scene3DSceneBuilder.ResolveWorldMatrix(transform, worldMatrixCache, visitingScratch))
+                ? transformSolver.ResolveWorldMatrixRH(transform)
                 : Matrix4x4.Identity;
-            string path = stringPool.Intern(transform != null ? Scene3DSceneBuilder.ResolveHierarchyPath(transform, hierarchyPathCache, visitingScratch) : (go.m_Name ?? "GameObject"));
-            bool effectiveActive = transform != null ? Scene3DSceneBuilder.ResolveEffectiveActive(go, transform, activeHierarchyCache) : go.m_IsActive;
+            string path = transform != null
+                ? transformSolver.ResolveHierarchyPath(transform, stringPool)
+                : stringPool.Intern(go.m_Name ?? "GameObject");
+            bool effectiveActive = transform != null
+                ? transformSolver.ResolveEffectiveActive(go, transform)
+                : go.m_IsActive;
             int layer = Math.Clamp(go.m_Layer, 0, 31);
             string sourceFile = stringPool.Intern(go.assetsFile?.fileName);
             string internedGoName = stringPool.Intern(go.m_Name);
@@ -1600,16 +1650,18 @@ public static class Scene3DStreamingSceneAssembler
                         : null;
                     try
                     {
-                        // 1) Materials + same-bundle variant parents (depth <= 8) + same-bundle shaders
+                        // 1) Materials + same-bundle variant parents (depth <= 8) + same-bundle shaders (offset-ordered)
                         if (work.MaterialKeys.Count > 0)
                         {
                             slot.Materials = new List<(AssetRefKey, RawMaterialData)>(work.MaterialKeys.Count);
                             var localAttemptedMats = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
                             var localReadShaders = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+                            List<AssetRefKey>? localPendingShaders = null;
                             var matQueue = new Queue<(AssetRefKey Key, int Depth)>(work.MaterialKeys.Count);
-                            for (int i = 0; i < work.MaterialKeys.Count; i++)
+                            var orderedMaterialKeys = OrderKeysByScopeOffset(scope, work.MaterialKeys);
+                            for (int i = 0; i < orderedMaterialKeys.Count; i++)
                             {
-                                var mk = work.MaterialKeys[i];
+                                var mk = orderedMaterialKeys[i];
                                 if (localAttemptedMats.Add(mk))
                                 {
                                     matQueue.Enqueue((mk, 0));
@@ -1648,12 +1700,8 @@ public static class Scene3DStreamingSceneAssembler
                                     {
                                         if (localReadShaders.Add(raw.ShaderRef))
                                         {
-                                            var shader = scope.MaterializeObject<Shader>(raw.ShaderRef.FileName, raw.ShaderRef.PathId, cacheInSerializedFile: false);
-                                            if (shader != null)
-                                            {
-                                                slot.Shaders ??= new List<(AssetRefKey, RawShaderData)>(4);
-                                                slot.Shaders.Add((raw.ShaderRef, ExtractRawShaderData(shader)));
-                                            }
+                                            localPendingShaders ??= new List<AssetRefKey>(4);
+                                            localPendingShaders.Add(raw.ShaderRef);
                                         }
                                     }
                                     else
@@ -1663,16 +1711,33 @@ public static class Scene3DStreamingSceneAssembler
                                     }
                                 }
                             }
+
+                            if (localPendingShaders is { Count: > 0 })
+                            {
+                                var orderedLocalShaders = OrderKeysByScopeOffset(scope, localPendingShaders);
+                                slot.Shaders ??= new List<(AssetRefKey, RawShaderData)>(orderedLocalShaders.Count);
+                                for (int si = 0; si < orderedLocalShaders.Count; si++)
+                                {
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    var shaderRef = orderedLocalShaders[si];
+                                    var shader = scope.MaterializeObject<Shader>(shaderRef.FileName, shaderRef.PathId, cacheInSerializedFile: false);
+                                    if (shader != null)
+                                    {
+                                        slot.Shaders.Add((shaderRef, ExtractRawShaderData(shader)));
+                                    }
+                                }
+                            }
                         }
 
-                        // 2) Mesh metadata via header-only TryReadFastMeshHeaderBounds (full Mesh ONLY for colliders / missing AABB)
+                        // 2) Mesh metadata via header-only TryReadFastMeshHeaderBounds (full Mesh ONLY for colliders / missing AABB), offset-ordered
                         if (work.MeshKeys.Count > 0)
                         {
                             slot.MeshMetas = new List<(AssetRefKey, MeshMetaRecord)>(work.MeshKeys.Count);
-                            for (int i = 0; i < work.MeshKeys.Count; i++)
+                            var orderedMeshKeys = OrderKeysByScopeOffset(scope, work.MeshKeys);
+                            for (int i = 0; i < orderedMeshKeys.Count; i++)
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
-                                var key = work.MeshKeys[i];
+                                var key = orderedMeshKeys[i];
                                 bool isCollider = meshColliderKeys.Contains(key);
 
                                 if (!isCollider)
@@ -1769,10 +1834,11 @@ public static class Scene3DStreamingSceneAssembler
                     if (lazyScope != null)
                     {
                         slot.MeshMetas ??= new List<(AssetRefKey, MeshMetaRecord)>(needsVertexBoundsFallback.Count);
-                        for (int i = 0; i < needsVertexBoundsFallback.Count; i++)
+                        var orderedFallbackMeshes = OrderKeysByScopeOffset(lazyScope, needsVertexBoundsFallback);
+                        for (int i = 0; i < orderedFallbackMeshes.Count; i++)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            var key = needsVertexBoundsFallback[i];
+                            var key = orderedFallbackMeshes[i];
                             var mesh = lazyScope.MaterializeObject<Mesh>(key.FileName, key.PathId, cacheInSerializedFile: false);
                             if (mesh == null) continue;
                             var meta = ExtractMeshMetaFromHeader(mesh, allowVertexFallback: true);
@@ -2004,12 +2070,14 @@ public static class Scene3DStreamingSceneAssembler
                     {
                         var localAttempted = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
                         var localShaders = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
+                        List<AssetRefKey>? localPendingShaders = null;
                         var queue = new Queue<(AssetRefKey Key, int Depth)>(keys.Count);
-                        for (int i = 0; i < keys.Count; i++)
+                        var orderedVariantKeys = OrderKeysByScopeOffset(scope, keys);
+                        for (int i = 0; i < orderedVariantKeys.Count; i++)
                         {
-                            if (localAttempted.Add(keys[i]))
+                            if (localAttempted.Add(orderedVariantKeys[i]))
                             {
-                                queue.Enqueue((keys[i], currentDepth));
+                                queue.Enqueue((orderedVariantKeys[i], currentDepth));
                             }
                         }
 
@@ -2045,18 +2113,30 @@ public static class Scene3DStreamingSceneAssembler
                                 {
                                     if (localShaders.Add(raw.ShaderRef))
                                     {
-                                        var sh = scope.MaterializeObject<Shader>(raw.ShaderRef.FileName, raw.ShaderRef.PathId, cacheInSerializedFile: false);
-                                        if (sh != null)
-                                        {
-                                            slot.Shaders ??= new List<(AssetRefKey, RawShaderData)>(2);
-                                            slot.Shaders.Add((raw.ShaderRef, ExtractRawShaderData(sh)));
-                                        }
+                                        localPendingShaders ??= new List<AssetRefKey>(2);
+                                        localPendingShaders.Add(raw.ShaderRef);
                                     }
                                 }
                                 else
                                 {
                                     slot.ExternalShaderRefs ??= new List<AssetRefKey>(2);
                                     slot.ExternalShaderRefs.Add(raw.ShaderRef);
+                                }
+                            }
+                        }
+
+                        if (localPendingShaders is { Count: > 0 })
+                        {
+                            var orderedVariantShaders = OrderKeysByScopeOffset(scope, localPendingShaders);
+                            slot.Shaders ??= new List<(AssetRefKey, RawShaderData)>(orderedVariantShaders.Count);
+                            for (int si = 0; si < orderedVariantShaders.Count; si++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                var shRef = orderedVariantShaders[si];
+                                var sh = scope.MaterializeObject<Shader>(shRef.FileName, shRef.PathId, cacheInSerializedFile: false);
+                                if (sh != null)
+                                {
+                                    slot.Shaders.Add((shRef, ExtractRawShaderData(sh)));
                                 }
                             }
                         }
@@ -2217,10 +2297,11 @@ public static class Scene3DStreamingSceneAssembler
                         try
                         {
                             var localList = new List<(AssetRefKey, RawShaderData)>(keys.Count);
-                            for (int i = 0; i < keys.Count; i++)
+                            var orderedShaders = OrderKeysByScopeOffset(scope, keys);
+                            for (int i = 0; i < orderedShaders.Count; i++)
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
-                                var sk = keys[i];
+                                var sk = orderedShaders[i];
                                 var shader = scope.MaterializeObject<Shader>(sk.FileName, sk.PathId, cacheInSerializedFile: false);
                                 if (shader != null)
                                 {
@@ -3195,9 +3276,11 @@ public static class Scene3DStreamingSceneAssembler
 
             try
             {
-                foreach (var key in group.Value)
+                var orderedSpriteKeys = OrderKeysByScopeOffset(scope, group.Value);
+                for (int si = 0; si < orderedSpriteKeys.Count; si++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    var key = orderedSpriteKeys[si];
                     var sprite = scope.MaterializeObject<Sprite>(
                         key.FileName,
                         key.PathId,
@@ -4283,6 +4366,52 @@ public static class Scene3DStreamingSceneAssembler
         }
 
         return sf.Objects != null && sf.Objects.Any(static o => o is RenderSettings);
+    }
+
+    private static IReadOnlyList<AssetRefKey> OrderKeysByScopeOffset(
+        Scene3DEphemeralBundleScope scope,
+        IReadOnlyList<AssetRefKey> keys)
+    {
+        int count = keys.Count;
+        if (count <= 1)
+        {
+            return keys;
+        }
+
+        var entries = new (AssetRefKey Key, int FileOrder, long ByteStart)[count];
+        bool alreadySorted = true;
+        int prevOrder = int.MinValue;
+        long prevOffset = long.MinValue;
+        for (int i = 0; i < count; i++)
+        {
+            var key = keys[i];
+            scope.TryGetObjectSortKey(key.FileName, key.PathId, out int fileOrder, out long byteStart);
+            entries[i] = (key, fileOrder, byteStart);
+            if (fileOrder < prevOrder || (fileOrder == prevOrder && byteStart < prevOffset))
+            {
+                alreadySorted = false;
+            }
+            prevOrder = fileOrder;
+            prevOffset = byteStart;
+        }
+
+        if (alreadySorted)
+        {
+            return keys;
+        }
+
+        Array.Sort(entries, static (a, b) =>
+        {
+            int cmp = a.FileOrder.CompareTo(b.FileOrder);
+            return cmp != 0 ? cmp : a.ByteStart.CompareTo(b.ByteStart);
+        });
+
+        var sorted = new AssetRefKey[count];
+        for (int i = 0; i < count; i++)
+        {
+            sorted[i] = entries[i].Key;
+        }
+        return sorted;
     }
 
     private static string? ResolveExistingDiskPath(string? path)

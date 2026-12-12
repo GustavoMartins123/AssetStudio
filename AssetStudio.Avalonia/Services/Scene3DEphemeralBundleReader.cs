@@ -18,6 +18,7 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
 {
     private readonly AssetsManager _localManager;
     private readonly List<SerializedFile> _serializedFiles;
+    private readonly Dictionary<SerializedFile, int> _fileOrderByFile;
     private readonly Dictionary<string, SerializedFile> _byFileName;
     private readonly Dictionary<SerializedFile, FileReader> _clonedReaders;
     private readonly List<UnityFsBlockStream> _lazyBlockStreams;
@@ -32,12 +33,14 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
         DiskPath = diskPath;
         _localManager = localManager;
         _serializedFiles = serializedFiles;
+        _fileOrderByFile = new Dictionary<SerializedFile, int>(serializedFiles.Count, ReferenceEqualityComparer.Instance);
         _lazyBlockStreams = lazyBlockStreams;
         _byFileName = new Dictionary<string, SerializedFile>(serializedFiles.Count, StringComparer.OrdinalIgnoreCase);
         _clonedReaders = new Dictionary<SerializedFile, FileReader>(serializedFiles.Count, ReferenceEqualityComparer.Instance);
         for (int i = 0; i < serializedFiles.Count; i++)
         {
             var sf = serializedFiles[i];
+            _fileOrderByFile[sf] = i;
             if (!string.IsNullOrWhiteSpace(sf.fileName))
             {
                 _byFileName.TryAdd(sf.fileName, sf);
@@ -108,6 +111,30 @@ public sealed class Scene3DEphemeralBundleScope : IDisposable
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Resolves an allocation-free physical sort key <c>(fileOrder, byteStart)</c> for an object
+    /// inside this bundle scope so batch reads can be ordered monotonically forward, avoiding
+    /// backward seeks and LRU cache thrashing in <see cref="UnityFsBlockStream"/>.
+    /// </summary>
+    public bool TryGetObjectSortKey(string? serializedFileName, long pathId, out int fileOrder, out long byteStart)
+    {
+        fileOrder = int.MaxValue;
+        byteStart = long.MaxValue;
+        if (_disposed || pathId == 0)
+        {
+            return false;
+        }
+
+        var sf = FindSerializedFile(serializedFileName);
+        if (sf == null || !sf.TryGetObjectMetadata(pathId, out byteStart, out _, out _, out _))
+        {
+            return false;
+        }
+
+        fileOrder = _fileOrderByFile.TryGetValue(sf, out int order) ? order : int.MaxValue;
+        return true;
     }
 
     /// <summary>
