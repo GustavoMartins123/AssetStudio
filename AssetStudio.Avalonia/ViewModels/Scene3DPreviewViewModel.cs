@@ -164,10 +164,16 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             () => CanEditSelectedTransform);
         ToggleAnimationPauseCommand = new RelayCommand(
             () => AnimationPauseToggled?.Invoke(),
-            () => IsAnimationPlaying);
+            () => IsAnimationPlaying && AnimationDuration > 0.0);
         StopAnimationCommand = new RelayCommand(
             () => StopAnimationRequested?.Invoke(),
             () => IsAnimationPlaying);
+        PreviousAnimationFrameCommand = new RelayCommand(
+            () => AnimationStepRequested?.Invoke(-1),
+            () => CanStepAnimation);
+        NextAnimationFrameCommand = new RelayCommand(
+            () => AnimationStepRequested?.Invoke(1),
+            () => CanStepAnimation);
         CancelLoadingCommand = new RelayCommand(() =>
         {
             IsLoading = false;
@@ -369,18 +375,30 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     }
     public event Action<Scene3DAnimationChoice>? AnimationChoiceSelected;
     public event Action? AnimationPauseToggled;
+    public event Action<double>? AnimationSeekRequested;
+    public event Action<int>? AnimationStepRequested;
+    public event Action<double>? AnimationSpeedChanged;
+    public event Action<bool>? AnimationLoopChanged;
     public event Action? StopAnimationRequested;
 
     private Scene3DAnimationChoice? _selectedAnimationChoice;
     private bool _isAnimationPlaying;
     private bool _isAnimationPaused;
+    private string _animationClipName = string.Empty;
     private string _animationStatusText = string.Empty;
+    private double _animationDuration;
+    private double _animationPosition;
+    private int _animationFrameCount;
+    private bool _animationLooping = true;
+    private int _selectedAnimationSpeedIndex = 2;
 
     public RelayCommand AnimateSelectedCommand { get; }
 
     public RelayCommand ToggleAnimationPauseCommand { get; }
 
     public RelayCommand StopAnimationCommand { get; }
+    public RelayCommand PreviousAnimationFrameCommand { get; }
+    public RelayCommand NextAnimationFrameCommand { get; }
 
     public BulkObservableCollection<Scene3DAnimationChoice> AnimationChoices { get; } = new();
 
@@ -424,6 +442,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 }
                 ToggleAnimationPauseCommand.NotifyCanExecuteChanged();
                 StopAnimationCommand.NotifyCanExecuteChanged();
+                PreviousAnimationFrameCommand.NotifyCanExecuteChanged();
+                NextAnimationFrameCommand.NotifyCanExecuteChanged();
             }
         }
     }
@@ -442,10 +462,91 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public string AnimationPauseButtonText => _isAnimationPaused ? "Resume" : "Pause";
 
+    public string AnimationClipName
+    {
+        get => _animationClipName;
+        set => SetProperty(ref _animationClipName, value);
+    }
+
     public string AnimationStatusText
     {
         get => _animationStatusText;
         set => SetProperty(ref _animationStatusText, value ?? string.Empty);
+    }
+
+    public double AnimationDuration
+    {
+        get => _animationDuration;
+        set
+        {
+            if (SetProperty(ref _animationDuration, value))
+            {
+                ToggleAnimationPauseCommand.NotifyCanExecuteChanged();
+                OnPropertyChanged(nameof(CanScrubAnimation));
+            }
+        }
+    }
+
+    public bool CanScrubAnimation => _animationDuration > 0.0;
+
+    public double AnimationPosition
+    {
+        get => _animationPosition;
+        set
+        {
+            if (IsAnimationPlaying && double.IsFinite(value) && SetProperty(ref _animationPosition, value))
+            {
+                AnimationSeekRequested?.Invoke(value);
+            }
+        }
+    }
+
+    public void SetAnimationPosition(double position) => SetProperty(ref _animationPosition, position, nameof(AnimationPosition));
+
+    public int AnimationFrameCount
+    {
+        get => _animationFrameCount;
+        set
+        {
+            if (SetProperty(ref _animationFrameCount, value))
+            {
+                PreviousAnimationFrameCommand.NotifyCanExecuteChanged();
+                NextAnimationFrameCommand.NotifyCanExecuteChanged();
+            }
+        }
+    }
+
+    private bool CanStepAnimation => IsAnimationPlaying && AnimationFrameCount > 1;
+
+    public bool AnimationLooping
+    {
+        get => _animationLooping;
+        set
+        {
+            if (SetProperty(ref _animationLooping, value))
+            {
+                AnimationLoopChanged?.Invoke(value);
+            }
+        }
+    }
+
+    private static readonly double[] AnimationSpeeds = { 0.25, 0.5, FrameTimelineClock.DefaultPlaybackSpeed, 1.5, 2.0 };
+
+    public IReadOnlyList<string> AnimationSpeedLabels { get; } = Array.ConvertAll(AnimationSpeeds,
+        static speed => string.Create(CultureInfo.InvariantCulture, $"{speed:0.##}×"));
+
+    public double AnimationSpeed => AnimationSpeeds[_selectedAnimationSpeedIndex];
+
+    public int SelectedAnimationSpeedIndex
+    {
+        get => _selectedAnimationSpeedIndex;
+        set
+        {
+            if ((uint)value < (uint)AnimationSpeeds.Length && SetProperty(ref _selectedAnimationSpeedIndex, value))
+            {
+                AnimationSpeedChanged?.Invoke(AnimationSpeed);
+            }
+        }
     }
 
     public RelayCommand EditSelectedMeshCommand { get; }

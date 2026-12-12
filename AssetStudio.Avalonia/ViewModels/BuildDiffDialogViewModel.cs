@@ -1,12 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using AssetStudio;
 using AssetStudio.Analysis;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -19,16 +18,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
     public sealed class BuildDiffResultRow
     {
-        public BuildDiffChangeKind ChangeKind { get; init; }
         public string ChangeBadge { get; init; } = string.Empty;
         public string TypeName { get; init; } = string.Empty;
         public string NameOrPath { get; init; } = string.Empty;
-        public string PathIdText { get; init; } = "-";
         public string SourceFile { get; init; } = string.Empty;
         public string SizeDeltaText { get; init; } = string.Empty;
         public string Detail { get; init; } = string.Empty;
-        public string AssetUniqueId { get; init; } = string.Empty;
-        public bool IsAssetRow { get; init; }
     }
 
     public sealed class BuildDiffDialogViewModel : ViewModelBase, IDisposable
@@ -39,7 +34,9 @@ namespace AssetStudio.Avalonia.ViewModels
             "Added",
             "Removed",
             "Modified",
-            "Moved"
+            "Moved",
+            "Renamed",
+            "Repackaged"
         };
 
         private static readonly string[] ViewModeChoices =
@@ -48,55 +45,49 @@ namespace AssetStudio.Avalonia.ViewModels
             "Files"
         };
 
-        private readonly SQLiteProjectIndexCache? _sqliteCache;
-        private readonly ProjectIndex? _loadedBaselineIndex;
-        private readonly Func<string, string, CancellationToken, BuildDiffReport>? _diffRunner;
-        private readonly AsyncRelayCommand _pickBaselineCommand;
-        private readonly AsyncRelayCommand _pickTargetCommand;
+        private readonly Func<string, string, PortableSnapshotOptions, CancellationToken, SnapshotBuildComparisonReport> _diffRunner;
+        private readonly AsyncRelayCommand _pickBaselineFolderCommand;
+        private readonly AsyncRelayCommand _pickBaselineFileCommand;
+        private readonly AsyncRelayCommand _pickTargetFolderCommand;
+        private readonly AsyncRelayCommand _pickTargetFileCommand;
         private readonly AsyncRelayCommand _runDiffCommand;
         private readonly RelayCommand _cancelDiffCommand;
         private readonly AsyncRelayCommand _exportJsonCommand;
         private readonly AsyncRelayCommand _exportCsvCommand;
         private readonly RelayCommand _closeCommand;
 
-        private string _baselineFolder = string.Empty;
-        private string _targetFolder = string.Empty;
+        private string _baselinePath;
+        private string _targetPath;
         private string _searchText = string.Empty;
         private int _selectedChangeFilterIndex;
         private BuildDiffViewMode _viewMode = BuildDiffViewMode.Assets;
         private bool _hideUnchanged;
         private bool _verifyContent;
         private bool _isRunning;
-        private string _statusText = "Choose a baseline folder and a target folder, then click Run Diff.";
+        private string _statusText = "Select the baseline and target builds or snapshots.";
         private string _summaryBadgeText = "No diff run yet";
         private string _diagnosticBannerText = string.Empty;
-        private BuildDiffReport? _currentReport;
+        private SnapshotBuildComparisonReport? _currentReport;
         private BuildDiffResultRow? _selectedResult;
         private CancellationTokenSource? _activeDiffCts;
         private bool _disposed;
 
-        public BuildDiffDialogViewModel()
-            : this(sqliteCache: null, loadedBaselineIndex: null, initialBaselineFolder: null, initialTargetFolder: null, diffRunner: null)
-        {
-        }
-
         public BuildDiffDialogViewModel(
-            SQLiteProjectIndexCache? sqliteCache,
-            ProjectIndex? loadedBaselineIndex = null,
-            string? initialBaselineFolder = null,
-            string? initialTargetFolder = null,
-            Func<string, string, CancellationToken, BuildDiffReport>? diffRunner = null)
+            string? initialBaselinePath = null,
+            string? initialTargetPath = null,
+            Func<string, string, PortableSnapshotOptions, CancellationToken, SnapshotBuildComparisonReport>? diffRunner = null)
         {
-            _sqliteCache = sqliteCache;
-            _loadedBaselineIndex = loadedBaselineIndex;
-            _diffRunner = diffRunner;
-            _baselineFolder = initialBaselineFolder?.Trim() ?? string.Empty;
-            _targetFolder = initialTargetFolder?.Trim() ?? string.Empty;
+            _diffRunner = diffRunner ?? ((baseline, target, options, token) =>
+                SnapshotBuildComparator.CompareInputs(baseline, target, options, token));
+            _baselinePath = initialBaselinePath?.Trim() ?? string.Empty;
+            _targetPath = initialTargetPath?.Trim() ?? string.Empty;
 
             FilteredResults = new ObservableCollection<BuildDiffResultRow>();
 
-            _pickBaselineCommand = new AsyncRelayCommand(PickBaselineAsync, () => !IsRunning);
-            _pickTargetCommand = new AsyncRelayCommand(PickTargetAsync, () => !IsRunning);
+            _pickBaselineFolderCommand = new AsyncRelayCommand(() => PickBaselineAsync(PickFolderAsync), () => !IsRunning);
+            _pickBaselineFileCommand = new AsyncRelayCommand(() => PickBaselineAsync(PickInputFileAsync), () => !IsRunning);
+            _pickTargetFolderCommand = new AsyncRelayCommand(() => PickTargetAsync(PickFolderAsync), () => !IsRunning);
+            _pickTargetFileCommand = new AsyncRelayCommand(() => PickTargetAsync(PickInputFileAsync), () => !IsRunning);
             _runDiffCommand = new AsyncRelayCommand(RunDiffInternalAsync, CanRunDiff);
             _cancelDiffCommand = new RelayCommand(CancelDiff, () => IsRunning);
             _exportJsonCommand = new AsyncRelayCommand(ExportJsonAsync, () => HasReport && !IsRunning);
@@ -106,8 +97,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public event Action? RequestClose;
 
-        public Func<Task<string?>>? PickBaselineFolderAsync { get; set; }
-        public Func<Task<string?>>? PickTargetFolderAsync { get; set; }
+        public Func<string, string, Task<string?>>? PickFolderAsync { get; set; }
+        public Func<string, string, Task<string?>>? PickInputFileAsync { get; set; }
         public Func<string, string, Task<string?>>? PickExportFileAsync { get; set; }
 
         public string DialogTitle => "Build-to-Build Diff";
@@ -118,36 +109,34 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public ObservableCollection<BuildDiffResultRow> FilteredResults { get; }
 
-        public BuildDiffReport? CurrentReport => _currentReport;
+        public SnapshotBuildComparisonReport? CurrentReport => _currentReport;
 
         public bool HasReport => _currentReport != null;
-
-        public bool HasAssetLevelDiff => _currentReport?.HasAssetLevelDiff == true;
 
         public bool HasDiagnosticBanner => !string.IsNullOrWhiteSpace(_diagnosticBannerText);
 
         public bool HasNoResults => FilteredResults.Count == 0;
 
-        public string BaselineFolder
+        public string BaselinePath
         {
-            get => _baselineFolder;
+            get => _baselinePath;
             set
             {
                 var normalized = value ?? string.Empty;
-                if (SetProperty(ref _baselineFolder, normalized))
+                if (SetProperty(ref _baselinePath, normalized))
                 {
                     _runDiffCommand.NotifyCanExecuteChanged();
                 }
             }
         }
 
-        public string TargetFolder
+        public string TargetPath
         {
-            get => _targetFolder;
+            get => _targetPath;
             set
             {
                 var normalized = value ?? string.Empty;
-                if (SetProperty(ref _targetFolder, normalized))
+                if (SetProperty(ref _targetPath, normalized))
                 {
                     _runDiffCommand.NotifyCanExecuteChanged();
                 }
@@ -278,19 +267,15 @@ namespace AssetStudio.Avalonia.ViewModels
             set => SetProperty(ref _selectedResult, value);
         }
 
-        public AsyncRelayCommand PickBaselineCommand => _pickBaselineCommand;
-        public AsyncRelayCommand PickTargetCommand => _pickTargetCommand;
+        public AsyncRelayCommand PickBaselineFolderCommand => _pickBaselineFolderCommand;
+        public AsyncRelayCommand PickBaselineFileCommand => _pickBaselineFileCommand;
+        public AsyncRelayCommand PickTargetFolderCommand => _pickTargetFolderCommand;
+        public AsyncRelayCommand PickTargetFileCommand => _pickTargetFileCommand;
         public AsyncRelayCommand RunDiffCommand => _runDiffCommand;
         public RelayCommand CancelDiffCommand => _cancelDiffCommand;
         public AsyncRelayCommand ExportJsonCommand => _exportJsonCommand;
         public AsyncRelayCommand ExportCsvCommand => _exportCsvCommand;
         public RelayCommand CloseCommand => _closeCommand;
-
-        public void LoadReport(BuildDiffReport report)
-        {
-            ArgumentNullException.ThrowIfNull(report);
-            ApplyReport(report);
-        }
 
         public bool ExportJsonToPath(string outputPath)
         {
@@ -330,45 +315,45 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool CanRunDiff()
         {
             return !IsRunning
-                && !string.IsNullOrWhiteSpace(_baselineFolder)
-                && !string.IsNullOrWhiteSpace(_targetFolder);
+                && !string.IsNullOrWhiteSpace(_baselinePath)
+                && !string.IsNullOrWhiteSpace(_targetPath);
         }
 
-        private async Task PickBaselineAsync()
+        private async Task PickBaselineAsync(Func<string, string, Task<string?>>? picker)
         {
-            if (PickBaselineFolderAsync == null)
+            if (picker == null)
             {
                 return;
             }
 
-            var picked = await PickBaselineFolderAsync();
+            var picked = await picker("Baseline", BaselinePath);
             if (!string.IsNullOrWhiteSpace(picked))
             {
-                BaselineFolder = picked;
+                BaselinePath = picked;
             }
         }
 
-        private async Task PickTargetAsync()
+        private async Task PickTargetAsync(Func<string, string, Task<string?>>? picker)
         {
-            if (PickTargetFolderAsync == null)
+            if (picker == null)
             {
                 return;
             }
 
-            var picked = await PickTargetFolderAsync();
+            var picked = await picker("Target", TargetPath);
             if (!string.IsNullOrWhiteSpace(picked))
             {
-                TargetFolder = picked;
+                TargetPath = picked;
             }
         }
 
         private async Task RunDiffInternalAsync(CancellationToken commandToken)
         {
-            var baseline = _baselineFolder.Trim();
-            var target = _targetFolder.Trim();
+            var baseline = _baselinePath.Trim();
+            var target = _targetPath.Trim();
             if (string.IsNullOrWhiteSpace(baseline) || string.IsNullOrWhiteSpace(target))
             {
-                StatusText = "Both baseline and target folders are required.";
+                StatusText = "Both baseline and target paths are required.";
                 return;
             }
 
@@ -376,28 +361,15 @@ namespace AssetStudio.Avalonia.ViewModels
             var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(commandToken);
             _activeDiffCts = linkedCts;
             IsRunning = true;
-            var contentCheck = _verifyContent ? BuildDiffContentCheck.FullContent : BuildDiffContentCheck.MetadataOnly;
-            StatusText = _verifyContent ? "Comparing builds and verifying content..." : "Comparing builds...";
+            var snapshotOptions = new PortableSnapshotOptions { IncludeContentHashes = _verifyContent };
+            SetReport(null);
+            StatusText = "Comparing builds...";
+            var timer = Stopwatch.StartNew();
 
             try
             {
                 var ct = linkedCts.Token;
-                var report = await Task.Run(() =>
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (_diffRunner != null)
-                    {
-                        return _diffRunner(baseline, target, ct);
-                    }
-
-                    return BuildDiffService.CompareFolders(
-                        baseline,
-                        target,
-                        _sqliteCache,
-                        _loadedBaselineIndex,
-                        contentCheck,
-                        ct);
-                }, ct);
+                var report = await Task.Run(() => _diffRunner(baseline, target, snapshotOptions, ct), ct);
 
                 if (ct.IsCancellationRequested || _disposed)
                 {
@@ -405,7 +377,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                ApplyReport(report);
+                SetReport(report);
+                StatusText = $"Diff completed in {timer.ElapsedMilliseconds:N0} ms.";
             }
             catch (OperationCanceledException)
             {
@@ -436,7 +409,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private async Task ExportJsonAsync()
         {
-            if (_currentReport == null || PickExportFileAsync == null)
+            var report = _currentReport;
+            if (report == null || PickExportFileAsync == null)
             {
                 return;
             }
@@ -449,7 +423,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                await Task.Run(() => BuildDiffService.ExportJson(_currentReport, path));
+                await Task.Run(() => BuildDiffService.ExportJson(report, path));
                 StatusText = $"Exported JSON report to: {path}";
             }
             catch (Exception ex)
@@ -460,7 +434,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private async Task ExportCsvAsync()
         {
-            if (_currentReport == null || PickExportFileAsync == null)
+            var report = _currentReport;
+            if (report == null || PickExportFileAsync == null)
             {
                 return;
             }
@@ -473,7 +448,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return;
                 }
 
-                await Task.Run(() => BuildDiffService.ExportCsv(_currentReport, path));
+                await Task.Run(() => BuildDiffService.ExportCsv(report, path));
                 StatusText = $"Exported CSV report to: {path}";
             }
             catch (Exception ex)
@@ -488,31 +463,30 @@ namespace AssetStudio.Avalonia.ViewModels
             RequestClose?.Invoke();
         }
 
-        private void ApplyReport(BuildDiffReport report)
+        private void SetReport(SnapshotBuildComparisonReport? report)
         {
             _currentReport = report;
             OnPropertyChanged(nameof(CurrentReport));
             OnPropertyChanged(nameof(HasReport));
-            OnPropertyChanged(nameof(HasAssetLevelDiff));
-
-            DiagnosticBannerText = string.IsNullOrWhiteSpace(report.ContentScopeNote)
-                ? report.AssetDiffNote ?? string.Empty
-                : $"{report.AssetDiffNote}{Environment.NewLine}{report.ContentScopeNote}";
-
-            if (!report.HasAssetLevelDiff && _viewMode == BuildDiffViewMode.Assets)
+            if (report == null)
             {
-                _viewMode = BuildDiffViewMode.Files;
-                OnPropertyChanged(nameof(ViewMode));
-                OnPropertyChanged(nameof(SelectedViewModeIndex));
-                OnPropertyChanged(nameof(IsAssetsView));
-                OnPropertyChanged(nameof(IsFilesView));
+                DiagnosticBannerText = string.Empty;
+                SummaryBadgeText = "No diff run yet";
             }
-
-            SummaryBadgeText = report.HasAssetLevelDiff
-                ? $"Assets: +{report.AddedAssets:N0} Added • -{report.RemovedAssets:N0} Removed • ~{report.ModifiedAssets:N0} Modified • ->{report.MovedAssets:N0} Moved  |  Files: +{report.AddedFiles:N0} / -{report.RemovedFiles:N0} / ~{report.ModifiedFiles:N0}"
-                : $"Files: +{report.AddedFiles:N0} Added • -{report.RemovedFiles:N0} Removed • ~{report.ModifiedFiles:N0} Modified • ={report.UnchangedFiles:N0} Unchanged";
-
-            StatusText = $"Diff completed in {report.ElapsedMs:N0} ms.";
+            else
+            {
+                DiagnosticBannerText = $"Unchanged assets: {report.UnchangedContentVerifiedCount:N0} verified by hash, "
+                    + $"{report.UnchangedMetadataOnlyCount:N0} matched by metadata. File comparisons use SHA-256 where available.";
+                var fileSummary = $"Files: +{report.AddedFilesCount:N0} / -{report.RemovedFilesCount:N0} / ~{report.ModifiedFilesCount:N0} / ={report.UnchangedFilesCount:N0}";
+                SummaryBadgeText = report.AssetDiffs.Count == 0
+                    ? fileSummary
+                    : $"Assets: +{report.AddedCount:N0} Added  -{report.RemovedCount:N0} Removed  ~{report.ModifiedCount:N0} Modified  "
+                        + $"→{report.MovedCount:N0} Moved  {report.RenamedCount:N0} Renamed  {report.RepackagedCount:N0} Repackaged  |  {fileSummary}";
+                if (report.AssetDiffs.Count == 0 && _viewMode == BuildDiffViewMode.Assets)
+                {
+                    ViewMode = BuildDiffViewMode.Files;
+                }
+            }
             RebuildFilteredResults();
             NotifyAllCommands();
         }
@@ -528,68 +502,81 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var filterKind = ResolveSelectedChangeKind();
             var needle = _searchText.Trim();
 
             if (_viewMode == BuildDiffViewMode.Assets)
             {
-                var assets = _currentReport.AssetEntries;
-                for (var i = 0; i < assets.Count; i++)
+                foreach (var diff in _currentReport.AssetDiffs)
                 {
-                    var a = assets[i];
-                    if (!MatchesChangeFilter(a.ChangeKind, filterKind))
+                    var kind = diff.ChangeKind.ToString();
+                    var unchanged = diff.ChangeKind is SnapshotAssetChangeKind.UnchangedContentVerified
+                        or SnapshotAssetChangeKind.UnchangedMetadataOnly;
+                    if (!MatchesChangeFilter(kind, unchanged))
                     {
                         continue;
                     }
 
-                    if (!string.IsNullOrEmpty(needle) && !MatchesAssetSearch(a, needle))
+                    var confidence = diff.Confidence switch
+                    {
+                        SnapshotMatchConfidence.ExactIdentity => "Exact identity",
+                        SnapshotMatchConfidence.ProvenContentHash => "Proven content hash",
+                        _ => "Structural fingerprint only"
+                    };
+                    var detail = $"{confidence}. {diff.Reason}";
+                    if (needle.Length > 0 && !Contains(detail, needle)
+                        && !MatchesAssetSearch(diff.BaselineAsset, needle)
+                        && !MatchesAssetSearch(diff.TargetAsset, needle))
                     {
                         continue;
                     }
 
+                    var asset = (diff.TargetAsset ?? diff.BaselineAsset)!;
                     FilteredResults.Add(new BuildDiffResultRow
                     {
-                        ChangeKind = a.ChangeKind,
-                        ChangeBadge = FormatChangeBadge(a.ChangeKind),
-                        TypeName = a.TypeName,
-                        NameOrPath = a.Name,
-                        PathIdText = a.PathId.ToString(CultureInfo.InvariantCulture),
-                        SourceFile = a.SerializedFileName,
-                        SizeDeltaText = FormatSizeDelta(a.SizeDelta),
-                        Detail = a.Detail,
-                        AssetUniqueId = a.AssetUniqueId,
-                        IsAssetRow = true
+                        ChangeBadge = FormatChangeBadge(kind),
+                        TypeName = asset.Type.ToString(),
+                        NameOrPath = asset.Name,
+                        SourceFile = string.Equals(asset.RelativeFilePath, asset.SerializedFileName, StringComparison.Ordinal)
+                            || string.IsNullOrEmpty(asset.SerializedFileName)
+                            ? asset.RelativeFilePath
+                            : $"{asset.RelativeFilePath} ({asset.SerializedFileName})",
+                        SizeDeltaText = FormatSizeDelta((diff.TargetAsset?.ByteSize ?? 0) - (diff.BaselineAsset?.ByteSize ?? 0)),
+                        Detail = detail
                     });
                 }
             }
             else
             {
-                var files = _currentReport.FileEntries;
-                for (var i = 0; i < files.Count; i++)
+                foreach (var diff in _currentReport.FileDiffs)
                 {
-                    var f = files[i];
-                    if (!MatchesChangeFilter(f.ChangeKind, filterKind))
+                    var kind = diff.ChangeKind.ToString();
+                    if (!MatchesChangeFilter(kind, diff.ChangeKind == SnapshotFileChangeKind.Unchanged))
                     {
                         continue;
                     }
 
-                    if (!string.IsNullOrEmpty(needle) && !MatchesFileSearch(f, needle))
+                    var confidence = diff.Confidence switch
+                    {
+                        SnapshotFileComparisonConfidence.Sha256 => "SHA-256",
+                        SnapshotFileComparisonConfidence.MetadataOnly => "Metadata only",
+                        _ => "File presence"
+                    };
+                    var detail = $"{confidence}. {diff.Reason}";
+                    var fileKind = (diff.TargetFile ?? diff.BaselineFile)!.ContainerKind;
+                    if (needle.Length > 0 && !Contains(diff.RelativePath, needle)
+                        && !Contains(fileKind, needle) && !Contains(detail, needle))
                     {
                         continue;
                     }
 
                     FilteredResults.Add(new BuildDiffResultRow
                     {
-                        ChangeKind = f.ChangeKind,
-                        ChangeBadge = FormatChangeBadge(f.ChangeKind),
-                        TypeName = f.FileKind.ToString(),
-                        NameOrPath = f.RelativePath,
-                        PathIdText = "-",
-                        SourceFile = Path.GetFileName(f.RelativePath),
-                        SizeDeltaText = FormatSizeDelta(f.SizeDelta),
-                        Detail = f.Detail,
-                        AssetUniqueId = string.Empty,
-                        IsAssetRow = false
+                        ChangeBadge = FormatChangeBadge(kind),
+                        TypeName = fileKind,
+                        NameOrPath = diff.RelativePath,
+                        SourceFile = Path.GetFileName(diff.RelativePath),
+                        SizeDeltaText = FormatSizeDelta(diff.SizeDelta),
+                        Detail = detail
                     });
                 }
             }
@@ -597,55 +584,32 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(HasNoResults));
         }
 
-        private BuildDiffChangeKind? ResolveSelectedChangeKind() => _selectedChangeFilterIndex switch
+        private bool MatchesChangeFilter(string changeKind, bool unchanged) => _selectedChangeFilterIndex == 0
+            ? !_hideUnchanged || !unchanged
+            : string.Equals(changeKind, SelectedChangeFilter, StringComparison.Ordinal);
+
+        private static bool MatchesAssetSearch(PortableSnapshotAssetEntry? asset, string needle) =>
+            asset != null
+            && (Contains(asset.Name, needle)
+                || Contains(asset.Type.ToString(), needle)
+                || Contains(asset.RelativeFilePath, needle)
+                || Contains(asset.SerializedFileName, needle)
+                || Contains(asset.ContainerPath, needle)
+                || asset.PathId.ToString(CultureInfo.InvariantCulture).Contains(needle, StringComparison.Ordinal));
+
+        private static bool Contains(string? text, string needle) =>
+            text?.Contains(needle, StringComparison.OrdinalIgnoreCase) == true;
+
+        private static string FormatChangeBadge(string kind) => kind switch
         {
-            1 => BuildDiffChangeKind.Added,
-            2 => BuildDiffChangeKind.Removed,
-            3 => BuildDiffChangeKind.Modified,
-            4 => BuildDiffChangeKind.Moved,
-            _ => null
-        };
-
-        private bool MatchesChangeFilter(BuildDiffChangeKind itemKind, BuildDiffChangeKind? selectedFilter)
-        {
-            if (selectedFilter.HasValue)
-            {
-                return itemKind == selectedFilter.Value;
-            }
-
-            if (_hideUnchanged && itemKind == BuildDiffChangeKind.Unchanged)
-            {
-                return false;
-            }
-
-            return true;
-        }
-
-        private static bool MatchesAssetSearch(BuildDiffAssetEntry entry, string needle)
-        {
-            return entry.Name.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.TypeName.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.SerializedFileName.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.BaselineSerializedFileName.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.TargetContainer.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.BaselineContainer.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.Detail.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.PathId.ToString(CultureInfo.InvariantCulture).Contains(needle, StringComparison.Ordinal);
-        }
-
-        private static bool MatchesFileSearch(BuildDiffFileEntry entry, string needle)
-        {
-            return entry.RelativePath.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.FileKind.ToString().Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || entry.Detail.Contains(needle, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string FormatChangeBadge(BuildDiffChangeKind kind) => kind switch
-        {
-            BuildDiffChangeKind.Added => "+ Added",
-            BuildDiffChangeKind.Removed => "- Removed",
-            BuildDiffChangeKind.Modified => "~ Modified",
-            BuildDiffChangeKind.Moved => "-> Moved",
+            "Added" => "+ Added",
+            "Removed" => "- Removed",
+            "Modified" => "~ Modified",
+            "Moved" => "→ Moved",
+            "Renamed" => "Renamed",
+            "Repackaged" => "Repackaged",
+            "UnchangedContentVerified" => "= Verified",
+            "UnchangedMetadataOnly" => "= Metadata",
             _ => "= Unchanged"
         };
 
@@ -657,8 +621,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void NotifyAllCommands()
         {
-            _pickBaselineCommand.NotifyCanExecuteChanged();
-            _pickTargetCommand.NotifyCanExecuteChanged();
+            _pickBaselineFolderCommand.NotifyCanExecuteChanged();
+            _pickBaselineFileCommand.NotifyCanExecuteChanged();
+            _pickTargetFolderCommand.NotifyCanExecuteChanged();
+            _pickTargetFileCommand.NotifyCanExecuteChanged();
             _runDiffCommand.NotifyCanExecuteChanged();
             _cancelDiffCommand.NotifyCanExecuteChanged();
             _exportJsonCommand.NotifyCanExecuteChanged();

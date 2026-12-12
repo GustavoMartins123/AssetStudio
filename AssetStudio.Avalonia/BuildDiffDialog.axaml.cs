@@ -20,8 +20,8 @@ public sealed partial class BuildDiffDialog : Window
         InitializeComponent();
         DataContext = ViewModel;
 
-        ViewModel.PickBaselineFolderAsync = () => PickFolderAsync("Select Baseline Build Folder", ViewModel.BaselineFolder);
-        ViewModel.PickTargetFolderAsync = () => PickFolderAsync("Select Target Build Folder", ViewModel.TargetFolder);
+        ViewModel.PickFolderAsync = PickFolderAsync;
+        ViewModel.PickInputFileAsync = PickSnapshotAsync;
         ViewModel.PickExportFileAsync = PickExportFileAsync;
         ViewModel.RequestClose += OnRequestClose;
     }
@@ -31,8 +31,8 @@ public sealed partial class BuildDiffDialog : Window
     protected override void OnClosed(EventArgs e)
     {
         ViewModel.RequestClose -= OnRequestClose;
-        ViewModel.PickBaselineFolderAsync = null;
-        ViewModel.PickTargetFolderAsync = null;
+        ViewModel.PickFolderAsync = null;
+        ViewModel.PickInputFileAsync = null;
         ViewModel.PickExportFileAsync = null;
         ViewModel.Dispose();
         base.OnClosed(e);
@@ -43,7 +43,7 @@ public sealed partial class BuildDiffDialog : Window
         Close();
     }
 
-    private async Task<string?> PickFolderAsync(string title, string? suggestedDirectory)
+    private async Task<string?> PickFolderAsync(string side, string suggestedPath)
     {
         var topLevel = TopLevel.GetTopLevel(this);
         if (topLevel == null)
@@ -53,9 +53,9 @@ public sealed partial class BuildDiffDialog : Window
 
         var options = new FolderPickerOpenOptions
         {
-            Title = title,
+            Title = $"Select {side} Build Folder",
             AllowMultiple = false,
-            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedDirectory)
+            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedPath)
         };
 
         var folders = await topLevel.StorageProvider.OpenFolderPickerAsync(options);
@@ -65,6 +65,24 @@ public sealed partial class BuildDiffDialog : Window
         }
 
         return folders[0].Path.LocalPath;
+    }
+
+    private async Task<string?> PickSnapshotAsync(string side, string suggestedPath)
+    {
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel == null)
+        {
+            return null;
+        }
+
+        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = $"Select {side} Build Snapshot",
+            AllowMultiple = false,
+            FileTypeFilter = new[] { new FilePickerFileType("Build Snapshot (JSON)") { Patterns = new[] { "*.json" } } },
+            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedPath)
+        });
+        return files.Count > 0 ? files[0].TryGetLocalPath() : null;
     }
 
     private async Task<string?> PickExportFileAsync(string suggestedFileName, string extension)
@@ -95,20 +113,18 @@ public sealed partial class BuildDiffDialog : Window
 
     private static async Task<IStorageFolder?> TryGetStartFolderAsync(TopLevel topLevel, string? path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return null;
         }
 
         try
         {
-            var absolute = Path.GetFullPath(path).Replace('\\', '/');
-            if (!absolute.StartsWith("/", StringComparison.Ordinal))
-            {
-                absolute = "/" + absolute;
-            }
-
-            return await topLevel.StorageProvider.TryGetFolderFromPathAsync(new Uri("file://" + absolute));
+            var absolute = Path.GetFullPath(path);
+            var directory = File.Exists(absolute) ? Path.GetDirectoryName(absolute) : absolute;
+            return directory != null && Directory.Exists(directory)
+                ? await topLevel.StorageProvider.TryGetFolderFromPathAsync(new Uri(directory))
+                : null;
         }
         catch
         {

@@ -32,7 +32,7 @@ internal sealed class AnimationTrackSet
             ? SampleTrack(track, time, global::OpenTK.Mathematics.Vector3.Lerp)
             : fallback;
 
-    private static T SampleTrack<T>(List<(float time, T value)> track, float t, Func<T, T, float, T> blend)
+    internal static T SampleTrack<T>(List<(float time, T value)> track, float t, Func<T, T, float, T> blend)
     {
         if (track.Count == 1 || t <= track[0].time)
         {
@@ -169,6 +169,103 @@ internal sealed class AnimationTrackSet
     }
 }
 
+internal sealed class AnimationScalarTrack
+{
+    private readonly List<(float time, float value)> _samples = new();
+    private Func<float, float>? _evaluateCurve;
+
+    public bool HasSamples => _evaluateCurve != null || _samples.Count > 0;
+    public float EndTime { get; private set; }
+
+    public void AddSample(float time, float value)
+    {
+        if (float.IsFinite(time) && float.IsFinite(value))
+        {
+            _samples.Add((time, value));
+            EndTime = Math.Max(EndTime, time);
+        }
+    }
+
+    public void SetCurve(float endTime, Func<float, float> evaluateCurve)
+    {
+        _evaluateCurve = evaluateCurve;
+        EndTime = endTime;
+    }
+
+    public void SetKeyframes(Keyframe<float>[] keyframes)
+    {
+        var keys = keyframes.Where(static key => float.IsFinite(key.time) && float.IsFinite(key.value))
+            .OrderBy(static key => key.time)
+            .ToArray();
+        if (keys.Length == 0)
+        {
+            return;
+        }
+
+        var times = Array.ConvertAll(keys, static key => key.time);
+        SetCurve(times[^1], time =>
+        {
+            int index = FrameTimelineClock.FindKeyframeIndex(times, time);
+            var left = keys[index];
+            if (index >= keys.Length - 1 || time <= left.time)
+            {
+                return left.value;
+            }
+
+            var right = keys[index + 1];
+            if (float.IsInfinity(left.outSlope) || float.IsInfinity(right.inSlope))
+            {
+                return left.value;
+            }
+
+            float span = right.time - left.time;
+            float t = (time - left.time) / span;
+            bool weightedOut = (left.weightedMode & 2) != 0;
+            bool weightedIn = (right.weightedMode & 1) != 0;
+            if (weightedOut || weightedIn)
+            {
+                const float unweightedTangent = 1f / 3f;
+                float outWeight = weightedOut ? left.outWeight : unweightedTangent;
+                float inWeight = weightedIn ? right.inWeight : unweightedTangent;
+                // The weights change both axes of the tangent handles. Find the point on the curve at this time.
+                float lower = 0f;
+                float upper = 1f;
+                for (int i = 0; i < 24; i++)
+                {
+                    float point = (lower + upper) * 0.5f;
+                    if (CubicBezier(0f, outWeight, 1f - inWeight, 1f, point) < t)
+                    {
+                        lower = point;
+                    }
+                    else
+                    {
+                        upper = point;
+                    }
+                }
+
+                return CubicBezier(left.value, left.value + left.outSlope * span * outWeight,
+                    right.value - right.inSlope * span * inWeight, right.value, (lower + upper) * 0.5f);
+            }
+
+            float delta = right.value - left.value;
+            float leftTangent = left.outSlope * span;
+            float rightTangent = right.inSlope * span;
+            return left.value + t * (leftTangent + t * (3f * delta - 2f * leftTangent - rightTangent
+                + t * (leftTangent + rightTangent - 2f * delta)));
+        });
+    }
+
+    public float Sample(float time) => _evaluateCurve != null
+        ? _evaluateCurve(time)
+        : AnimationTrackSet.SampleTrack(_samples, time, static (a, b, t) => a + (b - a) * t);
+
+    private static float CubicBezier(float start, float fromControl, float toControl, float end, float t)
+    {
+        float s = 1f - t;
+        return s * s * (s * start + 3f * t * fromControl) + t * t * (3f * s * toControl + t * end);
+    }
+}
+
 internal delegate bool TryResolveAnimationBoneDelegate(GenericBinding binding, out int meshBoneIdx);
 internal delegate bool TryResolveCurvePathDelegate(string? path, out int meshBoneIdx);
 
@@ -279,7 +376,8 @@ internal static class MeshPreviewAnimationEvaluator
         TryResolveAnimationBoneDelegate tryResolveBone,
         Func<int, bool> shouldUseBone,
         AnimationTrackSet tracks,
-        bool updateMaxTimeBeforeBoundsCheck = false)
+        bool updateMaxTimeBeforeBoundsCheck = false,
+        Func<GenericBinding, AnimationScalarTrack?>? resolveScalarTrack = null)
     {
         if (bindings.genericBindings == null || bindings.genericBindings.Length == 0)
         {
@@ -311,9 +409,10 @@ internal static class MeshPreviewAnimationEvaluator
         var bindingAttributes = new uint[bindingCount];
         var bindingIsValidTransform = new bool[bindingCount];
         var bindingIsTransform = new bool[bindingCount];
+        var scalarTracks = resolveScalarTrack != null ? new AnimationScalarTrack?[bindingCount] : null;
 
         var totalCurveSlots = 0;
-        var hasAnyValidTransformBinding = false;
+        var hasAnySupportedBinding = false;
         for (var i = 0; i < bindingCount; i++)
         {
             var candidate = bindings.genericBindings[i];
@@ -331,7 +430,7 @@ internal static class MeshPreviewAnimationEvaluator
                 bindingIsValidTransform[i] = candidate.attribute is 1 or 2 or 3 or 4;
                 if (bindingIsValidTransform[i])
                 {
-                    hasAnyValidTransformBinding = true;
+                    hasAnySupportedBinding = true;
                 }
             }
             else
@@ -340,10 +439,16 @@ internal static class MeshPreviewAnimationEvaluator
                 bindingIsValidTransform[i] = false;
             }
 
+            if (scalarTracks != null && !bindingIsTransform[i] && resolveScalarTrack!(candidate) is { } scalarTrack)
+            {
+                scalarTracks[i] = scalarTrack;
+                hasAnySupportedBinding = true;
+            }
+
             totalCurveSlots += width;
         }
 
-        if (!hasAnyValidTransformBinding || totalCurveSlots <= 0)
+        if (!hasAnySupportedBinding || totalCurveSlots <= 0)
         {
             return;
         }
@@ -437,6 +542,12 @@ internal static class MeshPreviewAnimationEvaluator
             }
             else
             {
+                int sampleIndex = currentIdxOut + dataOffset;
+                if (scalarTracks?[bIdx] is { } scalarTrack && (uint)sampleIndex < (uint)data.Length)
+                {
+                    scalarTrack.AddSample(time, data[sampleIndex]);
+                }
+
                 currentIdxOut++;
             }
         }
@@ -472,6 +583,13 @@ internal static class MeshPreviewAnimationEvaluator
                         if (start >= streamLimit)
                         {
                             break;
+                        }
+
+                        if (scalarTracks?[bIdx] is { } scalarTrack
+                            && streamedEval.TryGetCurveKeys(start, out var scalarKeys) && scalarKeys.Count > 0)
+                        {
+                            scalarTrack.SetCurve(scalarKeys[^1].Time, time => streamedEval.EvaluateOrDefault(start, time));
+                            continue;
                         }
 
                         if (!bindingIsValidTransform[bIdx])

@@ -1556,42 +1556,48 @@ namespace AssetStudio.CLI
                 optionsMap["changeKind"] = string.Join(",", changeKinds.OrderBy(static k => k).Select(static k => k.ToString()));
             }
 
-            bool baselineExists = Directory.Exists(baselinePath) || File.Exists(baselinePath);
-            bool targetExists = Directory.Exists(targetPath) || File.Exists(targetPath);
-            if (!baselineExists || !targetExists)
-            {
-                var missingMsg = !baselineExists
-                    ? $"Baseline path does not exist: '{baselinePath}'."
-                    : $"Target path does not exist: '{targetPath}'.";
-                stderr.WriteLine($"Error: {missingMsg}");
-                sw.Stop();
-                WriteFailureManifest(
-                    manifestPath,
-                    "compare",
-                    startedUtc,
-                    sw.ElapsedMilliseconds,
-                    CliExitCode.InputNotFound,
-                    optionsMap,
-                    CliWritePolicy.CollectInputHashes(new[] { baselinePath, targetPath }, CancellationToken.None),
-                    new List<CliDiagnosticEntry> { new() { Severity = "Error", Code = "InputNotFound", Message = missingMsg } },
-                    stderr);
-                return (int)CliExitCode.InputNotFound;
-            }
-
+            var manifestInputs = new List<CliManifestInputFile>();
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var manifestInputs = CliWritePolicy.CollectInputHashes(new[] { baselinePath, targetPath }, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(manifestPath))
+                {
+                    manifestInputs = CliWritePolicy.CollectInputHashes(new[] { baselinePath, targetPath }, cancellationToken);
+                }
+
+                bool baselineExists = Directory.Exists(baselinePath) || File.Exists(baselinePath);
+                bool targetExists = Directory.Exists(targetPath) || File.Exists(targetPath);
+                if (!baselineExists || !targetExists)
+                {
+                    var missingMsg = !baselineExists
+                        ? $"Baseline path does not exist: '{baselinePath}'."
+                        : $"Target path does not exist: '{targetPath}'.";
+                    stderr.WriteLine($"Error: {missingMsg}");
+                    sw.Stop();
+                    WriteFailureManifest(
+                        manifestPath,
+                        "compare",
+                        startedUtc,
+                        sw.ElapsedMilliseconds,
+                        CliExitCode.InputNotFound,
+                        optionsMap,
+                        manifestInputs,
+                        new List<CliDiagnosticEntry> { new() { Severity = "Error", Code = "InputNotFound", Message = missingMsg } },
+                        stderr);
+                    return (int)CliExitCode.InputNotFound;
+                }
 
                 var snapshotOptions = new PortableSnapshotOptions
                 {
                     IncludeContentHashes = includeContentHashes
                 };
 
-                var baselineSnapshot = ResolveSnapshotInput(baselinePath, snapshotOptions, useDecompressionCache, stderr, cancellationToken);
-                var targetSnapshot = ResolveSnapshotInput(targetPath, snapshotOptions, useDecompressionCache, stderr, cancellationToken);
-
-                var report = SnapshotBuildComparator.Compare(baselineSnapshot, targetSnapshot);
+                var report = SnapshotBuildComparator.CompareInputs(
+                    baselinePath,
+                    targetPath,
+                    snapshotOptions,
+                    cancellationToken,
+                    path => CliRunner.CreateHeadlessAssetsManager(useDecompressionCache, path, stderr, lazyLoading: false));
 
                 var filteredFileDiffs = onlyChanges
                     ? report.FileDiffs.Where(static f => f.ChangeKind != SnapshotFileChangeKind.Unchanged).ToList()
@@ -1678,7 +1684,7 @@ namespace AssetStudio.CLI
                     sw.ElapsedMilliseconds,
                     CliExitCode.RuntimeError,
                     optionsMap,
-                    CliWritePolicy.CollectInputHashes(new[] { baselinePath, targetPath }, CancellationToken.None),
+                    manifestInputs,
                     new List<CliDiagnosticEntry> { new() { Severity = "Error", Code = "RuntimeError", Message = ex.Message } },
                     stderr);
                 return (int)CliExitCode.RuntimeError;
@@ -1759,55 +1765,6 @@ namespace AssetStudio.CLI
                     RecomputedAssetsCount = created.Assets.Count
                 };
             return (created, recomputeStats);
-        }
-
-        private static PortableBuildSnapshot ResolveSnapshotInput(
-            string path,
-            PortableSnapshotOptions options,
-            bool useDecompressionCache,
-            TextWriter stderr,
-            CancellationToken cancellationToken)
-        {
-            if (Directory.Exists(path))
-            {
-                return PortableBuildSnapshotBuilder.CreateFromDirectory(path, options, cancellationToken);
-            }
-
-            if (LooksLikeJsonFile(path))
-            {
-                return PortableBuildSnapshotBuilder.FromJson(File.ReadAllText(path));
-            }
-
-            var (snapshot, _) = BuildSingleFileSnapshot(
-                path,
-                options,
-                previousSnapshot: null,
-                useDecompressionCache,
-                stderr,
-                cancellationToken);
-            return snapshot;
-        }
-
-        private static bool LooksLikeJsonFile(string filePath)
-        {
-            if (string.Equals(Path.GetExtension(filePath), ".json", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            byte[] probe = new byte[Math.Min(64, (int)Math.Min(stream.Length, 64))];
-            int read = stream.Read(probe, 0, probe.Length);
-            int idx = 0;
-            if (read >= 3 && probe[0] == 0xEF && probe[1] == 0xBB && probe[2] == 0xBF)
-            {
-                idx = 3;
-            }
-            while (idx < read && (probe[idx] == (byte)' ' || probe[idx] == (byte)'\t' || probe[idx] == (byte)'\r' || probe[idx] == (byte)'\n'))
-            {
-                idx++;
-            }
-            return idx < read && probe[idx] == (byte)'{';
         }
 
         private static IReadOnlyList<DependencyReferencePath> CollectReferencePaths(

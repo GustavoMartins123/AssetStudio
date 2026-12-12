@@ -257,7 +257,10 @@ internal sealed class Scene3DAnimationRig
 
     public bool TryGetTransformIndex(Transform transform, out int index) => _transformIndex.TryGetValue(transform, out index);
 
-    public AnimationTrackSet BuildTracks(AnimationClip clip, Avatar? avatar)
+    public AnimationTrackSet BuildTracks(
+        AnimationClip clip,
+        Avatar? avatar,
+        Func<GenericBinding, AnimationScalarTrack?> resolveBlendShape)
     {
         ArgumentNullException.ThrowIfNull(clip);
         var tracks = new AnimationTrackSet();
@@ -281,7 +284,8 @@ internal sealed class Scene3DAnimationRig
                     muscleClip?.m_StopTime,
                     (GenericBinding binding, out int index) => TryResolveHash(binding.path, out index),
                     static _ => true,
-                    tracks);
+                    tracks,
+                    resolveScalarTrack: resolveBlendShape);
             }
         }
 
@@ -398,9 +402,9 @@ internal sealed class Scene3DSkinBinding
     private readonly float[]? _restNormals;
     private readonly BoneWeights4[] _weights;
     private readonly Matrix4x4[] _skinScratch;
+    private readonly Scene3DBlendShapes? _blendShapes;
 
     private Scene3DSkinBinding(
-        int nodeIndex,
         Mesh mesh,
         int[] boneNodes,
         Matrix4x4[] staticBoneWorlds,
@@ -408,9 +412,9 @@ internal sealed class Scene3DSkinBinding
         Matrix4x4 inverseRendererWorld,
         float[] restPositions,
         float[]? restNormals,
-        BoneWeights4[] weights)
+        BoneWeights4[] weights,
+        Scene3DBlendShapes? blendShapes)
     {
-        NodeIndex = nodeIndex;
         Mesh = mesh;
         _boneNodes = boneNodes;
         _staticBoneWorlds = staticBoneWorlds;
@@ -420,11 +424,10 @@ internal sealed class Scene3DSkinBinding
         _restNormals = restNormals;
         _weights = weights;
         _skinScratch = new Matrix4x4[boneNodes.Length];
+        _blendShapes = blendShapes;
     }
 
-    public int NodeIndex { get; }
     public Mesh Mesh { get; }
-    public int VertexCount => _restPositions.Length / 3;
 
     public bool UsesAnimatedBone(bool[] animated)
     {
@@ -439,20 +442,31 @@ internal sealed class Scene3DSkinBinding
         return false;
     }
 
-    public static Scene3DSkinBinding? Create(Scene3DAnimationRig rig, int nodeIndex, SkinnedMeshRenderer renderer, Mesh mesh, Matrix4x4 rendererWorld)
+    public static Scene3DSkinBinding? Create(
+        Scene3DAnimationRig rig,
+        SkinnedMeshRenderer renderer,
+        Mesh mesh,
+        Matrix4x4 rendererWorld,
+        Scene3DBlendShapes? blendShapes)
     {
-        mesh.EnsureProcessed();
-        var bindPoses = mesh.m_BindPose;
-        var skin = mesh.m_Skin;
-        var bones = renderer.m_Bones;
-        if (bindPoses == null || bindPoses.Length == 0 || skin == null || bones == null || bones.Length == 0
-            || mesh.m_Vertices == null || mesh.m_VertexCount <= 0 || skin.Length < mesh.m_VertexCount
-            || !Matrix4x4.Invert(rendererWorld, out var inverseRendererWorld))
+        if (mesh.m_Vertices == null || mesh.m_VertexCount <= 0)
         {
             return null;
         }
 
-        int boneCount = Math.Min(bones.Length, bindPoses.Length);
+        var bindPoses = mesh.m_BindPose;
+        var skin = mesh.m_Skin;
+        var bones = renderer.m_Bones;
+        Matrix4x4 inverseRendererWorld = Matrix4x4.Identity;
+        bool hasSkin = bindPoses is { Length: > 0 } && bones is { Length: > 0 }
+            && skin != null && skin.Length >= mesh.m_VertexCount
+            && Matrix4x4.Invert(rendererWorld, out inverseRendererWorld);
+        if (!hasSkin && blendShapes == null)
+        {
+            return null;
+        }
+
+        int boneCount = hasSkin ? Math.Min(bones!.Length, bindPoses!.Length) : 0;
         var boneNodes = new int[boneCount];
         var staticWorlds = new Matrix4x4[boneCount];
         var rowBindPoses = new Matrix4x4[boneCount];
@@ -460,10 +474,10 @@ internal sealed class Scene3DSkinBinding
         var visiting = new HashSet<Transform>();
         for (int b = 0; b < boneCount; b++)
         {
-            rowBindPoses[b] = FromUnityMatrix(bindPoses[b]);
+            rowBindPoses[b] = FromUnityMatrix(bindPoses![b]);
             boneNodes[b] = -1;
             staticWorlds[b] = Matrix4x4.Identity;
-            if (bones[b] != null && bones[b].TryGet(out var boneTransform))
+            if (bones![b] != null && bones[b].TryGet(out var boneTransform))
             {
                 if (rig.TryGetTransformIndex(boneTransform, out int node))
                 {
@@ -511,7 +525,8 @@ internal sealed class Scene3DSkinBinding
             }
         }
 
-        return new Scene3DSkinBinding(nodeIndex, mesh, boneNodes, staticWorlds, rowBindPoses, inverseRendererWorld, positions, normals, skin);
+        return new Scene3DSkinBinding(mesh, boneNodes, staticWorlds, rowBindPoses, inverseRendererWorld,
+            positions, normals, hasSkin ? skin! : Array.Empty<BoneWeights4>(), blendShapes);
     }
 
     internal static Matrix4x4 FromUnityMatrix(AssetStudio.Matrix4x4 m) => new(
@@ -520,22 +535,29 @@ internal sealed class Scene3DSkinBinding
         m.M02, m.M12, m.M22, m.M32,
         m.M03, m.M13, m.M23, m.M33);
 
-    public (float[] Positions, float[]? Normals) Skin(Matrix4x4[] nodeWorld)
+    public (float[] Positions, float[]? Normals) Deform(Matrix4x4[] nodeWorld, float time)
     {
+        var positions = (float[])_restPositions.Clone();
+        var normals = (float[]?)_restNormals?.Clone();
+        _blendShapes?.Apply(time, positions, normals);
+
         for (int b = 0; b < _boneNodes.Length; b++)
         {
             var boneWorld = _boneNodes[b] >= 0 ? nodeWorld[_boneNodes[b]] : _staticBoneWorlds[b];
             _skinScratch[b] = _bindPoses[b] * boneWorld * _inverseRendererWorld;
         }
 
-        int vertexCount = VertexCount;
-        var positions = new float[_restPositions.Length];
-        var normals = _restNormals != null ? new float[_restNormals.Length] : null;
+        if (_boneNodes.Length == 0)
+        {
+            return (positions, normals);
+        }
+
+        int vertexCount = positions.Length / 3;
         for (int v = 0; v < vertexCount; v++)
         {
             int o = v * 3;
-            var p = new NVector3(_restPositions[o], _restPositions[o + 1], _restPositions[o + 2]);
-            var n = _restNormals != null ? new NVector3(_restNormals[o], _restNormals[o + 1], _restNormals[o + 2]) : NVector3.Zero;
+            var p = new NVector3(positions[o], positions[o + 1], positions[o + 2]);
+            var n = normals != null ? new NVector3(normals[o], normals[o + 1], normals[o + 2]) : NVector3.Zero;
             var weightValues = _weights[v]?.weight;
             var boneIndices = _weights[v]?.boneIndex;
             var skinnedPosition = NVector3.Zero;
@@ -587,7 +609,6 @@ internal sealed class Scene3DAnimationPlayback
 {
     private readonly Scene3DAnimationRig _rig;
     private readonly AnimationTrackSet _tracks;
-    private readonly bool[] _animated;
     private readonly List<(int Node, string SourceFileName, long GameObjectPathId, bool IsActive)> _rigidTargets;
     private readonly List<(Scene3DSkinBinding Binding, List<(int ItemIndex, int FirstSubMesh, int SubMeshCount, int[] Indices)> Slices)> _skins;
     private readonly Matrix4x4[] _world;
@@ -595,25 +616,45 @@ internal sealed class Scene3DAnimationPlayback
     private Scene3DAnimationPlayback(
         string clipName,
         float duration,
+        float sampleRate,
         Scene3DAnimationRig rig,
         AnimationTrackSet tracks,
-        bool[] animated,
+        int animatedObjectCount,
         List<(int, string, long, bool)> rigidTargets,
         List<(Scene3DSkinBinding, List<(int, int, int, int[])>)> skins)
     {
         ClipName = clipName;
         Duration = duration;
+        SampleRate = sampleRate;
+        AnimatedObjectCount = animatedObjectCount;
         _rig = rig;
         _tracks = tracks;
-        _animated = animated;
         _rigidTargets = rigidTargets;
         _skins = skins;
         _world = new Matrix4x4[rig.Count];
+
+        if (duration > 0f)
+        {
+            double frameRate = sampleRate > 0f && float.IsFinite(sampleRate)
+                ? sampleRate
+                : FrameTimelineClock.DefaultFps;
+            double intervals = duration * frameRate;
+            double rounded = Math.Round(intervals);
+            // A clip duration is serialized as a float, so a whole number of frames can round up in seconds.
+            if ((float)(rounded / frameRate) == duration)
+            {
+                intervals = rounded;
+            }
+
+            FrameCount = (int)Math.Min(Math.Ceiling(intervals) + 1.0, int.MaxValue);
+        }
     }
 
     public string ClipName { get; }
     public float Duration { get; }
-    public int AnimatedObjectCount => _rigidTargets.Count + _skins.Count;
+    public float SampleRate { get; }
+    public int FrameCount { get; }
+    public int AnimatedObjectCount { get; }
 
     public static Scene3DAnimationPlayback? Create(
         Scene3DAnimationRig rig,
@@ -625,17 +666,6 @@ internal sealed class Scene3DAnimationPlayback
         ArgumentNullException.ThrowIfNull(rig);
         ArgumentNullException.ThrowIfNull(clip);
         ArgumentNullException.ThrowIfNull(snapshot);
-        var tracks = rig.BuildTracks(clip, avatar);
-        if (tracks.TotalTrackCount == 0)
-        {
-            reason = $"Clip '{clip.m_Name}' has no Transform curves that match this object's hierarchy.";
-            return null;
-        }
-
-        var animated = rig.ComputeAnimatedMask(tracks);
-        var restWorld = new Matrix4x4[rig.Count];
-        rig.EvaluateRest(restWorld);
-
         var itemsByGameObject = new Dictionary<(string File, long PathId), List<Scene3DRenderItem>>();
         foreach (var item in snapshot.Items)
         {
@@ -652,8 +682,68 @@ internal sealed class Scene3DAnimationPlayback
             list.Add(item);
         }
 
+        var renderers = new (SkinnedMeshRenderer Renderer, Mesh Mesh, Scene3DBlendShapes? BlendShapes)?[rig.Count];
+        var blendShapesByPath = new Dictionary<string, Scene3DBlendShapes?>(StringComparer.Ordinal);
+        var blendShapesByPathHash = new Dictionary<uint, Scene3DBlendShapes?>();
+        for (int node = 0; node < rig.Count; node++)
+        {
+            var go = rig.GameObjects[node];
+            if (go?.m_SkinnedMeshRenderer is not { m_Mesh: { } meshPointer } renderer
+                || !itemsByGameObject.ContainsKey((NormalizeFileName(go.assetsFile?.fileName), go.m_PathID))
+                || !meshPointer.TryGet(out var mesh))
+            {
+                continue;
+            }
+
+            mesh.EnsureProcessed();
+            var blendShapes = Scene3DBlendShapes.Create(mesh, renderer.m_BlendShapeWeights);
+            renderers[node] = (renderer, mesh, blendShapes);
+            if (blendShapes == null)
+            {
+                continue;
+            }
+
+            var path = rig.Paths[node];
+            if (!blendShapesByPath.TryAdd(path, blendShapes))
+            {
+                blendShapesByPath[path] = null;
+            }
+
+            uint pathHash = AssetStudio.Modding.SemanticGraphService.ComputeUnityBonePathHash(path);
+            if (!blendShapesByPathHash.TryAdd(pathHash, blendShapes))
+            {
+                blendShapesByPathHash[pathHash] = null;
+            }
+        }
+
+        var tracks = rig.BuildTracks(clip, avatar, binding =>
+            binding.typeID == ClassIDType.SkinnedMeshRenderer && binding.isPPtrCurve == 0 && binding.isIntCurve == 0
+            && blendShapesByPathHash.TryGetValue(binding.path, out var blendShapes)
+                ? blendShapes?.FindTrack(binding.attribute)
+                : null);
+
+        foreach (var curve in clip.m_FloatCurves ?? Array.Empty<FloatCurve>())
+        {
+            if (curve is { classID: ClassIDType.SkinnedMeshRenderer, attribute: { } attribute, curve.m_Curve: { Length: > 0 } keys }
+                && blendShapesByPath.TryGetValue(MeshPreviewSkeletonBuilder.NormalizeAnimationPath(curve.path), out var blendShapes))
+            {
+                blendShapes?.FindTrack(attribute)?.SetKeyframes(keys);
+            }
+        }
+
+        if (tracks.TotalTrackCount == 0 && !renderers.Any(static renderer => renderer?.BlendShapes?.HasAnimatedWeights == true))
+        {
+            reason = $"Clip '{clip.m_Name}' has no Transform curves or blend shape curves that match this object's hierarchy.";
+            return null;
+        }
+
+        var animated = rig.ComputeAnimatedMask(tracks);
+        var restWorld = new Matrix4x4[rig.Count];
+        rig.EvaluateRest(restWorld);
         var rigid = new List<(int, string, long, bool)>();
         var skins = new List<(Scene3DSkinBinding, List<(int, int, int, int[])>)>();
+        int animatedObjectCount = 0;
+        float duration = tracks.MaxTime;
         for (int node = 0; node < rig.Count; node++)
         {
             var go = rig.GameObjects[node];
@@ -668,11 +758,15 @@ internal sealed class Scene3DAnimationPlayback
                 continue;
             }
 
-            bool skinnedAnimated = false;
-            if (go.m_SkinnedMeshRenderer is { } skinned && skinned.m_Mesh != null && skinned.m_Mesh.TryGet(out var skinnedMesh))
+            bool hasDeformedMesh = false;
+            bool hasAnimatedBones = false;
+            if (renderers[node] is { } target)
             {
-                var binding = Scene3DSkinBinding.Create(rig, node, skinned, skinnedMesh, restWorld[node]);
-                if (binding != null && binding.UsesAnimatedBone(animated))
+                var (renderer, skinnedMesh, blendShapes) = target;
+                bool hasAnimatedWeights = blendShapes?.HasAnimatedWeights == true;
+                var binding = Scene3DSkinBinding.Create(rig, renderer, skinnedMesh, restWorld[node], blendShapes);
+                hasAnimatedBones = binding?.UsesAnimatedBone(animated) == true;
+                if (binding != null && (hasAnimatedBones || hasAnimatedWeights || (animated[node] && blendShapes?.HasBaseWeights == true)))
                 {
                     var slices = new List<(int, int, int, int[])>();
                     foreach (var item in items)
@@ -683,6 +777,12 @@ internal sealed class Scene3DAnimationPlayback
                         }
 
                         var unique = snapshot.UniqueMeshes[item.MeshIndex];
+                        if (unique.MeshPathId != 0 && (unique.MeshPathId != skinnedMesh.m_PathID
+                            || NormalizeFileName(unique.MeshSourceFileName) != NormalizeFileName(skinnedMesh.assetsFile?.fileName)))
+                        {
+                            continue;
+                        }
+
                         var rest = Scene3DMeshGeometryBuilder.BuildFromMesh(skinnedMesh, unique.FirstSubMesh, unique.SubMeshCount);
                         if (rest.IsValid)
                         {
@@ -693,14 +793,26 @@ internal sealed class Scene3DAnimationPlayback
                     if (slices.Count > 0)
                     {
                         skins.Add((binding, slices));
-                        skinnedAnimated = true;
+                        hasDeformedMesh = true;
+                        if (blendShapes != null)
+                        {
+                            duration = Math.Max(duration, blendShapes.EndTime);
+                        }
                     }
                 }
             }
 
-            if (!skinnedAnimated && animated[node])
+            // Skin matrices already include any motion inherited by the bones. A renderer with only morphs still
+            // needs its ordinary object transform when the clip animates that node.
+            bool movesRigidly = animated[node] && !(hasDeformedMesh && hasAnimatedBones);
+            if (movesRigidly)
             {
                 rigid.Add((node, go.assetsFile?.fileName ?? items[0].SourceFileName, go.m_PathID, items[0].IsActive));
+            }
+
+            if (hasDeformedMesh || movesRigidly)
+            {
+                animatedObjectCount++;
             }
         }
 
@@ -710,20 +822,23 @@ internal sealed class Scene3DAnimationPlayback
             return null;
         }
 
-        float duration = tracks.MaxTime > 0f ? tracks.MaxTime : clip.m_MuscleClip?.m_StopTime ?? 0f;
+        if (clip.m_MuscleClip?.m_StopTime is float stopTime && float.IsFinite(stopTime))
+        {
+            duration = Math.Max(duration, stopTime);
+        }
+
+        float sampleRate = float.IsFinite(clip.m_SampleRate) && clip.m_SampleRate > 0f ? clip.m_SampleRate : 0f;
         reason = string.Empty;
         return new Scene3DAnimationPlayback(
             string.IsNullOrWhiteSpace(clip.m_Name) ? "Clip" : clip.m_Name,
-            Math.Max(duration, 0f),
+            duration,
+            sampleRate,
             rig,
             tracks,
-            animated,
+            animatedObjectCount,
             rigid,
             skins);
     }
-
-    public float WrapTime(double seconds) =>
-        Duration > 1e-4f ? (float)(seconds % Duration) : 0f;
 
     public Scene3DAnimationFrame Evaluate(float time)
     {
@@ -741,7 +856,7 @@ internal sealed class Scene3DAnimationPlayback
         var meshes = new Dictionary<int, Scene3DAnimatedMeshFrame>();
         foreach (var (binding, slices) in _skins)
         {
-            var (positions, normals) = binding.Skin(_world);
+            var (positions, normals) = binding.Deform(_world, time);
             foreach (var (itemIndex, first, count, indices) in slices)
             {
                 var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(binding.Mesh, first, count, positions, normals, deformedFrame: true);

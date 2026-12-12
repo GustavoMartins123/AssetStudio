@@ -238,6 +238,40 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void MetadataComparison_KeepsSameNamedObjectsAndRejectsRecycledSceneIds()
+        {
+            PortableBuildSnapshot SceneWithMarker(string marker)
+            {
+                const string path = "level0";
+                var names = new[] { "Twin", "Twin", marker };
+                var assets = names.Select((name, index) => new PortableSnapshotAssetEntry
+                {
+                    RelativeFilePath = path,
+                    SerializedFileName = path,
+                    Type = ClassIDType.GameObject,
+                    PathId = index + 1,
+                    Name = name,
+                    StructuralFingerprint = FakeHashA
+                });
+                var file = new PortableSnapshotFileEntry { RelativePath = path, ObjectCount = names.Length };
+                return PortableBuildSnapshotBuilder.Create(new[] { file }, assets.ToArray(), includesContentHashes: false);
+            }
+
+            var report = SnapshotBuildComparator.Compare(SceneWithMarker("Gone"), SceneWithMarker("Here"));
+
+            Assert.Equal(2, report.UnchangedMetadataOnlyCount);
+            Assert.Equal(1, report.AddedCount);
+            Assert.Equal(1, report.RemovedCount);
+            var twins = report.AssetDiffs.Where(d => d.BaselineAsset?.Name == "Twin").ToArray();
+            Assert.Equal(2, twins.Length);
+            Assert.All(twins, d =>
+            {
+                Assert.Equal(SnapshotAssetChangeKind.UnchangedMetadataOnly, d.ChangeKind);
+                Assert.Equal(d.BaselineAsset!.PathId, d.TargetAsset!.PathId);
+            });
+        }
+
+        [Fact]
         public void CreateFromLoadedManager_ProducesValidSnapshotMatchingDirectorySnapshot()
         {
             using var dir = new TempDirectory();

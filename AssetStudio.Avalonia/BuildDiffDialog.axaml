@@ -12,49 +12,54 @@
         WindowStartupLocation="CenterOwner">
 
     <Grid RowDefinitions="Auto,Auto,Auto,Auto,*,Auto" Margin="14" RowSpacing="10">
-        <!-- Folder Inputs -->
+        <!-- Comparison Inputs -->
         <Border Grid.Row="0"
                 Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
                 BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                 BorderThickness="1"
                 CornerRadius="6"
                 Padding="12,10">
-            <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="110,*,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
+            <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="84,*,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
                 <TextBlock Grid.Row="0" Grid.Column="0"
-                           Text="Baseline Folder"
+                           Text="Baseline"
                            VerticalAlignment="Center"
                            FontWeight="SemiBold" />
                 <TextBox Grid.Row="0" Grid.Column="1"
-                         PlaceholderText="Select baseline build folder..."
-                         Text="{Binding BaselineFolder, Mode=TwoWay}" />
+                         PlaceholderText="Build folder or snapshot JSON"
+                         Text="{Binding BaselinePath, Mode=TwoWay}" />
                 <Button Grid.Row="0" Grid.Column="2"
-                        Content="Browse..."
-                        MinWidth="84"
-                        Command="{Binding PickBaselineCommand}" />
+                        Content="Folder..."
+                        Command="{Binding PickBaselineFolderCommand}" />
                 <Button Grid.Row="0" Grid.Column="3"
+                        Content="Snapshot..."
+                        Command="{Binding PickBaselineFileCommand}" />
+                <Button Grid.Row="0" Grid.Column="4"
                         Content="Run Diff"
                         MinWidth="96"
                         IsDefault="True"
                         Command="{Binding RunDiffCommand}" />
 
                 <TextBlock Grid.Row="1" Grid.Column="0"
-                           Text="Target Folder"
+                           Text="Target"
                            VerticalAlignment="Center"
                            FontWeight="SemiBold" />
                 <TextBox Grid.Row="1" Grid.Column="1"
-                         PlaceholderText="Select target / newer build folder..."
-                         Text="{Binding TargetFolder, Mode=TwoWay}" />
+                         PlaceholderText="Build folder or snapshot JSON"
+                         Text="{Binding TargetPath, Mode=TwoWay}" />
                 <Button Grid.Row="1" Grid.Column="2"
-                        Content="Browse..."
-                        MinWidth="84"
-                        Command="{Binding PickTargetCommand}" />
+                        Content="Folder..."
+                        Command="{Binding PickTargetFolderCommand}" />
                 <Button Grid.Row="1" Grid.Column="3"
+                        Content="Snapshot..."
+                        Command="{Binding PickTargetFileCommand}" />
+                <Button Grid.Row="1" Grid.Column="4"
                         Content="Cancel"
                         MinWidth="96"
                         Command="{Binding CancelDiffCommand}" />
 
-                <CheckBox Grid.Row="2" Grid.Column="1"
-                          Content="Verify content (compare the real bytes of files and assets; slower)"
+                <CheckBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="4"
+                          Content="Hash asset content in build inputs (slower)"
+                          ToolTip.Tip="Saved snapshots use the hashes they contain."
                           IsChecked="{Binding VerifyContent, Mode=TwoWay}" />
             </Grid>
         </Border>
@@ -133,7 +138,7 @@
                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                         BorderThickness="0,0,0,1"
                         Padding="10,6">
-                    <Grid ColumnDefinitions="96,110,220,160,96,*" ColumnSpacing="8">
+                    <Grid ColumnDefinitions="105,92,1.1*,*,86,1.4*" ColumnSpacing="8">
                         <TextBlock Grid.Column="0" Text="Change" FontWeight="SemiBold" FontSize="11" />
                         <TextBlock Grid.Column="1" Text="Type" FontWeight="SemiBold" FontSize="11" />
                         <TextBlock Grid.Column="2" Text="Name / Relative Path" FontWeight="SemiBold" FontSize="11" />
@@ -150,7 +155,7 @@
                              BorderThickness="0">
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="vm:BuildDiffResultRow" x:CompileBindings="True">
-                                <Grid ColumnDefinitions="96,110,220,160,96,*" ColumnSpacing="8" Margin="2,2">
+                                <Grid ColumnDefinitions="105,92,1.1*,*,86,1.4*" ColumnSpacing="8" Margin="2,2">
                                     <TextBlock Grid.Column="0"
                                                Text="{Binding ChangeBadge}"
                                                FontWeight="SemiBold"
@@ -206,6 +211,7 @@
         <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="10">
             <TextBlock Grid.Column="0"
                        Text="{Binding StatusText}"
+                       ToolTip.Tip="{Binding StatusText}"
                        VerticalAlignment="Center"
                        TextTrimming="CharacterEllipsis"
                        Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />

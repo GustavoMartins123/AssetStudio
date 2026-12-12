@@ -357,6 +357,83 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public async Task SingleFileSnapshotIncremental_RecomputesWhenExternalResourceMayChange()
+        {
+            using var temp = new TempDirectory();
+            string inputDir = Path.Combine(temp.Path, "player-mono");
+            Directory.CreateDirectory(inputDir);
+            foreach (var name in new[] { "sharedassets0.assets", "sharedassets0.assets.resS", "sharedassets0.resource" })
+            {
+                File.Copy(UnityFixtureCorpus.File("6000.5/player-mono/" + name), Path.Combine(inputDir, name));
+            }
+
+            string inputFile = Path.Combine(inputDir, "sharedassets0.assets");
+            string baselinePath = Path.Combine(temp.Path, "baseline.snapshot.json");
+            string incrementalPath = Path.Combine(temp.Path, "incremental.snapshot.json");
+            string fullPath = Path.Combine(temp.Path, "full.snapshot.json");
+
+            var baselineResult = await RunCliSubprocessAsync(
+                "snapshot", "create", "--no-local-profiles", "--no-decompression-cache",
+                "--input", inputFile, "--output", baselinePath, "--content-hashes", "--format", "json");
+            Assert.Equal((int)CliExitCode.Success, baselineResult.ExitCode);
+
+            string resourcePath = Path.Combine(inputDir, "sharedassets0.assets.resS");
+            byte[] resourceBytes = File.ReadAllBytes(resourcePath);
+            Assert.True(resourceBytes.Length > 2048, "The fixture must contain streamed resource data for this regression.");
+            resourceBytes[2048] ^= 0x5A;
+            File.WriteAllBytes(resourcePath, resourceBytes);
+
+            var incrementalResult = await RunCliSubprocessAsync(
+                "snapshot", "create", "--no-local-profiles", "--no-decompression-cache",
+                "--input", inputFile, "--output", incrementalPath, "--content-hashes",
+                "--incremental", baselinePath, "--format", "json");
+            Assert.True(incrementalResult.ExitCode == (int)CliExitCode.Success, incrementalResult.StdErr);
+
+            var fullResult = await RunCliSubprocessAsync(
+                "snapshot", "create", "--no-local-profiles", "--no-decompression-cache",
+                "--input", inputFile, "--output", fullPath, "--content-hashes", "--format", "json");
+            Assert.True(fullResult.ExitCode == (int)CliExitCode.Success, fullResult.StdErr);
+
+            using var incrementalJson = JsonDocument.Parse(incrementalResult.StdOut);
+            using var fullJson = JsonDocument.Parse(fullResult.StdOut);
+            Assert.Equal(
+                fullJson.RootElement.GetProperty("snapshotId").GetString(),
+                incrementalJson.RootElement.GetProperty("snapshotId").GetString());
+            var stats = incrementalJson.RootElement.GetProperty("incrementalStats");
+            Assert.Equal(0, stats.GetProperty("reusedFilesCount").GetInt32());
+            Assert.Equal(1, stats.GetProperty("recomputedFilesCount").GetInt32());
+
+            var baseline = PortableBuildSnapshotBuilder.FromJson(File.ReadAllText(baselinePath));
+            var full = PortableBuildSnapshotBuilder.FromJson(File.ReadAllText(fullPath));
+            Assert.NotEqual(baseline.SnapshotId, full.SnapshotId);
+            var baselineByKey = baseline.Assets.ToDictionary(
+                static asset => (asset.RelativeFilePath, asset.SerializedFileName, asset.PathId));
+            Assert.Contains(full.Assets, asset =>
+                baselineByKey.TryGetValue((asset.RelativeFilePath, asset.SerializedFileName, asset.PathId), out var old)
+                && !string.Equals(old.ContentHash, asset.ContentHash, StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task Compare_BuildWithAnOpenPlayerLog_UsesOnlyAssetInputs()
+        {
+            using var temp = new TempDirectory();
+            File.Copy(UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture"),
+                Path.Combine(temp.Path, "fixture"));
+            using var playerLog = File.Open(Path.Combine(temp.Path, "Player.log"),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None);
+
+            var result = await RunCliSubprocessAsync(
+                "compare", "--no-local-profiles", "--no-decompression-cache",
+                "--baseline", temp.Path, "--target", temp.Path, "--format", "json");
+
+            Assert.True(result.ExitCode == (int)CliExitCode.Success, result.StdErr);
+            using var report = JsonDocument.Parse(result.StdOut);
+            var summary = report.RootElement.GetProperty("summary");
+            Assert.Equal(1, summary.GetProperty("unchangedFilesCount").GetInt32());
+            Assert.True(summary.GetProperty("unchangedMetadataOnlyCount").GetInt32() > 0);
+        }
+
+        [Fact]
         public async Task Compare_DirectoryAndSnapshotInputs_RealUnity6000_5Lz4VsLzmaAnd2022_3Vs6000_0_AllFormats()
         {
             using var temp = new TempDirectory();

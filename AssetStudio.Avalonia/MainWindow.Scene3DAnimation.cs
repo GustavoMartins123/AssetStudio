@@ -1,12 +1,10 @@
 #nullable enable
 using System;
-using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
@@ -19,9 +17,10 @@ public partial class MainWindow
     private Scene3DAnimationRig? _scene3DAnimationRig;
     private Scene3DAnimationPlayback? _scene3DAnimationPlayback;
     private DispatcherTimer? _scene3DAnimationTimer;
-    private readonly Stopwatch _scene3DAnimationClock = new();
-    private double _scene3DAnimationPausedAt;
-    private int _scene3DAnimationEvaluating;
+    private readonly FrameTimelineClock _scene3DAnimationClock = new();
+    private float? _scene3DAnimationPendingTime;
+    private bool _scene3DAnimationEvaluating;
+    private bool _scene3DAnimationResumeAfterScrub;
     private int _scene3DAnimationGeneration;
 
     private void InitializeScene3DAnimationHooks()
@@ -30,7 +29,36 @@ public partial class MainWindow
         scene.AnimateRequested += item => _ = PrepareScene3DAnimationAsync(item);
         scene.AnimationChoiceSelected += choice => _ = PlayScene3DAnimationChoiceAsync(choice);
         scene.AnimationPauseToggled += ToggleScene3DAnimationPause;
+        scene.AnimationSeekRequested += seconds => ApplyScene3DAnimationTime(_scene3DAnimationClock.SeekTime(seconds));
+        scene.AnimationStepRequested += StepScene3DAnimation;
+        scene.AnimationSpeedChanged += speed => _scene3DAnimationClock.SetPlaybackSpeed(speed);
+        scene.AnimationLoopChanged += looping =>
+        {
+            _scene3DAnimationClock.SetLooping(looping);
+            if (_scene3DAnimationPlayback is { } playback && _scene3DAnimationClock.CurrentTimeSeconds >= playback.Duration)
+            {
+                ApplyScene3DAnimationTime(_scene3DAnimationClock.SeekTime(playback.Duration));
+            }
+        };
         scene.StopAnimationRequested += () => StopScene3DAnimation();
+        Scene3DAnimationScrubber.AddHandler(Thumb.DragStartedEvent, (_, _) =>
+        {
+            _scene3DAnimationResumeAfterScrub = _scene3DAnimationClock.IsPlaying;
+            if (_scene3DAnimationResumeAfterScrub)
+            {
+                _scene3DAnimationClock.Pause();
+                _scene3DAnimationTimer?.Stop();
+            }
+        }, handledEventsToo: true);
+        Scene3DAnimationScrubber.AddHandler(Thumb.DragCompletedEvent, (_, _) =>
+        {
+            if (_scene3DAnimationResumeAfterScrub && !_scene3DAnimationClock.IsCompleted)
+            {
+                ApplyScene3DAnimationTime(_scene3DAnimationClock.Play());
+            }
+
+            _scene3DAnimationResumeAfterScrub = false;
+        }, handledEventsToo: true);
     }
 
     private async Task PrepareScene3DAnimationAsync(Scene3DRenderItem item)
@@ -40,9 +68,12 @@ public partial class MainWindow
             return;
         }
 
+        int generation = ++_scene3DAnimationGeneration;
+        var snapshot = ViewModel.Scene3DPreview.CurrentSnapshot;
         StatusStripUpdate($"Looking for animations on '{item.Name}'...");
         var goItem = await ResolveScene3DAssetItemAsync(item.SourceFileName, item.GameObjectPathId, ClassIDType.GameObject, item.Name);
-        if (IsWindowClosingOrClosed)
+        if (IsWindowClosingOrClosed || generation != _scene3DAnimationGeneration
+            || !ReferenceEquals(snapshot, ViewModel.Scene3DPreview.CurrentSnapshot))
         {
             return;
         }
@@ -70,7 +101,8 @@ public partial class MainWindow
                 return null;
             }
         });
-        if (IsWindowClosingOrClosed)
+        if (IsWindowClosingOrClosed || generation != _scene3DAnimationGeneration
+            || !ReferenceEquals(snapshot, ViewModel.Scene3DPreview.CurrentSnapshot))
         {
             return;
         }
@@ -92,7 +124,7 @@ public partial class MainWindow
                 string.IsNullOrWhiteSpace(clip.m_Name) ? $"Clip {index + 1}" : clip.m_Name,
                 index))
             .ToList();
-        ViewModel.Scene3DPreview.SetAnimationChoices(choices);
+        ViewModel.Scene3DPreview.SetAnimationChoices(choices, choices.Count == 1 ? choices[0] : null);
         StatusStripUpdate(choices.Count == 1
             ? $"Playing the only clip of '{clipSet.OwnerName}'."
             : $"'{clipSet.OwnerName}' has {choices.Count} clips. Pick one in the list next to Animate.");
@@ -122,11 +154,11 @@ public partial class MainWindow
             {
                 var rig = existingRig ?? Scene3DAnimationRig.Build(clipSet.Root);
                 var playback = Scene3DAnimationPlayback.Create(rig, clip, clipSet.Avatar, snapshot, out string reason);
-                return (Rig: rig, Playback: playback, Reason: reason);
+                return (Rig: rig, Playback: playback, FirstFrame: playback?.Evaluate(0f), Reason: reason);
             }
             catch (Exception ex)
             {
-                return (Rig: existingRig, Playback: (Scene3DAnimationPlayback?)null, Reason: ex.Message);
+                return (Rig: existingRig, Playback: (Scene3DAnimationPlayback?)null, FirstFrame: (Scene3DAnimationFrame?)null, Reason: ex.Message);
             }
         });
         if (IsWindowClosingOrClosed || generation != _scene3DAnimationGeneration
@@ -136,108 +168,157 @@ public partial class MainWindow
         }
 
         _scene3DAnimationRig = prepared.Rig;
-        if (prepared.Playback == null)
+        if (prepared.Playback == null || prepared.FirstFrame == null)
         {
             StatusStripUpdate($"Could not play '{choice.Name}': {prepared.Reason}");
             return;
         }
 
         StopScene3DAnimation(keepChoices: true);
+        var scene = ViewModel.Scene3DPreview;
+        scene.AnimationClipName = prepared.Playback.ClipName;
+        scene.AnimationDuration = prepared.Playback.Duration;
+        scene.AnimationFrameCount = prepared.Playback.FrameCount;
+        double scrubRate = prepared.Playback.SampleRate > 0.0
+            ? prepared.Playback.SampleRate
+            : FrameTimelineClock.DefaultFps;
+        Scene3DAnimationScrubber.SmallChange = 1.0 / scrubRate;
         _scene3DAnimationPlayback = prepared.Playback;
-        _scene3DAnimationPausedAt = 0;
-        _scene3DAnimationClock.Restart();
+        _scene3DAnimationClock.Configure(
+            prepared.Playback.FrameCount,
+            prepared.Playback.SampleRate,
+            prepared.Playback.Duration,
+            scene.AnimationLooping,
+            scene.AnimationSpeed);
         _scene3DAnimationTimer ??= CreateScene3DAnimationTimer();
-        _scene3DAnimationTimer.Start();
-        ViewModel.Scene3DPreview.IsAnimationPlaying = true;
-        ViewModel.Scene3DPreview.IsAnimationPaused = false;
+        scene.IsAnimationPlaying = true;
+        GLPreviewControl?.SetScene3DAnimationFrame(prepared.FirstFrame);
+        ApplyScene3DAnimationTime(_scene3DAnimationClock.Play(), render: false);
         StatusStripUpdate($"Playing '{prepared.Playback.ClipName}' on {prepared.Playback.AnimatedObjectCount} object(s).");
-        PushScene3DAnimationFrame();
     }
 
     private DispatcherTimer CreateScene3DAnimationTimer()
     {
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Scene3DAnimationFrameIntervalMs) };
-        timer.Tick += (_, _) => PushScene3DAnimationFrame();
+        timer.Tick += (_, _) => ApplyScene3DAnimationTime(_scene3DAnimationClock.Advance());
         return timer;
     }
 
-    private void PushScene3DAnimationFrame()
+    private void ApplyScene3DAnimationTime(FrameTimelineSnapshot timeline, bool render = true)
     {
         var playback = _scene3DAnimationPlayback;
-        if (playback == null || IsWindowClosingOrClosed || Interlocked.CompareExchange(ref _scene3DAnimationEvaluating, 1, 0) != 0)
-        {
-            return;
-        }
-
-        int generation = _scene3DAnimationGeneration;
-        float time = playback.WrapTime(CurrentScene3DAnimationSeconds());
-        ViewModel.Scene3DPreview.AnimationStatusText = string.Create(
-            CultureInfo.InvariantCulture,
-            $"{playback.ClipName} {time:0.00} / {playback.Duration:0.00} s");
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                return playback.Evaluate(time);
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Scene 3D animation frame failed: {ex.Message}");
-                return null;
-            }
-        }).ContinueWith(task =>
-        {
-            Dispatcher.UIThread.Post(() =>
-            {
-                Interlocked.Exchange(ref _scene3DAnimationEvaluating, 0);
-                if (task.Result is { } frame && generation == _scene3DAnimationGeneration
-                    && ReferenceEquals(playback, _scene3DAnimationPlayback) && !IsWindowClosingOrClosed)
-                {
-                    GLPreviewControl?.SetScene3DAnimationFrame(frame);
-                }
-            });
-        }, TaskScheduler.Default);
-    }
-
-    private double CurrentScene3DAnimationSeconds() =>
-        ViewModel.Scene3DPreview.IsAnimationPaused
-            ? _scene3DAnimationPausedAt
-            : _scene3DAnimationPausedAt + _scene3DAnimationClock.Elapsed.TotalSeconds;
-
-    private void ToggleScene3DAnimationPause()
-    {
-        if (_scene3DAnimationPlayback == null)
+        if (playback == null || IsWindowClosingOrClosed)
         {
             return;
         }
 
         var scene = ViewModel.Scene3DPreview;
-        if (scene.IsAnimationPaused)
+        scene.IsAnimationPaused = !timeline.IsPlaying;
+        scene.SetAnimationPosition(timeline.CurrentTimeSeconds);
+        scene.AnimationStatusText = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{timeline.CurrentTimeSeconds:0.00} / {playback.Duration:0.00} s{(timeline.IsCompleted ? " (end)" : "")}");
+        if (timeline.IsPlaying)
         {
-            _scene3DAnimationClock.Restart();
-            scene.IsAnimationPaused = false;
             _scene3DAnimationTimer?.Start();
         }
         else
         {
-            _scene3DAnimationPausedAt += _scene3DAnimationClock.Elapsed.TotalSeconds;
-            _scene3DAnimationClock.Reset();
-            scene.IsAnimationPaused = true;
             _scene3DAnimationTimer?.Stop();
-            PushScene3DAnimationFrame();
         }
+
+        if (render)
+        {
+            _scene3DAnimationPendingTime = (float)timeline.CurrentTimeSeconds;
+            _ = RenderScene3DAnimationFramesAsync();
+        }
+    }
+
+    private async Task RenderScene3DAnimationFramesAsync()
+    {
+        if (_scene3DAnimationEvaluating)
+        {
+            return;
+        }
+
+        _scene3DAnimationEvaluating = true;
+        try
+        {
+            while (_scene3DAnimationPendingTime is float time && _scene3DAnimationPlayback is { } playback && !IsWindowClosingOrClosed)
+            {
+                _scene3DAnimationPendingTime = null;
+                long seekGeneration = _scene3DAnimationClock.SeekGeneration;
+                var frame = await Task.Run(() => playback.Evaluate(time));
+                if (ReferenceEquals(playback, _scene3DAnimationPlayback) && seekGeneration == _scene3DAnimationClock.SeekGeneration
+                    && !IsWindowClosingOrClosed)
+                {
+                    GLPreviewControl?.SetScene3DAnimationFrame(frame);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Scene 3D animation frame failed: {ex.Message}");
+        }
+        finally
+        {
+            _scene3DAnimationEvaluating = false;
+        }
+    }
+
+    private void ToggleScene3DAnimationPause()
+    {
+        if (_scene3DAnimationPlayback is not { Duration: > 0f })
+        {
+            return;
+        }
+
+        var timeline = _scene3DAnimationClock.IsPlaying ? _scene3DAnimationClock.Pause() : _scene3DAnimationClock.Play();
+        ApplyScene3DAnimationTime(timeline);
+    }
+
+    private void StepScene3DAnimation(int direction)
+    {
+        if (_scene3DAnimationPlayback is not { FrameCount: > 1 } playback)
+        {
+            return;
+        }
+
+        _scene3DAnimationResumeAfterScrub = false;
+        var timeline = _scene3DAnimationClock.Pause();
+        if (timeline.CurrentTimeSeconds >= playback.Duration)
+        {
+            // The endpoint can be between two frames on the clip's sampling grid.
+            timeline = direction < 0 ? _scene3DAnimationClock.SeekFrame(playback.FrameCount - 2)
+                : _scene3DAnimationClock.SeekTime(_scene3DAnimationClock.IsLooping ? 0.0 : playback.Duration);
+        }
+        else
+        {
+            timeline = _scene3DAnimationClock.StepFrame(direction);
+            if (timeline.CurrentFrame == playback.FrameCount - 1)
+            {
+                timeline = _scene3DAnimationClock.SeekTime(playback.Duration);
+            }
+        }
+
+        ApplyScene3DAnimationTime(timeline);
     }
 
     private void StopScene3DAnimation(bool keepChoices = false)
     {
         _scene3DAnimationGeneration++;
         _scene3DAnimationTimer?.Stop();
-        _scene3DAnimationClock.Reset();
-        _scene3DAnimationPausedAt = 0;
+        _scene3DAnimationClock.Stop();
+        _scene3DAnimationPendingTime = null;
+        _scene3DAnimationResumeAfterScrub = false;
         bool wasPlaying = _scene3DAnimationPlayback != null;
         _scene3DAnimationPlayback = null;
         var scene = ViewModel.Scene3DPreview;
         scene.IsAnimationPlaying = false;
+        scene.AnimationClipName = string.Empty;
+        scene.AnimationDuration = 0.0;
+        scene.AnimationFrameCount = 0;
+        scene.SetAnimationPosition(0.0);
         scene.AnimationStatusText = string.Empty;
         if (!keepChoices)
         {

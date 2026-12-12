@@ -690,15 +690,14 @@ namespace AssetStudio.Tests
         {
             using var started = new ManualResetEventSlim(false);
             using var vm = new BuildDiffDialogViewModel(
-                sqliteCache: null,
-                initialBaselineFolder: "C:/Builds/v1",
-                initialTargetFolder: "C:/Builds/v2",
-                diffRunner: (_, _, ct) =>
+                initialBaselinePath: "C:/Builds/v1",
+                initialTargetPath: "C:/Builds/v2",
+                diffRunner: (_, _, _, ct) =>
                 {
                     started.Set();
                     ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
                     ct.ThrowIfCancellationRequested();
-                    return new BuildDiffReport();
+                    return new SnapshotBuildComparisonReport();
                 });
 
             var runTask = vm.RunDiffCommand.ExecuteAsync();
@@ -724,52 +723,54 @@ namespace AssetStudio.Tests
             var tempRoot = CreateTempDirectory("vm_build_diff");
             try
             {
-                var syntheticReport = BuildDiffService.CompareAssetSnapshots(
-                    "base_dir",
+                string baseline = Path.Combine(tempRoot, "baseline.snapshot.json");
+                string target = Path.Combine(tempRoot, "target.snapshot.json");
+                var baselineSnapshot = PortableBuildSnapshotBuilder.Create(
+                    new[] { new PortableSnapshotFileEntry { RelativePath = "a.assets", FileSize = 1000 } },
                     new[]
                     {
-                        new BuildDiffAssetSnapshot("a#h#1", "a.assets", "v1/a.assets", 1, "KeepTex", ClassIDType.Texture2D, "", 0, 100),
-                        new BuildDiffAssetSnapshot("a#h#2", "a.assets", "v1/a.assets", 2, "ModMat", ClassIDType.Material, "", 0, 200),
-                        new BuildDiffAssetSnapshot("a#h#3", "a.assets", "v1/a.assets", 3, "MovedMesh", ClassIDType.Mesh, "", 0, 300),
-                        new BuildDiffAssetSnapshot("a#h#4", "a.assets", "v1/a.assets", 4, "GoneAudio", ClassIDType.AudioClip, "", 0, 400)
+                        Asset("a.assets", 1, "KeepTex", ClassIDType.Texture2D, 100, '1'),
+                        Asset("a.assets", 2, "ModMat", ClassIDType.Material, 200, '2'),
+                        Asset("a.assets", 3, "MovedMesh", ClassIDType.Mesh, 300, '3'),
+                        Asset("a.assets", 4, "GoneAudio", ClassIDType.AudioClip, 400, '4')
                     },
-                    "target_dir",
+                    includesContentHashes: true);
+                var targetSnapshot = PortableBuildSnapshotBuilder.Create(
                     new[]
                     {
-                        new BuildDiffAssetSnapshot("a#h#1", "a.assets", "v2/a.assets", 1, "KeepTex", ClassIDType.Texture2D, "", 0, 100),
-                        new BuildDiffAssetSnapshot("a#h#2", "a.assets", "v2/a.assets", 2, "ModMat", ClassIDType.Material, "", 0, 500),
-                        new BuildDiffAssetSnapshot("b#h#3", "b.assets", "v2/b.assets", 3, "MovedMesh", ClassIDType.Mesh, "", 0, 300),
-                        new BuildDiffAssetSnapshot("b#h#5", "b.assets", "v2/b.assets", 5, "AddedShader", ClassIDType.Shader, "", 0, 600)
+                        new PortableSnapshotFileEntry { RelativePath = "a.assets", FileSize = 1300 },
+                        new PortableSnapshotFileEntry { RelativePath = "b.assets", FileSize = 900 }
                     },
-                    new[] { new ScannedFileInfo("a.assets", 1000, ProjectFileKind.SerializedFile, 10, 1UL) },
                     new[]
                     {
-                        new ScannedFileInfo("a.assets", 1300, ProjectFileKind.SerializedFile, 20, 2UL),
-                        new ScannedFileInfo("b.assets", 900, ProjectFileKind.SerializedFile, 20, 3UL)
-                    });
-
-                using var vm = new BuildDiffDialogViewModel(
-                    sqliteCache: null,
-                    diffRunner: (_, _, _) => syntheticReport);
+                        Asset("a.assets", 1, "KeepTex", ClassIDType.Texture2D, 100, '1'),
+                        Asset("a.assets", 2, "ModMat", ClassIDType.Material, 500, '9'),
+                        Asset("b.assets", 3, "MovedMesh", ClassIDType.Mesh, 300, '3'),
+                        Asset("b.assets", 5, "AddedShader", ClassIDType.Shader, 600, '5')
+                    },
+                    includesContentHashes: true);
+                File.WriteAllText(baseline, PortableBuildSnapshotBuilder.ToJson(baselineSnapshot));
+                File.WriteAllText(target, PortableBuildSnapshotBuilder.ToJson(targetSnapshot));
+                using var vm = new BuildDiffDialogViewModel();
 
                 Assert.False(vm.RunDiffCommand.CanExecute());
                 Assert.False(vm.ExportJsonCommand.CanExecute());
                 Assert.False(vm.ExportCsvCommand.CanExecute());
 
-                vm.PickBaselineFolderAsync = () => Task.FromResult<string?>("C:/Builds/v1");
-                vm.PickTargetFolderAsync = () => Task.FromResult<string?>("C:/Builds/v2");
+                vm.PickInputFileAsync = (side, _) => Task.FromResult<string?>(side == "Baseline" ? baseline : target);
 
-                await vm.PickBaselineCommand.ExecuteAsync();
-                await vm.PickTargetCommand.ExecuteAsync();
-                Assert.Equal("C:/Builds/v1", vm.BaselineFolder);
-                Assert.Equal("C:/Builds/v2", vm.TargetFolder);
+                await vm.PickBaselineFileCommand.ExecuteAsync();
+                await vm.PickTargetFileCommand.ExecuteAsync();
+                Assert.Equal(baseline, vm.BaselinePath);
+                Assert.Equal(target, vm.TargetPath);
                 Assert.True(vm.RunDiffCommand.CanExecute());
 
                 await vm.RunDiffCommand.ExecuteAsync();
                 Assert.True(vm.HasReport);
                 Assert.Equal(5, vm.FilteredResults.Count);
                 Assert.Contains("+1 Added", vm.SummaryBadgeText, StringComparison.Ordinal);
-                Assert.Contains("->1 Moved", vm.SummaryBadgeText, StringComparison.Ordinal);
+                Assert.Contains("1 Moved", vm.SummaryBadgeText, StringComparison.Ordinal);
+                Assert.Contains("1 verified by hash", vm.DiagnosticBannerText, StringComparison.Ordinal);
 
                 // Filter by change kind
                 vm.SelectedChangeFilter = "Added";
@@ -779,6 +780,7 @@ namespace AssetStudio.Tests
                 vm.SelectedChangeFilter = "Moved";
                 Assert.Single(vm.FilteredResults);
                 Assert.Equal("MovedMesh", vm.FilteredResults[0].NameOrPath);
+                Assert.Contains("Proven content hash", vm.FilteredResults[0].Detail, StringComparison.Ordinal);
 
                 vm.SelectedChangeFilter = "All";
                 vm.HideUnchanged = true;
@@ -801,8 +803,11 @@ namespace AssetStudio.Tests
 
                 await vm.ExportJsonCommand.ExecuteAsync();
                 await vm.ExportCsvCommand.ExecuteAsync();
-                Assert.True(File.Exists(jsonOut));
-                Assert.True(File.Exists(csvOut));
+                using var exported = JsonDocument.Parse(File.ReadAllText(jsonOut));
+                Assert.Equal("ProvenContentHash", exported.RootElement.GetProperty("AssetDiffs")
+                    .EnumerateArray().Single(row => row.GetProperty("ChangeKind").GetString() == "Moved").GetProperty("Confidence").GetString());
+                Assert.Contains("File,Modified,", File.ReadAllText(csvOut), StringComparison.Ordinal);
+                Assert.Contains(",ProvenContentHash,", File.ReadAllText(csvOut), StringComparison.Ordinal);
 
                 var closed = false;
                 vm.RequestClose += () => closed = true;
@@ -813,6 +818,18 @@ namespace AssetStudio.Tests
             {
                 TryDeleteDirectory(tempRoot);
             }
+
+            static PortableSnapshotAssetEntry Asset(string file, long pathId, string name, ClassIDType type, long size, char hash) => new()
+            {
+                RelativeFilePath = file,
+                SerializedFileName = file,
+                PathId = pathId,
+                Name = name,
+                Type = type,
+                ByteSize = size,
+                StructuralFingerprint = new string(hash, 64),
+                ContentHash = new string(hash, 64)
+            };
         }
 
         [Fact]

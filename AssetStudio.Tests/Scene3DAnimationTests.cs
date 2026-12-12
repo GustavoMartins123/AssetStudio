@@ -42,7 +42,8 @@ public sealed class Scene3DAnimationTests
         Assert.Equal(0f, moved.WorldMatrix.Translation.Y, 4);
         Assert.Empty(frame.Meshes);
 
-        Assert.Equal(0.25f, playback.WrapTime(1.25), 4);
+        Assert.Equal(30f, playback.SampleRate);
+        Assert.Equal(31, playback.FrameCount);
     }
 
     [Fact]
@@ -182,6 +183,190 @@ public sealed class Scene3DAnimationTests
     }
 
     [Fact]
+    public void Playback_UsesOnlyTheBoundFaceAndAppliesUnanimatedRendererWeights()
+    {
+        var sf = CreateSerializedFile("anim_faces.assets");
+        CreateGameObject(sf, 10, "Character", out var root, null);
+        CreateGameObject(sf, 20, "Primary", out var primary, root);
+        CreateGameObject(sf, 30, "Secondary", out var secondary, root);
+        var face = CreateGameObject(sf, 40, "Face", out _, primary);
+        var otherFace = CreateGameObject(sf, 50, "Face", out _, secondary);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        mesh.m_Shapes = CreateFaceShapes();
+        AttachFaceRenderer(face, mesh, null, 70f, 50f);
+        AttachFaceRenderer(otherFace, mesh, null, 20f, 30f);
+
+        var clip = CreateClip(sf, 905, "Face");
+        clip.m_FloatCurves = new[]
+        {
+            CreateFaceCurve("Primary/Face", "Expression.Smile", (0f, 0f), (1f, 100f))
+        };
+        var snapshot = CreateSnapshot(CreateItem(0, face, 0), CreateItem(1, otherFace, 0));
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null, snapshot, out string reason);
+
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+        var firstFrame = playback.Evaluate(0f);
+        Assert.Empty(firstFrame.Transforms);
+        Assert.Equal(0f, Assert.Single(firstFrame.Meshes).Value.UnityPositions![6], 4);
+        var frame = playback.Evaluate(0.75f);
+        var faceFrame = Assert.Single(frame.Meshes);
+        Assert.Equal(0, faceFrame.Key);
+        Assert.Equal(1.5f, faceFrame.Value.UnityPositions![6], 4);
+        Assert.Equal(1.25f, faceFrame.Value.UnityPositions[7], 4);
+        Assert.Equal(0.5f, faceFrame.Value.UnityNormals![7], 4);
+    }
+
+    [Fact]
+    public void Playback_DecodesDenseAndConstantBlendShapesBeforeAnimatedBoneScale()
+    {
+        var sf = CreateSerializedFile("anim_face_rig.assets");
+        CreateGameObject(sf, 10, "Character", out var root, null);
+        CreateGameObject(sf, 20, "Bone", out var bone, root);
+        var face = CreateGameObject(sf, 30, "Face", out _, root);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        mesh.m_Shapes = CreateFaceShapes();
+        AttachFaceRenderer(face, mesh, bone, 70f, 0f);
+
+        var clip = CreateClip(sf, 906, "Face and bone");
+        clip.m_SampleRate = 8f;
+        var constant = (ConstantClip)RuntimeHelpers.GetUninitializedObject(typeof(ConstantClip));
+        constant.data = new[] { 50f };
+        clip.m_MuscleClip = (ClipMuscleConstant)RuntimeHelpers.GetUninitializedObject(typeof(ClipMuscleConstant));
+        clip.m_MuscleClip.m_StopTime = 1f;
+        var inner = (Clip)RuntimeHelpers.GetUninitializedObject(typeof(Clip));
+        inner.m_DenseClip = new DenseClip
+        {
+            m_CurveCount = 4,
+            m_FrameCount = 2,
+            m_SampleRate = 1f,
+            m_SampleArray = new[] { 0f, 1f, 1f, 1f, 100f, 2f, 1f, 1f }
+        };
+        inner.m_ConstantClip = constant;
+        clip.m_MuscleClip.m_Clip = inner;
+        clip.m_ClipBindingConstant = new AnimationClipBindingConstant
+        {
+            genericBindings = new[]
+            {
+                new GenericBinding { path = Hash("Face"), attribute = Hash("Expression.Smile"), typeID = ClassIDType.SkinnedMeshRenderer, customType = 20 },
+                new GenericBinding { path = Hash("Bone"), attribute = 3, typeID = ClassIDType.Transform },
+                new GenericBinding { path = Hash("Face"), attribute = Hash("blendShape.Other"), typeID = ClassIDType.SkinnedMeshRenderer, customType = 20 }
+            }
+        };
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null,
+            CreateSnapshot(CreateItem(0, face, 0)), out string reason);
+
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+        Assert.Equal(8f, playback.SampleRate);
+        Assert.Equal(9, playback.FrameCount);
+        var midway = Assert.Single(playback.Evaluate(0.5f).Meshes).Value;
+        Assert.Equal(1.5f, midway.UnityPositions![6], 4);
+        var end = Assert.Single(playback.Evaluate(1f).Meshes).Value;
+        Assert.Equal(4f, end.UnityPositions![6], 4);
+        Assert.Equal(1.25f, end.UnityPositions[7], 4);
+        Assert.Equal(-4f, end.Vertices[16], 4);
+    }
+
+    [Fact]
+    public void Playback_AppliesWeightedTangentsOnExplicitBlendShapeCurves()
+    {
+        var sf = CreateSerializedFile("anim_weighted_face.assets");
+        var face = CreateGameObject(sf, 10, "Face", out var root, null);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        mesh.m_Shapes = CreateFaceShapes();
+        AttachFaceRenderer(face, mesh, null, 0f, 0f);
+
+        var clip = CreateClip(sf, 909, "Weighted face");
+        var curve = CreateFaceCurve(string.Empty, "Expression.Smile", (0f, 0f), (1f, 100f));
+        var keys = curve.curve.m_Curve;
+        keys[0].weightedMode = 2;
+        keys[0].outSlope = 200f;
+        keys[0].outWeight = 0.1f;
+        keys[1].weightedMode = 1;
+        keys[1].inSlope = 60f;
+        keys[1].inWeight = 0.4f;
+        clip.m_FloatCurves = new[] { curve };
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null,
+            CreateSnapshot(CreateItem(0, face, 0)), out string reason);
+
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+        // Halfway along the weighted Bézier segment is 0.3875 seconds at weight 48.5.
+        Assert.Equal(0.97f, Assert.Single(playback.Evaluate(0.3875f).Meshes).Value.UnityPositions![6], 4);
+    }
+
+    [Fact]
+    public void Playback_SamplesTheStreamedCurveAtTheExactSeekTime()
+    {
+        var sf = CreateSerializedFile("anim_streamed_face.assets");
+        var face = CreateGameObject(sf, 10, "Face", out var root, null);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        mesh.m_Shapes = CreateFaceShapes();
+        AttachFaceRenderer(face, mesh, null, 0f, 0f);
+
+        var clip = CreateClip(sf, 907, "Streamed face");
+        clip.m_MuscleClip = (ClipMuscleConstant)RuntimeHelpers.GetUninitializedObject(typeof(ClipMuscleConstant));
+        clip.m_MuscleClip.m_StopTime = 2f;
+        var inner = (Clip)RuntimeHelpers.GetUninitializedObject(typeof(Clip));
+        var streamed = (StreamedClip)RuntimeHelpers.GetUninitializedObject(typeof(StreamedClip));
+        // Each streamed frame stores time and key count, followed by the curve index and cubic coefficients per key.
+        streamed.curveCount = 1;
+        streamed.data = new uint[]
+        {
+            Word(-float.MaxValue), 0u,
+            Word(0f), 1u, 0u, Word(0f), Word(0f), Word(0f), Word(25f),
+            Word(1f), 1u, 0u, Word(25f), Word(0f), Word(0f), Word(50f),
+            Word(2f), 1u, 0u, Word(0f), Word(0f), Word(0f), Word(75f),
+            Word(float.PositiveInfinity), 0u
+        };
+        inner.m_StreamedClip = streamed;
+        clip.m_MuscleClip.m_Clip = inner;
+        clip.m_ClipBindingConstant = new AnimationClipBindingConstant
+        {
+            genericBindings = new[]
+            {
+                new GenericBinding { path = 0, attribute = Hash("Expression.Smile"), typeID = ClassIDType.SkinnedMeshRenderer, customType = 20 }
+            }
+        };
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null,
+            CreateSnapshot(CreateItem(0, face, 0)), out string reason);
+
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+        Assert.Equal(0.5f, Assert.Single(playback.Evaluate(0.5f).Meshes).Value.UnityPositions![6], 4);
+        Assert.Equal(1.0625f, Assert.Single(playback.Evaluate(1.5f).Meshes).Value.UnityPositions![6], 4);
+        Assert.Equal(1.5f, Assert.Single(playback.Evaluate(2f).Meshes).Value.UnityPositions![6], 4);
+
+        static uint Word(float value) => BitConverter.SingleToUInt32Bits(value);
+    }
+
+    [Fact]
+    public void Playback_DoesNotBindFacialCurvesToAnotherRendererWithTheSameChannel()
+    {
+        var sf = CreateSerializedFile("anim_wrong_face.assets");
+        CreateGameObject(sf, 10, "Character", out var root, null);
+        var face = CreateGameObject(sf, 20, "Face", out _, root);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        mesh.m_Shapes = CreateFaceShapes();
+        AttachFaceRenderer(face, mesh, null, 0f, 0f);
+        var clip = CreateClip(sf, 908, "Missing face");
+        clip.m_FloatCurves = new[]
+        {
+            CreateFaceCurve("Other/Face", "Expression.Smile", (0f, 0f), (1f, 100f))
+        };
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null,
+            CreateSnapshot(CreateItem(0, face, 0)), out string reason);
+
+        Assert.Null(playback);
+        Assert.Contains("blend shape curves", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void TrackSet_SamplesBetweenKeysAndHoldsEnds()
     {
         var tracks = new AnimationTrackSet();
@@ -269,14 +454,84 @@ public sealed class Scene3DAnimationTests
         return vectorCurve;
     }
 
-    private static AnimationClip CreateClip(SerializedFile sf, long pathId, string name, Vector3Curve positionCurve)
+    private static AnimationClip CreateClip(SerializedFile sf, long pathId, string name, params Vector3Curve[] positionCurves)
     {
         var clip = (AnimationClip)RuntimeHelpers.GetUninitializedObject(typeof(AnimationClip));
         clip.assetsFile = sf;
         clip.m_PathID = pathId;
         clip.m_Name = name;
-        clip.m_PositionCurves = new[] { positionCurve };
+        clip.m_PositionCurves = positionCurves;
+        clip.m_SampleRate = 30f;
         return clip;
+    }
+
+    private static uint Hash(string name) => AssetStudio.Modding.SemanticGraphService.ComputeUnityBonePathHash(name);
+
+    private static FloatCurve CreateFaceCurve(string path, string name, params (float Time, float Value)[] keys)
+    {
+        var curve = (AnimationCurve<float>)RuntimeHelpers.GetUninitializedObject(typeof(AnimationCurve<float>));
+        curve.m_Curve = keys.Select(key =>
+        {
+            var frame = (Keyframe<float>)RuntimeHelpers.GetUninitializedObject(typeof(Keyframe<float>));
+            frame.time = key.Time;
+            frame.value = key.Value;
+            frame.inSlope = 100f;
+            frame.outSlope = 100f;
+            return frame;
+        }).ToArray();
+        var floatCurve = (FloatCurve)RuntimeHelpers.GetUninitializedObject(typeof(FloatCurve));
+        floatCurve.path = path;
+        floatCurve.attribute = "blendShape." + name;
+        floatCurve.classID = ClassIDType.SkinnedMeshRenderer;
+        floatCurve.curve = curve;
+        return floatCurve;
+    }
+
+    private static BlendShapeData CreateFaceShapes()
+    {
+        var shapes = (BlendShapeData)RuntimeHelpers.GetUninitializedObject(typeof(BlendShapeData));
+        shapes.vertices = new[] { CreateDelta(1f, 0f), CreateDelta(2f, 0f), CreateDelta(0f, 0.5f) };
+        shapes.shapes = Enumerable.Range(0, 3).Select(i =>
+        {
+            var shape = (MeshBlendShape)RuntimeHelpers.GetUninitializedObject(typeof(MeshBlendShape));
+            shape.firstVertex = (uint)i;
+            shape.vertexCount = 1;
+            shape.hasNormals = i < 2;
+            return shape;
+        }).ToArray();
+        shapes.channels = new[] { CreateChannel("Expression.Smile", 0, 2), CreateChannel("Other", 2, 1) };
+        shapes.fullWeights = new[] { 50f, 100f, 100f };
+        return shapes;
+
+        static BlendShapeVertex CreateDelta(float x, float y)
+        {
+            var delta = (BlendShapeVertex)RuntimeHelpers.GetUninitializedObject(typeof(BlendShapeVertex));
+            delta.index = 2;
+            delta.vertex = new Vector3(x, y, 0f);
+            delta.normal = new Vector3(0f, 0.5f, 0f);
+            return delta;
+        }
+
+        static MeshBlendShapeChannel CreateChannel(string name, int first, int count)
+        {
+            var channel = (MeshBlendShapeChannel)RuntimeHelpers.GetUninitializedObject(typeof(MeshBlendShapeChannel));
+            channel.name = name;
+            channel.nameHash = Hash(name);
+            channel.frameIndex = first;
+            channel.frameCount = count;
+            return channel;
+        }
+    }
+
+    private static void AttachFaceRenderer(GameObject face, Mesh mesh, Transform? bone, params float[] weights)
+    {
+        var sf = face.assetsFile;
+        var renderer = (SkinnedMeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SkinnedMeshRenderer));
+        renderer.assetsFile = sf;
+        renderer.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, sf);
+        renderer.m_Bones = bone == null ? Array.Empty<PPtr<Transform>>() : new[] { new PPtr<Transform>(0, bone.m_PathID, sf) };
+        renderer.m_BlendShapeWeights = weights;
+        face.m_SkinnedMeshRenderer = renderer;
     }
 
     private static Mesh CreateSkinnedTriangle(SerializedFile sf, long pathId)

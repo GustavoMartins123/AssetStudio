@@ -1411,12 +1411,62 @@
                                 </Border>
                             </StackPanel>
                         </Border>
+                        <StackPanel HorizontalAlignment="Stretch" VerticalAlignment="Bottom" Margin="8,0,8,8" Spacing="4">
+                        <Border Classes="overlay-panel"
+                                Padding="10,6"
+                                IsVisible="{Binding Scene3DPreview.IsAnimationPlaying}">
+                            <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                <TextBlock Grid.ColumnSpan="2"
+                                           Text="{Binding Scene3DPreview.AnimationClipName}"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"
+                                           Foreground="{DynamicResource AppOverlayTextBrush}" />
+                                <TextBlock Grid.Column="2"
+                                           Text="{Binding Scene3DPreview.AnimationStatusText}"
+                                           FontSize="11"
+                                           VerticalAlignment="Center"
+                                           Foreground="{DynamicResource AppOverlayMutedTextBrush}" />
+                                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                    <Button Content="{Binding Scene3DPreview.AnimationPauseButtonText}"
+                                            Height="22" Padding="7,1" FontSize="11"
+                                            Command="{Binding Scene3DPreview.ToggleAnimationPauseCommand}" />
+                                    <Button Content="Stop" Height="22" Padding="7,1" FontSize="11"
+                                            ToolTip.Tip="Stop the animation and return the objects to their scene pose"
+                                            Command="{Binding Scene3DPreview.StopAnimationCommand}" />
+                                    <Button Content="‹" Height="22" Padding="7,1" FontSize="13"
+                                            AutomationProperties.Name="Previous frame"
+                                            ToolTip.Tip="Previous frame"
+                                            Command="{Binding Scene3DPreview.PreviousAnimationFrameCommand}" />
+                                    <Button Content="›" Height="22" Padding="7,1" FontSize="13"
+                                            AutomationProperties.Name="Next frame"
+                                            ToolTip.Tip="Next frame"
+                                            Command="{Binding Scene3DPreview.NextAnimationFrameCommand}" />
+                                </StackPanel>
+                                <Slider x:Name="Scene3DAnimationScrubber"
+                                        Grid.Row="1" Grid.Column="1"
+                                        Minimum="0" Maximum="{Binding Scene3DPreview.AnimationDuration}"
+                                        Value="{Binding Scene3DPreview.AnimationPosition, Mode=TwoWay}"
+                                        IsEnabled="{Binding Scene3DPreview.CanScrubAnimation}"
+                                        AutomationProperties.Name="Animation timeline in seconds"
+                                        ToolTip.Tip="Seek in the animation"
+                                        VerticalAlignment="Center" />
+                                <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <ComboBox Width="72" MinHeight="22" Padding="6,1" FontSize="11"
+                                              AutomationProperties.Name="Playback speed"
+                                              ToolTip.Tip="Playback speed"
+                                              ItemsSource="{Binding Scene3DPreview.AnimationSpeedLabels}"
+                                              SelectedIndex="{Binding Scene3DPreview.SelectedAnimationSpeedIndex, Mode=TwoWay}" />
+                                    <CheckBox Content="Loop" FontSize="11"
+                                              Foreground="{DynamicResource AppOverlayTextBrush}"
+                                              IsChecked="{Binding Scene3DPreview.AnimationLooping, Mode=TwoWay}" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
                         <!-- Full-Scene 3D Selected Object Inspector Bar -->
                         <Border x:Name="Scene3DSelectionOverlay"
                                 Classes="overlay-panel"
-                                HorizontalAlignment="Stretch"
-                                VerticalAlignment="Bottom"
-                                Margin="8,0,8,8"
                                 Padding="10,6"
                                 IsVisible="{Binding Scene3DPreview.HasSelectedItem}">
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
@@ -1526,24 +1576,6 @@
                                               ItemsSource="{Binding Scene3DPreview.AnimationChoices}"
                                               SelectedItem="{Binding Scene3DPreview.SelectedAnimationChoice, Mode=TwoWay}"
                                               ToolTip.Tip="Clips available on the animated object. Pick one to play it." />
-                                    <Button Content="{Binding Scene3DPreview.AnimationPauseButtonText}"
-                                            Height="22"
-                                            Padding="7,1"
-                                            FontSize="11"
-                                            IsVisible="{Binding Scene3DPreview.IsAnimationPlaying}"
-                                            Command="{Binding Scene3DPreview.ToggleAnimationPauseCommand}" />
-                                    <Button Content="Stop"
-                                            Height="22"
-                                            Padding="7,1"
-                                            FontSize="11"
-                                            IsVisible="{Binding Scene3DPreview.IsAnimationPlaying}"
-                                            ToolTip.Tip="Stop the animation and return the objects to their scene pose"
-                                            Command="{Binding Scene3DPreview.StopAnimationCommand}" />
-                                    <TextBlock Text="{Binding Scene3DPreview.AnimationStatusText}"
-                                               IsVisible="{Binding Scene3DPreview.IsAnimationPlaying}"
-                                               FontSize="11"
-                                               VerticalAlignment="Center"
-                                               Foreground="{DynamicResource AppOverlayMutedTextBrush}" />
                                     <Button Content="Export..."
                                             Height="22"
                                             Padding="7,1"
@@ -1590,6 +1622,7 @@
                                 </StackPanel>
                             </Grid>
                         </Border>
+                        </StackPanel>
                         <!-- Full-Scene 3D Preview Live Loading Overlay -->
                         <Border x:Name="Scene3DLoadingOverlay"
                                 Classes="overlay-panel"

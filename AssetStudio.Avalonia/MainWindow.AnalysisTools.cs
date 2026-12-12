@@ -19,11 +19,7 @@ public partial class MainWindow
             return;
         }
 
-        var baselineFolder = GetCurrentCacheFolderPath();
-        var vm = new BuildDiffDialogViewModel(
-            sqliteCache: _sqliteCache,
-            loadedBaselineIndex: assetsManager.ProjectIndex,
-            initialBaselineFolder: baselineFolder);
+        var vm = new BuildDiffDialogViewModel(initialBaselinePath: GetCurrentCacheFolderPath());
         var dialog = new BuildDiffDialog(vm);
 
         if (IsVisible)
