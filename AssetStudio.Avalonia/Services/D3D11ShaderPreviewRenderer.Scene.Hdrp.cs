@@ -3613,6 +3613,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+        if (requestShared)
+        {
+            throw new InvalidOperationException(
+                "D3D11 shared present could not acquire either keyed-mutex slot. " +
+                "Zero-copy presentation is fail-closed and will not read pixels back to CPU.");
+        }
+
             if (!_presentReadbackTarget.IsValid || _presentWidth != width || _presentHeight != height)
             {
                 ReleaseTexture(_presentReadbackTarget);

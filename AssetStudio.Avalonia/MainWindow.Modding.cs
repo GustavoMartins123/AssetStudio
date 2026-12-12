@@ -452,9 +452,10 @@ public partial class MainWindow
                 || PreviewSession.ShaderPreview.IsActive
                 || GLPreviewControl == null
                 || !GLPreviewControl.IsMaterialPbrModeActive
-                || !ReferenceEquals(PreviewSession.ActiveAsset, item)))
+                || !ReferenceEquals(PreviewSession.ActiveAsset, item)
+                || ShaderPreviewService.UsesShaderPreview(resolvedMaterial.version)))
         {
-            PreviewMaterial(item, resolvedMaterial, forceInteractivePbrForLiveEdit: true);
+            PreviewMaterial(item, resolvedMaterial, forceInteractivePbrForLiveEdit: false);
         }
 
         if (DockedMaterialEditorPanel != null)
@@ -750,6 +751,18 @@ public partial class MainWindow
             preliminarySurface.EmissionSlot?.PropertyName,
             LivePreviewEmissionSlotNames);
 
+        var shaderTextureOverrides = new Dictionary<string, MaterialLiveTexturePayload?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in vm.Textures)
+        {
+            var (mode, payload) = ResolveLiveTextureOverrideForRow(vm, sourceFile, row);
+            if (mode == LiveTextureOverrideMode.Replace || mode == LiveTextureOverrideMode.Clear)
+            {
+                shaderTextureOverrides[row.PropertyName] = mode == LiveTextureOverrideMode.Replace
+                    ? payload
+                    : null;
+            }
+        }
+
         var liveOverride = MaterialLivePreviewService.BuildFromMergedProperties(
             materialSourceFileName: materialSourceFileName,
             materialPathId: materialPathId,
@@ -769,9 +782,16 @@ public partial class MainWindow
             maskTexture: maskTex,
             emissionMode: emissionMode,
             emissionTexture: emissionTex,
-            shaderMetadata: shaderMeta);
+            shaderMetadata: shaderMeta,
+            shaderTextureOverrides: shaderTextureOverrides);
 
         if (TryCommitScene3DSessionMaterial(vm, liveOverride))
+        {
+            return;
+        }
+
+        if (PreviewSession.ShaderPreview.IsActive
+            && PreviewSession.ShaderPreview.ApplyLiveMaterialOverride(liveOverride))
         {
             return;
         }
@@ -836,6 +856,79 @@ public partial class MainWindow
         }
 
         // Priority 3: Swapped to a different project Texture2D PPtr
+        bool pptrChanged = origSlot == null
+            || row.CurrentFileId != origSlot.FileId
+            || row.CurrentPathId != origSlot.PathId;
+        if (!pptrChanged)
+        {
+            return (LiveTextureOverrideMode.KeepOriginal, null);
+        }
+
+        string pptrKey = string.Create(CultureInfo.InvariantCulture, $"pptr:{row.CurrentFileId}:{row.CurrentPathId}");
+        if (_dockedLiveTexturePayloadCache.TryGetValue(pptrKey, out var cachedTexPayload))
+        {
+            return cachedTexPayload != null
+                ? (LiveTextureOverrideMode.Replace, cachedTexPayload)
+                : (LiveTextureOverrideMode.KeepOriginal, null);
+        }
+
+        StartAsyncLiveProjectTextureDecode(
+            vm,
+            pptrKey,
+            sourceFile,
+            row.CurrentFileId,
+            row.CurrentPathId,
+            row.TargetSerializedFileName,
+            row.TargetSourceDiskPath);
+        return (LiveTextureOverrideMode.KeepOriginal, null);
+    }
+
+    private (LiveTextureOverrideMode Mode, MaterialLiveTexturePayload? Payload)
+        ResolveLiveTextureOverrideForRow(
+        MaterialEditorViewModel vm,
+        SerializedFile? sourceFile,
+        MaterialTextureRowViewModel row)
+    {
+        MaterialEditorTextureSnapshot? origSlot = null;
+        foreach (var snap in vm.Snapshot.Textures)
+        {
+            if (string.Equals(snap.PropertyName, row.PropertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                origSlot = snap;
+                break;
+            }
+        }
+
+        bool originallyHadTexture = origSlot != null && origSlot.PathId != 0;
+        if (row.IsRemoved)
+        {
+            return originallyHadTexture
+                ? (LiveTextureOverrideMode.Clear, null)
+                : (LiveTextureOverrideMode.KeepOriginal, null);
+        }
+
+        if (row.HasLocalReplacementImage && !string.IsNullOrWhiteSpace(row.PendingLocalImagePath))
+        {
+            string localPath = row.PendingLocalImagePath!;
+            string cacheKey = "file:" + localPath;
+            if (_dockedLiveTexturePayloadCache.TryGetValue(cacheKey, out var cachedPayload))
+            {
+                return cachedPayload != null
+                    ? (LiveTextureOverrideMode.Replace, cachedPayload)
+                    : (LiveTextureOverrideMode.KeepOriginal, null);
+            }
+
+            StartAsyncLiveLocalTextureDecode(vm, cacheKey, localPath);
+            return (LiveTextureOverrideMode.KeepOriginal, null);
+        }
+
+        if (row.CurrentPathId == 0)
+        {
+            return originallyHadTexture
+                ? (LiveTextureOverrideMode.Clear, null)
+                : (LiveTextureOverrideMode.KeepOriginal, null);
+        }
+
         bool pptrChanged = origSlot == null
             || row.CurrentFileId != origSlot.FileId
             || row.CurrentPathId != origSlot.PathId;
@@ -1086,6 +1179,7 @@ public partial class MainWindow
 
     private void ClearDockedMaterialEditorLivePreview()
     {
+        PreviewSession.ShaderPreview.ClearLiveMaterialOverride();
         GLPreviewControl?.ClearScene3DLiveMaterialOverrides();
     }
 

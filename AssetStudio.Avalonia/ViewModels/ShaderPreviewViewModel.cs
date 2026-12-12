@@ -13,6 +13,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     private readonly AsyncPreviewRequestCoordinator _requests = new();
     private Func<CancellationToken, ShaderPreviewScene>? _prepare;
     private ShaderPreviewScene? _scene;
+    private ShaderPreviewScene? _baseScene;
     private IShaderPreviewRenderer? _renderer;
     private ShaderPreviewCamera _camera;
     private float _time, _deltaTime;
@@ -21,6 +22,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     private ShaderPreviewFrame? _frame;
     private string? _status, _error, _passDetails, _backendName;
     private ShaderPreviewBackendKind? _backendKind;
+    private MaterialLivePreviewOverride? _pendingLiveMaterialOverride;
 
     internal ShaderPreviewViewModel(Action<Action> dispatchToUi, IShaderPreviewRendererFactory? rendererFactory = null)
     {
@@ -61,6 +63,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     {
         Clear();
         _prepare = prepare;
+        _baseScene = null;
+        _pendingLiveMaterialOverride = null;
         _camera = ShaderPreviewCamera.Default;
         IsActive = true;
         QueueFrame();
@@ -116,6 +120,14 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                 frame = await Task.Run(() =>
                 {
                     scene ??= prepare(token);
+                    if (_baseScene == null)
+                    {
+                        _baseScene = scene;
+                    }
+                    if (_pendingLiveMaterialOverride != null)
+                    {
+                        scene = ShaderPreviewLiveMaterialPatch.Apply(_baseScene, _pendingLiveMaterialOverride);
+                    }
                     renderer ??= _rendererFactory.Create(scene);
                     return renderer.Render(camera, token, time, deltaTime, resetMotionHistory);
                 }, token).ConfigureAwait(false);
@@ -186,6 +198,48 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         }
     }
 
+    internal bool ApplyLiveMaterialOverride(MaterialLivePreviewOverride liveOverride)
+    {
+        ArgumentNullException.ThrowIfNull(liveOverride);
+        if (!IsActive)
+        {
+            return false;
+        }
+
+        _pendingLiveMaterialOverride = liveOverride;
+        if (_scene == null)
+        {
+            QueueFrame();
+            return true;
+        }
+
+        if (_backendKind != ShaderPreviewBackendKind.Direct3D11)
+        {
+            return false;
+        }
+
+        _scene = ShaderPreviewLiveMaterialPatch.Apply(_baseScene ?? _scene, liveOverride);
+        _renderer?.Dispose();
+        _renderer = null;
+        QueueFrame();
+        return true;
+    }
+
+    internal bool ClearLiveMaterialOverride()
+    {
+        _pendingLiveMaterialOverride = null;
+        if (_baseScene == null || !IsActive)
+        {
+            return false;
+        }
+
+        _scene = _baseScene;
+        _renderer?.Dispose();
+        _renderer = null;
+        QueueFrame();
+        return true;
+    }
+
     internal void SetSuspended(bool suspended)
     {
         _suspended = suspended;
@@ -197,6 +251,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         _requests.CancelCurrent();
         _prepare = null;
         _scene = null;
+        _baseScene = null;
+        _pendingLiveMaterialOverride = null;
         _renderer?.Dispose();
         _renderer = null;
         _time = _deltaTime = 0;

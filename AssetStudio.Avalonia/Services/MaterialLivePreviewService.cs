@@ -5,6 +5,7 @@ using System.IO;
 using System.Numerics;
 using AssetStudio;
 using SkiaSharp;
+using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -49,6 +50,14 @@ public sealed class MaterialLivePreviewOverride
     public MaterialLiveTexturePayload? MaskTexture { get; init; }
     public LiveTextureOverrideMode EmissionTextureMode { get; init; } = LiveTextureOverrideMode.KeepOriginal;
     public MaterialLiveTexturePayload? EmissionTexture { get; init; }
+    public IReadOnlyDictionary<string, NumericsVector4> ShaderPropertyVectors { get; init; }
+        = new Dictionary<string, NumericsVector4>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, float> ShaderPropertyFloats { get; init; }
+        = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, MaterialLiveTexturePayload?> ShaderTextureOverrides { get; init; }
+        = new Dictionary<string, MaterialLiveTexturePayload?>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, NumericsVector4> ShaderTextureTransforms { get; init; }
+        = new Dictionary<string, NumericsVector4>(StringComparer.OrdinalIgnoreCase);
 }
 
 public static class MaterialLivePreviewService
@@ -91,7 +100,8 @@ public static class MaterialLivePreviewService
         MaterialLiveTexturePayload? maskTexture = null,
         LiveTextureOverrideMode emissionMode = LiveTextureOverrideMode.KeepOriginal,
         MaterialLiveTexturePayload? emissionTexture = null,
-        ShaderPropertyMetadata? shaderMetadata = null)
+        ShaderPropertyMetadata? shaderMetadata = null,
+        IReadOnlyDictionary<string, MaterialLiveTexturePayload?>? shaderTextureOverrides = null)
     {
         var normalizedColors = EnsureIgnoreCaseDictionary(colors);
         var normalizedFloats = EnsureIgnoreCaseDictionary(floats);
@@ -201,8 +211,40 @@ public static class MaterialLivePreviewService
             MaskTextureMode = maskMode,
             MaskTexture = maskMode == LiveTextureOverrideMode.Replace ? maskTexture : null,
             EmissionTextureMode = emissionMode,
-            EmissionTexture = emissionMode == LiveTextureOverrideMode.Replace ? emissionTexture : null
+            EmissionTexture = emissionMode == LiveTextureOverrideMode.Replace ? emissionTexture : null,
+            ShaderPropertyVectors = BuildShaderPropertyVectors(normalizedColors),
+            ShaderPropertyFloats = new Dictionary<string, float>(normalizedFloats, StringComparer.OrdinalIgnoreCase),
+            ShaderTextureOverrides = shaderTextureOverrides == null
+                ? new Dictionary<string, MaterialLiveTexturePayload?>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, MaterialLiveTexturePayload?>(shaderTextureOverrides, StringComparer.OrdinalIgnoreCase),
+            ShaderTextureTransforms = BuildShaderTextureTransforms(normalizedTexEnvs)
         };
+    }
+
+    private static Dictionary<string, NumericsVector4> BuildShaderPropertyVectors(
+        IReadOnlyDictionary<string, Color> colors)
+    {
+        var result = new Dictionary<string, NumericsVector4>(colors.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, color) in colors)
+        {
+            result[name] = new NumericsVector4(color.R, color.G, color.B, color.A);
+        }
+        return result;
+    }
+
+    private static Dictionary<string, NumericsVector4> BuildShaderTextureTransforms(
+        IReadOnlyDictionary<string, UnityTexEnv> texEnvs)
+    {
+        var result = new Dictionary<string, NumericsVector4>(texEnvs.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, env) in texEnvs)
+        {
+            result[name + "_ST"] = new NumericsVector4(
+                env.m_Scale.X,
+                env.m_Scale.Y,
+                env.m_Offset.X,
+                env.m_Offset.Y);
+        }
+        return result;
     }
 
     public static bool MatchesSceneItem(Scene3DRenderItem? item, MaterialLivePreviewOverride? liveOverride)

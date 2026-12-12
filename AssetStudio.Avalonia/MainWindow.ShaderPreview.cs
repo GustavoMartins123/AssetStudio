@@ -179,6 +179,10 @@ public partial class MainWindow
                 + _shaderPreviewInfo
                 + Environment.NewLine + Environment.NewLine
                 + preview.PassDetails);
+            if (_shaderPreviewIsMaterial)
+            {
+                ReapplyDockedMaterialEditorLivePreviewIfActive();
+            }
             StatusStripUpdate($"Shader preview loaded ({diagnostic.BadgeLabel}): {shaderName}");
             if (preview.IsAnimated)
             {
