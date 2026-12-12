@@ -17,6 +17,69 @@ namespace AssetStudio
         public bool IsTruncated { get; private set; }
         public string? ParseDiagnostic { get; private set; }
 
+        internal static SkinnedMeshRenderer? TryReadLightweightForSemanticGraph(ObjectReader reader)
+        {
+            try
+            {
+                reader.Reset();
+                return new SkinnedMeshRenderer(reader, lightweightForSemanticGraph: true);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private SkinnedMeshRenderer(ObjectReader reader, bool lightweightForSemanticGraph)
+            : base(reader)
+        {
+            _ = lightweightForSemanticGraph;
+            this.reader = reader;
+            byteSize = reader.byteSize;
+            m_Materials ??= Array.Empty<PPtr<Material>>();
+            m_Mesh = new PPtr<Mesh>(0, 0, assetsFile);
+            m_Bones = Array.Empty<PPtr<Transform>>();
+
+            _ = reader.ReadInt32(); // m_Quality
+            _ = reader.ReadBoolean(); // m_UpdateWhenOffscreen
+            _ = reader.ReadBoolean(); // m_SkinNormals
+            reader.AlignStream();
+
+            if (version[0] == 2 && version[1] < 6)
+            {
+                _ = new PPtr<Animation>(reader);
+            }
+
+            m_Mesh = new PPtr<Mesh>(reader);
+
+            int numBones = reader.ReadInt32();
+            reader.CheckArrayLength(numBones);
+            m_Bones = numBones == 0 ? Array.Empty<PPtr<Transform>>() : new PPtr<Transform>[numBones];
+            for (int b = 0; b < m_Bones.Length; b++)
+            {
+                m_Bones[b] = new PPtr<Transform>(reader);
+            }
+
+            if (version[0] > 4 || (version[0] == 4 && version[1] >= 3))
+            {
+                // Skip m_BlendShapeWeights without allocating float[]
+                int weightCount = reader.ReadInt32();
+                reader.CheckArrayLength(weightCount, 4);
+                long weightBytes = (long)weightCount * 4L;
+                if (reader.RemainingBytes < weightBytes)
+                {
+                    throw new EndOfStreamException($"Cannot skip {weightBytes} bytes of blendshape weights.");
+                }
+                reader.Position += weightBytes;
+            }
+
+            if (version[0] > 3 || (version[0] == 3 && version[1] >= 5))
+            {
+                m_RootBone = new PPtr<Transform>(reader);
+            }
+            // Skip trailing m_AABB + m_DirtyAABB (unused by SemanticGraphService).
+        }
+
         public SkinnedMeshRenderer(ObjectReader reader)
             : base(PrepareBaseReader(reader, out var parsePlan))
         {

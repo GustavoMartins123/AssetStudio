@@ -38,6 +38,9 @@ internal static partial class ShaderPreviewService
         "DEBUG_DISPLAY", "EDITOR_VISUALIZATION"
     };
 
+    internal static bool IsSevereUnsupportedUniversalKeyword(string keyword) =>
+        SevereUnsupportedUniversalKeywordSet.Contains(keyword);
+
     internal static readonly HashSet<string> UnsupportedUniversalKeywordSet = new(StringComparer.Ordinal)
     {
         "INSTANCING_ON", "DOTS_INSTANCING_ON", "PROCEDURAL_INSTANCING_ON",
@@ -258,6 +261,14 @@ internal static partial class ShaderPreviewService
         return baseQueue + offset;
     }
 
+    private readonly struct RankedPair(int score, int count, int pixelIndex, int vertexIndex)
+    {
+        public readonly int Score = score;
+        public readonly int Count = count;
+        public readonly int PixelIndex = pixelIndex;
+        public readonly int VertexIndex = vertexIndex;
+    }
+
     internal static LegacyShaderPreviewPass PrepareUniversalPassBestMatch(
         ShaderPreviewReader reader,
         ShaderPreviewSubShader subShader,
@@ -267,20 +278,42 @@ internal static partial class ShaderPreviewService
         IReadOnlySet<string>? allowedRuntimeKeywords = null,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
     {
+        var index = PassVariantIndex.GetOrCreate(reader, pass);
+        if (index.VertexVariants.Length == 0 || index.PixelVariants.Length == 0)
+        {
+            throw new NotSupportedException($"Pass '{pass.DisplayName}' has no Direct3D 11 variants.");
+        }
+
         var choices = UniversalFirstChoices.GetOrCreateValue(reader).GetOrCreateValue(pass);
-        var key = (string.Join('\0', materialKeywords.Order(StringComparer.Ordinal)),
-            allowedRuntimeKeywords == null ? null : string.Join('\0', allowedRuntimeKeywords.Order(StringComparer.Ordinal)));
+        var key = BuildFilteredKeywordCacheKey(index, materialKeywords, allowedRuntimeKeywords);
         choices.TryGetValue(key, out var first);
         Exception? lastError = null;
         if (first != null && TryPrepare(first) is { } cached)
             return cached;
 
-        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords, allowedRuntimeKeywords);
-        if (first == null && candidates.Count > 0 && choices.Count < 64)
-            choices.TryAdd(key, candidates[0]);
-        for (int i = first == null ? 0 : 1; i < candidates.Count; i++)
-            if (TryPrepare(candidates[i]) is { } prepared)
+        // Fast O(V + P) path: find the globally optimal compatible (pixel, vertex) pair with zero
+        // per-variant HashSet allocations and try it directly before ranking fallback pairs.
+        if (first == null && TryFindBestUniversalPair(index, materialKeywords, allowedRuntimeKeywords, out var bestPair))
+        {
+            var bestSet = index.MaterializeUnion(bestPair.PixelIndex, bestPair.VertexIndex);
+            if (choices.Count < 256)
+                choices.TryAdd(key, bestSet);
+            if (TryPrepare(bestSet) is { } preparedBest)
+                return preparedBest;
+            first = bestSet;
+        }
+
+        var rankedPairs = RankUniversalCandidatePairs(index, materialKeywords, allowedRuntimeKeywords);
+        if (first == null && rankedPairs.Count > 0 && choices.Count < 256)
+            choices.TryAdd(key, index.MaterializeUnion(rankedPairs[0].PixelIndex, rankedPairs[0].VertexIndex));
+
+        int startIdx = first == null ? 0 : 1;
+        for (int i = startIdx; i < rankedPairs.Count; i++)
+        {
+            var candidateSet = index.MaterializeUnion(rankedPairs[i].PixelIndex, rankedPairs[i].VertexIndex);
+            if (TryPrepare(candidateSet) is { } prepared)
                 return prepared;
+        }
 
         throw new NotSupportedException($"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.", lastError);
 
@@ -306,86 +339,326 @@ internal static partial class ShaderPreviewService
         IReadOnlySet<string> materialKeywords,
         IReadOnlySet<string>? allowedRuntimeKeywords = null)
     {
-        var candidates = RankUniversalKeywordCandidates(reader, pass, materialKeywords, allowedRuntimeKeywords);
-        if (candidates.Count > 0)
+        var index = PassVariantIndex.GetOrCreate(reader, pass);
+        if (index.VertexVariants.Length == 0 || index.PixelVariants.Length == 0)
         {
-            return candidates[0];
+            throw new NotSupportedException($"Pass '{pass.DisplayName}' has no Direct3D 11 variants.");
+        }
+
+        if (TryFindBestUniversalPair(index, materialKeywords, allowedRuntimeKeywords, out var bestPair))
+        {
+            return index.MaterializeUnion(bestPair.PixelIndex, bestPair.VertexIndex);
         }
 
         throw new NotSupportedException($"Pass '{pass.DisplayName}' has no matching Direct3D 11 vertex and pixel variant pair.");
     }
 
-    private static List<HashSet<string>> RankUniversalKeywordCandidates(
-        ShaderPreviewReader reader,
-        ShaderPreviewPassDefinition pass,
+    private static (string, string?) BuildFilteredKeywordCacheKey(
+        PassVariantIndex index,
         IReadOnlySet<string> materialKeywords,
-        IReadOnlySet<string>? allowedRuntimeKeywords = null)
+        IReadOnlySet<string>? allowedRuntimeKeywords)
     {
-        var setComparer = HashSet<string>.CreateSetComparer();
-        var vertexSets = reader.GetVariantKeywords(pass, vertex: true)
-            .Select(set => new HashSet<string>(set, StringComparer.Ordinal))
-            .Distinct(setComparer)
-            .ToList();
-        var pixelSets = reader.GetVariantKeywords(pass, vertex: false)
-            .Select(set => new HashSet<string>(set, StringComparer.Ordinal))
-            .Distinct(setComparer)
-            .ToList();
-        if (vertexSets.Count == 0 || pixelSets.Count == 0)
+        string matKey = BuildFilteredSetKey(index, materialKeywords);
+        string? allowedKey = allowedRuntimeKeywords == null ? null : BuildFilteredSetKey(index, allowedRuntimeKeywords);
+        return (matKey, allowedKey);
+    }
+
+    private static string BuildFilteredSetKey(PassVariantIndex index, IReadOnlySet<string> set)
+    {
+        if (set.Count == 0) return string.Empty;
+        List<string>? relevant = null;
+        foreach (string kw in set)
         {
-            throw new NotSupportedException($"Pass '{pass.DisplayName}' has no Direct3D 11 variants.");
+            if (index.KeywordToId.ContainsKey(kw))
+            {
+                (relevant ??= new List<string>(4)).Add(kw);
+            }
+        }
+        if (relevant == null || relevant.Count == 0) return string.Empty;
+        if (relevant.Count == 1) return relevant[0];
+        relevant.Sort(StringComparer.Ordinal);
+        return string.Join('\0', relevant);
+    }
+
+    private static void BuildUniversalScoringTables(
+        PassVariantIndex index,
+        IReadOnlySet<string> materialKeywords,
+        IReadOnlySet<string>? allowedRuntimeKeywords,
+        Span<bool> isWantedVertex,
+        Span<bool> isWantedPixel,
+        Span<int> missingPenalty,
+        Span<int> extraPenalty,
+        out int baseVertexMissing,
+        out int basePixelMissing)
+    {
+        int k = index.Keywords.Length;
+        Span<bool> isAllowed = k <= 256 ? stackalloc bool[k] : new bool[k];
+        if (allowedRuntimeKeywords != null)
+        {
+            foreach (string kw in allowedRuntimeKeywords)
+            {
+                if (index.KeywordToId.TryGetValue(kw, out int id))
+                {
+                    isAllowed[id] = true;
+                }
+            }
         }
 
-        var vertexKnown = new HashSet<string>(vertexSets.SelectMany(set => set), StringComparer.Ordinal);
-        var pixelKnown = new HashSet<string>(pixelSets.SelectMany(set => set), StringComparer.Ordinal);
-        var sharedKnown = new HashSet<string>(vertexKnown, StringComparer.Ordinal);
-        sharedKnown.IntersectWith(pixelKnown);
-        var known = new HashSet<string>(vertexKnown.Concat(pixelKnown), StringComparer.Ordinal);
-
-        // Strip runtime-incompatible keywords (instancing, APV, debug, and unrequested runtime features)
-        // from the wanted set, while honoring explicitly allowed Scene 3D runtime features (shadows, lights, lightmaps, fog).
-        var wanted = new HashSet<string>(
-            materialKeywords.Where(kw => known.Contains(kw)
-                && (!IsDisfavoredUniversalKeyword(kw) || (allowedRuntimeKeywords != null && allowedRuntimeKeywords.Contains(kw)))),
-            StringComparer.Ordinal);
-        var wantedPixel = new HashSet<string>(wanted.Where(pixelKnown.Contains), StringComparer.Ordinal);
-        var wantedVertex = new HashSet<string>(wanted.Where(vertexKnown.Contains), StringComparer.Ordinal);
-
-        var scoredVertex = vertexSets
-            .Select(v => (Set: v, Score: ScoreUniversalVariant(v, wantedVertex, allowedRuntimeKeywords)))
-            .OrderBy(item => item.Score)
-            .ThenBy(item => item.Set.Count)
-            .ToList();
-        var scoredPixel = pixelSets
-            .Select(p => (Set: p, Score: ScoreUniversalVariant(p, wantedPixel, allowedRuntimeKeywords)))
-            .OrderBy(item => item.Score)
-            .ThenBy(item => item.Set.Count)
-            .ToList();
-
-        var pairs = new List<(int Score, int Count, HashSet<string> Enabled)>();
-        var seen = new HashSet<HashSet<string>>(setComparer);
-
-        // Stages can be paired only if they enable exactly the same shared keywords.
-        // Bucket the vertex stages once instead of scanning all of them for every pixel variant.
-        const int maxVertexMatchesPerPixel = 4;
-        string SharedKey(HashSet<string> keywords) =>
-            string.Join('\0', keywords.Where(sharedKnown.Contains).Order(StringComparer.Ordinal));
-        var verticesBySharedKeywords = scoredVertex.ToLookup(v => SharedKey(v.Set), StringComparer.Ordinal);
-        foreach (var p in scoredPixel)
+        for (int id = 0; id < k; id++)
         {
-            int matchedVertexCount = 0;
-            foreach (var v in verticesBySharedKeywords[SharedKey(p.Set)])
-            {
-                var enabled = new HashSet<string>(p.Set, StringComparer.Ordinal);
-                enabled.UnionWith(v.Set);
-                if (seen.Add(enabled))
-                {
-                    pairs.Add((p.Score + v.Score, enabled.Count, enabled));
-                }
+            bool allowed = isAllowed[id];
+            missingPenalty[id] = index.IsStructural[id] ? 10000 : (allowed ? 60 : 100);
 
-                if (++matchedVertexCount >= maxVertexMatchesPerPixel)
+            if (index.IsSevereUniversal[id])
+            {
+                extraPenalty[id] = 50000;
+            }
+            else if (index.IsSoftInstancingOrProbe[id])
+            {
+                extraPenalty[id] = allowed ? 2 : 750;
+            }
+            else if (index.IsLightmap[id])
+            {
+                extraPenalty[id] = allowed ? 2 : 500;
+            }
+            else if (index.IsStructural[id])
+            {
+                extraPenalty[id] = 200;
+            }
+            else if (allowed)
+            {
+                extraPenalty[id] = 2;
+            }
+            else if (index.IsUnsupportedUniversal[id] || index.IsEmulatedRuntime[id])
+            {
+                extraPenalty[id] = 20;
+            }
+            else
+            {
+                extraPenalty[id] = 1;
+            }
+        }
+
+        baseVertexMissing = 0;
+        basePixelMissing = 0;
+        foreach (string kw in materialKeywords)
+        {
+            if (!index.KeywordToId.TryGetValue(kw, out int id))
+            {
+                continue;
+            }
+            if (index.IsDisfavoredUniversal[id] && !isAllowed[id])
+            {
+                continue;
+            }
+            if (index.InVertex[id] && !isWantedVertex[id])
+            {
+                isWantedVertex[id] = true;
+                baseVertexMissing += missingPenalty[id];
+            }
+            if (index.InPixel[id] && !isWantedPixel[id])
+            {
+                isWantedPixel[id] = true;
+                basePixelMissing += missingPenalty[id];
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ScoreIndexedUniversalVariant(
+        int[] kwIds,
+        int baseMissing,
+        ReadOnlySpan<bool> isWanted,
+        ReadOnlySpan<int> missingPenalty,
+        ReadOnlySpan<int> extraPenalty)
+    {
+        int score = baseMissing;
+        for (int i = 0; i < kwIds.Length; i++)
+        {
+            int id = kwIds[i];
+            if (isWanted[id])
+            {
+                score -= missingPenalty[id];
+            }
+            else
+            {
+                score += extraPenalty[id];
+            }
+        }
+        return score;
+    }
+
+    private static bool TryFindBestUniversalPair(
+        PassVariantIndex index,
+        IReadOnlySet<string> materialKeywords,
+        IReadOnlySet<string>? allowedRuntimeKeywords,
+        out RankedPair bestPair)
+    {
+        int k = index.Keywords.Length;
+        Span<bool> isWantedVertex = k <= 256 ? stackalloc bool[k] : new bool[k];
+        Span<bool> isWantedPixel = k <= 256 ? stackalloc bool[k] : new bool[k];
+        Span<int> missingPenalty = k <= 256 ? stackalloc int[k] : new int[k];
+        Span<int> extraPenalty = k <= 256 ? stackalloc int[k] : new int[k];
+        BuildUniversalScoringTables(
+            index, materialKeywords, allowedRuntimeKeywords,
+            isWantedVertex, isWantedPixel, missingPenalty, extraPenalty,
+            out int baseVertexMissing, out int basePixelMissing);
+
+        int bucketCount = index.BucketCount;
+        var bestVertexIdx = new int[bucketCount];
+        var bestVertexScore = new int[bucketCount];
+        var bestVertexLen = new int[bucketCount];
+        Array.Fill(bestVertexIdx, -1);
+
+        var vertexVariants = index.VertexVariants;
+        for (int v = 0; v < vertexVariants.Length; v++)
+        {
+            var variant = vertexVariants[v];
+            int b = variant.SharedBucketId;
+            int vScore = ScoreIndexedUniversalVariant(variant.KeywordIds, baseVertexMissing, isWantedVertex, missingPenalty, extraPenalty);
+            int vLen = variant.KeywordIds.Length;
+            if (bestVertexIdx[b] < 0
+                || vScore < bestVertexScore[b]
+                || (vScore == bestVertexScore[b] && vLen < bestVertexLen[b]))
+            {
+                bestVertexIdx[b] = v;
+                bestVertexScore[b] = vScore;
+                bestVertexLen[b] = vLen;
+            }
+        }
+
+        bool found = false;
+        int globalBestScore = int.MaxValue;
+        int globalBestCount = int.MaxValue;
+        int globalBestP = -1;
+        int globalBestV = -1;
+
+        var pixelVariants = index.PixelVariants;
+        var bucketSharedCounts = index.BucketSharedCounts;
+        for (int p = 0; p < pixelVariants.Length; p++)
+        {
+            var variant = pixelVariants[p];
+            int b = variant.SharedBucketId;
+            if ((uint)b >= (uint)bucketCount)
+            {
+                continue;
+            }
+            int v = bestVertexIdx[b];
+            if (v < 0)
+            {
+                continue;
+            }
+
+            int pScore = ScoreIndexedUniversalVariant(variant.KeywordIds, basePixelMissing, isWantedPixel, missingPenalty, extraPenalty);
+            int pairScore = pScore + bestVertexScore[b];
+            int pairCount = variant.KeywordIds.Length + bestVertexLen[b] - bucketSharedCounts[b];
+            if (!found
+                || pairScore < globalBestScore
+                || (pairScore == globalBestScore && pairCount < globalBestCount))
+            {
+                found = true;
+                globalBestScore = pairScore;
+                globalBestCount = pairCount;
+                globalBestP = p;
+                globalBestV = v;
+            }
+        }
+
+        bestPair = found ? new RankedPair(globalBestScore, globalBestCount, globalBestP, globalBestV) : default;
+        return found;
+    }
+
+    private static List<RankedPair> RankUniversalCandidatePairs(
+        PassVariantIndex index,
+        IReadOnlySet<string> materialKeywords,
+        IReadOnlySet<string>? allowedRuntimeKeywords)
+    {
+        int k = index.Keywords.Length;
+        Span<bool> isWantedVertex = k <= 256 ? stackalloc bool[k] : new bool[k];
+        Span<bool> isWantedPixel = k <= 256 ? stackalloc bool[k] : new bool[k];
+        Span<int> missingPenalty = k <= 256 ? stackalloc int[k] : new int[k];
+        Span<int> extraPenalty = k <= 256 ? stackalloc int[k] : new int[k];
+        BuildUniversalScoringTables(
+            index, materialKeywords, allowedRuntimeKeywords,
+            isWantedVertex, isWantedPixel, missingPenalty, extraPenalty,
+            out int baseVertexMissing, out int basePixelMissing);
+
+        const int maxVertexMatchesPerPixel = 4;
+        int bucketCount = index.BucketCount;
+        var vertexVariants = index.VertexVariants;
+        var topVertexIdx = new int[bucketCount * maxVertexMatchesPerPixel];
+        var topVertexScore = new int[bucketCount * maxVertexMatchesPerPixel];
+        var topVertexLen = new int[bucketCount * maxVertexMatchesPerPixel];
+        var topVertexCount = new int[bucketCount];
+
+        for (int v = 0; v < vertexVariants.Length; v++)
+        {
+            var variant = vertexVariants[v];
+            int b = variant.SharedBucketId;
+            int vScore = ScoreIndexedUniversalVariant(variant.KeywordIds, baseVertexMissing, isWantedVertex, missingPenalty, extraPenalty);
+            int vLen = variant.KeywordIds.Length;
+
+            int baseSlot = b * maxVertexMatchesPerPixel;
+            int curCount = topVertexCount[b];
+            int insertPos = curCount;
+            while (insertPos > 0)
+            {
+                int prevSlot = baseSlot + insertPos - 1;
+                int prevScore = topVertexScore[prevSlot];
+                if (vScore > prevScore || (vScore == prevScore && vLen >= topVertexLen[prevSlot]))
                 {
                     break;
                 }
+                if (insertPos < maxVertexMatchesPerPixel)
+                {
+                    topVertexIdx[baseSlot + insertPos] = topVertexIdx[prevSlot];
+                    topVertexScore[baseSlot + insertPos] = prevScore;
+                    topVertexLen[baseSlot + insertPos] = topVertexLen[prevSlot];
+                }
+                insertPos--;
+            }
+            if (insertPos < maxVertexMatchesPerPixel)
+            {
+                topVertexIdx[baseSlot + insertPos] = v;
+                topVertexScore[baseSlot + insertPos] = vScore;
+                topVertexLen[baseSlot + insertPos] = vLen;
+                if (curCount < maxVertexMatchesPerPixel)
+                {
+                    topVertexCount[b] = curCount + 1;
+                }
+            }
+        }
+
+        var pixelVariants = index.PixelVariants;
+        var bucketSharedCounts = index.BucketSharedCounts;
+        var pairs = new List<RankedPair>(Math.Min(pixelVariants.Length * 2, 4096));
+
+        for (int p = 0; p < pixelVariants.Length; p++)
+        {
+            var variant = pixelVariants[p];
+            int b = variant.SharedBucketId;
+            if ((uint)b >= (uint)bucketCount)
+            {
+                continue;
+            }
+            int vCount = topVertexCount[b];
+            if (vCount == 0)
+            {
+                continue;
+            }
+
+            int pScore = ScoreIndexedUniversalVariant(variant.KeywordIds, basePixelMissing, isWantedPixel, missingPenalty, extraPenalty);
+            int pLen = variant.KeywordIds.Length;
+            int sharedLen = bucketSharedCounts[b];
+            int baseSlot = b * maxVertexMatchesPerPixel;
+            for (int j = 0; j < vCount; j++)
+            {
+                int slot = baseSlot + j;
+                pairs.Add(new RankedPair(
+                    pScore + topVertexScore[slot],
+                    pLen + topVertexLen[slot] - sharedLen,
+                    p,
+                    topVertexIdx[slot]));
             }
         }
 
@@ -394,13 +667,7 @@ internal static partial class ShaderPreviewService
             int cmp = a.Score.CompareTo(b.Score);
             return cmp != 0 ? cmp : a.Count.CompareTo(b.Count);
         });
-
-        var result = new List<HashSet<string>>(pairs.Count);
-        for (int i = 0; i < pairs.Count; i++)
-        {
-            result.Add(pairs[i].Enabled);
-        }
-        return result;
+        return pairs;
     }
 
     private static bool IsDisfavoredUniversalKeyword(string keyword) =>

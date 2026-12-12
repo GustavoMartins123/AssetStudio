@@ -733,84 +733,273 @@ internal static class RenderPipelineKeywordMatcher
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
         LegacyShaderPreviewPass? initialFallback)
     {
-        var vertexVariants = DeduplicateVariants(reader.GetVariantKeywords(pass, vertex: true));
-        var pixelVariants = DeduplicateVariants(reader.GetVariantKeywords(pass, vertex: false));
+        var index = PassVariantIndex.GetOrCreate(reader, pass);
+        var vertexVariants = index.VertexVariants;
+        var pixelVariants = index.PixelVariants;
 
-        if (vertexVariants.Count == 0 || pixelVariants.Count == 0)
+        if (vertexVariants.Length == 0 || pixelVariants.Length == 0)
         {
             return initialFallback ?? reader.PreparePass(subShader, pass, desiredKeywords, values);
         }
 
-        var allVertexKeywords = new HashSet<string>(vertexVariants.SelectMany(v => v), StringComparer.Ordinal);
-        var allPixelKeywords = new HashSet<string>(pixelVariants.SelectMany(p => p), StringComparer.Ordinal);
-        var sharedKeywords = new HashSet<string>(allVertexKeywords, StringComparer.Ordinal);
-        sharedKeywords.IntersectWith(allPixelKeywords);
-
-        var scoredCandidates = new List<(int Score, HashSet<string> Keywords)>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-
-        // Rank vertex and pixel variants individually first to keep combinatorial cost bounded on large uber-shaders.
-        var topVertex = vertexVariants
-            .Select(v => (Set: v, Score: ScoreVariant(v, desiredKeywords, allVertexKeywords, allowedRuntimeKeywords)))
-            .OrderByDescending(item => item.Score)
-            .Take(24)
-            .ToArray();
-        var topPixel = pixelVariants
-            .Select(p => (Set: p, Score: ScoreVariant(p, desiredKeywords, allPixelKeywords, allowedRuntimeKeywords)))
-            .OrderByDescending(item => item.Score)
-            .Take(24)
-            .ToArray();
-
-        foreach (var v in topVertex)
+        int k = index.Keywords.Length;
+        Span<bool> isDesired = k <= 256 ? stackalloc bool[k] : new bool[k];
+        Span<bool> isAllowed = k <= 256 ? stackalloc bool[k] : new bool[k];
+        foreach (string kw in desiredKeywords)
         {
-            foreach (var p in topPixel)
+            if (index.KeywordToId.TryGetValue(kw, out int id))
             {
-                if (!AreCompatible(v.Set, p.Set, sharedKeywords))
+                isDesired[id] = true;
+            }
+        }
+        if (allowedRuntimeKeywords != null)
+        {
+            foreach (string kw in allowedRuntimeKeywords)
+            {
+                if (index.KeywordToId.TryGetValue(kw, out int id))
                 {
-                    continue;
-                }
-                var combined = new HashSet<string>(v.Set, StringComparer.Ordinal);
-                combined.UnionWith(p.Set);
-                string key = string.Join('\0', combined.Order(StringComparer.Ordinal));
-                if (seen.Add(key))
-                {
-                    scoredCandidates.Add((v.Score + p.Score, combined));
+                    isAllowed[id] = true;
                 }
             }
         }
 
-        // If the top-24 heuristic missed a shared-keyword match, scan all pairs conservatively.
-        if (scoredCandidates.Count == 0)
+        Span<int> vertexPresentAdd = k <= 256 ? stackalloc int[k] : new int[k];
+        Span<int> pixelPresentAdd = k <= 256 ? stackalloc int[k] : new int[k];
+        int baseVertexScore = 0;
+        int basePixelScore = 0;
+
+        for (int id = 0; id < k; id++)
         {
-            foreach (var v in vertexVariants)
+            bool wanted = isDesired[id];
+            bool allowed = isAllowed[id];
+
+            int presentDelta;
+            if (index.IsSevereIncompatible[id])
             {
-                int vScore = ScoreVariant(v, desiredKeywords, allVertexKeywords, allowedRuntimeKeywords);
-                foreach (var p in pixelVariants)
-                {
-                    if (!AreCompatible(v, p, sharedKeywords))
-                    {
-                        continue;
-                    }
-                    var combined = new HashSet<string>(v, StringComparer.Ordinal);
-                    combined.UnionWith(p);
-                    string key = string.Join('\0', combined.Order(StringComparer.Ordinal));
-                    if (seen.Add(key))
-                    {
-                        scoredCandidates.Add((vScore + ScoreVariant(p, desiredKeywords, allPixelKeywords, allowedRuntimeKeywords), combined));
-                    }
-                }
+                presentDelta = -50000;
+            }
+            else if (index.IsSoftInstancingOrProbe[id])
+            {
+                presentDelta = allowed ? -2 : -750;
+            }
+            else if (wanted && allowed)
+            {
+                presentDelta = 30;
+            }
+            else if (index.IsLightmap[id])
+            {
+                presentDelta = allowed ? -2 : -500;
+            }
+            else if (index.IsEmulatedRuntime[id])
+            {
+                presentDelta = allowed ? -2 : -20;
+            }
+            else if (wanted)
+            {
+                presentDelta = 25;
+            }
+            else if (index.IsStructural[id])
+            {
+                presentDelta = -200;
+            }
+            else
+            {
+                presentDelta = -3;
+            }
+
+            int missingPen = 0;
+            if (wanted && (allowed || !index.IsDisfavoredRuntime[id]))
+            {
+                missingPen = index.IsStructural[id] ? 10000 : (allowed ? 60 : 100);
+            }
+
+            if (missingPen != 0 && index.InVertex[id])
+            {
+                baseVertexScore -= missingPen;
+                vertexPresentAdd[id] = presentDelta + missingPen;
+            }
+            else
+            {
+                vertexPresentAdd[id] = presentDelta;
+            }
+
+            if (missingPen != 0 && index.InPixel[id])
+            {
+                basePixelScore -= missingPen;
+                pixelPresentAdd[id] = presentDelta + missingPen;
+            }
+            else
+            {
+                pixelPresentAdd[id] = presentDelta;
             }
         }
 
-        scoredCandidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int bucketCount = index.BucketCount;
+        var bestVertexIdx = new int[bucketCount];
+        var bestVertexScore = new int[bucketCount];
+        Array.Fill(bestVertexIdx, -1);
+
+        for (int v = 0; v < vertexVariants.Length; v++)
+        {
+            var variant = vertexVariants[v];
+            int score = baseVertexScore;
+            var ids = variant.KeywordIds;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                score += vertexPresentAdd[ids[i]];
+            }
+            int b = variant.SharedBucketId;
+            if (bestVertexIdx[b] < 0 || score > bestVertexScore[b])
+            {
+                bestVertexIdx[b] = v;
+                bestVertexScore[b] = score;
+            }
+        }
+
+        bool foundBest = false;
+        int globalBestScore = int.MinValue;
+        int globalBestP = -1;
+        int globalBestV = -1;
+
+        for (int p = 0; p < pixelVariants.Length; p++)
+        {
+            var variant = pixelVariants[p];
+            int b = variant.SharedBucketId;
+            if ((uint)b >= (uint)bucketCount)
+            {
+                continue;
+            }
+            int v = bestVertexIdx[b];
+            if (v < 0)
+            {
+                continue;
+            }
+
+            int score = basePixelScore;
+            var ids = variant.KeywordIds;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                score += pixelPresentAdd[ids[i]];
+            }
+            int total = score + bestVertexScore[b];
+            if (!foundBest || total > globalBestScore)
+            {
+                foundBest = true;
+                globalBestScore = total;
+                globalBestP = p;
+                globalBestV = v;
+            }
+        }
 
         Exception? lastError = null;
         LegacyShaderPreviewPass? compiledFallback = initialFallback;
-        foreach (var candidate in scoredCandidates)
+
+        // Fast path: try the globally highest-scoring compatible (pixel, vertex) pair first.
+        if (foundBest)
         {
             try
             {
-                var prepared = reader.PreparePass(subShader, pass, candidate.Keywords, values);
+                var bestSet = index.MaterializeUnion(globalBestP, globalBestV);
+                var prepared = reader.PreparePass(subShader, pass, bestSet, values);
+                if (isPassCompatible == null || isPassCompatible(prepared))
+                {
+                    return prepared;
+                }
+                compiledFallback ??= prepared;
+            }
+            catch (NotSupportedException ex)
+            {
+                lastError = ex;
+            }
+            catch (InvalidDataException ex)
+            {
+                lastError = ex;
+            }
+        }
+
+        // Slow fallback: rank top-4 vertices per shared bucket x all compatible pixels by descending score.
+        const int maxVertexPerBucket = 4;
+        var topVIdx = new int[bucketCount * maxVertexPerBucket];
+        var topVScore = new int[bucketCount * maxVertexPerBucket];
+        var topVCount = new int[bucketCount];
+
+        for (int v = 0; v < vertexVariants.Length; v++)
+        {
+            var variant = vertexVariants[v];
+            int score = baseVertexScore;
+            var ids = variant.KeywordIds;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                score += vertexPresentAdd[ids[i]];
+            }
+
+            int b = variant.SharedBucketId;
+            int baseSlot = b * maxVertexPerBucket;
+            int curCount = topVCount[b];
+            int insertPos = curCount;
+            while (insertPos > 0 && score > topVScore[baseSlot + insertPos - 1])
+            {
+                if (insertPos < maxVertexPerBucket)
+                {
+                    topVIdx[baseSlot + insertPos] = topVIdx[baseSlot + insertPos - 1];
+                    topVScore[baseSlot + insertPos] = topVScore[baseSlot + insertPos - 1];
+                }
+                insertPos--;
+            }
+            if (insertPos < maxVertexPerBucket)
+            {
+                topVIdx[baseSlot + insertPos] = v;
+                topVScore[baseSlot + insertPos] = score;
+                if (curCount < maxVertexPerBucket)
+                {
+                    topVCount[b] = curCount + 1;
+                }
+            }
+        }
+
+        var ranked = new List<(int Score, int PixelIdx, int VertexIdx)>(Math.Min(pixelVariants.Length * 2, 1024));
+        for (int p = 0; p < pixelVariants.Length; p++)
+        {
+            var variant = pixelVariants[p];
+            int b = variant.SharedBucketId;
+            if ((uint)b >= (uint)bucketCount)
+            {
+                continue;
+            }
+            int vCount = topVCount[b];
+            if (vCount == 0)
+            {
+                continue;
+            }
+
+            int pScore = basePixelScore;
+            var ids = variant.KeywordIds;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                pScore += pixelPresentAdd[ids[i]];
+            }
+
+            int baseSlot = b * maxVertexPerBucket;
+            for (int j = 0; j < vCount; j++)
+            {
+                int vIdx = topVIdx[baseSlot + j];
+                if (p == globalBestP && vIdx == globalBestV)
+                {
+                    continue;
+                }
+                ranked.Add((pScore + topVScore[baseSlot + j], p, vIdx));
+            }
+        }
+
+        ranked.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+
+        for (int i = 0; i < ranked.Count; i++)
+        {
+            var candidate = ranked[i];
+            try
+            {
+                var candidateSet = index.MaterializeUnion(candidate.PixelIdx, candidate.VertexIdx);
+                var prepared = reader.PreparePass(subShader, pass, candidateSet, values);
                 if (isPassCompatible == null || isPassCompatible(prepared))
                 {
                     return prepared;
@@ -840,34 +1029,6 @@ internal static class RenderPipelineKeywordMatcher
         }
 
         return reader.PreparePass(subShader, pass, desiredKeywords, values);
-    }
-
-    private static List<HashSet<string>> DeduplicateVariants(IEnumerable<IReadOnlyList<string>> variants)
-    {
-        var result = new List<HashSet<string>>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var list in variants)
-        {
-            var set = new HashSet<string>(list, StringComparer.Ordinal);
-            string key = string.Join('\0', set.Order(StringComparer.Ordinal));
-            if (seen.Add(key))
-            {
-                result.Add(set);
-            }
-        }
-        return result;
-    }
-
-    private static bool AreCompatible(HashSet<string> vertex, HashSet<string> pixel, HashSet<string> sharedKeywords)
-    {
-        foreach (string kw in sharedKeywords)
-        {
-            if (vertex.Contains(kw) != pixel.Contains(kw))
-            {
-                return false;
-            }
-        }
-        return true;
     }
 
     internal static int ScoreVariant(

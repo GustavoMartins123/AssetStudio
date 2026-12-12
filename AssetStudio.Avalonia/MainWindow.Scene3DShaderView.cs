@@ -5401,64 +5401,54 @@ public partial class MainWindow
 
                 if (hasMaterials)
                 {
-                    int nextMaterialIndex = -1;
-                    int matWorkerCount = Math.Min(matConcurrency, orderedMaterials.Length);
-                    var matWorkerTasks = new Task[matWorkerCount];
-                    for (int wIdx = 0; wIdx < matWorkerCount; wIdx++)
+                    var batchRequests = new Scene3DShaderMaterialBatchRequest[orderedMaterials.Length];
+                    for (int mIdx = 0; mIdx < orderedMaterials.Length; mIdx++)
                     {
-                        matWorkerTasks[wIdx] = Task.Run(() =>
-                        {
-                            while (true)
+                        var work = orderedMaterials[mIdx];
+                        batchRequests[mIdx] = new Scene3DShaderMaterialBatchRequest(mIdx, work.Item, work.PrepareOptions);
+                    }
+
+                    stageTasks.Add(Task.Run(() =>
+                    {
+                        session.TryPrepareMaterialBatch(
+                            snapshot,
+                            batchRequests,
+                            cache,
+                            onMaterialCompleted: (reqIdx, prepared, error) =>
                             {
-                                prepToken.ThrowIfCancellationRequested();
-                                if (Volatile.Read(ref fatalDeviceError) != null)
+                                var work = orderedMaterials[reqIdx];
+                                if (error != null)
                                 {
-                                    return;
-                                }
-
-                                int matIdx = Interlocked.Increment(ref nextMaterialIndex);
-                                if (matIdx >= orderedMaterials.Length)
-                                {
-                                    return;
-                                }
-
-                                var work = orderedMaterials[matIdx];
-                                try
-                                {
-                                    var prepared = session.TryPrepareMaterial(snapshot, work.Item, cache, prepToken, work.PrepareOptions);
-                                    if (prepared == null)
+                                    if (IsFatalShaderDeviceException(error))
                                     {
+                                        Volatile.Write(ref fatalDeviceError, error.Message);
                                         waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
-                                        continue;
+                                        return;
                                     }
 
-                                    StagePreparedMaterial(work, prepared);
-                                }
-                                catch (OperationCanceledException)
-                                {
-                                    throw;
-                                }
-                                catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                                {
-                                    Volatile.Write(ref fatalDeviceError, ex.Message);
-                                    waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
-                                    return;
-                                }
-                                catch (Exception ex)
-                                {
                                     LogScene3DShaderWarningOnce(
                                         $"mat:{work.MaterialKey}",
-                                        ex.Message,
-                                        $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
-                                    var state = ex is Scene3DMaterialTextureException
+                                        error.Message,
+                                        $"Real shader unavailable for material '{work.Item.MaterialName}': {error.Message}");
+                                    var state = error is Scene3DMaterialTextureException
                                         ? Scene3DShaderAssetState.InvalidTexture
                                         : Scene3DShaderAssetState.Unsupported;
                                     waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
+                                    return;
                                 }
-                            }
-                        }, prepToken);
-                    }
-                    stageTasks.Add(Task.WhenAll(matWorkerTasks));
+
+                                if (prepared == null)
+                                {
+                                    waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
+                                    return;
+                                }
+
+                                StagePreparedMaterial(work, prepared);
+                            },
+                            cancellationToken: prepToken,
+                            maxDegreeOfParallelism: matConcurrency,
+                            shouldStop: () => Volatile.Read(ref fatalDeviceError) != null);
+                    }, prepToken));
                 }
 
                 if (hasMeshes)

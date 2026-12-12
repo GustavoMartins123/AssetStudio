@@ -2633,6 +2633,7 @@ namespace AssetStudio.Modding
                 ObjectsBefore = filesForSource.Sum(file => file.Objects.Count)
             };
 
+            var keepFileCallback = assetsManager.ShouldKeepFileCallback;
             foreach (var sourceFile in filesForSource)
             {
                 if (sourceFile?.reader == null || sourceFile.m_Objects == null || sourceFile.m_Objects.Count == 0)
@@ -2640,10 +2641,19 @@ namespace AssetStudio.Modding
                     continue;
                 }
 
+                // Temporary files (immediately unloaded after relation extraction) can use lightweight
+                // binary PPtr readers that skip Material float/keyword tables, SkinnedMeshRenderer
+                // blendshape weights, and AnimationClip keyframe blobs.
+                bool useLightweightReader = keepFileCallback == null || !keepFileCallback(sourceFile.fileName);
+
                 FileReader? localReader = null;
                 try
                 {
                     var objectInfos = sourceFile.m_Objects;
+                    List<ObjectInfo>? orderedCandidates = null;
+                    long prevOffset = long.MinValue;
+                    bool outOfOrder = false;
+
                     for (var idx = 0; idx < objectInfos.Count; idx++)
                     {
                         var objectInfo = objectInfos[idx];
@@ -2653,6 +2663,28 @@ namespace AssetStudio.Modding
                             continue;
                         }
 
+                        if (objectInfo.byteStart < prevOffset)
+                        {
+                            outOfOrder = true;
+                        }
+                        prevOffset = objectInfo.byteStart;
+                        (orderedCandidates ??= new List<ObjectInfo>(64)).Add(objectInfo);
+                    }
+
+                    if (orderedCandidates == null || orderedCandidates.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    if (outOfOrder && orderedCandidates.Count > 1)
+                    {
+                        orderedCandidates.Sort(static (a, b) => a.byteStart.CompareTo(b.byteStart));
+                    }
+
+                    for (var idx = 0; idx < orderedCandidates.Count; idx++)
+                    {
+                        var objectInfo = orderedCandidates[idx];
+                        var classId = ClassIDTypeHelper.FromClassId(objectInfo.classID);
                         stats.CandidateHandles++;
                         if (sourceFile.TryGetObject(objectInfo.m_PathID, out var existing) && existing != null)
                         {
@@ -2665,7 +2697,9 @@ namespace AssetStudio.Modding
                         try
                         {
                             var objectReader = new ObjectReader(localReader, sourceFile, objectInfo);
-                            var obj = AssetsManager.CreateObjectFromReader(objectReader);
+                            var obj = useLightweightReader
+                                ? SemanticLightweightObjectFactory.CreateForSemanticGraph(objectReader)
+                                : AssetsManager.CreateObjectFromReader(objectReader);
                             sourceFile.AddObject(obj);
 
                             stats.ResolvedByType.TryGetValue(classId, out var count);
@@ -2999,6 +3033,24 @@ namespace AssetStudio.Modding
             private AssetHandleOrigin? _localOrigin;
             private string? _localUniqueIdPrefix;
             private Dictionary<long, string>? _localUniqueIds;
+            private Dictionary<string, string>? _stringInternPool;
+
+            public string InternString(string? value)
+            {
+                if (string.IsNullOrEmpty(value))
+                {
+                    return string.Empty;
+                }
+
+                _stringInternPool ??= new Dictionary<string, string>(64, StringComparer.Ordinal);
+                if (_stringInternPool.TryGetValue(value, out var existing))
+                {
+                    return existing;
+                }
+
+                _stringInternPool[value] = value;
+                return value;
+            }
 
             public FileSemanticLookupContext(SerializedFile sourceFile)
             {

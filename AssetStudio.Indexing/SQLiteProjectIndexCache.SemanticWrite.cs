@@ -2,9 +2,11 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace AssetStudio.Indexing
 {
@@ -57,9 +59,39 @@ namespace AssetStudio.Indexing
             private readonly string _projectSignature;
             private readonly string _dbPath;
             private long _projectId;
+            private SqliteConnection? _stagedConnection;
             private bool _isCommitted;
             private bool _isAborted;
             private bool _isDisposed;
+
+            private SqliteConnection GetOrOpenStagedConnectionLocked()
+            {
+                if (_stagedConnection == null)
+                {
+                    _stagedConnection = CreateConnectionByDbPath(_dbPath);
+                    SetSynchronousMode(_stagedConnection, "OFF");
+                    SetCacheSizeKiB(_stagedConnection, -131072);
+                }
+                return _stagedConnection;
+            }
+
+            private void CloseStagedConnectionLocked()
+            {
+                if (_stagedConnection != null)
+                {
+                    try
+                    {
+                        SetCacheSizeKiB(_stagedConnection, ConnectionCacheSizeKiB);
+                        SetSynchronousMode(_stagedConnection, "NORMAL");
+                    }
+                    catch
+                    {
+                        // Best-effort pragma restore before close.
+                    }
+                    try { _stagedConnection.Dispose(); } catch { }
+                    _stagedConnection = null;
+                }
+            }
 
             internal SemanticStagingSession(
                 SQLiteProjectIndexCache owner,
@@ -198,7 +230,7 @@ namespace AssetStudio.Indexing
 
                 lock (WriteGate)
                 {
-                    using var conn = CreateConnectionByDbPath(_dbPath);
+                    var conn = GetOrOpenStagedConnectionLocked();
                     using var transaction = conn.BeginTransaction();
                     if (sourceFiles != null && sourceFileCount > 0)
                     {
@@ -316,31 +348,32 @@ namespace AssetStudio.Indexing
                     lock (WriteGate)
                     {
                         reporter.Report("Opening SQLite connection", force: true);
-                        using var conn = CreateConnectionByDbPath(_dbPath);
-
-                        reporter.Report("Resolving project row", force: true);
-                        var foundProjectId = FindProjectId(conn, null, _folderPath, _projectSignature, _owner._caseSensitivePaths);
-                        if (foundProjectId == null)
-                        {
-                            _owner.EvictProjectIdCacheEntry(_dbPath, _folderPath, _projectSignature);
-                            using (var cleanupTx = conn.BeginTransaction())
-                            {
-                                DropSemanticStagingTables(conn, cleanupTx);
-                                cleanupTx.Commit();
-                            }
-                            _isAborted = true;
-                            return false;
-                        }
-
-                        var projectId = foundProjectId.Value;
-                        _projectId = projectId;
-                        _owner.CacheProjectId(_dbPath, _folderPath, _projectSignature, projectId);
-
-                        SetSynchronousMode(conn, "OFF");
-                        SetCacheSizeKiB(conn, -131072);
+                        var conn = GetOrOpenStagedConnectionLocked();
                         try
                         {
-                            using var transaction = conn.BeginTransaction();
+                            reporter.Report("Resolving project row", force: true);
+                            var foundProjectId = FindProjectId(conn, null, _folderPath, _projectSignature, _owner._caseSensitivePaths);
+                            if (foundProjectId == null)
+                            {
+                                _owner.EvictProjectIdCacheEntry(_dbPath, _folderPath, _projectSignature);
+                                using (var cleanupTx = conn.BeginTransaction())
+                                {
+                                    DropSemanticStagingTables(conn, cleanupTx);
+                                    cleanupTx.Commit();
+                                }
+                                _isAborted = true;
+                                return false;
+                            }
+
+                            var projectId = foundProjectId.Value;
+                            _projectId = projectId;
+                            _owner.CacheProjectId(_dbPath, _folderPath, _projectSignature, projectId);
+
+                            SetSynchronousMode(conn, "OFF");
+                            SetCacheSizeKiB(conn, -131072);
+                            try
+                            {
+                                using var transaction = conn.BeginTransaction();
                             SaveProjectIndexingState(
                                 conn,
                                 transaction,
@@ -400,10 +433,15 @@ namespace AssetStudio.Indexing
                             TryOptimizeDatabase(conn, "incremental semantic relations");
                         }
                         _owner.InvalidateReadConnectionPool(_dbPath);
-                        reporter.Report("Checkpointing SQLite WAL", force: true);
-                        TryCheckpointWal(conn, "staged semantic relations");
-                        reporter.Report("Semantic relations saved", force: true);
-                        return true;
+                            reporter.Report("Checkpointing SQLite WAL", force: true);
+                            TryCheckpointWal(conn, "staged semantic relations");
+                            reporter.Report("Semantic relations saved", force: true);
+                            return true;
+                        }
+                        finally
+                        {
+                            CloseStagedConnectionLocked();
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -425,15 +463,22 @@ namespace AssetStudio.Indexing
                 {
                     lock (WriteGate)
                     {
-                        if (!File.Exists(_dbPath))
+                        try
                         {
-                            return;
-                        }
+                            if (!File.Exists(_dbPath))
+                            {
+                                return;
+                            }
 
-                        using var conn = CreateConnectionByDbPath(_dbPath);
-                        using var transaction = conn.BeginTransaction();
-                        DropSemanticStagingTables(conn, transaction);
-                        transaction.Commit();
+                            var conn = GetOrOpenStagedConnectionLocked();
+                            using var transaction = conn.BeginTransaction();
+                            DropSemanticStagingTables(conn, transaction);
+                            transaction.Commit();
+                        }
+                        finally
+                        {
+                            CloseStagedConnectionLocked();
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -453,6 +498,13 @@ namespace AssetStudio.Indexing
                 if (!_isCommitted && !_isAborted)
                 {
                     Abort();
+                }
+                else
+                {
+                    lock (WriteGate)
+                    {
+                        CloseStagedConnectionLocked();
+                    }
                 }
             }
 
@@ -1562,32 +1614,129 @@ namespace AssetStudio.Indexing
             }
         }
 
+        private static sqlite3 GetRawHandle(SqliteConnection conn)
+        {
+            return conn.Handle ?? throw new InvalidOperationException("SQLite connection is not open.");
+        }
+
+        private static sqlite3_stmt PrepareRawStatement(sqlite3 db, string sql)
+        {
+            int rc = raw.sqlite3_prepare_v2(db, sql, out sqlite3_stmt stmt);
+            if (rc != raw.SQLITE_OK || stmt == null)
+            {
+                stmt?.Dispose();
+                ThrowSqliteRawError(db, rc);
+                throw new InvalidOperationException("SQLite statement preparation failed.");
+            }
+
+            return stmt;
+        }
+
+        private static void BindInt64Raw(sqlite3 db, sqlite3_stmt stmt, int index, long value)
+        {
+            int rc = raw.sqlite3_bind_int64(stmt, index, value);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+        }
+
+        private static void BindIntRaw(sqlite3 db, sqlite3_stmt stmt, int index, int value)
+        {
+            int rc = raw.sqlite3_bind_int(stmt, index, value);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+        }
+
+        private static void BindDoubleRaw(sqlite3 db, sqlite3_stmt stmt, int index, double value)
+        {
+            int rc = raw.sqlite3_bind_double(stmt, index, value);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+        }
+
+        private static void BindTextIfChanged(sqlite3 db, sqlite3_stmt stmt, int index, string? value, ref string? lastBound)
+        {
+            var normalized = value ?? string.Empty;
+            if (ReferenceEquals(normalized, lastBound))
+            {
+                return;
+            }
+
+            int rc = raw.sqlite3_bind_text(stmt, index, normalized);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+
+            lastBound = normalized;
+        }
+
+        private static void BindTransformMatrixBlob(sqlite3 db, sqlite3_stmt stmt, int index, float[]? matrix)
+        {
+            int rc = matrix != null && matrix.Length == 16
+                ? raw.sqlite3_bind_blob(stmt, index, MemoryMarshal.AsBytes(matrix.AsSpan()))
+                : raw.sqlite3_bind_null(stmt, index);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+        }
+
+        private static void StepAndResetRaw(sqlite3 db, sqlite3_stmt stmt)
+        {
+            int rc = raw.sqlite3_step(stmt);
+            if (rc != raw.SQLITE_DONE)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+
+            rc = raw.sqlite3_reset(stmt);
+            if (rc != raw.SQLITE_OK)
+            {
+                ThrowSqliteRawError(db, rc);
+            }
+        }
+
+        private static void ThrowSqliteRawError(sqlite3 db, int rc)
+        {
+            var message = raw.sqlite3_errmsg(db).utf8_to_string();
+            throw new SqliteException(string.IsNullOrEmpty(message) ? $"SQLite Error {rc}." : message, rc);
+        }
+
         private static void InsertStagedSourceFiles(
             SqliteConnection conn,
             SqliteTransaction transaction,
             long projectId,
             IReadOnlyCollection<SemanticSourceFileEntry> sourceFiles)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_SourceFiles (ProjectId, SerializedFileName, OriginalPath, UnityVersion, ObjectCount)
-                VALUES (@projectId, @serializedFileName, @originalPath, @unityVersion, @objectCount);";
+            if (sourceFiles.Count == 0)
+            {
+                return;
+            }
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pSerializedFileName = cmd.Parameters.Add("@serializedFileName", SqliteType.Text);
-            var pOriginalPath = cmd.Parameters.Add("@originalPath", SqliteType.Text);
-            var pUnityVersion = cmd.Parameters.Add("@unityVersion", SqliteType.Text);
-            var pObjectCount = cmd.Parameters.Add("@objectCount", SqliteType.Integer);
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                "INSERT INTO Stage_SourceFiles (ProjectId, SerializedFileName, OriginalPath, UnityVersion, ObjectCount) VALUES (?1, ?2, ?3, ?4, ?5);");
 
-            pProjectId.Value = projectId;
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastFile = null;
+            string? lastPath = null;
+            string? lastVersion = null;
+
             foreach (var sourceFile in sourceFiles)
             {
-                pSerializedFileName.Value = sourceFile.SerializedFileName;
-                pOriginalPath.Value = sourceFile.OriginalPath;
-                pUnityVersion.Value = sourceFile.UnityVersion;
-                pObjectCount.Value = sourceFile.ObjectCount;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, sourceFile.SerializedFileName, ref lastFile);
+                BindTextIfChanged(db, stmt, 3, sourceFile.OriginalPath, ref lastPath);
+                BindTextIfChanged(db, stmt, 4, sourceFile.UnityVersion, ref lastVersion);
+                BindIntRaw(db, stmt, 5, sourceFile.ObjectCount);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1597,43 +1746,38 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticAssetEdgeRelation> edges)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_AssetEdges (
-                    ProjectId, SourceAssetUniqueID, EdgeKind, SlotName, SlotIndex, TargetAssetUniqueID,
-                    SourceFileId, SourcePathID, TargetFileId, TargetPathID, IsResolved)
-                VALUES (
-                    @projectId, @sourceAssetId, @edgeKind, @slotName, @slotIndex, @targetAssetId,
-                    @sourceFileId, @sourcePathId, @targetFileId, @targetPathId, @isResolved);";
+            int count = edges.Count;
+            if (count == 0)
+            {
+                return;
+            }
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pSourceAssetId = cmd.Parameters.Add("@sourceAssetId", SqliteType.Text);
-            var pEdgeKind = cmd.Parameters.Add("@edgeKind", SqliteType.Text);
-            var pSlotName = cmd.Parameters.Add("@slotName", SqliteType.Text);
-            var pSlotIndex = cmd.Parameters.Add("@slotIndex", SqliteType.Integer);
-            var pTargetAssetId = cmd.Parameters.Add("@targetAssetId", SqliteType.Text);
-            var pSourceFileId = cmd.Parameters.Add("@sourceFileId", SqliteType.Integer);
-            var pSourcePathId = cmd.Parameters.Add("@sourcePathId", SqliteType.Integer);
-            var pTargetFileId = cmd.Parameters.Add("@targetFileId", SqliteType.Integer);
-            var pTargetPathId = cmd.Parameters.Add("@targetPathId", SqliteType.Integer);
-            var pIsResolved = cmd.Parameters.Add("@isResolved", SqliteType.Integer);
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                "INSERT INTO Stage_AssetEdges (ProjectId, SourceAssetUniqueID, EdgeKind, SlotName, SlotIndex, TargetAssetUniqueID, SourceFileId, SourcePathID, TargetFileId, TargetPathID, IsResolved) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);");
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < edges.Count; i++)
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastSrc = null;
+            string? lastKind = null;
+            string? lastSlot = null;
+            string? lastTgt = null;
+
+            for (int i = 0; i < count; i++)
             {
                 var edge = edges[i];
-                pSourceAssetId.Value = edge.SourceAssetId;
-                pEdgeKind.Value = edge.EdgeKind;
-                pSlotName.Value = edge.SlotName;
-                pSlotIndex.Value = edge.SlotIndex;
-                pTargetAssetId.Value = edge.TargetAssetId;
-                pSourceFileId.Value = edge.SourceFileId;
-                pSourcePathId.Value = edge.SourcePathId;
-                pTargetFileId.Value = edge.TargetFileId;
-                pTargetPathId.Value = edge.TargetPathId;
-                pIsResolved.Value = edge.IsResolved ? 1 : 0;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, edge.SourceAssetId, ref lastSrc);
+                BindTextIfChanged(db, stmt, 3, edge.EdgeKind, ref lastKind);
+                BindTextIfChanged(db, stmt, 4, edge.SlotName, ref lastSlot);
+                BindIntRaw(db, stmt, 5, edge.SlotIndex);
+                BindTextIfChanged(db, stmt, 6, edge.TargetAssetId, ref lastTgt);
+                BindInt64Raw(db, stmt, 7, edge.SourceFileId);
+                BindInt64Raw(db, stmt, 8, edge.SourcePathId);
+                BindInt64Raw(db, stmt, 9, edge.TargetFileId);
+                BindInt64Raw(db, stmt, 10, edge.TargetPathId);
+                BindIntRaw(db, stmt, 11, edge.IsResolved ? 1 : 0);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1643,49 +1787,50 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticModelGroupRelation> groups)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_ModelGroups (
+            int count = groups.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                @"INSERT INTO Stage_ModelGroups (
                     ProjectId, GroupAssetUniqueID, GroupKind, GroupName,
                     RootGameObjectAssetUniqueID, RootGameObjectName,
                     AnimatorAssetUniqueID, AvatarAssetUniqueID, ControllerAssetUniqueID,
                     SourceFileName, Confidence, ConfidenceReason)
-                VALUES (
-                    @projectId, @groupId, @groupKind, @groupName,
-                    @rootGameObjectId, @rootGameObjectName,
-                    @animatorId, @avatarId, @controllerId,
-                    @sourceFileName, @confidence, @confidenceReason);";
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);");
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pGroupId = cmd.Parameters.Add("@groupId", SqliteType.Text);
-            var pGroupKind = cmd.Parameters.Add("@groupKind", SqliteType.Text);
-            var pGroupName = cmd.Parameters.Add("@groupName", SqliteType.Text);
-            var pRootGameObjectId = cmd.Parameters.Add("@rootGameObjectId", SqliteType.Text);
-            var pRootGameObjectName = cmd.Parameters.Add("@rootGameObjectName", SqliteType.Text);
-            var pAnimatorId = cmd.Parameters.Add("@animatorId", SqliteType.Text);
-            var pAvatarId = cmd.Parameters.Add("@avatarId", SqliteType.Text);
-            var pControllerId = cmd.Parameters.Add("@controllerId", SqliteType.Text);
-            var pSourceFileName = cmd.Parameters.Add("@sourceFileName", SqliteType.Text);
-            var pConfidence = cmd.Parameters.Add("@confidence", SqliteType.Integer);
-            var pConfidenceReason = cmd.Parameters.Add("@confidenceReason", SqliteType.Text);
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastGroupId = null;
+            string? lastGroupKind = null;
+            string? lastGroupName = null;
+            string? lastRootId = null;
+            string? lastRootName = null;
+            string? lastAnimatorId = null;
+            string? lastAvatarId = null;
+            string? lastControllerId = null;
+            string? lastSourceFile = null;
+            string? lastReason = null;
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < groups.Count; i++)
+            for (int i = 0; i < count; i++)
             {
                 var group = groups[i];
-                pGroupId.Value = group.GroupId;
-                pGroupKind.Value = group.GroupKind;
-                pGroupName.Value = group.GroupName;
-                pRootGameObjectId.Value = group.RootGameObjectAssetId;
-                pRootGameObjectName.Value = group.RootGameObjectName;
-                pAnimatorId.Value = group.AnimatorAssetId;
-                pAvatarId.Value = group.AvatarAssetId;
-                pControllerId.Value = group.ControllerAssetId;
-                pSourceFileName.Value = group.SourceFileName;
-                pConfidence.Value = group.Confidence;
-                pConfidenceReason.Value = group.ConfidenceReason;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, group.GroupId, ref lastGroupId);
+                BindTextIfChanged(db, stmt, 3, group.GroupKind, ref lastGroupKind);
+                BindTextIfChanged(db, stmt, 4, group.GroupName, ref lastGroupName);
+                BindTextIfChanged(db, stmt, 5, group.RootGameObjectAssetId, ref lastRootId);
+                BindTextIfChanged(db, stmt, 6, group.RootGameObjectName, ref lastRootName);
+                BindTextIfChanged(db, stmt, 7, group.AnimatorAssetId, ref lastAnimatorId);
+                BindTextIfChanged(db, stmt, 8, group.AvatarAssetId, ref lastAvatarId);
+                BindTextIfChanged(db, stmt, 9, group.ControllerAssetId, ref lastControllerId);
+                BindTextIfChanged(db, stmt, 10, group.SourceFileName, ref lastSourceFile);
+                BindIntRaw(db, stmt, 11, group.Confidence);
+                BindTextIfChanged(db, stmt, 12, group.ConfidenceReason, ref lastReason);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1695,45 +1840,45 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticModelGroupMeshRelation> meshes)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_ModelGroupMeshes (
+            int count = meshes.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                @"INSERT INTO Stage_ModelGroupMeshes (
                     ProjectId, GroupAssetUniqueID, MeshAssetUniqueID, RendererAssetUniqueID,
                     RendererType, GameObjectAssetUniqueID, GameObjectName,
                     SlotIndex, TransformMatrix, Confidence, ConfidenceReason)
-                VALUES (
-                    @projectId, @groupId, @meshId, @rendererId,
-                    @rendererType, @gameObjectId, @gameObjectName,
-                    @slotIndex, @transformMatrix, @confidence, @confidenceReason);";
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);");
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pGroupId = cmd.Parameters.Add("@groupId", SqliteType.Text);
-            var pMeshId = cmd.Parameters.Add("@meshId", SqliteType.Text);
-            var pRendererId = cmd.Parameters.Add("@rendererId", SqliteType.Text);
-            var pRendererType = cmd.Parameters.Add("@rendererType", SqliteType.Text);
-            var pGameObjectId = cmd.Parameters.Add("@gameObjectId", SqliteType.Text);
-            var pGameObjectName = cmd.Parameters.Add("@gameObjectName", SqliteType.Text);
-            var pSlotIndex = cmd.Parameters.Add("@slotIndex", SqliteType.Integer);
-            var pTransformMatrix = cmd.Parameters.Add("@transformMatrix", SqliteType.Blob);
-            var pConfidence = cmd.Parameters.Add("@confidence", SqliteType.Integer);
-            var pConfidenceReason = cmd.Parameters.Add("@confidenceReason", SqliteType.Text);
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastGroupId = null;
+            string? lastMeshId = null;
+            string? lastRendererId = null;
+            string? lastRendererType = null;
+            string? lastGoId = null;
+            string? lastGoName = null;
+            string? lastReason = null;
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < meshes.Count; i++)
+            for (int i = 0; i < count; i++)
             {
                 var mesh = meshes[i];
-                pGroupId.Value = mesh.GroupId;
-                pMeshId.Value = mesh.MeshAssetId;
-                pRendererId.Value = mesh.RendererAssetId;
-                pRendererType.Value = mesh.RendererType;
-                pGameObjectId.Value = mesh.GameObjectAssetId;
-                pGameObjectName.Value = mesh.GameObjectName;
-                pSlotIndex.Value = mesh.SlotIndex;
-                pTransformMatrix.Value = (object?)SerializeTransformMatrix(mesh.LocalToWorldMatrix) ?? DBNull.Value;
-                pConfidence.Value = mesh.Confidence;
-                pConfidenceReason.Value = mesh.ConfidenceReason;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, mesh.GroupId, ref lastGroupId);
+                BindTextIfChanged(db, stmt, 3, mesh.MeshAssetId, ref lastMeshId);
+                BindTextIfChanged(db, stmt, 4, mesh.RendererAssetId, ref lastRendererId);
+                BindTextIfChanged(db, stmt, 5, mesh.RendererType, ref lastRendererType);
+                BindTextIfChanged(db, stmt, 6, mesh.GameObjectAssetId, ref lastGoId);
+                BindTextIfChanged(db, stmt, 7, mesh.GameObjectName, ref lastGoName);
+                BindIntRaw(db, stmt, 8, mesh.SlotIndex);
+                BindTransformMatrixBlob(db, stmt, 9, mesh.LocalToWorldMatrix);
+                BindIntRaw(db, stmt, 10, mesh.Confidence);
+                BindTextIfChanged(db, stmt, 11, mesh.ConfidenceReason, ref lastReason);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1743,33 +1888,36 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticMeshRendererRelation> renderers)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_MeshRenderers (
-                    ProjectId, MeshAssetUniqueID, RendererAssetUniqueID, RendererType, GameObjectAssetUniqueID, GameObjectName, Description)
-                VALUES (
-                    @projectId, @meshAssetId, @rendererAssetId, @rendererType, @gameObjectAssetId, @gameObjectName, @description);";
+            int count = renderers.Count;
+            if (count == 0)
+            {
+                return;
+            }
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pMeshAssetId = cmd.Parameters.Add("@meshAssetId", SqliteType.Text);
-            var pRendererAssetId = cmd.Parameters.Add("@rendererAssetId", SqliteType.Text);
-            var pRendererType = cmd.Parameters.Add("@rendererType", SqliteType.Text);
-            var pGameObjectAssetId = cmd.Parameters.Add("@gameObjectAssetId", SqliteType.Text);
-            var pGameObjectName = cmd.Parameters.Add("@gameObjectName", SqliteType.Text);
-            var pDescription = cmd.Parameters.Add("@description", SqliteType.Text);
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                "INSERT INTO Stage_MeshRenderers (ProjectId, MeshAssetUniqueID, RendererAssetUniqueID, RendererType, GameObjectAssetUniqueID, GameObjectName, Description) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);");
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < renderers.Count; i++)
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastMesh = null;
+            string? lastRenderer = null;
+            string? lastType = null;
+            string? lastGoId = null;
+            string? lastGoName = null;
+            string? lastDesc = null;
+
+            for (int i = 0; i < count; i++)
             {
                 var renderer = renderers[i];
-                pMeshAssetId.Value = renderer.MeshAssetId;
-                pRendererAssetId.Value = renderer.RendererAssetId;
-                pRendererType.Value = renderer.RendererType;
-                pGameObjectAssetId.Value = renderer.GameObjectAssetId;
-                pGameObjectName.Value = renderer.GameObjectName;
-                pDescription.Value = renderer.Description;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, renderer.MeshAssetId, ref lastMesh);
+                BindTextIfChanged(db, stmt, 3, renderer.RendererAssetId, ref lastRenderer);
+                BindTextIfChanged(db, stmt, 4, renderer.RendererType, ref lastType);
+                BindTextIfChanged(db, stmt, 5, renderer.GameObjectAssetId, ref lastGoId);
+                BindTextIfChanged(db, stmt, 6, renderer.GameObjectName, ref lastGoName);
+                BindTextIfChanged(db, stmt, 7, renderer.Description, ref lastDesc);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1779,35 +1927,35 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticMeshMaterialRelation> materials)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_MeshMaterials (
-                    ProjectId, MeshAssetUniqueID, MaterialAssetUniqueID, RendererAssetUniqueID, RendererType, SubMeshIndex, MaterialSlotIndex, MaterialScore)
-                VALUES (
-                    @projectId, @meshAssetId, @materialAssetId, @rendererAssetId, @rendererType, @subMeshIndex, @materialSlotIndex, @materialScore);";
+            int count = materials.Count;
+            if (count == 0)
+            {
+                return;
+            }
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pMeshAssetId = cmd.Parameters.Add("@meshAssetId", SqliteType.Text);
-            var pMaterialAssetId = cmd.Parameters.Add("@materialAssetId", SqliteType.Text);
-            var pRendererAssetId = cmd.Parameters.Add("@rendererAssetId", SqliteType.Text);
-            var pRendererType = cmd.Parameters.Add("@rendererType", SqliteType.Text);
-            var pSubMeshIndex = cmd.Parameters.Add("@subMeshIndex", SqliteType.Integer);
-            var pMaterialSlotIndex = cmd.Parameters.Add("@materialSlotIndex", SqliteType.Integer);
-            var pMaterialScore = cmd.Parameters.Add("@materialScore", SqliteType.Integer);
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                "INSERT INTO Stage_MeshMaterials (ProjectId, MeshAssetUniqueID, MaterialAssetUniqueID, RendererAssetUniqueID, RendererType, SubMeshIndex, MaterialSlotIndex, MaterialScore) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);");
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < materials.Count; i++)
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastMesh = null;
+            string? lastMat = null;
+            string? lastRenderer = null;
+            string? lastType = null;
+
+            for (int i = 0; i < count; i++)
             {
                 var material = materials[i];
-                pMeshAssetId.Value = material.MeshAssetId;
-                pMaterialAssetId.Value = material.MaterialAssetId;
-                pRendererAssetId.Value = material.RendererAssetId;
-                pRendererType.Value = material.RendererType;
-                pSubMeshIndex.Value = material.SubMeshIndex;
-                pMaterialSlotIndex.Value = material.MaterialSlotIndex;
-                pMaterialScore.Value = material.MaterialScore;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, material.MeshAssetId, ref lastMesh);
+                BindTextIfChanged(db, stmt, 3, material.MaterialAssetId, ref lastMat);
+                BindTextIfChanged(db, stmt, 4, material.RendererAssetId, ref lastRenderer);
+                BindTextIfChanged(db, stmt, 5, material.RendererType, ref lastType);
+                BindIntRaw(db, stmt, 6, material.SubMeshIndex);
+                BindIntRaw(db, stmt, 7, material.MaterialSlotIndex);
+                BindIntRaw(db, stmt, 8, material.MaterialScore);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1817,51 +1965,43 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticMaterialTextureRelation> textures)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_MaterialTextures (
-                    ProjectId, MaterialAssetUniqueID, PreviewMaterialAssetUniqueID, SlotName, SlotIndex, TextureAssetUniqueID, TextureFileId, TexturePathID, IsResolved, IsMainTexture,
-                    ScaleX, ScaleY, OffsetX, OffsetY, ResolutionSource)
-                VALUES (
-                    @projectId, @materialAssetId, @previewMaterialAssetId, @slotName, @slotIndex, @textureAssetId, @textureFileId, @texturePathId, @isResolved, @isMainTexture,
-                    @scaleX, @scaleY, @offsetX, @offsetY, @resolutionSource);";
-
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pMaterialAssetId = cmd.Parameters.Add("@materialAssetId", SqliteType.Text);
-            var pPreviewMaterialAssetId = cmd.Parameters.Add("@previewMaterialAssetId", SqliteType.Text);
-            var pSlotName = cmd.Parameters.Add("@slotName", SqliteType.Text);
-            var pSlotIndex = cmd.Parameters.Add("@slotIndex", SqliteType.Integer);
-            var pTextureAssetId = cmd.Parameters.Add("@textureAssetId", SqliteType.Text);
-            var pTextureFileId = cmd.Parameters.Add("@textureFileId", SqliteType.Integer);
-            var pTexturePathId = cmd.Parameters.Add("@texturePathId", SqliteType.Integer);
-            var pIsResolved = cmd.Parameters.Add("@isResolved", SqliteType.Integer);
-            var pIsMainTexture = cmd.Parameters.Add("@isMainTexture", SqliteType.Integer);
-            var pScaleX = cmd.Parameters.Add("@scaleX", SqliteType.Real);
-            var pScaleY = cmd.Parameters.Add("@scaleY", SqliteType.Real);
-            var pOffsetX = cmd.Parameters.Add("@offsetX", SqliteType.Real);
-            var pOffsetY = cmd.Parameters.Add("@offsetY", SqliteType.Real);
-            var pResolutionSource = cmd.Parameters.Add("@resolutionSource", SqliteType.Text);
-
-            pProjectId.Value = projectId;
-            for (var i = 0; i < textures.Count; i++)
+            int count = textures.Count;
+            if (count == 0)
             {
-                var texture = textures[i];
-                pMaterialAssetId.Value = texture.MaterialAssetId;
-                pPreviewMaterialAssetId.Value = texture.PreviewMaterialAssetId;
-                pSlotName.Value = texture.SlotName;
-                pSlotIndex.Value = texture.SlotIndex;
-                pTextureAssetId.Value = texture.TextureAssetId;
-                pTextureFileId.Value = texture.TextureFileId;
-                pTexturePathId.Value = texture.TexturePathId;
-                pIsResolved.Value = texture.IsResolved ? 1 : 0;
-                pIsMainTexture.Value = texture.IsMainTexture ? 1 : 0;
-                pScaleX.Value = texture.ScaleX;
-                pScaleY.Value = texture.ScaleY;
-                pOffsetX.Value = texture.OffsetX;
-                pOffsetY.Value = texture.OffsetY;
-                pResolutionSource.Value = texture.ResolutionSource;
-                cmd.ExecuteNonQuery();
+                return;
+            }
+
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                "INSERT INTO Stage_MaterialTextures (ProjectId, MaterialAssetUniqueID, PreviewMaterialAssetUniqueID, SlotName, SlotIndex, TextureAssetUniqueID, TextureFileId, TexturePathID, IsResolved, IsMainTexture, ScaleX, ScaleY, OffsetX, OffsetY, ResolutionSource) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);");
+
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastMat = null;
+            string? lastPreviewMat = null;
+            string? lastSlot = null;
+            string? lastTex = null;
+            string? lastSource = null;
+
+            for (int i = 0; i < count; i++)
+            {
+                var tx = textures[i];
+                BindTextIfChanged(db, stmt, 2, tx.MaterialAssetId, ref lastMat);
+                BindTextIfChanged(db, stmt, 3, tx.PreviewMaterialAssetId, ref lastPreviewMat);
+                BindTextIfChanged(db, stmt, 4, tx.SlotName, ref lastSlot);
+                BindIntRaw(db, stmt, 5, tx.SlotIndex);
+                BindTextIfChanged(db, stmt, 6, tx.TextureAssetId, ref lastTex);
+                BindInt64Raw(db, stmt, 7, tx.TextureFileId);
+                BindInt64Raw(db, stmt, 8, tx.TexturePathId);
+                BindIntRaw(db, stmt, 9, tx.IsResolved ? 1 : 0);
+                BindIntRaw(db, stmt, 10, tx.IsMainTexture ? 1 : 0);
+                BindDoubleRaw(db, stmt, 11, tx.ScaleX);
+                BindDoubleRaw(db, stmt, 12, tx.ScaleY);
+                BindDoubleRaw(db, stmt, 13, tx.OffsetX);
+                BindDoubleRaw(db, stmt, 14, tx.OffsetY);
+                BindTextIfChanged(db, stmt, 15, tx.ResolutionSource, ref lastSource);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1871,36 +2011,33 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticMaterialCacheEntry> entries)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_MaterialCache (
+            int count = entries.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                @"INSERT INTO Stage_MaterialCache (
                     ProjectId, MaterialAssetUniqueID, MaterialName, ParentMaterialAssetUniqueID,
                     MainTextureAssetUniqueID, MainTextureSlotName,
                     BaseColorR, BaseColorG, BaseColorB, BaseColorA,
                     ShaderName, TextureSlotCount, ResolutionSource)
-                VALUES (
-                    @projectId, @materialAssetId, @materialName, @parentMaterialAssetId,
-                    @mainTextureAssetId, @mainTextureSlotName,
-                    @baseColorR, @baseColorG, @baseColorB, @baseColorA,
-                    @shaderName, @textureSlotCount, @resolutionSource);";
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);");
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pMaterialAssetId = cmd.Parameters.Add("@materialAssetId", SqliteType.Text);
-            var pMaterialName = cmd.Parameters.Add("@materialName", SqliteType.Text);
-            var pParentMaterialAssetId = cmd.Parameters.Add("@parentMaterialAssetId", SqliteType.Text);
-            var pMainTextureAssetId = cmd.Parameters.Add("@mainTextureAssetId", SqliteType.Text);
-            var pMainTextureSlotName = cmd.Parameters.Add("@mainTextureSlotName", SqliteType.Text);
-            var pBaseColorR = cmd.Parameters.Add("@baseColorR", SqliteType.Real);
-            var pBaseColorG = cmd.Parameters.Add("@baseColorG", SqliteType.Real);
-            var pBaseColorB = cmd.Parameters.Add("@baseColorB", SqliteType.Real);
-            var pBaseColorA = cmd.Parameters.Add("@baseColorA", SqliteType.Real);
-            var pShaderName = cmd.Parameters.Add("@shaderName", SqliteType.Text);
-            var pTextureSlotCount = cmd.Parameters.Add("@textureSlotCount", SqliteType.Integer);
-            var pResolutionSource = cmd.Parameters.Add("@resolutionSource", SqliteType.Text);
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastMatId = null;
+            string? lastMatName = null;
+            string? lastParentId = null;
+            string? lastMainTexId = null;
+            string? lastMainSlot = null;
+            string? lastShader = null;
+            string? lastSource = null;
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < entries.Count; i++)
+            for (int i = 0; i < count; i++)
             {
                 var entry = entries[i];
                 if (string.IsNullOrEmpty(entry.MaterialAssetId))
@@ -1908,19 +2045,19 @@ namespace AssetStudio.Indexing
                     continue;
                 }
 
-                pMaterialAssetId.Value = entry.MaterialAssetId;
-                pMaterialName.Value = entry.MaterialName;
-                pParentMaterialAssetId.Value = entry.ParentMaterialAssetId;
-                pMainTextureAssetId.Value = entry.MainTextureAssetId;
-                pMainTextureSlotName.Value = entry.MainTextureSlotName;
-                pBaseColorR.Value = entry.BaseColorR;
-                pBaseColorG.Value = entry.BaseColorG;
-                pBaseColorB.Value = entry.BaseColorB;
-                pBaseColorA.Value = entry.BaseColorA;
-                pShaderName.Value = entry.ShaderName;
-                pTextureSlotCount.Value = entry.TextureSlotCount;
-                pResolutionSource.Value = entry.ResolutionSource;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, entry.MaterialAssetId, ref lastMatId);
+                BindTextIfChanged(db, stmt, 3, entry.MaterialName, ref lastMatName);
+                BindTextIfChanged(db, stmt, 4, entry.ParentMaterialAssetId, ref lastParentId);
+                BindTextIfChanged(db, stmt, 5, entry.MainTextureAssetId, ref lastMainTexId);
+                BindTextIfChanged(db, stmt, 6, entry.MainTextureSlotName, ref lastMainSlot);
+                BindDoubleRaw(db, stmt, 7, entry.BaseColorR);
+                BindDoubleRaw(db, stmt, 8, entry.BaseColorG);
+                BindDoubleRaw(db, stmt, 9, entry.BaseColorB);
+                BindDoubleRaw(db, stmt, 10, entry.BaseColorA);
+                BindTextIfChanged(db, stmt, 11, entry.ShaderName, ref lastShader);
+                BindIntRaw(db, stmt, 12, entry.TextureSlotCount);
+                BindTextIfChanged(db, stmt, 13, entry.ResolutionSource, ref lastSource);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1930,35 +2067,34 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticCompositeAssetRelation> composites)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_CompositeAssets (
+            int count = composites.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                @"INSERT INTO Stage_CompositeAssets (
                     ProjectId, CompositeAssetUniqueID, CompositeKind, DisplayName,
                     RootGameObjectAssetUniqueID, AnimatorAssetUniqueID, AvatarAssetUniqueID, ControllerAssetUniqueID,
                     SourceFileName, MeshPartCount, DistinctMeshCount, DistinctMaterialCount, Confidence, ResolutionSource)
-                VALUES (
-                    @projectId, @compositeId, @compositeKind, @displayName,
-                    @rootGameObjectId, @animatorId, @avatarId, @controllerId,
-                    @sourceFileName, @meshPartCount, @distinctMeshCount, @distinctMaterialCount, @confidence, @resolutionSource);";
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);");
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pCompositeId = cmd.Parameters.Add("@compositeId", SqliteType.Text);
-            var pCompositeKind = cmd.Parameters.Add("@compositeKind", SqliteType.Text);
-            var pDisplayName = cmd.Parameters.Add("@displayName", SqliteType.Text);
-            var pRootGameObjectId = cmd.Parameters.Add("@rootGameObjectId", SqliteType.Text);
-            var pAnimatorId = cmd.Parameters.Add("@animatorId", SqliteType.Text);
-            var pAvatarId = cmd.Parameters.Add("@avatarId", SqliteType.Text);
-            var pControllerId = cmd.Parameters.Add("@controllerId", SqliteType.Text);
-            var pSourceFileName = cmd.Parameters.Add("@sourceFileName", SqliteType.Text);
-            var pMeshPartCount = cmd.Parameters.Add("@meshPartCount", SqliteType.Integer);
-            var pDistinctMeshCount = cmd.Parameters.Add("@distinctMeshCount", SqliteType.Integer);
-            var pDistinctMaterialCount = cmd.Parameters.Add("@distinctMaterialCount", SqliteType.Integer);
-            var pConfidence = cmd.Parameters.Add("@confidence", SqliteType.Integer);
-            var pResolutionSource = cmd.Parameters.Add("@resolutionSource", SqliteType.Text);
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastCompId = null;
+            string? lastKind = null;
+            string? lastName = null;
+            string? lastRootId = null;
+            string? lastAnimId = null;
+            string? lastAvatarId = null;
+            string? lastCtrlId = null;
+            string? lastSourceFile = null;
+            string? lastResSource = null;
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < composites.Count; i++)
+            for (int i = 0; i < count; i++)
             {
                 var comp = composites[i];
                 if (string.IsNullOrEmpty(comp.CompositeAssetId))
@@ -1966,20 +2102,20 @@ namespace AssetStudio.Indexing
                     continue;
                 }
 
-                pCompositeId.Value = comp.CompositeAssetId;
-                pCompositeKind.Value = comp.CompositeKind;
-                pDisplayName.Value = comp.DisplayName;
-                pRootGameObjectId.Value = comp.RootGameObjectAssetId;
-                pAnimatorId.Value = comp.AnimatorAssetId;
-                pAvatarId.Value = comp.AvatarAssetId;
-                pControllerId.Value = comp.ControllerAssetId;
-                pSourceFileName.Value = comp.SourceFileName;
-                pMeshPartCount.Value = comp.MeshPartCount;
-                pDistinctMeshCount.Value = comp.DistinctMeshCount;
-                pDistinctMaterialCount.Value = comp.DistinctMaterialCount;
-                pConfidence.Value = comp.Confidence;
-                pResolutionSource.Value = comp.ResolutionSource;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, comp.CompositeAssetId, ref lastCompId);
+                BindTextIfChanged(db, stmt, 3, comp.CompositeKind, ref lastKind);
+                BindTextIfChanged(db, stmt, 4, comp.DisplayName, ref lastName);
+                BindTextIfChanged(db, stmt, 5, comp.RootGameObjectAssetId, ref lastRootId);
+                BindTextIfChanged(db, stmt, 6, comp.AnimatorAssetId, ref lastAnimId);
+                BindTextIfChanged(db, stmt, 7, comp.AvatarAssetId, ref lastAvatarId);
+                BindTextIfChanged(db, stmt, 8, comp.ControllerAssetId, ref lastCtrlId);
+                BindTextIfChanged(db, stmt, 9, comp.SourceFileName, ref lastSourceFile);
+                BindIntRaw(db, stmt, 10, comp.MeshPartCount);
+                BindIntRaw(db, stmt, 11, comp.DistinctMeshCount);
+                BindIntRaw(db, stmt, 12, comp.DistinctMaterialCount);
+                BindIntRaw(db, stmt, 13, comp.Confidence);
+                BindTextIfChanged(db, stmt, 14, comp.ResolutionSource, ref lastResSource);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -1989,32 +2125,32 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticCompositeAssetPartRelation> parts)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_CompositeAssetParts (
+            int count = parts.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                @"INSERT INTO Stage_CompositeAssetParts (
                     ProjectId, CompositeAssetUniqueID, PartIndex, MeshAssetUniqueID,
                     RendererAssetUniqueID, RendererType, GameObjectAssetUniqueID, GameObjectName,
                     TransformMatrix, PrimaryMaterialAssetUniqueID, Confidence)
-                VALUES (
-                    @projectId, @compositeId, @partIndex, @meshAssetId,
-                    @rendererAssetId, @rendererType, @gameObjectAssetId, @gameObjectName,
-                    @transformMatrix, @primaryMaterialAssetId, @confidence);";
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);");
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pCompositeId = cmd.Parameters.Add("@compositeId", SqliteType.Text);
-            var pPartIndex = cmd.Parameters.Add("@partIndex", SqliteType.Integer);
-            var pMeshAssetId = cmd.Parameters.Add("@meshAssetId", SqliteType.Text);
-            var pRendererAssetId = cmd.Parameters.Add("@rendererAssetId", SqliteType.Text);
-            var pRendererType = cmd.Parameters.Add("@rendererType", SqliteType.Text);
-            var pGameObjectAssetId = cmd.Parameters.Add("@gameObjectAssetId", SqliteType.Text);
-            var pGameObjectName = cmd.Parameters.Add("@gameObjectName", SqliteType.Text);
-            var pTransformMatrix = cmd.Parameters.Add("@transformMatrix", SqliteType.Blob);
-            var pPrimaryMaterialAssetId = cmd.Parameters.Add("@primaryMaterialAssetId", SqliteType.Text);
-            var pConfidence = cmd.Parameters.Add("@confidence", SqliteType.Integer);
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastCompId = null;
+            string? lastMeshId = null;
+            string? lastRendererId = null;
+            string? lastRendererType = null;
+            string? lastGoId = null;
+            string? lastGoName = null;
+            string? lastPrimaryMat = null;
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < parts.Count; i++)
+            for (int i = 0; i < count; i++)
             {
                 var part = parts[i];
                 if (string.IsNullOrEmpty(part.CompositeAssetId) || string.IsNullOrEmpty(part.MeshAssetId))
@@ -2022,17 +2158,17 @@ namespace AssetStudio.Indexing
                     continue;
                 }
 
-                pCompositeId.Value = part.CompositeAssetId;
-                pPartIndex.Value = part.PartIndex;
-                pMeshAssetId.Value = part.MeshAssetId;
-                pRendererAssetId.Value = part.RendererAssetId;
-                pRendererType.Value = part.RendererType;
-                pGameObjectAssetId.Value = part.GameObjectAssetId;
-                pGameObjectName.Value = part.GameObjectName;
-                pTransformMatrix.Value = (object?)SerializeTransformMatrix(part.LocalToWorldMatrix) ?? DBNull.Value;
-                pPrimaryMaterialAssetId.Value = part.PrimaryMaterialAssetId;
-                pConfidence.Value = part.Confidence;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, part.CompositeAssetId, ref lastCompId);
+                BindIntRaw(db, stmt, 3, part.PartIndex);
+                BindTextIfChanged(db, stmt, 4, part.MeshAssetId, ref lastMeshId);
+                BindTextIfChanged(db, stmt, 5, part.RendererAssetId, ref lastRendererId);
+                BindTextIfChanged(db, stmt, 6, part.RendererType, ref lastRendererType);
+                BindTextIfChanged(db, stmt, 7, part.GameObjectAssetId, ref lastGoId);
+                BindTextIfChanged(db, stmt, 8, part.GameObjectName, ref lastGoName);
+                BindTransformMatrixBlob(db, stmt, 9, part.LocalToWorldMatrix);
+                BindTextIfChanged(db, stmt, 10, part.PrimaryMaterialAssetId, ref lastPrimaryMat);
+                BindIntRaw(db, stmt, 11, part.Confidence);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -2312,41 +2448,42 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticAnimationClipTargetRelation> targets)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_AnimationClipTargets (
+            int count = targets.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                @"INSERT INTO Stage_AnimationClipTargets (
                     ProjectId, ClipAssetUniqueID, AnimatorAssetUniqueID, AvatarAssetUniqueID,
                     MeshAssetUniqueID, ModelGroupId, RelationKind, MatchScore, MatchedBoneCount, TotalClipBoneCount)
-                VALUES (
-                    @projectId, @clipId, @animatorId, @avatarId,
-                    @meshId, @groupId, @relationKind, @matchScore, @matchedBones, @totalClipBones);";
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);");
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pClipId = cmd.Parameters.Add("@clipId", SqliteType.Text);
-            var pAnimatorId = cmd.Parameters.Add("@animatorId", SqliteType.Text);
-            var pAvatarId = cmd.Parameters.Add("@avatarId", SqliteType.Text);
-            var pMeshId = cmd.Parameters.Add("@meshId", SqliteType.Text);
-            var pGroupId = cmd.Parameters.Add("@groupId", SqliteType.Text);
-            var pRelationKind = cmd.Parameters.Add("@relationKind", SqliteType.Text);
-            var pMatchScore = cmd.Parameters.Add("@matchScore", SqliteType.Integer);
-            var pMatchedBones = cmd.Parameters.Add("@matchedBones", SqliteType.Integer);
-            var pTotalClipBones = cmd.Parameters.Add("@totalClipBones", SqliteType.Integer);
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastClip = null;
+            string? lastAnimator = null;
+            string? lastAvatar = null;
+            string? lastMesh = null;
+            string? lastGroup = null;
+            string? lastKind = null;
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < targets.Count; i++)
+            for (int i = 0; i < count; i++)
             {
                 var target = targets[i];
-                pClipId.Value = target.ClipAssetId;
-                pAnimatorId.Value = target.AnimatorAssetId;
-                pAvatarId.Value = target.AvatarAssetId;
-                pMeshId.Value = target.MeshAssetId;
-                pGroupId.Value = target.ModelGroupId;
-                pRelationKind.Value = target.RelationKind;
-                pMatchScore.Value = target.MatchScore;
-                pMatchedBones.Value = target.MatchedBoneCount;
-                pTotalClipBones.Value = target.TotalClipBoneCount;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, target.ClipAssetId, ref lastClip);
+                BindTextIfChanged(db, stmt, 3, target.AnimatorAssetId, ref lastAnimator);
+                BindTextIfChanged(db, stmt, 4, target.AvatarAssetId, ref lastAvatar);
+                BindTextIfChanged(db, stmt, 5, target.MeshAssetId, ref lastMesh);
+                BindTextIfChanged(db, stmt, 6, target.ModelGroupId, ref lastGroup);
+                BindTextIfChanged(db, stmt, 7, target.RelationKind, ref lastKind);
+                BindIntRaw(db, stmt, 8, target.MatchScore);
+                BindIntRaw(db, stmt, 9, target.MatchedBoneCount);
+                BindIntRaw(db, stmt, 10, target.TotalClipBoneCount);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -2356,23 +2493,25 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticRigBoneHashEntry> rigHashes)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_RigBoneHashes (
-                    ProjectId, AvatarAssetUniqueID, AnimatorAssetUniqueID, MeshAssetUniqueID, ModelGroupId, BoneHash)
-                VALUES (
-                    @projectId, @avatarId, @animatorId, @meshId, @groupId, @boneHash);";
+            int count = rigHashes.Count;
+            if (count == 0)
+            {
+                return;
+            }
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pAvatarId = cmd.Parameters.Add("@avatarId", SqliteType.Text);
-            var pAnimatorId = cmd.Parameters.Add("@animatorId", SqliteType.Text);
-            var pMeshId = cmd.Parameters.Add("@meshId", SqliteType.Text);
-            var pGroupId = cmd.Parameters.Add("@groupId", SqliteType.Text);
-            var pBoneHash = cmd.Parameters.Add("@boneHash", SqliteType.Integer);
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                "INSERT INTO Stage_RigBoneHashes (ProjectId, AvatarAssetUniqueID, AnimatorAssetUniqueID, MeshAssetUniqueID, ModelGroupId, BoneHash) VALUES (?1, ?2, ?3, ?4, ?5, ?6);");
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < rigHashes.Count; i++)
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastAvatar = null;
+            string? lastAnimator = null;
+            string? lastMesh = null;
+            string? lastGroup = null;
+
+            for (int i = 0; i < count; i++)
             {
                 var entry = rigHashes[i];
                 if (entry.BoneHash == 0)
@@ -2380,12 +2519,12 @@ namespace AssetStudio.Indexing
                     continue;
                 }
 
-                pAvatarId.Value = entry.AvatarAssetId;
-                pAnimatorId.Value = entry.AnimatorAssetId;
-                pMeshId.Value = entry.MeshAssetId;
-                pGroupId.Value = entry.ModelGroupId;
-                pBoneHash.Value = (long)entry.BoneHash;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, entry.AvatarAssetId, ref lastAvatar);
+                BindTextIfChanged(db, stmt, 3, entry.AnimatorAssetId, ref lastAnimator);
+                BindTextIfChanged(db, stmt, 4, entry.MeshAssetId, ref lastMesh);
+                BindTextIfChanged(db, stmt, 5, entry.ModelGroupId, ref lastGroup);
+                BindInt64Raw(db, stmt, 6, (long)entry.BoneHash);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -2395,21 +2534,22 @@ namespace AssetStudio.Indexing
             long projectId,
             IReadOnlyList<SemanticClipBoneHashEntry> clipHashes)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = @"
-                INSERT INTO Stage_ClipBoneHashes (
-                    ProjectId, ClipAssetUniqueID, BoneHash, TotalClipBoneCount)
-                VALUES (
-                    @projectId, @clipId, @boneHash, @totalClipBones);";
+            int count = clipHashes.Count;
+            if (count == 0)
+            {
+                return;
+            }
 
-            var pProjectId = cmd.Parameters.Add("@projectId", SqliteType.Integer);
-            var pClipId = cmd.Parameters.Add("@clipId", SqliteType.Text);
-            var pBoneHash = cmd.Parameters.Add("@boneHash", SqliteType.Integer);
-            var pTotalClipBones = cmd.Parameters.Add("@totalClipBones", SqliteType.Integer);
+            _ = transaction;
+            var db = GetRawHandle(conn);
+            using var stmt = PrepareRawStatement(
+                db,
+                "INSERT INTO Stage_ClipBoneHashes (ProjectId, ClipAssetUniqueID, BoneHash, TotalClipBoneCount) VALUES (?1, ?2, ?3, ?4);");
 
-            pProjectId.Value = projectId;
-            for (var i = 0; i < clipHashes.Count; i++)
+            BindInt64Raw(db, stmt, 1, projectId);
+            string? lastClip = null;
+
+            for (int i = 0; i < count; i++)
             {
                 var entry = clipHashes[i];
                 if (entry.BoneHash == 0 || string.IsNullOrEmpty(entry.ClipAssetId))
@@ -2417,10 +2557,10 @@ namespace AssetStudio.Indexing
                     continue;
                 }
 
-                pClipId.Value = entry.ClipAssetId;
-                pBoneHash.Value = (long)entry.BoneHash;
-                pTotalClipBones.Value = entry.TotalClipBoneCount;
-                cmd.ExecuteNonQuery();
+                BindTextIfChanged(db, stmt, 2, entry.ClipAssetId, ref lastClip);
+                BindInt64Raw(db, stmt, 3, (long)entry.BoneHash);
+                BindIntRaw(db, stmt, 4, entry.TotalClipBoneCount);
+                StepAndResetRaw(db, stmt);
             }
         }
 
@@ -3707,6 +3847,7 @@ namespace AssetStudio.Indexing
             var pMatchScore = cmd.Parameters.Add("@matchScore", SqliteType.Integer);
             var pMatchedBones = cmd.Parameters.Add("@matchedBones", SqliteType.Integer);
             var pTotalClipBones = cmd.Parameters.Add("@totalClipBones", SqliteType.Integer);
+            cmd.Prepare();
 
             pProjectId.Value = projectId;
             for (var i = 0; i < targets.Count; i++)

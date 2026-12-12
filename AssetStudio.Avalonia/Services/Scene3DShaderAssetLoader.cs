@@ -162,6 +162,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         public bool UsesWrapperManagerResources { get; set; }
         public bool IsStandaloneFileStreamAssets { get; set; }
         public long EstimatedMemoryBytes { get; set; }
+        public long LastAccessTick;
         public LinkedListNode<CachedBundleEntry>? LruNode { get; set; }
 
         public void Dispose()
@@ -212,7 +213,11 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private readonly object _bundleTableLock = new();
     private readonly Dictionary<string, CachedBundleEntry> _bundlesByDiskPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<CachedBundleEntry>> _bundlesByFileName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CachedBundleEntry> _bundlesByDiskPathFast = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CachedBundleEntry[]> _bundlesByFileNameFast = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _fullPathCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<CachedBundleEntry> _lruList = new();
+    private long _lruClock;
     private readonly Dictionary<string, ManualResetEventSlim> _inFlightOpens = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _failedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DiskPathCacheEntry> _diskPathCache = new(StringComparer.OrdinalIgnoreCase);
@@ -5220,6 +5225,13 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         }
 
         string trimmed = serializedFileName.Trim();
+
+        // Lock-free fast path for positive cache hits: skips _mainAssetsManager.loadLock entirely.
+        if (_diskPathCache.TryGetValue(trimmed, out var fastEntry) && !string.IsNullOrEmpty(fastEntry.DiskPath))
+        {
+            return fastEntry.DiskPath;
+        }
+
         int currentIndexCount = _mainAssetsManager.ProjectIndex.Count;
         int currentLoadedFileCount = GetMainLoadedFileCount();
 
@@ -5500,32 +5512,30 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
     private CachedBundleEntry? TryFindExternalEntryInSession(FileIdentifier external)
     {
+        if (_disposed)
+        {
+            return null;
+        }
+
         var candidates = new List<string>(6);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         AddCandidateNamesOrdered(candidates, seen, external.fileName);
         AddCandidateNamesOrdered(candidates, seen, external.pathName);
 
-        lock (_bundleTableLock)
+        // Lock-free read fast path: avoids acquiring _bundleTableLock on hot cache hits.
+        for (int i = 0; i < candidates.Count; i++)
         {
-            if (_disposed)
+            string leaf = ExtractLeafFileName(candidates[i]);
+            if (string.IsNullOrEmpty(leaf))
             {
-                return null;
+                continue;
             }
 
-            for (int i = 0; i < candidates.Count; i++)
+            if (_bundlesByFileNameFast.TryGetValue(leaf, out var entries) && entries.Length > 0)
             {
-                string leaf = ExtractLeafFileName(candidates[i]);
-                if (string.IsNullOrEmpty(leaf))
-                {
-                    continue;
-                }
-
-                if (_bundlesByFileName.TryGetValue(leaf, out var entries) && entries.Count > 0)
-                {
-                    var match = entries[0];
-                    TouchLruLocked(match);
-                    return match;
-                }
+                var match = entries[0];
+                TouchLruLockFree(match);
+                return match;
             }
         }
 
@@ -5534,27 +5544,25 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
     private SerializedFile? TryFindSerializedFileInSession(string? leafFileName, long pathId, ClassIDType expectedClassId)
     {
-        if (string.IsNullOrWhiteSpace(leafFileName))
+        if (_disposed || string.IsNullOrWhiteSpace(leafFileName))
         {
             return null;
         }
 
-        lock (_bundleTableLock)
+        // Lock-free read fast path over immutable entry snapshots per file name.
+        if (!_bundlesByFileNameFast.TryGetValue(leafFileName, out var entries) || entries.Length == 0)
         {
-            if (_disposed || !_bundlesByFileName.TryGetValue(leafFileName, out var entries) || entries.Count == 0)
-            {
-                return null;
-            }
+            return null;
+        }
 
-            for (int i = 0; i < entries.Count; i++)
+        for (int i = 0; i < entries.Length; i++)
+        {
+            var entry = entries[i];
+            var sf = TryFindSerializedFileInEntry(entry, leafFileName, pathId, expectedClassId);
+            if (sf != null)
             {
-                var entry = entries[i];
-                var sf = TryFindSerializedFileInEntry(entry, leafFileName, pathId, expectedClassId);
-                if (sf != null)
-                {
-                    TouchLruLocked(entry);
-                    return sf;
-                }
+                TouchLruLockFree(entry);
+                return sf;
             }
         }
 
@@ -5665,7 +5673,14 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private CachedBundleEntry? EnsureDiskFileLoadedInSession(string diskPath, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string fullPath = Path.GetFullPath(diskPath);
+        string fullPath = _fullPathCache.GetOrAdd(diskPath, static p => Path.GetFullPath(p));
+
+        // Lock-free hot hit fast path: skips _bundleTableLock entirely when bundle is already open.
+        if (!_disposed && _bundlesByDiskPathFast.TryGetValue(fullPath, out var fastExisting))
+        {
+            TouchLruLockFree(fastExisting);
+            return fastExisting;
+        }
 
         while (true)
         {
@@ -5971,8 +5986,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         }
 
         entry.EstimatedMemoryBytes = EstimateBundleEntryMemoryBytes(entry);
+        Volatile.Write(ref entry.LastAccessTick, Interlocked.Increment(ref _lruClock));
         entry.LruNode = _lruList.AddFirst(entry);
         _bundlesByDiskPath[entry.FullDiskPath] = entry;
+        _bundlesByDiskPathFast[entry.FullDiskPath] = entry;
         Volatile.Write(ref _openBundleCount, _bundlesByDiskPath.Count);
         Interlocked.Add(ref _openBundleEstimatedBytes, entry.EstimatedMemoryBytes);
         Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
@@ -6082,6 +6099,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         if (!list.Contains(entry))
         {
             list.Add(entry);
+            _bundlesByFileNameFast[leaf] = list.ToArray();
         }
     }
 
@@ -6101,18 +6119,50 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 if (list.Count == 0)
                 {
                     _bundlesByFileName.Remove(leaf);
+                    _bundlesByFileNameFast.TryRemove(leaf, out _);
+                }
+                else
+                {
+                    _bundlesByFileNameFast[leaf] = list.ToArray();
                 }
             }
         }
     }
 
+    private void TouchLruLockFree(CachedBundleEntry entry)
+    {
+        Volatile.Write(ref entry.LastAccessTick, Interlocked.Increment(ref _lruClock));
+    }
+
     private void TouchLruLocked(CachedBundleEntry entry)
     {
+        TouchLruLockFree(entry);
         if (entry.LruNode != null && !ReferenceEquals(_lruList.First, entry.LruNode))
         {
             _lruList.Remove(entry.LruNode);
             _lruList.AddFirst(entry.LruNode);
             Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
+        }
+    }
+
+    private void SyncLruOrderFromAccessTicksLocked()
+    {
+        if (_lruList.Count <= 1)
+        {
+            return;
+        }
+
+        var ordered = new List<CachedBundleEntry>(_lruList.Count);
+        for (var node = _lruList.First; node != null; node = node.Next)
+        {
+            ordered.Add(node.Value);
+        }
+
+        ordered.Sort(static (a, b) => Volatile.Read(ref b.LastAccessTick).CompareTo(Volatile.Read(ref a.LastAccessTick)));
+        _lruList.Clear();
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            ordered[i].LruNode = _lruList.AddLast(ordered[i]);
         }
     }
 
@@ -6135,6 +6185,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         {
             lock (_bundleTableLock)
             {
+                SyncLruOrderFromAccessTicksLocked();
                 long byteCapUsed = ComputeByteCapUsedLocked();
                 Volatile.Write(ref _openByteCapUsedBytes, byteCapUsed);
                 bool exceedsCount = _bundlesByDiskPath.Count > _maxOpenBundles;
@@ -6152,6 +6203,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     var victim = _lruList.Last.Value;
                     _lruList.RemoveLast();
                     _bundlesByDiskPath.Remove(victim.FullDiskPath);
+                    _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                     UnregisterFileNameMappingsLocked(victim);
                     Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
                     victim.Dispose();
@@ -6171,6 +6223,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                     var victim = victimNode.Value;
                     _lruList.Remove(victimNode);
                     _bundlesByDiskPath.Remove(victim.FullDiskPath);
+                    _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                     UnregisterFileNameMappingsLocked(victim);
                     Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
                     victim.Dispose();
@@ -6243,6 +6296,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                         _lruList.Remove(victim.LruNode);
                     }
                     _bundlesByDiskPath.Remove(victim.FullDiskPath);
+                    _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                     UnregisterFileNameMappingsLocked(victim);
                     Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
                     victim.Dispose();
@@ -6280,6 +6334,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 _lruList.Remove(wrapper.LruNode);
             }
             _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
+            _bundlesByDiskPathFast.TryRemove(wrapper.FullDiskPath, out _);
             UnregisterFileNameMappingsLocked(wrapper);
             Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
             wrapper.Dispose();
@@ -6751,6 +6806,9 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
                 _bundlesByDiskPath.Clear();
                 _bundlesByFileName.Clear();
+                _bundlesByDiskPathFast.Clear();
+                _bundlesByFileNameFast.Clear();
+                _fullPathCache.Clear();
                 _lruList.Clear();
                 _failedDiskPaths.Clear();
                 _diskPathCache.Clear();
