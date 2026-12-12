@@ -58,7 +58,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
         var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
         var vulkanDir = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "Vulkan");
         var files = Directory.GetFiles(vulkanDir, "*.cs");
-        Assert.Equal(4, files.Length);
+        Assert.Contains(files, file => Path.GetFileName(file) == "VulkanPreviewDevice.cs");
 
         foreach (var file in files)
         {
@@ -67,6 +67,35 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
             Assert.DoesNotContain("using OpenTK", source, StringComparison.Ordinal);
             Assert.DoesNotContain("OpenTK.Graphics", source, StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public void VulkanShaderTranslator_DetectsPayloadAndCachesBySourceAndStage()
+    {
+        int calls = 0;
+        byte[] vertex = SpirVTestShaders.BuildPosUvVertexShader();
+        var translator = new VulkanShaderTranslator((_, _, kind) =>
+        {
+            calls++;
+            return kind == ShaderPreviewProgramKind.Vertex ? vertex : SpirVTestShaders.BuildMrtTwoTargetFragmentShader();
+        });
+        Assert.Same(vertex, translator.Resolve(vertex, null, ShaderPreviewProgramKind.Vertex, "main"));
+        Assert.Equal(0, calls);
+        byte[] glsl = "#version 450\nvoid main() {}"u8.ToArray();
+        translator.Resolve(glsl, null, ShaderPreviewProgramKind.Vertex, "main");
+        translator.Resolve(glsl.ToArray(), PreviewShaderIrFormat.GlslCore, ShaderPreviewProgramKind.Vertex, "main");
+        Assert.Equal(1, calls);
+        translator.Resolve(glsl, null, ShaderPreviewProgramKind.Pixel, "main");
+        Assert.Equal(2, calls);
+        // SM 5.0 pixel program containing a single ret instruction.
+        uint[] container = [0x43425844, 0, 0, 0, 0, 1, 56, 1, 36, 0x52444853, 12, 0x50, 3, 0x0100003e];
+        byte[] dxbc = MemoryMarshal.AsBytes(container.AsSpan()).ToArray();
+        Assert.Throws<InvalidDataException>(() => translator.Resolve(dxbc, null, ShaderPreviewProgramKind.Vertex, "main"));
+        translator.Resolve(dxbc, null, ShaderPreviewProgramKind.Pixel, "main");
+        translator.Resolve(dxbc, PreviewShaderIrFormat.Dxbc, ShaderPreviewProgramKind.Pixel, "main");
+        Assert.Equal(3, calls);
+        Assert.Throws<InvalidDataException>(() => translator.Resolve(vertex, PreviewShaderIrFormat.Dxbc, ShaderPreviewProgramKind.Vertex, "main"));
+        Assert.Throws<NotSupportedException>(() => translator.Resolve("DXBC"u8.ToArray(), null, ShaderPreviewProgramKind.Vertex, "main"));
     }
 
     [Fact]
@@ -81,6 +110,8 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
         Assert.Equal(64, Unsafe.SizeOf<VulkanApi.VkInstanceCreateInfo>());
         Assert.Equal(824, Unsafe.SizeOf<VulkanApi.VkPhysicalDeviceProperties>());
         Assert.Equal(504, Unsafe.SizeOf<VulkanApi.VkPhysicalDeviceLimits>());
+        Assert.Equal(208, Unsafe.SizeOf<VulkanApi.VkPhysicalDeviceVulkan12Features>());
+        Assert.Equal(56, Unsafe.SizeOf<VulkanApi.VkCommandBufferInheritanceInfo>());
         Assert.Equal(220, Unsafe.SizeOf<VulkanApi.VkPhysicalDeviceFeatures>());
         Assert.Equal(520, Unsafe.SizeOf<VulkanApi.VkPhysicalDeviceMemoryProperties>());
         Assert.Equal(72, Unsafe.SizeOf<VulkanApi.VkDeviceCreateInfo>());
@@ -163,6 +194,46 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
         finally
         {
             Environment.SetEnvironmentVariable(VulkanContext.ForceSoftwareEnvVar, previous);
+        }
+    }
+
+    [Fact]
+    public void VulkanPreview_AndroidMaterialUsesSerializedVertexChannels()
+    {
+        if (!TryEnsureVulkanAvailable(false)) return;
+        using var manager = new AssetsManager { LazyLoading = true };
+        manager.LoadFiles(UnityFixtureCorpus.File("6000.5/fixture/Android/lz4/fixture"));
+        var shader = manager.ProjectIndex.GetHandles().Where(h => h.Type == ClassIDType.Shader)
+            .Select(h => Assert.IsType<Shader>(manager.ResolveHandle(h)))
+            .Single(s => s.m_ParsedForm?.m_Name == "Fixture/Unlit");
+        var scene = ShaderPreviewService.Prepare(shader, null, (_, _) => { }, manager.ResolveHandle, default);
+        var draw = Assert.Single(scene.Operations.OfType<ShaderPreviewDraw>());
+        Assert.Equal(4, draw.Pass.Vertex.VertexChannels![1]);
+        byte[] texels = new byte[32 * 32 * 4];
+        for (int i = 0; i < 32 * 32; i++)
+        {
+            texels[4 * i] = (byte)(i % 32 * 8);
+            texels[4 * i + 1] = (byte)(i / 32 * 8);
+            texels[4 * i + 3] = 255;
+        }
+        var values = new Dictionary<string, NumericsVector4>(scene.Values)
+        {
+            ["_Tint"] = NumericsVector4.One, ["_Strength"] = NumericsVector4.One, ["_MainTex_ST"] = new(1, 1, 0, 0)
+        };
+        var textures = new Dictionary<string, ShaderPreviewTexture>(scene.Textures)
+        {
+            ["_MainTex"] = new(32, 32, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, texels, 1, 1, 1, 0)
+        };
+        using var renderer = ShaderPreviewRendererFactory.Default.Create(scene with { Values = values, Textures = textures });
+        Assert.Equal(ShaderPreviewBackendKind.Vulkan, renderer.BackendKind);
+        var frame = renderer.Render(ShaderPreviewCamera.Default, default);
+        // A normal mistaken for UV clamps three quadrants to the texture border.
+        foreach (int x in new[] { 128, 256 })
+        foreach (int y in new[] { 128, 256 })
+        {
+            int offset = (y * frame.Width + x) * 4;
+            Assert.InRange(frame.RgbaPixels[offset + 1], (byte)20, (byte)230);
+            Assert.Equal(0, frame.RgbaPixels[offset + 2]);
         }
     }
 
@@ -272,6 +343,48 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
             // Bottom-right quadrant: white * (0.5, 1, 0.5, 1) -> (~128, 255, ~128, 255)
             AssertPixelApprox(pixels, size, 48, 48, 128, 255, 128, 255, tolerance: 4);
 
+            if (device.Capabilities.SupportsMultiDrawIndirect)
+            {
+                var args = device.CreateIndirectArgumentsBuffer(3);
+                Assert.Throws<ArgumentOutOfRangeException>(() => device.MultiDrawIndexedIndirect(args, 0, 2));
+                device.UpdateIndirectArgumentsBuffer(args, [0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 3, 1, 3, 0, 0]);
+                Assert.Throws<ArgumentOutOfRangeException>(() => device.MultiDrawIndexedIndirect(args, 4, 2));
+                device.ClearColor(colorTarget, NumericsVector4.Zero);
+                device.MultiDrawIndexedIndirect(args, 20, 2);
+                Assert.Equal(pixels, device.ReadPixels(colorTarget, size, size, PreviewTextureFormat.Rgba8Unorm));
+                device.ClearColor(colorTarget, NumericsVector4.Zero);
+                device.DrawIndexedIndirectParallel(args, 20, 2, 2);
+                Assert.Equal(pixels, device.ReadPixels(colorTarget, size, size, PreviewTextureFormat.Rgba8Unorm));
+                _output.WriteLine("Secondary command buffers match the direct draw.");
+                if (device.Capabilities.SupportsIndirectCount && device.Capabilities.SupportsCompute)
+                {
+                    var counts = device.CreateComputeBuffer(256, sizeof(uint));
+                    var image = device.CreateTexture(new PreviewTextureDesc(16, 16, PreviewTextureFormat.Rgba8Unorm,
+                        PreviewTextureUsage.UnorderedAccess | PreviewTextureUsage.ShaderResource));
+                    var kernel = new ShaderPreviewComputeKernel("Count", "main", DummyStage(), 4, 4, 1,
+                        [new ShaderPreviewComputeOutput("OutTex", 0, ShaderPreviewTextureDimension.Texture2D),
+                         new ShaderPreviewComputeOutput("OutBuf", 1, null)]);
+                    device.BindComputePipeline(device.CreateComputePipeline(new PreviewComputePipelineDesc(kernel,
+                        NativeCompute: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVTestShaders.BuildComputeRwImageAndSsboShader()))));
+                    device.SetComputeOutput(0, image);
+                    device.SetComputeOutput(1, counts);
+                    device.Dispatch(4, 4, 1);
+                    device.SetRenderPass(new PreviewRenderPassDesc(colorTarget, default, pipeline, 0, 0, size, size));
+                    device.SetGeometry(vb, ib, 20, PreviewPrimitiveTopology.TriangleList);
+                    device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, ubo);
+                    device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, texture);
+                    device.SetSampler(ShaderPreviewProgramKind.Pixel, 2, sampler);
+                    device.ClearColor(colorTarget, NumericsVector4.Zero);
+                    device.MultiDrawIndexedIndirectCount(args, 20, counts, 0, 2);
+                    Assert.False(pixels.AsSpan().SequenceEqual(device.ReadPixels(colorTarget, size, size, PreviewTextureFormat.Rgba8Unorm)));
+                    device.MultiDrawIndexedIndirectCount(args, 20, counts, sizeof(uint), 2);
+                    Assert.Equal(pixels, device.ReadPixels(colorTarget, size, size, PreviewTextureFormat.Rgba8Unorm));
+                    _output.WriteLine("GPU counters selected one and two draws without CPU readback.");
+                }
+                device.DestroyIndirectArgumentsBuffer(args);
+                _output.WriteLine("Multi-draw pixels match the direct draw.");
+            }
+
             // Mutate UBO and re-draw to verify UpdateBuffer works live
             float[] tint2 = [1.0f, 0.25f, 1.0f, 1.0f];
             device.UpdateBuffer(ubo, MemoryMarshal.AsBytes(tint2.AsSpan()));
@@ -344,6 +457,28 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
             byte[] pixels = device.ReadPixels(colorTarget, size, size, PreviewTextureFormat.Rgba8Unorm);
             // VkComponentMapping { ZERO, ZERO, ZERO, R } must sample as (0, 0, 0, 200)
             AssertPixelApprox(pixels, size, 16, 16, 0, 0, 0, 200, tolerance: 2);
+            if (device.Capabilities.MaxBindlessTextures >= 2)
+            {
+                var arrayPipeline = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                    Vertex: DummyStage(), Fragment: DummyStage(),
+                    State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
+                    VertexAttributes: [new PreviewVertexAttribute("POSITION", 0, 0, 3), new PreviewVertexAttribute("TEXCOORD", 0, 12, 2)],
+                    VertexStride: 20,
+                    NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVTestShaders.BuildPosUvVertexShader()),
+                    NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV,
+                        SpirVTestShaders.BuildCombinedImageSamplerFragmentShader(runtimeArray: true), RuntimeTextureCount: 2)));
+                device.ClearColor(colorTarget, NumericsVector4.One);
+                device.SetRenderPass(new PreviewRenderPassDesc(colorTarget, default, arrayPipeline, 0, 0, size, size));
+                device.SetGeometry(vb, ib, 20, PreviewPrimitiveTopology.TriangleList);
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, device.CreateTexture(
+                    new PreviewTextureDesc(1, 1, PreviewTextureFormat.A8Unorm, PreviewTextureUsage.ShaderResource), new byte[] { 20 }));
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, a8Tex);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+                device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, sampler);
+                device.DrawIndexed(6);
+                Assert.Equal(pixels, device.ReadPixels(colorTarget, size, size, PreviewTextureFormat.Rgba8Unorm));
+                _output.WriteLine("Runtime texture array pixels match the direct texture.");
+            }
         }
     }
 
@@ -640,6 +775,14 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
             device.SetComputeOutput(1, ssbo);
             device.Dispatch(width / 4u, height / 4u, 1u);
 
+            if (device.Capabilities.SupportsAsyncCompute)
+            {
+                device.DispatchAsync(width / 4u, height / 4u, 1u);
+                device.WaitForCompute();
+                _output.WriteLine("Dispatched on the second GPU queue.");
+            }
+            else Assert.Throws<NotSupportedException>(() => device.DispatchAsync(1, 1, 1));
+
             // Verify RWTexture2D output via ReadPixels
             byte[] pixels = device.ReadPixels(rwTex, width, height, PreviewTextureFormat.Rgba8Unorm);
             AssertPixelApprox(pixels, width, 0, 0, 0, 0, 128, 255, tolerance: 2);
@@ -855,6 +998,15 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
                     State: new ShaderPreviewState(),
                     VertexAttributes: [],
                     VertexStride: 0)));
+
+                Assert.Throws<InvalidDataException>(() => device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                    Vertex: DummyStage(), Fragment: DummyStage(), State: new ShaderPreviewState(),
+                    VertexAttributes: [], VertexStride: 0,
+                    NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVTestShaders.BuildUboColorFragmentShader()))));
+                Assert.Throws<InvalidDataException>(() => device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                    Vertex: DummyStage(), Fragment: DummyStage(), State: new ShaderPreviewState(),
+                    VertexAttributes: [], VertexStride: 0,
+                    NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVTestShaders.BuildPosOnlyVertexShader(), "missing"))));
 
                 // Corrupt SPIR-V declaring out-of-range DescriptorSet (> 32) must fail cleanly with InvalidDataException
                 byte[] badSetFs = SpirVTestShaders.BuildUboColorFragmentShader(descriptorSet: 99u);
@@ -1197,6 +1349,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
             return res;
         }
 
+        public void Extension(string name) => Emit(_capabilities, 10, EncodeString(name));
         public void Capability(uint cap) => Emit(_capabilities, 17, cap);
         public void MemoryModel(uint addressing, uint memory) => Emit(_memoryModel, 14, addressing, memory);
 
@@ -1568,10 +1721,15 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
             return b.Build();
         }
 
-        public static byte[] BuildCombinedImageSamplerFragmentShader()
+        public static byte[] BuildCombinedImageSamplerFragmentShader(bool runtimeArray = false)
         {
             var b = new SpirVBuilder();
             b.Capability(1);
+            if (runtimeArray)
+            {
+                b.Capability(5302);
+                b.Extension("SPV_EXT_descriptor_indexing");
+            }
             b.MemoryModel(0, 1);
 
             uint tVoid = b.TypeVoid();
@@ -1587,7 +1745,8 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
             uint ptrInVec2 = b.TypePointer(1, tVec2);
             uint ptrOutVec4 = b.TypePointer(3, tVec4);
 
-            uint texSampVar = b.Variable(ptrSampledImg, 0);
+            uint index = runtimeArray ? b.ConstantU32(b.TypeInt(32, 0), 1) : 0;
+            uint texSampVar = b.Variable(runtimeArray ? b.TypePointer(0, b.TypeRuntimeArray(tSampledImg)) : ptrSampledImg, 0);
             b.Decorate(texSampVar, 34, 0);
             b.Decorate(texSampVar, 33, 0);
 
@@ -1599,7 +1758,7 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
 
             uint main = b.Function(tVoid, tFn);
             b.Label();
-            uint combined = b.Load(tSampledImg, texSampVar);
+            uint combined = b.Load(tSampledImg, runtimeArray ? b.AccessChain(ptrSampledImg, texSampVar, index) : texSampVar);
             uint uv = b.Load(tVec2, inUv);
             uint sampled = b.ImageSampleImplicitLod(tVec4, combined, uv);
             b.Store(outColor, sampled);

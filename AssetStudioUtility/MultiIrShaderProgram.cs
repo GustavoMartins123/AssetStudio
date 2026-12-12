@@ -51,6 +51,7 @@ namespace AssetStudio
         int HardwareTier = 0)
     {
         public string? SourceText { get; init; }
+        public IReadOnlyDictionary<int, int>? VertexChannels { get; init; }
         public uint SpirVVersion { get; init; }
         public uint SpirVBound { get; init; }
         public ShaderPreviewBuffer[] Buffers { get; init; } = [];
@@ -1425,6 +1426,7 @@ namespace AssetStudio
                 return [];
             }
 
+            Dictionary<int, int>? vertexChannels = null;
             ShaderSubProgram subProgram;
             SerializedShaderPreview.EmbeddedBindings embedded = SerializedShaderPreview.EmbeddedBindings.Empty;
             using (reader)
@@ -1438,6 +1440,32 @@ namespace AssetStudio
                     return [];
                 }
 
+                if (decodeVulkanBindings && expectedStage == ShaderStageKind.Vertex)
+                {
+                    // Unity maps ShaderChannel to BindChannel::Attribute0..15 (13..28).
+                    if (candidate.ParameterBlobIndex.HasValue && reader.BaseStream.Position < reader.BaseStream.Length)
+                    {
+                        uint mask = reader.ReadUInt32();
+                        uint count = reader.ReadUInt32();
+                        if (count > 32) throw new InvalidDataException("Invalid Vulkan vertex channel count.");
+                        for (int c = 0; c < count; c++)
+                        {
+                            int source = reader.ReadInt32(), target = reader.ReadInt32();
+                            if ((uint)source >= 32 || (mask & (1u << source)) == 0 || target is < 13 or > 28)
+                                throw new InvalidDataException($"Invalid Vulkan vertex channel {source} -> {target}.");
+                            (vertexChannels ??= new()).Add(target - 13, source);
+                        }
+                    }
+                    else if (candidate.LegacySubProgram?.m_Channels?.m_Channels is { } channels)
+                    {
+                        foreach (var channel in channels)
+                        {
+                            if (channel.target is < 13 or > 28 || channel.source < 0)
+                                throw new InvalidDataException("Invalid serialized Vulkan vertex channel.");
+                            (vertexChannels ??= new()).Add(channel.target - 13, channel.source);
+                        }
+                    }
+                }
                 if (candidate.ParameterBlobIndex is uint paramIdx)
                 {
                     if (TryOpenEntry(table, version, paramIdx, out var paramReader))
@@ -1512,6 +1540,8 @@ namespace AssetStudio
             for (int i = 0; i < extracted.Count; i++)
             {
                 var stage = extracted[i];
+                if (stage.Stage == ShaderStageKind.Vertex && vertexChannels != null)
+                    stage = stage with { VertexChannels = vertexChannels };
                 extracted[i] = AttachReflectionBindings(stage, candidate, passNames, embedded, decodeVulkanBindings);
             }
 

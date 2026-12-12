@@ -22,6 +22,11 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsAnisotropy,
     float MaxAnisotropy,
     bool SupportsTextureCompressionBc,
+    bool DrawIndirectCount,
+    bool AsyncCompute,
+    bool BindlessTextures,
+    bool MultiDrawIndirect,
+    bool DrawIndirectFirstInstance,
     bool SupportsIndependentBlend,
     bool SupportsFragmentStoresAndAtomics,
     bool SupportsMirrorClampToEdge,
@@ -254,6 +259,9 @@ internal sealed unsafe class VulkanContext : IDisposable
             {
                 FullDrawIndexUint32 = supportedFeatures.FullDrawIndexUint32,
                 ImageCubeArray = supportedFeatures.ImageCubeArray,
+                MultiDrawIndirect = supportedFeatures.MultiDrawIndirect,
+                DrawIndirectFirstInstance = supportedFeatures.DrawIndirectFirstInstance,
+                ShaderSampledImageArrayDynamicIndexing = supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
                 IndependentBlend = supportedFeatures.IndependentBlend,
                 GeometryShader = supportedFeatures.GeometryShader,
                 TessellationShader = supportedFeatures.TessellationShader,
@@ -293,17 +301,44 @@ internal sealed unsafe class VulkanContext : IDisposable
                 }
             }
 
-            float queuePriority = 1.0f;
+            uint familyCount = 0;
+            inst.GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, null);
+            var families = new VkQueueFamilyProperties[familyCount];
+            fixed (VkQueueFamilyProperties* props = families)
+                inst.GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, props);
+            bool asyncCompute = supportsComputeQueue && families[queueFamilyIndex].QueueCount >= 2;
+            float* priorities = stackalloc float[2] { 1f, 1f };
             var queueInfo = new VkDeviceQueueCreateInfo
             {
                 SType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                 QueueFamilyIndex = queueFamilyIndex,
-                QueueCount = 1,
-                PQueuePriorities = &queuePriority
+                QueueCount = asyncCompute ? 2u : 1u,
+                PQueuePriorities = priorities
             };
+
+            var indexing = new VkPhysicalDeviceVulkan12Features { SType = 51 };
+            bool bindless = false;
+            bool counted = false;
+            if (targetApiVersion >= VK_API_VERSION_1_2 && selectedProps.ApiVersion >= VK_API_VERSION_1_2)
+            {
+                if (inst.GetPhysicalDeviceFeatures2 == null)
+                    throw new InvalidOperationException("Vulkan 1.2 did not expose vkGetPhysicalDeviceFeatures2.");
+                var query = new VkPhysicalDeviceFeatures2 { SType = 1000059000, PNext = &indexing };
+                inst.GetPhysicalDeviceFeatures2(physicalDevice, &query);
+                counted = indexing.DrawIndirectCount != 0 && enabledFeatures.MultiDrawIndirect != 0;
+                bindless = enabledFeatures.ShaderSampledImageArrayDynamicIndexing != 0 &&
+                    indexing.SampledImageNonUniform != 0 && indexing.RuntimeDescriptorArray != 0;
+                indexing = new VkPhysicalDeviceVulkan12Features
+                {
+                    SType = 51, DrawIndirectCount = counted ? 1u : 0u,
+                    SampledImageNonUniform = bindless ? 1u : 0u, RuntimeDescriptorArray = bindless ? 1u : 0u,
+                    SamplerMirrorClampToEdge = indexing.SamplerMirrorClampToEdge
+                };
+            }
 
             var deviceInfo = new VkDeviceCreateInfo
             {
+                PNext = bindless || counted ? &indexing : null,
                 SType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                 QueueCreateInfoCount = 1,
                 PQueueCreateInfos = &queueInfo,
@@ -351,7 +386,8 @@ internal sealed unsafe class VulkanContext : IDisposable
             VkPhysicalDeviceMemoryProperties memProps = default;
             inst.GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
 
-            var caps = BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue, supportsMirrorClamp);
+            var caps = BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
+                supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute);
 
             var ctx = new VulkanContext(
                 instance,
@@ -536,7 +572,8 @@ internal sealed unsafe class VulkanContext : IDisposable
         VkPhysicalDeviceProperties props,
         VkPhysicalDeviceFeatures enabledFeatures,
         bool supportsComputeQueue,
-        bool supportsMirrorClamp)
+        bool supportsMirrorClamp,
+        bool bindless, bool counted, bool asyncCompute)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
@@ -571,6 +608,11 @@ internal sealed unsafe class VulkanContext : IDisposable
             SupportsAnisotropy: enabledFeatures.SamplerAnisotropy != 0,
             MaxAnisotropy: Math.Max(1f, props.Limits.MaxSamplerAnisotropy),
             SupportsTextureCompressionBc: enabledFeatures.TextureCompressionBC != 0,
+            DrawIndirectCount: counted,
+            AsyncCompute: asyncCompute,
+            BindlessTextures: bindless,
+            MultiDrawIndirect: enabledFeatures.MultiDrawIndirect != 0,
+            DrawIndirectFirstInstance: enabledFeatures.DrawIndirectFirstInstance != 0,
             SupportsIndependentBlend: enabledFeatures.IndependentBlend != 0,
             SupportsFragmentStoresAndAtomics: enabledFeatures.FragmentStoresAndAtomics != 0,
             SupportsMirrorClampToEdge: supportsMirrorClamp,

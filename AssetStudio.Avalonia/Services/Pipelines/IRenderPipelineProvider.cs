@@ -361,7 +361,7 @@ internal static class RenderPipelineDetector
         ShaderPreviewSubShader? subShader = null;
         foreach (var sub in reader.SubShaders)
         {
-            if (sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11))
+            if (sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasGraphicsProgram))
             {
                 subShader = sub;
                 break;
@@ -454,7 +454,7 @@ internal static class RenderPipelineDetector
         for (int i = 0; i < passes.Count; i++)
         {
             var pass = passes[i];
-            if (pass.Type == PassType.Normal && pass.HasDirect3D11 && !AuxiliaryProbeLightModes.Contains(pass.LightMode))
+            if (pass.Type == PassType.Normal && pass.HasGraphicsProgram && !AuxiliaryProbeLightModes.Contains(pass.LightMode))
             {
                 yield return pass;
             }
@@ -463,7 +463,7 @@ internal static class RenderPipelineDetector
         for (int i = 0; i < passes.Count; i++)
         {
             var pass = passes[i];
-            if (pass.Type == PassType.Normal && pass.HasDirect3D11 && AuxiliaryProbeLightModes.Contains(pass.LightMode))
+            if (pass.Type == PassType.Normal && pass.HasGraphicsProgram && AuxiliaryProbeLightModes.Contains(pass.LightMode))
             {
                 yield return pass;
             }

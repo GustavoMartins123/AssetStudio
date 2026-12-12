@@ -341,7 +341,7 @@ internal static partial class ShaderPreviewService
 
     private static bool IsShadowCasterPass(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass)
     {
-        if (pass.Type != PassType.Normal || !pass.HasDirect3D11)
+        if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
         {
             return false;
         }
@@ -699,7 +699,7 @@ internal static partial class ShaderPreviewService
             cancellationToken.ThrowIfCancellationRequested();
             var (owner, ownerSub, definition) = passes[i];
             if (definition.Type != PassType.Normal
-                || !definition.HasDirect3D11
+                || !definition.HasGraphicsProgram
                 || !IsMode(definition, "ShadowCaster")
                 || IsShaderPassDisabled(material, definition.Name)
                 || IsShaderPassDisabled(material, definition.LightMode))
@@ -809,7 +809,7 @@ internal static partial class ShaderPreviewService
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (owner, ownerSub, definition) = passes[i];
-            if (definition.Type != PassType.Normal || !definition.HasDirect3D11 || !IsMode(definition, "ForwardAdd"))
+            if (definition.Type != PassType.Normal || !definition.HasGraphicsProgram || !IsMode(definition, "ForwardAdd"))
             {
                 continue;
             }

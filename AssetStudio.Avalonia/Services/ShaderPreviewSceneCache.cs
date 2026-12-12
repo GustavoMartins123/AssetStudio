@@ -442,15 +442,24 @@ internal sealed class ShaderPreviewSceneCache
         return false;
     }
 
+    internal static ShaderPreviewReader ReadForPreview(Shader shader)
+    {
+        if (shader.platforms != null && Array.IndexOf(shader.platforms, ShaderCompilerPlatform.Vulkan) >= 0 &&
+            (Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11) < 0 ||
+             ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.Vulkan))
+            return ShaderPreviewReader.ReadVulkan(shader);
+        return ShaderPreviewReader.Read(shader);
+    }
+
     internal ShaderPreviewReader GetOrAddReader(Shader shader)
     {
         ArgumentNullException.ThrowIfNull(shader);
         if (!TryCreateReaderKey(shader, out var key))
         {
-            return ShaderPreviewReader.Read(shader);
+            return ReadForPreview(shader);
         }
 
-        return GetOrAddReader(key, () => ShaderPreviewReader.Read(shader));
+        return GetOrAddReader(key, () => ReadForPreview(shader));
     }
 
     internal ShaderPreviewReader GetOrAddReader(ReaderCacheKey key, Func<ShaderPreviewReader> factory)

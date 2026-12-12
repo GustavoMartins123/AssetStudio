@@ -35,6 +35,14 @@ namespace AssetStudio
             or [>= 2017 and <= 2023, ..]
             or [>= 6000 and <= 7999, ..];
 
+        public static ShaderPreviewReader ReadVulkan(Shader shader)
+        {
+            ArgumentNullException.ThrowIfNull(shader);
+            if (!SupportsSerializedVersion(shader.version))
+                throw new NotSupportedException("Vulkan preview requires a serialized Unity shader.");
+            return new SerializedShaderPreview(shader, vulkan: true);
+        }
+
         public static ShaderPreviewReader Read(Shader shader)
         {
             ArgumentNullException.ThrowIfNull(shader);

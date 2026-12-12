@@ -3755,7 +3755,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                             throw new ShaderAssetNotFoundException();
                         }
                         Interlocked.Increment(ref _totalShaderDiskDecodeCount);
-                        return ShaderPreviewReader.Read(loadedShader);
+                        return ShaderPreviewSceneCache.ReadForPreview(loadedShader);
                     });
                 }
                 catch (ShaderAssetNotFoundException)

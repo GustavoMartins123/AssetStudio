@@ -40,7 +40,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         });
 
     private static bool HasExecutablePass(ShaderPreviewSubShader sub) =>
-        sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11);
+        sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasGraphicsProgram);
 
     internal static ShaderPreviewPassDefinition SelectColorPass(string shaderName,
         IReadOnlyList<ShaderPreviewPassDefinition> passes, IReadOnlyDictionary<string, NumericsVector4> values, int renderQueue,
@@ -89,10 +89,10 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         passes.FirstOrDefault(pass => IsMode(pass, "ShadowCaster"));
 
     private static bool IsMode(ShaderPreviewPassDefinition pass, string mode) =>
-        pass.Type == PassType.Normal && pass.HasDirect3D11 && pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
+        pass.Type == PassType.Normal && pass.HasGraphicsProgram && pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsDefaultUnlit(ShaderPreviewPassDefinition pass) =>
-        pass.Type == PassType.Normal && pass.HasDirect3D11 &&
+        pass.Type == PassType.Normal && pass.HasGraphicsProgram &&
         (!pass.HasLightModeTag || pass.LightMode.Equals("SRPDefaultUnlit", StringComparison.OrdinalIgnoreCase));
 
     public bool IsColorPass(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass,

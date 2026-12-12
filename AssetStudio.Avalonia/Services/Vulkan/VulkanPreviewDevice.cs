@@ -23,11 +23,26 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private const uint SpirVHeaderMagic = 0x07230203u;
     private const int DummyBufferBytes = 65536;
 
+    private readonly VulkanShaderTranslator _translator = new();
     private readonly VulkanContext _context;
     private readonly DeviceDispatch _dev;
+    internal string AdapterName => _caps.DeviceName;
+    private readonly List<VulkanCommandLane> _recorders = new();
+    private VulkanCommandLane? _computeLane;
+    private List<(ulong Pool, ulong Set)>? _pendingComputeSets;
+    private ulong _readbackBuffer, _readbackMemory;
+    private int _readbackCapacity;
+    private readonly VkPhysicalDeviceLimits _limits;
     private readonly VulkanContextCapabilities _caps;
 
     private int _nextHandleId = 1;
+    private const int IndirectStride = 5 * sizeof(uint);
+    private readonly Dictionary<int, IndirectBuffer> _indirectBuffers = new();
+    private sealed record IndirectBuffer(ulong Buffer, ulong Memory, int Capacity)
+    {
+        public int Written;
+    }
+
     private readonly Dictionary<int, VkBufferResource> _buffers = new();
     private readonly Dictionary<int, VkComputeBufferResource> _computeBuffers = new();
     private readonly Dictionary<int, VkAppendBufferResource> _appendBuffers = new();
@@ -82,6 +97,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
         VkPhysicalDeviceProperties physProps = default;
         _context.InstanceApi.GetPhysicalDeviceProperties(_context.PhysicalDevice, &physProps);
+        _limits = physProps.Limits;
         int uboAlignment = (int)Math.Clamp(physProps.Limits.MinUniformBufferOffsetAlignment, 16UL, 4096UL);
 
         BackendName = $"Vulkan {_caps.ApiMajor}.{_caps.ApiMinor}";
@@ -104,7 +120,15 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             SupportsMapNoOverwriteCb: true,
             SupportsInstancedDrawing: true,
             SupportsIndex16: true,
-            SupportsIndexBufferOffset: true);
+            SupportsIndexBufferOffset: true,
+            SupportsAsyncCompute: _caps.AsyncCompute,
+            SupportsParallelRecording: true,
+            SupportsIndirectCount: _caps.DrawIndirectCount && physProps.Limits.MaxDrawIndirectCount > 1,
+            MaxMultiDrawIndirectCount: _caps.MultiDrawIndirect ? physProps.Limits.MaxDrawIndirectCount : 0,
+            MaxBindlessTextures: _caps.BindlessTextures ? (int)Math.Min(1024u,
+                Math.Min(physProps.Limits.MaxPerStageResources,
+                Math.Min(Math.Min(physProps.Limits.MaxPerStageDescriptorSampledImages, physProps.Limits.MaxDescriptorSetSampledImages),
+                         Math.Min(physProps.Limits.MaxPerStageDescriptorSamplers, physProps.Limits.MaxDescriptorSetSamplers)))) : 0);
 
         try
         {
@@ -228,6 +252,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
     {
+        WaitForCompute();
         var res = GetBuffer(buffer);
         if (data.Length <= 0)
         {
@@ -299,7 +324,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         int byteSize = checked(elementCount * elementStride);
         _context.CreateBuffer(
             (ulong)byteSize,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             out ulong buffer,
             out ulong memory);
@@ -345,6 +370,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     internal byte[] ReadComputeBuffer(GpuComputeBufferHandle handle)
     {
+        WaitForCompute();
         var res = GetComputeBuffer(handle);
         var bytes = new byte[res.ByteSize];
         _context.ReadHostMemory(res.Memory, bytes);
@@ -1015,7 +1041,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
             var vertexStage = stages[0];
             var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
-            var vertexInputs = BuildVertexAttributeDescriptions(vertexStage.Reflection.VertexInputs, resolvedAttrs, desc.VertexStride, desc.VertexLayout);
+            var vertexInputs = BuildVertexAttributeDescriptions(vertexStage.Reflection.VertexInputs, resolvedAttrs, desc.VertexStride,
+                desc.VertexLayout, desc.Vertex.VertexChannels);
             var vertexBindings = BuildVertexBindingDescriptions(vertexInputs, desc.VertexStride, desc.VertexLayout);
             int patchControlPoints = stages.Select(s => s.Reflection.OutputVertices).FirstOrDefault(v => v > 0);
             if (patchControlPoints <= 0) patchControlPoints = 3;
@@ -1120,42 +1147,27 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         ShaderPreviewStage? legacyStage,
         bool required)
     {
-        byte[]? bytecode = null;
-        string requestedEntry = "main";
-
-        if (nativeStage != null)
-        {
-            if (nativeStage.IrFormat != PreviewShaderIrFormat.SpirV)
-            {
-                throw new NotSupportedException(
-                    $"VulkanPreviewDevice requires native SPIR-V bytecode (received {nativeStage.IrFormat} for {programKind}).");
-            }
-            bytecode = nativeStage.Bytecode;
-            if (!string.IsNullOrWhiteSpace(nativeStage.EntryPoint))
-            {
-                requestedEntry = nativeStage.EntryPoint;
-            }
-        }
-        else if (legacyStage?.Bytecode is { Length: >= 20 } raw &&
-                 BinaryPrimitives.ReadUInt32LittleEndian(raw) == SpirVHeaderMagic)
-        {
-            bytecode = raw;
-        }
+        byte[]? bytecode = nativeStage is null ? legacyStage?.Bytecode : nativeStage.Bytecode;
+        string requestedEntry = nativeStage is null ? legacyStage?.EntryPoint ?? "main" : nativeStage.EntryPoint;
 
         if (bytecode == null || bytecode.Length == 0)
         {
             if (required)
             {
                 throw new NotSupportedException(
-                    $"VulkanPreviewDevice requires native SPIR-V shader bytecode (magic 0x07230203) for {programKind} stage.");
+                    $"Missing Vulkan shader payload for {programKind}.");
             }
             return null;
         }
 
-        SpirVReflection reflection = ReflectSpirV(bytecode, programKind);
+        ArgumentException.ThrowIfNullOrWhiteSpace(requestedEntry);
+        byte[] source = bytecode;
+        bytecode = _translator.Resolve(source, nativeStage?.IrFormat, programKind, requestedEntry);
+        SpirVReflection reflection = ReflectSpirV(bytecode, programKind, nativeStage?.RuntimeTextureCount ?? 0);
         string entryPoint = ResolveEntryPoint(reflection, programKind, requestedEntry);
         ulong module = _context.CreateShaderModule(bytecode);
-        return new CompiledSpirVStage(programKind, vkStageBit, module, entryPoint, reflection, legacyStage);
+        return new CompiledSpirVStage(programKind, vkStageBit, module, entryPoint, reflection, legacyStage,
+            !ReferenceEquals(source, bytecode), source.AsSpan().StartsWith("DXBC"u8));
     }
 
     private static string ResolveEntryPoint(SpirVReflection reflection, ShaderPreviewProgramKind kind, string requested)
@@ -1168,7 +1180,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             ShaderPreviewProgramKind.Geometry => 3u,
             ShaderPreviewProgramKind.Pixel => 4u,
             ShaderPreviewProgramKind.Compute => 5u,
-            _ => 0u
+            _ => throw new NotSupportedException($"Unsupported SPIR-V stage {kind}.")
         };
 
         foreach (var ep in reflection.EntryPoints)
@@ -1178,14 +1190,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 return ep.Name;
             }
         }
-        foreach (var ep in reflection.EntryPoints)
-        {
-            if (ep.ExecutionModel == expectedModel)
-            {
-                return ep.Name;
-            }
-        }
-        return reflection.EntryPoints.Count > 0 ? reflection.EntryPoints[0].Name : requested;
+        throw new InvalidDataException($"SPIR-V entry point '{requested}' for {kind} was not found.");
     }
 
     // -------------------------------------------------------------------------
@@ -1462,6 +1467,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void ClearComputeOutput(GpuComputeBufferHandle buffer)
     {
+        WaitForCompute();
         var res = GetComputeBuffer(buffer);
         _context.WriteHostMemory(res.Memory, new byte[res.ByteSize]);
     }
@@ -1584,6 +1590,73 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     // Drawing & Compute Dispatch
     // -------------------------------------------------------------------------
 
+    public GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(drawCount);
+        _context.CreateBuffer(checked((uint)(drawCount * IndirectStride)), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, out ulong buffer, out ulong memory);
+        int id = _nextHandleId++;
+        _indirectBuffers.Add(id, new IndirectBuffer(buffer, memory, drawCount));
+        return new GpuIndirectBufferHandle(id);
+    }
+
+    public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data)
+    {
+        var args = _indirectBuffers[argsBuffer.Id];
+        if (data.IsEmpty || data.Length % 5 != 0 || data.Length / 5 > args.Capacity)
+            throw new ArgumentException("Expected complete VkDrawIndexedIndirectCommand records within buffer capacity.", nameof(data));
+        if (!_caps.DrawIndirectFirstInstance)
+            for (int i = 4; i < data.Length; i += 5)
+                if (data[i] != 0) throw new NotSupportedException("drawIndirectFirstInstance is unavailable.");
+        args.Written = 0;
+        _context.WriteHostMemory(args.Memory, MemoryMarshal.AsBytes(data));
+        args.Written = data.Length / 5;
+    }
+
+    public void DestroyIndirectArgumentsBuffer(GpuIndirectBufferHandle handle)
+    {
+        if (!_indirectBuffers.Remove(handle.Id, out var args)) return;
+        _dev.DestroyBuffer(_context.Device, args.Buffer, null);
+        _dev.FreeMemory(_context.Device, args.Memory, null);
+    }
+
+    public void DrawIndexedInstancedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset) =>
+        MultiDrawIndexedIndirect(argsBuffer, byteOffset, 1);
+
+    public void MultiDrawIndexedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount) =>
+        DrawIndirectRange(argsBuffer, byteOffset, drawCount);
+
+    public void MultiDrawIndexedIndirectCount(GpuIndirectBufferHandle argsBuffer, int byteOffset,
+        GpuComputeBufferHandle counter, int counterOffset, int maxDrawCount)
+    {
+        if (!Capabilities.SupportsIndirectCount) throw new NotSupportedException("drawIndirectCount is unavailable.");
+        var counts = GetComputeBuffer(counter);
+        if (counterOffset < 0 || (counterOffset & 3) != 0 || counterOffset > counts.ByteSize - sizeof(uint))
+            throw new ArgumentOutOfRangeException(nameof(counterOffset));
+        DrawIndirectRange(argsBuffer, byteOffset, maxDrawCount, counts.Buffer, (ulong)counterOffset);
+    }
+
+    public void DrawIndexedIndirectParallel(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount, int workers)
+    {
+        if (workers < 2 || workers > 32 || workers > drawCount) throw new ArgumentOutOfRangeException(nameof(workers));
+        DrawIndirectRange(argsBuffer, byteOffset, drawCount, workers: workers);
+    }
+
+    private void DrawIndirectRange(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount,
+        ulong counter = 0, ulong counterOffset = 0, int workers = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(drawCount);
+        if (workers == 0 && drawCount > 1 && drawCount > Capabilities.MaxMultiDrawIndirectCount)
+            throw new NotSupportedException($"Requested {drawCount} draws exceed the enabled multiDrawIndirect limit.");
+        var args = _indirectBuffers[argsBuffer.Id];
+        if (byteOffset < 0 || byteOffset % IndirectStride != 0 || byteOffset / IndirectStride > args.Written - drawCount)
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), "Draw range must cover initialized, complete indirect commands.");
+        if (_activeGraphicsPipeline is null || _boundVertexStreamCount == 0 || _boundIndexBuffer is null)
+            throw new InvalidOperationException("Indexed indirect drawing requires a pipeline, vertex and index buffers.");
+        ExecuteGraphicsDraw(_activeGraphicsPipeline, true, drawCount, 0, true, null,
+            indirectBuffer: args.Buffer, indirectOffset: (ulong)byteOffset, counter: counter, counterOffset: counterOffset, workers: workers);
+    }
+
     public void DrawIndexed(int indexCount, int startIndex = 0)
     {
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawIndexed.");
@@ -1641,7 +1714,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         PreviewPrimitiveTopology? topologyOverride,
         int instanceCount = 1,
         int baseVertex = 0,
-        int startInstance = 0)
+        int startInstance = 0,
+        ulong indirectBuffer = 0,
+        ulong indirectOffset = 0,
+        ulong counter = 0,
+        ulong counterOffset = 0,
+        int workers = 0)
     {
         if (count <= 0)
         {
@@ -1718,12 +1796,15 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 sampledTexturesToTransition,
                 storageTexturesToTransition);
 
+            // DXBC produces Direct3D clip coordinates. Vulkan 1.1 negative height
+            // preserves the viewport rectangle while applying the D3D Y convention.
+            bool d3dViewport = pipeline.Stages[0].FromDxbc;
             var viewport = new VkViewport
             {
                 X = _activeRenderPass.ViewportX,
-                Y = _activeRenderPass.ViewportY,
+                Y = _activeRenderPass.ViewportY + (d3dViewport ? _activeRenderPass.ViewportHeight : 0),
                 Width = _activeRenderPass.ViewportWidth,
-                Height = _activeRenderPass.ViewportHeight,
+                Height = d3dViewport ? -_activeRenderPass.ViewportHeight : _activeRenderPass.ViewportHeight,
                 MinDepth = 0f,
                 MaxDepth = 1f
             };
@@ -1768,7 +1849,55 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 depthTarget.CurrentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             }
 
-            _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+            _dev.CmdBeginRenderPass(cmd, &beginInfo, workers == 0 ? VK_SUBPASS_CONTENTS_INLINE : 1u);
+            if (workers == 0)
+            {
+                RecordDraw(cmd, pipeline, vkPipeline, viewport, scissor, descriptorSets, useVertexBuffer, indexed,
+                    count, instanceCount, startIndex, baseVertex, startInstance, indirectBuffer, indirectOffset, counter, counterOffset, false);
+            }
+            else
+            {
+                RecordParallel(cmd, workers, pipeline, vkPipeline, viewport, scissor, descriptorSets,
+                    renderPass, framebuffer, count, indirectBuffer, indirectOffset);
+            }
+            _dev.CmdEndRenderPass(cmd);
+            _context.EndAndSubmitOneShot();
+        }
+        finally
+        {
+            foreach (var (pool, set) in allocatedSets)
+                _context.FreeDescriptorSet(pool, set);
+            _dev.DestroyFramebuffer(_context.Device, framebuffer, null);
+        }
+    }
+
+    private void RecordParallel(nint primary, int workers, VkGraphicsPipelineResource pipeline, ulong vkPipeline,
+        VkViewport viewport, VkRect2D scissor, ulong[] descriptorSets, ulong renderPass, ulong framebuffer,
+        int count, ulong indirectBuffer, ulong indirectOffset)
+    {
+        while (_recorders.Count < workers)
+            _recorders.Add(new VulkanCommandLane(_context, secondary: true));
+        // Each pool has one writer. Replay in slice order even when workers finish out of order.
+        System.Threading.Tasks.Parallel.For(0, workers, i =>
+        {
+            int first = (int)((long)count * i / workers);
+            int end = (int)((long)count * (i + 1) / workers);
+            var lane = _recorders[i];
+            lane.Begin(renderPass, framebuffer);
+            RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, true, true,
+                end - first, 1, 0, 0, 0, indirectBuffer, indirectOffset + (ulong)first * IndirectStride, 0, 0, true);
+            lane.End();
+        });
+        nint* commands = stackalloc nint[workers];
+        for (int i = 0; i < workers; i++) commands[i] = _recorders[i].Command;
+        _dev.CmdExecuteCommands(primary, (uint)workers, commands);
+    }
+
+    private void RecordDraw(nint cmd, VkGraphicsPipelineResource pipeline, ulong vkPipeline, VkViewport viewport,
+        VkRect2D scissor, ulong[] descriptorSets, bool useVertexBuffer, bool indexed, int count, int instanceCount,
+        int startIndex, int baseVertex, int startInstance, ulong indirectBuffer, ulong indirectOffset,
+        ulong counter, ulong counterOffset, bool individual)
+    {
             _dev.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkPipeline);
             _dev.CmdSetViewport(cmd, 0, 1, &viewport);
             _dev.CmdSetScissor(cmd, 0, 1, &scissor);
@@ -1809,28 +1938,44 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 uint indexType = _boundIndexBuffer!.Kind == PreviewBufferKind.Index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
                 _dev.CmdBindIndexBuffer(cmd, _boundIndexBuffer.Buffer, (ulong)_boundIndexByteOffset, indexType);
-                _dev.CmdDrawIndexed(cmd, (uint)count, checked((uint)instanceCount), (uint)startIndex, baseVertex, checked((uint)startInstance));
+                if (counter != 0)
+                    _dev.CmdDrawIndexedIndirectCount(cmd, indirectBuffer, indirectOffset, counter, counterOffset, (uint)count, IndirectStride);
+                else if (individual)
+                {
+                    for (int i = 0; i < count; i++)
+                        _dev.CmdDrawIndexedIndirect(cmd, indirectBuffer, indirectOffset + (ulong)i * IndirectStride, 1, IndirectStride);
+                }
+                else if (indirectBuffer != 0)
+                    _dev.CmdDrawIndexedIndirect(cmd, indirectBuffer, indirectOffset, (uint)count, IndirectStride);
+                else
+                    _dev.CmdDrawIndexed(cmd, (uint)count, checked((uint)instanceCount), (uint)startIndex, baseVertex, checked((uint)startInstance));
             }
             else
             {
                 _dev.CmdDraw(cmd, (uint)count, checked((uint)instanceCount), 0, checked((uint)startInstance));
             }
 
-            _dev.CmdEndRenderPass(cmd);
-            _context.EndAndSubmitOneShot();
-        }
-        finally
-        {
-            foreach (var (pool, set) in allocatedSets)
-            {
-                _context.FreeDescriptorSet(pool, set);
-            }
-            _dev.DestroyFramebuffer(_context.Device, framebuffer, null);
-        }
     }
 
-    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ)
+    public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) => DispatchCore(groupsX, groupsY, groupsZ, false);
+
+    public void DispatchAsync(uint groupsX, uint groupsY, uint groupsZ)
     {
+        if (!_caps.AsyncCompute) throw new NotSupportedException("A second compute-capable queue is required.");
+        DispatchCore(groupsX, groupsY, groupsZ, true);
+    }
+
+    public void WaitForCompute()
+    {
+        if (_pendingComputeSets == null) return;
+        _computeLane!.Wait();
+        foreach (var (pool, set) in _pendingComputeSets) _context.FreeDescriptorSet(pool, set);
+        _pendingComputeSets = null;
+    }
+
+    private void DispatchCore(uint groupsX, uint groupsY, uint groupsZ, bool asynchronous)
+    {
+        WaitForCompute();
         var pipeline = _activeComputePipeline ?? throw new InvalidOperationException("No active compute pipeline for Dispatch.");
         if (groupsX == 0 || groupsY == 0 || groupsZ == 0)
         {
@@ -1851,7 +1996,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 sampledTexturesToTransition,
                 storageTexturesToTransition);
 
-            _context.ExecuteOneShot(cmd =>
+            void Record(nint cmd)
             {
                 foreach (var st in sampledTexturesToTransition)
                 {
@@ -1883,18 +2028,27 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 {
                     SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                     SrcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                    DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                    DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT |
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT
                 };
                 _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                     0, 1, &memBarrier, 0, null, 0, null);
-            });
+            }
+            if (asynchronous)
+            {
+                _computeLane ??= new VulkanCommandLane(_context, secondary: false);
+                _computeLane.Begin();
+                Record(_computeLane.Command);
+                _computeLane.End();
+                _computeLane.SubmitCompute();
+                _pendingComputeSets = allocatedSets;
+            }
+            else _context.ExecuteOneShot(Record);
         }
         finally
         {
-            foreach (var (pool, set) in allocatedSets)
-            {
-                _context.FreeDescriptorSet(pool, set);
-            }
+            if (_pendingComputeSets == null)
+                foreach (var (pool, set) in allocatedSets) _context.FreeDescriptorSet(pool, set);
         }
     }
 
@@ -2088,7 +2242,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     {
         var tex = GetTexture(source);
         int outputBytes = checked(width * height * 4);
-        var result = new byte[outputBytes];
+        if (width <= 0 || height <= 0 || width > tex.Desc.Width || height > tex.Desc.Height)
+            throw new ArgumentOutOfRangeException(nameof(width), "Readback exceeds the source image.");
 
         VkTextureResource readSource = tex;
         VkTextureResource? tempResolved = null;
@@ -2124,6 +2279,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Desc.Format == PreviewTextureFormat.A8Unorm)
             {
                 // Preserve A8Unorm swizzle semantics (0, 0, 0, R) on direct CPU readback.
+                var result = new byte[outputBytes];
                 byte[] r8 = CopyImageToStagingBytes(readSource, width, height, 1, VK_IMAGE_ASPECT_COLOR_BIT);
                 for (int i = 0; i < r8.Length; i++)
                 {
@@ -2136,6 +2292,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 if (readSource.Format.VkFormat == VK_FORMAT_D24_UNORM_S8_UINT)
                 {
+                    var result = new byte[outputBytes];
                     byte[] raw = CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT);
                     var srcU32 = MemoryMarshal.Cast<byte, uint>(raw);
                     var dstF32 = MemoryMarshal.Cast<byte, float>(result.AsSpan());
@@ -2146,23 +2303,17 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     return result;
                 }
 
-                byte[] depthBytes = CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT);
-                depthBytes.CopyTo(result, 0);
-                return result;
+                return CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT);
             }
 
             if (format == PreviewTextureFormat.R32Float && readSource.Format.VkFormat == VK_FORMAT_R32_SFLOAT)
             {
-                byte[] r32 = CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
-                r32.CopyTo(result, 0);
-                return result;
+                return CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
             }
 
             if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Format.VkFormat == VK_FORMAT_R8G8B8A8_UNORM)
             {
-                byte[] rgba = CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
-                rgba.CopyTo(result, 0);
-                return result;
+                return CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
             }
 
             // General color conversion via vkCmdBlitImage to temporary VK_FORMAT_R8G8B8A8_UNORM image
@@ -2188,9 +2339,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             readSource.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             tempBlit.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-            byte[] converted = CopyImageToStagingBytes(tempBlit, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
-            converted.CopyTo(result, 0);
-            return result;
+            return CopyImageToStagingBytes(tempBlit, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
         }
         finally
         {
@@ -2202,15 +2351,17 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private byte[] CopyImageToStagingBytes(VkTextureResource src, int width, int height, int bytesPerPixel, uint aspectMask)
     {
         int byteCount = checked(width * height * bytesPerPixel);
-        _context.CreateBuffer(
-            (ulong)byteCount,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            out ulong stagingBuf,
-            out ulong stagingMem,
-            preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-
-        try
+        if (_readbackCapacity < byteCount)
+        {
+            _context.CreateBuffer((ulong)byteCount, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                out ulong buffer, out ulong memory, preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            ReleaseReadback();
+            _readbackBuffer = buffer;
+            _readbackMemory = memory;
+            _readbackCapacity = byteCount;
+        }
+        // One-shot submissions complete before the host reads or reuses this buffer.
         {
             var region = new VkBufferImageCopy
             {
@@ -2230,19 +2381,22 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             nint cmd = _context.BeginOneShot();
             _context.TransitionImageLayout(cmd, src.Image, src.Format.AspectMask, src.CurrentLayout,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)src.Desc.MipLevels, src.ArrayLayers);
-            _dev.CmdCopyImageToBuffer(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stagingBuf, 1, &region);
+            _dev.CmdCopyImageToBuffer(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _readbackBuffer, 1, &region);
             _context.EndAndSubmitOneShot();
             src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
             var bytes = new byte[byteCount];
-            _context.ReadHostMemory(stagingMem, bytes);
+            _context.ReadHostMemory(_readbackMemory, bytes);
             return bytes;
         }
-        finally
-        {
-            _dev.DestroyBuffer(_context.Device, stagingBuf, null);
-            _dev.FreeMemory(_context.Device, stagingMem, null);
-        }
+    }
+
+    private void ReleaseReadback()
+    {
+        if (_readbackBuffer != 0) _dev.DestroyBuffer(_context.Device, _readbackBuffer, null);
+        if (_readbackMemory != 0) _dev.FreeMemory(_context.Device, _readbackMemory, null);
+        _readbackBuffer = _readbackMemory = 0;
+        _readbackCapacity = 0;
     }
 
     // -------------------------------------------------------------------------
@@ -2562,10 +2716,32 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         int maxSet = sets.Max(s => s.SetIndex);
-        if (maxSet < 0 || maxSet > 32)
+        if (maxSet < 0 || maxSet >= _limits.MaxBoundDescriptorSets)
         {
-            throw new InvalidDataException($"Reflected SPIR-V descriptor set index {maxSet} exceeds supported range 0..32.");
+            throw new InvalidDataException($"SPIR-V descriptor set {maxSet} exceeds maxBoundDescriptorSets ({_limits.MaxBoundDescriptorSets}).");
         }
+        int images = 0, samplers = 0;
+        foreach (var set in sets)
+        {
+            foreach (var binding in set.Bindings)
+            {
+                if (binding.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    images += binding.DescriptorCount;
+                if (binding.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLER or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    samplers += binding.DescriptorCount;
+                if (!binding.IsRuntimeArray) continue;
+                foreach (var other in set.Bindings)
+                {
+                    if (other == binding || other.Binding >= binding.Binding + binding.DescriptorCount ||
+                        binding.Binding >= other.Binding + other.DescriptorCount) continue;
+                    if (other.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                        binding.DescriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && other.DescriptorType == VK_DESCRIPTOR_TYPE_SAMPLER)
+                        throw new InvalidDataException($"Runtime descriptor slots overlap at set {set.SetIndex}, binding {binding.Binding}.");
+                }
+            }
+        }
+        if (images > _limits.MaxDescriptorSetSampledImages || samplers > _limits.MaxDescriptorSetSamplers)
+            throw new NotSupportedException("Pipeline exceeds Vulkan sampled image or sampler limits.");
         var setLayouts = new ulong[maxSet + 1];
         var setByIndex = sets.ToDictionary(s => s.SetIndex);
 
@@ -2830,8 +3006,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range)
     {
-        int slot = binding.Binding + arrayIndex;
-        if (TryFindStageBinding(_boundConstantBuffers, binding.Stages, binding.Set, slot, static b => b.Handle.IsValid, out var bound))
+        int slot = binding.SourceSlot + arrayIndex;
+        BoundConstantBuffer bound = default;
+        if (binding.Strict) bound = RequireBinding(_boundConstantBuffers, binding, slot);
+        if (binding.Strict || TryFindStageBinding(_boundConstantBuffers, binding.Stages, binding.Set, slot, static b => b.Handle.IsValid, out bound))
         {
             var res = GetBuffer(bound.Handle);
             buffer = res.Buffer;
@@ -2849,8 +3027,19 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private void ResolveStorageBuffer(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong buffer, out ulong range)
     {
-        int slot = binding.Binding + arrayIndex;
+        int slot = binding.SourceSlot + arrayIndex;
         int packed = PackDescriptorSlot(binding.Set, slot);
+        if (binding.Strict)
+        {
+            if (isCompute && _boundComputeOutputBuffers.TryGetValue(packed, out var output))
+            {
+                var compute = GetComputeBuffer(output);
+                buffer = compute.Buffer;
+                range = (ulong)compute.ByteSize;
+            }
+            else ResolveStructuredVkBuffer(RequireBinding(_boundStructuredBuffers, binding, slot), out buffer, out range);
+            return;
+        }
         if (isCompute &&
             ((packed != slot && _boundComputeOutputBuffers.TryGetValue(packed, out var packedOut) && packedOut.IsValid) ||
              (_boundComputeOutputBuffers.TryGetValue(slot, out packedOut) && packedOut.IsValid)))
@@ -2910,9 +3099,26 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         range = (ulong)(ab.Capacity * ab.ElementStride);
     }
 
+    private static T RequireBinding<T>(Dictionary<(ShaderPreviewProgramKind Stage, int Slot), T> table,
+        MergedDescriptorBinding binding, int slot) where T : struct
+    {
+        int packed = PackDescriptorSlot(binding.Set, slot);
+        T? result = null;
+        foreach (var stage in binding.Stages)
+        {
+            if (!table.TryGetValue((stage, packed), out var value)) continue;
+            if (result.HasValue && !EqualityComparer<T>.Default.Equals(result.Value, value))
+                throw new InvalidOperationException($"Conflicting resources at set {binding.Set}, slot {slot}.");
+            result = value;
+        }
+        return result ?? throw new InvalidOperationException($"Missing {typeof(T).Name} at set {binding.Set}, slot {slot}.");
+    }
+
     private VkTextureResource ResolveSampledTexture(MergedDescriptorBinding binding, int arrayIndex)
     {
-        int slot = binding.Binding + arrayIndex;
+        int slot = binding.SourceSlot + arrayIndex;
+        if (binding.Strict)
+            return GetTexture(RequireBinding(_boundTextures, binding, slot));
         if (TryFindStageBinding(_boundTextures, binding.Stages, binding.Set, slot, static h => h.IsValid, out var handle))
         {
             return GetTexture(handle);
@@ -2924,7 +3130,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private ulong ResolveSampler(MergedDescriptorBinding binding, int arrayIndex)
     {
-        int slot = binding.Binding + arrayIndex;
+        int slot = binding.SourceSlot + arrayIndex;
+        if (binding.Strict)
+            return GetSampler(RequireBinding(_boundSamplers, binding, slot)).Sampler;
         if (TryFindStageBinding(_boundSamplers, binding.Stages, binding.Set, slot, static h => h.IsValid, out var handle))
         {
             return GetSampler(handle).Sampler;
@@ -2934,8 +3142,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private ulong ResolveSamplerForCombined(MergedDescriptorBinding binding, int arrayIndex)
     {
-        int slot = binding.Binding + arrayIndex;
+        int slot = binding.SourceSlot + arrayIndex;
         int explicitSamplerSlot = binding.AssociatedSamplerSlot >= 0 ? binding.AssociatedSamplerSlot + arrayIndex : slot;
+        if (binding.Strict)
+            return GetSampler(RequireBinding(_boundSamplers, binding, explicitSamplerSlot)).Sampler;
 
         if (TryFindStageBinding(_boundSamplers, binding.Stages, binding.Set, explicitSamplerSlot, static h => h.IsValid, out var handle))
         {
@@ -2951,8 +3161,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private VkTextureResource ResolveStorageTexture(MergedDescriptorBinding binding, int arrayIndex, bool isCompute)
     {
-        int slot = binding.Binding + arrayIndex;
+        int slot = binding.SourceSlot + arrayIndex;
         int packed = PackDescriptorSlot(binding.Set, slot);
+        if (binding.Strict)
+            return GetTexture(isCompute ? _boundComputeOutputTextures[packed] : RequireBinding(_boundTextures, binding, slot));
         if ((packed != slot && _boundComputeOutputTextures.TryGetValue(packed, out var outHandle) && outHandle.IsValid) ||
             (_boundComputeOutputTextures.TryGetValue(slot, out outHandle) && outHandle.IsValid))
         {
@@ -2969,7 +3181,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     // Lightweight Zero-Dependency SPIR-V Binary Reflector
     // -------------------------------------------------------------------------
 
-    private static SpirVReflection ReflectSpirV(byte[] spirvBytes, ShaderPreviewProgramKind programKind)
+    private SpirVReflection ReflectSpirV(byte[] spirvBytes, ShaderPreviewProgramKind programKind, int runtimeTextureCount)
     {
         if (spirvBytes.Length < 20 || (spirvBytes.Length & 3) != 0)
         {
@@ -2981,6 +3193,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         {
             throw new InvalidDataException($"Invalid SPIR-V magic 0x{words[0]:X8}.");
         }
+
+        if (words[3] == 0 || words[4] != 0 || words[1] < 0x10000 || words[1] > (_caps.ApiMinor >= 2 ? 0x10500u : 0x10300u))
+            throw new InvalidDataException("Invalid or unsupported SPIR-V header.");
 
         var entryPoints = new List<SpirVEntryPoint>();
         var names = new Dictionary<uint, string>();
@@ -2996,6 +3211,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         var imageTypes = new Dictionary<uint, (uint Dim, uint Arrayed, uint Sampled)>();
         var samplerTypes = new HashSet<uint>();
         var sampledImageTypes = new Dictionary<uint, uint>(); // id -> imageTypeId
+        var runtimeArrays = new Dictionary<uint, uint>();
         var arrayTypes = new Dictionary<uint, (uint ElementType, uint LengthId)>();
         var pointerTypes = new Dictionary<uint, (uint StorageClass, uint PointeeType)>();
         var uintConstants = new Dictionary<uint, uint>();
@@ -3010,7 +3226,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             uint opcode = header & 0xFFFFu;
             if (wordCount <= 0 || pos + wordCount > words.Length)
             {
-                break;
+                throw new InvalidDataException($"Invalid SPIR-V instruction at word {pos}.");
             }
 
             switch (opcode)
@@ -3067,6 +3283,13 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     sampledImageTypes[words[pos + 1]] = words[pos + 2];
                     break;
                 }
+                case 17 when wordCount == 3 && words[pos + 1] is 5302 or 5307:
+                    if (!Capabilities.SupportsBindlessTextures)
+                        throw new NotSupportedException("Vulkan sampled image descriptor indexing is unavailable.");
+                    break;
+                case 29 when wordCount == 3: // OpTypeRuntimeArray
+                    runtimeArrays.Add(words[pos + 1], words[pos + 2]);
+                    break;
                 case 28 when wordCount >= 4: // OpTypeArray
                 {
                     arrayTypes[words[pos + 1]] = (words[pos + 2], words[pos + 3]);
@@ -3154,9 +3377,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             // Descriptor bindings: UniformConstant(0), Uniform(2), StorageBuffer(12)
             if (!bindings.TryGetValue(varId, out uint bindingNum))
             {
+                if (storageClass is 0 or 2 or 12)
+                    throw new InvalidDataException($"SPIR-V resource {varId} has no binding.");
                 continue;
             }
-            uint rawSet = descriptorSets.TryGetValue(varId, out uint ds) ? ds : 0u;
+            if (!descriptorSets.TryGetValue(varId, out uint rawSet))
+                throw new InvalidDataException($"SPIR-V resource {varId} has no descriptor set.");
             if (rawSet > 32u)
             {
                 throw new InvalidDataException($"SPIR-V variable declares descriptor set {rawSet} exceeding supported maximum 32.");
@@ -3165,7 +3391,19 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
             int descriptorCount = 1;
             uint baseType = pointeeType;
-            if (arrayTypes.TryGetValue(baseType, out var arrInfo))
+            bool runtime = runtimeArrays.TryGetValue(baseType, out uint elementType);
+            if (runtime)
+            {
+                if (!Capabilities.SupportsBindlessTextures || storageClass != 0 ||
+                    !(sampledImageTypes.ContainsKey(elementType) ||
+                      imageTypes.TryGetValue(elementType, out var image) && image.Sampled == 1))
+                    throw new NotSupportedException("Runtime arrays require enabled sampled image descriptor indexing.");
+                if (runtimeTextureCount <= 0 || runtimeTextureCount > Capabilities.MaxBindlessTextures)
+                    throw new InvalidDataException($"RuntimeTextureCount must be between 1 and {Capabilities.MaxBindlessTextures}.");
+                descriptorCount = runtimeTextureCount;
+                baseType = elementType;
+            }
+            else if (arrayTypes.TryGetValue(baseType, out var arrInfo))
             {
                 baseType = arrInfo.ElementType;
                 if (uintConstants.TryGetValue(arrInfo.LengthId, out uint len) && len > 0)
@@ -3176,7 +3414,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     }
                     descriptorCount = (int)len;
                 }
+                else throw new InvalidDataException("Descriptor array length is unresolved.");
             }
+            if (bindingNum > 65536 - descriptorCount)
+                throw new InvalidDataException("Descriptor range exceeds the packed binding space.");
 
             if (storageClass == 0) // UniformConstant
             {
@@ -3189,14 +3430,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 {
                     var texDim = ResolveImageDimension(imageTypes, imgTypeId);
                     reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        descriptorCount, texDim, name));
+                        descriptorCount, texDim, name, runtime));
                 }
                 else if (imageTypes.TryGetValue(baseType, out var imgInfo))
                 {
                     var texDim = ResolveImageDimension(imgInfo);
                     uint descType = imgInfo.Sampled == 2u ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                     reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, descType,
-                        descriptorCount, texDim, name));
+                        descriptorCount, texDim, name, runtime));
                 }
             }
             else if (storageClass == 2) // Uniform (UBO or legacy SPIR-V 1.0 BufferBlock SSBO)
@@ -3214,6 +3455,19 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             }
         }
 
+        int images = 0, samplers = 0, resources = 0;
+        foreach (var binding in reflectedBindings)
+        {
+            if (binding.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                images += binding.DescriptorCount;
+            if (binding.DescriptorType is VK_DESCRIPTOR_TYPE_SAMPLER or VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                samplers += binding.DescriptorCount;
+            if (binding.DescriptorType != VK_DESCRIPTOR_TYPE_SAMPLER)
+                resources += binding.DescriptorCount;
+        }
+        if (images > _limits.MaxPerStageDescriptorSampledImages || samplers > _limits.MaxPerStageDescriptorSamplers ||
+            resources > _limits.MaxPerStageResources)
+            throw new NotSupportedException($"{programKind} shader exceeds per-stage Vulkan descriptor limits.");
         reflectedInputs.Sort(static (a, b) => a.Location.CompareTo(b.Location));
         return new SpirVReflection(entryPoints, reflectedInputs, reflectedBindings, outputVertices);
     }
@@ -3248,7 +3502,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     {
         ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(words);
         int zero = bytes.IndexOf((byte)0);
-        if (zero < 0) zero = bytes.Length;
+        if (zero < 0) throw new InvalidDataException("Unterminated SPIR-V string.");
         return Encoding.UTF8.GetString(bytes.Slice(0, zero));
     }
 
@@ -3265,9 +3519,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 {
                     foreach (var texBind in stage.LegacyStage.Textures)
                     {
-                        if (texBind.Slot == b.Binding)
+                        if (texBind.DescriptorSet == b.Set && texBind.Slot == PackDescriptorSlot(b.Set, b.Binding))
                         {
-                            associatedSampler = texBind.SamplerSlot;
+                            associatedSampler = texBind.SamplerSlot < 0 ? -1 : texBind.SamplerSlot & 0xffff;
                             break;
                         }
                     }
@@ -3277,17 +3531,23 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 if (!map.TryGetValue(key, out var builder))
                 {
                     builder = new MergedDescriptorBindingBuilder(b.Set, b.Binding, b.DescriptorType, b.DescriptorCount, b.TextureDimension, associatedSampler);
+                    builder.SourceSlot = stage.FromDxbc ? b.Binding & 255 : b.Binding;
+                    builder.IsRuntimeArray = b.IsRuntimeArray;
                     map.Add(key, builder);
                 }
                 else
                 {
-                    builder.DescriptorCount = Math.Max(builder.DescriptorCount, b.DescriptorCount);
+                    if (builder.DescriptorCount != b.DescriptorCount || builder.DescriptorType != b.DescriptorType ||
+                        builder.TextureDimension != b.TextureDimension || builder.IsRuntimeArray != b.IsRuntimeArray ||
+                        builder.Stages.Contains(stage.ProgramKind))
+                        throw new InvalidDataException($"Incompatible SPIR-V descriptors at set {b.Set}, binding {b.Binding}.");
                     if (builder.AssociatedSamplerSlot < 0 && associatedSampler >= 0)
                     {
                         builder.AssociatedSamplerSlot = associatedSampler;
                     }
                 }
 
+                builder.Strict |= stage.Translated || b.IsRuntimeArray;
                 builder.StageFlags |= stage.VkStageBit;
                 if (!builder.Stages.Contains(stage.ProgramKind))
                 {
@@ -3304,7 +3564,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 g.OrderBy(x => x.Binding)
                  .Select(x => new MergedDescriptorBinding(
                      x.Set, x.Binding, x.DescriptorType, x.DescriptorCount, x.StageFlags,
-                     x.TextureDimension, x.Stages.ToArray(), x.AssociatedSamplerSlot))
+                     x.TextureDimension, x.Stages.ToArray(), x.AssociatedSamplerSlot, x.IsRuntimeArray, x.Strict, x.SourceSlot))
                  .ToArray()))
             .ToList();
     }
@@ -3353,7 +3613,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         IReadOnlyList<SpirVVertexInput> spirvInputs,
         IReadOnlyList<PreviewVertexAttribute> descAttrs,
         int vertexStride,
-        PreviewVertexLayoutKind layout)
+        PreviewVertexLayoutKind layout,
+        IReadOnlyDictionary<int, int>? channels)
     {
         if (spirvInputs.Count == 0 || descAttrs.Count == 0 || (layout == PreviewVertexLayoutKind.Monolithic240 && vertexStride <= 0))
         {
@@ -3363,7 +3624,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         var result = new List<VkVertexInputAttributeDescription>(spirvInputs.Count);
         foreach (var input in spirvInputs)
         {
-            PreviewVertexAttribute? matched = MatchVertexAttribute(input, descAttrs);
+            PreviewVertexAttribute? matched = channels == null ? MatchVertexAttribute(input, descAttrs)
+                : MatchUnityChannel(input.Location, channels, descAttrs);
             if (matched is { } attr)
             {
                 int byteOffset = attr.ByteOffset;
@@ -3384,19 +3646,27 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     Offset = (uint)Math.Max(0, byteOffset)
                 });
             }
-            else if (descAttrs.Count > 0)
-            {
-                var fallback = descAttrs[0];
-                result.Add(new VkVertexInputAttributeDescription
-                {
-                    Location = (uint)input.Location,
-                    Binding = (uint)Math.Max(0, fallback.InputSlot),
-                    Format = MapVertexAttributeFormat(Math.Clamp(input.ComponentCount, 1, 4), fallback.Format, input.ComponentKind),
-                    Offset = (uint)Math.Max(0, fallback.ByteOffset)
-                });
-            }
+            else throw new InvalidDataException($"Missing vertex attribute at SPIR-V location {input.Location}.");
         }
         return result.ToArray();
+    }
+
+    private static PreviewVertexAttribute MatchUnityChannel(int location, IReadOnlyDictionary<int, int> channels,
+        IReadOnlyList<PreviewVertexAttribute> attributes)
+    {
+        if (!channels.TryGetValue(location, out int source))
+            throw new InvalidDataException($"No Unity channel for SPIR-V vertex location {location}.");
+        var (semantic, index) = source switch
+        {
+            0 => ("POSITION", 0), 1 => ("NORMAL", 0), 2 => ("TANGENT", 0), 3 => ("COLOR", 0),
+            >= 4 and <= 11 => ("TEXCOORD", source - 4),
+            12 => ("BLENDWEIGHT", 0), 13 => ("BLENDINDICES", 0),
+            _ => throw new NotSupportedException($"Unsupported Unity vertex channel {source}.")
+        };
+        foreach (var attribute in attributes)
+            if (attribute.SemanticIndex == index && attribute.SemanticName.Equals(semantic, StringComparison.OrdinalIgnoreCase))
+                return attribute;
+        throw new InvalidDataException($"Missing Unity vertex attribute {semantic}{index}.");
     }
 
     private static PreviewVertexAttribute? MatchVertexAttribute(SpirVVertexInput input, IReadOnlyList<PreviewVertexAttribute> attrs)
@@ -3836,6 +4106,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void DestroyBuffer(GpuBufferHandle handle)
     {
+        WaitForCompute();
         if (_disposed || !handle.IsValid || !_buffers.Remove(handle.Id, out var resource))
         {
             return;
@@ -3894,6 +4165,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void DestroyTexture(GpuTextureHandle handle)
     {
+        WaitForCompute();
         if (_disposed || !handle.IsValid || !_textures.Remove(handle.Id, out var resource))
         {
             return;
@@ -3905,6 +4177,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void DestroySampler(GpuSamplerHandle handle)
     {
+        WaitForCompute();
         if (_disposed || !handle.IsValid || !_samplers.Remove(handle.Id, out var resource))
         {
             return;
@@ -4001,6 +4274,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             using (_context.EnterScope())
             {
                 _ = _dev.DeviceWaitIdle(_context.Device);
+                WaitForCompute();
+                _computeLane?.Dispose();
+                ReleaseReadback();
+                foreach (var recorder in _recorders) recorder.Dispose();
 
                 foreach (var gp in _graphicsPipelines.Values)
                 {
@@ -4045,6 +4322,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 foreach (var dummy in _dummyTextures.Values) DestroyTextureResource(dummy);
                 if (_dummyStorageTexture != null) DestroyTextureResource(_dummyStorageTexture);
 
+                foreach (var args in _indirectBuffers.Values)
+                {
+                    _dev.DestroyBuffer(_context.Device, args.Buffer, null);
+                    _dev.FreeMemory(_context.Device, args.Memory, null);
+                }
+                _indirectBuffers.Clear();
                 foreach (var b in _buffers.Values)
                 {
                     if (b.Buffer != 0) _dev.DestroyBuffer(_context.Device, b.Buffer, null);
@@ -4150,7 +4433,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         uint DescriptorType,
         int DescriptorCount,
         ShaderPreviewTextureDimension TextureDimension,
-        string Name);
+        string Name,
+        bool IsRuntimeArray = false);
 
     private sealed record SpirVReflection(
         IReadOnlyList<SpirVEntryPoint> EntryPoints,
@@ -4164,7 +4448,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         ulong Module,
         string EntryPoint,
         SpirVReflection Reflection,
-        ShaderPreviewStage? LegacyStage);
+        ShaderPreviewStage? LegacyStage,
+        bool Translated,
+        bool FromDxbc);
 
     private sealed class MergedDescriptorBindingBuilder(
         int set,
@@ -4177,6 +4463,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         public int Set { get; } = set;
         public int Binding { get; } = binding;
         public uint DescriptorType { get; } = descriptorType;
+        public int SourceSlot { get; set; }
+        public bool Strict { get; set; }
+        public bool IsRuntimeArray { get; set; }
         public int DescriptorCount { get; set; } = descriptorCount;
         public uint StageFlags { get; set; }
         public ShaderPreviewTextureDimension TextureDimension { get; } = textureDimension;
@@ -4192,7 +4481,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         uint StageFlags,
         ShaderPreviewTextureDimension TextureDimension,
         ShaderPreviewProgramKind[] Stages,
-        int AssociatedSamplerSlot);
+        int AssociatedSamplerSlot,
+        bool IsRuntimeArray,
+        bool Strict,
+        int SourceSlot);
 
     private sealed record MergedDescriptorSet(int SetIndex, MergedDescriptorBinding[] Bindings);
 

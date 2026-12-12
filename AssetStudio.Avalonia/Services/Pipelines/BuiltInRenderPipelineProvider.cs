@@ -46,7 +46,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         reader.SubShaders.FirstOrDefault(sub =>
             CanHandle(reader, sub) &&
             (shadowFilter == null || sub.Tags.GetValueOrDefault("ShadowmapFilter") == shadowFilter) &&
-            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11));
+            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasGraphicsProgram));
 
     public bool IsColorPass(
         ShaderPreviewReader reader,
@@ -612,7 +612,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsShadowOnly(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass) =>
-        IsMode(pass, "Always") && pass.HasDirect3D11 &&
+        IsMode(pass, "Always") && pass.HasGraphicsProgram &&
         reader.GetVariantKeywords(pass, vertex: true)
             .All(keywords => keywords.Contains("SHADOWS_DEPTH") || keywords.Contains("SHADOWS_CUBE"));
 }

@@ -192,7 +192,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         ShaderPreviewPassDefinition? unlit = null;
         foreach (var pass in passes)
         {
-            if (pass.Type != PassType.Normal || !pass.HasDirect3D11) continue;
+            if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram) continue;
             if (IsMode(pass, "Universal2D")) return pass;
             if (IsMode(pass, "SRPDefaultUnlit") || IsMode(pass, "Always") || pass.LightMode.Length == 0)
                 unlit ??= pass;
@@ -203,13 +203,13 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     public ShaderPreviewSubShader? SelectSubShader(ShaderPreviewReader reader, string? shadowFilter) =>
         reader.SubShaders.FirstOrDefault(sub =>
             CanHandle(reader, sub) &&
-            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11));
+            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasGraphicsProgram));
 
     internal ShaderPreviewSubShader? SelectSceneSubShader(ShaderPreviewReader reader) =>
         reader.SubShaders.FirstOrDefault(sub =>
         {
             if (sub.Tags.TryGetValue("RenderPipeline", out var tag) && !string.IsNullOrWhiteSpace(tag))
-                return CanHandle(reader, sub) && sub.Passes.Any(p => p.HasDirect3D11 || p.Type == PassType.Use);
+                return CanHandle(reader, sub) && sub.Passes.Any(p => p.HasGraphicsProgram || p.Type == PassType.Use);
             return sub.Passes.Any(p => p.Type == PassType.Use || IsColorPass(reader, p, sub.Passes, BuiltInLightingPass.None, 1));
         });
 
@@ -220,7 +220,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         BuiltInLightingPass lightingPass,
         int lightCount)
     {
-        if (pass.Type != PassType.Normal || !pass.HasDirect3D11)
+        if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
         {
             return false;
         }
@@ -229,7 +229,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return false;
         }
 
-        bool hasForward = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsForwardPass(p.LightMode));
+        bool hasForward = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsForwardPass(p.LightMode));
         if (hasForward)
         {
             // Prefer UniversalForward / UniversalForwardOnly / LightweightForward; avoid double-drawing
@@ -238,25 +238,25 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 || (IsMode(pass, "SRPDefaultUnlit") && IsExplicitSecondaryPass(pass));
         }
 
-        bool hasSrpUnlit = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, "SRPDefaultUnlit"));
+        bool hasSrpUnlit = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "SRPDefaultUnlit"));
         if (hasSrpUnlit)
         {
             return IsMode(pass, "SRPDefaultUnlit");
         }
 
-        bool hasGBuffer = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, "UniversalGBuffer"));
+        bool hasGBuffer = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "UniversalGBuffer"));
         if (hasGBuffer)
         {
             return IsMode(pass, "UniversalGBuffer");
         }
 
-        bool hasUniversal2D = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, "Universal2D"));
+        bool hasUniversal2D = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "Universal2D"));
         if (hasUniversal2D)
         {
             return IsMode(pass, "Universal2D");
         }
 
-        bool hasAlways = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, "Always") && !IsShadowOnly(reader, p));
+        bool hasAlways = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "Always") && !IsShadowOnly(reader, p));
         if (hasAlways)
         {
             return IsMode(pass, "Always") && !IsShadowOnly(reader, pass);
@@ -264,7 +264,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
         // Keep UniversalDecal* non-blocking: skip decals when standard color passes exist,
         // and select a single preferred decal pass only for decal-only shaders.
-        bool hasAnyDecal = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsDecalPass(p.LightMode));
+        bool hasAnyDecal = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsDecalPass(p.LightMode));
         if (hasAnyDecal)
         {
             if (!IsDecalPass(pass.LightMode))
@@ -273,18 +273,18 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             }
             foreach (string preferredMode in PreferredDecalModes)
             {
-                if (allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsMode(p, preferredMode)))
+                if (allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, preferredMode)))
                 {
                     return IsMode(pass, preferredMode);
                 }
             }
 
-            var firstDecal = allPasses.FirstOrDefault(p => p.Type == PassType.Normal && p.HasDirect3D11 && IsDecalPass(p.LightMode));
+            var firstDecal = allPasses.FirstOrDefault(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsDecalPass(p.LightMode));
             return ReferenceEquals(firstDecal, pass);
         }
 
         // Unity draws a pass without a LightMode tag as SRPDefaultUnlit.
-        bool hasUntaggedPass = allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 && string.IsNullOrEmpty(p.LightMode));
+        bool hasUntaggedPass = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && string.IsNullOrEmpty(p.LightMode));
         if (hasUntaggedPass)
         {
             return string.IsNullOrEmpty(pass.LightMode);
@@ -306,7 +306,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     {
         foreach (var pass in passes)
         {
-            if (pass.Type != PassType.Normal || !pass.HasDirect3D11)
+            if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
                 continue;
             if (!IsMode(pass, "DepthNormals") && !IsMode(pass, "DepthNormalsOnly"))
                 continue;
@@ -332,7 +332,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         {
             foreach (var pass in passes)
             {
-                if (pass.Type == PassType.Normal && pass.HasDirect3D11 && IsMode(pass, mode) && !IsPassDisabledByMaterial(material, pass))
+                if (pass.Type == PassType.Normal && pass.HasGraphicsProgram && IsMode(pass, mode) && !IsPassDisabledByMaterial(material, pass))
                 {
                     return pass;
                 }
@@ -349,7 +349,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         foreach (var pass in passes)
         {
             if (pass.Type == PassType.Normal
-                && pass.HasDirect3D11
+                && pass.HasGraphicsProgram
                 && IsMode(pass, "DecalProjectorForwardEmissive")
                 && !IsPassDisabledByMaterial(material, pass))
             {
@@ -719,7 +719,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     {
         foreach (var pass in subShader.Passes)
         {
-            if (pass.Type != PassType.Normal || !pass.HasDirect3D11)
+            if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
             {
                 continue;
             }
@@ -1957,7 +1957,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         lightMode.Equals(mode, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsShadowOnly(ShaderPreviewReader reader, ShaderPreviewPassDefinition pass) =>
-        IsMode(pass, "Always") && pass.HasDirect3D11 &&
+        IsMode(pass, "Always") && pass.HasGraphicsProgram &&
         reader.GetVariantKeywords(pass, vertex: true)
             .All(keywords => keywords.Contains("SHADOWS_DEPTH") || keywords.Contains("SHADOWS_CUBE"));
 

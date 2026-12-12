@@ -226,6 +226,7 @@ internal static unsafe class VulkanApi
     internal const uint VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001;
     internal const uint VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002;
     internal const uint VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = 0x00000010;
+    internal const uint VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT = 0x00000100;
     internal const uint VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x00000020;
     internal const uint VK_BUFFER_USAGE_INDEX_BUFFER_BIT = 0x00000040;
     internal const uint VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x00000080;
@@ -505,6 +506,7 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, void*, void> DestroyInstance;
         internal readonly delegate* unmanaged<nint, uint*, nint*, int> EnumeratePhysicalDevices;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceProperties*, void> GetPhysicalDeviceProperties;
+        internal readonly delegate* unmanaged<nint, VkPhysicalDeviceFeatures2*, void> GetPhysicalDeviceFeatures2;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceFeatures*, void> GetPhysicalDeviceFeatures;
         internal readonly delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void> GetPhysicalDeviceQueueFamilyProperties;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void> GetPhysicalDeviceMemoryProperties;
@@ -530,6 +532,7 @@ internal static unsafe class VulkanApi
             DestroyInstance = (delegate* unmanaged<nint, void*, void>)Load("vkDestroyInstance");
             EnumeratePhysicalDevices = (delegate* unmanaged<nint, uint*, nint*, int>)Load("vkEnumeratePhysicalDevices");
             GetPhysicalDeviceProperties = (delegate* unmanaged<nint, VkPhysicalDeviceProperties*, void>)Load("vkGetPhysicalDeviceProperties");
+            GetPhysicalDeviceFeatures2 = (delegate* unmanaged<nint, VkPhysicalDeviceFeatures2*, void>)GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceFeatures2");
             GetPhysicalDeviceFeatures = (delegate* unmanaged<nint, VkPhysicalDeviceFeatures*, void>)Load("vkGetPhysicalDeviceFeatures");
             GetPhysicalDeviceQueueFamilyProperties = (delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void>)Load("vkGetPhysicalDeviceQueueFamilyProperties");
             GetPhysicalDeviceMemoryProperties = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void>)Load("vkGetPhysicalDeviceMemoryProperties");
@@ -606,6 +609,8 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, VkCommandBufferBeginInfo*, int> BeginCommandBuffer;
         internal readonly delegate* unmanaged<nint, int> EndCommandBuffer;
         internal readonly delegate* unmanaged<nint, uint, int> ResetCommandBuffer;
+        internal readonly delegate* unmanaged<nint, VkSemaphoreCreateInfo*, void*, ulong*, int> CreateSemaphore;
+        internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroySemaphore;
         internal readonly delegate* unmanaged<nint, VkFenceCreateInfo*, void*, ulong*, int> CreateFence;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyFence;
         internal readonly delegate* unmanaged<nint, uint, ulong*, uint, ulong, int> WaitForFences;
@@ -634,6 +639,9 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, uint, uint, ulong*, ulong*, void> CmdBindVertexBuffers;
         internal readonly delegate* unmanaged<nint, ulong, ulong, uint, void> CmdBindIndexBuffer;
         internal readonly delegate* unmanaged<nint, uint, uint, uint, uint, void> CmdDraw;
+        internal readonly delegate* unmanaged<nint, ulong, ulong, ulong, ulong, uint, uint, void> CmdDrawIndexedIndirectCount;
+        internal readonly delegate* unmanaged<nint, uint, nint*, void> CmdExecuteCommands;
+        internal readonly delegate* unmanaged<nint, ulong, ulong, uint, uint, void> CmdDrawIndexedIndirect;
         internal readonly delegate* unmanaged<nint, uint, uint, uint, int, uint, void> CmdDrawIndexed;
         internal readonly delegate* unmanaged<nint, uint, uint, uint, void> CmdDispatch;
 
@@ -706,6 +714,8 @@ internal static unsafe class VulkanApi
             BeginCommandBuffer = (delegate* unmanaged<nint, VkCommandBufferBeginInfo*, int>)Load("vkBeginCommandBuffer");
             EndCommandBuffer = (delegate* unmanaged<nint, int>)Load("vkEndCommandBuffer");
             ResetCommandBuffer = (delegate* unmanaged<nint, uint, int>)Load("vkResetCommandBuffer");
+            CreateSemaphore = (delegate* unmanaged<nint, VkSemaphoreCreateInfo*, void*, ulong*, int>)Load("vkCreateSemaphore");
+            DestroySemaphore = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroySemaphore");
             CreateFence = (delegate* unmanaged<nint, VkFenceCreateInfo*, void*, ulong*, int>)Load("vkCreateFence");
             DestroyFence = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyFence");
             WaitForFences = (delegate* unmanaged<nint, uint, ulong*, uint, ulong, int>)Load("vkWaitForFences");
@@ -733,6 +743,9 @@ internal static unsafe class VulkanApi
             CmdBindVertexBuffers = (delegate* unmanaged<nint, uint, uint, ulong*, ulong*, void>)Load("vkCmdBindVertexBuffers");
             CmdBindIndexBuffer = (delegate* unmanaged<nint, ulong, ulong, uint, void>)Load("vkCmdBindIndexBuffer");
             CmdDraw = (delegate* unmanaged<nint, uint, uint, uint, uint, void>)Load("vkCmdDraw");
+            CmdDrawIndexedIndirectCount = (delegate* unmanaged<nint, ulong, ulong, ulong, ulong, uint, uint, void>)GetDeviceProc(getDeviceProcAddr, device, "vkCmdDrawIndexedIndirectCount");
+            CmdExecuteCommands = (delegate* unmanaged<nint, uint, nint*, void>)Load("vkCmdExecuteCommands");
+            CmdDrawIndexedIndirect = (delegate* unmanaged<nint, ulong, ulong, uint, uint, void>)Load("vkCmdDrawIndexedIndirect");
             CmdDrawIndexed = (delegate* unmanaged<nint, uint, uint, uint, int, uint, void>)Load("vkCmdDrawIndexed");
             CmdDispatch = (delegate* unmanaged<nint, uint, uint, uint, void>)Load("vkCmdDispatch");
         }
@@ -955,6 +968,30 @@ internal static unsafe class VulkanApi
         public fixed byte PipelineCacheUUID[16];
         public VkPhysicalDeviceLimits Limits;
         public VkPhysicalDeviceSparseProperties SparseProperties;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceFeatures2
+    {
+        public uint SType;
+        public void* PNext;
+        public VkPhysicalDeviceFeatures Features;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceVulkan12Features
+    {
+        public uint SType;
+        public void* PNext;
+        public uint SamplerMirrorClampToEdge, DrawIndirectCount;
+        public fixed uint StorageAndArithmeticFeatures[7];
+        public uint DescriptorIndexing;
+        public uint InputAttachmentDynamic, UniformTexelDynamic, StorageTexelDynamic;
+        public uint UniformBufferNonUniform, SampledImageNonUniform, StorageBufferNonUniform;
+        public uint StorageImageNonUniform, InputAttachmentNonUniform, UniformTexelNonUniform, StorageTexelNonUniform;
+        public uint UniformBufferUpdate, SampledImageUpdate, StorageImageUpdate, StorageBufferUpdate;
+        public uint UniformTexelUpdate, StorageTexelUpdate, UpdateUnused, PartiallyBound, VariableCount, RuntimeDescriptorArray;
+        public fixed uint RemainingFeatures[17];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1641,6 +1678,17 @@ internal static unsafe class VulkanApi
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct VkCommandBufferInheritanceInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong RenderPass;
+        public uint Subpass;
+        public ulong Framebuffer;
+        public uint OcclusionQueryEnable, QueryFlags, PipelineStatistics;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VkCommandBufferBeginInfo
     {
         public uint SType;
@@ -1661,6 +1709,14 @@ internal static unsafe class VulkanApi
         public nint* PCommandBuffers;
         public uint SignalSemaphoreCount;
         public ulong* PSignalSemaphores;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSemaphoreCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
     }
 
     [StructLayout(LayoutKind.Sequential)]

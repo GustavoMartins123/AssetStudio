@@ -281,7 +281,7 @@ internal static partial class ShaderPreviewService
         {
             enabled.Add("UNITY_HDR_ON");
         }
-        var known = new HashSet<string>(passes.Where(item => item.Pass.Type == PassType.Normal && item.Pass.HasDirect3D11)
+        var known = new HashSet<string>(passes.Where(item => item.Pass.Type == PassType.Normal && item.Pass.HasGraphicsProgram)
             .SelectMany(item => WithReaderLock(item.Reader, () => item.Reader.GetDeclaredKeywords(item.Pass))), StringComparer.Ordinal);
         // Unity's keyword list belongs to the material. A program observes only the keywords its shader declares.
         string[] unusedKeywords = materialKeywords.Except(known, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
@@ -757,7 +757,7 @@ internal static partial class ShaderPreviewService
         ShaderPreviewDraw? hdrpDistortionDraw = isHdrpDistortionOnly && preparedDraws.Length > 0 ? preparedDraws[0] : null;
         if (hdrpDecalProjector && values.TryGetValue("_AffectEmission", out var affectEmission) && affectEmission.X != 0f)
         {
-            var emissiveDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+            var emissiveDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram &&
                 IsMode(p.Pass, "DecalProjectorForwardEmissive") &&
                 !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
             if (emissiveDef.Pass != null)
@@ -772,7 +772,7 @@ internal static partial class ShaderPreviewService
             && (sceneOptions?.UrpSettings is null or { DecalTechnique: not 2 })
             && (!values.TryGetValue("_AffectEmission", out var urpAffectEmission) || urpAffectEmission.X != 0f))
         {
-            var emissiveDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+            var emissiveDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram &&
                 IsMode(p.Pass, "DecalProjectorForwardEmissive") &&
                 !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
             if (emissiveDef.Pass != null)
@@ -798,7 +798,7 @@ internal static partial class ShaderPreviewService
             && sceneOptions?.UrpSettings is { RequiresDepthNormalsPrepass: true } urpPrepassSettings
             && renderQueue <= 2500)
         {
-            var depthNormalsDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11
+            var depthNormalsDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram
                 && (IsMode(p.Pass, "DepthNormals") || IsMode(p.Pass, "DepthNormalsOnly"))
                 && !IsShaderPassDisabled(material, p.Pass.Name)
                 && !IsShaderPassDisabled(material, p.Pass.LightMode));
@@ -886,7 +886,7 @@ internal static partial class ShaderPreviewService
                 }
 
                 (ShaderPreviewReader Reader, ShaderPreviewSubShader Sub, ShaderPreviewPassDefinition Pass) FindDepthPass(string mode) =>
-                    passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+                    passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram &&
                         p.Pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase) &&
                         !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
             }
@@ -895,7 +895,7 @@ internal static partial class ShaderPreviewService
             && sceneOptions?.ScenePipeline == RenderPipelineKind.Hdrp
             && (!values.TryGetValue("_DistortionEnable", out var distortionEnable) || distortionEnable.X != 0f))
         {
-            var distortionDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasDirect3D11 &&
+            var distortionDef = passes.FirstOrDefault(p => p.Pass.Type == PassType.Normal && p.Pass.HasGraphicsProgram &&
                 IsMode(p.Pass, "DistortionVectors") &&
                 !IsShaderPassDisabled(material, p.Pass.Name) && !IsShaderPassDisabled(material, p.Pass.LightMode));
             if (distortionDef.Pass != null)
@@ -1220,9 +1220,9 @@ internal static partial class ShaderPreviewService
                 dependencies.Add(shaderName, referenced);
             }
             var sourceSub = referenced.SubShaders.FirstOrDefault(sub => pipelineProvider.CanHandle(referenced, sub) &&
-                sub.Passes.Any(p => p.HasDirect3D11 && p.Name.Equals(passName, StringComparison.OrdinalIgnoreCase)))
+                sub.Passes.Any(p => p.HasGraphicsProgram && p.Name.Equals(passName, StringComparison.OrdinalIgnoreCase)))
                 ?? referenced.SubShaders.FirstOrDefault(sub =>
-                    sub.Passes.Any(p => p.HasDirect3D11 && p.Name.Equals(passName, StringComparison.OrdinalIgnoreCase)));
+                    sub.Passes.Any(p => p.HasGraphicsProgram && p.Name.Equals(passName, StringComparison.OrdinalIgnoreCase)));
             if (sourceSub == null)
             {
                 throw new NotSupportedException($"UsePass '{pass.Name}' has no named D3D11 pass in its referenced shader.");

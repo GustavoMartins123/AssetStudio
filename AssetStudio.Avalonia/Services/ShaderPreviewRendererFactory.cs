@@ -43,6 +43,17 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     public IShaderPreviewRenderer Create(ShaderPreviewScene scene)
     {
         ArgumentNullException.ThrowIfNull(scene);
+        if (scene.Operations.OfType<ShaderPreviewProgramOperation>().SelectMany(operation => operation.Stages)
+            .Any(stage => stage.Bytecode.AsSpan().StartsWith("\x03\x02#\x07"u8)))
+        {
+            var requested = _getOverrideSetting()?.Trim();
+            if (!string.IsNullOrEmpty(requested) && ParseBackendOverride(requested) != ShaderPreviewBackendKind.Vulkan)
+                throw new NotSupportedException($"Native SPIR-V conflicts with {BackendOverrideEnvVar}={requested}.");
+            var backend = _getBackends().SingleOrDefault(b => b.Kind == ShaderPreviewBackendKind.Vulkan);
+            if (backend == null || !IsBackendAvailable(backend))
+                throw new PlatformNotSupportedException("Native SPIR-V requires an available Vulkan device.");
+            return new ShaderPreviewRenderer(scene, backend.CreateDevice());
+        }
         return new ShaderPreviewRenderer(scene, CreateDevice());
     }
 

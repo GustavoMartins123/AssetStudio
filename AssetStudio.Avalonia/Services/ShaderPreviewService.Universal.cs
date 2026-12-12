@@ -85,7 +85,7 @@ internal static partial class ShaderPreviewService
             throw new NotSupportedException($"'{reader.Name}' is not a Scriptable Render Pipeline shader.");
         }
 
-        var subShader = reader.SubShaders.FirstOrDefault(sub => IsUniversal(sub) && sub.Passes.Any(pass => pass.HasDirect3D11))
+        var subShader = reader.SubShaders.FirstOrDefault(sub => IsUniversal(sub) && sub.Passes.Any(pass => pass.HasGraphicsProgram))
             ?? throw new NotSupportedException($"'{reader.Name}' has no D3D11 Universal Render Pipeline SubShader.");
 
         var values = new Dictionary<string, NumericsVector4>(reader.Values, StringComparer.Ordinal);
@@ -135,7 +135,7 @@ internal static partial class ShaderPreviewService
         foreach (var mode in UniversalColorModes)
         {
             foreach (var definition in subShader.Passes.Where(pass =>
-                pass.Type == PassType.Normal && pass.HasDirect3D11 && IsMode(pass, mode)
+                pass.Type == PassType.Normal && pass.HasGraphicsProgram && IsMode(pass, mode)
                 && UrpRenderPipelineProvider.Instance.IsColorPass(reader, pass, subShader.Passes, BuiltInLightingPass.None, 1)
                 && !IsShaderPassDisabled(material, pass.Name)
                 && !IsShaderPassDisabled(material, pass.LightMode)))
@@ -159,7 +159,7 @@ internal static partial class ShaderPreviewService
         if (operations.Count == 0)
         {
             foreach (var definition in subShader.Passes.Where(pass =>
-                pass.Type == PassType.Normal && pass.HasDirect3D11
+                pass.Type == PassType.Normal && pass.HasGraphicsProgram
                 && UrpRenderPipelineProvider.Instance.IsColorPass(reader, pass, subShader.Passes, BuiltInLightingPass.None, 1)
                 && !IsShaderPassDisabled(material, pass.Name)
                 && !IsShaderPassDisabled(material, pass.LightMode)))

@@ -29,7 +29,8 @@ internal enum PreviewShaderIrFormat
 internal sealed record PreviewNativeShaderStage(
     PreviewShaderIrFormat IrFormat,
     byte[] Bytecode,
-    string EntryPoint = "main");
+    string EntryPoint = "main",
+    int RuntimeTextureCount = 0);
 
 internal enum PreviewVertexAttributeFormat
 {
@@ -177,7 +178,16 @@ internal sealed record PreviewDeviceCapabilities(
     bool SupportsInstancedDrawing = false,
     bool SupportsIndirectDrawing = false,
     bool SupportsIndex16 = false,
-    bool SupportsIndexBufferOffset = false);
+    bool SupportsIndexBufferOffset = false,
+    uint MaxMultiDrawIndirectCount = 0,
+    int MaxBindlessTextures = 0,
+    bool SupportsIndirectCount = false,
+    bool SupportsAsyncCompute = false,
+    bool SupportsParallelRecording = false)
+{
+    public bool SupportsMultiDrawIndirect => MaxMultiDrawIndirectCount > 1;
+    public bool SupportsBindlessTextures => MaxBindlessTextures > 0;
+}
 
 internal readonly record struct GpuBufferHandle(int Id)
 {
@@ -487,10 +497,20 @@ internal interface IShaderPreviewDevice : IDisposable
         }
         throw new NotSupportedException($"{BackendName} does not support instanced indexed drawing.");
     }
+    void MultiDrawIndexedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount) =>
+        throw new NotSupportedException("Multi-draw indexed indirect is unavailable.");
     void DrawIndexedInstancedIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset) =>
         throw new NotSupportedException($"{BackendName} does not support indirect indexed drawing.");
     void DrawVertices(int vertexCount);
     void DrawAppendPoints(GpuAppendBufferHandle appendBuffer);
+    void MultiDrawIndexedIndirectCount(GpuIndirectBufferHandle argsBuffer, int byteOffset,
+        GpuComputeBufferHandle counter, int counterOffset, int maxDrawCount) =>
+        throw new NotSupportedException("GPU draw counts are unavailable.");
+    void DrawIndexedIndirectParallel(GpuIndirectBufferHandle argsBuffer, int byteOffset, int drawCount, int workers) =>
+        throw new NotSupportedException("Parallel command recording is unavailable.");
+    void DispatchAsync(uint groupsX, uint groupsY, uint groupsZ) =>
+        throw new NotSupportedException("Asynchronous compute is unavailable.");
+    void WaitForCompute() => throw new NotSupportedException("Asynchronous compute is unavailable.");
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
 
     void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample);

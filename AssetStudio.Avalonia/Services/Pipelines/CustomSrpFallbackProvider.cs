@@ -106,7 +106,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
     public ShaderPreviewSubShader? SelectSubShader(ShaderPreviewReader reader, string? shadowFilter) =>
         reader.SubShaders.FirstOrDefault(sub =>
             CanHandle(reader, sub) &&
-            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasDirect3D11));
+            sub.Passes.Any(pass => pass.Type == PassType.Use || pass.HasGraphicsProgram));
 
     public bool IsColorPass(
         ShaderPreviewReader reader,
@@ -115,7 +115,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         BuiltInLightingPass lightingPass,
         int lightCount)
     {
-        if (pass.Type != PassType.Normal || !pass.HasDirect3D11)
+        if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
         {
             return false;
         }
@@ -128,7 +128,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         // Select the highest-priority preferred LightMode that exists among executable passes.
         foreach (string preferred in _profile.PreferredLightModes)
         {
-            if (allPasses.Any(p => p.Type == PassType.Normal && p.HasDirect3D11 &&
+            if (allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram &&
                 p.LightMode.Equals(preferred, StringComparison.OrdinalIgnoreCase)))
             {
                 return pass.LightMode.Equals(preferred, StringComparison.OrdinalIgnoreCase);
@@ -137,7 +137,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
 
         // Fallback: accept the first non-ignored executable pass.
         var firstExecutable = allPasses.FirstOrDefault(p =>
-            p.Type == PassType.Normal && p.HasDirect3D11 &&
+            p.Type == PassType.Normal && p.HasGraphicsProgram &&
             !_profile.IgnoredLightModes.Any(mode => p.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase)));
         return ReferenceEquals(pass, firstExecutable);
     }

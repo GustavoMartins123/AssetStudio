@@ -106,14 +106,15 @@ namespace AssetStudio
             internal static readonly EmbeddedBindings Empty = new([], [], [], [], [], [], []);
         }
 
-        internal SerializedShaderPreview(Shader shader)
+        internal SerializedShaderPreview(Shader shader, bool vulkan = false)
         {
             var form = shader.m_ParsedForm ?? throw new InvalidDataException("The shader has no serialized ShaderLab data.");
             _name = form.m_Name ?? string.Empty;
-            int api = shader.platforms == null ? -1 : Array.IndexOf(shader.platforms, ShaderCompilerPlatform.D3D11);
+            var platform = vulkan ? ShaderCompilerPlatform.Vulkan : ShaderCompilerPlatform.D3D11;
+            int api = shader.platforms == null ? -1 : Array.IndexOf(shader.platforms, platform);
             if (api < 0)
             {
-                throw new NotSupportedException($"'{Name}' has no compiled Direct3D 11 programs.");
+                throw new NotSupportedException($"'{Name}' has no compiled {(vulkan ? "Vulkan" : "Direct3D 11")} programs.");
             }
             if (form.m_SubShaders.Length == 0 && form.m_FallbackName.Length > 0)
             {
@@ -121,7 +122,14 @@ namespace AssetStudio
             }
 
             _version = shader.version != null ? shader.version.ToArray() : [];
-            ExtractD3d11ProgramBlob(
+            var native = vulkan ? MultiIrShaderExtractor.Extract(shader, ShaderCompilerPlatform.Vulkan)
+                .Where(p => p.Vertex != null && p.Fragment != null)
+                .ToLookup(p => (p.SubShaderIndex, p.PassIndex)) : null;
+            if (vulkan)
+            {
+                _segmentOffsets = _segmentCompressedLengths = _segmentDecompressedLengths = [];
+            }
+            else ExtractD3d11ProgramBlob(
                 shader,
                 api,
                 out _hasProgramBlobData,
@@ -171,7 +179,14 @@ namespace AssetStudio
                 var passes = new ShaderPreviewPassDefinition[subShader.m_Passes.Length];
                 for (int p = 0; p < subShader.m_Passes.Length; p++)
                 {
-                    passes[p] = ReadPass(subShader.m_Passes[p], keywordNames, ref nextPassIndex);
+                    var source = subShader.m_Passes[p];
+                    if (native != null && source.m_Type == PassType.Normal)
+                    {
+                        var tags = ReadTags(source.m_State.m_Tags.tags.Length != 0 ? source.m_State.m_Tags : source.m_Tags);
+                        passes[p] = new VulkanPass(source.m_State.m_Name, tags.GetValueOrDefault("LightMode", "Always"),
+                            source.m_State, native[(s, p)].ToArray()) { HasLightModeTag = tags.ContainsKey("LightMode") };
+                    }
+                    else passes[p] = ReadPass(source, keywordNames, ref nextPassIndex);
                 }
                 subShaders[s] = new ShaderPreviewSubShader(ReadTags(subShader.m_Tags), "", passes);
             }
@@ -398,6 +413,9 @@ namespace AssetStudio
                 bytes += 64L + (long)passes.Count * 48L;
                 for (int p = 0; p < passes.Count; p++)
                 {
+                    if (passes[p] is VulkanPass vk)
+                        foreach (var variant in vk.Programs)
+                            foreach (var stage in variant.Stages) bytes += stage.Payload.LongLength + 128;
                     if (passes[p] is Pass pass)
                     {
                         bytes += 256L + (long)pass.Names.Count * 48L + (long)pass.DeclaredKeywordsSet.Count * 24L;
@@ -565,12 +583,70 @@ namespace AssetStudio
         private static string ReadNameIndex(IReadOnlyDictionary<int, string> names, int index) => names.TryGetValue(index, out var name)
             ? name : throw new InvalidDataException($"The shader pass has no name for index {index}.");
 
+        private sealed record VulkanPass(string PassName, string Mode, SerializedShaderState State, ExtractedMultiIrProgram[] Programs)
+            : ShaderPreviewPassDefinition(PassType.Normal, PassName, Mode, "", [], [])
+        {
+            public override bool HasGraphicsProgram => Programs.Length != 0;
+        }
+
+        private static ShaderPreviewStage NativeStage(ExtractedShaderStageIr stage)
+        {
+            if (stage.Format != ShaderIrFormat.SpirV || string.IsNullOrWhiteSpace(stage.EntryPoint))
+                throw new InvalidDataException("Vulkan requires a SPIR-V module with an entry point.");
+            static int Slot(int set, int index)
+            {
+                if ((uint)set > 32 || (uint)index > ushort.MaxValue)
+                    throw new InvalidDataException($"Invalid descriptor set {set}, binding {index}.");
+                return (set << 16) | index;
+            }
+            return new ShaderPreviewStage(stage.Payload,
+                stage.Buffers.Where(b => b.Slot >= 0).Select(b => b with { Slot = Slot(b.DescriptorSet, b.Slot) }).ToArray(),
+                stage.Textures.Select(t => t with
+                {
+                    Slot = Slot(t.DescriptorSet, t.Slot),
+                    SamplerSlot = t.SamplerSlot < 0 ? -1 : Slot(t.DescriptorSet, t.SamplerSlot)
+                }).ToArray())
+            {
+                VertexChannels = stage.VertexChannels,
+                EntryPoint = stage.EntryPoint,
+                StructuredBuffers = stage.StructuredBuffers.Select(b => b with { Slot = Slot(b.DescriptorSet, b.Slot) }).ToArray(),
+                InlineSamplers = stage.InlineSamplers,
+                Uavs = stage.Uavs, SpecializationConstants = stage.SpecializationConstants
+            };
+        }
+
         protected override IEnumerable<IReadOnlyList<string>> GetVariantKeywords(ShaderPreviewPassDefinition pass, ShaderPreviewProgramKind kind) =>
+            pass is VulkanPass vk ? vk.Programs.Where(p => p.GetStage((ShaderStageKind)(kind switch
+            {
+                ShaderPreviewProgramKind.Vertex => ShaderStageKind.Vertex,
+                ShaderPreviewProgramKind.Pixel => ShaderStageKind.Fragment,
+                ShaderPreviewProgramKind.Geometry => ShaderStageKind.Geometry,
+                ShaderPreviewProgramKind.Domain => ShaderStageKind.Domain,
+                ShaderPreviewProgramKind.Hull => ShaderStageKind.Hull,
+                _ => throw new ArgumentOutOfRangeException(nameof(kind))
+            })) != null).Select(p => p.Keywords) :
             pass is Pass definition ? definition.GetVariants(kind).Select(variant => variant.Keywords) : [];
 
         public override LegacyShaderPreviewPass PreparePass(ShaderPreviewSubShader subShader, ShaderPreviewPassDefinition pass,
             IReadOnlySet<string> enabledKeywords, IReadOnlyDictionary<string, NumericsVector4> values)
         {
+            if (pass is VulkanPass vk)
+            {
+                var declared = GetDeclaredKeywords(pass);
+                var requested = enabledKeywords.Where(declared.Contains).ToHashSet(StringComparer.Ordinal);
+                var program = vk.Programs.Where(p => requested.SetEquals(p.Keywords))
+                    .OrderByDescending(p => p.Vertex!.HardwareTier).FirstOrDefault()
+                    ?? throw new NotSupportedException($"No matching Vulkan variant for '{pass.DisplayName}' ({string.Join(", ", requested)}).");
+                int targets = pass.LightMode is "DBufferMesh" or "DBufferProjector" ? (requested.Contains("DECALS_4RT") ? 4 : 3) : 1;
+                return new LegacyShaderPreviewPass(Name, pass.Name, pass.LightMode, program.Keywords,
+                    SerializedShaderPreviewState.ReadPassState(vk.State, values, targets),
+                    NativeStage(program.Vertex!), NativeStage(program.Fragment!))
+                {
+                    Geometry = program.Geometry is { } gs ? NativeStage(gs) : null,
+                    Hull = program.Hull is { } hs ? NativeStage(hs) : null,
+                    Domain = program.Domain is { } ds ? NativeStage(ds) : null
+                };
+            }
             if (pass is not Pass { HasDirect3D11: true } definition)
             {
                 throw new NotSupportedException($"Pass '{pass.DisplayName}' has no Direct3D 11 vertex/pixel program pair.");

@@ -46,6 +46,8 @@ namespace AssetStudio
     public enum ShaderPreviewProgramKind { Pixel, Vertex, Geometry, Hull, Domain, Compute }
     public sealed record ShaderPreviewStage(byte[] Bytecode, ShaderPreviewBuffer[] Buffers, ShaderPreviewTextureBinding[] Textures)
     {
+        public IReadOnlyDictionary<int, int>? VertexChannels { get; init; }
+        public string EntryPoint { get; init; } = "main";
         public ShaderPreviewStructuredBufferBinding[] StructuredBuffers { get; init; } = [];
         public ShaderPreviewSamplerBinding[] InlineSamplers { get; init; } = [];
         public ShaderPreviewUavBinding[] Uavs { get; init; } = [];
@@ -94,6 +96,7 @@ namespace AssetStudio
     {
         public bool HasLightModeTag { get; init; } = true;
         public IReadOnlyList<int> GeometryIndices { get; init; } = [];
+        public virtual bool HasGraphicsProgram => HasDirect3D11;
         public virtual bool HasDirect3D11 => VertexIndices.Count != 0 && FragmentIndices.Count != 0;
         public string DisplayName => Name.Length == 0 ? LightMode : $"{Name} ({LightMode})";
     }
