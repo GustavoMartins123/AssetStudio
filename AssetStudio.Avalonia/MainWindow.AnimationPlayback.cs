@@ -210,4 +210,39 @@ public partial class MainWindow
             SyncAnimationProgressBar(0, GLPreviewControl.AnimTotalFrames);
         }
     }
+
+    private void ExecuteStepAnimationFrame(int delta)
+    {
+        _isAnimationDragging = false;
+        if (_is2dAnimationPreviewActive)
+        {
+            Step2DAnimationFrame(delta);
+            return;
+        }
+
+        if (GLPreviewControl != null && GLPreviewControl.IsVisible && GLPreviewControl.AnimTotalFrames > 0)
+        {
+            GLPreviewControl.StepAnimationFrame(delta);
+            SetAnimationPlaybackPaused(true);
+            SyncAnimationProgressBar(GLPreviewControl.AnimCurrentFrame, GLPreviewControl.AnimTotalFrames);
+        }
+    }
+
+    private void SyncActiveAnimationLoopAndSpeed()
+    {
+        var isLooping = MeshPreview.IsLooping;
+        var speed = MeshPreview.PlaybackSpeed;
+
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.IsAnimationLooping = isLooping;
+            GLPreviewControl.AnimationPlaybackSpeed = speed;
+        }
+
+        if (_is2dAnimationPreviewActive)
+        {
+            Set2DAnimationLooping(isLooping);
+            Set2DAnimationPlaybackSpeed(speed);
+        }
+    }
 }

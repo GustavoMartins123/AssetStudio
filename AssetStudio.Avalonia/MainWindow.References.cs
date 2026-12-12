@@ -91,7 +91,7 @@ public partial class MainWindow
 
         try
         {
-            var snapshot = await Task.Run(() =>
+            var (snapshot, visualSnapshot) = await Task.Run(() =>
             {
                 token.ThrowIfCancellationRequested();
 
@@ -129,7 +129,16 @@ public partial class MainWindow
                     MaxItemsPerDirection = 500
                 };
 
-                return AssetReferencesService.BuildReferences(assetItem, resolvedObj, context, token);
+                var refs = AssetReferencesService.BuildReferences(assetItem, resolvedObj, context, token);
+                var visual = AssetVisualReferencesService.BuildVisualSnapshot(
+                    assetItem,
+                    resolvedObj,
+                    refs,
+                    context,
+                    resolveReferenceObject: reference => ResolveReferenceObjectLightweight(reference),
+                    cancellationToken: token);
+
+                return (refs, visual);
             }, token);
 
             if (token.IsCancellationRequested
@@ -140,6 +149,12 @@ public partial class MainWindow
             }
 
             PreviewSession.CompleteReferencesRequest(requestId, snapshot);
+            PreviewSession.SetVisualReferencesSnapshot(requestId, visualSnapshot);
+
+            if (visualSnapshot.LinkedTextures.Count > 0)
+            {
+                _ = HydrateVisualReferenceThumbnailsAsync(requestId, visualSnapshot.LinkedTextures, token);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -153,6 +168,157 @@ public partial class MainWindow
                 PreviewSession.FailReferencesRequest(requestId, ex.Message);
             }
         }
+    }
+
+    private AssetStudio.Object? ResolveReferenceObjectLightweight(AssetReferenceItem reference)
+    {
+        if (reference == null || string.IsNullOrWhiteSpace(reference.AssetUniqueId))
+        {
+            return null;
+        }
+
+        var handle = assetsManager.ProjectIndex.GetHandle(reference.AssetUniqueId);
+        if (handle != null)
+        {
+            if (handle.RealObject != null)
+            {
+                return handle.RealObject;
+            }
+
+            if (handle.SourceFile != null)
+            {
+                return assetsManager.ResolveHandle(handle);
+            }
+        }
+
+        return null;
+    }
+
+    private async Task HydrateVisualReferenceThumbnailsAsync(
+        long requestId,
+        IReadOnlyList<VisualLinkedTextureItem> cards,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Run(() =>
+            {
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    if (cancellationToken.IsCancellationRequested
+                        || !PreviewSession.IsReferencesRequestCurrent(requestId, cancellationToken))
+                    {
+                        return;
+                    }
+
+                    var card = cards[i];
+                    var tex = card.LiveTexture;
+                    if (tex == null && !string.IsNullOrWhiteSpace(card.TextureReference.AssetUniqueId))
+                    {
+                        tex = ResolveReferenceObjectLightweight(card.TextureReference) as Texture2D;
+                    }
+
+                    if (tex == null)
+                    {
+                        continue;
+                    }
+
+                    var (pngBytes, resText) = AssetVisualReferencesService.DecodeThumbnailPng(
+                        tex,
+                        AssetVisualReferencesService.DefaultThumbnailMaxSide,
+                        cancellationToken);
+                    if (cancellationToken.IsCancellationRequested
+                        || !PreviewSession.IsReferencesRequestCurrent(requestId, cancellationToken))
+                    {
+                        return;
+                    }
+
+                    if (pngBytes != null || !string.IsNullOrEmpty(resText))
+                    {
+                        PreviewSession.UpdateVisualTextureThumbnail(requestId, i, pngBytes, resText);
+                    }
+                }
+            }, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.Log(LoggerEvent.Verbose, $"Visual reference thumbnail hydration skipped: {ex.Message}");
+        }
+    }
+
+    private async Task ExportLinkedAssetsCommandHandlerAsync()
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        var linkedIds = PreviewSession.ExportableLinkedUniqueIds;
+        if (linkedIds == null || linkedIds.Count == 0)
+        {
+            StatusStripUpdate("No exportable linked assets available for the selected item.");
+            return;
+        }
+
+        var toExport = new List<AssetItem>(linkedIds.Count);
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+
+        if (_isArenaAssetListMode)
+        {
+            for (int i = 0; i < linkedIds.Count; i++)
+            {
+                var uid = linkedIds[i];
+                if (string.IsNullOrWhiteSpace(uid) || !seenIds.Add(uid))
+                {
+                    continue;
+                }
+
+                var handle = assetsManager.ProjectIndex.GetHandle(uid);
+                if (handle != null)
+                {
+                    toExport.Add(new AssetItem(handle));
+                }
+            }
+        }
+        else
+        {
+            var byUid = new Dictionary<string, AssetItem>(StringComparer.Ordinal);
+            for (int i = 0; i < _eagerExportableAssets.Count; i++)
+            {
+                var item = _eagerExportableAssets[i];
+                if (item == null)
+                {
+                    continue;
+                }
+
+                var uid = item.Handle?.UniqueID
+                    ?? (item.SourceFile != null ? AssetHandle.BuildUniqueID(item.SourceFile, item.PathID) : item.UniqueID);
+                if (!string.IsNullOrWhiteSpace(uid))
+                {
+                    byUid.TryAdd(uid, item);
+                }
+            }
+
+            for (int i = 0; i < linkedIds.Count; i++)
+            {
+                var uid = linkedIds[i];
+                if (!string.IsNullOrWhiteSpace(uid) && seenIds.Add(uid) && byUid.TryGetValue(uid, out var item))
+                {
+                    toExport.Add(item);
+                }
+            }
+        }
+
+        if (toExport.Count == 0)
+        {
+            StatusStripUpdate("Could not resolve linked exportable assets in the current project.");
+            return;
+        }
+
+        await ExportAssetsList(toExport);
     }
 
     private void ReferencesListBox_DoubleTapped(object? sender, TappedEventArgs e)

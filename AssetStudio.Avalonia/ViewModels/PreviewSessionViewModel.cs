@@ -56,6 +56,90 @@ namespace AssetStudio.Avalonia.ViewModels
         All = Red | Green | Blue | Alpha,
     }
 
+    public sealed class VisualLinkedTextureCardViewModel : ViewModelBase, IDisposable
+    {
+        private global::Avalonia.Media.Imaging.Bitmap? _thumbnail;
+        private string _resolutionText;
+
+        public VisualLinkedTextureCardViewModel(VisualLinkedTextureItem item)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            TextureReference = item.TextureReference;
+            TextureName = !string.IsNullOrWhiteSpace(item.TextureName) ? item.TextureName : item.TextureReference.Name;
+            SlotLabel = !string.IsNullOrWhiteSpace(item.SlotLabel) ? item.SlotLabel : "Texture";
+            OwnerMaterialName = item.OwnerMaterialName ?? string.Empty;
+            OwnerMaterialReference = item.OwnerMaterialReference;
+            _resolutionText = item.ResolutionText ?? string.Empty;
+        }
+
+        public AssetReferenceItem TextureReference { get; }
+        public string TextureName { get; }
+        public string SlotLabel { get; }
+        public string OwnerMaterialName { get; }
+        public AssetReferenceItem? OwnerMaterialReference { get; }
+        public bool IsNavigable => TextureReference.IsNavigable;
+
+        public string ResolutionText => _resolutionText;
+
+        public string MetaLine =>
+            !string.IsNullOrWhiteSpace(OwnerMaterialName) && !string.IsNullOrWhiteSpace(_resolutionText)
+                ? $"{OwnerMaterialName} • {_resolutionText}"
+                : !string.IsNullOrWhiteSpace(OwnerMaterialName)
+                    ? OwnerMaterialName
+                    : _resolutionText;
+
+        public string TooltipText =>
+            !string.IsNullOrWhiteSpace(OwnerMaterialName)
+                ? $"{TextureName}\nSlot: {SlotLabel}\nMaterial: {OwnerMaterialName}" + (!string.IsNullOrWhiteSpace(_resolutionText) ? $"\nSize: {_resolutionText}" : string.Empty)
+                : $"{TextureName}\nSlot: {SlotLabel}" + (!string.IsNullOrWhiteSpace(_resolutionText) ? $"\nSize: {_resolutionText}" : string.Empty);
+
+        public global::Avalonia.Media.Imaging.Bitmap? Thumbnail => _thumbnail;
+
+        public bool HasThumbnail => _thumbnail != null;
+
+        public void SetThumbnail(byte[]? pngBytes, string? resolutionText)
+        {
+            if (!string.IsNullOrWhiteSpace(resolutionText)
+                && !string.Equals(_resolutionText, resolutionText, StringComparison.Ordinal))
+            {
+                _resolutionText = resolutionText!;
+                OnPropertyChanged(nameof(ResolutionText));
+                OnPropertyChanged(nameof(MetaLine));
+                OnPropertyChanged(nameof(TooltipText));
+            }
+
+            if (pngBytes == null || pngBytes.Length == 0)
+            {
+                return;
+            }
+
+            global::Avalonia.Media.Imaging.Bitmap? next = null;
+            try
+            {
+                using var ms = new System.IO.MemoryStream(pngBytes, writable: false);
+                next = new global::Avalonia.Media.Imaging.Bitmap(ms);
+            }
+            catch
+            {
+                next?.Dispose();
+                return;
+            }
+
+            var previous = _thumbnail;
+            _thumbnail = next;
+            OnPropertyChanged(nameof(Thumbnail));
+            OnPropertyChanged(nameof(HasThumbnail));
+            previous?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            var previous = _thumbnail;
+            _thumbnail = null;
+            previous?.Dispose();
+        }
+    }
+
     public sealed class AssemblyExplorerFilterOption
     {
         public string? AssemblyShortName { get; }
@@ -115,6 +199,17 @@ namespace AssetStudio.Avalonia.ViewModels
         private AssetReferenceItem? _selectedReferenceItem;
         private IReadOnlyList<AssetReferenceItem> _allReferencedBy = Array.Empty<AssetReferenceItem>();
         private IReadOnlyList<AssetReferenceItem> _allReferences = Array.Empty<AssetReferenceItem>();
+        private ReferencesTypeFilter _activeReferencesTypeFilter = ReferencesTypeFilter.All;
+        private bool _isVisualReferencesExpanded = true;
+        private string _visualTexturesSectionTitle = "Linked Textures";
+        private string _visualOutfitsSectionTitle = "Used On Models / Outfits";
+        private IReadOnlyList<string> _exportableLinkedUniqueIds = Array.Empty<string>();
+        private string _refFilterAllLabel = "All (0)";
+        private string _refFilterTexturesLabel = "Textures (0)";
+        private string _refFilterMaterialsLabel = "Materials (0)";
+        private string _refFilterMeshesLabel = "Meshes (0)";
+        private string _refFilterAnimationsLabel = "Animations (0)";
+        private string _refFilterObjectsLabel = "Objects (0)";
         private bool _isDialogueCardsVisible;
         private bool _hasDialoguePreview;
         private TextAssetDisplayMode _dialogueDisplayMode = TextAssetDisplayMode.Cards;
@@ -223,6 +318,8 @@ namespace AssetStudio.Avalonia.ViewModels
             PreviewCandidates = new BulkObservableCollection<PreviewCandidateItem>();
             FilteredReferencedByItems = new BulkObservableCollection<AssetReferenceItem>();
             FilteredReferencesItems = new BulkObservableCollection<AssetReferenceItem>();
+            VisualLinkedTextures = new BulkObservableCollection<VisualLinkedTextureCardViewModel>();
+            VisualOutfitTargets = new BulkObservableCollection<VisualOutfitTargetItem>();
             MonoBehaviourTreeRoots = new BulkObservableCollection<AssetPropertyNode>();
             InspectorComponents = new BulkObservableCollection<GameObjectComponentInfo>();
             AssemblyFilterOptions = new BulkObservableCollection<AssemblyExplorerFilterOption>();
@@ -563,6 +660,125 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             get => _isReferencesLoading;
             set => SetProperty(ref _isReferencesLoading, value);
+        }
+
+        public BulkObservableCollection<VisualLinkedTextureCardViewModel> VisualLinkedTextures { get; }
+
+        public BulkObservableCollection<VisualOutfitTargetItem> VisualOutfitTargets { get; }
+
+        public bool HasVisualLinkedTextures => VisualLinkedTextures.Count > 0;
+
+        public bool HasVisualOutfitTargets => VisualOutfitTargets.Count > 0;
+
+        public bool HasVisualReferences => HasVisualLinkedTextures || HasVisualOutfitTargets;
+
+        public bool IsVisualReferencesExpanded
+        {
+            get => _isVisualReferencesExpanded;
+            set
+            {
+                if (SetProperty(ref _isVisualReferencesExpanded, value))
+                {
+                    OnPropertyChanged(nameof(VisualReferencesToggleGlyph));
+                }
+            }
+        }
+
+        public string VisualReferencesToggleGlyph => _isVisualReferencesExpanded ? "▾" : "▸";
+
+        public string VisualReferencesHeaderText =>
+            HasVisualLinkedTextures && HasVisualOutfitTargets
+                ? $"Visual Outfit & Textures ({VisualLinkedTextures.Count} textures • {VisualOutfitTargets.Count} models)"
+                : HasVisualLinkedTextures
+                    ? $"{_visualTexturesSectionTitle} ({VisualLinkedTextures.Count})"
+                    : $"{_visualOutfitsSectionTitle} ({VisualOutfitTargets.Count})";
+
+        public string VisualTexturesSectionHeader => $"{_visualTexturesSectionTitle} ({VisualLinkedTextures.Count})";
+
+        public string VisualOutfitsSectionHeader => $"{_visualOutfitsSectionTitle} ({VisualOutfitTargets.Count})";
+
+        public IReadOnlyList<string> ExportableLinkedUniqueIds => _exportableLinkedUniqueIds;
+
+        public int ExportableLinkedCount => _exportableLinkedUniqueIds.Count;
+
+        public bool HasExportableLinkedAssets => _exportableLinkedUniqueIds.Count > 1;
+
+        public string ExportLinkedButtonText => $"Export Linked ({_exportableLinkedUniqueIds.Count})";
+
+        public ReferencesTypeFilter ActiveReferencesTypeFilter
+        {
+            get => _activeReferencesTypeFilter;
+            set
+            {
+                if (SetProperty(ref _activeReferencesTypeFilter, value))
+                {
+                    NotifyReferencesFilterChipStates();
+                    ApplyReferencesFilterCore();
+                }
+            }
+        }
+
+        public bool IsRefFilterAll => _activeReferencesTypeFilter == ReferencesTypeFilter.All;
+        public bool IsRefFilterTextures => _activeReferencesTypeFilter == ReferencesTypeFilter.Textures;
+        public bool IsRefFilterMaterials => _activeReferencesTypeFilter == ReferencesTypeFilter.Materials;
+        public bool IsRefFilterMeshes => _activeReferencesTypeFilter == ReferencesTypeFilter.Meshes;
+        public bool IsRefFilterAnimations => _activeReferencesTypeFilter == ReferencesTypeFilter.Animations;
+        public bool IsRefFilterObjects => _activeReferencesTypeFilter == ReferencesTypeFilter.Objects;
+
+        public string RefFilterAllLabel
+        {
+            get => _refFilterAllLabel;
+            private set => SetProperty(ref _refFilterAllLabel, value);
+        }
+
+        public string RefFilterTexturesLabel
+        {
+            get => _refFilterTexturesLabel;
+            private set => SetProperty(ref _refFilterTexturesLabel, value);
+        }
+
+        public string RefFilterMaterialsLabel
+        {
+            get => _refFilterMaterialsLabel;
+            private set => SetProperty(ref _refFilterMaterialsLabel, value);
+        }
+
+        public string RefFilterMeshesLabel
+        {
+            get => _refFilterMeshesLabel;
+            private set => SetProperty(ref _refFilterMeshesLabel, value);
+        }
+
+        public string RefFilterAnimationsLabel
+        {
+            get => _refFilterAnimationsLabel;
+            private set => SetProperty(ref _refFilterAnimationsLabel, value);
+        }
+
+        public string RefFilterObjectsLabel
+        {
+            get => _refFilterObjectsLabel;
+            private set => SetProperty(ref _refFilterObjectsLabel, value);
+        }
+
+        public void ToggleVisualReferencesExpanded()
+        {
+            IsVisualReferencesExpanded = !IsVisualReferencesExpanded;
+        }
+
+        public void SetReferencesTypeFilter(ReferencesTypeFilter filter)
+        {
+            ActiveReferencesTypeFilter = filter;
+        }
+
+        private void NotifyReferencesFilterChipStates()
+        {
+            OnPropertyChanged(nameof(IsRefFilterAll));
+            OnPropertyChanged(nameof(IsRefFilterTextures));
+            OnPropertyChanged(nameof(IsRefFilterMaterials));
+            OnPropertyChanged(nameof(IsRefFilterMeshes));
+            OnPropertyChanged(nameof(IsRefFilterAnimations));
+            OnPropertyChanged(nameof(IsRefFilterObjects));
         }
 
         public string ReferencesFilterText
@@ -1483,6 +1699,96 @@ namespace AssetStudio.Avalonia.ViewModels
             return true;
         }
 
+        public bool SetVisualReferencesSnapshot(long requestId, AssetVisualReferencesSnapshot visualSnapshot)
+        {
+            ArgumentNullException.ThrowIfNull(visualSnapshot);
+            if (!_referencesCoordinator.IsCurrent(requestId))
+            {
+                return false;
+            }
+
+            _dispatchToUi(() =>
+            {
+                if (!_referencesCoordinator.IsCurrent(requestId))
+                {
+                    return;
+                }
+
+                lock (_stateLock)
+                {
+                    DisposeVisualTextureCardsCore();
+                    var cards = new List<VisualLinkedTextureCardViewModel>(visualSnapshot.LinkedTextures.Count);
+                    for (int i = 0; i < visualSnapshot.LinkedTextures.Count; i++)
+                    {
+                        cards.Add(new VisualLinkedTextureCardViewModel(visualSnapshot.LinkedTextures[i]));
+                    }
+
+                    VisualLinkedTextures.ReplaceAll(cards);
+                    VisualOutfitTargets.ReplaceAll(visualSnapshot.LinkedOutfitTargets);
+                    _visualTexturesSectionTitle = string.IsNullOrWhiteSpace(visualSnapshot.LinkedTexturesSectionTitle)
+                        ? "Linked Textures"
+                        : visualSnapshot.LinkedTexturesSectionTitle;
+                    _visualOutfitsSectionTitle = string.IsNullOrWhiteSpace(visualSnapshot.LinkedOutfitsSectionTitle)
+                        ? "Used On Models / Outfits"
+                        : visualSnapshot.LinkedOutfitsSectionTitle;
+                    _exportableLinkedUniqueIds = visualSnapshot.ExportableLinkedUniqueIds ?? Array.Empty<string>();
+                    NotifyVisualReferencesChangedCore();
+                }
+            });
+            return true;
+        }
+
+        public void UpdateVisualTextureThumbnail(long requestId, int cardIndex, byte[]? pngBytes, string? resolutionText)
+        {
+            if (!_referencesCoordinator.IsCurrent(requestId))
+            {
+                return;
+            }
+
+            _dispatchToUi(() =>
+            {
+                if (!_referencesCoordinator.IsCurrent(requestId))
+                {
+                    return;
+                }
+
+                lock (_stateLock)
+                {
+                    if ((uint)cardIndex < (uint)VisualLinkedTextures.Count)
+                    {
+                        VisualLinkedTextures[cardIndex].SetThumbnail(pngBytes, resolutionText);
+                    }
+                }
+            });
+        }
+
+        private void DisposeVisualTextureCardsCore()
+        {
+            for (int i = 0; i < VisualLinkedTextures.Count; i++)
+            {
+                VisualLinkedTextures[i].Dispose();
+            }
+
+            if (VisualLinkedTextures.Count > 0)
+            {
+                VisualLinkedTextures.Clear();
+            }
+        }
+
+        private void NotifyVisualReferencesChangedCore()
+        {
+            OnPropertyChanged(nameof(HasVisualLinkedTextures));
+            OnPropertyChanged(nameof(HasVisualOutfitTargets));
+            OnPropertyChanged(nameof(HasVisualReferences));
+            OnPropertyChanged(nameof(VisualReferencesHeaderText));
+            OnPropertyChanged(nameof(VisualTexturesSectionHeader));
+            OnPropertyChanged(nameof(VisualOutfitsSectionHeader));
+            OnPropertyChanged(nameof(ExportableLinkedUniqueIds));
+            OnPropertyChanged(nameof(ExportableLinkedCount));
+            OnPropertyChanged(nameof(HasExportableLinkedAssets));
+            OnPropertyChanged(nameof(ExportLinkedButtonText));
+        }
+
         public bool FailReferencesRequest(long requestId, string errorMessage)
         {
             if (!_referencesCoordinator.IsCurrent(requestId))
@@ -1552,8 +1858,34 @@ namespace AssetStudio.Avalonia.ViewModels
                 FilteredReferencesItems.Clear();
             }
 
+            bool hadVisualState = VisualLinkedTextures.Count > 0
+                || VisualOutfitTargets.Count > 0
+                || _exportableLinkedUniqueIds.Count > 0
+                || !string.Equals(_visualTexturesSectionTitle, "Linked Textures", StringComparison.Ordinal)
+                || !string.Equals(_visualOutfitsSectionTitle, "Used On Models / Outfits", StringComparison.Ordinal);
+
+            DisposeVisualTextureCardsCore();
+            if (VisualOutfitTargets.Count > 0)
+            {
+                VisualOutfitTargets.Clear();
+            }
+
+            _exportableLinkedUniqueIds = Array.Empty<string>();
+            _visualTexturesSectionTitle = "Linked Textures";
+            _visualOutfitsSectionTitle = "Used On Models / Outfits";
+            if (hadVisualState)
+            {
+                NotifyVisualReferencesChangedCore();
+            }
+
             IsReferencesLoading = false;
             SetProperty(ref _referencesFilterText, string.Empty, nameof(ReferencesFilterText));
+            if (SetProperty(ref _activeReferencesTypeFilter, ReferencesTypeFilter.All, nameof(ActiveReferencesTypeFilter)))
+            {
+                NotifyReferencesFilterChipStates();
+            }
+
+            UpdateReferencesFilterChipCountsCore();
             ReferencesTargetTitle = DefaultReferencesTargetTitle;
             ReferencesHeaderSummary = DefaultReferencesSummary;
             ReferencedBySectionHeader = DefaultReferencedByHeader;
@@ -1565,8 +1897,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyReferencesFilterCore()
         {
+            UpdateReferencesFilterChipCountsCore();
+
             var filter = _referencesFilterText?.Trim();
-            var hasFilter = !string.IsNullOrEmpty(filter);
+            var hasTextFilter = !string.IsNullOrEmpty(filter);
+            var typeFilter = _activeReferencesTypeFilter;
+            var hasTypeFilter = typeFilter != ReferencesTypeFilter.All;
+            var hasFilter = hasTextFilter || hasTypeFilter;
 
             List<AssetReferenceItem> filteredUsedBy;
             List<AssetReferenceItem> filteredUses;
@@ -1584,18 +1921,22 @@ namespace AssetStudio.Avalonia.ViewModels
                 filteredUsedBy = new List<AssetReferenceItem>();
                 for (var i = 0; i < _allReferencedBy.Count; i++)
                 {
-                    if (_allReferencedBy[i].MatchesFilter(filter))
+                    var item = _allReferencedBy[i];
+                    if ((!hasTypeFilter || AssetVisualReferencesService.MatchesTypeFilter(item.AssetType, typeFilter))
+                        && (!hasTextFilter || item.MatchesFilter(filter)))
                     {
-                        filteredUsedBy.Add(_allReferencedBy[i]);
+                        filteredUsedBy.Add(item);
                     }
                 }
 
                 filteredUses = new List<AssetReferenceItem>();
                 for (var i = 0; i < _allReferences.Count; i++)
                 {
-                    if (_allReferences[i].MatchesFilter(filter))
+                    var item = _allReferences[i];
+                    if ((!hasTypeFilter || AssetVisualReferencesService.MatchesTypeFilter(item.AssetType, typeFilter))
+                        && (!hasTextFilter || item.MatchesFilter(filter)))
                     {
-                        filteredUses.Add(_allReferences[i]);
+                        filteredUses.Add(item);
                     }
                 }
             }
@@ -1632,6 +1973,54 @@ namespace AssetStudio.Avalonia.ViewModels
                         CultureInfo.InvariantCulture,
                         $"Used by {_allReferencedBy.Count:N0} asset(s) • Uses {_allReferences.Count:N0} asset(s)");
             }
+        }
+
+        private void UpdateReferencesFilterChipCountsCore()
+        {
+            int total = _allReferencedBy.Count + _allReferences.Count;
+            int textures = 0;
+            int materials = 0;
+            int meshes = 0;
+            int animations = 0;
+            int objects = 0;
+
+            void Count(IReadOnlyList<AssetReferenceItem> list)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var type = list[i].AssetType;
+                    if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Textures))
+                    {
+                        textures++;
+                    }
+                    else if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Materials))
+                    {
+                        materials++;
+                    }
+                    else if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Meshes))
+                    {
+                        meshes++;
+                    }
+                    else if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Animations))
+                    {
+                        animations++;
+                    }
+                    else
+                    {
+                        objects++;
+                    }
+                }
+            }
+
+            Count(_allReferencedBy);
+            Count(_allReferences);
+
+            RefFilterAllLabel = $"All ({total})";
+            RefFilterTexturesLabel = $"Textures ({textures})";
+            RefFilterMaterialsLabel = $"Materials ({materials})";
+            RefFilterMeshesLabel = $"Meshes ({meshes})";
+            RefFilterAnimationsLabel = $"Animations ({animations})";
+            RefFilterObjectsLabel = $"Objects ({objects})";
         }
 
         public void CancelPending()
@@ -3095,6 +3484,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void Dispose()
         {
+            DisposeVisualTextureCardsCore();
             ShaderPreview.Dispose();
             _previewCoordinator.Dispose();
             _dumpCoordinator.Dispose();

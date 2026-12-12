@@ -195,8 +195,8 @@ public partial class MainWindow
                         totalFrames: _2dAnimFrames.Count,
                         fps: sampleRate,
                         durationSeconds: _2dAnimDuration,
-                        isLooping: true,
-                        playbackSpeed: 1.0);
+                        isLooping: MeshPreview.IsLooping,
+                        playbackSpeed: MeshPreview.PlaybackSpeed);
                     _2dAnimClock.Play();
 
                     PreviewSession.ActivateSurface(
@@ -268,6 +268,13 @@ public partial class MainWindow
 
         var snapshot = _2dAnimClock.Advance();
         Render2DAnimationFrame(snapshot.CurrentTimeSeconds, forceUpdate: false);
+        if (snapshot.IsCompleted && !snapshot.IsPlaying)
+        {
+            _2dAnimPaused = true;
+            _2dAnimTimer?.Stop();
+            MeshPreview.Pause();
+            SetAnimationPlaybackPaused(true);
+        }
     }
 
     private void Render2DAnimationFrame(double loopTimeSeconds, bool forceUpdate = true)
@@ -313,6 +320,12 @@ public partial class MainWindow
             return;
         }
 
+        if (!MeshPreview.IsLooping && _2dAnimFrames.Count > 1 && _2dAnimCurrentFrameIndex >= _2dAnimFrames.Count - 1)
+        {
+            Restart2DAnimation();
+            return;
+        }
+
         _2dAnimClock.Resume();
         _2dAnimPaused = false;
         _2dAnimTimer?.Start();
@@ -346,6 +359,32 @@ public partial class MainWindow
         var targetTime = _2dAnimKeyframeTimes[clamped];
         _2dAnimClock.SeekTime(targetTime);
         Render2DAnimationFrame(targetTime, forceUpdate: true);
+    }
+
+    private void Step2DAnimationFrame(int delta)
+    {
+        if (!_is2dAnimationPreviewActive || _2dAnimFrames.Count == 0)
+        {
+            return;
+        }
+
+        Pause2DAnimation();
+        var total = _2dAnimFrames.Count;
+        int next = MeshPreview.IsLooping
+            ? ((_2dAnimCurrentFrameIndex + delta) % total + total) % total
+            : Math.Clamp(_2dAnimCurrentFrameIndex + delta, 0, total - 1);
+        Seek2DAnimationFrame(next);
+        SyncAnimationProgressBar(next, total);
+    }
+
+    private void Set2DAnimationLooping(bool isLooping)
+    {
+        _2dAnimClock.SetLooping(isLooping);
+    }
+
+    private void Set2DAnimationPlaybackSpeed(double speed)
+    {
+        _2dAnimClock.SetPlaybackSpeed(speed);
     }
 
     private void Set2DAnimationFrame(global::Avalonia.Media.Imaging.Bitmap bitmap)

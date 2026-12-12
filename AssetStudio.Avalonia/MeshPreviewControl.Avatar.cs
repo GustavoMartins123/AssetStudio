@@ -28,6 +28,7 @@ namespace AssetStudio.Avalonia
             public int[]? BoneToSkeletonNodeMap { get; init; }
             public int RigidAttachNodeIndex { get; init; } = -1;
             public Matrix4 RigidLocalOffset { get; init; } = Matrix4.Identity;
+            internal Services.Scene3DBlendShapes? BlendShapes { get; init; }
         }
 
         internal sealed class PreparedAvatarPartRuntime
@@ -45,6 +46,7 @@ namespace AssetStudio.Avalonia
             public int[]? BoneToSkeletonNodeMap { get; init; }
             public int RigidAttachNodeIndex { get; init; } = -1;
             public Matrix4 RigidLocalOffset { get; init; } = Matrix4.Identity;
+            internal Services.Scene3DBlendShapes? BlendShapes { get; init; }
             public int VertexOffset { get; init; }
             public int VertexCount { get; init; }
             public int IndexOffset { get; init; }
@@ -80,6 +82,7 @@ namespace AssetStudio.Avalonia
             public Vector3[][]? AnimatedMeshVertices { get; init; }
             public Vector3[][]? AnimatedMeshNormals { get; init; }
             public IReadOnlyList<PreparedAvatarPartRuntime>? CompositeParts { get; init; }
+            internal Services.Scene3DBlendShapes? BlendShapes { get; init; }
             public float Fps { get; init; } = 30f;
             public bool IsAnimated => AnimationFrames != null && AnimationFrames.Length > 0;
             public bool IsComposite => CompositeParts != null && CompositeParts.Count > 0;
@@ -208,7 +211,8 @@ namespace AssetStudio.Avalonia
             Vector3[]? precomputedSourceVertices = null,
             Vector3? precomputedMin = null,
             Vector3? precomputedMax = null,
-            PreviewMeshGeometry? precomputedReferenceMesh = null)
+            PreviewMeshGeometry? precomputedReferenceMesh = null,
+            Services.Scene3DBlendShapes? blendShapes = null)
         {
             m_Mesh.EnsureProcessed();
             if (m_Mesh.m_VertexCount <= 0
@@ -245,6 +249,7 @@ namespace AssetStudio.Avalonia
                 sourceNormals = BuildCalculatedNormals(sourceVertexData, ExtractMeshIndices(m_Indices));
             }
 
+            var safeFps = fps > 0f && float.IsFinite(fps) ? fps : 30f;
             var animMin = new Vector3(float.MaxValue);
             var animMax = new Vector3(float.MinValue);
             Vector3[][]? localAnimatedMeshVerts = BuildAnimatedAvatarReferenceVerticesAndNormals(
@@ -257,7 +262,9 @@ namespace AssetStudio.Avalonia
                 ref animMin,
                 ref animMax,
                 expandBounds: true,
-                out var localAnimatedMeshNormals);
+                out var localAnimatedMeshNormals,
+                blendShapes: blendShapes,
+                fps: safeFps);
 
             var firstFrameBones = frames[0];
             foreach (var frame in frames)
@@ -331,6 +338,7 @@ namespace AssetStudio.Avalonia
                 BoneMatrices = boneMatrices,
                 AnimatedMeshVertices = localAnimatedMeshVerts,
                 AnimatedMeshNormals = localAnimatedMeshNormals,
+                BlendShapes = blendShapes,
                 Fps = fps > 0 ? fps : 30f
             };
         }
@@ -517,6 +525,7 @@ namespace AssetStudio.Avalonia
                     BoneToSkeletonNodeMap = isSkinned ? spec.BoneToSkeletonNodeMap : null,
                     RigidAttachNodeIndex = isSkinned ? -1 : spec.RigidAttachNodeIndex,
                     RigidLocalOffset = spec.RigidLocalOffset,
+                    BlendShapes = spec.BlendShapes,
                     VertexOffset = totalVertexCount,
                     VertexCount = referenceMesh.Vertices.Length,
                     IndexOffset = totalIndexCount,
@@ -578,11 +587,38 @@ namespace AssetStudio.Avalonia
             Vector3[]? destNormals,
             ref Vector3 min,
             ref Vector3 max,
-            bool expandBounds)
+            bool expandBounds,
+            float frameTime = 0f,
+            Vector3[]? morphPosScratch = null,
+            Vector3[]? morphNormScratch = null)
         {
             var refSourceIndices = part.ReferenceMesh.SourceVertexIndices;
             var sourceVerts = part.SourceVertices;
             var sourceNorms = part.SourceNormals;
+            if (part.BlendShapes != null && (part.BlendShapes.HasAnimatedWeights || part.BlendShapes.HasBaseWeights))
+            {
+                var morphedPos = morphPosScratch != null && morphPosScratch.Length == sourceVerts.Length
+                    ? morphPosScratch
+                    : new Vector3[sourceVerts.Length];
+                Array.Copy(sourceVerts, morphedPos, sourceVerts.Length);
+
+                Vector3[]? morphedNorm = null;
+                if (sourceNorms != null && destNormals != null)
+                {
+                    morphedNorm = morphNormScratch != null && morphNormScratch.Length == sourceNorms.Length
+                        ? morphNormScratch
+                        : new Vector3[sourceNorms.Length];
+                    Array.Copy(sourceNorms, morphedNorm, sourceNorms.Length);
+                }
+
+                part.BlendShapes.ApplyAtTimeToVector3(frameTime, morphedPos, morphedNorm);
+                sourceVerts = morphedPos;
+                if (morphedNorm != null)
+                {
+                    sourceNorms = morphedNorm;
+                }
+            }
+
             var vOff = part.VertexOffset;
 
             if (part.IsSkinned
@@ -997,15 +1033,33 @@ namespace AssetStudio.Avalonia
 
             if (hasParts)
             {
+                var safeFps = fps > 0f && float.IsFinite(fps) ? fps : 30f;
                 var precomputeNormals = (long)frameCount * totalVertexCount <= MaxPrecomputedNormalVertexFrames;
                 localAnimatedVerts = new Vector3[frameCount][];
                 localAnimatedNormals = precomputeNormals ? new Vector3[frameCount][] : null;
+
+                Vector3[]?[]? partMorphPosScratch = null;
+                Vector3[]?[]? partMorphNormScratch = null;
+                for (var p = 0; p < parts.Count; p++)
+                {
+                    if (parts[p].BlendShapes != null)
+                    {
+                        partMorphPosScratch ??= new Vector3[]?[parts.Count];
+                        partMorphPosScratch[p] = new Vector3[parts[p].SourceVertices.Length];
+                        if (precomputeNormals && parts[p].SourceNormals != null)
+                        {
+                            partMorphNormScratch ??= new Vector3[]?[parts.Count];
+                            partMorphNormScratch[p] = new Vector3[parts[p].SourceNormals!.Length];
+                        }
+                    }
+                }
 
                 for (var f = 0; f < frameCount; f++)
                 {
                     var frameVerts = new Vector3[totalVertexCount];
                     var frameNormals = precomputeNormals ? new Vector3[totalVertexCount] : null;
                     var frameMats = skeletonWorldMatrices[f];
+                    var frameTime = f / safeFps;
                     for (var p = 0; p < parts.Count; p++)
                     {
                         TransformCompositePartPose(
@@ -1015,7 +1069,10 @@ namespace AssetStudio.Avalonia
                             frameNormals,
                             ref animMin,
                             ref animMax,
-                            expandBounds: true);
+                            expandBounds: true,
+                            frameTime: frameTime,
+                            morphPosScratch: partMorphPosScratch?[p],
+                            morphNormScratch: partMorphNormScratch?[p]);
                     }
 
                     localAnimatedVerts[f] = frameVerts;
@@ -1114,6 +1171,7 @@ namespace AssetStudio.Avalonia
             avatarReferenceSourceIndices = prepared.SourceIndices;
             avatarReferenceMin = prepared.SourceMeshMin;
             avatarReferenceMax = prepared.SourceMeshMax;
+            avatarReferenceBlendShapes = prepared.BlendShapes;
             avatarCompositeParts = prepared.CompositeParts;
             avatarStaticSkeletonWorldMatrices = prepared.StaticSkeletonWorldMatrices;
             vertexData = prepared.IsAnimated && prepared.AnimatedMeshVertices != null && prepared.AnimatedMeshVertices.Length > 0
@@ -1265,6 +1323,39 @@ namespace AssetStudio.Avalonia
             });
         }
 
+        public bool IsAnimationLooping
+        {
+            get => animLooping;
+            set
+            {
+                if (animLooping == value)
+                {
+                    return;
+                }
+
+                animLooping = value;
+                animClock.SetLooping(value);
+            }
+        }
+
+        public double AnimationPlaybackSpeed
+        {
+            get => animPlaybackSpeed;
+            set
+            {
+                var clamped = double.IsFinite(value) && value > 0.0
+                    ? Math.Clamp(value, 0.1, 4.0)
+                    : 1.0;
+                if (Math.Abs(animPlaybackSpeed - clamped) <= 1e-6)
+                {
+                    return;
+                }
+
+                animPlaybackSpeed = clamped;
+                animClock.SetPlaybackSpeed(clamped);
+            }
+        }
+
         private void StartAnimationTimer()
         {
             if (animTimer != null)
@@ -1281,8 +1372,8 @@ namespace AssetStudio.Avalonia
                 totalFrames: totalFrames,
                 fps: safeFps,
                 durationSeconds: 0.0,
-                isLooping: true,
-                playbackSpeed: 1.0);
+                isLooping: animLooping,
+                playbackSpeed: animPlaybackSpeed);
             animCurrentFrame = 0;
 
             animTimer = new global::Avalonia.Threading.DispatcherTimer
@@ -1314,9 +1405,19 @@ namespace AssetStudio.Avalonia
             if (!isAnimPlaying)
             {
                 animPausedByHiddenTab = false;
-                animClock.Resume();
+                if (!animLooping && animCurrentFrame >= AnimTotalFrames - 1 && AnimTotalFrames > 1)
+                {
+                    var restarted = animClock.Restart();
+                    ApplyAnimationFrame(restarted.CurrentFrame, forceUpdate: true);
+                }
+                else
+                {
+                    animClock.Resume();
+                }
+
                 animTimer.Start();
                 isAnimPlaying = true;
+                AnimationPlaybackStateChanged?.Invoke(true);
             }
         }
 
@@ -1328,7 +1429,30 @@ namespace AssetStudio.Avalonia
                 animClock.Pause();
                 animTimer.Stop();
                 isAnimPlaying = false;
+                AnimationPlaybackStateChanged?.Invoke(false);
             }
+        }
+
+        public void StepAnimationFrame(int delta)
+        {
+            var total = AnimTotalFrames;
+            if (total <= 0)
+            {
+                return;
+            }
+
+            PauseAnimation();
+            int nextFrame;
+            if (animLooping)
+            {
+                nextFrame = ((animCurrentFrame + delta) % total + total) % total;
+            }
+            else
+            {
+                nextFrame = Math.Clamp(animCurrentFrame + delta, 0, total - 1);
+            }
+
+            SeekAnimationFrame(nextFrame);
         }
 
         public void SuspendForHiddenTab()
@@ -1418,6 +1542,7 @@ namespace AssetStudio.Avalonia
             staticParentIndices = null;
             avatarReferenceBoneMatrices = null;
             avatarReferenceParentIndices = null;
+            avatarReferenceBlendShapes = null;
 
             lock (meshLock)
             {
@@ -1445,6 +1570,7 @@ namespace AssetStudio.Avalonia
             avatarReferenceSourceIndices = null;
             avatarReferenceBoneMatrices = null;
             avatarReferenceParentIndices = null;
+            avatarReferenceBlendShapes = null;
             avatarCompositeParts = null;
             avatarStaticSkeletonWorldMatrices = null;
             boneLinesVertexCount = 0;
@@ -1594,15 +1720,19 @@ namespace AssetStudio.Avalonia
             ref Vector3 min,
             ref Vector3 max,
             bool expandBounds,
-            out Vector3[][]? animatedNormals)
+            out Vector3[][]? animatedNormals,
+            Services.Scene3DBlendShapes? blendShapes = null,
+            float fps = 30f)
         {
             animatedNormals = null;
+            bool hasBlendShapes = blendShapes != null && (blendShapes.HasAnimatedWeights || blendShapes.HasBaseWeights);
+            bool canSkin = mesh.m_Skin != null
+                && mesh.m_Skin.Length >= sourceVertexData.Length
+                && mesh.m_BindPose != null
+                && mesh.m_BindPose.Length >= parentIndices.Length;
             if (referenceMesh.SourceVertexIndices.Length == 0
-                || mesh.m_Skin == null
-                || mesh.m_Skin.Length < sourceVertexData.Length
-                || mesh.m_BindPose == null
-                || mesh.m_BindPose.Length < parentIndices.Length
-                || boneMatrices.Length == 0)
+                || boneMatrices.Length == 0
+                || (!canSkin && !hasBlendShapes))
             {
                 return null;
             }
@@ -1613,18 +1743,67 @@ namespace AssetStudio.Avalonia
 
             var localAnimatedMeshVerts = new Vector3[boneMatrices.Length][];
             var localAnimatedMeshNormals = precomputeNormals ? new Vector3[boneMatrices.Length][] : null;
+            var safeFps = fps > 0f && float.IsFinite(fps) ? fps : 30f;
+            Vector3[]? morphPosScratch = hasBlendShapes ? new Vector3[sourceVertexData.Length] : null;
+            Vector3[]? morphNormScratch = hasBlendShapes && precomputeNormals ? new Vector3[sourceNormalData!.Length] : null;
 
             for (int f = 0; f < boneMatrices.Length; f++)
             {
                 var frameVerts = new Vector3[referenceMesh.SourceVertexIndices.Length];
                 var frameNormals = precomputeNormals ? new Vector3[referenceMesh.SourceVertexIndices.Length] : null;
                 var frameMatrices = boneMatrices[f];
+
+                var activeSourceVerts = sourceVertexData;
+                var activeSourceNormals = sourceNormalData;
+                if (hasBlendShapes && morphPosScratch != null)
+                {
+                    Array.Copy(sourceVertexData, morphPosScratch, sourceVertexData.Length);
+                    if (morphNormScratch != null && sourceNormalData != null)
+                    {
+                        Array.Copy(sourceNormalData, morphNormScratch, sourceNormalData.Length);
+                    }
+
+                    blendShapes!.ApplyAtTimeToVector3(f / safeFps, morphPosScratch, morphNormScratch);
+                    activeSourceVerts = morphPosScratch;
+                    if (morphNormScratch != null)
+                    {
+                        activeSourceNormals = morphNormScratch;
+                    }
+                }
+
+                if (!canSkin)
+                {
+                    for (int v = 0; v < referenceMesh.SourceVertexIndices.Length; v++)
+                    {
+                        int sourceVertexIndex = referenceMesh.SourceVertexIndices[v];
+                        var pos = activeSourceVerts[sourceVertexIndex];
+                        frameVerts[v] = pos;
+                        if (frameNormals != null && activeSourceNormals != null)
+                        {
+                            var n = activeSourceNormals[sourceVertexIndex];
+                            frameNormals[v] = IsFinitePoint(n) && n.LengthSquared > 1e-10f ? Vector3.Normalize(n) : Vector3.UnitY;
+                        }
+
+                        if (expandBounds)
+                        {
+                            ExpandBounds(pos, ref min, ref max);
+                        }
+                    }
+
+                    localAnimatedMeshVerts[f] = frameVerts;
+                    if (localAnimatedMeshNormals != null && frameNormals != null)
+                    {
+                        localAnimatedMeshNormals[f] = frameNormals;
+                    }
+                    continue;
+                }
+
                 var skinningMatrices = new Matrix4[frameMatrices.Length];
                 var normalMatrices = precomputeNormals ? new Matrix3[frameMatrices.Length] : null;
 
                 for (int b = 0; b < frameMatrices.Length; b++)
                 {
-                    if (b < mesh.m_BindPose.Length)
+                    if (b < mesh.m_BindPose!.Length)
                     {
                         var bp = mesh.m_BindPose[b];
                         var otkMat = new Matrix4(
@@ -1653,9 +1832,9 @@ namespace AssetStudio.Avalonia
                 for (int v = 0; v < referenceMesh.SourceVertexIndices.Length; v++)
                 {
                     int sourceVertexIndex = referenceMesh.SourceVertexIndices[v];
-                    var sourceVertex = sourceVertexData[sourceVertexIndex];
-                    var sourceNormal = frameNormals != null ? sourceNormalData![sourceVertexIndex] : Vector3.UnitY;
-                    var skin = mesh.m_Skin[sourceVertexIndex];
+                    var sourceVertex = activeSourceVerts[sourceVertexIndex];
+                    var sourceNormal = frameNormals != null ? activeSourceNormals![sourceVertexIndex] : Vector3.UnitY;
+                    var skin = mesh.m_Skin![sourceVertexIndex];
                     Vector3 skinnedPos = Vector3.Zero;
                     Vector3 skinnedNormal = Vector3.Zero;
                     float totalWeight = 0f;
@@ -1747,6 +1926,8 @@ namespace AssetStudio.Avalonia
             var sourceMesh = avatarReferenceMeshSource;
             var boneMatrices = avatarReferenceBoneMatrices;
             var parentIndices = avatarReferenceParentIndices;
+            var blendShapes = avatarReferenceBlendShapes;
+            var fps = animFps;
             var min = avatarReferenceMin;
             var max = avatarReferenceMax;
             var densityPercent = previewMeshDensityPercent;
@@ -1774,7 +1955,9 @@ namespace AssetStudio.Avalonia
                         ref ignoredMin,
                         ref ignoredMax,
                         false,
-                        out rebuiltAnimatedNormals);
+                        out rebuiltAnimatedNormals,
+                        blendShapes: blendShapes,
+                        fps: fps);
                 }
 
                 Vector3[]? rebuiltNormals = null;
@@ -1856,6 +2039,7 @@ namespace AssetStudio.Avalonia
             var boneMatrices = avatarReferenceBoneMatrices;
             var staticWorldMatrices = avatarStaticSkeletonWorldMatrices;
             var densityPercent = previewMeshDensityPercent;
+            var safeFps = animFps > 0f && float.IsFinite(animFps) ? animFps : 30f;
 
             var specs = new List<AvatarPreviewPartSpec>(existingParts.Count);
             for (var i = 0; i < existingParts.Count; i++)
@@ -1869,7 +2053,8 @@ namespace AssetStudio.Avalonia
                     IsSkinned = p.IsSkinned,
                     BoneToSkeletonNodeMap = p.BoneToSkeletonNodeMap,
                     RigidAttachNodeIndex = p.RigidAttachNodeIndex,
-                    RigidLocalOffset = p.RigidLocalOffset
+                    RigidLocalOffset = p.RigidLocalOffset,
+                    BlendShapes = p.BlendShapes
                 });
             }
 
@@ -1905,6 +2090,7 @@ namespace AssetStudio.Avalonia
                         var frameVerts = new Vector3[totalVertexCount];
                         var frameNormals = precomputeNormals ? new Vector3[totalVertexCount] : null;
                         var frameMats = boneMatrices[f];
+                        var frameTime = f / safeFps;
                         for (var p = 0; p < rebuiltParts.Count; p++)
                         {
                             TransformCompositePartPose(
@@ -1914,7 +2100,8 @@ namespace AssetStudio.Avalonia
                                 frameNormals,
                                 ref ignoredMin,
                                 ref ignoredMax,
-                                expandBounds: false);
+                                expandBounds: false,
+                                frameTime: frameTime);
                         }
 
                         rebuiltAnimatedVertices[f] = frameVerts;
@@ -2002,6 +2189,7 @@ namespace AssetStudio.Avalonia
             {
                 animTimer?.Stop();
                 isAnimPlaying = false;
+                AnimationPlaybackStateChanged?.Invoke(false);
             }
         }
 

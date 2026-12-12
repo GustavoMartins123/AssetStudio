@@ -201,6 +201,11 @@ public partial class MainWindow
             case nameof(MeshPreviewViewModel.IncludeInactiveFullObjectParts):
                 OnIncludeInactiveFullObjectPartsChanged();
                 break;
+
+            case nameof(MeshPreviewViewModel.IsLooping):
+            case nameof(MeshPreviewViewModel.PlaybackSpeed):
+                SyncActiveAnimationLoopAndSpeed();
+                break;
         }
     }
 
@@ -519,8 +524,172 @@ public partial class MainWindow
         MeshPreview.IsBoneControlsVisible = showBoneControls;
     }
 
+    private Services.MeshPreviewBlendShapeSession? _activeBlendShapeSession;
+
+    private void AttachInteractiveBlendShapes(
+        AssetStudio.Models.Scene3DPreviewSnapshot snapshot,
+        IReadOnlyList<Services.UnifiedMeshPartInput> parts,
+        bool preserveMatchingWeights = false)
+    {
+        var previousSession = _activeBlendShapeSession;
+        var session = Services.MeshPreviewBlendShapeSession.TryCreate(snapshot, parts);
+        if (session == null || !session.HasBlendShapes)
+        {
+            ClearInteractiveBlendShapes();
+            return;
+        }
+
+        if (preserveMatchingWeights
+            && previousSession != null
+            && previousSession.Channels.Count == session.Channels.Count)
+        {
+            bool sameLayout = true;
+            for (int i = 0; i < session.Channels.Count; i++)
+            {
+                if (!string.Equals(previousSession.Channels[i].ChannelName, session.Channels[i].ChannelName, StringComparison.Ordinal))
+                {
+                    sameLayout = false;
+                    break;
+                }
+            }
+
+            if (sameLayout)
+            {
+                for (int i = 0; i < session.Channels.Count; i++)
+                {
+                    session.SetWeight(i, previousSession.GetWeight(i));
+                }
+            }
+        }
+
+        _activeBlendShapeSession = session;
+        var channelVms = new List<MeshBlendShapeChannelViewModel>(session.Channels.Count);
+        for (int i = 0; i < session.Channels.Count; i++)
+        {
+            var ch = session.Channels[i];
+            var vm = new MeshBlendShapeChannelViewModel(
+                channelIndex: ch.GlobalIndex,
+                meshName: ch.MeshName,
+                channelName: ch.ChannelName,
+                defaultWeight: ch.DefaultWeight,
+                minWeight: ch.MinWeight,
+                maxWeight: ch.MaxWeight,
+                prefixMeshName: ch.PrefixMeshName,
+                onWeightChanged: OnInteractiveBlendShapeWeightChanged);
+            vm.SetWeightSilently(session.GetWeight(ch.GlobalIndex));
+            channelVms.Add(vm);
+        }
+
+        MeshPreview.SetBlendShapes(channelVms);
+        if (session.HasAnyNonZeroWeight && GLPreviewControl is { IsScene3DMode: true } glPreview)
+        {
+            glPreview.SetScene3DAnimationFrame(session.EvaluateFrame());
+        }
+    }
+
+    private void ClearInteractiveBlendShapes()
+    {
+        var hadSession = _activeBlendShapeSession != null;
+        _activeBlendShapeSession = null;
+        MeshPreview.ClearBlendShapes();
+        if (hadSession && GLPreviewControl is { IsScene3DMode: true } glPreview)
+        {
+            glPreview.ClearScene3DAnimationFrame();
+        }
+    }
+
+    private void OnInteractiveBlendShapeWeightChanged(int channelIndex, float weight)
+    {
+        var session = _activeBlendShapeSession;
+        if (session == null || GLPreviewControl is not { IsScene3DMode: true } glPreview)
+        {
+            return;
+        }
+
+        if (!session.SetWeight(channelIndex, weight))
+        {
+            return;
+        }
+
+        if (!session.HasAnyNonZeroWeight)
+        {
+            glPreview.ClearScene3DAnimationFrame();
+        }
+        else
+        {
+            glPreview.SetScene3DAnimationFrame(session.EvaluateFrame());
+        }
+    }
+
+    private void ExecuteResetBlendShapes()
+    {
+        var session = _activeBlendShapeSession;
+        MeshPreview.ResetAllBlendShapeValuesSilently(toDefaultWeights: false);
+        if (session == null)
+        {
+            return;
+        }
+
+        session.ResetAll(toDefaultWeights: false);
+        if (GLPreviewControl is { IsScene3DMode: true } glPreview)
+        {
+            glPreview.ClearScene3DAnimationFrame();
+        }
+    }
+
+    /// <summary>
+    /// Strictly in-memory lookup (zero disk I/O) for serialized SkinnedMeshRenderer default BlendShape weights.
+    /// </summary>
+    private float[]? TryFindInMemoryBlendShapeWeights(Mesh mesh)
+    {
+        if (mesh?.m_Shapes is not { channels.Length: > 0 } || mesh.assetsFile == null)
+        {
+            return null;
+        }
+
+        var loadedFiles = assetsManager?.assetsFileList;
+        if (loadedFiles == null || loadedFiles.Count == 0)
+        {
+            return null;
+        }
+
+        var meshPathId = mesh.m_PathID;
+        var meshFile = mesh.assetsFile;
+        for (int f = 0; f < loadedFiles.Count; f++)
+        {
+            var objs = loadedFiles[f]?.Objects;
+            if (objs == null)
+            {
+                continue;
+            }
+
+            for (int i = 0; i < objs.Count; i++)
+            {
+                if (objs[i] is SkinnedMeshRenderer smr
+                    && smr.m_BlendShapeWeights is { Length: > 0 } weights
+                    && smr.m_Mesh != null
+                    && !smr.m_Mesh.IsNull
+                    && smr.m_Mesh.m_PathID == meshPathId)
+                {
+                    if (smr.m_Mesh.TryGet(out var resolved) && ReferenceEquals(resolved, mesh))
+                    {
+                        return weights;
+                    }
+
+                    if (smr.m_Mesh.m_FileID == 0 && ReferenceEquals(smr.assetsFile, meshFile))
+                    {
+                        return weights;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
     private void HidePreviewGeometryControls()
     {
+        ClearInteractiveBlendShapes();
         MeshPreview.IsGeometryControlsVisible = false;
         MeshPreview.IsBoneControlsVisible = false;
     }
@@ -920,6 +1089,7 @@ public partial class MainWindow
 
     private void ClearMeshMaterialControls()
     {
+        ClearInteractiveBlendShapes();
         MeshPreview.ClearMaterialSlots();
         updatingMeshMaterialControls = true;
         try

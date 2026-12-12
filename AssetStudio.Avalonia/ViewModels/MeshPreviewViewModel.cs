@@ -4,6 +4,101 @@ using System.Globalization;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
+    public sealed class AnimationPlaybackSpeedOption
+    {
+        public AnimationPlaybackSpeedOption(double speed, string label)
+        {
+            Speed = speed;
+            Label = label;
+        }
+
+        public double Speed { get; }
+        public string Label { get; }
+        public override string ToString() => Label;
+    }
+
+    public sealed class MeshBlendShapeChannelViewModel : ViewModelBase
+    {
+        private readonly Action<int, float>? _onWeightChanged;
+        private double _weight;
+        private bool _suppressNotification;
+
+        public MeshBlendShapeChannelViewModel(
+            int channelIndex,
+            string meshName,
+            string channelName,
+            double defaultWeight,
+            double minWeight,
+            double maxWeight,
+            bool prefixMeshName,
+            Action<int, float>? onWeightChanged)
+        {
+            ChannelIndex = channelIndex;
+            MeshName = meshName ?? string.Empty;
+            ChannelName = channelName ?? string.Empty;
+            DisplayName = prefixMeshName && !string.IsNullOrWhiteSpace(MeshName)
+                ? $"{MeshName} · {ChannelName}"
+                : ChannelName;
+            DefaultWeight = double.IsFinite(defaultWeight) ? defaultWeight : 0.0;
+            MinWeight = double.IsFinite(minWeight) ? minWeight : 0.0;
+            MaxWeight = double.IsFinite(maxWeight) && maxWeight > MinWeight ? maxWeight : Math.Max(100.0, MinWeight + 100.0);
+            _weight = Math.Clamp(DefaultWeight, MinWeight, MaxWeight);
+            _onWeightChanged = onWeightChanged;
+        }
+
+        public int ChannelIndex { get; }
+        public string MeshName { get; }
+        public string ChannelName { get; }
+        public string DisplayName { get; }
+        public double DefaultWeight { get; }
+        public double MinWeight { get; }
+        public double MaxWeight { get; }
+
+        public double Weight
+        {
+            get => _weight;
+            set
+            {
+                var clamped = double.IsFinite(value) ? Math.Clamp(value, MinWeight, MaxWeight) : 0.0;
+                if (Math.Abs(_weight - clamped) <= 1e-4)
+                {
+                    return;
+                }
+
+                _weight = clamped;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(FormattedWeightText));
+                if (!_suppressNotification)
+                {
+                    _onWeightChanged?.Invoke(ChannelIndex, (float)clamped);
+                }
+            }
+        }
+
+        public string FormattedWeightText => $"{Math.Round(_weight):0}%";
+
+        internal void SetWeightSilently(double value)
+        {
+            var clamped = double.IsFinite(value) ? Math.Clamp(value, MinWeight, MaxWeight) : 0.0;
+            if (Math.Abs(_weight - clamped) <= 1e-4)
+            {
+                return;
+            }
+
+            _suppressNotification = true;
+            try
+            {
+                _weight = clamped;
+                OnPropertyChanged(nameof(Weight));
+                OnPropertyChanged(nameof(FormattedWeightText));
+            }
+            finally
+            {
+                _suppressNotification = false;
+            }
+        }
+    }
+
     public sealed class MeshPreviewViewModel : ViewModelBase
     {
         public const int WireframeModeCount = 3;
@@ -65,12 +160,27 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _activeMeshName = string.Empty;
         private PreviewCandidateItem? _selectedAnimation;
         private MeshMaterialPreviewSlot? _selectedMaterialSlot;
+        private AnimationPlaybackSpeedOption _selectedPlaybackSpeedOption;
+        private string _blendShapeFilterText = string.Empty;
+        private bool _isBlendShapesExpanded = true;
+
+        private static readonly IReadOnlyList<AnimationPlaybackSpeedOption> DefaultPlaybackSpeedOptions = new[]
+        {
+            new AnimationPlaybackSpeedOption(0.25, "0.25x"),
+            new AnimationPlaybackSpeedOption(0.5, "0.5x"),
+            new AnimationPlaybackSpeedOption(1.0, "1x"),
+            new AnimationPlaybackSpeedOption(1.5, "1.5x"),
+            new AnimationPlaybackSpeedOption(2.0, "2x"),
+        };
 
         public MeshPreviewViewModel(Action<Action>? dispatchToUi = null)
         {
             _dispatchToUi = dispatchToUi ?? (static action => action());
             AvailableAnimations = new BulkObservableCollection<PreviewCandidateItem>();
             MaterialSlots = new BulkObservableCollection<MeshMaterialPreviewSlot>();
+            BlendShapes = new BulkObservableCollection<MeshBlendShapeChannelViewModel>();
+            FilteredBlendShapes = new BulkObservableCollection<MeshBlendShapeChannelViewModel>();
+            _selectedPlaybackSpeedOption = DefaultPlaybackSpeedOptions[2];
         }
 
         internal AnimationRigPreviewCache RigCache => _rigCache;
@@ -78,6 +188,46 @@ namespace AssetStudio.Avalonia.ViewModels
         public BulkObservableCollection<PreviewCandidateItem> AvailableAnimations { get; }
 
         public BulkObservableCollection<MeshMaterialPreviewSlot> MaterialSlots { get; }
+
+        public BulkObservableCollection<MeshBlendShapeChannelViewModel> BlendShapes { get; }
+
+        public BulkObservableCollection<MeshBlendShapeChannelViewModel> FilteredBlendShapes { get; }
+
+        public IReadOnlyList<AnimationPlaybackSpeedOption> PlaybackSpeedOptions => DefaultPlaybackSpeedOptions;
+
+        public bool HasBlendShapes => BlendShapes.Count > 0;
+
+        public bool IsBlendShapesExpanded
+        {
+            get => _isBlendShapesExpanded;
+            set
+            {
+                if (SetProperty(ref _isBlendShapesExpanded, value))
+                {
+                    OnPropertyChanged(nameof(BlendShapesToggleGlyph));
+                }
+            }
+        }
+
+        public string BlendShapesToggleGlyph => _isBlendShapesExpanded ? "▾" : "▸";
+
+        public string BlendShapesHeaderText =>
+            string.IsNullOrWhiteSpace(_blendShapeFilterText)
+                ? $"BlendShapes ({BlendShapes.Count})"
+                : $"BlendShapes ({FilteredBlendShapes.Count}/{BlendShapes.Count})";
+
+        public string BlendShapeFilterText
+        {
+            get => _blendShapeFilterText;
+            set
+            {
+                var normalized = value ?? string.Empty;
+                if (SetProperty(ref _blendShapeFilterText, normalized))
+                {
+                    ApplyBlendShapeFilterCore();
+                }
+            }
+        }
 
         public int WireframeMode
         {
@@ -479,8 +629,122 @@ namespace AssetStudio.Avalonia.ViewModels
             set
             {
                 var clamped = ClampPlaybackSpeed(value);
-                SetProperty(ref _playbackSpeed, clamped);
+                if (SetProperty(ref _playbackSpeed, clamped))
+                {
+                    var match = FindClosestSpeedOption(clamped);
+                    if (!ReferenceEquals(_selectedPlaybackSpeedOption, match))
+                    {
+                        _selectedPlaybackSpeedOption = match;
+                        OnPropertyChanged(nameof(SelectedPlaybackSpeedOption));
+                    }
+                }
             }
+        }
+
+        public AnimationPlaybackSpeedOption SelectedPlaybackSpeedOption
+        {
+            get => _selectedPlaybackSpeedOption;
+            set
+            {
+                if (value == null || ReferenceEquals(_selectedPlaybackSpeedOption, value))
+                {
+                    return;
+                }
+
+                _selectedPlaybackSpeedOption = value;
+                OnPropertyChanged();
+                PlaybackSpeed = value.Speed;
+            }
+        }
+
+        private static AnimationPlaybackSpeedOption FindClosestSpeedOption(double speed)
+        {
+            AnimationPlaybackSpeedOption best = DefaultPlaybackSpeedOptions[2];
+            double bestDiff = double.MaxValue;
+            for (int i = 0; i < DefaultPlaybackSpeedOptions.Count; i++)
+            {
+                var candidate = DefaultPlaybackSpeedOptions[i];
+                var diff = Math.Abs(candidate.Speed - speed);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    best = candidate;
+                }
+            }
+
+            return best;
+        }
+
+        public void ToggleBlendShapesExpanded()
+        {
+            IsBlendShapesExpanded = !IsBlendShapesExpanded;
+        }
+
+        public void SetBlendShapes(IReadOnlyList<MeshBlendShapeChannelViewModel>? channels)
+        {
+            _dispatchToUi(() =>
+            {
+                var items = channels ?? Array.Empty<MeshBlendShapeChannelViewModel>();
+                BlendShapes.ReplaceAll(items);
+                _blendShapeFilterText = string.Empty;
+                OnPropertyChanged(nameof(BlendShapeFilterText));
+                ApplyBlendShapeFilterCore();
+                OnPropertyChanged(nameof(HasBlendShapes));
+                OnPropertyChanged(nameof(BlendShapesHeaderText));
+            });
+        }
+
+        public void ClearBlendShapes()
+        {
+            if (BlendShapes.Count == 0 && string.IsNullOrEmpty(_blendShapeFilterText))
+            {
+                return;
+            }
+
+            SetBlendShapes(null);
+        }
+
+        public void ResetAllBlendShapeValuesSilently(bool toDefaultWeights = false)
+        {
+            for (int i = 0; i < BlendShapes.Count; i++)
+            {
+                var ch = BlendShapes[i];
+                ch.SetWeightSilently(toDefaultWeights ? ch.DefaultWeight : 0.0);
+            }
+        }
+
+        private void ApplyBlendShapeFilterCore()
+        {
+            if (BlendShapes.Count == 0)
+            {
+                FilteredBlendShapes.Clear();
+                OnPropertyChanged(nameof(BlendShapesHeaderText));
+                return;
+            }
+
+            var query = _blendShapeFilterText.Trim();
+            if (string.IsNullOrEmpty(query))
+            {
+                FilteredBlendShapes.ReplaceAll(BlendShapes);
+            }
+            else
+            {
+                var filtered = new List<MeshBlendShapeChannelViewModel>();
+                for (int i = 0; i < BlendShapes.Count; i++)
+                {
+                    var ch = BlendShapes[i];
+                    if (ch.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                        || ch.ChannelName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                        || ch.MeshName.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    {
+                        filtered.Add(ch);
+                    }
+                }
+
+                FilteredBlendShapes.ReplaceAll(filtered);
+            }
+
+            OnPropertyChanged(nameof(BlendShapesHeaderText));
         }
 
         public double SampleRate
@@ -1080,6 +1344,21 @@ namespace AssetStudio.Avalonia.ViewModels
                     ActiveMeshName = string.Empty;
                     SetAvailableAnimationsCore(null, null);
                     SetMaterialSlots(null);
+                    bool hadBlendShapes = BlendShapes.Count > 0 || FilteredBlendShapes.Count > 0 || !string.IsNullOrEmpty(_blendShapeFilterText);
+                    if (BlendShapes.Count > 0)
+                    {
+                        BlendShapes.Clear();
+                    }
+                    if (FilteredBlendShapes.Count > 0)
+                    {
+                        FilteredBlendShapes.Clear();
+                    }
+                    SetProperty(ref _blendShapeFilterText, string.Empty, nameof(BlendShapeFilterText));
+                    if (hadBlendShapes)
+                    {
+                        OnPropertyChanged(nameof(HasBlendShapes));
+                        OnPropertyChanged(nameof(BlendShapesHeaderText));
+                    }
                 }
             });
         }

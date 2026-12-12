@@ -52,6 +52,7 @@ namespace AssetStudio.Avalonia
         private Vector3 avatarReferenceMax;
         private Matrix4[][]? avatarReferenceBoneMatrices;
         private int[]? avatarReferenceParentIndices;
+        private Services.Scene3DBlendShapes? avatarReferenceBlendShapes;
         private IReadOnlyList<PreparedAvatarPartRuntime>? avatarCompositeParts;
         private Matrix4[]? avatarStaticSkeletonWorldMatrices;
 
@@ -63,6 +64,8 @@ namespace AssetStudio.Avalonia
         private int animBoneLinesPerFrame;
         private int animJointPointsPerFrame;
         private float animFps = 30f;
+        private bool animLooping = true;
+        private double animPlaybackSpeed = 1.0;
         private int materialShaderFrameCount;
         private global::Avalonia.Threading.DispatcherTimer? animTimer;
 
@@ -142,6 +145,7 @@ namespace AssetStudio.Avalonia
 
         public event Action<string>? GpuErrorOccurred;
         public event Action<int, int>? AnimationFrameChanged;
+        public event Action<bool>? AnimationPlaybackStateChanged;
         public event Action? DisplayOptionsChanged;
         internal event Action<bool>? MeshGeometryLoaded;
 
@@ -154,6 +158,8 @@ namespace AssetStudio.Avalonia
             Focusable = true;
             LostFocus += (_, _) => StopSceneFlyTimer();
         }
+
+        public bool IsScene3DMode => isScene3DMode;
 
         public float BoneScale
         {

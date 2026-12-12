@@ -107,6 +107,9 @@ namespace AssetStudio.Avalonia.ViewModels
         public Action? ToggleAnimationPlayPause { get; set; }
         public Action? StopAnimation { get; set; }
         public Action? RestartAnimation { get; set; }
+        public Action? StepPreviousAnimationFrame { get; set; }
+        public Action? StepNextAnimationFrame { get; set; }
+        public Action? ResetBlendShapes { get; set; }
         public Action? ResetMeshView { get; set; }
         public Action? RotateMeshLeft { get; set; }
         public Action? RotateMeshRight { get; set; }
@@ -116,6 +119,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? ExportPreviewModelAsync { get; set; }
         public Func<Task>? BatchExportPreviewAnimationsAsync { get; set; }
         public Func<AssetReferenceItem?, Task>? NavigateToReferencedAssetAsync { get; set; }
+        public Func<Task>? ExportLinkedAssetsAsync { get; set; }
         public Func<Task>? CopyMonoBehaviourJsonAsync { get; set; }
         public Func<AssetReferenceItem?, Task>? NavigateToPPtrAsync { get; set; }
         public Func<AssetReferenceItem?, Task>? NavigateToInspectorTargetAsync { get; set; }
@@ -458,6 +462,10 @@ namespace AssetStudio.Avalonia.ViewModels
             ToggleAnimationPlayPauseCommand = new RelayCommand(ExecuteToggleAnimationPlayPause);
             StopAnimationCommand = new RelayCommand(ExecuteStopAnimation);
             RestartAnimationCommand = new RelayCommand(ExecuteRestartAnimation);
+            StepPreviousAnimationFrameCommand = new RelayCommand(ExecuteStepPreviousAnimationFrame);
+            StepNextAnimationFrameCommand = new RelayCommand(ExecuteStepNextAnimationFrame);
+            ToggleBlendShapesExpandedCommand = new RelayCommand(() => MeshPreview.ToggleBlendShapesExpanded());
+            ResetBlendShapesCommand = new RelayCommand(ExecuteResetBlendShapes);
             ToggleMeshControlsCommand = new RelayCommand(() => MeshPreview.ToggleControlsExpanded());
             ResetMeshViewCommand = new RelayCommand(ExecuteResetMeshView);
             RotateMeshLeftCommand = new RelayCommand(ExecuteRotateMeshLeft);
@@ -480,6 +488,12 @@ namespace AssetStudio.Avalonia.ViewModels
             NavigateToSelectedReferenceCommand = new AsyncRelayCommand(
                 () => ExecuteNavigateToReferencedAssetAsync(PreviewSession.SelectedReferenceItem),
                 canExecute: () => CanNavigateToSelectedReference,
+                onException: HandleCommandException);
+            SetReferencesTypeFilterCommand = new RelayCommand<string>(ExecuteSetReferencesTypeFilter);
+            ToggleVisualReferencesExpandedCommand = new RelayCommand(() => PreviewSession.ToggleVisualReferencesExpanded());
+            ExportLinkedAssetsCommand = new AsyncRelayCommand(
+                ExecuteExportLinkedAssetsAsync,
+                canExecute: () => !_disposed && PreviewSession.HasExportableLinkedAssets,
                 onException: HandleCommandException);
 
             ToggleMonoBehaviourViewModeCommand = new RelayCommand(() => PreviewSession.ToggleMonoBehaviourViewMode());
@@ -696,6 +710,10 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand ToggleAnimationPlayPauseCommand { get; }
         public RelayCommand StopAnimationCommand { get; }
         public RelayCommand RestartAnimationCommand { get; }
+        public RelayCommand StepPreviousAnimationFrameCommand { get; }
+        public RelayCommand StepNextAnimationFrameCommand { get; }
+        public RelayCommand ToggleBlendShapesExpandedCommand { get; }
+        public RelayCommand ResetBlendShapesCommand { get; }
         public RelayCommand ToggleMeshControlsCommand { get; }
         public RelayCommand ResetMeshViewCommand { get; }
         public RelayCommand RotateMeshLeftCommand { get; }
@@ -707,6 +725,9 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand BatchExportPreviewAnimationsCommand { get; }
         public AsyncRelayCommand<AssetReferenceItem> NavigateToReferencedAssetCommand { get; }
         public AsyncRelayCommand NavigateToSelectedReferenceCommand { get; }
+        public RelayCommand<string> SetReferencesTypeFilterCommand { get; }
+        public RelayCommand ToggleVisualReferencesExpandedCommand { get; }
+        public AsyncRelayCommand ExportLinkedAssetsCommand { get; }
 
         public RelayCommand ToggleMonoBehaviourViewModeCommand { get; }
         public RelayCommand ShowMonoBehaviourTreeCommand { get; }
@@ -857,6 +878,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 case nameof(PreviewSessionViewModel.SelectedReferenceItem):
                     OnPropertyChanged(nameof(CanNavigateToSelectedReference));
                     NavigateToSelectedReferenceCommand.NotifyCanExecuteChanged();
+                    break;
+                case nameof(PreviewSessionViewModel.HasExportableLinkedAssets):
+                    ExportLinkedAssetsCommand.NotifyCanExecuteChanged();
                     break;
                 case nameof(PreviewSessionViewModel.CanNavigateBack):
                     OnPropertyChanged(nameof(CanNavigateBack));
@@ -1934,6 +1958,53 @@ namespace AssetStudio.Avalonia.ViewModels
             MeshPreview.Restart();
         }
 
+        private void ExecuteStepPreviousAnimationFrame()
+        {
+            if (CommandHandlers.StepPreviousAnimationFrame != null)
+            {
+                CommandHandlers.StepPreviousAnimationFrame();
+                return;
+            }
+
+            if (MeshPreview.TotalFrames > 0)
+            {
+                MeshPreview.Pause();
+                var prev = MeshPreview.CurrentFrame > 0
+                    ? MeshPreview.CurrentFrame - 1
+                    : (MeshPreview.IsLooping ? MeshPreview.TotalFrames - 1 : 0);
+                MeshPreview.SeekFrame(prev, MeshPreview.TotalFrames);
+            }
+        }
+
+        private void ExecuteStepNextAnimationFrame()
+        {
+            if (CommandHandlers.StepNextAnimationFrame != null)
+            {
+                CommandHandlers.StepNextAnimationFrame();
+                return;
+            }
+
+            if (MeshPreview.TotalFrames > 0)
+            {
+                MeshPreview.Pause();
+                var next = MeshPreview.CurrentFrame + 1 < MeshPreview.TotalFrames
+                    ? MeshPreview.CurrentFrame + 1
+                    : (MeshPreview.IsLooping ? 0 : MeshPreview.TotalFrames - 1);
+                MeshPreview.SeekFrame(next, MeshPreview.TotalFrames);
+            }
+        }
+
+        private void ExecuteResetBlendShapes()
+        {
+            if (CommandHandlers.ResetBlendShapes != null)
+            {
+                CommandHandlers.ResetBlendShapes();
+                return;
+            }
+
+            MeshPreview.ResetAllBlendShapeValuesSilently(toDefaultWeights: false);
+        }
+
         private void ExecuteResetMeshView()
         {
             MeshPreview.ViewPreset = MeshPreviewViewPreset.Auto;
@@ -2016,6 +2087,28 @@ namespace AssetStudio.Avalonia.ViewModels
             if (!string.IsNullOrWhiteSpace(path))
             {
                 StatusText = $"Selected batch export target: {path}";
+            }
+        }
+
+        private void ExecuteSetReferencesTypeFilter(string? filterKey)
+        {
+            var filter = filterKey?.Trim().ToLowerInvariant() switch
+            {
+                "textures" => Services.ReferencesTypeFilter.Textures,
+                "materials" => Services.ReferencesTypeFilter.Materials,
+                "meshes" => Services.ReferencesTypeFilter.Meshes,
+                "animations" => Services.ReferencesTypeFilter.Animations,
+                "objects" => Services.ReferencesTypeFilter.Objects,
+                _ => Services.ReferencesTypeFilter.All
+            };
+            PreviewSession.SetReferencesTypeFilter(filter);
+        }
+
+        private async Task ExecuteExportLinkedAssetsAsync()
+        {
+            if (CommandHandlers.ExportLinkedAssetsAsync != null)
+            {
+                await CommandHandlers.ExportLinkedAssetsAsync();
             }
         }
 
@@ -2534,6 +2627,7 @@ namespace AssetStudio.Avalonia.ViewModels
             BatchExportPreviewAnimationsCommand.NotifyCanExecuteChanged();
             NavigateToSelectedReferenceCommand.NotifyCanExecuteChanged();
             NavigateToReferencedAssetCommand.NotifyCanExecuteChanged();
+            ExportLinkedAssetsCommand.NotifyCanExecuteChanged();
             NavigateToPPtrCommand.NotifyCanExecuteChanged();
             NavigateToInspectorTargetCommand.NotifyCanExecuteChanged();
             NavigateBackCommand.NotifyCanExecuteChanged();

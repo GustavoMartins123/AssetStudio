@@ -194,16 +194,19 @@ public partial class MainWindow
                     : string.Empty;
 
                 // Unified PBR renderer (exact same OpenGL PBR instanced pipeline as Full-Scene 3D)
+                var initialBlendWeights = TryFindInMemoryBlendShapeWeights(m_Mesh);
                 var initialPart = new Services.UnifiedMeshPartInput
                 {
                     Mesh = m_Mesh,
                     WorldMatrix = System.Numerics.Matrix4x4.Identity,
                     Name = m_Mesh.m_Name ?? localAssetItem.Name,
                     SourceFileName = m_Mesh.assetsFile?.fileName ?? string.Empty,
-                    SubMeshSurfaces = Array.Empty<AssetStudio.Models.Scene3DResolvedSurface>()
+                    SubMeshSurfaces = Array.Empty<AssetStudio.Models.Scene3DResolvedSurface>(),
+                    InitialBlendShapeWeights = initialBlendWeights
                 };
+                var initialParts = new[] { initialPart };
                 var initialSnapshot = Services.UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(
-                    new[] { initialPart },
+                    initialParts,
                     m_Mesh.m_Name ?? localAssetItem.Name);
 
                 Dispatcher.UIThread.Post(() =>
@@ -229,6 +232,7 @@ public partial class MainWindow
                         PreviewSession.UpdateCacheBadge(fromCache: false, sourceKind: "mesh-geometry", materialsLoading: true);
                         UpdatePreviewCacheBadge(fromCache: false, sourceKind: "mesh-geometry", materialsLoading: true);
                         GLPreviewControl.LoadUnifiedAssetScene(initialSnapshot);
+                        AttachInteractiveBlendShapes(initialSnapshot, initialParts, preserveMatchingWeights: false);
                         GLPreviewControl.IsVisible = true;
                         ShowPreviewGeometryControls(showBoneControls: false);
                         GLPreviewControl.Focus();
@@ -374,10 +378,12 @@ public partial class MainWindow
                     WorldMatrix = System.Numerics.Matrix4x4.Identity,
                     Name = m_Mesh.m_Name ?? localAssetItem.Name,
                     SourceFileName = m_Mesh.assetsFile?.fileName ?? string.Empty,
-                    SubMeshSurfaces = subMeshSurfaces
+                    SubMeshSurfaces = subMeshSurfaces,
+                    InitialBlendShapeWeights = initialBlendWeights
                 };
+                var pbrParts = new[] { pbrPart };
                 var pbrSnapshot = Services.UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(
-                    new[] { pbrPart },
+                    pbrParts,
                     m_Mesh.m_Name ?? localAssetItem.Name);
 
                 var hasTextures = pbrSnapshot.UniqueTextureCount > 0;
@@ -404,6 +410,7 @@ public partial class MainWindow
                             currentPreviewMesh = m_Mesh;
                             _lastPreviewMeshUnifiedSurfaces = subMeshSurfaces;
                             GLPreviewControl.LoadUnifiedAssetScene(pbrSnapshot, preserveCamera: true);
+                            AttachInteractiveBlendShapes(pbrSnapshot, pbrParts, preserveMatchingWeights: true);
                             GLPreviewControl.IsVisible = true;
                             BuildMeshMaterialControlsFromUnifiedSurfaces(subMeshSurfaces);
                             ShowPreviewGeometryControls(showBoneControls: false);

@@ -1640,7 +1640,10 @@ public partial class MainWindow
                 tracks);
         }
 
-        if (tracks.TotalTrackCount == 0 && muscleClip?.m_Clip == null)
+        var animatedBlendShapes = Scene3DBlendShapes.ExtractFromClip(avatarMesh, clip);
+        var hasAnimatedBlendShapes = animatedBlendShapes?.HasAnimatedWeights == true;
+
+        if (tracks.TotalTrackCount == 0 && !hasAnimatedBlendShapes && muscleClip?.m_Clip == null)
         {
             return new PreparedAnimationClipPreviewOutcome
             {
@@ -1654,7 +1657,7 @@ public partial class MainWindow
         token.ThrowIfCancellationRequested();
 
         var referenceMesh = rigData.GetOrBuildReferenceMesh(densityPercent);
-        if (tracks.TotalTrackCount == 0)
+        if (tracks.TotalTrackCount == 0 && !hasAnimatedBlendShapes)
         {
             if (!allowStaticBindPoseFallback)
             {
@@ -1695,7 +1698,8 @@ public partial class MainWindow
 
         var sampleRate = clip.m_SampleRate > 0 ? clip.m_SampleRate : 30f;
         var stopTime = muscleClip?.m_StopTime ?? 0f;
-        var maxTime = tracks.MaxTime > 0 ? tracks.MaxTime : stopTime > 0 ? stopTime : 1f;
+        var activeMaxTime = Math.Max(tracks.MaxTime, animatedBlendShapes?.EndTime ?? 0f);
+        var maxTime = activeMaxTime > 0 ? activeMaxTime : stopTime > 0 ? stopTime : 1f;
 
         global::OpenTK.Mathematics.Vector3[][] allFrames;
         global::OpenTK.Mathematics.Matrix4[][] allBoneMatrices;
@@ -1763,7 +1767,8 @@ public partial class MainWindow
             rigData.SourceVertexData,
             rigData.SourceMeshMin,
             rigData.SourceMeshMax,
-            referenceMesh);
+            referenceMesh,
+            animatedBlendShapes);
 
         var targetStatus = resolvedCandidate?.IsModelGroup == true
             ? $" | Model group: {(!string.IsNullOrWhiteSpace(resolvedCandidate.ModelGroupName) ? resolvedCandidate.ModelGroupName : resolvedCandidate.ModelGroupId)} ({resolvedCandidate.ModelGroupMeshCount:N0} parts) | Representative mesh: {avatarMesh.m_Name}"
@@ -1874,7 +1879,60 @@ public partial class MainWindow
                 tracks);
         }
 
-        if (tracks.TotalTrackCount == 0 && muscleClip?.m_Clip == null)
+        bool hasAnyCompositeBlendShapes = false;
+        float maxCompositeBlendShapeEndTime = 0f;
+        IReadOnlyList<MeshPreviewControl.AvatarPreviewPartSpec> effectivePartSpecs = partSpecs;
+        if (partSpecs.Count > 0)
+        {
+            List<MeshPreviewControl.AvatarPreviewPartSpec>? enrichedSpecs = null;
+            for (var i = 0; i < partSpecs.Count; i++)
+            {
+                var spec = partSpecs[i];
+                var partBlendShapes = Scene3DBlendShapes.ExtractFromClip(spec.Mesh, clip, rendererPath: spec.GameObjectName);
+                if (partBlendShapes != null)
+                {
+                    if (partBlendShapes.HasAnimatedWeights)
+                    {
+                        hasAnyCompositeBlendShapes = true;
+                        maxCompositeBlendShapeEndTime = Math.Max(maxCompositeBlendShapeEndTime, partBlendShapes.EndTime);
+                    }
+
+                    if (enrichedSpecs == null)
+                    {
+                        enrichedSpecs = new List<MeshPreviewControl.AvatarPreviewPartSpec>(partSpecs.Count);
+                        for (var prev = 0; prev < i; prev++)
+                        {
+                            enrichedSpecs.Add(partSpecs[prev]);
+                        }
+                    }
+
+                    enrichedSpecs.Add(new MeshPreviewControl.AvatarPreviewPartSpec
+                    {
+                        Mesh = spec.Mesh,
+                        MeshAssetId = spec.MeshAssetId,
+                        RendererAssetId = spec.RendererAssetId,
+                        RendererType = spec.RendererType,
+                        GameObjectName = spec.GameObjectName,
+                        IsSkinned = spec.IsSkinned,
+                        BoneToSkeletonNodeMap = spec.BoneToSkeletonNodeMap,
+                        RigidAttachNodeIndex = spec.RigidAttachNodeIndex,
+                        RigidLocalOffset = spec.RigidLocalOffset,
+                        BlendShapes = partBlendShapes
+                    });
+                }
+                else
+                {
+                    enrichedSpecs?.Add(spec);
+                }
+            }
+
+            if (enrichedSpecs != null)
+            {
+                effectivePartSpecs = enrichedSpecs;
+            }
+        }
+
+        if (tracks.TotalTrackCount == 0 && !hasAnyCompositeBlendShapes && muscleClip?.m_Clip == null)
         {
             return new PreparedAnimationClipPreviewOutcome
             {
@@ -1888,7 +1946,7 @@ public partial class MainWindow
         tracks.SortAll();
         token.ThrowIfCancellationRequested();
 
-        if (tracks.TotalTrackCount == 0)
+        if (tracks.TotalTrackCount == 0 && !hasAnyCompositeBlendShapes)
         {
             if (!allowStaticBindPoseFallback)
             {
@@ -1901,9 +1959,9 @@ public partial class MainWindow
                 };
             }
 
-            var staticGlData = partSpecs.Count > 0
+            var staticGlData = effectivePartSpecs.Count > 0
                 ? MeshPreviewControl.PrepareCompositeStaticAvatarGLData(
-                    partSpecs,
+                    effectivePartSpecs,
                     defaultSkeleton.RestWorldPositions,
                     defaultSkeleton.RestWorldMatrices,
                     defaultSkeleton.ParentIndices,
@@ -1937,7 +1995,8 @@ public partial class MainWindow
 
         var sampleRate = clip.m_SampleRate > 0 ? clip.m_SampleRate : 30f;
         var stopTime = muscleClip?.m_StopTime ?? 0f;
-        var maxTime = tracks.MaxTime > 0 ? tracks.MaxTime : stopTime > 0 ? stopTime : 1f;
+        var activeMaxTime = Math.Max(tracks.MaxTime, maxCompositeBlendShapeEndTime);
+        var maxTime = activeMaxTime > 0 ? activeMaxTime : stopTime > 0 ? stopTime : 1f;
 
         if (!MeshPreviewAnimationEvaluator.EvaluateAvatarSkeletonFrames(
                 defaultSkeleton,
@@ -1962,7 +2021,7 @@ public partial class MainWindow
         token.ThrowIfCancellationRequested();
 
         var animatedGlData = MeshPreviewControl.PrepareCompositeAnimatedAvatarGLData(
-            partSpecs,
+            effectivePartSpecs,
             allNodeFrames,
             allNodeWorldMatrices,
             renderParentIndices,

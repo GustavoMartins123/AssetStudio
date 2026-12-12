@@ -16,6 +16,7 @@ public sealed class UnifiedMeshPartInput
     public string SourceFileName { get; init; } = string.Empty;
     public long GameObjectPathId { get; init; }
     public IReadOnlyList<Scene3DResolvedSurface> SubMeshSurfaces { get; init; } = Array.Empty<Scene3DResolvedSurface>();
+    public float[]? InitialBlendShapeWeights { get; init; }
 }
 
 public static class UnifiedSingleAssetSceneBuilder

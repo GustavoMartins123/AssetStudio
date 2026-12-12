@@ -158,6 +158,7 @@ public partial class MainWindow : Window
     private readonly Action<string> _textureGlGpuErrorHandler;
     private readonly Action<string> _glGpuErrorHandler;
     private readonly Action<int, int> _glAnimationFrameChangedHandler;
+    private readonly Action<bool> _glAnimationPlaybackStateChangedHandler;
 
     public MainWindow() : this(null)
     {
@@ -376,10 +377,27 @@ public partial class MainWindow : Window
                 }
             });
         };
+        _glAnimationPlaybackStateChangedHandler = isPlaying =>
+        {
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+            global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (!IsWindowClosingOrClosed && !_is2dAnimationPreviewActive)
+                {
+                    SetAnimationPlaybackPaused(!isPlaying);
+                }
+            });
+        };
         if (GLPreviewControl != null)
         {
             GLPreviewControl.GpuErrorOccurred += _glGpuErrorHandler;
             GLPreviewControl.AnimationFrameChanged += _glAnimationFrameChangedHandler;
+            GLPreviewControl.AnimationPlaybackStateChanged += _glAnimationPlaybackStateChangedHandler;
+            GLPreviewControl.IsAnimationLooping = MeshPreview.IsLooping;
+            GLPreviewControl.AnimationPlaybackSpeed = MeshPreview.PlaybackSpeed;
             GLPreviewControl.MaterialShaderCameraChanged += PreviewSession.ShaderPreview.UpdateCamera;
             GLPreviewControl.MeshGeometryLoaded += OnMeshPreviewGeometryLoaded;
             GLPreviewControl.DisplayOptionsChanged += OnGlPreviewDisplayOptionsChanged;
@@ -490,6 +508,9 @@ public partial class MainWindow : Window
         handlers.ToggleAnimationPlayPause = ExecuteToggleAnimationPlayPause;
         handlers.StopAnimation = ExecuteStopAnimation;
         handlers.RestartAnimation = ExecuteRestartAnimation;
+        handlers.StepPreviousAnimationFrame = () => ExecuteStepAnimationFrame(-1);
+        handlers.StepNextAnimationFrame = () => ExecuteStepAnimationFrame(1);
+        handlers.ResetBlendShapes = ExecuteResetBlendShapes;
         handlers.ResetMeshView = ExecuteResetMeshView;
         handlers.RotateMeshLeft = ExecuteRotateMeshLeft;
         handlers.RotateMeshRight = ExecuteRotateMeshRight;
@@ -499,6 +520,7 @@ public partial class MainWindow : Window
         handlers.ExportPreviewModelAsync = ExportPreviewModelCommandHandlerAsync;
         handlers.BatchExportPreviewAnimationsAsync = BatchExportPreviewAnimationsCommandHandlerAsync;
         handlers.NavigateToReferencedAssetAsync = NavigateToReferencedAssetCommandHandlerAsync;
+        handlers.ExportLinkedAssetsAsync = ExportLinkedAssetsCommandHandlerAsync;
         handlers.CopyMonoBehaviourJsonAsync = CopyMonoBehaviourJsonCommandHandlerAsync;
         handlers.NavigateToPPtrAsync = NavigateToReferencedAssetCommandHandlerAsync;
         handlers.NavigateToInspectorTargetAsync = NavigateToReferencedAssetCommandHandlerAsync;
@@ -2595,6 +2617,7 @@ public partial class MainWindow : Window
             UnwireScene3DPickingHooks();
             GLPreviewControl.GpuErrorOccurred -= _glGpuErrorHandler;
             GLPreviewControl.AnimationFrameChanged -= _glAnimationFrameChangedHandler;
+            GLPreviewControl.AnimationPlaybackStateChanged -= _glAnimationPlaybackStateChangedHandler;
             GLPreviewControl.MaterialShaderCameraChanged -= PreviewSession.ShaderPreview.UpdateCamera;
             GLPreviewControl.MeshGeometryLoaded -= OnMeshPreviewGeometryLoaded;
             GLPreviewControl.DisplayOptionsChanged -= OnGlPreviewDisplayOptionsChanged;

@@ -832,17 +832,21 @@ public partial class MainWindow
                     : string.Empty;
 
                 var initialParts = new List<Services.UnifiedMeshPartInput>(meshes.Count);
+                var initialBlendWeightsByPart = new float[]?[meshes.Count];
                 for (int p = 0; p < meshes.Count; p++)
                 {
                     var partTransform = p < transforms.Count ? transforms[p] : null;
                     var partInfo = p < candidate.ModelGroupMeshInfos.Count ? candidate.ModelGroupMeshInfos[p] : null;
+                    var partWeights = TryFindInMemoryBlendShapeWeights(meshes[p]);
+                    initialBlendWeightsByPart[p] = partWeights;
                     initialParts.Add(new Services.UnifiedMeshPartInput
                     {
                         Mesh = meshes[p],
                         WorldMatrix = Services.UnifiedSingleAssetSceneBuilder.ConvertUnityTransformArrayToRightHanded(partTransform),
                         Name = !string.IsNullOrWhiteSpace(partInfo?.GameObjectName) ? partInfo!.GameObjectName : (meshes[p].m_Name ?? $"Part_{p}"),
                         SourceFileName = meshes[p].assetsFile?.fileName ?? string.Empty,
-                        SubMeshSurfaces = Array.Empty<AssetStudio.Models.Scene3DResolvedSurface>()
+                        SubMeshSurfaces = Array.Empty<AssetStudio.Models.Scene3DResolvedSurface>(),
+                        InitialBlendShapeWeights = partWeights
                     });
                 }
 
@@ -866,6 +870,7 @@ public partial class MainWindow
                         _activeMeshMaterialsLoading = true;
                         UpdatePreviewCacheBadge(fromCache: false, sourceKind: "model-group", materialsLoading: true);
                         GLPreviewControl.LoadUnifiedAssetScene(initialSnapshot);
+                        AttachInteractiveBlendShapes(initialSnapshot, initialParts, preserveMatchingWeights: false);
                         GLPreviewControl.IsVisible = true;
                         ShowPreviewGeometryControls(showBoneControls: false);
                         GLPreviewControl.Focus();
@@ -1007,7 +1012,8 @@ public partial class MainWindow
                         WorldMatrix = Services.UnifiedSingleAssetSceneBuilder.ConvertUnityTransformArrayToRightHanded(partTransform),
                         Name = !string.IsNullOrWhiteSpace(partGameObjectName) ? partGameObjectName : (mesh.m_Name ?? $"Part_{partIdx}"),
                         SourceFileName = mesh.assetsFile?.fileName ?? string.Empty,
-                        SubMeshSurfaces = partSurfaces
+                        SubMeshSurfaces = partSurfaces,
+                        InitialBlendShapeWeights = initialBlendWeightsByPart[partIdx]
                     });
                 }
 
@@ -1040,6 +1046,7 @@ public partial class MainWindow
                         if (GLPreviewControl != null)
                         {
                             GLPreviewControl.LoadUnifiedAssetScene(pbrSnapshot, preserveCamera: true);
+                            AttachInteractiveBlendShapes(pbrSnapshot, pbrParts, preserveMatchingWeights: true);
                             GLPreviewControl.IsVisible = true;
                             BuildMeshMaterialControlsFromUnifiedSurfaces(allSurfaces);
                             ShowPreviewGeometryControls(showBoneControls: false);
