@@ -42,6 +42,16 @@ namespace AssetStudio
             (SerializedPropertyFlag.Vector2, "Vector2"),
             (SerializedPropertyFlag.Vector3, "Vector3"),
         };
+        internal static int[] ResolveEffectiveShaderVersion(Shader shader)
+        {
+            var version = shader.version;
+            if (shader.assetsFile?.IsTuanjie == true && version is [1, ..])
+            {
+                return TuanjieDetector.MapToUnityBaseVersion(shader.assetsFile.unityVersion, version);
+            }
+            return version;
+        }
+
         public static string Convert(this Shader shader)
         {
             if (shader.m_SubProgramBlob != null) //5.3 - 5.4
@@ -50,7 +60,7 @@ namespace AssetStudio
                 LZ4Codec.Decode(shader.m_SubProgramBlob, decompressedBytes);
                 using (var blobReader = new BinaryReader(new MemoryStream(decompressedBytes)))
                 {
-                    var program = new ShaderProgram(blobReader, shader.version);
+                    var program = new ShaderProgram(blobReader, ResolveEffectiveShaderVersion(shader));
                     program.Read(blobReader, 0);
                     return header + program.Export(Encoding.UTF8.GetString(shader.m_Script ?? Array.Empty<byte>()));
                 }
@@ -80,6 +90,7 @@ namespace AssetStudio
                 out var parameterIndicesByPlatform,
                 out var hasAnyProgramRefs);
 
+            var effectiveVersion = ResolveEffectiveShaderVersion(shader);
             for (var i = 0; i < length; i++)
             {
                 if (i >= shader.offsets.Length || i >= shader.compressedLengths.Length || i >= shader.decompressedLengths.Length)
@@ -126,7 +137,7 @@ namespace AssetStudio
                     {
                         if (j == 0)
                         {
-                            shaderPrograms[i] = new ShaderProgram(blobReader, shader.version);
+                            shaderPrograms[i] = new ShaderProgram(blobReader, effectiveVersion);
                         }
                         shaderPrograms[i]?.Read(blobReader, j, allowedIndices, excludedIndices);
                     }
@@ -1394,7 +1405,8 @@ namespace AssetStudio
         public int Length;
         public int Segment;
 
-        private static bool HasSegmentIndex(int[] version) => version[0] > 2019 || (version[0] == 2019 && version[1] >= 3);
+        private static bool HasSegmentIndex(int[] version) =>
+            version != null && version.Length > 0 && (version[0] > 2019 || (version[0] == 2019 && version.Length > 1 && version[1] >= 3));
 
         internal static int SerializedSize(int[] version) => (HasSegmentIndex(version) ? 3 : 2) * sizeof(int);
 
@@ -1510,6 +1522,8 @@ namespace AssetStudio
             //201802150 - Unity 2018.2 & Unity 2018.3
             //201806140 - Unity 2019.1~2021.1
             //202012090 - Unity 2021.2+
+            //202310270 - Tuanjie 1.x (2022.3.*t*)
+            //202609280 - Unity 7000.0 alpha
             var limit = Math.Min(entryEnd, reader.BaseStream.Length);
             if (limit - reader.BaseStream.Position < 24)
             {
@@ -1671,17 +1685,28 @@ namespace AssetStudio
                     case ShaderGpuProgramType.DX12DomainSM50:
                     case ShaderGpuProgramType.DX12DomainSM60:
                         {
-                            // Unity 7000.0.0a22 player program serialization.
+                            // Unity 7000.0 alpha player program serialization.
                             if (m_Version == 202609280)
                             {
-                                var bytecode = DxbcDisassembler.GetBytecode(m_ProgramCode);
-                                if (MultiIrShaderExtractor.DetectDxContainerFormat(bytecode) == ShaderIrFormat.Dxil)
+                                if (MultiIrShaderExtractor.TryExtractDxContainer(m_ProgramCode, out var unity7Container, out var unity7Format, m_Version))
                                 {
-                                    sb.Append("// shader disassembly not supported on DXIL");
-                                    break;
+                                    if (unity7Format == ShaderIrFormat.Dxil)
+                                    {
+                                        sb.Append("// shader disassembly not supported on DXIL");
+                                        break;
+                                    }
+                                    try
+                                    {
+                                        var assembly = DxbcDisassembler.Disassemble(unity7Container);
+                                        sb.Append(assembly.Replace("\\", "\\\\").Replace("\"", "\\\""));
+                                        break;
+                                    }
+                                    catch (InvalidDataException)
+                                    {
+                                        // Fall through to standard DXBC comment if D3DDisassemble rejects malformed bytecode.
+                                    }
                                 }
-                                var assembly = DxbcDisassembler.Disassemble(bytecode);
-                                sb.Append(assembly.Replace("\\", "\\\\").Replace("\"", "\\\""));
+                                sb.Append("// shader disassembly not supported on DXBC");
                                 break;
                             }
                             if (MultiIrShaderExtractor.TryExtractDxContainer(m_ProgramCode, out var dxContainer, out var dxFormat, m_Version))

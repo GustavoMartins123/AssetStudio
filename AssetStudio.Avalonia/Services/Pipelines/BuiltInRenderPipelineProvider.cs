@@ -65,7 +65,18 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         bool isColorMode = IsMode(pass, "Always") || IsMode(pass, "ForwardBase") || isAdditive || IsMode(pass, "Vertex");
         if (!isColorMode)
         {
-            return false;
+            // Unity 5.x-2019.4 legacy deferred light-prepass (PrepassFinal) and lightmapped VertexLit
+            // (VertexLMRGBM / VertexLM) shaders without a ForwardBase/Always/Vertex color pass.
+            bool hasStandardColorPass = hasForwardBase || allPasses.Any(p => IsMode(p, "Always") || IsMode(p, "Vertex"));
+            if (!hasStandardColorPass &&
+                (IsMode(pass, "PrepassFinal") || IsMode(pass, "VertexLMRGBM") || IsMode(pass, "VertexLM")))
+            {
+                isColorMode = true;
+            }
+            else
+            {
+                return false;
+            }
         }
         if (hasForwardBase && IsMode(pass, "Vertex"))
         {
@@ -158,6 +169,9 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 "unity_LightmapInd" or "unity_DynamicDirectionality" => SoftUniformDefaults.CreateSolid2D([128, 128, 128, 128]),
                 "unity_ShadowMask" => SoftUniformDefaults.CreateSolid2D([255, 255, 255, 255]),
                 "_LightTexture0" or "_LightTextureB0" => CreatePointLightAttenuationLut(),
+                "_LightBuffer" => SoftUniformDefaults.CreateSolid2D([128, 128, 128, 128]),
+                "_CameraDepthNormalsTexture" or "_CameraNormalsTexture" => SoftUniformDefaults.CreateSolid2D([128, 128, 255, 255]),
+                "_CameraOpaqueTexture" or "_GrabTexture" => SoftUniformDefaults.CreateLinearSolid2D(ambientLinear),
                 _ => null
             };
         }
@@ -181,24 +195,80 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             value = default;
             return true;
         }
+        if (arraySize == 2 && (uint)element < 2u)
+        {
+            switch (name)
+            {
+                case "unity_StereoMatrixP":
+                    value = ctx.Projection;
+                    return true;
+                case "unity_StereoMatrixV":
+                    value = ctx.View;
+                    return true;
+                case "unity_StereoMatrixInvV":
+                    value = PipelineUniformContext.SafeInverse(ctx.View);
+                    return true;
+                case "unity_StereoMatrixVP":
+                    value = ctx.View * ctx.Projection;
+                    return true;
+                case "unity_StereoCameraProjection":
+                    value = BuiltInLightingPreview.DepthProjection(ctx.Projection, ctx.Scene.SerializedShader);
+                    return true;
+                case "unity_StereoCameraInvProjection":
+                    value = PipelineUniformContext.SafeInverse(BuiltInLightingPreview.DepthProjection(ctx.Projection, ctx.Scene.SerializedShader));
+                    return true;
+                case "unity_StereoWorldToCamera":
+                    value = ctx.View * NumericsMatrix4x4.CreateScale(1f, 1f, -1f);
+                    return true;
+                case "unity_StereoCameraToWorld":
+                    value = NumericsMatrix4x4.CreateScale(1f, 1f, -1f) * PipelineUniformContext.SafeInverse(ctx.View);
+                    return true;
+            }
+        }
         if (arraySize != 1)
         {
             value = default;
             return false;
         }
 
-        // Common modern Built-in matrices (Unity 2021-7000.x) that complement ShaderPreviewService's built-in switch.
+        // Built-in matrices across Unity 5.6-7000.x complementing ShaderPreviewService's built-in switch.
         switch (name)
         {
+            case "glstate_matrix_transpose_modelview0":
+                value = NumericsMatrix4x4.Transpose(ctx.View);
+                return true;
+            case "unity_CameraProjection":
+                value = BuiltInLightingPreview.DepthProjection(ctx.Projection, ctx.Scene.SerializedShader);
+                return true;
+            case "unity_CameraInvProjection":
+                value = PipelineUniformContext.SafeInverse(BuiltInLightingPreview.DepthProjection(ctx.Projection, ctx.Scene.SerializedShader));
+                return true;
+            case "unity_WorldToCamera":
+            case "_WorldToCamera":
+                value = ctx.View * NumericsMatrix4x4.CreateScale(1f, 1f, -1f);
+                return true;
+            case "unity_CameraToWorld":
+            case "_CameraToWorld":
+                value = NumericsMatrix4x4.CreateScale(1f, 1f, -1f) * PipelineUniformContext.SafeInverse(ctx.View);
+                return true;
             case "unity_MatrixInvVP":
                 value = PipelineUniformContext.SafeInverse(ctx.View * ctx.Projection);
                 return true;
             case "unity_MatrixInvP":
                 value = PipelineUniformContext.SafeInverse(ctx.Projection);
                 return true;
+            case "unity_World2Shadow0":
+            case "unity_World2Shadow1":
+            case "unity_World2Shadow2":
+            case "unity_World2Shadow3":
+            case "_World2Shadow":
+            case "unity_World2Shadow":
+                value = default;
+                return true;
             case "unity_MatrixPreviousM":
             case "unity_MatrixPreviousMI":
             case "unity_WorldToLight":
+            case "unity_ShadowToWorld":
             case "_LightMatrix0":
                 value = NumericsMatrix4x4.Identity;
                 return true;
@@ -220,10 +290,36 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             value = element == 0 ? new NumericsVector4(0, 1, 2, 3) : new NumericsVector4(4, 5, 6, 7);
             return true;
         }
+        if (name == "unity_ShadowSplitSpheres" && arraySize == 4 && (uint)element < 4u)
+        {
+            value = NumericsVector4.Zero;
+            return true;
+        }
         if (name == "unity_CameraWorldClipPlanes" && arraySize == 6)
         {
             value = NumericsVector4.Zero;
             return true;
+        }
+        if (name == "unity_SpotDirection" && arraySize == 8 && (uint)element < 8u)
+        {
+            // Unity's documented default for non-spot vertex lights in UnityShaderVariables.cginc.
+            value = new NumericsVector4(0f, 0f, 1f, 0f);
+            return true;
+        }
+        if (arraySize == 2 && (uint)element < 2u)
+        {
+            switch (name)
+            {
+                case "unity_StereoWorldSpaceCameraPos":
+                    value = new NumericsVector4(ctx.Eye, 1f);
+                    return true;
+                case "unity_StereoScaleOffset":
+                    value = new NumericsVector4(1f, 1f, 0f, 0f);
+                    return true;
+                case "unity_StereoEyeIndices":
+                    value = element == 0 ? NumericsVector4.Zero : NumericsVector4.UnitX;
+                    return true;
+            }
         }
         if (arraySize != 1)
         {
@@ -286,11 +382,28 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
                 return true;
             case "unity_ShadowFadeCenterAndType":
             case "unity_LightmapFade":
+            case "unity_ShadowSplitSqRadii":
+            case "unity_HalfStereoSeparation":
+            case "_LightProjectionParams":
             case "unity_4LightPosX0":
             case "unity_4LightPosY0":
             case "unity_4LightPosZ0":
             case "unity_4LightAtten0":
+            case "unity_LightColor0":
+            case "unity_LightColor1":
+            case "unity_LightColor2":
+            case "unity_LightColor3":
                 value = NumericsVector4.Zero;
+                return true;
+            case "unity_ShadowColor":
+                // Unity's default RenderSettings.subtractiveShadowColor (5.6-2019.4 mixed lighting).
+                value = new NumericsVector4(0.42f, 0.478f, 0.627f, 1f);
+                return true;
+            case "_LightPositionRange":
+                value = new NumericsVector4(0f, 0f, 0f, 0.1f);
+                return true;
+            case "unity_StereoScaleOffset":
+                value = new NumericsVector4(1f, 1f, 0f, 0f);
                 return true;
             case "_LightSplitsNear":
                 value = new NumericsVector4(ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, ShaderPreviewCamera.Far, ShaderPreviewCamera.Far);
@@ -448,6 +561,25 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         float range = float.IsFinite(light.Range) && light.Range > 1e-3f ? light.Range : 10f;
         float invRange = 1f / range;
         return NumericsMatrix4x4.CreateTranslation(-posLH) * NumericsMatrix4x4.CreateScale(invRange);
+    }
+
+    /// <summary>
+    /// Computes Unity's Built-in <c>unity_Lightmap_HDR</c> decode instructions matching
+    /// <c>DecodeLightmapRGBM</c> / <c>DecodeLightmapDoubleLDR</c> across Unity 5.6-2019.4+
+    /// (RGBM Linear: 5^2.2 = 34.493242, exp 2.2; RGBM Gamma: 5.0, exp 1.0;
+    /// dLDR Linear: 2^2.2 = 4.5947938, exp 1.0; dLDR Gamma: 2.0, exp 1.0).
+    /// </summary>
+    internal static NumericsVector4 ComputeLightmapDecodeInstructions(bool isRgbM, bool linearColorSpace)
+    {
+        if (isRgbM)
+        {
+            return linearColorSpace
+                ? new NumericsVector4(34.493242f, 2.2f, 0f, 0f)
+                : new NumericsVector4(5.0f, 1.0f, 0f, 0f);
+        }
+        return linearColorSpace
+            ? new NumericsVector4(4.5947938f, 1.0f, 0f, 0f)
+            : new NumericsVector4(2.0f, 1.0f, 0f, 0f);
     }
 
     private static ShaderPreviewTexture CreatePointLightAttenuationLut()

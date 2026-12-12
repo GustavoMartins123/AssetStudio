@@ -2,28 +2,29 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace AssetStudio;
 
 public sealed partial class UnityProjectExporterService
 {
+    private const int YamlHexChunkBytes = 256;
+    private static readonly ShadowSettings DefaultShadowSettings = new();
+
+    private static ReadOnlySpan<char> IndentSpaces64 => "                                                                ";
+    private static ReadOnlySpan<char> LowerHexDigits => "0123456789abcdef";
+
     // =========================================================================
     // Streaming Unity YAML 1.1 Scene (.unity) & Standalone Prefab (.prefab) Writers
     // =========================================================================
 
     private static void WriteUnitySceneFile(string scenePath, ExportState state, CancellationToken cancellationToken)
     {
-        using var fs = new FileStream(scenePath, FileMode.Create, FileAccess.Write, FileShare.None, StreamWriterBufferSize);
-        using var sw = new StreamWriter(fs, Utf8NoBom, StreamWriterBufferSize) { NewLine = "\n" };
+        using var fs = new FileStream(scenePath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SceneStreamWriterCharBufferSize) { NewLine = "\n" };
 
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
@@ -49,8 +50,8 @@ public sealed partial class UnityProjectExporterService
 
     private static void WriteUnityPrefabFile(string prefabPath, ExportState state, CancellationToken cancellationToken)
     {
-        using var fs = new FileStream(prefabPath, FileMode.Create, FileAccess.Write, FileShare.None, StreamWriterBufferSize);
-        using var sw = new StreamWriter(fs, Utf8NoBom, StreamWriterBufferSize) { NewLine = "\n" };
+        using var fs = new FileStream(prefabPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SceneStreamWriterCharBufferSize) { NewLine = "\n" };
 
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
@@ -152,7 +153,8 @@ public sealed partial class UnityProjectExporterService
     {
         var go = node.GameObject;
         sw.Write("--- !u!1 &");
-        sw.WriteLine(node.GameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, node.GameObjectFileId);
+        sw.WriteLine();
         sw.WriteLine("GameObject:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
@@ -169,16 +171,27 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < node.Components.Count; i++)
             {
                 sw.Write("  - component: {fileID: ");
-                sw.Write(node.Components[i].FileId.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, node.Components[i].FileId);
                 sw.WriteLine("}");
             }
         }
         sw.Write("  m_Layer: ");
-        sw.WriteLine(go.m_Layer.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, go.m_Layer);
+        sw.WriteLine();
         sw.Write("  m_Name: ");
-        sw.WriteLine(FormatYamlScalarString(string.IsNullOrEmpty(go.m_Name) ? $"GameObject_{go.m_PathID}" : go.m_Name));
+        if (string.IsNullOrEmpty(go.m_Name))
+        {
+            sw.Write("GameObject_");
+            WriteInvariant(sw, go.m_PathID);
+        }
+        else
+        {
+            WriteYamlScalarString(sw, go.m_Name);
+        }
+        sw.WriteLine();
         sw.Write("  m_TagString: ");
-        sw.WriteLine(FormatYamlScalarString(ResolveUnityTagString(go.m_Tag)));
+        WriteYamlScalarString(sw, ResolveUnityTagString(go.m_Tag));
+        sw.WriteLine();
         sw.WriteLine("  m_Icon: {fileID: 0}");
         sw.WriteLine("  m_NavMeshLayer: 0");
         sw.WriteLine("  m_StaticEditorFlags: 0");
@@ -240,43 +253,45 @@ public sealed partial class UnityProjectExporterService
         bool isRect = tr is RectTransform;
 
         sw.Write(isRect ? "--- !u!224 &" : "--- !u!4 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine(isRect ? "RectTransform:" : "Transform:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         var localRot = node.OverrideLocalRotation ?? tr.m_LocalRotation;
         var localPos = node.OverrideLocalPosition ?? tr.m_LocalPosition;
         var localScale = node.OverrideLocalScale ?? tr.m_LocalScale;
         sw.Write("  m_LocalRotation: {x: ");
-        sw.Write(FormatFloat(localRot.X));
+        WriteFloat(sw, localRot.X);
         sw.Write(", y: ");
-        sw.Write(FormatFloat(localRot.Y));
+        WriteFloat(sw, localRot.Y);
         sw.Write(", z: ");
-        sw.Write(FormatFloat(localRot.Z));
+        WriteFloat(sw, localRot.Z);
         sw.Write(", w: ");
-        sw.Write(FormatFloat(localRot.W, 1f));
+        WriteFloat(sw, localRot.W, 1f);
         sw.WriteLine("}");
         sw.Write("  m_LocalPosition: {x: ");
-        sw.Write(FormatFloat(localPos.X));
+        WriteFloat(sw, localPos.X);
         sw.Write(", y: ");
-        sw.Write(FormatFloat(localPos.Y));
+        WriteFloat(sw, localPos.Y);
         sw.Write(", z: ");
-        sw.Write(FormatFloat(localPos.Z));
+        WriteFloat(sw, localPos.Z);
         sw.WriteLine("}");
         sw.Write("  m_LocalScale: {x: ");
-        sw.Write(FormatFloat(localScale.X, 1f));
+        WriteFloat(sw, localScale.X, 1f);
         sw.Write(", y: ");
-        sw.Write(FormatFloat(localScale.Y, 1f));
+        WriteFloat(sw, localScale.Y, 1f);
         sw.Write(", z: ");
-        sw.Write(FormatFloat(localScale.Z, 1f));
+        WriteFloat(sw, localScale.Z, 1f);
         sw.WriteLine("}");
 
-        var childIds = new List<long>();
+        var childIds = state.ScratchFileIds;
+        childIds.Clear();
         if (tr.m_Children != null)
         {
             for (int i = 0; i < tr.m_Children.Length; i++)
@@ -303,7 +318,7 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < childIds.Count; i++)
             {
                 sw.Write("  - {fileID: ");
-                sw.Write(childIds[i].ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, childIds[i]);
                 sw.WriteLine("}");
             }
         }
@@ -320,37 +335,38 @@ public sealed partial class UnityProjectExporterService
         }
 
         sw.Write("  m_Father: {fileID: ");
-        sw.Write(fatherId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, fatherId);
         sw.WriteLine("}");
         sw.Write("  m_RootOrder: ");
-        sw.WriteLine((isPrefabRoot ? 0 : node.RootOrder).ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, isPrefabRoot ? 0 : node.RootOrder);
+        sw.WriteLine();
 
         if (tr is RectTransform rt)
         {
             sw.Write("  m_AnchorMin: {x: ");
-            sw.Write(FormatFloat(rt.m_AnchorMin.X));
+            WriteFloat(sw, rt.m_AnchorMin.X);
             sw.Write(", y: ");
-            sw.Write(FormatFloat(rt.m_AnchorMin.Y));
+            WriteFloat(sw, rt.m_AnchorMin.Y);
             sw.WriteLine("}");
             sw.Write("  m_AnchorMax: {x: ");
-            sw.Write(FormatFloat(rt.m_AnchorMax.X));
+            WriteFloat(sw, rt.m_AnchorMax.X);
             sw.Write(", y: ");
-            sw.Write(FormatFloat(rt.m_AnchorMax.Y));
+            WriteFloat(sw, rt.m_AnchorMax.Y);
             sw.WriteLine("}");
             sw.Write("  m_AnchoredPosition: {x: ");
-            sw.Write(FormatFloat(rt.m_AnchoredPosition.X));
+            WriteFloat(sw, rt.m_AnchoredPosition.X);
             sw.Write(", y: ");
-            sw.Write(FormatFloat(rt.m_AnchoredPosition.Y));
+            WriteFloat(sw, rt.m_AnchoredPosition.Y);
             sw.WriteLine("}");
             sw.Write("  m_SizeDelta: {x: ");
-            sw.Write(FormatFloat(rt.m_SizeDelta.X));
+            WriteFloat(sw, rt.m_SizeDelta.X);
             sw.Write(", y: ");
-            sw.Write(FormatFloat(rt.m_SizeDelta.Y));
+            WriteFloat(sw, rt.m_SizeDelta.Y);
             sw.WriteLine("}");
             sw.Write("  m_Pivot: {x: ");
-            sw.Write(FormatFloat(rt.m_Pivot.X));
+            WriteFloat(sw, rt.m_Pivot.X);
             sw.Write(", y: ");
-            sw.Write(FormatFloat(rt.m_Pivot.Y));
+            WriteFloat(sw, rt.m_Pivot.Y);
             sw.WriteLine("}");
         }
     }
@@ -358,14 +374,15 @@ public sealed partial class UnityProjectExporterService
     private static void WriteMeshFilterYaml(StreamWriter sw, ExportedComponentRecord comp)
     {
         sw.Write("--- !u!33 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("MeshFilter:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_Mesh: ");
         if (comp.ResolvedMesh != null && comp.ResolvedMesh.Exported)
@@ -384,7 +401,8 @@ public sealed partial class UnityProjectExporterService
     {
         var mr = (MeshRenderer)comp.SourceObject!;
         sw.Write("--- !u!23 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("MeshRenderer:");
         WriteCommonRendererProperties(sw, comp.OwnerGameObjectFileId, mr, comp.ResolvedMaterials);
     }
@@ -393,7 +411,8 @@ public sealed partial class UnityProjectExporterService
     {
         var smr = (SkinnedMeshRenderer)comp.SourceObject!;
         sw.Write("--- !u!137 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("SkinnedMeshRenderer:");
         WriteCommonRendererProperties(sw, comp.OwnerGameObjectFileId, smr, comp.ResolvedMaterials);
 
@@ -417,15 +436,34 @@ public sealed partial class UnityProjectExporterService
         {
             // Align m_Bones 1:1 with FbxSharpieExporter's active skin clusters (omitting zero-weight bones
             // that FBXImporter strips from Mesh.bindposes) so SkinnedMeshRenderer binds cleanly in Unity.
-            var activeMask = comp.ResolvedMesh != null && comp.ResolvedMesh.RequiresSkinning
-                ? FbxSharpieExporter.ComputeActiveSkinBoneMask(comp.ResolvedMesh.Mesh, smr.m_Bones.Length)
-                : null;
-            bool useActiveMask = activeMask != null && Array.IndexOf(activeMask, true) >= 0;
+            // Prefer the mask cached while the mesh was processed in ExportMeshes so Mesh.ReleaseProcessedData()
+            // never loses active-bone alignment.
+            bool[]? activeMask = null;
+            if (comp.ResolvedMesh != null && comp.ResolvedMesh.RequiresSkinning)
+            {
+                activeMask = comp.ResolvedMesh.CachedActiveSkinBoneMask
+                    ?? FbxSharpieExporter.ComputeActiveSkinBoneMask(comp.ResolvedMesh.Mesh, smr.m_Bones.Length);
+            }
 
-            var emittedBones = new List<long>(smr.m_Bones.Length);
+            bool useActiveMask = false;
+            if (activeMask != null)
+            {
+                int checkLen = Math.Min(activeMask.Length, smr.m_Bones.Length);
+                for (int i = 0; i < checkLen; i++)
+                {
+                    if (activeMask[i])
+                    {
+                        useActiveMask = true;
+                        break;
+                    }
+                }
+            }
+
+            var emittedBones = state.ScratchFileIds;
+            emittedBones.Clear();
             for (int i = 0; i < smr.m_Bones.Length; i++)
             {
-                if (useActiveMask && !activeMask![i])
+                if (useActiveMask && (i >= activeMask!.Length || !activeMask[i]))
                 {
                     continue;
                 }
@@ -449,7 +487,7 @@ public sealed partial class UnityProjectExporterService
                 for (int i = 0; i < emittedBones.Count; i++)
                 {
                     sw.Write("  - {fileID: ");
-                    sw.Write(emittedBones[i].ToString(CultureInfo.InvariantCulture));
+                    WriteInvariant(sw, emittedBones[i]);
                     sw.WriteLine("}");
                 }
             }
@@ -461,7 +499,7 @@ public sealed partial class UnityProjectExporterService
             TryLookupLocalFileId(smr.assetsFile, smr.m_RootBone.m_FileID, smr.m_RootBone.m_PathID, state, out rootBoneId);
         }
         sw.Write("  m_RootBone: {fileID: ");
-        sw.Write(rootBoneId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, rootBoneId);
         sw.WriteLine("}");
     }
 
@@ -476,22 +514,26 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(ownerGoId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, ownerGoId);
         sw.WriteLine("}");
         sw.Write("  m_Enabled: ");
         sw.WriteLine(renderer.m_Enabled ? "1" : "0");
         sw.Write("  m_CastShadows: ");
-        sw.WriteLine(renderer.m_CastShadows.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, renderer.m_CastShadows);
+        sw.WriteLine();
         sw.Write("  m_ReceiveShadows: ");
-        sw.WriteLine(renderer.m_ReceiveShadows.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, renderer.m_ReceiveShadows);
+        sw.WriteLine();
         sw.WriteLine("  m_DynamicOccludee: 1");
         sw.WriteLine("  m_MotionVectors: 1");
         sw.WriteLine("  m_LightProbeUsage: 1");
         sw.WriteLine("  m_ReflectionProbeUsage: 1");
         sw.Write("  m_RenderingLayerMask: ");
-        sw.WriteLine((renderer.m_RenderingLayerMask == 0 ? 1u : renderer.m_RenderingLayerMask).ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, renderer.m_RenderingLayerMask == 0 ? 1u : renderer.m_RenderingLayerMask);
+        sw.WriteLine();
         sw.Write("  m_RendererPriority: ");
-        sw.WriteLine(renderer.m_RendererPriority.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, renderer.m_RendererPriority);
+        sw.WriteLine();
 
         if (materials == null || materials.Count == 0)
         {
@@ -516,11 +558,13 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
-        sw.Write("  m_SortingLayerID: 0\n");
+        sw.WriteLine("  m_SortingLayerID: 0");
         sw.Write("  m_SortingLayer: ");
-        sw.WriteLine(renderer.m_SortingLayer.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, renderer.m_SortingLayer);
+        sw.WriteLine();
         sw.Write("  m_SortingOrder: ");
-        sw.WriteLine(renderer.m_SortingOrder.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, renderer.m_SortingOrder);
+        sw.WriteLine();
     }
 
     private static void WriteTerrainMeshFilterYaml(StreamWriter sw, ExportedComponentRecord comp)
@@ -529,30 +573,31 @@ public sealed partial class UnityProjectExporterService
         var size = terrainAsset.TerrainData.m_Heightmap.TerrainSize;
 
         sw.Write("--- !u!33 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("MeshFilter:");
         sw.Write("  # OriginalComponent: Terrain (TerrainData: ");
-        sw.Write(SanitizeYamlComment(terrainAsset.TerrainData.m_Name ?? terrainAsset.SafeName));
+        WriteSanitizedYamlComment(sw, terrainAsset.TerrainData.m_Name ?? terrainAsset.SafeName);
         sw.Write(", resolution: ");
-        sw.Write(terrainAsset.TerrainData.m_Heightmap.EffectiveWidth.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, terrainAsset.TerrainData.m_Heightmap.EffectiveWidth);
         sw.Write('x');
-        sw.Write(terrainAsset.TerrainData.m_Heightmap.EffectiveHeight.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, terrainAsset.TerrainData.m_Heightmap.EffectiveHeight);
         sw.Write(", size: ");
-        sw.Write(FormatFloat(size.X));
+        WriteFloat(sw, size.X);
         sw.Write('x');
-        sw.Write(FormatFloat(size.Y));
+        WriteFloat(sw, size.Y);
         sw.Write('x');
-        sw.Write(FormatFloat(size.Z));
+        WriteFloat(sw, size.Z);
         sw.WriteLine(")");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_Mesh: ");
-        if (terrainAsset.MeshData != null)
+        if (terrainAsset.HasExportedMesh)
         {
             sw.Write("{fileID: 4300000, guid: ");
             sw.Write(terrainAsset.MeshGuid);
@@ -569,19 +614,21 @@ public sealed partial class UnityProjectExporterService
         var terrainAsset = comp.ResolvedTerrain!;
         var terrain = terrainAsset.Terrain;
         sw.Write("--- !u!23 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("MeshRenderer:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_Enabled: ");
         sw.WriteLine(terrain.Enabled && terrain.m_DrawHeightmap ? "1" : "0");
         sw.Write("  m_CastShadows: ");
-        sw.WriteLine(Math.Clamp(terrain.m_ShadowCastingMode, 0, 3).ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, Math.Clamp(terrain.m_ShadowCastingMode, 0, 3));
+        sw.WriteLine();
         sw.WriteLine("  m_ReceiveShadows: 1");
         sw.WriteLine("  m_Materials:");
         sw.Write("  - {fileID: 2100000, guid: ");
@@ -593,158 +640,191 @@ public sealed partial class UnityProjectExporterService
     {
         var cam = (Camera)comp.SourceObject!;
         sw.Write("--- !u!20 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("Camera:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_Enabled: ");
         sw.WriteLine(cam.Enabled ? "1" : "0");
         sw.WriteLine("  serializedVersion: 2");
         sw.Write("  m_ClearFlags: ");
-        sw.WriteLine(cam.m_ClearFlags.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, cam.m_ClearFlags);
+        sw.WriteLine();
         sw.Write("  m_BackGroundColor: {r: ");
-        sw.Write(FormatFloat(cam.m_BackGroundColor.R));
+        WriteFloat(sw, cam.m_BackGroundColor.R);
         sw.Write(", g: ");
-        sw.Write(FormatFloat(cam.m_BackGroundColor.G));
+        WriteFloat(sw, cam.m_BackGroundColor.G);
         sw.Write(", b: ");
-        sw.Write(FormatFloat(cam.m_BackGroundColor.B));
+        WriteFloat(sw, cam.m_BackGroundColor.B);
         sw.Write(", a: ");
-        sw.Write(FormatFloat(cam.m_BackGroundColor.A));
+        WriteFloat(sw, cam.m_BackGroundColor.A);
         sw.WriteLine("}");
         sw.Write("  m_projectionMatrixMode: ");
-        sw.WriteLine(cam.m_ProjectionMatrixMode.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, cam.m_ProjectionMatrixMode);
+        sw.WriteLine();
         sw.Write("  m_GateFitMode: ");
-        sw.WriteLine(cam.m_GateFitMode.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, cam.m_GateFitMode);
+        sw.WriteLine();
         sw.Write("  m_SensorSize: {x: ");
-        sw.Write(FormatFloat(cam.m_SensorSize.X, 36f));
+        WriteFloat(sw, cam.m_SensorSize.X, 36f);
         sw.Write(", y: ");
-        sw.Write(FormatFloat(cam.m_SensorSize.Y, 24f));
+        WriteFloat(sw, cam.m_SensorSize.Y, 24f);
         sw.WriteLine("}");
         sw.Write("  m_LensShift: {x: ");
-        sw.Write(FormatFloat(cam.m_LensShift.X));
+        WriteFloat(sw, cam.m_LensShift.X);
         sw.Write(", y: ");
-        sw.Write(FormatFloat(cam.m_LensShift.Y));
+        WriteFloat(sw, cam.m_LensShift.Y);
         sw.WriteLine("}");
         sw.Write("  m_FocalLength: ");
-        sw.WriteLine(FormatFloat(cam.m_FocalLength, 50f));
-        sw.Write("  m_NormalizedViewPortRect:");
+        WriteFloat(sw, cam.m_FocalLength, 50f);
         sw.WriteLine();
+        sw.WriteLine("  m_NormalizedViewPortRect:");
         sw.WriteLine("    serializedVersion: 2");
         sw.Write("    x: ");
-        sw.WriteLine(FormatFloat(cam.m_NormalizedViewPortRect.X));
+        WriteFloat(sw, cam.m_NormalizedViewPortRect.X);
+        sw.WriteLine();
         sw.Write("    y: ");
-        sw.WriteLine(FormatFloat(cam.m_NormalizedViewPortRect.Y));
+        WriteFloat(sw, cam.m_NormalizedViewPortRect.Y);
+        sw.WriteLine();
         sw.Write("    width: ");
-        sw.WriteLine(FormatFloat(cam.m_NormalizedViewPortRect.Z, 1f));
+        WriteFloat(sw, cam.m_NormalizedViewPortRect.Z, 1f);
+        sw.WriteLine();
         sw.Write("    height: ");
-        sw.WriteLine(FormatFloat(cam.m_NormalizedViewPortRect.W, 1f));
+        WriteFloat(sw, cam.m_NormalizedViewPortRect.W, 1f);
+        sw.WriteLine();
         sw.Write("  near clip plane: ");
-        sw.WriteLine(FormatFloat(cam.m_NearClipPlane, 0.3f));
+        WriteFloat(sw, cam.m_NearClipPlane, 0.3f);
+        sw.WriteLine();
         sw.Write("  far clip plane: ");
-        sw.WriteLine(FormatFloat(cam.m_FarClipPlane, 1000f));
+        WriteFloat(sw, cam.m_FarClipPlane, 1000f);
+        sw.WriteLine();
         sw.Write("  field of view: ");
-        sw.WriteLine(FormatFloat(cam.m_FieldOfView, 60f));
+        WriteFloat(sw, cam.m_FieldOfView, 60f);
+        sw.WriteLine();
         sw.Write("  orthographic: ");
         sw.WriteLine(cam.m_Orthographic ? "1" : "0");
         sw.Write("  orthographic size: ");
-        sw.WriteLine(FormatFloat(cam.m_OrthographicSize, 5f));
+        WriteFloat(sw, cam.m_OrthographicSize, 5f);
+        sw.WriteLine();
         sw.Write("  m_Depth: ");
-        sw.WriteLine(FormatFloat(cam.m_Depth));
+        WriteFloat(sw, cam.m_Depth);
+        sw.WriteLine();
         sw.WriteLine("  m_CullingMask:");
         sw.WriteLine("    serializedVersion: 2");
         sw.Write("    m_Bits: ");
-        sw.WriteLine(cam.m_CullingMask.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, cam.m_CullingMask);
+        sw.WriteLine();
         sw.Write("  m_RenderingPath: ");
-        sw.WriteLine(cam.m_RenderingPath.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, cam.m_RenderingPath);
+        sw.WriteLine();
     }
 
     private static void WriteLightYaml(StreamWriter sw, ExportedComponentRecord comp)
     {
         var light = (Light)comp.SourceObject!;
-        var shadows = light.m_Shadows ?? new ShadowSettings();
+        var shadows = light.m_Shadows ?? DefaultShadowSettings;
 
         sw.Write("--- !u!108 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("Light:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_Enabled: ");
         sw.WriteLine(light.Enabled ? "1" : "0");
         sw.WriteLine("  serializedVersion: 10");
         sw.Write("  m_Type: ");
-        sw.WriteLine(((int)light.m_Type).ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, (int)light.m_Type);
+        sw.WriteLine();
         sw.Write("  m_Shape: ");
-        sw.WriteLine(light.m_Shape.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, light.m_Shape);
+        sw.WriteLine();
         sw.Write("  m_Color: {r: ");
-        sw.Write(FormatFloat(light.m_Color.R, 1f));
+        WriteFloat(sw, light.m_Color.R, 1f);
         sw.Write(", g: ");
-        sw.Write(FormatFloat(light.m_Color.G, 1f));
+        WriteFloat(sw, light.m_Color.G, 1f);
         sw.Write(", b: ");
-        sw.Write(FormatFloat(light.m_Color.B, 1f));
+        WriteFloat(sw, light.m_Color.B, 1f);
         sw.Write(", a: ");
-        sw.Write(FormatFloat(light.m_Color.A, 1f));
+        WriteFloat(sw, light.m_Color.A, 1f);
         sw.WriteLine("}");
         sw.Write("  m_Intensity: ");
-        sw.WriteLine(FormatFloat(light.m_Intensity, 1f));
+        WriteFloat(sw, light.m_Intensity, 1f);
+        sw.WriteLine();
         sw.Write("  m_Range: ");
-        sw.WriteLine(FormatFloat(light.m_Range, 10f));
+        WriteFloat(sw, light.m_Range, 10f);
+        sw.WriteLine();
         sw.Write("  m_SpotAngle: ");
-        sw.WriteLine(FormatFloat(light.m_SpotAngle, 30f));
+        WriteFloat(sw, light.m_SpotAngle, 30f);
+        sw.WriteLine();
         sw.Write("  m_InnerSpotAngle: ");
-        sw.WriteLine(FormatFloat(light.m_InnerSpotAngle));
+        WriteFloat(sw, light.m_InnerSpotAngle);
+        sw.WriteLine();
         sw.Write("  m_CookieSize: ");
-        sw.WriteLine(FormatFloat(light.m_CookieSize, 10f));
+        WriteFloat(sw, light.m_CookieSize, 10f);
+        sw.WriteLine();
         sw.WriteLine("  m_Shadows:");
         sw.Write("    m_Type: ");
-        sw.WriteLine(shadows.m_Type.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, shadows.m_Type);
+        sw.WriteLine();
         sw.Write("    m_Resolution: ");
-        sw.WriteLine(shadows.m_Resolution.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, shadows.m_Resolution);
+        sw.WriteLine();
         sw.Write("    m_CustomResolution: ");
-        sw.WriteLine(shadows.m_CustomResolution.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, shadows.m_CustomResolution);
+        sw.WriteLine();
         sw.Write("    m_Strength: ");
-        sw.WriteLine(FormatFloat(shadows.m_Strength, 1f));
+        WriteFloat(sw, shadows.m_Strength, 1f);
+        sw.WriteLine();
         sw.Write("    m_Bias: ");
-        sw.WriteLine(FormatFloat(shadows.m_Bias, 0.05f));
+        WriteFloat(sw, shadows.m_Bias, 0.05f);
+        sw.WriteLine();
         sw.Write("    m_NormalBias: ");
-        sw.WriteLine(FormatFloat(shadows.m_NormalBias, 0.4f));
+        WriteFloat(sw, shadows.m_NormalBias, 0.4f);
+        sw.WriteLine();
         sw.Write("    m_NearPlane: ");
-        sw.WriteLine(FormatFloat(shadows.m_NearPlane, 0.2f));
+        WriteFloat(sw, shadows.m_NearPlane, 0.2f);
+        sw.WriteLine();
     }
 
     private static void WriteLodGroupYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {
         var lodGroup = (LODGroup)comp.SourceObject!;
         sw.Write("--- !u!205 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("LODGroup:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_LocalReferencePoint: {x: ");
-        sw.Write(FormatFloat(lodGroup.m_LocalReferencePoint.X));
+        WriteFloat(sw, lodGroup.m_LocalReferencePoint.X);
         sw.Write(", y: ");
-        sw.Write(FormatFloat(lodGroup.m_LocalReferencePoint.Y));
+        WriteFloat(sw, lodGroup.m_LocalReferencePoint.Y);
         sw.Write(", z: ");
-        sw.Write(FormatFloat(lodGroup.m_LocalReferencePoint.Z));
+        WriteFloat(sw, lodGroup.m_LocalReferencePoint.Z);
         sw.WriteLine("}");
         sw.Write("  m_Size: ");
-        sw.WriteLine(FormatFloat(lodGroup.m_Size, 1f));
+        WriteFloat(sw, lodGroup.m_Size, 1f);
+        sw.WriteLine();
         sw.Write("  m_FadeMode: ");
-        sw.WriteLine(lodGroup.m_FadeMode.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, lodGroup.m_FadeMode);
+        sw.WriteLine();
         sw.Write("  m_AnimateCrossFading: ");
         sw.WriteLine(lodGroup.m_AnimateCrossFading ? "1" : "0");
         sw.Write("  m_LastLODIsBillboard: ");
@@ -758,6 +838,7 @@ public sealed partial class UnityProjectExporterService
         else
         {
             sw.WriteLine("  m_LODs:");
+            var rendIds = state.ScratchFileIds;
             for (int l = 0; l < lodLevels.Count; l++)
             {
                 var lod = lodLevels[l];
@@ -767,11 +848,13 @@ public sealed partial class UnityProjectExporterService
                 }
 
                 sw.Write("  - screenRelativeHeight: ");
-                sw.WriteLine(FormatFloat(lod.screenRelativeHeight));
+                WriteFloat(sw, lod.screenRelativeHeight);
+                sw.WriteLine();
                 sw.Write("    fadeTransitionWidth: ");
-                sw.WriteLine(FormatFloat(lod.fadeTransitionWidth));
+                WriteFloat(sw, lod.fadeTransitionWidth);
+                sw.WriteLine();
 
-                var rendIds = new List<long>();
+                rendIds.Clear();
                 if (lod.renderers != null)
                 {
                     for (int r = 0; r < lod.renderers.Length; r++)
@@ -794,7 +877,7 @@ public sealed partial class UnityProjectExporterService
                     for (int r = 0; r < rendIds.Count; r++)
                     {
                         sw.Write("    - renderer: {fileID: ");
-                        sw.Write(rendIds[r].ToString(CultureInfo.InvariantCulture));
+                        WriteInvariant(sw, rendIds[r]);
                         sw.WriteLine("}");
                     }
                 }
@@ -820,22 +903,23 @@ public sealed partial class UnityProjectExporterService
                 var size = hasProps ? props.Size : new Vector3(1f, 1f, 1f);
                 var center = hasProps ? props.Center : Vector3.Zero;
                 sw.Write("--- !u!65 &");
-                sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, comp.FileId);
+                sw.WriteLine();
                 sw.WriteLine("BoxCollider:");
                 WriteCommonColliderHeader(sw, comp.OwnerGameObjectFileId, enabled, isTrigger);
                 sw.Write("  m_Size: {x: ");
-                sw.Write(FormatFloat(size.X, 1f));
+                WriteFloat(sw, size.X, 1f);
                 sw.Write(", y: ");
-                sw.Write(FormatFloat(size.Y, 1f));
+                WriteFloat(sw, size.Y, 1f);
                 sw.Write(", z: ");
-                sw.Write(FormatFloat(size.Z, 1f));
+                WriteFloat(sw, size.Z, 1f);
                 sw.WriteLine("}");
                 sw.Write("  m_Center: {x: ");
-                sw.Write(FormatFloat(center.X));
+                WriteFloat(sw, center.X);
                 sw.Write(", y: ");
-                sw.Write(FormatFloat(center.Y));
+                WriteFloat(sw, center.Y);
                 sw.Write(", z: ");
-                sw.Write(FormatFloat(center.Z));
+                WriteFloat(sw, center.Z);
                 sw.WriteLine("}");
                 break;
             }
@@ -845,17 +929,19 @@ public sealed partial class UnityProjectExporterService
                 float radius = hasProps ? props.Radius : 0.5f;
                 var center = hasProps ? props.Center : Vector3.Zero;
                 sw.Write("--- !u!135 &");
-                sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, comp.FileId);
+                sw.WriteLine();
                 sw.WriteLine("SphereCollider:");
                 WriteCommonColliderHeader(sw, comp.OwnerGameObjectFileId, enabled, isTrigger);
                 sw.Write("  m_Radius: ");
-                sw.WriteLine(FormatFloat(radius, 0.5f));
+                WriteFloat(sw, radius, 0.5f);
+                sw.WriteLine();
                 sw.Write("  m_Center: {x: ");
-                sw.Write(FormatFloat(center.X));
+                WriteFloat(sw, center.X);
                 sw.Write(", y: ");
-                sw.Write(FormatFloat(center.Y));
+                WriteFloat(sw, center.Y);
                 sw.Write(", z: ");
-                sw.Write(FormatFloat(center.Z));
+                WriteFloat(sw, center.Z);
                 sw.WriteLine("}");
                 break;
             }
@@ -867,21 +953,25 @@ public sealed partial class UnityProjectExporterService
                 int direction = hasProps ? props.Direction : 1;
                 var center = hasProps ? props.Center : Vector3.Zero;
                 sw.Write("--- !u!136 &");
-                sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, comp.FileId);
+                sw.WriteLine();
                 sw.WriteLine("CapsuleCollider:");
                 WriteCommonColliderHeader(sw, comp.OwnerGameObjectFileId, enabled, isTrigger);
                 sw.Write("  m_Radius: ");
-                sw.WriteLine(FormatFloat(radius, 0.5f));
+                WriteFloat(sw, radius, 0.5f);
+                sw.WriteLine();
                 sw.Write("  m_Height: ");
-                sw.WriteLine(FormatFloat(height, 2f));
+                WriteFloat(sw, height, 2f);
+                sw.WriteLine();
                 sw.Write("  m_Direction: ");
-                sw.WriteLine(direction.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, direction);
+                sw.WriteLine();
                 sw.Write("  m_Center: {x: ");
-                sw.Write(FormatFloat(center.X));
+                WriteFloat(sw, center.X);
                 sw.Write(", y: ");
-                sw.Write(FormatFloat(center.Y));
+                WriteFloat(sw, center.Y);
                 sw.Write(", z: ");
-                sw.Write(FormatFloat(center.Z));
+                WriteFloat(sw, center.Z);
                 sw.WriteLine("}");
                 break;
             }
@@ -891,13 +981,15 @@ public sealed partial class UnityProjectExporterService
                 bool convex = hasProps && props.Convex;
                 int cookingOptions = hasProps ? props.CookingOptions : 30;
                 sw.Write("--- !u!64 &");
-                sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, comp.FileId);
+                sw.WriteLine();
                 sw.WriteLine("MeshCollider:");
                 WriteCommonColliderHeader(sw, comp.OwnerGameObjectFileId, enabled, isTrigger);
                 sw.Write("  m_Convex: ");
                 sw.WriteLine(convex ? "1" : "0");
                 sw.Write("  m_CookingOptions: ");
-                sw.WriteLine(cookingOptions.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, cookingOptions);
+                sw.WriteLine();
                 sw.Write("  m_Mesh: ");
                 if (comp.ResolvedMesh != null && comp.ResolvedMesh.Exported)
                 {
@@ -921,7 +1013,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(ownerGoId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, ownerGoId);
         sw.WriteLine("}");
         sw.WriteLine("  m_Material: {fileID: 0}");
         sw.Write("  m_IsTrigger: ");
@@ -934,14 +1026,15 @@ public sealed partial class UnityProjectExporterService
     {
         var mb = (MonoBehaviour)comp.SourceObject!;
         sw.Write("--- !u!114 &");
-        sw.WriteLine(comp.FileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.FileId);
+        sw.WriteLine();
         sw.WriteLine("MonoBehaviour:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_GameObject: {fileID: ");
-        sw.Write(comp.OwnerGameObjectFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_Enabled: ");
         sw.WriteLine(mb.m_Enabled != 0 ? "1" : "0");
@@ -958,7 +1051,8 @@ public sealed partial class UnityProjectExporterService
             sw.WriteLine("{fileID: 0}");
         }
         sw.Write("  m_Name: ");
-        sw.WriteLine(FormatYamlScalarString(mb.m_Name ?? string.Empty));
+        WriteYamlScalarString(sw, mb.m_Name ?? string.Empty);
+        sw.WriteLine();
         sw.WriteLine("  m_EditorClassIdentifier: ");
 
         var fields = ReadMonoBehaviourFields(mb, state);
@@ -969,6 +1063,7 @@ public sealed partial class UnityProjectExporterService
                 : (mb.m_Script != null && mb.m_Script.TryGet(out var ms) && !string.IsNullOrWhiteSpace(ms?.m_ClassName)
                     ? ms.m_ClassName
                     : $"MonoBehaviour_{mb.m_PathID}");
+            state.YamlFieldPathScratch.Clear();
             var ctx = new YamlSerializationContext(
                 assetName,
                 mb.assetsFile?.fileName ?? string.Empty,
@@ -987,7 +1082,15 @@ public sealed partial class UnityProjectExporterService
                     continue;
                 }
 
-                WriteYamlProperty(sw, key, entry.Value, indentSpaces: 2, depth: 0, fieldPath: key, ctx);
+                int savedLen = ctx.PushRootSegment(key);
+                try
+                {
+                    WriteYamlProperty(sw, key, entry.Value, indentSpaces: 2, depth: 0, ctx);
+                }
+                finally
+                {
+                    ctx.PopSegment(savedLen);
+                }
             }
         }
     }
@@ -1027,8 +1130,43 @@ public sealed partial class UnityProjectExporterService
             State = state;
         }
 
-        public void RecordTruncation(string fieldPath, string limitKind, int limitValue, int totalCount, int omittedCount)
+        public int PushRootSegment(string key)
         {
+            var sb = State.YamlFieldPathScratch;
+            int prev = sb.Length;
+            sb.Append(key);
+            return prev;
+        }
+
+        public int PushChildSegment(string key)
+        {
+            var sb = State.YamlFieldPathScratch;
+            int prev = sb.Length;
+            sb.Append('.');
+            sb.Append(key);
+            return prev;
+        }
+
+        public int PushIndexSegment(int index)
+        {
+            var sb = State.YamlFieldPathScratch;
+            int prev = sb.Length;
+            sb.Append('[');
+            sb.Append(index);
+            sb.Append(']');
+            return prev;
+        }
+
+        public void PopSegment(int savedLength)
+        {
+            State.YamlFieldPathScratch.Length = savedLength;
+        }
+
+        public string BuildCurrentFieldPath() => State.YamlFieldPathScratch.ToString();
+
+        public string RecordTruncation(string limitKind, int limitValue, int totalCount, int omittedCount)
+        {
+            var fieldPath = BuildCurrentFieldPath();
             State.TruncationDiagnostics.Add(new UnityProjectTruncationDiagnostic
             {
                 AssetName = AssetName,
@@ -1041,10 +1179,11 @@ public sealed partial class UnityProjectExporterService
                 TotalCount = totalCount,
                 OmittedCount = omittedCount
             });
+            return fieldPath;
         }
     }
 
-    private static void WriteYamlByteArrayHex(StreamWriter sw, byte[] bytes, string fieldPath, in YamlSerializationContext ctx)
+    private static void WriteYamlByteArrayHex(StreamWriter sw, byte[] bytes, in YamlSerializationContext ctx)
     {
         if (bytes.Length == 0)
         {
@@ -1057,20 +1196,29 @@ public sealed partial class UnityProjectExporterService
             : bytes.Length;
 
         sw.Write(' ');
+        Span<char> hexBuf = stackalloc char[YamlHexChunkBytes * 2];
+        var hexDigits = LowerHexDigits;
         for (int offset = 0; offset < count; offset += YamlHexChunkBytes)
         {
             int chunk = Math.Min(YamlHexChunkBytes, count - offset);
-            sw.Write(Convert.ToHexString(bytes.AsSpan(offset, chunk)).ToLowerInvariant());
+            int dst = 0;
+            for (int j = 0; j < chunk; j++)
+            {
+                byte b = bytes[offset + j];
+                hexBuf[dst++] = hexDigits[b >> 4];
+                hexBuf[dst++] = hexDigits[b & 0xF];
+            }
+            sw.Write(hexBuf[..dst]);
         }
 
         if (count < bytes.Length)
         {
             int omitted = bytes.Length - count;
-            ctx.RecordTruncation(fieldPath, "MaxByteArrayLength", ctx.MaxByteArrayLength, bytes.Length, omitted);
+            ctx.RecordTruncation("MaxByteArrayLength", ctx.MaxByteArrayLength, bytes.Length, omitted);
             sw.Write(" # [AssetStudio] Truncated byte[] (");
-            sw.Write(omitted.ToString(CultureInfo.InvariantCulture));
+            WriteInvariant(sw, omitted);
             sw.Write(" of ");
-            sw.Write(bytes.Length.ToString(CultureInfo.InvariantCulture));
+            WriteInvariant(sw, bytes.Length);
             sw.WriteLine(" bytes omitted)");
         }
         else
@@ -1085,22 +1233,22 @@ public sealed partial class UnityProjectExporterService
         object? value,
         int indentSpaces,
         int depth,
-        string fieldPath,
         in YamlSerializationContext ctx)
     {
         if (depth > ctx.MaxDepth)
         {
-            ctx.RecordTruncation(fieldPath, "MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
+            var fieldPath = ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
             WriteIndent(sw, indentSpaces);
             sw.Write("# [AssetStudio] Truncated field '");
             sw.Write(fieldPath);
             sw.Write("' at MaxDepth=");
-            sw.WriteLine(ctx.MaxDepth.ToString(CultureInfo.InvariantCulture));
+            WriteInvariant(sw, ctx.MaxDepth);
+            sw.WriteLine();
             return;
         }
 
         WriteIndent(sw, indentSpaces);
-        sw.Write(FormatYamlKey(key));
+        WriteYamlKey(sw, key);
         sw.Write(':');
 
         if (value == null)
@@ -1109,16 +1257,14 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        if (TryFormatInlineScalarOrStruct(value, ctx.OwnerFile, ctx.State, out var inlineText))
+        if (TryWriteInlineScalarOrStruct(sw, " ", value, ctx.OwnerFile, ctx.State))
         {
-            sw.Write(' ');
-            sw.WriteLine(inlineText);
             return;
         }
 
         if (value is byte[] bytes)
         {
-            WriteYamlByteArrayHex(sw, bytes, fieldPath, ctx);
+            WriteYamlByteArrayHex(sw, bytes, ctx);
             return;
         }
 
@@ -1132,9 +1278,10 @@ public sealed partial class UnityProjectExporterService
 
             if (depth + 1 > ctx.MaxDepth)
             {
-                ctx.RecordTruncation(fieldPath, "MaxDepth", ctx.MaxDepth, totalCount: dict.Count, omittedCount: dict.Count);
+                ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: dict.Count, omittedCount: dict.Count);
                 sw.Write(" {} # [AssetStudio] Truncated dictionary at MaxDepth=");
-                sw.WriteLine(ctx.MaxDepth.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, ctx.MaxDepth);
+                sw.WriteLine();
                 return;
             }
 
@@ -1155,21 +1302,29 @@ public sealed partial class UnityProjectExporterService
                     continue;
                 }
 
-                WriteYamlProperty(sw, childKey, child.Value, indentSpaces + 2, depth + 1, $"{fieldPath}.{childKey}", ctx);
+                int savedLen = ctx.PushChildSegment(childKey);
+                try
+                {
+                    WriteYamlProperty(sw, childKey, child.Value, indentSpaces + 2, depth + 1, ctx);
+                }
+                finally
+                {
+                    ctx.PopSegment(savedLen);
+                }
                 written++;
             }
 
             if (totalNonEmpty > written)
             {
                 int omitted = totalNonEmpty - written;
-                ctx.RecordTruncation(fieldPath, "MaxCollectionElements", ctx.MaxCollectionElements, totalNonEmpty, omitted);
+                var fieldPath = ctx.RecordTruncation("MaxCollectionElements", ctx.MaxCollectionElements, totalNonEmpty, omitted);
                 WriteIndent(sw, indentSpaces + 2);
                 sw.Write("# [AssetStudio] Truncated dictionary '");
                 sw.Write(fieldPath);
                 sw.Write("' (");
-                sw.Write(omitted.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, omitted);
                 sw.Write(" of ");
-                sw.Write(totalNonEmpty.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, totalNonEmpty);
                 sw.WriteLine(" entries omitted)");
             }
             return;
@@ -1190,9 +1345,10 @@ public sealed partial class UnityProjectExporterService
                 {
                     int total = 1;
                     while (enumerator.MoveNext()) total++;
-                    ctx.RecordTruncation(fieldPath, "MaxDepth", ctx.MaxDepth, totalCount: total, omittedCount: total);
+                    ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: total, omittedCount: total);
                     sw.Write(" [] # [AssetStudio] Truncated collection at MaxDepth=");
-                    sw.WriteLine(ctx.MaxDepth.ToString(CultureInfo.InvariantCulture));
+                    WriteInvariant(sw, ctx.MaxDepth);
+                    sw.WriteLine();
                     return;
                 }
 
@@ -1207,7 +1363,15 @@ public sealed partial class UnityProjectExporterService
                         continue;
                     }
 
-                    WriteYamlListItem(sw, enumerator.Current, indentSpaces, depth + 1, $"{fieldPath}[{written}]", ctx);
+                    int savedLen = ctx.PushIndexSegment(written);
+                    try
+                    {
+                        WriteYamlListItem(sw, enumerator.Current, indentSpaces, depth + 1, ctx);
+                    }
+                    finally
+                    {
+                        ctx.PopSegment(savedLen);
+                    }
                     written++;
                 }
                 while (enumerator.MoveNext());
@@ -1215,14 +1379,14 @@ public sealed partial class UnityProjectExporterService
                 if (totalCount > written)
                 {
                     int omitted = totalCount - written;
-                    ctx.RecordTruncation(fieldPath, "MaxCollectionElements", ctx.MaxCollectionElements, totalCount, omitted);
+                    var fieldPath = ctx.RecordTruncation("MaxCollectionElements", ctx.MaxCollectionElements, totalCount, omitted);
                     WriteIndent(sw, indentSpaces);
                     sw.Write("# [AssetStudio] Truncated collection '");
                     sw.Write(fieldPath);
                     sw.Write("' (");
-                    sw.Write(omitted.ToString(CultureInfo.InvariantCulture));
+                    WriteInvariant(sw, omitted);
                     sw.Write(" of ");
-                    sw.Write(totalCount.ToString(CultureInfo.InvariantCulture));
+                    WriteInvariant(sw, totalCount);
                     sw.WriteLine(" elements omitted)");
                 }
             }
@@ -1234,7 +1398,8 @@ public sealed partial class UnityProjectExporterService
         }
 
         sw.Write(' ');
-        sw.WriteLine(FormatYamlScalarString(value.ToString() ?? string.Empty));
+        WriteYamlScalarString(sw, value.ToString() ?? string.Empty);
+        sw.WriteLine();
     }
 
     private static void WriteYamlListItem(
@@ -1242,15 +1407,15 @@ public sealed partial class UnityProjectExporterService
         object? item,
         int indentSpaces,
         int depth,
-        string itemPath,
         in YamlSerializationContext ctx)
     {
         if (depth > ctx.MaxDepth)
         {
-            ctx.RecordTruncation(itemPath, "MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
+            ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
             WriteIndent(sw, indentSpaces);
             sw.Write("- {} # [AssetStudio] Truncated list item at MaxDepth=");
-            sw.WriteLine(ctx.MaxDepth.ToString(CultureInfo.InvariantCulture));
+            WriteInvariant(sw, ctx.MaxDepth);
+            sw.WriteLine();
             return;
         }
 
@@ -1261,17 +1426,15 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        if (TryFormatInlineScalarOrStruct(item, ctx.OwnerFile, ctx.State, out var inlineText))
+        if (TryWriteInlineScalarOrStruct(sw, "- ", item, ctx.OwnerFile, ctx.State))
         {
-            sw.Write("- ");
-            sw.WriteLine(inlineText);
             return;
         }
 
         if (item is byte[] itemBytes)
         {
             sw.Write('-');
-            WriteYamlByteArrayHex(sw, itemBytes, itemPath, ctx);
+            WriteYamlByteArrayHex(sw, itemBytes, ctx);
             return;
         }
 
@@ -1294,41 +1457,47 @@ public sealed partial class UnityProjectExporterService
                     continue;
                 }
 
-                var childPath = $"{itemPath}.{childKey}";
-                if (first)
+                int savedLen = ctx.PushChildSegment(childKey);
+                try
                 {
-                    sw.Write("- ");
-                    sw.Write(FormatYamlKey(childKey));
-                    sw.Write(':');
-                    if (child.Value != null && TryFormatInlineScalarOrStruct(child.Value, ctx.OwnerFile, ctx.State, out var firstInline))
+                    if (first)
                     {
-                        sw.Write(' ');
-                        sw.WriteLine(firstInline);
-                    }
-                    else if (child.Value == null)
-                    {
-                        sw.WriteLine(" ");
-                    }
-                    else if (child.Value is byte[] nestedBytes)
-                    {
-                        WriteYamlByteArrayHex(sw, nestedBytes, childPath, ctx);
-                    }
-                    else if (depth + 1 > ctx.MaxDepth)
-                    {
-                        ctx.RecordTruncation(childPath, "MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
-                        sw.Write(" {} # [AssetStudio] Truncated nested field at MaxDepth=");
-                        sw.WriteLine(ctx.MaxDepth.ToString(CultureInfo.InvariantCulture));
+                        sw.Write("- ");
+                        WriteYamlKey(sw, childKey);
+                        sw.Write(':');
+                        if (child.Value == null)
+                        {
+                            sw.WriteLine(" ");
+                        }
+                        else if (TryWriteInlineScalarOrStruct(sw, " ", child.Value, ctx.OwnerFile, ctx.State))
+                        {
+                        }
+                        else if (child.Value is byte[] nestedBytes)
+                        {
+                            WriteYamlByteArrayHex(sw, nestedBytes, ctx);
+                        }
+                        else if (depth + 1 > ctx.MaxDepth)
+                        {
+                            ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
+                            sw.Write(" {} # [AssetStudio] Truncated nested field at MaxDepth=");
+                            WriteInvariant(sw, ctx.MaxDepth);
+                            sw.WriteLine();
+                        }
+                        else
+                        {
+                            sw.WriteLine();
+                            WriteYamlNestedValue(sw, child.Value, indentSpaces + 4, depth + 1, ctx);
+                        }
+                        first = false;
                     }
                     else
                     {
-                        sw.WriteLine();
-                        WriteYamlNestedValue(sw, child.Value, indentSpaces + 4, depth + 1, childPath, ctx);
+                        WriteYamlProperty(sw, childKey, child.Value, indentSpaces + 2, depth + 1, ctx);
                     }
-                    first = false;
                 }
-                else
+                finally
                 {
-                    WriteYamlProperty(sw, childKey, child.Value, indentSpaces + 2, depth + 1, childPath, ctx);
+                    ctx.PopSegment(savedLen);
                 }
 
                 written++;
@@ -1341,14 +1510,14 @@ public sealed partial class UnityProjectExporterService
             else if (totalNonEmpty > written)
             {
                 int omitted = totalNonEmpty - written;
-                ctx.RecordTruncation(itemPath, "MaxCollectionElements", ctx.MaxCollectionElements, totalNonEmpty, omitted);
+                var itemPath = ctx.RecordTruncation("MaxCollectionElements", ctx.MaxCollectionElements, totalNonEmpty, omitted);
                 WriteIndent(sw, indentSpaces + 2);
                 sw.Write("# [AssetStudio] Truncated dictionary '");
                 sw.Write(itemPath);
                 sw.Write("' (");
-                sw.Write(omitted.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, omitted);
                 sw.Write(" of ");
-                sw.Write(totalNonEmpty.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, totalNonEmpty);
                 sw.WriteLine(" entries omitted)");
             }
             return;
@@ -1358,19 +1527,21 @@ public sealed partial class UnityProjectExporterService
         {
             if (depth + 1 > ctx.MaxDepth)
             {
-                ctx.RecordTruncation(itemPath, "MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
+                ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
                 sw.Write("- [] # [AssetStudio] Truncated nested collection at MaxDepth=");
-                sw.WriteLine(ctx.MaxDepth.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, ctx.MaxDepth);
+                sw.WriteLine();
                 return;
             }
 
             sw.WriteLine("-");
-            WriteYamlNestedValue(sw, nestedEnum, indentSpaces + 2, depth + 1, itemPath, ctx);
+            WriteYamlNestedValue(sw, nestedEnum, indentSpaces + 2, depth + 1, ctx);
             return;
         }
 
         sw.Write("- ");
-        sw.WriteLine(FormatYamlScalarString(item.ToString() ?? string.Empty));
+        WriteYamlScalarString(sw, item.ToString() ?? string.Empty);
+        sw.WriteLine();
     }
 
     private static void WriteYamlNestedValue(
@@ -1378,17 +1549,17 @@ public sealed partial class UnityProjectExporterService
         object value,
         int indentSpaces,
         int depth,
-        string fieldPath,
         in YamlSerializationContext ctx)
     {
         if (depth > ctx.MaxDepth)
         {
-            ctx.RecordTruncation(fieldPath, "MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
+            var fieldPath = ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
             WriteIndent(sw, indentSpaces);
             sw.Write("# [AssetStudio] Truncated nested value '");
             sw.Write(fieldPath);
             sw.Write("' at MaxDepth=");
-            sw.WriteLine(ctx.MaxDepth.ToString(CultureInfo.InvariantCulture));
+            WriteInvariant(sw, ctx.MaxDepth);
+            sw.WriteLine();
             return;
         }
 
@@ -1402,21 +1573,29 @@ public sealed partial class UnityProjectExporterService
                 if (string.IsNullOrWhiteSpace(k)) continue;
                 totalNonEmpty++;
                 if (ctx.MaxCollectionElements > 0 && written >= ctx.MaxCollectionElements) continue;
-                WriteYamlProperty(sw, k, entry.Value, indentSpaces, depth + 1, $"{fieldPath}.{k}", ctx);
+                int savedLen = ctx.PushChildSegment(k);
+                try
+                {
+                    WriteYamlProperty(sw, k, entry.Value, indentSpaces, depth + 1, ctx);
+                }
+                finally
+                {
+                    ctx.PopSegment(savedLen);
+                }
                 written++;
             }
 
             if (totalNonEmpty > written)
             {
                 int omitted = totalNonEmpty - written;
-                ctx.RecordTruncation(fieldPath, "MaxCollectionElements", ctx.MaxCollectionElements, totalNonEmpty, omitted);
+                var fieldPath = ctx.RecordTruncation("MaxCollectionElements", ctx.MaxCollectionElements, totalNonEmpty, omitted);
                 WriteIndent(sw, indentSpaces);
                 sw.Write("# [AssetStudio] Truncated nested dictionary '");
                 sw.Write(fieldPath);
                 sw.Write("' (");
-                sw.Write(omitted.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, omitted);
                 sw.Write(" of ");
-                sw.Write(totalNonEmpty.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, totalNonEmpty);
                 sw.WriteLine(" entries omitted)");
             }
         }
@@ -1428,72 +1607,108 @@ public sealed partial class UnityProjectExporterService
             {
                 totalCount++;
                 if (ctx.MaxCollectionElements > 0 && written >= ctx.MaxCollectionElements) continue;
-                WriteYamlListItem(sw, elem, indentSpaces, depth + 1, $"{fieldPath}[{written}]", ctx);
+                int savedLen = ctx.PushIndexSegment(written);
+                try
+                {
+                    WriteYamlListItem(sw, elem, indentSpaces, depth + 1, ctx);
+                }
+                finally
+                {
+                    ctx.PopSegment(savedLen);
+                }
                 written++;
             }
 
             if (totalCount > written)
             {
                 int omitted = totalCount - written;
-                ctx.RecordTruncation(fieldPath, "MaxCollectionElements", ctx.MaxCollectionElements, totalCount, omitted);
+                var fieldPath = ctx.RecordTruncation("MaxCollectionElements", ctx.MaxCollectionElements, totalCount, omitted);
                 WriteIndent(sw, indentSpaces);
                 sw.Write("# [AssetStudio] Truncated nested collection '");
                 sw.Write(fieldPath);
                 sw.Write("' (");
-                sw.Write(omitted.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, omitted);
                 sw.Write(" of ");
-                sw.Write(totalCount.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, totalCount);
                 sw.WriteLine(" elements omitted)");
             }
         }
     }
 
-    private static bool TryFormatInlineScalarOrStruct(
+    private static bool TryWriteInlineScalarOrStruct(
+        StreamWriter sw,
+        string prefix,
         object value,
         SerializedFile? ownerFile,
-        ExportState state,
-        out string formatted)
+        ExportState state)
     {
         switch (value)
         {
             case bool b:
-                formatted = b ? "1" : "0";
+                sw.Write(prefix);
+                sw.WriteLine(b ? "1" : "0");
                 return true;
             case byte u8:
-                formatted = u8.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, u8);
+                sw.WriteLine();
                 return true;
             case sbyte i8:
-                formatted = i8.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, i8);
+                sw.WriteLine();
                 return true;
             case short i16:
-                formatted = i16.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, i16);
+                sw.WriteLine();
                 return true;
             case ushort u16:
-                formatted = u16.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, u16);
+                sw.WriteLine();
                 return true;
             case int i32:
-                formatted = i32.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, i32);
+                sw.WriteLine();
                 return true;
             case uint u32:
-                formatted = u32.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, u32);
+                sw.WriteLine();
                 return true;
             case long i64:
-                formatted = i64.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, i64);
+                sw.WriteLine();
                 return true;
             case ulong u64:
-                formatted = u64.ToString(CultureInfo.InvariantCulture);
+                sw.Write(prefix);
+                WriteInvariant(sw, u64);
+                sw.WriteLine();
                 return true;
             case float f32:
-                formatted = FormatFloat(f32);
+                sw.Write(prefix);
+                WriteFloat(sw, f32);
+                sw.WriteLine();
                 return true;
             case double f64:
-                formatted = FormatDouble(f64);
+                sw.Write(prefix);
+                WriteDouble(sw, f64);
+                sw.WriteLine();
                 return true;
             case string str:
-                formatted = FormatYamlScalarString(str);
+                sw.Write(prefix);
+                WriteYamlScalarString(sw, str);
+                sw.WriteLine();
                 return true;
             case char ch:
-                formatted = FormatYamlScalarString(ch.ToString());
+                sw.Write(prefix);
+                Span<char> charSpan = stackalloc char[1];
+                charSpan[0] = ch;
+                WriteYamlQuotedOrPlain(sw, charSpan);
+                sw.WriteLine();
                 return true;
             case IDictionary dict:
                 // 1) PPtr rewriting ({m_FileID, m_PathID}) -> local {fileID} or external {fileID, guid, type}
@@ -1501,7 +1716,9 @@ public sealed partial class UnityProjectExporterService
                     && TryConvertInt(dict["m_FileID"], out int fileId)
                     && TryConvertLong(dict["m_PathID"], out long pathId))
                 {
-                    formatted = FormatRewrittenPPtr(ownerFile, fileId, pathId, state);
+                    sw.Write(prefix);
+                    WriteRewrittenPPtr(sw, ownerFile, fileId, pathId, state);
+                    sw.WriteLine();
                     return true;
                 }
 
@@ -1509,14 +1726,26 @@ public sealed partial class UnityProjectExporterService
                 if (dict.Count == 2 && dict.Contains("x") && dict.Contains("y")
                     && TryConvertFloat(dict["x"], out float vx2) && TryConvertFloat(dict["y"], out float vy2))
                 {
-                    formatted = $"{{x: {FormatFloat(vx2)}, y: {FormatFloat(vy2)}}}";
+                    sw.Write(prefix);
+                    sw.Write("{x: ");
+                    WriteFloat(sw, vx2);
+                    sw.Write(", y: ");
+                    WriteFloat(sw, vy2);
+                    sw.WriteLine("}");
                     return true;
                 }
 
                 if (dict.Count == 3 && dict.Contains("x") && dict.Contains("y") && dict.Contains("z")
                     && TryConvertFloat(dict["x"], out float vx3) && TryConvertFloat(dict["y"], out float vy3) && TryConvertFloat(dict["z"], out float vz3))
                 {
-                    formatted = $"{{x: {FormatFloat(vx3)}, y: {FormatFloat(vy3)}, z: {FormatFloat(vz3)}}}";
+                    sw.Write(prefix);
+                    sw.Write("{x: ");
+                    WriteFloat(sw, vx3);
+                    sw.Write(", y: ");
+                    WriteFloat(sw, vy3);
+                    sw.Write(", z: ");
+                    WriteFloat(sw, vz3);
+                    sw.WriteLine("}");
                     return true;
                 }
 
@@ -1524,7 +1753,16 @@ public sealed partial class UnityProjectExporterService
                     && TryConvertFloat(dict["x"], out float vx4) && TryConvertFloat(dict["y"], out float vy4)
                     && TryConvertFloat(dict["z"], out float vz4) && TryConvertFloat(dict["w"], out float vw4))
                 {
-                    formatted = $"{{x: {FormatFloat(vx4)}, y: {FormatFloat(vy4)}, z: {FormatFloat(vz4)}, w: {FormatFloat(vw4)}}}";
+                    sw.Write(prefix);
+                    sw.Write("{x: ");
+                    WriteFloat(sw, vx4);
+                    sw.Write(", y: ");
+                    WriteFloat(sw, vy4);
+                    sw.Write(", z: ");
+                    WriteFloat(sw, vz4);
+                    sw.Write(", w: ");
+                    WriteFloat(sw, vw4);
+                    sw.WriteLine("}");
                     return true;
                 }
 
@@ -1532,7 +1770,16 @@ public sealed partial class UnityProjectExporterService
                     && TryConvertFloat(dict["r"], out float cr) && TryConvertFloat(dict["g"], out float cg)
                     && TryConvertFloat(dict["b"], out float cb) && TryConvertFloat(dict["a"], out float ca))
                 {
-                    formatted = $"{{r: {FormatFloat(cr)}, g: {FormatFloat(cg)}, b: {FormatFloat(cb)}, a: {FormatFloat(ca)}}}";
+                    sw.Write(prefix);
+                    sw.Write("{r: ");
+                    WriteFloat(sw, cr);
+                    sw.Write(", g: ");
+                    WriteFloat(sw, cg);
+                    sw.Write(", b: ");
+                    WriteFloat(sw, cb);
+                    sw.Write(", a: ");
+                    WriteFloat(sw, ca);
+                    sw.WriteLine("}");
                     return true;
                 }
 
@@ -1540,27 +1787,39 @@ public sealed partial class UnityProjectExporterService
                     && TryConvertFloat(dict["x"], out float rx) && TryConvertFloat(dict["y"], out float ry)
                     && TryConvertFloat(dict["width"], out float rw) && TryConvertFloat(dict["height"], out float rh))
                 {
-                    formatted = $"{{x: {FormatFloat(rx)}, y: {FormatFloat(ry)}, width: {FormatFloat(rw)}, height: {FormatFloat(rh)}}}";
+                    sw.Write(prefix);
+                    sw.Write("{x: ");
+                    WriteFloat(sw, rx);
+                    sw.Write(", y: ");
+                    WriteFloat(sw, ry);
+                    sw.Write(", width: ");
+                    WriteFloat(sw, rw);
+                    sw.Write(", height: ");
+                    WriteFloat(sw, rh);
+                    sw.WriteLine("}");
                     return true;
                 }
 
                 break;
         }
 
-        formatted = string.Empty;
         return false;
     }
 
-    private static string FormatRewrittenPPtr(SerializedFile? ownerFile, int fileId, long pathId, ExportState state)
+    private static void WriteRewrittenPPtr(StreamWriter sw, SerializedFile? ownerFile, int fileId, long pathId, ExportState state)
     {
         if (pathId == 0 || fileId < 0)
         {
-            return "{fileID: 0}";
+            sw.Write("{fileID: 0}");
+            return;
         }
 
         if (TryLookupLocalFileId(ownerFile, fileId, pathId, state, out long localId))
         {
-            return $"{{fileID: {localId.ToString(CultureInfo.InvariantCulture)}}}";
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, localId);
+            sw.Write('}');
+            return;
         }
 
         var targetFileName = ResolvePPtrFileName(ownerFile, fileId);
@@ -1568,24 +1827,33 @@ public sealed partial class UnityProjectExporterService
 
         if (state.MeshesByKey.TryGetValue(key, out var meshAsset) && meshAsset.Exported)
         {
-            return $"{{fileID: 4300000, guid: {meshAsset.Guid}, type: 3}}";
+            sw.Write("{fileID: 4300000, guid: ");
+            sw.Write(meshAsset.Guid);
+            sw.Write(", type: 3}");
+            return;
         }
 
         if (state.MaterialsByKey.TryGetValue(key, out var matAsset))
         {
-            return $"{{fileID: 2100000, guid: {matAsset.Guid}, type: 2}}";
+            sw.Write("{fileID: 2100000, guid: ");
+            sw.Write(matAsset.Guid);
+            sw.Write(", type: 2}");
+            return;
         }
 
         if (state.TexturesByKey.TryGetValue(key, out var texAsset) && texAsset.Exported)
         {
-            return $"{{fileID: 2800000, guid: {texAsset.Guid}, type: 3}}";
+            sw.Write("{fileID: 2800000, guid: ");
+            sw.Write(texAsset.Guid);
+            sw.Write(", type: 3}");
+            return;
         }
 
-        return "{fileID: 0}";
+        sw.Write("{fileID: 0}");
     }
 
     // =========================================================================
-    // Path Confinement & YAML Formatting Helpers
+    // Path Confinement & Zero-Allocation YAML Streaming Helpers
     // =========================================================================
 
     private static string EnsureConfinedDirectory(string rootDirWithSep, string targetDir)
@@ -1620,60 +1888,182 @@ public sealed partial class UnityProjectExporterService
         for (int i = 0; i < values.Length; i++)
         {
             sw.Write("  - ");
-            sw.WriteLine(FormatYamlScalarString(values[i] ?? string.Empty));
+            WriteYamlScalarString(sw, values[i] ?? string.Empty);
+            sw.WriteLine();
         }
     }
 
     private static void WriteIndent(StreamWriter sw, int spaces)
     {
-        for (int i = 0; i < spaces; i++)
+        var chunkSource = IndentSpaces64;
+        while (spaces > 0)
         {
-            sw.Write(' ');
+            int chunk = Math.Min(spaces, chunkSource.Length);
+            sw.Write(chunkSource[..chunk]);
+            spaces -= chunk;
         }
     }
 
-    private static string FormatFloat(float value, float fallbackIfNonFinite = 0f)
+    private static void WriteInvariant<T>(StreamWriter sw, T value) where T : struct, ISpanFormattable
+    {
+        Span<char> buffer = stackalloc char[32];
+        if (value.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture))
+        {
+            sw.Write(buffer[..written]);
+        }
+        else
+        {
+            sw.Write(value.ToString(null, CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static void WriteFloat(StreamWriter sw, float value, float fallbackIfNonFinite = 0f)
     {
         float safe = float.IsFinite(value) ? value : fallbackIfNonFinite;
         if (safe == 0f)
         {
-            return "0";
+            sw.Write('0');
+            return;
         }
-        return safe.ToString(CultureInfo.InvariantCulture);
+
+        Span<char> buffer = stackalloc char[32];
+        if (safe.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture))
+        {
+            sw.Write(buffer[..written]);
+        }
+        else
+        {
+            sw.Write(safe.ToString(CultureInfo.InvariantCulture));
+        }
     }
 
-    private static string FormatDouble(double value)
+    private static void WriteDouble(StreamWriter sw, double value)
     {
         double safe = double.IsFinite(value) ? value : 0.0;
         if (safe == 0.0)
         {
-            return "0";
+            sw.Write('0');
+            return;
         }
-        return safe.ToString(CultureInfo.InvariantCulture);
+
+        Span<char> buffer = stackalloc char[32];
+        if (safe.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture))
+        {
+            sw.Write(buffer[..written]);
+        }
+        else
+        {
+            sw.Write(safe.ToString(CultureInfo.InvariantCulture));
+        }
     }
 
-    private static string SanitizeYamlComment(string text)
+    private static void WriteSanitizedYamlComment(StreamWriter sw, string text)
     {
-        return text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        var span = text.AsSpan().Trim();
+        int runStart = 0;
+        for (int i = 0; i < span.Length; i++)
+        {
+            char c = span[i];
+            if (c == '\r' || c == '\n')
+            {
+                if (i > runStart)
+                {
+                    sw.Write(span[runStart..i]);
+                }
+                sw.Write(' ');
+                runStart = i + 1;
+            }
+        }
+
+        if (runStart < span.Length)
+        {
+            sw.Write(span[runStart..]);
+        }
     }
 
-    private static string FormatYamlKey(string? rawKey)
+    private static void WriteYamlKey(StreamWriter sw, string? rawKey)
     {
-        var key = string.IsNullOrWhiteSpace(rawKey) ? "unnamed" : rawKey.Trim();
-        return NeedsYamlQuoting(key) ? QuoteYamlDouble(key) : key;
+        if (string.IsNullOrWhiteSpace(rawKey))
+        {
+            sw.Write("unnamed");
+            return;
+        }
+
+        WriteYamlQuotedOrPlain(sw, rawKey.AsSpan().Trim());
     }
 
-    private static string FormatYamlScalarString(string? rawValue)
+    private static void WriteYamlScalarString(StreamWriter sw, string? rawValue)
     {
         if (string.IsNullOrEmpty(rawValue))
         {
-            return string.Empty;
+            return;
         }
 
-        return NeedsYamlQuoting(rawValue) ? QuoteYamlDouble(rawValue) : rawValue;
+        WriteYamlQuotedOrPlain(sw, rawValue.AsSpan());
     }
 
-    private static bool NeedsYamlQuoting(string s)
+    private static void WriteYamlQuotedOrPlain(StreamWriter sw, ReadOnlySpan<char> s)
+    {
+        if (!NeedsYamlQuoting(s))
+        {
+            sw.Write(s);
+            return;
+        }
+
+        sw.Write('"');
+        var hexDigits = LowerHexDigits;
+        Span<char> unicodeEscape = stackalloc char[6];
+        unicodeEscape[0] = '\\';
+        unicodeEscape[1] = 'u';
+
+        int runStart = 0;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            string? escape = c switch
+            {
+                '\\' => "\\\\",
+                '"' => "\\\"",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                _ => null
+            };
+
+            if (escape != null)
+            {
+                if (i > runStart)
+                {
+                    sw.Write(s[runStart..i]);
+                }
+                sw.Write(escape);
+                runStart = i + 1;
+            }
+            else if (c < 0x20)
+            {
+                if (i > runStart)
+                {
+                    sw.Write(s[runStart..i]);
+                }
+                int code = c;
+                unicodeEscape[2] = hexDigits[(code >> 12) & 0xF];
+                unicodeEscape[3] = hexDigits[(code >> 8) & 0xF];
+                unicodeEscape[4] = hexDigits[(code >> 4) & 0xF];
+                unicodeEscape[5] = hexDigits[code & 0xF];
+                sw.Write(unicodeEscape);
+                runStart = i + 1;
+            }
+        }
+
+        if (runStart < s.Length)
+        {
+            sw.Write(s[runStart..]);
+        }
+
+        sw.Write('"');
+    }
+
+    private static bool NeedsYamlQuoting(ReadOnlySpan<char> s)
     {
         if (s.Length == 0)
         {
@@ -1685,7 +2075,7 @@ public sealed partial class UnityProjectExporterService
             return true;
         }
 
-        if (YamlSpecialKeywords.Contains(s))
+        if (IsYamlSpecialKeyword(s))
         {
             return true;
         }
@@ -1708,97 +2098,29 @@ public sealed partial class UnityProjectExporterService
         return false;
     }
 
-    private static string QuoteYamlDouble(string s)
+    private static bool IsYamlSpecialKeyword(ReadOnlySpan<char> s)
     {
-        var sb = new StringBuilder(s.Length + 4);
-        sb.Append('"');
-        for (int i = 0; i < s.Length; i++)
+        return s.Length switch
         {
-            char c = s[i];
-            switch (c)
-            {
-                case '\\': sb.Append("\\\\"); break;
-                case '"': sb.Append("\\\""); break;
-                case '\n': sb.Append("\\n"); break;
-                case '\r': sb.Append("\\r"); break;
-                case '\t': sb.Append("\\t"); break;
-                default:
-                    if (c < 0x20)
-                    {
-                        sb.Append("\\u");
-                        sb.Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
-                    }
-                    else
-                    {
-                        sb.Append(c);
-                    }
-                    break;
-            }
-        }
-        sb.Append('"');
-        return sb.ToString();
+            1 => s[0] is 'y' or 'Y' or 'n' or 'N' or '~',
+            2 => s.Equals("no", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("on", StringComparison.OrdinalIgnoreCase),
+            3 => s.Equals("yes", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("off", StringComparison.OrdinalIgnoreCase),
+            4 => s.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("null", StringComparison.OrdinalIgnoreCase)
+                || s.Equals(".nan", StringComparison.OrdinalIgnoreCase)
+                || s.Equals(".inf", StringComparison.OrdinalIgnoreCase),
+            5 => s.Equals("false", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("-.inf", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("+.inf", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
     }
 
     // =========================================================================
     // Dictionary Field Conversion Helpers
     // =========================================================================
-
-    private static bool TryExtractPPtrValues(IDictionary dict, string key, out int fileId, out long pathId)
-    {
-        fileId = 0;
-        pathId = 0;
-        if (!dict.Contains(key) || dict[key] is not IDictionary pptr)
-        {
-            return false;
-        }
-
-        return pptr.Contains("m_FileID")
-            && pptr.Contains("m_PathID")
-            && TryConvertInt(pptr["m_FileID"], out fileId)
-            && TryConvertLong(pptr["m_PathID"], out pathId);
-    }
-
-    private static bool TryReadVector3(IDictionary dict, string key, out Vector3 value)
-    {
-        value = Vector3.Zero;
-        if (!dict.Contains(key) || dict[key] is not IDictionary v)
-        {
-            return false;
-        }
-
-        TryReadFloat(v, "x", out float x);
-        TryReadFloat(v, "y", out float y);
-        TryReadFloat(v, "z", out float z);
-        value = new Vector3(x, y, z);
-        return true;
-    }
-
-    private static bool TryReadFloat(IDictionary dict, string key, out float value)
-    {
-        value = 0f;
-        return dict.Contains(key) && TryConvertFloat(dict[key], out value);
-    }
-
-    private static bool TryReadInt(IDictionary dict, string key, out int value)
-    {
-        value = 0;
-        return dict.Contains(key) && TryConvertInt(dict[key], out value);
-    }
-
-    private static bool TryReadBool(IDictionary dict, string key, out bool value)
-    {
-        value = false;
-        if (!dict.Contains(key) || dict[key] == null) return false;
-        try
-        {
-            value = Convert.ToBoolean(dict[key], CultureInfo.InvariantCulture);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
 
     private static bool TryConvertFloat(object? raw, out float value)
     {

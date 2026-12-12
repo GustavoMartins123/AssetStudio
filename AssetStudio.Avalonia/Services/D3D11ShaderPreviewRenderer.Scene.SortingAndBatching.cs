@@ -1,0 +1,861 @@
+#nullable enable
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
+using BitOperations = System.Numerics.BitOperations;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal sealed partial class D3D11ShaderPreviewRenderer
+{
+    internal sealed partial class SceneRenderer
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static uint FloatToSortableUInt(float value)
+        {
+            if (float.IsNaN(value))
+            {
+                return uint.MaxValue;
+            }
+            uint bits = BitConverter.SingleToUInt32Bits(value);
+            uint mask = (uint)(-(int)(bits >> 31)) | 0x80000000u;
+            return bits ^ mask;
+        }
+
+        internal static void RadixSortDrawKeys(Span<DrawSortEntry> keys, Span<DrawSortEntry> scratch)
+        {
+            int n = keys.Length;
+            if (n <= 1)
+            {
+                return;
+            }
+            if (n <= 32)
+            {
+                for (int i = 1; i < n; i++)
+                {
+                    var cur = keys[i];
+                    int j = i - 1;
+                    while (j >= 0 && keys[j].Key > cur.Key)
+                    {
+                        keys[j + 1] = keys[j];
+                        j--;
+                    }
+                    keys[j + 1] = cur;
+                }
+                return;
+            }
+
+            Span<int> counts = stackalloc int[256];
+            var src = keys;
+            var dst = scratch;
+            bool swapped = false;
+
+            for (int pass = 0; pass < 8; pass++)
+            {
+                int shift = pass << 3;
+                counts.Clear();
+                for (int i = 0; i < n; i++)
+                {
+                    counts[(int)((src[i].Key >> shift) & 0xFFUL)]++;
+                }
+
+                // Skip pass completely if every entry shares the same byte value.
+                int firstBucket = (int)((src[0].Key >> shift) & 0xFFUL);
+                if (counts[firstBucket] == n)
+                {
+                    continue;
+                }
+
+                int sum = 0;
+                for (int b = 0; b < 256; b++)
+                {
+                    int c = counts[b];
+                    counts[b] = sum;
+                    sum += c;
+                }
+
+                for (int i = 0; i < n; i++)
+                {
+                    var entry = src[i];
+                    int bucket = (int)((entry.Key >> shift) & 0xFFUL);
+                    dst[counts[bucket]++] = entry;
+                }
+
+                var tmp = src;
+                src = dst;
+                dst = tmp;
+                swapped = !swapped;
+            }
+
+            if (swapped)
+            {
+                src.CopyTo(keys);
+            }
+        }
+
+        private ulong BuildOpaqueSortKey(in Scene3DShaderDraw draw, bool isShadowPass)
+        {
+            ulong isFallback = draw.IsFallbackPbr ? 1UL : 0UL;
+            ulong frontCcw = IsMirroredTransform(draw.WorldUnity) ? 1UL : 0UL;
+            ulong twoSided;
+            ulong pipelineId;
+            ulong materialSlot;
+
+            if (draw.IsFallbackPbr)
+            {
+                var fb = GetFallbackMaterialByKey(draw.MaterialKey);
+                twoSided = (isShadowPass
+                    ? (draw.CastShadows == Renderer.ShadowCastingModeTwoSided || fb.DoubleSided)
+                    : fb.DoubleSided) ? 1UL : 0UL;
+                pipelineId = (fb.Transparent ? 2UL : 0UL) | twoSided;
+                materialSlot = (ulong)(uint)fb.DenseSlot & 0x1FFFUL;
+            }
+            else
+            {
+                var mat = GetMaterialByKey(draw.MaterialKey);
+                twoSided = (isShadowPass
+                    ? (draw.CastShadows == Renderer.ShadowCastingModeTwoSided
+                        || (mat.ShadowCasterPass?.Operation.Pass.State.Cull ?? mat.PrimaryCull) == ShaderPreviewCull.Off)
+                    : mat.PrimaryTwoSided) ? 1UL : 0UL;
+                pipelineId = (ulong)(uint)mat.PrimaryPipelineSortId & 0xFFFUL;
+                materialSlot = (ulong)(uint)mat.DenseSlot & 0x1FFFUL;
+            }
+
+            ulong envKey = 0UL;
+            if (!isShadowPass)
+            {
+                bool useLm = draw.IsFallbackPbr || GetMaterialByKey(draw.MaterialKey).UsesPerDrawLightmap;
+                bool useProbe = draw.IsFallbackPbr || GetMaterialByKey(draw.MaterialKey).UsesPerDrawSpecCube;
+                ulong lmBits = useLm ? ((ulong)(uint)(draw.LightmapIndex + 1) & 0x1FUL) : 0UL;
+                ulong probeBits = useProbe ? ((ulong)(uint)(draw.ReflectionProbeIndex + 1) & 0x1FUL) : 0UL;
+                envKey = (lmBits << 5) | probeBits;
+            }
+            ulong meshSlot = TryGetMeshSlot(draw.MeshKey, out int mSlot) ? ((ulong)(uint)mSlot & 0xFFFUL) : 0UL;
+            ulong logDepth = (ulong)(FloatToSortableUInt(draw.ViewDepth) >> 18) & 0x3FFFUL;
+
+            return (isFallback << 63)
+                | (frontCcw << 62)
+                | (twoSided << 61)
+                | (pipelineId << 49)
+                | (materialSlot << 36)
+                | (envKey << 26)
+                | (meshSlot << 14)
+                | logDepth;
+        }
+
+        private void SortOpaqueDrawsRadix(List<Scene3DShaderDraw> list, bool isShadowPass = false)
+        {
+            int count = list.Count;
+            if (count <= 1)
+            {
+                return;
+            }
+
+            if (_sortEntriesA.Length < count)
+            {
+                int cap = Math.Max(64, (int)BitOperations.RoundUpToPowerOf2((uint)count));
+                _sortEntriesA = new DrawSortEntry[cap];
+                _sortEntriesB = new DrawSortEntry[cap];
+                _sortDrawScratch = new Scene3DShaderDraw[cap];
+            }
+
+            var span = CollectionsMarshal.AsSpan(list);
+            var entries = _sortEntriesA.AsSpan(0, count);
+            for (int i = 0; i < count; i++)
+            {
+                entries[i] = new DrawSortEntry(BuildOpaqueSortKey(in span[i], isShadowPass), i);
+            }
+
+            RadixSortDrawKeys(entries, _sortEntriesB.AsSpan(0, count));
+
+            var copy = _sortDrawScratch.AsSpan(0, count);
+            span.CopyTo(copy);
+            for (int i = 0; i < count; i++)
+            {
+                span[i] = copy[entries[i].Index];
+            }
+        }
+
+        private bool EnsureCbRingBuffer()
+        {
+            if (!UsesCbRingBuffer)
+            {
+                return false;
+            }
+            if (_cbRingBuffer.IsValid)
+            {
+                return true;
+            }
+
+            try
+            {
+                int align = Math.Max(256, _device.Capabilities.ConstantBufferOffsetAlignment);
+                align = (int)BitOperations.RoundUpToPowerOf2((uint)align);
+                _cbRingAlignment = align;
+                int capacity = ((CbRingCapacityBytes + align - 1) / align) * align;
+                _cbRingCapacity = capacity;
+                _cbRingBuffer = _device.CreateBuffer<byte>(new byte[capacity], PreviewBufferKind.Constant, mutable: true);
+                _cbRingOffset = 0;
+                return _cbRingBuffer.IsValid;
+            }
+            catch
+            {
+                _cbRingBuffer = default;
+                ForceDisableCbRingBuffer = true;
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int AlignCbRingSize(int byteLen) =>
+            (byteLen + _cbRingAlignment - 1) & ~(_cbRingAlignment - 1);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool CanUseCbRingForBuffer(CompiledConstantBuffer cb) =>
+            cb.SharedShadowLayer == null
+            && !cb.IsShadowOrLayerOnly
+            && cb.BaseData != null
+            && cb.BaseData.Length > 0
+            && AlignCbRingSize(cb.BaseData.Length) <= CbRingMaxSliceBytes;
+
+        private int ResolveSpatialReflectionProbeIndex(in Scene3DShaderDraw draw)
+        {
+            if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
+            {
+                return draw.ReflectionProbeIndex;
+            }
+            int count = _reflectionProbes.Count;
+            if (count == 0)
+            {
+                return -1;
+            }
+            int bestIndex = -1;
+            int bestImportance = int.MinValue;
+            float bestDistSq = float.PositiveInfinity;
+            var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                ? draw.WorldCenterUnity
+                : new NumericsVector3(draw.WorldUnity.M41, draw.WorldUnity.M42, draw.WorldUnity.M43);
+            for (int i = 0; i < count; i++)
+            {
+                var probe = _reflectionProbes[i];
+                var pad = new NumericsVector3(probe.BlendDistance);
+                var min = probe.BoxMinUnity - pad;
+                var max = probe.BoxMaxUnity + pad;
+                if (center.X >= min.X && center.X <= max.X
+                    && center.Y >= min.Y && center.Y <= max.Y
+                    && center.Z >= min.Z && center.Z <= max.Z)
+                {
+                    float distSq = NumericsVector3.DistanceSquared(center, probe.WorldPositionUnity);
+                    if (probe.Importance > bestImportance || (probe.Importance == bestImportance && distSq < bestDistSq))
+                    {
+                        bestImportance = probe.Importance;
+                        bestDistSq = distSq;
+                        bestIndex = i;
+                    }
+                }
+            }
+            return bestIndex;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool CanBatchRealColorItems(
+            in Scene3DShaderDraw first,
+            in Scene3DShaderDraw candidate,
+            bool firstIsMirrored,
+            CompiledPass instPass,
+            SceneFrameContext frameCtx)
+        {
+            if (candidate.IsFallbackPbr
+                || candidate.MaterialKey != first.MaterialKey
+                || candidate.MeshKey != first.MeshKey
+                || first.HeightFog != null
+                || candidate.HeightFog != null
+                || IsMirroredTransform(candidate.WorldUnity) != firstIsMirrored)
+            {
+                return false;
+            }
+            if (instPass.UsesReceiveShadows && candidate.ReceiveShadows != first.ReceiveShadows)
+            {
+                return false;
+            }
+            if ((instPass.UsesPerDrawLightmap || instPass.HasPerInstanceLightmapST)
+                && candidate.LightmapIndex != first.LightmapIndex
+                && (_lightmaps.ContainsKey(first.LightmapIndex) || _lightmaps.ContainsKey(candidate.LightmapIndex)))
+            {
+                return false;
+            }
+            if (instPass.UsesPerDrawSpecCube)
+            {
+                if (candidate.ReflectionProbeIndex != first.ReflectionProbeIndex
+                    || candidate.SecondaryReflectionProbeIndex != first.SecondaryReflectionProbeIndex
+                    || MathF.Abs(candidate.ReflectionProbeBlendWeight - first.ReflectionProbeBlendWeight) > 1e-3f)
+                {
+                    return false;
+                }
+                if (first.ReflectionProbeIndex < 0 && _reflectionProbes.Count > 0)
+                {
+                    if (_reflectionProbes.Count > 1
+                        || ResolveSpatialReflectionProbeIndex(in candidate) != ResolveSpatialReflectionProbeIndex(in first))
+                    {
+                        return false;
+                    }
+                }
+            }
+            if (instPass.RequiresSameRenderingLayer && candidate.RenderingLayerMask != first.RenderingLayerMask)
+            {
+                return false;
+            }
+            if (instPass.RequiresSameLightmapST
+                && first.LightmapIndex >= 0
+                && _lightmaps.ContainsKey(first.LightmapIndex)
+                && candidate.LightmapScaleOffset != first.LightmapScaleOffset)
+            {
+                return false;
+            }
+            if (instPass.HasScalarUrpLightIndices && frameCtx.PackedAdditionalLinear.Count > 0)
+            {
+                var liFirst = ResolveUrpLightIndicesForBatch(in first, frameCtx);
+                var liCand = ResolveUrpLightIndicesForBatch(in candidate, frameCtx);
+                if (liFirst.LightData != liCand.LightData
+                    || liFirst.LightIndices0 != liCand.LightIndices0
+                    || liFirst.LightIndices1 != liCand.LightIndices1)
+                {
+                    return false;
+                }
+            }
+            if (instPass.HasScalarBuiltInVertexLights && frameCtx.HasDynamicAdditionalLights)
+            {
+                var addLights = frameCtx.SceneLighting?.AdditionalLights;
+                var cFirst = first.WorldBoundsExtentUnity != default || first.WorldCenterUnity != default
+                    ? first.WorldCenterUnity
+                    : new NumericsVector3(first.WorldUnity.M41, first.WorldUnity.M42, first.WorldUnity.M43);
+                var cCand = candidate.WorldBoundsExtentUnity != default || candidate.WorldCenterUnity != default
+                    ? candidate.WorldCenterUnity
+                    : new NumericsVector3(candidate.WorldUnity.M41, candidate.WorldUnity.M42, candidate.WorldUnity.M43);
+                var vlFirst = BuiltInRenderPipelineProvider.PackVertexLights(addLights, cFirst, linearColorSpace: true);
+                var vlCand = BuiltInRenderPipelineProvider.PackVertexLights(addLights, cCand, linearColorSpace: true);
+                if (vlFirst != vlCand)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private CachedPerObjectLightIndices ResolveUrpLightIndicesForBatch(in Scene3DShaderDraw draw, SceneFrameContext frameCtx)
+        {
+            var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                ? draw.WorldCenterUnity
+                : new NumericsVector3(draw.WorldUnity.M41, draw.WorldUnity.M42, draw.WorldUnity.M43);
+            if (_perObjectLightIndicesCache.TryGetValue(draw.ItemIndex, out var cached)
+                && cached.WorldCenterLH == center)
+            {
+                return cached;
+            }
+
+            UrpRenderPipelineProvider.ComputePerObjectLightIndices(
+                frameCtx.PackedAdditionalLinear,
+                center,
+                out var lightData,
+                out var lightIndices0,
+                out var lightIndices1);
+            var entry = new CachedPerObjectLightIndices(center, lightData, lightIndices0, lightIndices1);
+            _perObjectLightIndicesCache[draw.ItemIndex] = entry;
+            return entry;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool CanBatchRealDepthItems(
+            in Scene3DShaderDraw first,
+            in Scene3DShaderDraw candidate,
+            bool firstIsMirrored,
+            CompiledPass instPass)
+        {
+            if (candidate.IsFallbackPbr
+                || candidate.MaterialKey != first.MaterialKey
+                || candidate.MeshKey != first.MeshKey
+                || first.HeightFog != null
+                || candidate.HeightFog != null
+                || IsMirroredTransform(candidate.WorldUnity) != firstIsMirrored)
+            {
+                return false;
+            }
+            if (instPass.RequiresSameRenderingLayer && candidate.RenderingLayerMask != first.RenderingLayerMask)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool CanBatchRealShadowItems(
+            in Scene3DShaderDraw first,
+            in Scene3DShaderDraw candidate,
+            bool firstIsMirrored,
+            bool firstTwoSided)
+        {
+            return !candidate.IsFallbackPbr
+                && candidate.MaterialKey == first.MaterialKey
+                && candidate.MeshKey == first.MeshKey
+                && (candidate.CastShadows == Renderer.ShadowCastingModeTwoSided) == firstTwoSided
+                && IsMirroredTransform(candidate.WorldUnity) == firstIsMirrored;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool CanBatchFallbackPbrItems(
+            in Scene3DShaderDraw first,
+            in Scene3DShaderDraw candidate,
+            bool firstIsMirrored)
+        {
+            if (!candidate.IsFallbackPbr
+                || candidate.MaterialKey != first.MaterialKey
+                || candidate.MeshKey != first.MeshKey
+                || candidate.ReceiveShadows != first.ReceiveShadows
+                || candidate.LightmapIndex != first.LightmapIndex
+                || candidate.ReflectionProbeIndex != first.ReflectionProbeIndex
+                || first.HeightFog != null
+                || candidate.HeightFog != null
+                || IsMirroredTransform(candidate.WorldUnity) != firstIsMirrored)
+            {
+                return false;
+            }
+            if (first.ReflectionProbeIndex < 0 && _reflectionProbes.Count > 0
+                && ResolveSpatialReflectionProbeIndex(in candidate) != ResolveSpatialReflectionProbeIndex(in first))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool CanBatchFallbackShadowItems(
+            in Scene3DShaderDraw first,
+            in Scene3DShaderDraw candidate,
+            bool firstIsMirrored,
+            bool firstTwoSided)
+        {
+            return candidate.IsFallbackPbr == first.IsFallbackPbr
+                && candidate.MaterialKey == first.MaterialKey
+                && candidate.MeshKey == first.MeshKey
+                && (candidate.CastShadows == Renderer.ShadowCastingModeTwoSided) == firstTwoSided
+                && IsMirroredTransform(candidate.WorldUnity) == firstIsMirrored;
+        }
+
+        private static bool TryGetBatchableInstancedColorInfo(
+            SceneMaterial material,
+            out int maxBatchInstances)
+        {
+            maxBatchInstances = 0;
+            if (material.Passes.Length == 0 || material.Transparent || material.IsHdrpMeshDecal || material.IsHdrpDistortionOnly)
+            {
+                return false;
+            }
+            int limit = 511;
+            for (int i = 0; i < material.Passes.Length; i++)
+            {
+                var inst = material.Passes[i].InstancedPass;
+                if (inst == null || inst.MaxBatchInstances < 2)
+                {
+                    return false;
+                }
+                if (inst.MaxBatchInstances < limit)
+                {
+                    limit = inst.MaxBatchInstances;
+                }
+            }
+            maxBatchInstances = limit;
+            return limit >= 2;
+        }
+
+        private bool CanBatchAllMaterialPasses(
+            SceneMaterial material,
+            in Scene3DShaderDraw first,
+            in Scene3DShaderDraw candidate,
+            bool firstIsMirrored,
+            SceneFrameContext frameCtx)
+        {
+            for (int i = 0; i < material.Passes.Length; i++)
+            {
+                if (!CanBatchRealColorItems(in first, in candidate, firstIsMirrored, material.Passes[i].InstancedPass!, frameCtx))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void AppendChunkSlice(CbRingSlice slice)
+        {
+            if (_chunkSliceCount >= _chunkSlices.Length)
+            {
+                Array.Resize(ref _chunkSlices, _chunkSlices.Length * 2);
+            }
+            _chunkSlices[_chunkSliceCount++] = slice;
+        }
+
+        private nint BeginCbRingChunkMap(int maxNeededBytes, out int startOffset)
+        {
+            bool noOverwrite = _cbRingOffset > 0
+                && _cbRingOffset + maxNeededBytes <= _cbRingCapacity
+                && _device.Capabilities.SupportsMapNoOverwriteCb;
+            if (!noOverwrite)
+            {
+                _cbRingOffset = 0;
+            }
+            startOffset = _cbRingOffset;
+            LastFrameCbRingMapCount++;
+            return _device.MapDynamicBuffer(_cbRingBuffer, noOverwrite);
+        }
+
+        private void EnsureStagePerDrawBaseDataFresh(
+            ShaderPreviewScene scene,
+            CompiledPass compiledPass,
+            CompiledStage stage,
+            ShaderPreviewParameter? unusedVertexParameter,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            NumericsVector3 eye,
+            int width,
+            int height,
+            float time,
+            float deltaTime,
+            long frameId,
+            SceneFrameContext frameCtx,
+            IReadOnlySet<string>? captures)
+        {
+            var perDraw = stage.PerDrawBuffers;
+            if (perDraw.Length == 0)
+            {
+                return;
+            }
+            var activeCaptures = captures ?? NoCapturedTextures;
+            for (int i = 0; i < perDraw.Length; i++)
+            {
+                var cb = perDraw[i];
+                if (cb.HasInstancedDynamicArrays)
+                {
+                    if (cb.NeedsFrameRefresh && cb.LastUpdatedFrameId != frameId)
+                    {
+                        RefreshInstancedDynamicBufferBaseData(cb, scene, compiledPass, unusedVertexParameter,
+                            view, projection, eye, width, height, activeCaptures, time, deltaTime, frameId, frameCtx);
+                    }
+                    continue;
+                }
+                if (!CanUseCbRingForInstancedBuffer(cb))
+                {
+                    continue;
+                }
+                if (cb.SharedPerDraw is { } sharedPerDraw)
+                {
+                    if (sharedPerDraw.NeedsFrameRefresh && sharedPerDraw.BaseLastUpdatedFrameId != frameId)
+                    {
+                        PackConstantBufferForFrameCore(sharedPerDraw.BaseData,
+                            sharedPerDraw.MergedBuffer, sharedPerDraw.MergedUnifiedBindBuffer, sharedPerDraw.MergedFramePatches,
+                            scene, compiledPass.FrameDraw,
+                            view, projection, eye, width, height, activeCaptures, time, deltaTime, frameCtx, unusedVertexParameter: null);
+                        sharedPerDraw.BaseLastUpdatedFrameId = frameId;
+                    }
+                }
+                else if (cb.NeedsFrameRefresh && cb.LastUpdatedFrameId != frameId)
+                {
+                    PackConstantBufferForFrame(cb.BaseData!, cb, scene, compiledPass.FrameDraw,
+                        view, projection, eye, width, height, activeCaptures, time, deltaTime, frameCtx, unusedVertexParameter);
+                    if (cb.HasUniformInstancedArrays)
+                    {
+                        ReplicateUniformInstancedArrays(cb.BaseData!, cb.UniformInstancedArrays!);
+                    }
+                    cb.LastUpdatedFrameId = frameId;
+                }
+            }
+        }
+
+        private void EnsurePassPerDrawBaseDataFresh(
+            SceneMaterial material,
+            CompiledPass compiledPass,
+            bool includeFragment,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            NumericsVector3 eye,
+            int width,
+            int height,
+            float time,
+            float deltaTime,
+            long frameId,
+            SceneFrameContext frameCtx)
+        {
+            EnsureStagePerDrawBaseDataFresh(material.Scene, compiledPass, compiledPass.Vertex, compiledPass.Gpu.UnusedVertexParameter,
+                view, projection, eye, width, height, time, deltaTime, frameId, frameCtx, material.GrabTextures);
+            if (includeFragment)
+            {
+                EnsureStagePerDrawBaseDataFresh(material.Scene, compiledPass, compiledPass.Fragment, null,
+                    view, projection, eye, width, height, time, deltaTime, frameId, frameCtx, material.GrabTextures);
+            }
+            if (compiledPass.Geometry != null)
+            {
+                EnsureStagePerDrawBaseDataFresh(material.Scene, compiledPass, compiledPass.Geometry, null,
+                    view, projection, eye, width, height, time, deltaTime, frameId, frameCtx, material.GrabTextures);
+            }
+            if (compiledPass.Hull != null)
+            {
+                EnsureStagePerDrawBaseDataFresh(material.Scene, compiledPass, compiledPass.Hull, null,
+                    view, projection, eye, width, height, time, deltaTime, frameId, frameCtx, material.GrabTextures);
+            }
+            if (compiledPass.Domain != null)
+            {
+                EnsureStagePerDrawBaseDataFresh(material.Scene, compiledPass, compiledPass.Domain, null,
+                    view, projection, eye, width, height, time, deltaTime, frameId, frameCtx, material.GrabTextures);
+            }
+        }
+
+        private int MeasureStageCbRingBytes(CompiledStage stage)
+        {
+            var perDraw = stage.PerDrawBuffers;
+            int total = 0;
+            for (int i = 0; i < perDraw.Length; i++)
+            {
+                var cb = perDraw[i];
+                if (CanUseCbRingForBuffer(cb))
+                {
+                    total += AlignCbRingSize(cb.BaseData!.Length);
+                }
+            }
+            return total;
+        }
+
+        private int MeasurePassCbRingBytes(CompiledPass compiledPass, bool includeFragment)
+        {
+            int total = MeasureStageCbRingBytes(compiledPass.Vertex);
+            if (includeFragment)
+            {
+                total += MeasureStageCbRingBytes(compiledPass.Fragment);
+            }
+            if (compiledPass.Geometry != null) total += MeasureStageCbRingBytes(compiledPass.Geometry);
+            if (compiledPass.Hull != null) total += MeasureStageCbRingBytes(compiledPass.Hull);
+            if (compiledPass.Domain != null) total += MeasureStageCbRingBytes(compiledPass.Domain);
+            return total;
+        }
+
+        private unsafe void PackStagePerDrawBuffersToRing(
+            nint mappedBase,
+            ref int ringWriteOffset,
+            CompiledStage stage,
+            ref DrawMatrixCache cache,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            SceneFrameContext frameCtx,
+            ref DrawContext drawCtx,
+            bool isLinear,
+            ref int seenSharedCount)
+        {
+            var perDraw = stage.PerDrawBuffers;
+            for (int i = 0; i < perDraw.Length; i++)
+            {
+                var cb = perDraw[i];
+                if (!CanUseCbRingForBuffer(cb))
+                {
+                    continue;
+                }
+
+                if (cb.SharedPerDraw is { } sharedPerDraw)
+                {
+                    int existingIdx = -1;
+                    for (int s = 0; s < seenSharedCount; s++)
+                    {
+                        if (ReferenceEquals(_packSeenShared[s], sharedPerDraw))
+                        {
+                            existingIdx = s;
+                            break;
+                        }
+                    }
+                    if (existingIdx >= 0)
+                    {
+                        AppendChunkSlice(_packSeenSlices[existingIdx]);
+                        continue;
+                    }
+
+                    int rawLen = sharedPerDraw.BaseData.Length;
+                    int alignedLen = AlignCbRingSize(rawLen);
+                    int offset = ringWriteOffset;
+                    ringWriteOffset += alignedLen;
+
+                    var spDest = new Span<byte>((void*)(mappedBase + offset), rawLen);
+                    sharedPerDraw.BaseData.AsSpan().CopyTo(spDest);
+
+                    if (sharedPerDraw.MergedPerDrawMatrices is { Length: > 0 } spMatrixSlots)
+                    {
+                        for (int s = 0; s < spMatrixSlots.Length; s++)
+                        {
+                            var slot = spMatrixSlots[s];
+                            NumericsMatrix4x4 matrix = slot.Kind switch
+                            {
+                                PerDrawMatrixKind.WorldToLight => drawCtx.ForwardAddWorldToLight,
+                                PerDrawMatrixKind.HdrpDecalNormalToWorld => drawCtx.HdrpDecalNormalToWorld,
+                                _ => ResolvePerDrawMatrix(slot.Kind, ref cache, view, projection)
+                            };
+                            WriteMatrixInto(spDest, slot.Offset, slot.Rows, slot.Columns, in matrix);
+                        }
+                    }
+
+                    if (sharedPerDraw.MergedPerDrawVectors is { Length: > 0 } spVectorSlots)
+                    {
+                        for (int s = 0; s < spVectorSlots.Length; s++)
+                        {
+                            PatchPerDrawVector(spDest, in spVectorSlots[s], in cache, frameCtx, ref drawCtx, isLinear);
+                        }
+                    }
+
+                    var slice = new CbRingSlice(offset, alignedLen);
+                    AppendChunkSlice(slice);
+                    LastFrameCbRingSliceCount++;
+                    if (seenSharedCount < _packSeenShared.Length)
+                    {
+                        _packSeenShared[seenSharedCount] = sharedPerDraw;
+                        _packSeenSlices[seenSharedCount] = slice;
+                        seenSharedCount++;
+                    }
+                    continue;
+                }
+
+                int privRawLen = cb.BaseData!.Length;
+                int privAlignedLen = AlignCbRingSize(privRawLen);
+                int privOffset = ringWriteOffset;
+                ringWriteOffset += privAlignedLen;
+
+                var dest = new Span<byte>((void*)(mappedBase + privOffset), privRawLen);
+                cb.BaseData.AsSpan().CopyTo(dest);
+
+                if (cb.PerDrawMatrices is { Length: > 0 } matrixSlots)
+                {
+                    for (int s = 0; s < matrixSlots.Length; s++)
+                    {
+                        var slot = matrixSlots[s];
+                        NumericsMatrix4x4 matrix = slot.Kind switch
+                        {
+                            PerDrawMatrixKind.WorldToLight => drawCtx.ForwardAddWorldToLight,
+                            PerDrawMatrixKind.HdrpDecalNormalToWorld => drawCtx.HdrpDecalNormalToWorld,
+                            _ => ResolvePerDrawMatrix(slot.Kind, ref cache, view, projection)
+                        };
+                        WriteMatrixInto(dest, slot.Offset, slot.Rows, slot.Columns, in matrix);
+                    }
+                }
+
+                if (cb.PerDrawVectors is { Length: > 0 } vectorSlots)
+                {
+                    for (int s = 0; s < vectorSlots.Length; s++)
+                    {
+                        PatchPerDrawVector(dest, in vectorSlots[s], in cache, frameCtx, ref drawCtx, isLinear);
+                    }
+                }
+
+                AppendChunkSlice(new CbRingSlice(privOffset, privAlignedLen));
+                LastFrameCbRingSliceCount++;
+            }
+        }
+
+        private void PackPassPerDrawToRing(
+            nint mappedBase,
+            ref int ringWriteOffset,
+            CompiledPass compiledPass,
+            bool includeFragment,
+            ref DrawMatrixCache cache,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            SceneFrameContext frameCtx,
+            ref DrawContext drawCtx,
+            bool isLinear,
+            ref int seenSharedCount)
+        {
+            if (compiledPass.Vertex.PerDrawBuffers.Length > 0)
+            {
+                PackStagePerDrawBuffersToRing(mappedBase, ref ringWriteOffset, compiledPass.Vertex,
+                    ref cache, view, projection, frameCtx, ref drawCtx, isLinear, ref seenSharedCount);
+            }
+            if (includeFragment && compiledPass.Fragment.PerDrawBuffers.Length > 0)
+            {
+                PackStagePerDrawBuffersToRing(mappedBase, ref ringWriteOffset, compiledPass.Fragment,
+                    ref cache, view, projection, frameCtx, ref drawCtx, isLinear, ref seenSharedCount);
+            }
+            if (compiledPass.Geometry is { PerDrawBuffers.Length: > 0 } gs)
+            {
+                PackStagePerDrawBuffersToRing(mappedBase, ref ringWriteOffset, gs,
+                    ref cache, view, projection, frameCtx, ref drawCtx, isLinear, ref seenSharedCount);
+            }
+            if (compiledPass.Hull is { PerDrawBuffers.Length: > 0 } hs)
+            {
+                PackStagePerDrawBuffersToRing(mappedBase, ref ringWriteOffset, hs,
+                    ref cache, view, projection, frameCtx, ref drawCtx, isLinear, ref seenSharedCount);
+            }
+            if (compiledPass.Domain is { PerDrawBuffers.Length: > 0 } ds)
+            {
+                PackStagePerDrawBuffersToRing(mappedBase, ref ringWriteOffset, ds,
+                    ref cache, view, projection, frameCtx, ref drawCtx, isLinear, ref seenSharedCount);
+            }
+        }
+
+        private void BindStagePerDrawBuffersFromRing(
+            CompiledStage stage,
+            ShaderPreviewProgramKind kind,
+            ref int sliceCursor,
+            ref DrawMatrixCache cache,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            bool rebindSlot,
+            SceneFrameContext frameCtx,
+            ref DrawContext drawCtx,
+            bool isLinear,
+            ref PassBindState bindState,
+            bool trackBindState,
+            long drawSeq)
+        {
+            var perDraw = stage.PerDrawBuffers;
+            for (int i = 0; i < perDraw.Length; i++)
+            {
+                var cb = perDraw[i];
+                if (CanUseCbRingForBuffer(cb))
+                {
+                    var slice = _chunkSlices[sliceCursor++];
+                    _device.SetConstantBufferRange(kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
+                    if (trackBindState && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11)
+                    {
+                        if (kind == ShaderPreviewProgramKind.Vertex && (uint)cb.Slot < 16u)
+                        {
+                            bindState.LastVsCbIds[cb.Slot] = -1;
+                        }
+                        else if (kind == ShaderPreviewProgramKind.Pixel && (uint)cb.Slot < 16u)
+                        {
+                            bindState.LastPsCbIds[cb.Slot] = -1;
+                        }
+                    }
+                    continue;
+                }
+
+                UpdateSinglePerDrawBufferCore(cb, kind, ref cache, view, projection, rebindSlot, frameCtx, ref drawCtx, isLinear, ref bindState, trackBindState, drawSeq);
+            }
+        }
+
+        private unsafe CbRingSlice PackStructToRing<T>(nint mappedBase, ref int ringWriteOffset, in T value) where T : unmanaged
+        {
+            int rawLen = Unsafe.SizeOf<T>();
+            int alignedLen = AlignCbRingSize(rawLen);
+            int offset = ringWriteOffset;
+            ringWriteOffset += alignedLen;
+            Unsafe.WriteUnaligned((void*)(mappedBase + offset), value);
+            var slice = new CbRingSlice(offset, alignedLen);
+            LastFrameCbRingSliceCount++;
+            return slice;
+        }
+    }
+}

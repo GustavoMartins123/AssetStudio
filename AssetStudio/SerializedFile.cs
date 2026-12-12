@@ -19,7 +19,7 @@ namespace AssetStudio
         public BuildType? buildType;
         public List<Object> Objects;
         public Dictionary<long, Object> ObjectsDic;
-        public Dictionary<long, ObjectInfo> ObjectInfoDic;
+        public CompactObjectInfoDictionary ObjectInfoDic;
         private readonly object objectCollectionLock = new object();
 
         public SerializedFileHeader header;
@@ -31,7 +31,7 @@ namespace AssetStudio
         private bool m_EnableTypeTree = true;
         public List<SerializedType> m_Types;
         public int bigIDEnabled = 0;
-        public List<ObjectInfo> m_Objects;
+        public CompactObjectInfoList m_Objects;
         private List<LocalSerializedObjectIdentifier>? m_ScriptTypes;
         public List<FileIdentifier> m_Externals;
         public List<SerializedType>? m_RefTypes;
@@ -203,12 +203,16 @@ namespace AssetStudio
             {
                 m_Types.Add(ReadSerializedType(false));
             }
-            var serializedTypeByClassId = new Dictionary<int, SerializedType>(typeCount);
-            foreach (var serializedType in m_Types)
+            Dictionary<int, SerializedType>? serializedTypeByClassId = null;
+            if (header.m_Version < SerializedFileFormatVersion.RefactoredClassId)
             {
-                if (!serializedTypeByClassId.ContainsKey(serializedType.classID))
+                serializedTypeByClassId = new Dictionary<int, SerializedType>(typeCount);
+                foreach (var serializedType in m_Types)
                 {
-                    serializedTypeByClassId.Add(serializedType.classID, serializedType);
+                    if (!serializedTypeByClassId.ContainsKey(serializedType.classID))
+                    {
+                        serializedTypeByClassId.Add(serializedType.classID, serializedType);
+                    }
                 }
             }
 
@@ -220,71 +224,85 @@ namespace AssetStudio
             // Read Objects
             int objectCount = reader.ReadInt32();
             ValidateObjectTable(objectCount, metadataEnd, limits?.MaxObjectCount ?? assetsManager?.ReaderLimits.MaxObjectCount ?? AssetReaderLimits.DefaultMaxObjectCount);
-            m_Objects = new List<ObjectInfo>(objectCount);
             bool deferObjectCollections = assetsManager == null
                 || assetsManager.LazyLoading
                 || !assetsManager.AutoLoadExternalDependencies
                 || objectOffsetFields != null;
             Objects = deferObjectCollections ? new List<Object>(0) : new List<Object>(objectCount);
             ObjectsDic = deferObjectCollections ? new Dictionary<long, Object>(0) : new Dictionary<long, Object>(objectCount);
-            ObjectInfoDic = new Dictionary<long, ObjectInfo>(objectCount);
+            var objectStore = new CompactObjectInfoStore(objectCount, m_Types);
+            m_Objects = new CompactObjectInfoList(objectStore);
+            ObjectInfoDic = new CompactObjectInfoDictionary(objectStore);
+            Dictionary<ExtraTypeDescriptor, int>? legacyExtraInternMap = null;
             for (int i = 0; i < objectCount; i++)
             {
-                var objectInfo = new ObjectInfo();
+                long pathId;
                 if (bigIDEnabled != 0)
                 {
-                    objectInfo.m_PathID = reader.ReadInt64();
+                    pathId = reader.ReadInt64();
                 }
                 else if (header.m_Version < SerializedFileFormatVersion.Unknown_14)
                 {
-                    objectInfo.m_PathID = reader.ReadInt32();
+                    pathId = reader.ReadInt32();
                 }
                 else
                 {
                     reader.AlignStream();
-                    objectInfo.m_PathID = reader.ReadInt64();
+                    pathId = reader.ReadInt64();
                 }
 
-                objectOffsetFields?.Add(objectInfo.m_PathID, reader.Position);
-                if (header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport)
-                    objectInfo.byteStart = reader.ReadInt64();
-                else
-                    objectInfo.byteStart = reader.ReadUInt32();
+                objectOffsetFields?.Add(pathId, reader.Position);
+                long byteStart = header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport
+                    ? reader.ReadInt64()
+                    : reader.ReadUInt32();
 
-                objectInfo.byteStart += header.m_DataOffset;
-                objectInfo.byteSize = reader.ReadUInt32();
-                objectInfo.typeID = reader.ReadInt32();
+                byteStart += header.m_DataOffset;
+                uint byteSize = reader.ReadUInt32();
+                int typeId = reader.ReadInt32();
+                int classId;
+                SerializedType? serializedType;
+                bool canPackInline;
                 if (header.m_Version < SerializedFileFormatVersion.RefactoredClassId)
                 {
-                    objectInfo.classID = reader.ReadUInt16();
-                    serializedTypeByClassId.TryGetValue(objectInfo.typeID, out objectInfo.serializedType);
+                    classId = reader.ReadUInt16();
+                    serializedTypeByClassId!.TryGetValue(typeId, out serializedType);
+                    canPackInline = false;
                 }
                 else
                 {
-                    if (objectInfo.typeID < 0 || objectInfo.typeID >= m_Types.Count)
+                    if (typeId < 0 || typeId >= m_Types.Count)
                     {
-                        throw new InvalidDataException($"Object {objectInfo.m_PathID} references type index {objectInfo.typeID}, but only {m_Types.Count} types are defined.");
+                        throw new InvalidDataException($"Object {pathId} references type index {typeId}, but only {m_Types.Count} types are defined.");
                     }
-                    var type = m_Types[objectInfo.typeID];
-                    objectInfo.serializedType = type;
-                    objectInfo.classID = type.classID;
+                    serializedType = m_Types[typeId];
+                    classId = serializedType.classID;
+                    canPackInline = typeId <= CompactObjectInfo.MaxInlineTypeIndex;
                 }
+
+                ushort isDestroyed = 0;
                 if (header.m_Version < SerializedFileFormatVersion.HasScriptTypeIndex)
                 {
-                    objectInfo.isDestroyed = reader.ReadUInt16();
+                    isDestroyed = reader.ReadUInt16();
+                    canPackInline = false;
                 }
                 if (header.m_Version >= SerializedFileFormatVersion.HasScriptTypeIndex && header.m_Version < SerializedFileFormatVersion.RefactorTypeData)
                 {
                     var m_ScriptTypeIndex = reader.ReadInt16();
-                    if (objectInfo.serializedType != null)
-                        objectInfo.serializedType.m_ScriptTypeIndex = m_ScriptTypeIndex;
+                    if (serializedType != null)
+                        serializedType.m_ScriptTypeIndex = m_ScriptTypeIndex;
                 }
+                byte stripped = 0;
                 if (header.m_Version == SerializedFileFormatVersion.SupportsStrippedObject || header.m_Version == SerializedFileFormatVersion.RefactoredClassId)
                 {
-                    objectInfo.stripped = reader.ReadByte();
+                    stripped = reader.ReadByte();
                 }
-                m_Objects.Add(objectInfo);
-                ObjectInfoDic[objectInfo.m_PathID] = objectInfo;
+
+                int packedTypeOrExt = canPackInline
+                    ? CompactObjectInfo.PackInline(typeId, stripped)
+                    : CompactObjectInfo.PackExtra(objectStore.InternExtraDuringLoad(
+                        typeId, classId, isDestroyed, stripped, serializedType, ref legacyExtraInternMap));
+
+                objectStore.AddDuringLoad(new CompactObjectInfo(pathId, byteStart, byteSize, packedTypeOrExt));
             }
 
             if (header.m_Version >= SerializedFileFormatVersion.HasScriptTypeIndex)
@@ -784,6 +802,37 @@ namespace AssetStudio
             {
                 return ObjectsDic.TryGetValue(pathID, out obj);
             }
+        }
+
+        /// <summary>
+        /// Looks up object table metadata for <paramref name="pathId"/> without allocating an <see cref="ObjectInfo"/> instance.
+        /// </summary>
+        public bool TryGetObjectMetadata(long pathId, out long byteStart, out uint byteSize, out int classId, out int typeId)
+        {
+            if (ObjectInfoDic != null)
+            {
+                return ObjectInfoDic.TryGetMetadata(pathId, out byteStart, out byteSize, out classId, out typeId);
+            }
+
+            byteStart = 0;
+            byteSize = 0;
+            classId = 0;
+            typeId = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Looks up the Unity <c>classID</c> for <paramref name="pathId"/> without allocating an <see cref="ObjectInfo"/> instance.
+        /// </summary>
+        public bool TryGetObjectClassId(long pathId, out int classId)
+        {
+            if (ObjectInfoDic != null)
+            {
+                return ObjectInfoDic.TryGetClassId(pathId, out classId);
+            }
+
+            classId = 0;
+            return false;
         }
 
         public void RemoveObject(Object obj)

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Formats.Tar;
@@ -52,10 +53,13 @@ public sealed class UnityPackageInspectionResult
 public sealed class UnityPackageExporterService
 {
     private const int StreamBufferSize = 65_536;
+    private const int TarBlockSize = 512;
+    private const long MaxUstarFileSize = (1L << 33) - 1;
     private const int ExpectedGuidLength = 32;
     private const UnixFileMode StandardEntryMode =
         UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
 
+    private static readonly byte[] TarZeroBlocks = new byte[TarBlockSize * 2];
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly HashSet<string> ScriptExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -798,75 +802,254 @@ public sealed class UnityPackageExporterService
         assetEntriesPacked = 0;
         folderEntriesPacked = 0;
 
-        // Prefer classic POSIX USTAR format (0 PAX extended header blocks, universal compatibility
-        // with Unity 5.x through Unity 6000.x). Fall back to PAX only if a single asset exceeds the
-        // 8 GiB USTAR single-file limit.
-        const long maxUstarFileSize = (1L << 33) - 1;
-        bool requiresPax = false;
-        for (int i = 0; i < items.Count; i++)
-        {
-            if (!items[i].IsFolder && new FileInfo(items[i].AssetFullPath!).Length > maxUstarFileSize)
-            {
-                requiresPax = true;
-                break;
-            }
-        }
-
-        var tarFormat = requiresPax ? TarEntryFormat.Pax : TarEntryFormat.Ustar;
+        // Stream POSIX.1-1988 USTAR headers + file payloads directly into GZipStream using a single
+        // rented 64 KB ArrayPool<byte> copy buffer and unbuffered sequential FileStreams (zero
+        // File.ReadAllBytes / MemoryStream / per-file buffer LOH spikes even on multi-hundred-MB assets).
+        // Automatically emits a POSIX.1-2001 PAX 'x' size header only if a single asset exceeds 8 GiB.
         using var outStream = new FileStream(tempOutputPath, FileMode.Create, FileAccess.Write, FileShare.None, StreamBufferSize);
         using var gzipStream = new GZipStream(outStream, compressionLevel, leaveOpen: false);
-        using var tarWriter = new TarWriter(gzipStream, tarFormat, leaveOpen: false);
 
         int total = items.Count;
-        var modTime = DateTimeOffset.UtcNow;
+        long modTimeUnixSeconds = Math.Clamp(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), 0L, MaxUstarFileSize);
+        byte[] copyBuffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
 
-        TarEntry CreateFileEntry(string entryName, Stream dataStream)
+        try
         {
-            TarEntry entry = requiresPax
-                ? new PaxTarEntry(TarEntryType.RegularFile, entryName)
-                : new UstarTarEntry(TarEntryType.RegularFile, entryName);
-            entry.DataStream = dataStream;
-            entry.Mode = StandardEntryMode;
-            entry.ModificationTime = modTime;
-            return entry;
+            for (int i = 0; i < total; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var item = items[i];
+
+                if ((i & 31) == 0 || i == total - 1)
+                {
+                    int pct = 10 + (int)((i + 1) * 88L / Math.Max(1, total));
+                    progress?.Report((Math.Clamp(pct, 10, 98), $"Packing {item.UnityPathname}..."));
+                }
+
+                // 1. <guid>/pathname (UTF-8 no BOM, forward slashes, starting with Assets/, no trailing slash)
+                WriteTarPathnameEntry(gzipStream, item.Guid, item.UnityPathname, modTimeUnixSeconds, copyBuffer);
+
+                // 2. <guid>/asset (files ONLY — folders MUST NOT have an asset entry per Unity spec!)
+                if (!item.IsFolder)
+                {
+                    WriteTarFileEntry(gzipStream, item.Guid, "/asset", item.AssetFullPath!, modTimeUnixSeconds, copyBuffer, ct);
+                    assetEntriesPacked++;
+                }
+                else
+                {
+                    folderEntriesPacked++;
+                }
+
+                // 3. <guid>/asset.meta (exact .meta bytes streamed directly from disk)
+                WriteTarFileEntry(gzipStream, item.Guid, "/asset.meta", item.MetaFullPath, modTimeUnixSeconds, copyBuffer, ct);
+            }
+
+            // Standard TAR end-of-archive marker: two consecutive 512-byte zero blocks.
+            gzipStream.Write(TarZeroBlocks, 0, TarBlockSize * 2);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(copyBuffer);
+        }
+    }
+
+    private static void WriteTarPathnameEntry(
+        Stream tarOutput,
+        string guid,
+        string unityPathname,
+        long modTimeUnixSeconds,
+        byte[] scratchBuffer)
+    {
+        int byteCount = Utf8NoBom.GetByteCount(unityPathname);
+        if (byteCount <= scratchBuffer.Length)
+        {
+            int written = Utf8NoBom.GetBytes(unityPathname, scratchBuffer);
+            WriteTarEntryHeaderWithOptionalPax(tarOutput, guid, "/pathname", written, modTimeUnixSeconds);
+            tarOutput.Write(scratchBuffer, 0, written);
+            WriteTarPadding(tarOutput, written);
+            return;
         }
 
-        for (int i = 0; i < total; i++)
+        byte[] largeBuffer = ArrayPool<byte>.Shared.Rent(byteCount);
+        try
+        {
+            int written = Utf8NoBom.GetBytes(unityPathname, largeBuffer);
+            WriteTarEntryHeaderWithOptionalPax(tarOutput, guid, "/pathname", written, modTimeUnixSeconds);
+            tarOutput.Write(largeBuffer, 0, written);
+            WriteTarPadding(tarOutput, written);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(largeBuffer);
+        }
+    }
+
+    private static void WriteTarFileEntry(
+        Stream tarOutput,
+        string guid,
+        ReadOnlySpan<char> entrySuffix,
+        string sourceFilePath,
+        long modTimeUnixSeconds,
+        byte[] copyBuffer,
+        CancellationToken ct)
+    {
+        using var fs = new FileStream(
+            sourceFilePath,
+            new FileStreamOptions
+            {
+                Mode = FileMode.Open,
+                Access = FileAccess.Read,
+                Share = FileShare.Read,
+                BufferSize = 0,
+                Options = FileOptions.SequentialScan
+            });
+
+        long fileLength = fs.Length;
+        WriteTarEntryHeaderWithOptionalPax(tarOutput, guid, entrySuffix, fileLength, modTimeUnixSeconds);
+
+        long remaining = fileLength;
+        while (remaining > 0)
         {
             ct.ThrowIfCancellationRequested();
-            var item = items[i];
-
-            if ((i & 31) == 0 || i == total - 1)
+            int toRead = (int)Math.Min(copyBuffer.Length, remaining);
+            int bytesRead = fs.Read(copyBuffer, 0, toRead);
+            if (bytesRead <= 0)
             {
-                int pct = 10 + (int)((i + 1) * 88L / Math.Max(1, total));
-                progress?.Report((Math.Clamp(pct, 10, 98), $"Packing {item.UnityPathname}..."));
+                throw new EndOfStreamException(
+                    $"Unexpected end of file while packing '{sourceFilePath}' (expected {fileLength} bytes, read {fileLength - remaining}).");
             }
 
-            // 1. <guid>/pathname (UTF-8 no BOM, forward slashes, starting with Assets/, no trailing slash)
-            var pathnameBytes = Utf8NoBom.GetBytes(item.UnityPathname);
-            using (var pathnameStream = new MemoryStream(pathnameBytes, writable: false))
-            {
-                tarWriter.WriteEntry(CreateFileEntry($"{item.Guid}/pathname", pathnameStream));
-            }
-
-            // 2. <guid>/asset (files ONLY — folders MUST NOT have an asset entry per Unity spec!)
-            if (!item.IsFolder)
-            {
-                using var assetStream = new FileStream(item.AssetFullPath!, FileMode.Open, FileAccess.Read, FileShare.Read, StreamBufferSize);
-                tarWriter.WriteEntry(CreateFileEntry($"{item.Guid}/asset", assetStream));
-                assetEntriesPacked++;
-            }
-            else
-            {
-                folderEntriesPacked++;
-            }
-
-            // 3. <guid>/asset.meta (exact .meta bytes streamed from disk)
-            using (var metaStream = new FileStream(item.MetaFullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096))
-            {
-                tarWriter.WriteEntry(CreateFileEntry($"{item.Guid}/asset.meta", metaStream));
-            }
+            tarOutput.Write(copyBuffer, 0, bytesRead);
+            remaining -= bytesRead;
         }
+
+        WriteTarPadding(tarOutput, fileLength);
+    }
+
+    private static void WriteTarEntryHeaderWithOptionalPax(
+        Stream tarOutput,
+        string guid,
+        ReadOnlySpan<char> entrySuffix,
+        long entrySize,
+        long modTimeUnixSeconds)
+    {
+        if (entrySize <= MaxUstarFileSize)
+        {
+            WriteUstarHeaderBlock(tarOutput, ReadOnlySpan<char>.Empty, guid, entrySuffix, entrySize, modTimeUnixSeconds, (byte)'0');
+            return;
+        }
+
+        // POSIX.1-2001 PAX extended header overriding entry size for files >= 8 GiB.
+        var sizeDecimal = entrySize.ToString(CultureInfo.InvariantCulture);
+        int baseLen = 1 + 5 + sizeDecimal.Length + 1; // " " + "size=" + digits + "\n"
+        int totalLen = baseLen + CountDecimalDigits(baseLen);
+        while (totalLen != baseLen + CountDecimalDigits(totalLen))
+        {
+            totalLen = baseLen + CountDecimalDigits(totalLen);
+        }
+
+        string paxRecord = string.Create(CultureInfo.InvariantCulture, $"{totalLen} size={sizeDecimal}\n");
+        Span<byte> paxBytes = stackalloc byte[64];
+        int paxByteLen = Encoding.ASCII.GetBytes(paxRecord, paxBytes);
+
+        WriteUstarHeaderBlock(tarOutput, "PaxHeaders.0/", guid, entrySuffix, paxByteLen, modTimeUnixSeconds, (byte)'x');
+        tarOutput.Write(paxBytes[..paxByteLen]);
+        WriteTarPadding(tarOutput, paxByteLen);
+
+        WriteUstarHeaderBlock(tarOutput, ReadOnlySpan<char>.Empty, guid, entrySuffix, 0L, modTimeUnixSeconds, (byte)'0');
+    }
+
+    private static void WriteUstarHeaderBlock(
+        Stream tarOutput,
+        ReadOnlySpan<char> namePrefix,
+        string guid,
+        ReadOnlySpan<char> nameSuffix,
+        long entrySize,
+        long modTimeUnixSeconds,
+        byte typeFlag)
+    {
+        Span<byte> header = stackalloc byte[TarBlockSize];
+        header.Clear();
+
+        // 0..99: entry name (ASCII, NUL-padded)
+        int namePos = 0;
+        for (int i = 0; i < namePrefix.Length && namePos < 100; i++) header[namePos++] = (byte)namePrefix[i];
+        for (int i = 0; i < guid.Length && namePos < 100; i++) header[namePos++] = (byte)guid[i];
+        for (int i = 0; i < nameSuffix.Length && namePos < 100; i++) header[namePos++] = (byte)nameSuffix[i];
+
+        // 100..107: mode (0644), 108..115: uid (0), 116..123: gid (0)
+        WriteOctalField(header.Slice(100, 8), (long)StandardEntryMode);
+        WriteOctalField(header.Slice(108, 8), 0L);
+        WriteOctalField(header.Slice(116, 8), 0L);
+
+        // 124..135: size (11 octal digits + NUL), 136..147: mtime (11 octal digits + NUL)
+        WriteOctalField(header.Slice(124, 12), entrySize);
+        WriteOctalField(header.Slice(136, 12), modTimeUnixSeconds);
+
+        // 148..155: chksum field must be 8 ASCII spaces during checksum computation
+        header.Slice(148, 8).Fill((byte)' ');
+
+        // 156: typeflag ('0' regular file, 'x' PAX extended header)
+        header[156] = typeFlag;
+
+        // 257..262: magic ("ustar\0"), 263..264: version ("00")
+        header[257] = (byte)'u';
+        header[258] = (byte)'s';
+        header[259] = (byte)'t';
+        header[260] = (byte)'a';
+        header[261] = (byte)'r';
+        header[262] = 0;
+        header[263] = (byte)'0';
+        header[264] = (byte)'0';
+
+        // 329..336: devmajor ("0000000\0"), 337..344: devminor ("0000000\0")
+        WriteOctalField(header.Slice(329, 8), 0L);
+        WriteOctalField(header.Slice(337, 8), 0L);
+
+        uint checksum = 0;
+        for (int i = 0; i < TarBlockSize; i++)
+        {
+            checksum += header[i];
+        }
+
+        // POSIX USTAR checksum format: 6 octal digits + NUL + space
+        WriteOctalField(header.Slice(148, 7), checksum);
+        header[155] = (byte)' ';
+
+        tarOutput.Write(header);
+    }
+
+    private static void WriteOctalField(Span<byte> destination, long value)
+    {
+        int digitCount = destination.Length - 1;
+        destination[digitCount] = 0;
+        ulong remaining = (ulong)Math.Max(0L, value);
+        for (int i = digitCount - 1; i >= 0; i--)
+        {
+            destination[i] = (byte)('0' + (remaining & 7UL));
+            remaining >>= 3;
+        }
+    }
+
+    private static void WriteTarPadding(Stream tarOutput, long dataLength)
+    {
+        int remainder = (int)(dataLength & (TarBlockSize - 1));
+        if (remainder != 0)
+        {
+            tarOutput.Write(TarZeroBlocks, 0, TarBlockSize - remainder);
+        }
+    }
+
+    private static int CountDecimalDigits(int value)
+    {
+        int digits = 1;
+        int n = value;
+        while (n >= 10)
+        {
+            n /= 10;
+            digits++;
+        }
+        return digits;
     }
 
     private static string? BuildUnityAssetPathname(string assetsRootDir, string targetFullPath)

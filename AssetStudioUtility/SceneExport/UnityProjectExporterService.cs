@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -199,12 +200,22 @@ public sealed class UnityProjectExportResult
 /// </summary>
 public sealed partial class UnityProjectExporterService
 {
-    private const int StreamWriterBufferSize = 65_536;
-    private const int YamlHexChunkBytes = 4096;
+    private const int FileStreamBufferSize = 65_536;
+    private const int SceneStreamWriterCharBufferSize = 16_384;
+    private const int SmallFileStreamBufferSize = 8_192;
+    private const int SmallStreamWriterCharBufferSize = 4_096;
+    private const int MaxLiveTextureBatchCount = 4;
+    private const long MaxLiveTextureBatchBytes = 64L * 1024 * 1024;
+    private const int MeshExportBatchSize = 4;
+    private const long MeshReleaseGcThresholdBytes = 128L * 1024 * 1024;
     private const int MaxSanitizedFileNameLength = 96;
     private const string DefaultFallbackUnityVersion = "2022.3.0f1";
 
+    internal const int TextureExportMaxLiveBitmaps = MaxLiveTextureBatchCount;
+    internal const int MeshExportMaxBatchSize = MeshExportBatchSize;
+
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
 
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
@@ -218,11 +229,6 @@ public sealed partial class UnityProjectExporterService
         "CON", "PRN", "AUX", "NUL",
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-    };
-
-    private static readonly HashSet<string> YamlSpecialKeywords = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "true", "false", "null", "yes", "no", "on", "off", "y", "n", "~", ".nan", ".inf", "-.inf", "+.inf"
     };
 
     private static readonly HashSet<string> MonoBehaviourHeaderFields = new(StringComparer.Ordinal)
@@ -290,7 +296,7 @@ public sealed partial class UnityProjectExporterService
         }
 
         var sb = new StringBuilder(trimmed.Length);
-        var invalidChars = Path.GetInvalidFileNameChars();
+        var invalidChars = InvalidFileNameChars;
         for (int i = 0; i < trimmed.Length; i++)
         {
             char c = trimmed[i];
@@ -443,7 +449,11 @@ public sealed partial class UnityProjectExporterService
             var meshesDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Meshes"));
             var texturesDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Textures"));
 
-            var state = new ExportState(rootDirWithSep, options, prefabRoot);
+            var state = new ExportState(
+                rootDirWithSep,
+                options,
+                prefabRoot,
+                trackScriptSpawnAnchors: !isPrefabExport && options.ScriptSpawnAttachments is { Count: > 0 });
             var unityVersion = DetectUnityVersion(rootGameObjects, options.UnityVersion);
 
             // Pass 0: Shared LODGroup filtering pre-pass (reuses ModelConverter.ComputeLodGroupExclusions).
@@ -630,7 +640,10 @@ public sealed partial class UnityProjectExporterService
                     state,
                     scriptSummary);
                 manifestPath = EnsureConfinedPath(rootDirWithSep, Path.Combine(rootDirFull, "ExportManifest.json"));
-                File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest, ManifestJsonOptions), Utf8NoBom);
+                using (var manifestFs = new FileStream(manifestPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize))
+                {
+                    JsonSerializer.Serialize(manifestFs, manifest, ManifestJsonOptions);
+                }
             }
 
             progressCallback?.Invoke(100, 100, isPrefabExport ? "Unity prefab export complete." : "Unity project export complete.");
@@ -767,6 +780,8 @@ public sealed partial class UnityProjectExporterService
         public required string Guid { get; init; }
         public required string SafeName { get; init; }
         public bool RequiresSkinning { get; set; }
+        public int MaxSkinBoneCount { get; set; }
+        public bool[]? CachedActiveSkinBoneMask { get; set; }
         public bool Exported { get; set; }
     }
 
@@ -796,7 +811,7 @@ public sealed partial class UnityProjectExporterService
         public required string MeshGuid { get; init; }
         public required string MaterialGuid { get; init; }
         public required string TextureGuid { get; init; }
-        public TerrainMeshData? MeshData { get; set; }
+        public bool HasExportedMesh { get; set; }
         public bool HasBakedTexture { get; set; }
     }
 
@@ -823,6 +838,9 @@ public sealed partial class UnityProjectExporterService
         public string RootDirWithSep { get; }
         public UnityProjectExportOptions Options { get; }
         public GameObject? PrefabRootObject { get; }
+        public bool TrackScriptSpawnAnchors { get; }
+        public List<long> ScratchFileIds { get; } = new();
+        public StringBuilder YamlFieldPathScratch { get; } = new(128);
 
         public List<SceneNodeRecord> SceneNodes { get; } = new();
         public Dictionary<AssetStudio.Object, long> LocalFileIdByObject { get; } = new(ReferenceEqualityComparer.Instance);
@@ -881,11 +899,16 @@ public sealed partial class UnityProjectExporterService
         public int LodGroupsFiltered;
         public int RenderersSkippedByLodFilter;
 
-        public ExportState(string rootDirWithSep, UnityProjectExportOptions options, GameObject? prefabRootObject = null)
+        public ExportState(
+            string rootDirWithSep,
+            UnityProjectExportOptions options,
+            GameObject? prefabRootObject = null,
+            bool trackScriptSpawnAnchors = false)
         {
             RootDirWithSep = rootDirWithSep;
             Options = options;
             PrefabRootObject = prefabRootObject;
+            TrackScriptSpawnAnchors = trackScriptSpawnAnchors;
         }
 
         public long AllocateFileId() => _nextFileId++;
@@ -1217,12 +1240,15 @@ public sealed partial class UnityProjectExporterService
             }
 
             state.SceneNodes.Add(nodeRecord);
-            state.SceneNodeByGameObject.TryAdd(go, nodeRecord);
-            if (go.m_PathID != 0) state.SceneNodeByGameObjectPathId.TryAdd(go.m_PathID, nodeRecord);
-            if (tr != null)
+            if (state.TrackScriptSpawnAnchors)
             {
-                state.SceneNodeByTransform.TryAdd(tr, nodeRecord);
-                if (tr.m_PathID != 0) state.SceneNodeByTransformPathId.TryAdd(tr.m_PathID, nodeRecord);
+                state.SceneNodeByGameObject.TryAdd(go, nodeRecord);
+                if (go.m_PathID != 0) state.SceneNodeByGameObjectPathId.TryAdd(go.m_PathID, nodeRecord);
+                if (tr != null)
+                {
+                    state.SceneNodeByTransform.TryAdd(tr, nodeRecord);
+                    if (tr.m_PathID != 0) state.SceneNodeByTransformPathId.TryAdd(tr.m_PathID, nodeRecord);
+                }
             }
 
             // Push Transform children in reverse so they pop in exact Unity sibling order.
@@ -1349,6 +1375,10 @@ public sealed partial class UnityProjectExporterService
                 ExportedMeshAsset? exportedMesh = state.Options.ExportMeshes && mesh != null
                     ? RegisterMeshAsset(mesh, state, requiresSkinning: true)
                     : null;
+                if (exportedMesh != null && smr.m_Bones is { Length: > 0 } && smr.m_Bones.Length > exportedMesh.MaxSkinBoneCount)
+                {
+                    exportedMesh.MaxSkinBoneCount = smr.m_Bones.Length;
+                }
                 if (mesh == null && smr.m_Mesh != null && !smr.m_Mesh.IsNull)
                 {
                     state.RecordMissingAsset("Mesh", smr.m_Mesh.m_PathID, ResolvePPtrFileName(smr.assetsFile, smr.m_Mesh.m_FileID), go.m_Name ?? string.Empty);
@@ -1778,8 +1808,8 @@ public sealed partial class UnityProjectExporterService
     private static void WriteTagManagerAsset(string rootDirWithSep, string filePath, ExportState state)
     {
         var confined = EnsureConfinedPath(rootDirWithSep, filePath);
-        using var fs = new FileStream(confined, FileMode.Create, FileAccess.Write, FileShare.None, 8192);
-        using var sw = new StreamWriter(fs, Utf8NoBom, 8192) { NewLine = "\n" };
+        using var fs = new FileStream(confined, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
 
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
@@ -1797,7 +1827,8 @@ public sealed partial class UnityProjectExporterService
             foreach (var tag in state.UsedCustomTags)
             {
                 sw.Write("  - ");
-                sw.WriteLine(FormatYamlScalarString(tag));
+                WriteYamlScalarString(sw, tag);
+                sw.WriteLine();
             }
         }
 
@@ -1806,7 +1837,11 @@ public sealed partial class UnityProjectExporterService
         {
             string layerName = GetLayerDisplayName(i, state.UsedLayers);
             sw.Write("  - ");
-            sw.WriteLine(string.IsNullOrEmpty(layerName) ? string.Empty : FormatYamlScalarString(layerName));
+            if (!string.IsNullOrEmpty(layerName))
+            {
+                WriteYamlScalarString(sw, layerName);
+            }
+            sw.WriteLine();
         }
 
         sw.WriteLine("  m_SortingLayers:");
@@ -1871,35 +1906,76 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        // Process bounded chunks as in ModelConverter.FlushPendingTextures:
-        // Decode textures sequentially because they share asset and .resS readers.
-        // Encode PNGs and write .meta files in parallel, then dispose each bitmap.
-        const int chunkSize = 16;
+        // Decode textures sequentially in small bounded batches (<= 4 live SKBitmaps and <= 64 MB
+        // decoded RGBA payload) because source Texture2D assets share SerializedFile/.resS readers,
+        // encode PNGs directly to disk FileStreams in parallel, dispose each bitmap immediately,
+        // and purge Skia native caches after every batch.
         var parallelOpts = new ParallelOptions
         {
-            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8),
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, MaxLiveTextureBatchCount),
             CancellationToken = cancellationToken
         };
 
-        var batch = new List<(ExportedTextureAsset Asset, string PngPath, string MetaPath, SkiaSharp.SKBitmap Bitmap)>(chunkSize);
-        for (int start = 0; start < total; start += chunkSize)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            batch.Clear();
+        var batch = new List<(ExportedTextureAsset Asset, string PngPath, string MetaPath, SkiaSharp.SKBitmap Bitmap)>(MaxLiveTextureBatchCount);
+        long batchBytes = 0;
 
-            int end = Math.Min(total, start + chunkSize);
-            for (int i = start; i < end; i++)
+        void FlushBatch()
+        {
+            if (batch.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                if (batch.Count == 1)
+                {
+                    WriteDecodedTextureItem(batch[0]);
+                }
+                else
+                {
+                    Parallel.ForEach(batch, parallelOpts, WriteDecodedTextureItem);
+                }
+            }
+            finally
+            {
+                for (int b = 0; b < batch.Count; b++)
+                {
+                    batch[b].Bitmap.Dispose();
+                }
+                batch.Clear();
+                batchBytes = 0;
+                SkiaSharp.SKGraphics.PurgeAllCaches();
+            }
+        }
+
+        try
+        {
+            for (int i = 0; i < total; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var asset = state.TexturesToExport[i];
                 var pngPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(texturesDir, asset.SafeName + ".png"));
                 var metaPath = EnsureConfinedPath(state.RootDirWithSep, pngPath + ".meta");
+
+                long estimatedBytes = Math.Max(0L, (long)asset.Texture.m_Width * asset.Texture.m_Height * 4L);
+                if (batch.Count > 0 && batchBytes + estimatedBytes > MaxLiveTextureBatchBytes)
+                {
+                    FlushBatch();
+                }
+
                 try
                 {
                     var bmp = asset.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: asset.IsNormalMap);
                     if (bmp != null)
                     {
                         batch.Add((asset, pngPath, metaPath, bmp));
+                        batchBytes += Math.Max(estimatedBytes, (long)bmp.ByteCount);
+
+                        if (batch.Count >= MaxLiveTextureBatchCount || batchBytes >= MaxLiveTextureBatchBytes)
+                        {
+                            FlushBatch();
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -1908,19 +1984,16 @@ public sealed partial class UnityProjectExporterService
                 }
             }
 
-            if (batch.Count == 0)
+            FlushBatch();
+        }
+        finally
+        {
+            for (int b = 0; b < batch.Count; b++)
             {
-                continue;
+                batch[b].Bitmap.Dispose();
             }
-
-            if (batch.Count == 1)
-            {
-                WriteDecodedTextureItem(batch[0]);
-            }
-            else
-            {
-                Parallel.ForEach(batch, parallelOpts, WriteDecodedTextureItem);
-            }
+            batch.Clear();
+            SkiaSharp.SKGraphics.PurgeAllCaches();
         }
     }
 
@@ -1930,7 +2003,7 @@ public sealed partial class UnityProjectExporterService
         {
             try
             {
-                using (var fs = new FileStream(item.PngPath, FileMode.Create, FileAccess.Write, FileShare.None, StreamWriterBufferSize))
+                using (var fs = new FileStream(item.PngPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize))
                 {
                     item.Bitmap.WriteToStream(fs, ImageFormat.Png);
                 }
@@ -2022,52 +2095,33 @@ public sealed partial class UnityProjectExporterService
 
     private static void ExportMeshes(ExportState state, string meshesDir, CancellationToken cancellationToken)
     {
-        if (state.MeshesToExport.Count == 0)
+        int total = state.MeshesToExport.Count;
+        if (total == 0)
         {
             return;
         }
 
-        // Read mesh buffers sequentially because they share SerializedFile and .resS streams.
-        var ready = new List<(ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName)>(state.MeshesToExport.Count);
-        for (int i = 0; i < state.MeshesToExport.Count; i++)
+        // Process meshes in small bounded batches: read raw vertex/index buffers sequentially
+        // (sharing SerializedFile/.resS readers safely), export FBX files in parallel within each
+        // batch, and immediately call Mesh.ReleaseProcessedData() on every mesh processed solely
+        // for export so hundreds of exported meshes never pin large LOH arrays across the scene.
+        var parallelOpts = new ParallelOptions
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var asset = state.MeshesToExport[i];
-            try
-            {
-                asset.Mesh.EnsureProcessed();
-                if (asset.Mesh.m_VertexCount <= 0 || asset.Mesh.m_Vertices == null || asset.Mesh.m_Vertices.Length == 0)
-                {
-                    continue;
-                }
+            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, MeshExportBatchSize),
+            CancellationToken = cancellationToken
+        };
 
-                var fbxPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(meshesDir, asset.SafeName + ".fbx"));
-                var metaPath = EnsureConfinedPath(state.RootDirWithSep, fbxPath + ".meta");
-                var meshNodeName = SanitizeObjGroupName(asset.SafeName, "Mesh");
-                ready.Add((asset, fbxPath, metaPath, meshNodeName));
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"UnityProjectExporter: failed to prepare mesh '{asset.SafeName}': {ex.Message}");
-            }
-        }
+        var batch = new List<(ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName, bool WasProcessed)>(MeshExportBatchSize);
+        long releasedBytesSinceGc = 0;
 
-        if (ready.Count == 0)
-        {
-            return;
-        }
-
-        // Convert and export meshes in parallel using ModelConverter and ModelExporter.ExportFbx
-        // so static meshes, multi-submesh meshes, UV0..UV7, vertex colors, BlendShapes, and SkinnedMeshRenderer
-        // bindposes/boneWeights all flow through the exact same battle-tested FBX pipeline as solo export.
-        static void WriteSingleMeshFbx((ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName) item)
+        void WriteSingleMeshFbx((ExportedMeshAsset Asset, string FbxPath, string MetaPath, string MeshNodeName, bool WasProcessed) item)
         {
             try
             {
                 bool includeSkin = item.Asset.RequiresSkinning
                     && item.Asset.Mesh.m_BindPose is { Length: > 0 }
                     && item.Asset.Mesh.m_Skin is { Length: > 0 };
-                var converted = ModelConverter.CreateForUnityMeshAsset(item.Asset.Mesh, item.MeshNodeName, includeBindPoses: includeSkin);
+                using var converted = ModelConverter.CreateForUnityMeshAsset(item.Asset.Mesh, item.MeshNodeName, includeBindPoses: includeSkin);
                 if (converted.MeshList.Count == 0)
                 {
                     return;
@@ -2093,20 +2147,90 @@ public sealed partial class UnityProjectExporterService
             {
                 Logger.Warning($"UnityProjectExporter: failed to export mesh '{item.Asset.SafeName}': {ex.Message}");
             }
+            finally
+            {
+                if (!item.WasProcessed)
+                {
+                    long releasedEst = item.Asset.Mesh.EstimateProcessedByteSize();
+                    if (item.Asset.Mesh.ReleaseProcessedData())
+                    {
+                        Interlocked.Add(ref releasedBytesSinceGc, releasedEst);
+                    }
+                }
+            }
         }
 
-        if (ready.Count == 1)
+        for (int start = 0; start < total; start += MeshExportBatchSize)
         {
-            WriteSingleMeshFbx(ready[0]);
-        }
-        else
-        {
-            var parallelOpts = new ParallelOptions
+            cancellationToken.ThrowIfCancellationRequested();
+            int end = Math.Min(total, start + MeshExportBatchSize);
+
+            try
             {
-                MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8),
-                CancellationToken = cancellationToken
-            };
-            Parallel.ForEach(ready, parallelOpts, WriteSingleMeshFbx);
+                for (int i = start; i < end; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var asset = state.MeshesToExport[i];
+                    bool wasProcessed = asset.Mesh.IsDataProcessed;
+                    try
+                    {
+                        asset.Mesh.EnsureProcessed();
+                        if (asset.Mesh.m_VertexCount <= 0 || asset.Mesh.m_Vertices == null || asset.Mesh.m_Vertices.Length == 0)
+                        {
+                            if (!wasProcessed)
+                            {
+                                asset.Mesh.ReleaseProcessedData();
+                            }
+                            continue;
+                        }
+
+                        if (asset.RequiresSkinning && asset.MaxSkinBoneCount > 0)
+                        {
+                            asset.CachedActiveSkinBoneMask = FbxSharpieExporter.ComputeActiveSkinBoneMask(asset.Mesh, asset.MaxSkinBoneCount);
+                        }
+
+                        var fbxPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(meshesDir, asset.SafeName + ".fbx"));
+                        var metaPath = EnsureConfinedPath(state.RootDirWithSep, fbxPath + ".meta");
+                        var meshNodeName = SanitizeObjGroupName(asset.SafeName, "Mesh");
+                        batch.Add((asset, fbxPath, metaPath, meshNodeName, wasProcessed));
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!wasProcessed)
+                        {
+                            asset.Mesh.ReleaseProcessedData();
+                        }
+                        Logger.Warning($"UnityProjectExporter: failed to prepare mesh '{asset.SafeName}': {ex.Message}");
+                    }
+                }
+
+                if (batch.Count == 1)
+                {
+                    WriteSingleMeshFbx(batch[0]);
+                }
+                else if (batch.Count > 1)
+                {
+                    Parallel.ForEach(batch, parallelOpts, WriteSingleMeshFbx);
+                }
+            }
+            finally
+            {
+                for (int b = 0; b < batch.Count; b++)
+                {
+                    if (!batch[b].WasProcessed)
+                    {
+                        batch[b].Asset.Mesh.ReleaseProcessedData();
+                    }
+                }
+                batch.Clear();
+
+                if (Interlocked.Read(ref releasedBytesSinceGc) >= MeshReleaseGcThresholdBytes)
+                {
+                    Interlocked.Exchange(ref releasedBytesSinceGc, 0);
+                    GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                }
+            }
         }
     }
 
@@ -2142,7 +2266,8 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  - first:");
         sw.WriteLine("      43: 4300000");
         sw.Write("    second: ");
-        sw.WriteLine(FormatYamlScalarString(meshName));
+        WriteYamlScalarString(sw, meshName);
+        sw.WriteLine();
         sw.WriteLine("  externalObjects: {}");
         sw.WriteLine("  materials:");
         sw.WriteLine("    materialImportMode: 2");
@@ -2177,7 +2302,8 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("    normalCalculationMode: 4");
         sw.WriteLine("  fileIDToRecycleName:");
         sw.Write("    4300000: ");
-        sw.WriteLine(FormatYamlScalarString(meshName));
+        WriteYamlScalarString(sw, meshName);
+        sw.WriteLine();
         sw.WriteLine("  userData: ");
         sw.WriteLine("  assetBundleName: ");
         sw.WriteLine("  assetBundleVariant: ");
@@ -2208,25 +2334,27 @@ public sealed partial class UnityProjectExporterService
                 continue;
             }
 
-            asset.MeshData = meshData;
+            asset.HasExportedMesh = true;
 
             // 1. Write Terrain binary FBX + meta via shared ModelConverter + ModelExporter.ExportFbx.
             var terrainNodeName = SanitizeObjGroupName(asset.SafeName, "Terrain");
             var fbxPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(meshesDir, asset.SafeName + ".fbx"));
-            var terrainConverted = ModelConverter.CreateForTerrainMeshData(meshData, terrainNodeName);
-            ModelExporter.ExportFbx(
-                fbxPath,
-                terrainConverted,
-                skins: false,
-                animation: false,
-                blendShape: false,
-                castToBone: false,
-                boneSize: 10f,
-                scaleFactor: 1f,
-                versionIndex: 4,
-                isAscii: false,
-                combineMeshes: false,
-                writeExportReport: false);
+            using (var terrainConverted = ModelConverter.CreateForTerrainMeshData(meshData, terrainNodeName))
+            {
+                ModelExporter.ExportFbx(
+                    fbxPath,
+                    terrainConverted,
+                    skins: false,
+                    animation: false,
+                    blendShape: false,
+                    castToBone: false,
+                    boneSize: 10f,
+                    scaleFactor: 1f,
+                    versionIndex: 4,
+                    isAscii: false,
+                    combineMeshes: false,
+                    writeExportReport: false);
+            }
             WriteModelImporterMetaFile(EnsureConfinedPath(state.RootDirWithSep, fbxPath + ".meta"), asset.MeshGuid, terrainNodeName);
 
             // 2. Write baked splatmap PNG + meta (if present).
@@ -2236,6 +2364,7 @@ public sealed partial class UnityProjectExporterService
                 File.WriteAllBytes(pngPath, meshData.BakedAlbedoBytes);
                 WriteTextureMetaFile(EnsureConfinedPath(state.RootDirWithSep, pngPath + ".meta"), asset.TextureGuid, isNormalMap: false);
                 asset.HasBakedTexture = true;
+                SkiaSharp.SKGraphics.PurgeAllCaches();
             }
 
             // 3. Write Terrain Material .mat + meta.
@@ -2251,8 +2380,8 @@ public sealed partial class UnityProjectExporterService
 
     private static void WriteTerrainMaterialFile(string matPath, string matName, string? textureGuid)
     {
-        using var fs = new FileStream(matPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192);
-        using var sw = new StreamWriter(fs, Utf8NoBom, 8192) { NewLine = "\n" };
+        using var fs = new FileStream(matPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
 
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
@@ -2264,7 +2393,8 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_Name: ");
-        sw.WriteLine(FormatYamlScalarString(matName));
+        WriteYamlScalarString(sw, matName);
+        sw.WriteLine();
         sw.WriteLine("  # OriginalShader: Nature/Terrain/Standard");
         sw.WriteLine("  m_Shader: {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}");
         sw.WriteLine("  m_ValidKeywords: []");
@@ -2280,7 +2410,16 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("    m_TexEnvs:");
         sw.WriteLine("    - _MainTex:");
         sw.Write("        m_Texture: ");
-        sw.WriteLine(textureGuid != null ? $"{{fileID: 2800000, guid: {textureGuid}, type: 3}}" : "{fileID: 0}");
+        if (textureGuid != null)
+        {
+            sw.Write("{fileID: 2800000, guid: ");
+            sw.Write(textureGuid);
+            sw.WriteLine(", type: 3}");
+        }
+        else
+        {
+            sw.WriteLine("{fileID: 0}");
+        }
         sw.WriteLine("        m_Scale: {x: 1, y: 1}");
         sw.WriteLine("        m_Offset: {x: 0, y: 0}");
         sw.WriteLine("    m_Ints: []");
@@ -2314,37 +2453,57 @@ public sealed partial class UnityProjectExporterService
             cancellationToken.ThrowIfCancellationRequested();
             var target = state.ColliderAuxiliaryTargets[i];
 
+            Mesh? colliderMeshToRelease = null;
+            bool colliderMeshWasProcessed = true;
+
             Mesh? ResolveColliderMesh(PPtr<Mesh> meshPtr)
             {
+                Mesh? resolved = null;
                 if (target.ResolvedMesh != null)
                 {
-                    return target.ResolvedMesh;
+                    resolved = target.ResolvedMesh;
                 }
-
-                if (!meshPtr.IsNull && meshPtr.TryGet(out var directMesh) && directMesh != null)
+                else if (!meshPtr.IsNull && meshPtr.TryGet(out var directMesh) && directMesh != null)
                 {
-                    return directMesh;
+                    resolved = directMesh;
                 }
-
-                if (!meshPtr.IsNull)
+                else if (!meshPtr.IsNull)
                 {
                     foreach (var sf in SnapshotAssetsFiles(target.ColliderObject.assetsFile?.assetsManager))
                     {
                         if (sf.TryGetObject(meshPtr.m_PathID, out var found) && found is Mesh foundMesh)
                         {
-                            return foundMesh;
+                            resolved = foundMesh;
+                            break;
                         }
                     }
                 }
 
-                return null;
+                if (resolved != null)
+                {
+                    colliderMeshToRelease = resolved;
+                    colliderMeshWasProcessed = resolved.IsDataProcessed;
+                }
+
+                return resolved;
             }
 
-            var geometry = ColliderMeshConverter.TryBuildColliderMesh(
-                target.ColliderObject,
-                target.OwnerGameObjectName,
-                fieldProvider: obj => ReadColliderFields(obj, state),
-                meshResolver: ResolveColliderMesh);
+            ColliderMeshGeometry? geometry;
+            try
+            {
+                geometry = ColliderMeshConverter.TryBuildColliderMesh(
+                    target.ColliderObject,
+                    target.OwnerGameObjectName,
+                    fieldProvider: obj => ReadColliderFields(obj, state),
+                    meshResolver: ResolveColliderMesh);
+            }
+            finally
+            {
+                if (colliderMeshToRelease != null && !colliderMeshWasProcessed)
+                {
+                    colliderMeshToRelease.ReleaseProcessedData();
+                }
+            }
 
             if (geometry == null || geometry.VertexCount == 0 || geometry.TriangleCount == 0)
             {
@@ -2389,8 +2548,8 @@ public sealed partial class UnityProjectExporterService
     private static void WriteMaterialFileStreaming(string matPath, ExportedMaterialAsset asset)
     {
         var mat = asset.Material;
-        using var fs = new FileStream(matPath, FileMode.Create, FileAccess.Write, FileShare.None, StreamWriterBufferSize);
-        using var sw = new StreamWriter(fs, Utf8NoBom, StreamWriterBufferSize) { NewLine = "\n" };
+        using var fs = new FileStream(matPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
 
         int shaderFileId = 46; // Unity built-in Standard fallback
         if (!string.IsNullOrEmpty(asset.OriginalShaderName)
@@ -2409,21 +2568,24 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_Name: ");
-        sw.WriteLine(FormatYamlScalarString(string.IsNullOrEmpty(mat.m_Name) ? asset.SafeName : mat.m_Name));
+        WriteYamlScalarString(sw, string.IsNullOrEmpty(mat.m_Name) ? asset.SafeName : mat.m_Name);
+        sw.WriteLine();
         if (!string.IsNullOrEmpty(asset.OriginalShaderName))
         {
             sw.Write("  # OriginalShader: ");
-            sw.WriteLine(SanitizeYamlComment(asset.OriginalShaderName));
+            WriteSanitizedYamlComment(sw, asset.OriginalShaderName);
+            sw.WriteLine();
         }
         sw.Write("  m_Shader: {fileID: ");
-        sw.Write(shaderFileId.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, shaderFileId);
         sw.WriteLine(", guid: 0000000000000000f000000000000000, type: 0}");
 
         WriteYamlStringArray(sw, "  m_ValidKeywords", mat.m_ValidKeywords);
         WriteYamlStringArray(sw, "  m_InvalidKeywords", mat.m_InvalidKeywords);
 
         sw.Write("  m_LightmapFlags: ");
-        sw.WriteLine(mat.m_LightmapFlags.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, mat.m_LightmapFlags);
+        sw.WriteLine();
         sw.Write("  m_EnableInstancingVariants: ");
         sw.WriteLine(mat.m_EnableInstancingVariants ? "1" : "0");
         sw.Write("  m_DoubleSidedGI: ");
@@ -2457,7 +2619,8 @@ public sealed partial class UnityProjectExporterService
                 effectiveQueue = -1;
             }
         }
-        sw.WriteLine(effectiveQueue.ToString(CultureInfo.InvariantCulture));
+        WriteInvariant(sw, effectiveQueue);
+        sw.WriteLine();
 
         if (mat.stringTagMap == null || mat.stringTagMap.Length == 0)
         {
@@ -2469,9 +2632,10 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < mat.stringTagMap.Length; i++)
             {
                 sw.Write("    ");
-                sw.Write(FormatYamlKey(mat.stringTagMap[i].Key));
+                WriteYamlKey(sw, mat.stringTagMap[i].Key);
                 sw.Write(": ");
-                sw.WriteLine(FormatYamlScalarString(mat.stringTagMap[i].Value));
+                WriteYamlScalarString(sw, mat.stringTagMap[i].Value);
+                sw.WriteLine();
             }
         }
 
@@ -2547,7 +2711,7 @@ public sealed partial class UnityProjectExporterService
             {
                 var (propName, texAsset, scale, offset) = effectiveTexEnvs[i];
                 sw.Write("    - ");
-                sw.Write(FormatYamlKey(propName));
+                WriteYamlKey(sw, propName);
                 sw.WriteLine(":");
                 sw.Write("        m_Texture: ");
                 if (texAsset != null && texAsset.Exported)
@@ -2561,14 +2725,14 @@ public sealed partial class UnityProjectExporterService
                     sw.WriteLine("{fileID: 0}");
                 }
                 sw.Write("        m_Scale: {x: ");
-                sw.Write(FormatFloat(scale.X));
+                WriteFloat(sw, scale.X);
                 sw.Write(", y: ");
-                sw.Write(FormatFloat(scale.Y));
+                WriteFloat(sw, scale.Y);
                 sw.WriteLine("}");
                 sw.Write("        m_Offset: {x: ");
-                sw.Write(FormatFloat(offset.X));
+                WriteFloat(sw, offset.X);
                 sw.Write(", y: ");
-                sw.Write(FormatFloat(offset.Y));
+                WriteFloat(sw, offset.Y);
                 sw.WriteLine("}");
             }
         }
@@ -2584,9 +2748,10 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < ints.Length; i++)
             {
                 sw.Write("    - ");
-                sw.Write(FormatYamlKey(ints[i].Key));
+                WriteYamlKey(sw, ints[i].Key);
                 sw.Write(": ");
-                sw.WriteLine(ints[i].Value.ToString(CultureInfo.InvariantCulture));
+                WriteInvariant(sw, ints[i].Value);
+                sw.WriteLine();
             }
         }
 
@@ -2601,59 +2766,58 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < floats.Length; i++)
             {
                 sw.Write("    - ");
-                sw.Write(FormatYamlKey(floats[i].Key));
+                WriteYamlKey(sw, floats[i].Key);
                 sw.Write(": ");
-                sw.WriteLine(FormatFloat(floats[i].Value));
+                WriteFloat(sw, floats[i].Value);
+                sw.WriteLine();
             }
         }
 
         var colors = mat.m_SavedProperties?.m_Colors;
-        var effectiveColors = new List<KeyValuePair<string, Color>>(colors?.Length ?? 0);
-        bool hasMainColor = false;
-        Color? baseColorFallback = null;
-        if (colors != null)
-        {
-            for (int i = 0; i < colors.Length; i++)
-            {
-                effectiveColors.Add(colors[i]);
-                if (string.Equals(colors[i].Key, "_Color", StringComparison.Ordinal))
-                {
-                    hasMainColor = true;
-                }
-                else if (string.Equals(colors[i].Key, "_BaseColor", StringComparison.Ordinal))
-                {
-                    baseColorFallback = colors[i].Value;
-                }
-            }
-        }
-        if (!hasMainColor && baseColorFallback.HasValue)
-        {
-            effectiveColors.Add(new KeyValuePair<string, Color>("_Color", baseColorFallback.Value));
-        }
-
-        if (effectiveColors.Count == 0)
+        if (colors == null || colors.Length == 0)
         {
             sw.WriteLine("    m_Colors: []");
         }
         else
         {
+            bool hasMainColor = false;
+            Color? baseColorFallback = null;
             sw.WriteLine("    m_Colors:");
-            for (int i = 0; i < effectiveColors.Count; i++)
+            for (int i = 0; i < colors.Length; i++)
             {
-                var c = effectiveColors[i].Value;
-                sw.Write("    - ");
-                sw.Write(FormatYamlKey(effectiveColors[i].Key));
-                sw.Write(": {r: ");
-                sw.Write(FormatFloat(c.R));
-                sw.Write(", g: ");
-                sw.Write(FormatFloat(c.G));
-                sw.Write(", b: ");
-                sw.Write(FormatFloat(c.B));
-                sw.Write(", a: ");
-                sw.Write(FormatFloat(c.A));
-                sw.WriteLine("}");
+                var kv = colors[i];
+                if (string.Equals(kv.Key, "_Color", StringComparison.Ordinal))
+                {
+                    hasMainColor = true;
+                }
+                else if (string.Equals(kv.Key, "_BaseColor", StringComparison.Ordinal))
+                {
+                    baseColorFallback = kv.Value;
+                }
+
+                WriteMaterialColorProperty(sw, kv.Key, kv.Value);
+            }
+
+            if (!hasMainColor && baseColorFallback.HasValue)
+            {
+                WriteMaterialColorProperty(sw, "_Color", baseColorFallback.Value);
             }
         }
+    }
+
+    private static void WriteMaterialColorProperty(StreamWriter sw, string key, Color c)
+    {
+        sw.Write("    - ");
+        WriteYamlKey(sw, key);
+        sw.Write(": {r: ");
+        WriteFloat(sw, c.R);
+        sw.Write(", g: ");
+        WriteFloat(sw, c.G);
+        sw.Write(", b: ");
+        WriteFloat(sw, c.B);
+        sw.Write(", a: ");
+        WriteFloat(sw, c.A);
+        sw.WriteLine("}");
     }
 
     private static void WriteMaterialMetaFile(string metaPath, string guid)
@@ -2694,8 +2858,8 @@ public sealed partial class UnityProjectExporterService
             Colliders = state.ColliderCount,
             Terrains = state.TerrainCount,
             MonoBehaviours = state.MonoBehaviourCount,
-            UniqueMeshes = state.MeshesToExport.Count(static m => m.Exported) + state.TerrainAssets.Count(static t => t.MeshData != null),
-            UniqueMaterials = state.MaterialsToExport.Count + (state.Options.ExportMaterials ? state.TerrainAssets.Count(static t => t.MeshData != null) : 0),
+            UniqueMeshes = state.MeshesToExport.Count(static m => m.Exported) + state.TerrainAssets.Count(static t => t.HasExportedMesh),
+            UniqueMaterials = state.MaterialsToExport.Count + (state.Options.ExportMaterials ? state.TerrainAssets.Count(static t => t.HasExportedMesh) : 0),
             UniqueTextures = state.TexturesToExport.Count(static t => t.Exported) + state.TerrainAssets.Count(static t => t.HasBakedTexture),
             ColliderMeshesExported = state.ColliderMeshesExported,
             LodGroupsFiltered = state.LodGroupsFiltered,

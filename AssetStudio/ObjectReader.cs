@@ -16,10 +16,25 @@ namespace AssetStudio
         public SerializedType? serializedType;
         public BuildTarget platform;
         public SerializedFileFormatVersion m_Version;
+        private readonly int[]? mappedVersion;
 
-        public int[] version => assetsFile.version;
+        public int[] version => mappedVersion ?? assetsFile.version;
         public BuildType? buildType => assetsFile.buildType;
+        public EngineVariant EngineVariant => assetsFile.EngineVariant;
         public bool IsTuanjie => assetsFile.IsTuanjie;
+        public bool IsUnity7 => version is [>= 7000, ..];
+        public bool HasSharedTypeTrees => m_Version == SerializedFileFormatVersion.SharedTypeTrees;
+        public long RemainingBytes => Position < byteStart ? 0L : Math.Max(0L, (long)byteSize - (Position - byteStart));
+
+        public bool TryGetTuanjieVersion(out TuanjieVersionInfo? info)
+        {
+            if (!assetsFile.IsTuanjie)
+            {
+                info = null;
+                return false;
+            }
+            return TuanjieDetector.TryParseTuanjieVersion(assetsFile.unityVersion, out info);
+        }
 
         public ObjectReader(EndianBinaryReader reader, SerializedFile assetsFile, ObjectInfo objectInfo) : base(reader.BaseStream, reader.Endian)
         {
@@ -31,6 +46,10 @@ namespace AssetStudio
             serializedType = objectInfo.serializedType;
             platform = assetsFile.m_TargetPlatform;
             m_Version = assetsFile.header.m_Version;
+            if (assetsFile.IsTuanjie && assetsFile.version is [1, ..])
+            {
+                mappedVersion = TuanjieDetector.MapToUnityBaseVersion(assetsFile.unityVersion, assetsFile.version);
+            }
         }
 
         public void Reset()
@@ -44,7 +63,11 @@ namespace AssetStudio
 
         public override byte[] ReadBytes(int count)
         {
-            long remaining = byteSize - (Position - byteStart);
+            if (Position < byteStart)
+            {
+                throw new EndOfStreamException($"Object {m_PathID} read position {Position} precedes object byteStart {byteStart}.");
+            }
+            long remaining = (long)byteSize - (Position - byteStart);
             if (count < 0 || count > remaining)
             {
                 throw new EndOfStreamException($"Trying to allocate {count} bytes, but only {remaining} bytes remain in the object.");

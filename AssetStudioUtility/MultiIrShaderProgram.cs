@@ -1169,7 +1169,8 @@ namespace AssetStudio
                 return [];
             }
 
-            if (!TryReadBlobTable(shader, platformIndex, out var table))
+            var effectiveVersion = ShaderConverter.ResolveEffectiveShaderVersion(shader);
+            if (!TryReadBlobTable(shader, platformIndex, effectiveVersion, out var table))
             {
                 return [];
             }
@@ -1219,7 +1220,7 @@ namespace AssetStudio
                         foreach (var candidate in vsCandidates)
                         {
                             var stages = ExtractStagesFromBlob(
-                                table, shader.version, candidate, names, targetPlatform,
+                                table, effectiveVersion, candidate, names, targetPlatform,
                                 ShaderStageKind.Vertex, decodeVulkanBindings);
                             if (stages.Count == 0)
                             {
@@ -1248,14 +1249,14 @@ namespace AssetStudio
                     {
                         var stages = new List<ExtractedShaderStageIr>(2);
                         stages.AddRange(ExtractStagesFromBlob(
-                            table, shader.version, vs, names, targetPlatform,
+                            table, effectiveVersion, vs, names, targetPlatform,
                             ShaderStageKind.Vertex, decodeVulkanBindings));
 
                         var matchedFs = MatchStageCandidate(fsCandidates, fsKeywordUniverse, vs.Keywords, vs.HardwareTier);
                         if (matchedFs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
-                                table, shader.version, matchedFs, names, targetPlatform,
+                                table, effectiveVersion, matchedFs, names, targetPlatform,
                                 ShaderStageKind.Fragment, decodeVulkanBindings));
                         }
 
@@ -1263,7 +1264,7 @@ namespace AssetStudio
                         if (matchedGs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
-                                table, shader.version, matchedGs, names, targetPlatform,
+                                table, effectiveVersion, matchedGs, names, targetPlatform,
                                 ShaderStageKind.Geometry, decodeVulkanBindings));
                         }
 
@@ -1271,7 +1272,7 @@ namespace AssetStudio
                         if (matchedHs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
-                                table, shader.version, matchedHs, names, targetPlatform,
+                                table, effectiveVersion, matchedHs, names, targetPlatform,
                                 ShaderStageKind.Hull, decodeVulkanBindings));
                         }
 
@@ -1279,7 +1280,7 @@ namespace AssetStudio
                         if (matchedDs != null)
                         {
                             stages.AddRange(ExtractStagesFromBlob(
-                                table, shader.version, matchedDs, names, targetPlatform,
+                                table, effectiveVersion, matchedDs, names, targetPlatform,
                                 ShaderStageKind.Domain, decodeVulkanBindings));
                         }
 
@@ -1363,35 +1364,40 @@ namespace AssetStudio
                 return passNames.TryGetValue(idx, out var name) ? name : $"kw_{idx}";
             }
 
-            bool hasPlayer = program.m_PlayerSubPrograms.Any(static tier => tier.Length > 0);
+            bool hasPlayer = program.m_PlayerSubPrograms != null
+                && program.m_PlayerSubPrograms.Any(static tier => tier is { Length: > 0 });
             if (hasPlayer)
             {
-                for (int tier = 0; tier < program.m_PlayerSubPrograms.Length; tier++)
+                for (int tier = 0; tier < program.m_PlayerSubPrograms!.Length; tier++)
                 {
                     var subs = program.m_PlayerSubPrograms[tier];
-                    var paramTier = tier < program.m_ParameterBlobIndices.Length
+                    if (subs == null)
+                    {
+                        continue;
+                    }
+                    var paramTier = program.m_ParameterBlobIndices != null && tier < program.m_ParameterBlobIndices.Length
                         ? program.m_ParameterBlobIndices[tier]
                         : Array.Empty<uint>();
                     for (int i = 0; i < subs.Length; i++)
                     {
                         var sub = subs[i];
-                        if (!ShaderConverter.CheckGpuProgramUsable(platform, sub.m_GpuProgramType))
+                        if (sub == null || !ShaderConverter.CheckGpuProgramUsable(platform, sub.m_GpuProgramType))
                         {
                             continue;
                         }
                         var keywords = sub.m_KeywordIndices.Select(ResolveKw).ToArray();
-                        uint? paramIdx = i < paramTier.Length ? paramTier[i] : null;
+                        uint? paramIdx = paramTier != null && i < paramTier.Length ? paramTier[i] : null;
                         list.Add(new StageCandidate(
                             sub.m_BlobIndex, paramIdx, sub.m_GpuProgramType, tier, keywords,
                             program.m_CommonParameters, null));
                     }
                 }
             }
-            else
+            else if (program.m_SubPrograms != null)
             {
                 foreach (var sub in program.m_SubPrograms)
                 {
-                    if (!ShaderConverter.CheckGpuProgramUsable(platform, sub.m_GpuProgramType))
+                    if (sub == null || !ShaderConverter.CheckGpuProgramUsable(platform, sub.m_GpuProgramType))
                     {
                         continue;
                     }
@@ -1553,8 +1559,13 @@ namespace AssetStudio
 
             var buffers = new List<ShaderPreviewBuffer>();
             var cbBindings = Params(sub?.m_ConstantBufferBindings, p => p.m_ConstantBufferBindings)
-                .Select(b => new SerializedShaderPreview.EmbeddedResourceBinding(NameOf(b.m_NameIndex), b.m_Index))
-                .Concat(embedded.Buffers.Where(b => MatchesStage(b.StageMask)))
+                .Select(b =>
+                {
+                    SerializedShaderPreview.DecodeSlot(b.m_Index, decodeVulkanBindings, out int slot, out int descSet, out byte mask);
+                    return new SerializedShaderPreview.EmbeddedResourceBinding(NameOf(b.m_NameIndex), slot, descSet, mask);
+                })
+                .Concat(embedded.Buffers)
+                .Where(b => MatchesStage(b.StageMask))
                 .Distinct();
 
             foreach (var bind in cbBindings)
@@ -1586,25 +1597,49 @@ namespace AssetStudio
 
             var textures = Params(sub?.m_TextureParams, p => p.m_TextureParams)
                 .Where(t => Enum.IsDefined((ShaderPreviewTextureDimension)t.m_Dim))
-                .Select(t => new ShaderPreviewTextureBinding(
-                    NameOf(t.m_NameIndex), t.m_Index, t.m_SamplerIndex, (ShaderPreviewTextureDimension)t.m_Dim)
+                .Select(t =>
                 {
-                    IsMultiSampled = t.m_MultiSampled
+                    SerializedShaderPreview.DecodeSlot(t.m_Index, decodeVulkanBindings, out int slot, out int descSet, out byte mask);
+                    int samplerSlot = t.m_SamplerIndex == -1
+                        ? -1
+                        : (decodeVulkanBindings ? (int)(unchecked((uint)t.m_SamplerIndex) & 0xFFFFu) : t.m_SamplerIndex);
+                    return new SerializedShaderPreview.EmbeddedTextureEntry(
+                        new ShaderPreviewTextureBinding(NameOf(t.m_NameIndex), slot, samplerSlot, (ShaderPreviewTextureDimension)t.m_Dim)
+                        {
+                            IsMultiSampled = t.m_MultiSampled,
+                            DescriptorSet = descSet
+                        },
+                        mask);
                 })
-                .Concat(embedded.Textures.Where(t => MatchesStage(t.StageMask)).Select(t => t.Binding))
+                .Concat(embedded.Textures)
+                .Where(t => MatchesStage(t.StageMask))
+                .Select(t => t.Binding)
                 .Distinct()
                 .ToArray();
 
             var structured = Params(sub?.m_BufferParams, p => p.m_BufferParams)
-                .Select(b => new ShaderPreviewStructuredBufferBinding(NameOf(b.m_NameIndex), b.m_Index))
-                .Concat(embedded.StructuredBuffers.Where(b => MatchesStage(b.StageMask))
-                    .Select(b => new ShaderPreviewStructuredBufferBinding(b.Name, b.Slot) { DescriptorSet = b.DescriptorSet }))
+                .Select(b =>
+                {
+                    SerializedShaderPreview.DecodeSlot(b.m_Index, decodeVulkanBindings, out int slot, out int descSet, out byte mask);
+                    return new SerializedShaderPreview.EmbeddedResourceBinding(NameOf(b.m_NameIndex), slot, descSet, mask);
+                })
+                .Concat(embedded.StructuredBuffers)
+                .Where(b => MatchesStage(b.StageMask))
+                .Select(b => new ShaderPreviewStructuredBufferBinding(b.Name, b.Slot) { DescriptorSet = b.DescriptorSet })
                 .Distinct()
                 .ToArray();
 
             var uavs = Params(sub?.m_UAVParams, p => p.m_UAVParams)
-                .Select(u => new ShaderPreviewUavBinding(NameOf(u.m_NameIndex), u.m_Index, u.m_OriginalIndex))
-                .Concat(embedded.Uavs.Where(u => MatchesStage(u.StageMask)).Select(u => u.Binding))
+                .Select(u =>
+                {
+                    SerializedShaderPreview.DecodeSlot(u.m_Index, decodeVulkanBindings, out int slot, out int descSet, out byte mask);
+                    return new SerializedShaderPreview.EmbeddedUavEntry(
+                        new ShaderPreviewUavBinding(NameOf(u.m_NameIndex), slot, u.m_OriginalIndex) { DescriptorSet = descSet },
+                        mask);
+                })
+                .Concat(embedded.Uavs)
+                .Where(u => MatchesStage(u.StageMask))
+                .Select(u => u.Binding)
                 .Distinct()
                 .ToArray();
 
@@ -1731,7 +1766,7 @@ namespace AssetStudio
             _ => fallback
         };
 
-        private static bool TryReadBlobTable(Shader shader, int platformIndex, out BlobTable table)
+        private static bool TryReadBlobTable(Shader shader, int platformIndex, int[] effectiveVersion, out BlobTable table)
         {
             table = default!;
             if (shader.compressedBlob is not { } compressed ||
@@ -1746,7 +1781,7 @@ namespace AssetStudio
             var offsets = shader.offsets[platformIndex];
             var lengths = shader.compressedLengths[platformIndex];
             var sizes = shader.decompressedLengths[platformIndex];
-            int entrySize = ShaderSubProgramEntry.SerializedSize(shader.version);
+            int entrySize = ShaderSubProgramEntry.SerializedSize(effectiveVersion);
             if (offsets.Length == 0 || lengths.Length != offsets.Length || sizes.Length != offsets.Length)
             {
                 return false;
