@@ -4,6 +4,8 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using AssetStudio.Diagnostics;
+using AssetStudio.UseCases;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -110,6 +112,85 @@ public static class UnexpectedErrorReport
 
         var withoutPaths = ReplaceAbsolutePathsWithLastSegment(text);
         return ReplacePersonalNames(withoutPaths, personalNames);
+    }
+
+    public static SanitizedDiagnosticReport BuildDiagnosticReport(
+        UnexpectedErrorEnvironment environment,
+        IReadOnlyList<UnexpectedErrorEntry> entries,
+        int omittedCount,
+        bool removePersonalPaths,
+        IReadOnlyList<string>? personalNames,
+        string? logPath = null)
+    {
+        ArgumentNullException.ThrowIfNull(environment);
+        ArgumentNullException.ThrowIfNull(entries);
+
+        var mappedEntries = new List<SanitizedDiagnosticErrorEntry>(entries.Count);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (entry is null)
+            {
+                continue;
+            }
+
+            var utcTime = entry.OccurredAt.Kind == DateTimeKind.Local
+                ? entry.OccurredAt.ToUniversalTime()
+                : DateTime.SpecifyKind(entry.OccurredAt, DateTimeKind.Utc);
+            string firstLine = ExtractFirstLine(entry.Details);
+            mappedEntries.Add(new SanitizedDiagnosticErrorEntry(
+                TimestampUtc: new DateTimeOffset(utcTime),
+                Source: entry.Source,
+                Severity: "Error",
+                Message: firstLine,
+                Details: entry.Details));
+        }
+
+        var sanitization = removePersonalPaths
+            ? new DiagnosticSanitizationOptions
+            {
+                RedactAbsolutePaths = true,
+                RedactPersonalNames = true,
+                RedactMachineName = true,
+                RedactSecrets = true,
+                PersonalNames = personalNames ?? CurrentPersonalNames(),
+                MachineName = Environment.MachineName
+            }
+            : DiagnosticSanitizationOptions.CreateWithLocalPaths(redactSecrets: true);
+
+        var input = new DiagnosticReportInput
+        {
+            AppVersion = environment.AppVersion,
+            OperatingSystem = environment.OperatingSystem,
+            Architecture = environment.Architecture,
+            Runtime = environment.Runtime,
+            SourceLogFile = logPath,
+            OmittedErrorCount = Math.Max(0, omittedCount),
+            ErrorEntries = mappedEntries
+        };
+
+        return DiagnosticReportUseCases.BuildReport(input, sanitization);
+    }
+
+    private static string ExtractFirstLine(string? details)
+    {
+        if (string.IsNullOrWhiteSpace(details))
+        {
+            return "Unexpected error";
+        }
+
+        using var reader = new StringReader(details);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length > 0)
+            {
+                return trimmed;
+            }
+        }
+
+        return "Unexpected error";
     }
 
     private static void AddPersonalName(List<string> names, string? name)

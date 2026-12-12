@@ -36,6 +36,7 @@ namespace AssetStudio
             ?? _syncRoot!;
 
         public int Size { get => (int)size; }
+        public long LongSize => size;
 
         public ResourceReader(string path, SerializedFile assetsFile, long offset, long size)
         {
@@ -437,7 +438,8 @@ namespace AssetStudio
         {
             try
             {
-                return offset >= 0 && size >= 0 && binaryReader.BaseStream.Length >= offset + size;
+                long length = binaryReader.BaseStream.Length;
+                return offset >= 0 && size >= 0 && offset <= length && size <= length - offset;
             }
             catch (ObjectDisposedException)
             {
@@ -446,6 +448,67 @@ namespace AssetStudio
             catch (IOException)
             {
                 return false;
+            }
+        }
+
+        public bool TryValidateAvailableRange(long requestedBytes = -1)
+        {
+            if (offset < 0 || size < 0 || size > int.MaxValue)
+            {
+                return false;
+            }
+
+            long required = requestedBytes >= 0 ? requestedBytes : size;
+            if (required < 0 || required > size)
+            {
+                return false;
+            }
+
+            if (rawData != null)
+            {
+                return required <= rawData.Length;
+            }
+
+            if (required == 0)
+            {
+                return true;
+            }
+
+            BinaryReader binaryReader;
+            bool shouldDispose;
+            try
+            {
+                binaryReader = GetReader(out shouldDispose);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException or ObjectDisposedException or InvalidDataException)
+            {
+                return false;
+            }
+
+            try
+            {
+                if (shouldDispose)
+                {
+                    var stream = binaryReader.BaseStream;
+                    return !stream.CanSeek || (offset <= stream.Length && required <= stream.Length - offset);
+                }
+
+                lock (SyncRoot)
+                {
+                    var stream = binaryReader.BaseStream;
+                    return !stream.CanSeek || (offset <= stream.Length && required <= stream.Length - offset);
+                }
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or IOException or NotSupportedException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (shouldDispose)
+                {
+                    binaryReader.Dispose();
+                }
             }
         }
 
@@ -599,19 +662,97 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid resource range (offset {offset}, size {size}) for {path}.");
             }
 
-            var buffer = PooledByteBuffer.Rent((int)size, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
+            int toRead = (int)size;
+            if (toRead == 0)
+            {
+                return PooledByteBuffer.Rent(0, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
+            }
+
+            if (rawData != null)
+            {
+                if (toRead > rawData.Length)
+                {
+                    throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} (length {rawData.Length}).");
+                }
+
+                var rawBuffer = PooledByteBuffer.Rent(toRead, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
+                try
+                {
+                    rawData.AsSpan(0, toRead).CopyTo(rawBuffer.Span);
+                    return rawBuffer;
+                }
+                catch
+                {
+                    rawBuffer.Dispose();
+                    throw;
+                }
+            }
+
+            var binaryReader = GetReader(out var shouldDispose);
             try
             {
-                if (size > 0)
+                if (shouldDispose)
                 {
-                    ReadData(buffer.Span);
+                    ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
+                    var buffer = PooledByteBuffer.Rent(toRead, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
+                    try
+                    {
+                        binaryReader.BaseStream.Position = offset;
+                        int read = ReadExact(binaryReader.BaseStream, buffer.Span);
+                        if (read != toRead)
+                        {
+                            throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} at offset {offset}. Read {read} bytes.");
+                        }
+
+                        if (EnableXorInversionHeuristic && ShouldApplyXorInversionHeuristic(buffer.Span))
+                        {
+                            ApplyXorInversionInPlace(buffer.Span);
+                        }
+
+                        return buffer;
+                    }
+                    catch
+                    {
+                        buffer.Dispose();
+                        throw;
+                    }
                 }
-                return buffer;
+                else
+                {
+                    lock (SyncRoot)
+                    {
+                        ValidateStreamRange(binaryReader.BaseStream, offset, size, path);
+                        var buffer = PooledByteBuffer.Rent(toRead, memoryBudget, category, priority, clearOnReturn: false, cancellationToken);
+                        try
+                        {
+                            binaryReader.BaseStream.Position = offset;
+                            int read = ReadExact(binaryReader.BaseStream, buffer.Span);
+                            if (read != toRead)
+                            {
+                                throw new EndOfStreamException($"Unable to read {size} bytes from resource {path} at offset {offset}. Read {read} bytes.");
+                            }
+
+                            if (EnableXorInversionHeuristic && ShouldApplyXorInversionHeuristic(buffer.Span))
+                            {
+                                ApplyXorInversionInPlace(buffer.Span);
+                            }
+
+                            return buffer;
+                        }
+                        catch
+                        {
+                            buffer.Dispose();
+                            throw;
+                        }
+                    }
+                }
             }
-            catch
+            finally
             {
-                buffer.Dispose();
-                throw;
+                if (shouldDispose)
+                {
+                    binaryReader.Dispose();
+                }
             }
         }
 
@@ -810,6 +951,10 @@ namespace AssetStudio
 
                 if (rawData != null)
                 {
+                    if (segmentOffset > rawData.Length || count > rawData.Length - segmentOffset)
+                    {
+                        throw new EndOfStreamException($"Unable to read {count} bytes from resource {resourcePath} at segment offset {segmentOffset} (length {rawData.Length}).");
+                    }
                     Buffer.BlockCopy(rawData, (int)segmentOffset, buff, buffOffset, count);
                     return count;
                 }

@@ -239,12 +239,19 @@ public sealed class ExternalMiddlewareUseCases
         int skippedFiles = 0;
 
         var pendingDirs = new Stack<(string Dir, int Depth)>();
+        var visitedDirs = ExternalScanTraversal.CreateVisitedDirectorySet();
         pendingDirs.Push((fullRoot, 0));
 
         while (pendingDirs.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (currentDir, depth) = pendingDirs.Pop();
+
+            if (!ExternalScanTraversal.TryMarkDirectoryVisited(visitedDirs, currentDir))
+            {
+                diagnostics.Add(ExternalScanTraversal.CreateRevisitDiagnostic(currentDir));
+                continue;
+            }
 
             try
             {
@@ -278,24 +285,19 @@ public sealed class ExternalMiddlewareUseCases
                 continue;
             }
 
+            bool entryLimitReached = false;
             for (int i = 0; i < files.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string file = files[i];
 
-                try
+                // Unrelated files are never opened, so they are skipped cheaply and never count against the
+                // entry limit: large game folders must still reach their middleware containers.
+                string ext = ExternalDiscoveryInput.NormalizeExtension(file);
+                if (!options.ProbeUnknownExtensions && !registeredExtensions.Contains(ext))
                 {
-                    limits.EnsureWithinEntryLimit(scannedFiles + skippedFiles + 1, fullRoot);
-                }
-                catch (ExternalResourceLimitException ex)
-                {
-                    diagnostics.Add(new ExternalDiagnostic(
-                        "EXT_LIMIT_EXCEEDED",
-                        ExternalDiagnosticSeverity.Warning,
-                        ex.Message,
-                        fullRoot));
-                    pendingDirs.Clear();
-                    break;
+                    skippedFiles++;
+                    continue;
                 }
 
                 if (!SafePathValidator.TryValidateNoSymlinkEscape(fullRoot, file, out string? pathError))
@@ -309,11 +311,20 @@ public sealed class ExternalMiddlewareUseCases
                     continue;
                 }
 
-                string ext = ExternalDiscoveryInput.NormalizeExtension(file);
-                if (!options.ProbeUnknownExtensions && !registeredExtensions.Contains(ext))
+                try
                 {
-                    skippedFiles++;
-                    continue;
+                    limits.EnsureWithinEntryLimit(scannedFiles + 1L, fullRoot);
+                }
+                catch (ExternalResourceLimitException ex)
+                {
+                    diagnostics.Add(new ExternalDiagnostic(
+                        "EXT_LIMIT_EXCEEDED",
+                        ExternalDiagnosticSeverity.Warning,
+                        ex.Message,
+                        fullRoot));
+                    pendingDirs.Clear();
+                    entryLimitReached = true;
+                    break;
                 }
 
                 scannedFiles++;
@@ -398,7 +409,7 @@ public sealed class ExternalMiddlewareUseCases
                 }
             }
 
-            if (!options.Recursive)
+            if (!options.Recursive || entryLimitReached)
             {
                 continue;
             }

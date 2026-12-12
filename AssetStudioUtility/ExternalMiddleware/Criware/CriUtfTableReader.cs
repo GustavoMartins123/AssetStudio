@@ -42,22 +42,65 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
     public sealed class CriUtfRow
     {
-        private readonly Dictionary<string, object?> _values;
+        private readonly Dictionary<string, object?>? _values;
+        private readonly CriUtfRowSchema? _schema;
+        private readonly object?[] _perRowValues = Array.Empty<object?>();
+        private IReadOnlyDictionary<string, object?>? _materialized;
 
         public CriUtfRow(Dictionary<string, object?> values)
         {
             _values = values;
         }
 
-        public IReadOnlyDictionary<string, object?> Values => _values;
+        /// <summary>
+        /// Creates a row that stores only its per-row cells and shares constant/zero column values through
+        /// <paramref name="schema"/>, so a table with many rows and many non-per-row columns does not multiply
+        /// memory by rows x columns.
+        /// </summary>
+        internal CriUtfRow(CriUtfRowSchema schema, object?[] perRowValues)
+        {
+            _schema = schema;
+            _perRowValues = perRowValues;
+        }
 
-        public bool ContainsColumn(string columnName) => _values.ContainsKey(columnName);
+        public IReadOnlyDictionary<string, object?> Values => _values ?? (_materialized ??= Materialize());
 
-        public bool TryGetValue(string columnName, out object? value) => _values.TryGetValue(columnName, out value);
+        public bool ContainsColumn(string columnName) =>
+            _values != null ? _values.ContainsKey(columnName) : _schema!.Slots.ContainsKey(columnName);
+
+        public bool TryGetValue(string columnName, out object? value)
+        {
+            if (_values != null)
+            {
+                return _values.TryGetValue(columnName, out value);
+            }
+
+            if (_schema!.Slots.TryGetValue(columnName, out var slot))
+            {
+                value = slot.PerRowIndex >= 0 ? _perRowValues[slot.PerRowIndex] : slot.SharedValue;
+                return true;
+            }
+
+            value = null;
+            return false;
+        }
+
+        private IReadOnlyDictionary<string, object?> Materialize()
+        {
+            var schema = _schema!;
+            var dict = new Dictionary<string, object?>(schema.OrderedNames.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (string name in schema.OrderedNames)
+            {
+                var slot = schema.Slots[name];
+                dict[name] = slot.PerRowIndex >= 0 ? _perRowValues[slot.PerRowIndex] : slot.SharedValue;
+            }
+
+            return dict;
+        }
 
         public bool TryGetString(string columnName, out string value)
         {
-            if (_values.TryGetValue(columnName, out var raw) && raw is string s)
+            if (TryGetValue(columnName, out var raw) && raw is string s)
             {
                 value = s;
                 return true;
@@ -69,7 +112,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public bool TryGetBytes(string columnName, out byte[] value)
         {
-            if (_values.TryGetValue(columnName, out var raw) && raw is byte[] bytes)
+            if (TryGetValue(columnName, out var raw) && raw is byte[] bytes)
             {
                 value = bytes;
                 return true;
@@ -81,7 +124,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public bool TryGetUInt64(string columnName, out ulong value)
         {
-            if (_values.TryGetValue(columnName, out var raw) && raw != null)
+            if (TryGetValue(columnName, out var raw) && raw != null)
             {
                 switch (raw)
                 {
@@ -118,7 +161,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public bool TryGetInt64(string columnName, out long value)
         {
-            if (_values.TryGetValue(columnName, out var raw) && raw != null)
+            if (TryGetValue(columnName, out var raw) && raw != null)
             {
                 switch (raw)
                 {
@@ -203,7 +246,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public bool TryGetSingle(string columnName, out float value)
         {
-            if (_values.TryGetValue(columnName, out var raw) && raw is float f)
+            if (TryGetValue(columnName, out var raw) && raw is float f)
             {
                 value = f;
                 return true;
@@ -215,7 +258,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public bool TryGetDouble(string columnName, out double value)
         {
-            if (_values.TryGetValue(columnName, out var raw))
+            if (TryGetValue(columnName, out var raw))
             {
                 if (raw is double d)
                 {
@@ -233,6 +276,60 @@ namespace AssetStudio.ExternalMiddleware.Criware
             value = 0d;
             return false;
         }
+    }
+
+    /// <summary>
+    /// Column-name lookup shared by every row of one table: per-row columns map to an index in the row's
+    /// own cell array, constant/zero columns map to a single shared value. Duplicate names keep the last
+    /// column, matching dictionary assignment order.
+    /// </summary>
+    internal sealed class CriUtfRowSchema
+    {
+        public CriUtfRowSchema(IReadOnlyList<CriUtfColumn> columns, out int perRowCount)
+        {
+            Slots = new Dictionary<string, (int PerRowIndex, object? SharedValue)>(columns.Count, StringComparer.OrdinalIgnoreCase);
+            var orderedNames = new List<string>(columns.Count);
+            perRowCount = 0;
+            foreach (var col in columns)
+            {
+                (int PerRowIndex, object? SharedValue) slot;
+                if ((col.Storage & CriUtfColumnStorage.PerRow) != 0)
+                {
+                    slot = (perRowCount++, null);
+                }
+                else if ((col.Storage & CriUtfColumnStorage.Constant) != 0)
+                {
+                    slot = (-1, col.ConstantValue);
+                }
+                else
+                {
+                    if (Enum.IsDefined(col.Type))
+                    {
+                        slot = (-1, CriUtfTableReader.GetDefaultZeroValue(col.Type));
+                    }
+                    else
+                    {
+                        InvalidZeroColumnType ??= col.Type;
+                        slot = (-1, null);
+                    }
+                }
+
+                if (!Slots.ContainsKey(col.Name))
+                {
+                    orderedNames.Add(col.Name);
+                }
+
+                Slots[col.Name] = slot;
+            }
+
+            OrderedNames = orderedNames.ToArray();
+        }
+
+        public Dictionary<string, (int PerRowIndex, object? SharedValue)> Slots { get; }
+
+        public string[] OrderedNames { get; }
+
+        public CriUtfColumnType? InvalidZeroColumnType { get; }
     }
 
     public sealed class CriUtfTable
@@ -296,6 +393,10 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             effectiveLimits.EnsureWithinEntryLimit(columnCount, "CRIWARE @UTF columns");
             effectiveLimits.EnsureWithinEntryLimit(rowCount, "CRIWARE @UTF rows");
+            if (rowCount > int.MaxValue)
+            {
+                throw new InvalidDataException($"CRIWARE '@UTF' row count ({rowCount}) is not representable.");
+            }
 
             if (rowsOffset < 24 || rowsOffset > payload.Length)
             {
@@ -321,7 +422,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             ReadOnlySpan<byte> stringPool = payload.Slice((int)stringsOffset);
             ReadOnlySpan<byte> dataPool = payload.Slice((int)dataOffset);
-            string tableName = ReadNullTerminatedString(stringPool, tableNameOffset);
+            var cache = new CellCache(payload.Length);
+            string tableName = ReadNullTerminatedString(stringPool, tableNameOffset, cache);
 
             var columns = new List<CriUtfColumn>(columnCount);
             int schemaCursor = 24;
@@ -344,7 +446,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     EnsureRange(schemaCursor, 4, rowsOffset, "column name offset");
                     uint nameOffset = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(schemaCursor, 4));
                     schemaCursor += 4;
-                    colName = ReadNullTerminatedString(stringPool, nameOffset);
+                    colName = ReadNullTerminatedString(stringPool, nameOffset, cache);
                 }
 
                 if (string.IsNullOrEmpty(colName))
@@ -362,7 +464,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
                         colType,
                         stringPool,
                         dataPool,
-                        effectiveLimits);
+                        effectiveLimits,
+                        cache);
                 }
 
                 int colRowOffset = -1;
@@ -389,42 +492,42 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 });
             }
 
-            var rows = new List<CriUtfRow>((int)rowCount);
+            var rows = new List<CriUtfRow>(rowLength > 0 ? (int)rowCount : (int)Math.Min(rowCount, 4096u));
+            var schema = new CriUtfRowSchema(columns, out int perRowCount);
+            if (rowCount > 0 && schema.InvalidZeroColumnType is CriUtfColumnType invalidType)
+            {
+                throw new InvalidDataException($"Unsupported CRIWARE '@UTF' column type 0x{(byte)invalidType:X2}.");
+            }
+            var perRowColumns = new CriUtfColumn[perRowCount];
+            for (int c = 0, p = 0; c < columnCount; c++)
+            {
+                if ((columns[c].Storage & CriUtfColumnStorage.PerRow) != 0)
+                {
+                    perRowColumns[p++] = columns[c];
+                }
+            }
+
             for (int r = 0; r < rowCount; r++)
             {
                 int rowBase = rowsOffset + r * rowLength;
-                var rowValues = new Dictionary<string, object?>(columnCount, StringComparer.OrdinalIgnoreCase);
+                object?[] cells = perRowCount == 0 ? Array.Empty<object?>() : new object?[perRowCount];
 
-                for (int c = 0; c < columnCount; c++)
+                for (int p = 0; p < perRowCount; p++)
                 {
-                    var col = columns[c];
-                    object? value;
-
-                    if ((col.Storage & CriUtfColumnStorage.PerRow) != 0)
-                    {
-                        int cellCursor = rowBase + col.RowOffset;
-                        value = ReadTypedValue(
-                            payload,
-                            ref cellCursor,
-                            rowBase + rowLength,
-                            col.Type,
-                            stringPool,
-                            dataPool,
-                            effectiveLimits);
-                    }
-                    else if ((col.Storage & CriUtfColumnStorage.Constant) != 0)
-                    {
-                        value = col.ConstantValue;
-                    }
-                    else
-                    {
-                        value = GetDefaultZeroValue(col.Type);
-                    }
-
-                    rowValues[col.Name] = value;
+                    var col = perRowColumns[p];
+                    int cellCursor = rowBase + col.RowOffset;
+                    cells[p] = ReadTypedValue(
+                        payload,
+                        ref cellCursor,
+                        rowBase + rowLength,
+                        col.Type,
+                        stringPool,
+                        dataPool,
+                        effectiveLimits,
+                        cache);
                 }
 
-                rows.Add(new CriUtfRow(rowValues));
+                rows.Add(new CriUtfRow(schema, cells));
             }
 
             return new CriUtfTable
@@ -443,7 +546,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
             CriUtfColumnType type,
             ReadOnlySpan<byte> stringPool,
             ReadOnlySpan<byte> dataPool,
-            ExternalResourceLimits limits)
+            ExternalResourceLimits limits,
+            CellCache cache)
         {
             switch (type)
             {
@@ -507,7 +611,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     EnsureRange(cursor, 4, limitEnd, "string offset");
                     uint strOffset = BinaryPrimitives.ReadUInt32BigEndian(buffer.Slice(cursor, 4));
                     cursor += 4;
-                    return ReadNullTerminatedString(stringPool, strOffset);
+                    return ReadNullTerminatedString(stringPool, strOffset, cache);
 
                 case CriUtfColumnType.Data:
                     EnsureRange(cursor, 8, limitEnd, "data descriptor");
@@ -527,7 +631,15 @@ namespace AssetStudio.ExternalMiddleware.Criware
                             $"CRIWARE '@UTF' binary cell ({blobOffset}+{blobSize}) exceeds data pool length ({dataPool.Length}).");
                     }
 
-                    return dataPool.Slice((int)blobOffset, (int)blobSize).ToArray();
+                    // Rows that reference the same blob share one copy instead of duplicating it per row.
+                    ulong blobKey = ((ulong)blobOffset << 32) | blobSize;
+                    if (!cache.Blobs.TryGetValue(blobKey, out byte[]? blob))
+                    {
+                        blob = dataPool.Slice((int)blobOffset, (int)blobSize).ToArray();
+                        cache.Blobs[blobKey] = blob;
+                    }
+
+                    return blob;
 
                 default:
                     throw new InvalidDataException($"Unsupported CRIWARE '@UTF' column type 0x{(byte)type:X2}.");
@@ -543,7 +655,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
             _ => throw new InvalidDataException($"Unsupported CRIWARE '@UTF' column type 0x{(byte)type:X2}.")
         };
 
-        private static object GetDefaultZeroValue(CriUtfColumnType type) => type switch
+        internal static object GetDefaultZeroValue(CriUtfColumnType type) => type switch
         {
             CriUtfColumnType.Byte => (byte)0,
             CriUtfColumnType.SByte => (sbyte)0,
@@ -560,12 +672,17 @@ namespace AssetStudio.ExternalMiddleware.Criware
             _ => throw new InvalidDataException($"Unsupported CRIWARE '@UTF' column type 0x{(byte)type:X2}.")
         };
 
-        private static string ReadNullTerminatedString(ReadOnlySpan<byte> stringPool, uint offset)
+        private static string ReadNullTerminatedString(ReadOnlySpan<byte> stringPool, uint offset, CellCache cache)
         {
             if (offset >= (uint)stringPool.Length)
             {
                 throw new InvalidDataException(
                     $"CRIWARE '@UTF' string offset ({offset}) is outside string pool ({stringPool.Length}).");
+            }
+
+            if (cache.Strings.TryGetValue(offset, out string? cached))
+            {
+                return cached;
             }
 
             ReadOnlySpan<byte> slice = stringPool.Slice((int)offset);
@@ -575,7 +692,38 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 nullIndex = slice.Length;
             }
 
-            return nullIndex == 0 ? string.Empty : Encoding.UTF8.GetString(slice.Slice(0, nullIndex));
+            // Distinct offsets into one long unterminated run would otherwise decode overlapping suffixes
+            // quadratically; real string pools decode to roughly their own size, far below this budget.
+            cache.DecodedStringBytes += nullIndex;
+            if (cache.DecodedStringBytes > cache.DecodedStringBudget)
+            {
+                throw new InvalidDataException(
+                    $"CRIWARE '@UTF' string references decode to more than {cache.DecodedStringBudget} bytes from a {stringPool.Length}-byte string pool (overlapping unterminated strings).");
+            }
+
+            string value = nullIndex == 0 ? string.Empty : Encoding.UTF8.GetString(slice.Slice(0, nullIndex));
+            cache.Strings[offset] = value;
+            return value;
+        }
+
+        /// <summary>
+        /// Per-table cache of decoded string and blob cells, keyed by pool offset, so repeated references
+        /// share one instance and cannot amplify a small table into a huge allocation.
+        /// </summary>
+        private sealed class CellCache
+        {
+            public CellCache(int payloadLength)
+            {
+                DecodedStringBudget = Math.Max(1L << 20, 32L * payloadLength);
+            }
+
+            public Dictionary<uint, string> Strings { get; } = new();
+
+            public Dictionary<ulong, byte[]> Blobs { get; } = new();
+
+            public long DecodedStringBytes { get; set; }
+
+            public long DecodedStringBudget { get; }
         }
 
         private static void EnsureRange(int cursor, int count, int limitEnd, string fieldName)

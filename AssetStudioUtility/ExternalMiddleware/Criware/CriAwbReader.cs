@@ -129,6 +129,12 @@ namespace AssetStudio.ExternalMiddleware.Criware
             {
                 long start = AlignUp(offsets[i], alignment);
                 long end = offsets[i + 1];
+                if (end >= offsets[i] && end < start && end <= data.Length)
+                {
+                    // Empty slot whose unaligned start equals the next offset: alignment padding only.
+                    start = end;
+                }
+
                 if (end < start || end > data.Length)
                 {
                     throw new InvalidDataException(

@@ -98,7 +98,8 @@ namespace AssetStudio.CLI
                 }
                 else if (CliExternalMiddlewareCommands.TryPrintCommandHelp(command, stdout)
                     || CliPluginCommands.TryPrintCommandHelp(command, stdout)
-                    || CliTransactionalEditCommands.TryPrintCommandHelp(command, stdout))
+                    || CliTransactionalEditCommands.TryPrintCommandHelp(command, stdout)
+                    || CliDiagnosticReportCommands.TryPrintCommandHelp(command, stdout))
                 {
                     return ExitSuccess;
                 }
@@ -122,6 +123,11 @@ namespace AssetStudio.CLI
             if (CliTransactionalEditCommands.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int txEditExitCode))
             {
                 return txEditExitCode;
+            }
+
+            if (CliDiagnosticReportCommands.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int diagExitCode))
+            {
+                return diagExitCode;
             }
 
             if (string.Equals(command, "capture-keys", StringComparison.OrdinalIgnoreCase))
@@ -1389,6 +1395,7 @@ namespace AssetStudio.CLI
             CliExternalMiddlewareCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI plugins <list|inspect|verify|enable|disable|run> [options]");
             CliTransactionalEditCommands.WriteUsageSummary(writer);
+            CliDiagnosticReportCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
             writer.WriteLine($"  AssetStudio.CLI {ObjectExportUsage}");
             writer.WriteLine("  AssetStudio.CLI extract-bundle <input file> --output <directory>");

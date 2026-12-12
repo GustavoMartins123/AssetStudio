@@ -453,6 +453,7 @@ public partial class MainWindow : Window
         handlers.SaveCurrentAssetFilter = () => _ = SaveCurrentAssetListFilterQuery();
         handlers.OpenStructuredInspectorAsync = OpenStructuredInspectorCommandHandlerAsync;
         handlers.OpenStructuredEditWorkbenchAsync = OpenStructuredEditWorkbenchCommandHandlerAsync;
+        handlers.ExportSanitizedDiagnosticReportAsync = ExportSanitizedDiagnosticReportCommandHandlerAsync;
         InitializeScene3DAndLive2DPreviewHooks();
         InitializeScene3DPickingHooks();
         WireSceneHierarchyViewModelHandlers();

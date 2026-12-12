@@ -32,11 +32,11 @@ namespace AssetStudio
         {
             var length = reader.ReadInt32();
             var stream = reader.BaseStream;
-            if (length > 0 && length <= stream.Length - stream.Position)
+            if (length > 0 && (!stream.CanSeek || length <= stream.Length - stream.Position))
             {
                 if (reader is ObjectReader objReader)
                 {
-                    long remainingObj = objReader.byteSize - (objReader.Position - objReader.byteStart);
+                    long remainingObj = objReader.RemainingBytes;
                     if (length > remainingObj)
                     {
                         throw new EndOfStreamException($"Trying to read aligned string of {length} bytes, but only {remainingObj} bytes remain in the object.");
@@ -351,8 +351,8 @@ namespace AssetStudio
                     throw new OverflowException($"Invalid array length: {length}");
                 }
 
-                long remainingObj = (long)objReader.byteSize - (objReader.Position - objReader.byteStart);
-                if (remainingObj < 0 || byteCount > remainingObj)
+                long remainingObj = objReader.RemainingBytes;
+                if (objReader.byteStart < 0 || objReader.Position < objReader.byteStart || byteCount > remainingObj)
                 {
                     throw new EndOfStreamException($"Array length {length} ({byteCount} bytes) exceeds remaining object size {remainingObj}");
                 }

@@ -109,7 +109,7 @@ namespace AssetStudio
 
         public bool CanDecode()
         {
-            if (reader.Size <= 0 || m_Width <= 0 || m_Height <= 0 || !IsSupportedFormat(m_TextureFormat))
+            if (reader == null || reader.LongSize <= 0 || reader.LongSize > int.MaxValue || m_Width <= 0 || m_Height <= 0 || !IsSupportedFormat(m_TextureFormat))
             {
                 return false;
             }
@@ -171,7 +171,7 @@ namespace AssetStudio
         private bool DecodeTexture2DCore(Span<byte> bytes, byte[]? backingArray)
         {
             LastSwitchDiagnostic = null;
-            if (reader.Size <= 0 || m_Width <= 0 || m_Height <= 0)
+            if (reader == null || reader.LongSize <= 0 || reader.LongSize > int.MaxValue || m_Width <= 0 || m_Height <= 0)
             {
                 return false;
             }
@@ -215,7 +215,15 @@ namespace AssetStudio
                 Logger.Warning($"Texture data truncated for {m_TextureFormat} {m_Width}x{m_Height}: expected {minDataSize} bytes, got {reader.Size}. Padding with zeros.");
             }
             var flag = false;
-            var allocSize = truncated ? (int)minDataSize : reader.Size;
+            bool readMip0Only = !truncated && minDataSize > 0 && reader.LongSize > minDataSize && !ResourceReader.EnableXorInversionHeuristic;
+            int bytesToRead = readMip0Only ? (int)minDataSize : reader.Size;
+            int allocSize = truncated ? (int)minDataSize : bytesToRead;
+            if (!reader.TryValidateAvailableRange(bytesToRead))
+            {
+                Logger.Warning($"Texture data range unavailable for {m_TextureFormat} {m_Width}x{m_Height} ({bytesToRead} bytes).");
+                return false;
+            }
+
             byte[] buff;
             try
             {
@@ -234,7 +242,14 @@ namespace AssetStudio
             {
                 try
                 {
-                    reader.GetData(buff);
+                    if (readMip0Only)
+                    {
+                        reader.ReadSegment(0, buff, 0, bytesToRead);
+                    }
+                    else
+                    {
+                        reader.GetData(buff);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -248,7 +263,7 @@ namespace AssetStudio
                     || m_TextureFormat == TextureFormat.DXT3
                     || m_TextureFormat == TextureFormat.DXT5)
                 {
-                    SwapBytesForXbox(buff);
+                    SwapBytesForXbox(buff, bytesToRead);
                 }
 
                 ReadOnlySpan<byte> inputSpan = buff.AsSpan(0, allocSize);
@@ -287,6 +302,12 @@ namespace AssetStudio
                 {
                     Logger.Warning(precheck.Diagnostic);
                 }
+                return false;
+            }
+
+            if (!reader.TryValidateAvailableRange(reader.Size))
+            {
+                Logger.Warning($"Nintendo Switch texture data range unavailable ({reader.Size} bytes).");
                 return false;
             }
 
@@ -615,11 +636,11 @@ namespace AssetStudio
             }
         }
 
-        private void SwapBytesForXbox(byte[] image_data)
+        private void SwapBytesForXbox(byte[] image_data, int byteLength)
         {
             if (platform == BuildTarget.XBOX360)
             {
-                var byteCount = Math.Min(reader.Size, image_data.Length) & ~1;
+                var byteCount = Math.Min(byteLength, image_data.Length) & ~1;
                 var words = MemoryMarshal.Cast<byte, ushort>(image_data.AsSpan(0, byteCount));
                 for (var i = 0; i < words.Length; i++)
                 {

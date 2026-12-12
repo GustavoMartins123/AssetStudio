@@ -1624,7 +1624,7 @@ public static class ModPatchPackage
             if (locator[0] == 0x50 && locator[1] == 0x4B && locator[2] == 0x06 && locator[3] == 0x07)
             {
                 ulong zip64EocdOffsetU64 = BinaryPrimitives.ReadUInt64LittleEndian(locator.AsSpan(8, 8));
-                if (zip64EocdOffsetU64 > (ulong)(fileLength - 56))
+                if (fileLength < 56 || zip64EocdOffsetU64 > (ulong)(fileLength - 56))
                 {
                     error = "ZIP64 End of Central Directory offset is out of archive bounds.";
                     return false;
@@ -1654,7 +1654,7 @@ public static class ModPatchPackage
             }
         }
 
-        if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > fileLength)
+        if (cdOffset < 0 || cdSize < 0 || cdOffset > fileLength || cdSize > fileLength - cdOffset)
         {
             error = "ZIP Central Directory bounds exceed archive file size.";
             return false;
@@ -1794,7 +1794,7 @@ public static class ModPatchPackage
         dataStartOffset = 0;
         error = null;
 
-        if (header.LocalHeaderOffset < 0 || header.LocalHeaderOffset + 30 > rawStream.Length)
+        if (header.LocalHeaderOffset < 0 || header.LocalHeaderOffset > rawStream.Length - 30)
         {
             error = $"Local file header offset {header.LocalHeaderOffset} for '{header.EntryName}' is out of archive bounds.";
             return false;
@@ -1845,7 +1845,10 @@ public static class ModPatchPackage
         }
 
         long payloadStart = header.LocalHeaderOffset + 30L + localFnLen + localExtraLen;
-        if (header.CompressedSize < 0 || payloadStart < 0 || payloadStart + header.CompressedSize > rawStream.Length)
+        if (header.CompressedSize < 0
+            || payloadStart < 0
+            || payloadStart > rawStream.Length
+            || header.CompressedSize > rawStream.Length - payloadStart)
         {
             error = $"ZIP compressed payload slice for '{header.EntryName}' exceeds archive bounds.";
             return false;
@@ -2078,7 +2081,9 @@ public static class ModPatchPackage
             long compressedLength = rawHeader.CompressedSize;
             if (compressedLength > 0)
             {
-                state.TotalCompressedBytes += compressedLength;
+                state.TotalCompressedBytes = compressedLength > long.MaxValue - state.TotalCompressedBytes
+                    ? long.MaxValue
+                    : state.TotalCompressedBytes + compressedLength;
             }
 
             if (declaredLength < 0 || compressedLength < 0)
@@ -2101,8 +2106,11 @@ public static class ModPatchPackage
                 continue;
             }
 
-            // Defend against compressed-stream size anomalies
-            long maxPlausibleCompressedBytes = declaredLength + (declaredLength / 100) + 256;
+            // Defend against compressed-stream size anomalies (avoid signed overflow for ZIP64 sizes near long.MaxValue)
+            const long maxSafeDeclaredForPlausibleFormula = (long.MaxValue - 256) / 101 * 100;
+            long maxPlausibleCompressedBytes = declaredLength > maxSafeDeclaredForPlausibleFormula
+                ? long.MaxValue
+                : declaredLength + (declaredLength / 100) + 256;
             if (compressedLength > maxPlausibleCompressedBytes)
             {
                 state.Issues.Add(new ModPatchSafetyIssue(
@@ -2123,7 +2131,7 @@ public static class ModPatchPackage
                 continue;
             }
 
-            if (state.TotalUncompressedBytes + declaredLength > limits.MaxTotalUncompressedBytes)
+            if (declaredLength > limits.MaxTotalUncompressedBytes - state.TotalUncompressedBytes)
             {
                 state.TotalSizeLimitHit = true;
                 state.Issues.Add(new ModPatchSafetyIssue(
@@ -2792,7 +2800,8 @@ public static class ModPatchPackage
             }
 
             byte typeFlag = headerBlock[156];
-            long paddedSize = ((memberSize + TarBlockSize - 1) / TarBlockSize) * TarBlockSize;
+            long blockRemainder = memberSize % TarBlockSize;
+            long padBytes = blockRemainder == 0 ? 0 : TarBlockSize - blockRemainder;
 
             // GNU LongLink filename metadata block
             if (typeFlag == (byte)'L')
@@ -2809,10 +2818,15 @@ public static class ModPatchPackage
                 byte[] nameBuf = new byte[memberSize];
                 if (ReadFullBlock(tarStream, nameBuf) < memberSize)
                 {
+                    state.Issues.Add(new ModPatchSafetyIssue(
+                        ModPatchSafetyIssueKind.CorruptArchiveOrHeaderMismatch,
+                        ModPatchSafetySeverity.Error,
+                        containerPath,
+                        $"TAR archive '{containerPath}' ended with a truncated GNU LongLink filename block."));
                     return;
                 }
                 pendingLongName = Encoding.UTF8.GetString(nameBuf).TrimEnd('\0');
-                SkipBytes(tarStream, paddedSize - memberSize, buffer);
+                SkipBytes(tarStream, padBytes, buffer);
                 continue;
             }
 
@@ -2828,7 +2842,8 @@ public static class ModPatchPackage
                         $"TAR archive '{containerPath}' contains an excessively large PAX metadata block."));
                     return;
                 }
-                SkipBytes(tarStream, paddedSize, buffer);
+                SkipBytes(tarStream, memberSize, buffer);
+                SkipBytes(tarStream, padBytes, buffer);
                 continue;
             }
 
@@ -2856,7 +2871,8 @@ public static class ModPatchPackage
                     ModPatchSafetySeverity.Error,
                     scopedMemberPath,
                     $"TAR archive member '{scopedMemberPath}' is a symbolic or hard link, which is blocked."));
-                SkipBytes(tarStream, paddedSize, buffer);
+                SkipBytes(tarStream, memberSize, buffer);
+                SkipBytes(tarStream, padBytes, buffer);
                 continue;
             }
 
@@ -2964,7 +2980,6 @@ public static class ModPatchPackage
                 }
             }
 
-            long padBytes = paddedSize - memberSize;
             if (padBytes > 0)
             {
                 SkipBytes(tarStream, padBytes, buffer);

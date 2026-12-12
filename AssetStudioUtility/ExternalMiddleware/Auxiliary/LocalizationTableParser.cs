@@ -136,7 +136,11 @@ namespace AssetStudio.ExternalMiddleware.Auxiliary
                 }
             }
 
-            // Pass 2: decode all entries with strict bounds checks.
+            // Pass 2: decode all entries with strict bounds checks. Descriptors may legally point several
+            // entries at overlapping bytes, so the decoded total is bounded proportionally to the input to keep
+            // a small corrupt table from expanding into gigabytes of duplicated strings.
+            long decodedBudget = Math.Max(1L << 20, 32L * data.Length);
+            long decodedTotal = 0;
             for (int i = 0; i < (int)stringCount; i++)
             {
                 if (i == headerEntryIndex)
@@ -154,6 +158,13 @@ namespace AssetStudio.ExternalMiddleware.Auxiliary
                 if ((long)origOff + origLen > data.Length || (long)transOff + transLen > data.Length)
                 {
                     error = $"Gettext .mo entry #{i} extends past end of file.";
+                    return false;
+                }
+
+                decodedTotal += (long)origLen + transLen;
+                if (decodedTotal > decodedBudget)
+                {
+                    error = $"Gettext .mo entries reference more than {decodedBudget} bytes of string data in a {data.Length}-byte file (overlapping descriptors).";
                     return false;
                 }
 

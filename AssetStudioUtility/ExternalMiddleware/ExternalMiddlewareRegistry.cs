@@ -517,12 +517,19 @@ namespace AssetStudio.ExternalMiddleware
             int skippedFiles = 0;
 
             var pendingDirs = new Stack<(string Dir, int Depth)>();
+            var visitedDirs = ExternalScanTraversal.CreateVisitedDirectorySet();
             pendingDirs.Push((fullRoot, 0));
 
             while (pendingDirs.Count > 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var (currentDir, depth) = pendingDirs.Pop();
+
+                if (!ExternalScanTraversal.TryMarkDirectoryVisited(visitedDirs, currentDir))
+                {
+                    diagnostics.Add(ExternalScanTraversal.CreateRevisitDiagnostic(currentDir));
+                    continue;
+                }
 
                 try
                 {
@@ -553,23 +560,19 @@ namespace AssetStudio.ExternalMiddleware
                     continue;
                 }
 
+                bool entryLimitReached = false;
                 foreach (string file in files)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    try
+                    // Unrelated files (Unity bundles, executables, configs) are never opened, so they are
+                    // skipped cheaply and never count against the entry limit: large game folders with
+                    // hundreds of thousands of files must still reach their middleware containers.
+                    string ext = ExternalDiscoveryInput.NormalizeExtension(file);
+                    if (!options.ProbeUnknownExtensions && !registeredExtensions.Contains(ext))
                     {
-                        limits.EnsureWithinEntryLimit(scannedFiles + skippedFiles + 1, fullRoot);
-                    }
-                    catch (ExternalResourceLimitException ex)
-                    {
-                        diagnostics.Add(new ExternalDiagnostic(
-                            "EXT_LIMIT_EXCEEDED",
-                            ExternalDiagnosticSeverity.Warning,
-                            ex.Message,
-                            fullRoot));
-                        pendingDirs.Clear();
-                        break;
+                        skippedFiles++;
+                        continue;
                     }
 
                     if (!SafePathValidator.TryValidateNoSymlinkEscape(fullRoot, file, out string? pathError))
@@ -583,11 +586,20 @@ namespace AssetStudio.ExternalMiddleware
                         continue;
                     }
 
-                    string ext = ExternalDiscoveryInput.NormalizeExtension(file);
-                    if (!options.ProbeUnknownExtensions && !registeredExtensions.Contains(ext))
+                    try
                     {
-                        skippedFiles++;
-                        continue;
+                        limits.EnsureWithinEntryLimit(scannedFiles + 1L, fullRoot);
+                    }
+                    catch (ExternalResourceLimitException ex)
+                    {
+                        diagnostics.Add(new ExternalDiagnostic(
+                            "EXT_LIMIT_EXCEEDED",
+                            ExternalDiagnosticSeverity.Warning,
+                            ex.Message,
+                            fullRoot));
+                        pendingDirs.Clear();
+                        entryLimitReached = true;
+                        break;
                     }
 
                     scannedFiles++;
@@ -634,7 +646,7 @@ namespace AssetStudio.ExternalMiddleware
                     }
                 }
 
-                if (!options.Recursive)
+                if (!options.Recursive || entryLimitReached)
                 {
                     continue;
                 }
@@ -843,6 +855,70 @@ namespace AssetStudio.ExternalMiddleware
             }
 
             return candidate.Evidence.Count > current.Evidence.Count;
+        }
+    }
+
+    /// <summary>
+    /// Shared directory-walk helpers for external middleware scans. Tracks the resolved identity of every
+    /// visited directory so in-root directory symlinks or junctions that point back at an ancestor (or at a
+    /// directory that was already scanned) cannot make a scan loop or revisit the same tree repeatedly.
+    /// </summary>
+    public static class ExternalScanTraversal
+    {
+        public const string RevisitDiagnosticCode = "EXT_SCAN_DIRECTORY_REVISIT";
+
+        public static HashSet<string> CreateVisitedDirectorySet() => new(SafePathValidator.PathComparer);
+
+        /// <summary>
+        /// Records <paramref name="directory"/> as visited using its link-resolved identity.
+        /// Returns false when the same physical directory was already visited during this scan.
+        /// </summary>
+        public static bool TryMarkDirectoryVisited(HashSet<string> visited, string directory)
+        {
+            ArgumentNullException.ThrowIfNull(visited);
+            return visited.Add(GetDirectoryIdentity(directory));
+        }
+
+        public static ExternalDiagnostic CreateRevisitDiagnostic(string directory)
+        {
+            return new ExternalDiagnostic(
+                RevisitDiagnosticCode,
+                ExternalDiagnosticSeverity.Info,
+                $"Skipped directory '{directory}' because it resolves to a directory that was already scanned (directory link cycle or alias).",
+                directory);
+        }
+
+        /// <summary>
+        /// Returns the normalized full path of <paramref name="directory"/>, following a directory symbolic link
+        /// or junction to its final target when the directory itself is a link.
+        /// </summary>
+        public static string GetDirectoryIdentity(string directory)
+        {
+            string full = Path.GetFullPath(directory);
+            try
+            {
+                var info = new DirectoryInfo(full);
+                if (info.LinkTarget != null)
+                {
+                    FileSystemInfo? finalTarget = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (finalTarget != null)
+                    {
+                        full = Path.GetFullPath(finalTarget.FullName);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Fall back to the lexical identity; containment is still enforced by SafePathValidator.
+            }
+
+            string? root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root) && full.Length <= root.Length)
+            {
+                return full;
+            }
+
+            return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
     }
 }

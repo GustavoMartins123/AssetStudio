@@ -53,8 +53,8 @@ namespace AssetStudio
                 return Array.Empty<TextureMipLevelInfo>();
             }
 
-            long availableBytes = texture.image_data?.Size ?? 0L;
-            if (availableBytes < 0)
+            long availableBytes = texture.image_data?.LongSize ?? 0L;
+            if (availableBytes < 0 || availableBytes > int.MaxValue)
             {
                 availableBytes = 0;
             }
@@ -170,6 +170,13 @@ namespace AssetStudio
 
             try
             {
+                if (mipInfo.ByteOffset < 0
+                    || mipInfo.ByteOffset > long.MaxValue - mipInfo.ByteSize
+                    || !texture.image_data.TryValidateAvailableRange(mipInfo.ByteOffset + mipInfo.ByteSize))
+                {
+                    return null;
+                }
+
                 var bytes = new byte[(int)mipInfo.ByteSize];
                 using var session = texture.image_data.OpenReadSession();
                 if (mipInfo.ByteOffset < 0 || mipInfo.ByteOffset > session.Size - bytes.Length)

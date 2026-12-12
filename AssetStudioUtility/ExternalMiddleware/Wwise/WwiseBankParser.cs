@@ -203,7 +203,17 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         int absOffset = dataChunkPayloadStart + (int)entry.Offset;
                         int size = (int)entry.Size;
                         var wemSpan = data.Slice(absOffset, size);
-                        var wemInfo = WwiseWemParser.Parse(wemSpan, limits);
+                        WwiseWemInfo wemInfo;
+                        try
+                        {
+                            wemInfo = WwiseWemParser.Parse(wemSpan, limits);
+                        }
+                        catch (ExternalResourceLimitException ex)
+                        {
+                            // One implausible embedded WEM (e.g. corrupt duration) must not discard the whole bank.
+                            diagnostics.Add($"DIDX media {entry.MediaId}: {ex.Message}");
+                            wemInfo = new WwiseWemInfo { IsValid = false, Diagnostic = ex.Message };
+                        }
 
                         embeddedMedia.Add(new WwiseEmbeddedMediaEntry
                         {

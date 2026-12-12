@@ -84,7 +84,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             -1, -1, -1, -1, 2, 4, 6, 8
         };
 
-        private const long MaxDecodedSamples = 128L * 1024L * 1024L;
+        // Physical ceiling only: the decoded PCM16 samples plus the 44-byte WAV header and an optional smpl
+        // chunk must fit in a single managed byte array. Decoded size is always proportional to the payload
+        // actually present in the file, so long legitimate tracks are never rejected by an arbitrary cap.
+        private const long MaxDecodedSamples = (0x7FFFFFC7L - 44L - 1024L) / 2L;
 
         public static bool HasRiffWaveSignature(ReadOnlySpan<byte> header)
         {

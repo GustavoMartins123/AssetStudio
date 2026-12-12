@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Diagnostics;
+using AssetStudio.UseCases;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -15,12 +19,14 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly List<UnexpectedErrorEntry> _entries = new();
         private readonly RelayCommand _openLogCommand;
         private readonly AsyncRelayCommand _copyReportCommand;
+        private readonly AsyncRelayCommand _saveSanitizedReportCommand;
         private readonly RelayCommand _closeCommand;
         private readonly RelayCommand _showReportCommand;
         private int _errorCount;
         private int _omittedCount;
         private bool _removePersonalPaths = true;
         private string _reportText = string.Empty;
+        private string _saveReportStatus = string.Empty;
         private string? _logPath;
 
         public UnexpectedErrorViewModel(UnexpectedErrorEnvironment environment, IReadOnlyList<string>? personalNames)
@@ -30,6 +36,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _personalNames = personalNames ?? Array.Empty<string>();
             _openLogCommand = new RelayCommand(OpenLog, () => HasLogPath);
             _copyReportCommand = new AsyncRelayCommand(CopyReportAsync);
+            _saveSanitizedReportCommand = new AsyncRelayCommand(() => SaveSanitizedReportAsync());
             _closeCommand = new RelayCommand(() => RequestClose?.Invoke());
             _showReportCommand = new RelayCommand(() => ShowReportRequested?.Invoke(), () => HasErrors);
             RebuildReport();
@@ -40,6 +47,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action? ShowReportRequested;
 
         public Func<string, Task>? CopyToClipboardAsync { get; set; }
+
+        public Func<string, Task<string?>>? PickSaveReportPathAsync { get; set; }
 
         public Action<string>? OpenFile { get; set; }
 
@@ -77,6 +86,20 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _reportText, value);
         }
 
+        public string SaveReportStatus
+        {
+            get => _saveReportStatus;
+            private set
+            {
+                if (SetProperty(ref _saveReportStatus, value))
+                {
+                    OnPropertyChanged(nameof(HasSaveReportStatus));
+                }
+            }
+        }
+
+        public bool HasSaveReportStatus => !string.IsNullOrEmpty(_saveReportStatus);
+
         public string? LogPath => _logPath;
 
         public bool HasLogPath => !string.IsNullOrEmpty(_logPath);
@@ -85,11 +108,17 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public ICommand CopyReportCommand => _copyReportCommand;
 
+        public ICommand SaveSanitizedReportCommand => _saveSanitizedReportCommand;
+
         public ICommand CloseCommand => _closeCommand;
 
         public ICommand ShowReportCommand => _showReportCommand;
 
         public string FullReportText => UnexpectedErrorReport.WithOmittedErrorsNote(ReportText, _omittedCount);
+
+        internal IReadOnlyList<UnexpectedErrorEntry> EntriesSnapshot => _entries.ToArray();
+
+        internal int OmittedCount => _omittedCount;
 
         public void AddError(UnexpectedErrorEntry entry, string? logPath)
         {
@@ -142,6 +171,59 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             var copy = CopyToClipboardAsync;
             return copy == null ? Task.CompletedTask : copy(FullReportText);
+        }
+
+        public SanitizedDiagnosticReport BuildSanitizedReport()
+        {
+            return UnexpectedErrorReport.BuildDiagnosticReport(
+                _environment,
+                _entries,
+                _omittedCount,
+                _removePersonalPaths,
+                _personalNames,
+                _logPath);
+        }
+
+        public async Task<DiagnosticReportExportResult?> SaveSanitizedReportAsync(string? explicitOutputPath = null)
+        {
+            string? targetPath = explicitOutputPath;
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                var picker = PickSaveReportPathAsync;
+                if (picker == null)
+                {
+                    return null;
+                }
+
+                string suggestedName = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"assetstudio-error-report-{DateTime.UtcNow:yyyyMMdd-HHmmss}.json");
+                targetPath = await picker(suggestedName);
+                if (string.IsNullOrWhiteSpace(targetPath))
+                {
+                    return null;
+                }
+            }
+
+            try
+            {
+                SanitizedDiagnosticReport report = BuildSanitizedReport();
+                bool asJson = !string.Equals(Path.GetExtension(targetPath), ".txt", StringComparison.OrdinalIgnoreCase);
+                DiagnosticReportExportResult result = DiagnosticReportUseCases.ExportReportToFile(report, targetPath, asJson);
+                string fileName = Path.GetFileName(result.OutputPath);
+                SaveReportStatus = result.IsSanitized
+                    ? $"Saved sanitized report: {fileName}"
+                    : $"Saved report: {fileName}";
+                return result;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                string message = _removePersonalPaths
+                    ? UnexpectedErrorReport.RemovePersonalPaths(ex.Message, _personalNames)
+                    : ex.Message;
+                SaveReportStatus = $"Could not save report: {message}";
+                return null;
+            }
         }
 
         private void OpenLog()

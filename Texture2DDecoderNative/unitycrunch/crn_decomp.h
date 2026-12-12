@@ -1729,8 +1729,12 @@ namespace unitycrnd {
 namespace prefix_coding {
 bool decoder_tables::init(uint32 num_syms, const uint8* pCodesizes, uint32 table_bits) {
   uint32 min_codes[cMaxExpectedCodeSize];
-  if ((!num_syms) || (table_bits > cMaxTableBits))
+  if ((!num_syms) || (!pCodesizes) || (table_bits > cMaxTableBits))
     return false;
+
+  utils::zero_object(min_codes);
+  utils::zero_object(m_max_codes);
+  utils::zero_object(m_val_ptrs);
 
   m_num_syms = num_syms;
 
@@ -1739,11 +1743,14 @@ bool decoder_tables::init(uint32 num_syms, const uint8* pCodesizes, uint32 table
 
   for (uint32 i = 0; i < num_syms; i++) {
     uint32 c = pCodesizes[i];
+    if (c > cMaxExpectedCodeSize)
+      return false;
     if (c)
       num_codes[c]++;
   }
 
   uint32 sorted_positions[cMaxExpectedCodeSize + 1];
+  utils::zero_object(sorted_positions);
 
   uint32 cur_code = 0;
 
@@ -1756,6 +1763,10 @@ bool decoder_tables::init(uint32 num_syms, const uint8* pCodesizes, uint32 table
     if (!n)
       m_max_codes[i - 1] = 0;  //UINT_MAX;
     else {
+      const uint32 max_codes_at_len = 1U << i;
+      if ((cur_code > max_codes_at_len) || (n > (max_codes_at_len - cur_code)))
+        return false;
+
       min_code_size = math::minimum(min_code_size, i);
       max_code_size = math::maximum(max_code_size, i);
 
@@ -1774,6 +1785,9 @@ bool decoder_tables::init(uint32 num_syms, const uint8* pCodesizes, uint32 table
 
     cur_code <<= 1;
   }
+
+  if (!total_used_syms)
+    return false;
 
   m_total_used_syms = total_used_syms;
 
@@ -1837,16 +1851,17 @@ bool decoder_tables::init(uint32 num_syms, const uint8* pCodesizes, uint32 table
       const uint32 max_code = get_unshifted_max_code(codesize);
       const uint32 val_ptr = m_val_ptrs[codesize - 1];
 
+      if ((max_code < min_code) || (max_code >= (1U << codesize)) || (val_ptr + (max_code - min_code) >= total_used_syms))
+        return false;
+
       for (uint32 code = min_code; code <= max_code; code++) {
         const uint32 sym_index = m_sorted_symbol_order[val_ptr + code - min_code];
         CRND_ASSERT(pCodesizes[sym_index] == codesize);
 
         for (uint32 j = 0; j < fillnum; j++) {
           const uint32 t = j + (code << fillsize);
-
-          CRND_ASSERT(t < (1U << table_bits));
-
-          CRND_ASSERT(m_lookup[t] == cUINT32_MAX);
+          if (t >= table_size)
+            return false;
 
           m_lookup[t] = sym_index | (codesize << 16U);
         }
@@ -2566,6 +2581,8 @@ bool symbol_codec::decode_receive_static_data_model(static_huffman_data_model& m
   if (!dm.m_code_sizes.resize(cMaxCodelengthCodes))
     return false;
 
+  memset(&dm.m_code_sizes[0], 0, sizeof(dm.m_code_sizes[0]) * cMaxCodelengthCodes);
+
   for (uint32 i = 0; i < num_codelength_codes_to_send; i++)
     dm.m_code_sizes[g_most_probable_codelength_codes[i]] = static_cast<uint8>(decode_bits(3));
 
@@ -2672,6 +2689,8 @@ uint32 symbol_codec::get_bits(uint32 num_bits) {
 
 uint32 symbol_codec::decode(const static_huffman_data_model& model) {
   const prefix_coding::decoder_tables* pTables = model.m_pDecode_tables;
+  if (!pTables)
+    return 0;
 
   if (m_bit_count < 24) {
     if (m_bit_count < 16) {
@@ -2696,27 +2715,35 @@ uint32 symbol_codec::decode(const static_huffman_data_model& model) {
   uint32 sym, len;
 
   if (k <= pTables->m_table_max_code) {
+    if (!pTables->m_lookup || !pTables->m_table_bits)
+      return 0;
+
     uint32 t = pTables->m_lookup[m_bit_buf >> (32 - pTables->m_table_bits)];
 
-    CRND_ASSERT(t != cUINT32_MAX);
+    if (t == cUINT32_MAX)
+      return 0;
     sym = t & cUINT16_MAX;
     len = t >> 16;
-
-    CRND_ASSERT(model.m_code_sizes[sym] == len);
+    if (!len || len > prefix_coding::cMaxExpectedCodeSize)
+      return 0;
   } else {
     len = pTables->m_decode_start_code_size;
+    if (len == 0 || len > prefix_coding::cMaxExpectedCodeSize)
+      return 0;
 
-    for (;;) {
+    while (len <= prefix_coding::cMaxExpectedCodeSize) {
       if (k <= pTables->m_max_codes[len - 1])
         break;
       len++;
     }
 
+    if (len > prefix_coding::cMaxExpectedCodeSize || !pTables->m_sorted_symbol_order)
+      return 0;
+
     int val_ptr = pTables->m_val_ptrs[len - 1] + (m_bit_buf >> (32 - len));
 
-    if (((uint32)val_ptr >= model.m_total_syms)) {
+    if (((uint32)val_ptr >= pTables->m_total_used_syms) || ((uint32)val_ptr >= model.m_total_syms)) {
       // corrupted stream, or a bug
-      CRND_ASSERT(0);
       return 0;
     }
 
@@ -2983,13 +3010,19 @@ class crn_unpacker {
   bool unpack_level(
       void** pDst, uint32 dst_size_in_bytes, uint32 row_pitch_in_bytes,
       uint32 level_index) {
+    if (m_pHeader->m_levels == 0 || level_index >= m_pHeader->m_levels)
+      return false;
+    if ((uint64)m_pHeader->m_header_size < 70ULL + (uint64)m_pHeader->m_levels * 4ULL)
+      return false;
+
     uint32 cur_level_ofs = m_pHeader->m_level_ofs[level_index];
 
     uint32 next_level_ofs = m_data_size;
     if ((level_index + 1) < (m_pHeader->m_levels))
       next_level_ofs = m_pHeader->m_level_ofs[level_index + 1];
 
-    CRND_ASSERT(next_level_ofs > cur_level_ofs);
+    if (cur_level_ofs < m_pHeader->m_header_size || next_level_ofs > m_data_size || next_level_ofs <= cur_level_ofs)
+      return false;
 
     return unpack_level(m_pData + cur_level_ofs, next_level_ofs - cur_level_ofs, pDst, dst_size_in_bytes, row_pitch_in_bytes, level_index);
   }
@@ -3094,6 +3127,9 @@ class crn_unpacker {
   unitycrnd::vector<block_buffer_element> m_block_buffer;
 
   bool init_tables() {
+    if ((uint64)m_pHeader->m_tables_ofs + m_pHeader->m_tables_size > m_data_size)
+      return false;
+
     if (!m_codec.start_decoding(m_pData + m_pHeader->m_tables_ofs, m_pHeader->m_tables_size))
       return false;
 
@@ -3142,6 +3178,8 @@ class crn_unpacker {
 
   bool decode_color_endpoints() {
     const uint32 num_color_endpoints = m_pHeader->m_color_endpoints.m_num;
+    if (num_color_endpoints == 0 || (uint64)m_pHeader->m_color_endpoints.m_ofs + m_pHeader->m_color_endpoints.m_size > m_data_size)
+      return false;
     const bool has_etc_color_blocks = m_pHeader->m_format == cCRNFmtETC1 || m_pHeader->m_format == cCRNFmtETC2 || m_pHeader->m_format == cCRNFmtETC2A || m_pHeader->m_format == cCRNFmtETC1S || m_pHeader->m_format == cCRNFmtETC2AS;
     const bool has_subblocks = m_pHeader->m_format == cCRNFmtETC1 || m_pHeader->m_format == cCRNFmtETC2 || m_pHeader->m_format == cCRNFmtETC2A;
 
@@ -3184,12 +3222,19 @@ class crn_unpacker {
   }
 
   bool decode_color_selectors() {
+    const uint32 num_color_selectors = m_pHeader->m_color_selectors.m_num;
+    if (num_color_selectors == 0 || (uint64)m_pHeader->m_color_selectors.m_ofs + m_pHeader->m_color_selectors.m_size > m_data_size)
+      return false;
     const bool has_etc_color_blocks = m_pHeader->m_format == cCRNFmtETC1 || m_pHeader->m_format == cCRNFmtETC2 || m_pHeader->m_format == cCRNFmtETC2A || m_pHeader->m_format == cCRNFmtETC1S || m_pHeader->m_format == cCRNFmtETC2AS;
     const bool has_subblocks = m_pHeader->m_format == cCRNFmtETC1 || m_pHeader->m_format == cCRNFmtETC2 || m_pHeader->m_format == cCRNFmtETC2A;
-    m_codec.start_decoding(m_pData + m_pHeader->m_color_selectors.m_ofs, m_pHeader->m_color_selectors.m_size);
+    if (!m_codec.start_decoding(m_pData + m_pHeader->m_color_selectors.m_ofs, m_pHeader->m_color_selectors.m_size))
+      return false;
     static_huffman_data_model dm;
-    m_codec.decode_receive_static_data_model(dm);
-    m_color_selectors.resize(m_pHeader->m_color_selectors.m_num << (has_subblocks ? 1 : 0));
+    if (!m_codec.decode_receive_static_data_model(dm))
+      return false;
+    if (!m_color_selectors.resize(num_color_selectors << (has_subblocks ? 1 : 0)))
+      return false;
+    memset(m_color_selectors.begin(), 0, m_color_selectors.size() * sizeof(uint32));
     for (uint32 s = 0, i = 0; i < m_pHeader->m_color_selectors.m_num; i++) {
       for (uint32 j = 0; j < 32; j += 4)
         s ^= m_codec.decode(dm) << j;
@@ -3214,6 +3259,8 @@ class crn_unpacker {
 
   bool decode_alpha_endpoints() {
     const uint32 num_alpha_endpoints = m_pHeader->m_alpha_endpoints.m_num;
+    if (num_alpha_endpoints == 0 || (uint64)m_pHeader->m_alpha_endpoints.m_ofs + m_pHeader->m_alpha_endpoints.m_size > m_data_size)
+      return false;
 
     if (!m_codec.start_decoding(m_pData + m_pHeader->m_alpha_endpoints.m_ofs, m_pHeader->m_alpha_endpoints.m_size))
       return false;
@@ -3240,10 +3287,17 @@ class crn_unpacker {
   }
 
   bool decode_alpha_selectors() {
-    m_codec.start_decoding(m_pData + m_pHeader->m_alpha_selectors.m_ofs, m_pHeader->m_alpha_selectors.m_size);
+    const uint32 num_alpha_selectors = m_pHeader->m_alpha_selectors.m_num;
+    if (num_alpha_selectors == 0 || (uint64)m_pHeader->m_alpha_selectors.m_ofs + m_pHeader->m_alpha_selectors.m_size > m_data_size)
+      return false;
+    if (!m_codec.start_decoding(m_pData + m_pHeader->m_alpha_selectors.m_ofs, m_pHeader->m_alpha_selectors.m_size))
+      return false;
     static_huffman_data_model dm;
-    m_codec.decode_receive_static_data_model(dm);
-    m_alpha_selectors.resize(m_pHeader->m_alpha_selectors.m_num * 3);
+    if (!m_codec.decode_receive_static_data_model(dm))
+      return false;
+    if (!m_alpha_selectors.resize(num_alpha_selectors * 3))
+      return false;
+    memset(m_alpha_selectors.begin(), 0, m_alpha_selectors.size() * sizeof(uint16));
     uint8 dxt5_from_linear[64];
     for (uint32 i = 0; i < 64; i++)
       dxt5_from_linear[i] = g_dxt5_from_linear[i & 7] | g_dxt5_from_linear[i >> 3] << 3;
@@ -3262,10 +3316,17 @@ class crn_unpacker {
   }
 
   bool decode_alpha_selectors_etc() {
-    m_codec.start_decoding(m_pData + m_pHeader->m_alpha_selectors.m_ofs, m_pHeader->m_alpha_selectors.m_size);
+    const uint32 num_alpha_selectors = m_pHeader->m_alpha_selectors.m_num;
+    if (num_alpha_selectors == 0 || (uint64)m_pHeader->m_alpha_selectors.m_ofs + m_pHeader->m_alpha_selectors.m_size > m_data_size)
+      return false;
+    if (!m_codec.start_decoding(m_pData + m_pHeader->m_alpha_selectors.m_ofs, m_pHeader->m_alpha_selectors.m_size))
+      return false;
     static_huffman_data_model dm;
-    m_codec.decode_receive_static_data_model(dm);
-    m_alpha_selectors.resize(m_pHeader->m_alpha_selectors.m_num * 6);
+    if (!m_codec.decode_receive_static_data_model(dm))
+      return false;
+    if (!m_alpha_selectors.resize(num_alpha_selectors * 6))
+      return false;
+    memset(m_alpha_selectors.begin(), 0, m_alpha_selectors.size() * sizeof(uint16));
     uint8 s_linear[8] = {};
     uint8* data = (uint8*)m_alpha_selectors.begin();
     for (uint i = 0; i < m_alpha_selectors.size(); i += 6, data += 12) {
@@ -3277,13 +3338,15 @@ class crn_unpacker {
         uint8 d = 3 * (p + 1);
         uint8 byte_offset = d >> 3;
         uint8 bit_offset = d & 7;
-        data[byte_offset] |= s << (8 - bit_offset);
+        if (bit_offset != 0)
+          data[byte_offset] |= s << (8 - bit_offset);
         if (bit_offset < 3)
           data[byte_offset - 1] |= s >> bit_offset;
         d += 9 * ((p & 3) - (p >> 2));
         byte_offset = d >> 3;
         bit_offset = d & 7;
-        data[byte_offset + 6] |= s << (8 - bit_offset);
+        if (bit_offset != 0)
+          data[byte_offset + 6] |= s << (8 - bit_offset);
         if (bit_offset < 3)
           data[byte_offset + 5] |= s >> bit_offset;
       }
@@ -3293,10 +3356,17 @@ class crn_unpacker {
   }
 
   bool decode_alpha_selectors_etcs() {
-    m_codec.start_decoding(m_pData + m_pHeader->m_alpha_selectors.m_ofs, m_pHeader->m_alpha_selectors.m_size);
+    const uint32 num_alpha_selectors = m_pHeader->m_alpha_selectors.m_num;
+    if (num_alpha_selectors == 0 || (uint64)m_pHeader->m_alpha_selectors.m_ofs + m_pHeader->m_alpha_selectors.m_size > m_data_size)
+      return false;
+    if (!m_codec.start_decoding(m_pData + m_pHeader->m_alpha_selectors.m_ofs, m_pHeader->m_alpha_selectors.m_size))
+      return false;
     static_huffman_data_model dm;
-    m_codec.decode_receive_static_data_model(dm);
-    m_alpha_selectors.resize(m_pHeader->m_alpha_selectors.m_num * 3);
+    if (!m_codec.decode_receive_static_data_model(dm))
+      return false;
+    if (!m_alpha_selectors.resize(num_alpha_selectors * 3))
+      return false;
+    memset(m_alpha_selectors.begin(), 0, m_alpha_selectors.size() * sizeof(uint16));
     uint8 s_linear[8] = {};
     uint8* data = (uint8*)m_alpha_selectors.begin();
     for (uint i = 0; i < (m_alpha_selectors.size() << 1); i += 6) {
@@ -3308,7 +3378,8 @@ class crn_unpacker {
         uint8 d = 3 * (p + 1) + 9 * ((p & 3) - (p >> 2));
         uint8 byte_offset = d >> 3;
         uint8 bit_offset = d & 7;
-        data[i + byte_offset] |= s << (8 - bit_offset);
+        if (bit_offset != 0)
+          data[i + byte_offset] |= s << (8 - bit_offset);
         if (bit_offset < 3)
           data[i + byte_offset - 1] |= s >> bit_offset;
       }
@@ -3345,12 +3416,16 @@ class crn_unpacker {
 
   bool unpack_dxt1(uint8** pDst, uint32 output_pitch_in_bytes, uint32 output_width, uint32 output_height) {
     const uint32 num_color_endpoints = m_color_endpoints.size();
+    const uint32 num_color_selectors = m_color_selectors.size();
+    if (num_color_endpoints == 0 || num_color_selectors == 0)
+      return false;
     const uint32 width = output_width + 1 & ~1;
     const uint32 height = output_height + 1 & ~1;
     const int32 delta_pitch_in_dwords = (output_pitch_in_bytes >> 2) - (width << 1);
 
-    if (m_block_buffer.size() < width)
-      m_block_buffer.resize(width);
+    if (m_block_buffer.size() < width && !m_block_buffer.resize(width))
+      return false;
+    memset(m_block_buffer.begin(), 0, width * sizeof(block_buffer_element));
 
     uint32 color_endpoint_index = 0;
     uint8 reference_group = 0;
@@ -3374,9 +3449,7 @@ class crn_unpacker {
             reference_group >>= 2;
           }
           if (!endpoint_reference) {
-            color_endpoint_index += m_codec.decode(m_endpoint_delta_dm[0]);
-            if (color_endpoint_index >= num_color_endpoints)
-              color_endpoint_index -= num_color_endpoints;
+            color_endpoint_index = (color_endpoint_index + m_codec.decode(m_endpoint_delta_dm[0])) % num_color_endpoints;
             buffer.color_endpoint_index = color_endpoint_index;
           } else if (endpoint_reference == 1) {
             buffer.color_endpoint_index = color_endpoint_index;
@@ -3384,6 +3457,8 @@ class crn_unpacker {
             color_endpoint_index = buffer.color_endpoint_index;
           }
           uint32 color_selector_index = m_codec.decode(m_selector_delta_dm[0]);
+          if (color_selector_index >= num_color_selectors || color_endpoint_index >= num_color_endpoints)
+            return false;
           if (visible) {
             pData[0] = m_color_endpoints[color_endpoint_index];
             pData[1] = m_color_selectors[color_selector_index];
@@ -3396,13 +3471,18 @@ class crn_unpacker {
 
   bool unpack_dxt5(uint8** pDst, uint32 row_pitch_in_bytes, uint32 output_width, uint32 output_height) {
     const uint32 num_color_endpoints = m_color_endpoints.size();
+    const uint32 num_color_selectors = m_color_selectors.size();
     const uint32 num_alpha_endpoints = m_alpha_endpoints.size();
+    const uint32 num_alpha_selectors = m_alpha_selectors.size() / 3;
+    if (num_color_endpoints == 0 || num_color_selectors == 0 || num_alpha_endpoints == 0 || num_alpha_selectors == 0)
+      return false;
     const uint32 width = output_width + 1 & ~1;
     const uint32 height = output_height + 1 & ~1;
     const int32 delta_pitch_in_dwords = (row_pitch_in_bytes >> 2) - (width << 2);
 
-    if (m_block_buffer.size() < width)
-      m_block_buffer.resize(width);
+    if (m_block_buffer.size() < width && !m_block_buffer.resize(width))
+      return false;
+    memset(m_block_buffer.begin(), 0, width * sizeof(block_buffer_element));
 
     uint32 color_endpoint_index = 0;
     uint32 alpha0_endpoint_index = 0;
@@ -3427,13 +3507,9 @@ class crn_unpacker {
             reference_group >>= 2;
           }
           if (!endpoint_reference) {
-            color_endpoint_index += m_codec.decode(m_endpoint_delta_dm[0]);
-            if (color_endpoint_index >= num_color_endpoints)
-              color_endpoint_index -= num_color_endpoints;
+            color_endpoint_index = (color_endpoint_index + m_codec.decode(m_endpoint_delta_dm[0])) % num_color_endpoints;
             buffer.color_endpoint_index = color_endpoint_index;
-            alpha0_endpoint_index += m_codec.decode(m_endpoint_delta_dm[1]);
-            if (alpha0_endpoint_index >= num_alpha_endpoints)
-              alpha0_endpoint_index -= num_alpha_endpoints;
+            alpha0_endpoint_index = (alpha0_endpoint_index + m_codec.decode(m_endpoint_delta_dm[1])) % num_alpha_endpoints;
             buffer.alpha0_endpoint_index = alpha0_endpoint_index;
           } else if (endpoint_reference == 1) {
             buffer.color_endpoint_index = color_endpoint_index;
@@ -3444,6 +3520,8 @@ class crn_unpacker {
           }
           uint32 color_selector_index = m_codec.decode(m_selector_delta_dm[0]);
           uint32 alpha0_selector_index = m_codec.decode(m_selector_delta_dm[1]);
+          if (color_selector_index >= num_color_selectors || alpha0_selector_index >= num_alpha_selectors || color_endpoint_index >= num_color_endpoints || alpha0_endpoint_index >= num_alpha_endpoints)
+            return false;
           if (visible) {
             const uint16* pAlpha0_selectors = &m_alpha_selectors[alpha0_selector_index * 3];
             pData[0] = m_alpha_endpoints[alpha0_endpoint_index] | (pAlpha0_selectors[0] << 16);
@@ -3459,12 +3537,16 @@ class crn_unpacker {
 
   bool unpack_dxn(uint8** pDst, uint32 row_pitch_in_bytes, uint32 output_width, uint32 output_height) {
     const uint32 num_alpha_endpoints = m_alpha_endpoints.size();
+    const uint32 num_alpha_selectors = m_alpha_selectors.size() / 3;
+    if (num_alpha_endpoints == 0 || num_alpha_selectors == 0)
+      return false;
     const uint32 width = output_width + 1 & ~1;
     const uint32 height = output_height + 1 & ~1;
     const int32 delta_pitch_in_dwords = (row_pitch_in_bytes >> 2) - (width << 2);
 
-    if (m_block_buffer.size() < width)
-      m_block_buffer.resize(width);
+    if (m_block_buffer.size() < width && !m_block_buffer.resize(width))
+      return false;
+    memset(m_block_buffer.begin(), 0, width * sizeof(block_buffer_element));
 
     uint32 alpha0_endpoint_index = 0;
     uint32 alpha1_endpoint_index = 0;
@@ -3489,13 +3571,9 @@ class crn_unpacker {
             reference_group >>= 2;
           }
           if (!endpoint_reference) {
-            alpha0_endpoint_index += m_codec.decode(m_endpoint_delta_dm[1]);
-            if (alpha0_endpoint_index >= num_alpha_endpoints)
-              alpha0_endpoint_index -= num_alpha_endpoints;
+            alpha0_endpoint_index = (alpha0_endpoint_index + m_codec.decode(m_endpoint_delta_dm[1])) % num_alpha_endpoints;
             buffer.alpha0_endpoint_index = alpha0_endpoint_index;
-            alpha1_endpoint_index += m_codec.decode(m_endpoint_delta_dm[1]);
-            if (alpha1_endpoint_index >= num_alpha_endpoints)
-              alpha1_endpoint_index -= num_alpha_endpoints;
+            alpha1_endpoint_index = (alpha1_endpoint_index + m_codec.decode(m_endpoint_delta_dm[1])) % num_alpha_endpoints;
             buffer.alpha1_endpoint_index = alpha1_endpoint_index;
           } else if (endpoint_reference == 1) {
             buffer.alpha0_endpoint_index = alpha0_endpoint_index;
@@ -3506,6 +3584,8 @@ class crn_unpacker {
           }
           uint32 alpha0_selector_index = m_codec.decode(m_selector_delta_dm[1]);
           uint32 alpha1_selector_index = m_codec.decode(m_selector_delta_dm[1]);
+          if (alpha0_selector_index >= num_alpha_selectors || alpha1_selector_index >= num_alpha_selectors || alpha0_endpoint_index >= num_alpha_endpoints || alpha1_endpoint_index >= num_alpha_endpoints)
+            return false;
           if (visible) {
             const uint16* pAlpha0_selectors = &m_alpha_selectors[alpha0_selector_index * 3];
             const uint16* pAlpha1_selectors = &m_alpha_selectors[alpha1_selector_index * 3];
@@ -3522,12 +3602,16 @@ class crn_unpacker {
 
   bool unpack_dxt5a(uint8** pDst, uint32 row_pitch_in_bytes, uint32 output_width, uint32 output_height) {
     const uint32 num_alpha_endpoints = m_alpha_endpoints.size();
+    const uint32 num_alpha_selectors = m_alpha_selectors.size() / 3;
+    if (num_alpha_endpoints == 0 || num_alpha_selectors == 0)
+      return false;
     const uint32 width = output_width + 1 & ~1;
     const uint32 height = output_height + 1 & ~1;
     const int32 delta_pitch_in_dwords = (row_pitch_in_bytes >> 2) - (width << 1);
 
-    if (m_block_buffer.size() < width)
-      m_block_buffer.resize(width);
+    if (m_block_buffer.size() < width && !m_block_buffer.resize(width))
+      return false;
+    memset(m_block_buffer.begin(), 0, width * sizeof(block_buffer_element));
 
     uint32 alpha0_endpoint_index = 0;
     uint8 reference_group = 0;
@@ -3551,9 +3635,7 @@ class crn_unpacker {
             reference_group >>= 2;
           }
           if (!endpoint_reference) {
-            alpha0_endpoint_index += m_codec.decode(m_endpoint_delta_dm[1]);
-            if (alpha0_endpoint_index >= num_alpha_endpoints)
-              alpha0_endpoint_index -= num_alpha_endpoints;
+            alpha0_endpoint_index = (alpha0_endpoint_index + m_codec.decode(m_endpoint_delta_dm[1])) % num_alpha_endpoints;
             buffer.alpha0_endpoint_index = alpha0_endpoint_index;
           } else if (endpoint_reference == 1) {
             buffer.alpha0_endpoint_index = alpha0_endpoint_index;
@@ -3561,6 +3643,8 @@ class crn_unpacker {
             alpha0_endpoint_index = buffer.alpha0_endpoint_index;
           }
           uint32 alpha0_selector_index = m_codec.decode(m_selector_delta_dm[1]);
+          if (alpha0_selector_index >= num_alpha_selectors || alpha0_endpoint_index >= num_alpha_endpoints)
+            return false;
           if (visible) {
             const uint16* pAlpha0_selectors = &m_alpha_selectors[alpha0_selector_index * 3];
             pData[0] = m_alpha_endpoints[alpha0_endpoint_index] | (pAlpha0_selectors[0] << 16);
@@ -3574,12 +3658,16 @@ class crn_unpacker {
 
   bool unpack_etc1(uint8** pDst, uint32 output_pitch_in_bytes, uint32 output_width, uint32 output_height) {
     const uint32 num_color_endpoints = m_color_endpoints.size();
+    const uint32 num_color_selectors = m_color_selectors.size() >> 1;
+    if (num_color_endpoints == 0 || num_color_selectors == 0)
+      return false;
     const uint32 width = output_width + 1 & ~1;
     const uint32 height = output_height + 1 & ~1;
     const int32 delta_pitch_in_dwords = (output_pitch_in_bytes >> 2) - (width << 1);
 
-    if (m_block_buffer.size() < width << 1)
-      m_block_buffer.resize(width << 1);
+    if (m_block_buffer.size() < (width << 1) && !m_block_buffer.resize(width << 1))
+      return false;
+    memset(m_block_buffer.begin(), 0, (width << 1) * sizeof(block_buffer_element));
 
     uint32 color_endpoint_index = 0, diagonal_color_endpoint_index = 0;
     uint8 reference_group = 0;
@@ -3600,9 +3688,7 @@ class crn_unpacker {
             buffer.endpoint_reference = (reference_group >> 2 & 3) | (reference_group >> 4 & 12);
           }
           if (!(endpoint_reference & 3)) {
-            color_endpoint_index += m_codec.decode(m_endpoint_delta_dm[0]);
-            if (color_endpoint_index >= num_color_endpoints)
-              color_endpoint_index -= num_color_endpoints;
+            color_endpoint_index = (color_endpoint_index + m_codec.decode(m_endpoint_delta_dm[0])) % num_color_endpoints;
             buffer.color_endpoint_index = color_endpoint_index;
           } else if ((endpoint_reference & 3) == 1) {
             buffer.color_endpoint_index = color_endpoint_index;
@@ -3612,15 +3698,17 @@ class crn_unpacker {
             color_endpoint_index = buffer.color_endpoint_index;
           }
           endpoint_reference >>= 2;
+          if (color_endpoint_index >= num_color_endpoints)
+            return false;
           *(uint32*)&e0 = m_color_endpoints[color_endpoint_index];
           uint32 selector_index = m_codec.decode(m_selector_delta_dm[0]);
           if (endpoint_reference) {
-            color_endpoint_index += m_codec.decode(m_endpoint_delta_dm[0]);
-            if (color_endpoint_index >= num_color_endpoints)
-              color_endpoint_index -= num_color_endpoints;
+            color_endpoint_index = (color_endpoint_index + m_codec.decode(m_endpoint_delta_dm[0])) % num_color_endpoints;
           }
           diagonal_color_endpoint_index = m_block_buffer[x << 1 | 1].color_endpoint_index;
           m_block_buffer[x << 1 | 1].color_endpoint_index = color_endpoint_index;
+          if (color_endpoint_index >= num_color_endpoints || selector_index >= num_color_selectors)
+            return false;
           *(uint32*)&e1 = m_color_endpoints[color_endpoint_index];
           if (visible) {
             uint32 flip = endpoint_reference >> 1 ^ 1, diff = 1;
@@ -3640,13 +3728,18 @@ class crn_unpacker {
 
   bool unpack_etc2a(uint8** pDst, uint32 output_pitch_in_bytes, uint32 output_width, uint32 output_height) {
     const uint32 num_color_endpoints = m_color_endpoints.size();
+    const uint32 num_color_selectors = m_color_selectors.size() >> 1;
     const uint32 num_alpha_endpoints = m_alpha_endpoints.size();
+    const uint32 num_alpha_selectors = m_alpha_selectors.size() / 6;
+    if (num_color_endpoints == 0 || num_color_selectors == 0 || num_alpha_endpoints == 0 || num_alpha_selectors == 0)
+      return false;
     const uint32 width = output_width + 1 & ~1;
     const uint32 height = output_height + 1 & ~1;
     const int32 delta_pitch_in_dwords = (output_pitch_in_bytes >> 2) - (width << 2);
 
-    if (m_block_buffer.size() < width << 1)
-      m_block_buffer.resize(width << 1);
+    if (m_block_buffer.size() < (width << 1) && !m_block_buffer.resize(width << 1))
+      return false;
+    memset(m_block_buffer.begin(), 0, (width << 1) * sizeof(block_buffer_element));
 
     uint32 color_endpoint_index = 0, diagonal_color_endpoint_index = 0, alpha0_endpoint_index = 0, diagonal_alpha0_endpoint_index = 0;
     uint8 reference_group = 0;
@@ -3667,12 +3760,8 @@ class crn_unpacker {
             buffer.endpoint_reference = (reference_group >> 2 & 3) | (reference_group >> 4 & 12);
           }
           if (!(endpoint_reference & 3)) {
-            color_endpoint_index += m_codec.decode(m_endpoint_delta_dm[0]);
-            if (color_endpoint_index >= num_color_endpoints)
-              color_endpoint_index -= num_color_endpoints;
-            alpha0_endpoint_index += m_codec.decode(m_endpoint_delta_dm[1]);
-            if (alpha0_endpoint_index >= num_alpha_endpoints)
-              alpha0_endpoint_index -= num_alpha_endpoints;
+            color_endpoint_index = (color_endpoint_index + m_codec.decode(m_endpoint_delta_dm[0])) % num_color_endpoints;
+            alpha0_endpoint_index = (alpha0_endpoint_index + m_codec.decode(m_endpoint_delta_dm[1])) % num_alpha_endpoints;
             buffer.color_endpoint_index = color_endpoint_index;
             buffer.alpha0_endpoint_index = alpha0_endpoint_index;
           } else if ((endpoint_reference & 3) == 1) {
@@ -3686,14 +3775,16 @@ class crn_unpacker {
             alpha0_endpoint_index = buffer.alpha0_endpoint_index;
           }
           endpoint_reference >>= 2;
+          if (color_endpoint_index >= num_color_endpoints || alpha0_endpoint_index >= num_alpha_endpoints)
+            return false;
           *(uint32*)&e0 = m_color_endpoints[color_endpoint_index];
           uint32 color_selector_index = m_codec.decode(m_selector_delta_dm[0]);
           uint32 alpha0_selector_index = m_codec.decode(m_selector_delta_dm[1]);
           if (endpoint_reference) {
-            color_endpoint_index += m_codec.decode(m_endpoint_delta_dm[0]);
-            if (color_endpoint_index >= num_color_endpoints)
-              color_endpoint_index -= num_color_endpoints;
+            color_endpoint_index = (color_endpoint_index + m_codec.decode(m_endpoint_delta_dm[0])) % num_color_endpoints;
           }
+          if (color_endpoint_index >= num_color_endpoints || color_selector_index >= num_color_selectors || alpha0_selector_index >= num_alpha_selectors)
+            return false;
           *(uint32*)&e1 = m_color_endpoints[color_endpoint_index];
           diagonal_color_endpoint_index = m_block_buffer[x << 1 | 1].color_endpoint_index;
           diagonal_alpha0_endpoint_index = m_block_buffer[x << 1 | 1].alpha0_endpoint_index;

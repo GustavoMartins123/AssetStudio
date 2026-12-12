@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace Texture2DDecoder
@@ -8,6 +9,10 @@ namespace Texture2DDecoder
         public const int MaxDimension = 65536;
         public const int MinCrunchHeaderSize = 62;
         public const uint MaxCrunchMipLevels = 32;
+        private const int CrnHeaderStructSize = 74;
+        private const ushort CrnHeaderSignature = ('H' << 8) | 'x';
+        private const ushort CrnHeaderFlagSegmented = 1;
+        private const int CrnLevelOffsetsStart = 70;
 
         static TextureDecoder()
         {
@@ -520,14 +525,268 @@ namespace Texture2DDecoder
 
         public static byte[]? UnpackCrunchMip(ReadOnlySpan<byte> data, uint mipLevel) => UnpackCrunch(data, mipLevel);
 
-        private static byte[]? UnpackCrunch(ReadOnlySpan<byte> data, uint? mipLevel)
+        private static uint ReadUInt24BigEndian(ReadOnlySpan<byte> span)
         {
-            if (data.Length < MinCrunchHeaderSize)
+            return ((uint)span[0] << 16) | ((uint)span[1] << 8) | span[2];
+        }
+
+        private static ushort ComputeCrunchCrc16(ReadOnlySpan<byte> data)
+        {
+            ushort crc = 0xFFFF;
+            for (int i = 0; i < data.Length; i++)
             {
-                return null;
+                ushort q = (ushort)(data[i] ^ (crc >> 8));
+                crc = (ushort)(crc << 8);
+                ushort r = (ushort)((q >> 4) ^ q);
+                crc ^= r;
+                r = (ushort)(r << 5);
+                crc ^= r;
+                r = (ushort)(r << 7);
+                crc ^= r;
+            }
+            return (ushort)~crc;
+        }
+
+        private static uint ComputeMaxMipLevels(uint width, uint height)
+        {
+            uint maxDim = width >= height ? width : height;
+            uint levels = 1;
+            while (maxDim > 1u)
+            {
+                maxDim >>= 1;
+                levels++;
+            }
+            return levels;
+        }
+
+        private static bool IsValidCrunchPalette(
+            ReadOnlySpan<byte> paletteBytes,
+            uint headerSize,
+            uint dataSize,
+            bool required,
+            out ushort count)
+        {
+            uint ofs = ReadUInt24BigEndian(paletteBytes.Slice(0, 3));
+            uint size = ReadUInt24BigEndian(paletteBytes.Slice(3, 3));
+            count = BinaryPrimitives.ReadUInt16BigEndian(paletteBytes.Slice(6, 2));
+
+            if (count == 0 && size == 0)
+            {
+                return !required;
             }
 
-            if (mipLevel is uint requestedLevel && requestedLevel >= MaxCrunchMipLevels)
+            if (count == 0 || size == 0)
+            {
+                return false;
+            }
+
+            return ofs >= headerSize && (ulong)ofs + size <= dataSize;
+        }
+
+        private static bool TryValidateCrunchHeader(ReadOnlySpan<byte> data, uint mipLevel, bool isUnityCrunch)
+        {
+            if (data.Length < CrnHeaderStructSize || mipLevel >= MaxCrunchMipLevels)
+            {
+                return false;
+            }
+
+            ushort sig = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(0, 2));
+            if (sig != CrnHeaderSignature)
+            {
+                return false;
+            }
+
+            ushort headerSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(2, 2));
+            ushort headerCrc16 = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(4, 2));
+            uint dataSize = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(6, 4));
+            ushort dataCrc16 = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(10, 2));
+            ushort width = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(12, 2));
+            ushort height = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(14, 2));
+            byte levels = data[16];
+            byte faces = data[17];
+            byte format = data[18];
+            ushort flags = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(19, 2));
+
+            if (headerSize < CrnHeaderStructSize
+                || headerSize > data.Length
+                || dataSize < headerSize
+                || dataSize > (uint)data.Length)
+            {
+                return false;
+            }
+
+            if (width == 0 || height == 0 || faces != 1 || (flags & CrnHeaderFlagSegmented) != 0)
+            {
+                return false;
+            }
+
+            uint maxMips = ComputeMaxMipLevels(width, height);
+            if (levels == 0 || levels > MaxCrunchMipLevels || levels > maxMips || mipLevel >= levels)
+            {
+                return false;
+            }
+
+            if ((uint)headerSize < (uint)(CrnLevelOffsetsStart + levels * 4))
+            {
+                return false;
+            }
+
+            bool formatValid;
+            bool requiresColorPalette;
+            bool requiresAlphaPalette;
+            ulong bytesPerBlock;
+
+            if (isUnityCrunch)
+            {
+                switch (format)
+                {
+                    case 0:  // cCRNFmtDXT1
+                    case 10: // cCRNFmtETC1
+                    case 11: // cCRNFmtETC2
+                    case 13: // cCRNFmtETC1S
+                        formatValid = true;
+                        requiresColorPalette = true;
+                        requiresAlphaPalette = false;
+                        bytesPerBlock = 8UL;
+                        break;
+                    case 2:  // cCRNFmtDXT5
+                    case 3:  // cCRNFmtDXT5_CCxY
+                    case 4:  // cCRNFmtDXT5_xGxR
+                    case 5:  // cCRNFmtDXT5_xGBR
+                    case 6:  // cCRNFmtDXT5_AGBR
+                    case 12: // cCRNFmtETC2A
+                    case 14: // cCRNFmtETC2AS
+                        formatValid = true;
+                        requiresColorPalette = true;
+                        requiresAlphaPalette = true;
+                        bytesPerBlock = 16UL;
+                        break;
+                    case 7: // cCRNFmtDXN_XY
+                    case 8: // cCRNFmtDXN_YX
+                        formatValid = true;
+                        requiresColorPalette = false;
+                        requiresAlphaPalette = true;
+                        bytesPerBlock = 16UL;
+                        break;
+                    case 9: // cCRNFmtDXT5A
+                        formatValid = true;
+                        requiresColorPalette = false;
+                        requiresAlphaPalette = true;
+                        bytesPerBlock = 8UL;
+                        break;
+                    default:
+                        formatValid = false;
+                        requiresColorPalette = false;
+                        requiresAlphaPalette = false;
+                        bytesPerBlock = 0UL;
+                        break;
+                }
+            }
+            else
+            {
+                switch (format)
+                {
+                    case 0: // cCRNFmtDXT1
+                        formatValid = true;
+                        requiresColorPalette = true;
+                        requiresAlphaPalette = false;
+                        bytesPerBlock = 8UL;
+                        break;
+                    case 2: // cCRNFmtDXT5
+                    case 3: // cCRNFmtDXT5_CCxY
+                    case 4: // cCRNFmtDXT5_xGxR
+                    case 5: // cCRNFmtDXT5_xGBR
+                    case 6: // cCRNFmtDXT5_AGBR
+                        formatValid = true;
+                        requiresColorPalette = true;
+                        requiresAlphaPalette = true;
+                        bytesPerBlock = 16UL;
+                        break;
+                    case 7: // cCRNFmtDXN_XY
+                    case 8: // cCRNFmtDXN_YX
+                        formatValid = true;
+                        requiresColorPalette = false;
+                        requiresAlphaPalette = true;
+                        bytesPerBlock = 16UL;
+                        break;
+                    case 9: // cCRNFmtDXT5A
+                        formatValid = true;
+                        requiresColorPalette = false;
+                        requiresAlphaPalette = true;
+                        bytesPerBlock = 8UL;
+                        break;
+                    default:
+                        formatValid = false;
+                        requiresColorPalette = false;
+                        requiresAlphaPalette = false;
+                        bytesPerBlock = 0UL;
+                        break;
+                }
+            }
+
+            if (!formatValid)
+            {
+                return false;
+            }
+
+            if (!IsValidCrunchPalette(data.Slice(33, 8), headerSize, dataSize, requiresColorPalette, out ushort colorEndpointsCount)
+                || !IsValidCrunchPalette(data.Slice(41, 8), headerSize, dataSize, requiresColorPalette || colorEndpointsCount > 0, out _)
+                || !IsValidCrunchPalette(data.Slice(49, 8), headerSize, dataSize, requiresAlphaPalette, out ushort alphaEndpointsCount)
+                || !IsValidCrunchPalette(data.Slice(57, 8), headerSize, dataSize, requiresAlphaPalette || alphaEndpointsCount > 0, out _))
+            {
+                return false;
+            }
+
+            if (colorEndpointsCount == 0 && alphaEndpointsCount == 0)
+            {
+                return false;
+            }
+
+            ushort tablesSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(65, 2));
+            uint tablesOfs = ReadUInt24BigEndian(data.Slice(67, 3));
+            if (tablesSize == 0 || tablesOfs < headerSize || (ulong)tablesOfs + tablesSize > dataSize)
+            {
+                return false;
+            }
+
+            uint prevLevelOfs = 0;
+            for (int i = 0; i < levels; i++)
+            {
+                uint levelOfs = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(CrnLevelOffsetsStart + i * 4, 4));
+                if (levelOfs < headerSize || levelOfs >= dataSize || (i > 0 && levelOfs <= prevLevelOfs))
+                {
+                    return false;
+                }
+                prevLevelOfs = levelOfs;
+            }
+
+            uint mipW = Math.Max(1u, (uint)width >> (int)mipLevel);
+            uint mipH = Math.Max(1u, (uint)height >> (int)mipLevel);
+            ulong blocksX = ((ulong)mipW + 3UL) >> 2;
+            ulong blocksY = ((ulong)mipH + 3UL) >> 2;
+            ulong rowPitch = blocksX * bytesPerBlock;
+            if (rowPitch == 0UL || rowPitch > uint.MaxValue || blocksY > (ulong)Array.MaxLength / rowPitch)
+            {
+                return false;
+            }
+
+            if (ComputeCrunchCrc16(data.Slice(6, headerSize - 6)) != headerCrc16)
+            {
+                return false;
+            }
+
+            if (ComputeCrunchCrc16(data.Slice(headerSize, (int)(dataSize - headerSize))) != dataCrc16)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static byte[]? UnpackCrunch(ReadOnlySpan<byte> data, uint? mipLevel)
+        {
+            uint targetLevel = mipLevel ?? 0u;
+            if (!TryValidateCrunchHeader(data, targetLevel, isUnityCrunch: false))
             {
                 return null;
             }
@@ -581,7 +840,7 @@ namespace Texture2DDecoder
 
         public static byte[]? UnpackUnityCrunch(ReadOnlySpan<byte> data)
         {
-            if (data.Length < MinCrunchHeaderSize)
+            if (!TryValidateCrunchHeader(data, mipLevel: 0u, isUnityCrunch: true))
             {
                 return null;
             }

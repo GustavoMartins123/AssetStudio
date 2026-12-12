@@ -112,9 +112,13 @@ namespace AssetStudio
             if (reader.IsTuanjie)
             {
                 // Tuanjie StreamingResourceEntry m_StreamingEntry: GUID (16B) + Hash128 (16B) + vector<int> formats
+                if (reader.RemainingBytes < 32 || (reader.BaseStream.CanSeek && reader.BaseStream.Length - reader.Position < 32))
+                {
+                    throw new EndOfStreamException($"Texture2D '{m_Name}' (PathID {m_PathID}): truncated Tuanjie StreamingResourceEntry header.");
+                }
                 reader.Position += 32;
                 int formatCount = reader.ReadInt32();
-                reader.CheckArrayLength(formatCount);
+                reader.CheckArrayLength(formatCount, 4);
                 reader.Position += (long)formatCount * 4;
             }
             m_TextureFormat = (TextureFormat)reader.ReadInt32();
@@ -197,8 +201,10 @@ namespace AssetStudio
                 // Fallback para forks que adicionam um padding u32 antes do tamanho da imagem
                 m_StreamData = null;
                 image_data_size = 0;
-                long objectEnd = reader.byteStart + reader.byteSize;
-                if (posBeforeImageData + 8 <= objectEnd && posBeforeImageData + 8 <= reader.BaseStream.Length)
+                long objectEnd = reader.byteStart >= 0 && reader.byteStart <= long.MaxValue - reader.byteSize
+                    ? reader.byteStart + reader.byteSize
+                    : long.MaxValue;
+                if (posBeforeImageData >= 0 && posBeforeImageData <= objectEnd - 8 && (!reader.BaseStream.CanSeek || posBeforeImageData <= reader.BaseStream.Length - 8))
                 {
                     reader.BaseStream.Position = posBeforeImageData + 4; // Pula 4 bytes
                     image_data_size = reader.ReadInt32();
@@ -221,13 +227,17 @@ namespace AssetStudio
             }
             else if (image_data_size > 0)
             {
-                resourceReader = new ResourceReader(reader, reader.BaseStream.Position, image_data_size);
-                long remainingInObj = reader.byteSize - (reader.Position - reader.byteStart);
-                if (image_data_size <= remainingInObj && reader.BaseStream.Position + image_data_size <= reader.BaseStream.Length)
+                long remainingInObj = reader.RemainingBytes;
+                long availableInline = reader.BaseStream.CanSeek
+                    ? Math.Min(remainingInObj, Math.Max(0L, reader.BaseStream.Length - reader.BaseStream.Position))
+                    : remainingInObj;
+                long effectiveImageDataSize = Math.Min((long)image_data_size, availableInline);
+                resourceReader = new ResourceReader(reader, reader.BaseStream.Position, effectiveImageDataSize);
+                if (image_data_size <= availableInline)
                 {
                     reader.BaseStream.Position += image_data_size;
                     reader.AlignStream();
-                    remainingInObj = reader.byteSize - (reader.Position - reader.byteStart);
+                    remainingInObj = reader.RemainingBytes;
                     if (HasStreamData(version) && remainingInObj >= 12)
                     {
                         m_StreamData = new StreamingInfo(reader);

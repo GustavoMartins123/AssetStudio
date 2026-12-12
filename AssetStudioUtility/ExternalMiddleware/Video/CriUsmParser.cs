@@ -124,8 +124,14 @@ namespace AssetStudio.ExternalMiddleware.Video
                 return false;
             }
 
+            if (chunkOffset < 0 || chunkOffset > long.MaxValue - 8L - chunkSize)
+            {
+                error = $"CRI USM chunk '{fourCc}' at offset {chunkOffset} overflows stream offset bounds.";
+                return false;
+            }
+
             long chunkEnd = chunkOffset + 8L + chunkSize;
-            if (streamLength > 0 && chunkEnd > streamLength)
+            if (streamLength >= 0 && chunkEnd > streamLength)
             {
                 error = $"CRI USM chunk '{fourCc}' at offset {chunkOffset} extends beyond stream length ({chunkEnd} > {streamLength}).";
                 return false;
@@ -180,6 +186,7 @@ namespace AssetStudio.ExternalMiddleware.Video
             byte[] headerBuf = new byte[ChunkHeaderSize];
             long position = 0;
             int chunkCount = 0;
+            int headerChunkCount = 0;
             bool sawCrid = false;
             bool containerEncrypted = false;
             ExternalProtectionStatus containerProtection = ExternalProtectionStatus.None;
@@ -205,7 +212,6 @@ namespace AssetStudio.ExternalMiddleware.Video
                 }
 
                 chunkCount++;
-                effectiveLimits.EnsureWithinEntryLimit(chunkCount, $"CRI USM chunks ({sourceName})");
 
                 if (!TryParseChunkHeader(headerBuf, position, streamLength, out var chunk, out string? parseError))
                 {
@@ -254,6 +260,12 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 if (chunk.DataType == CriUsmDataType.Header || chunk.DataType == CriUsmDataType.Metadata)
                 {
+                    // Only header/metadata chunks are buffered and parsed as @UTF tables, so only they count
+                    // against the entry limit. Stream-data chunks are skipped in O(1) memory; long, multi-GB
+                    // movies legitimately contain hundreds of thousands of them.
+                    headerChunkCount++;
+                    effectiveLimits.EnsureWithinEntryLimit(headerChunkCount, $"CRI USM header chunks ({sourceName})");
+
                     if (chunk.PayloadLength > 0)
                     {
                         if (chunk.PayloadLength > MaxUtfChunkPayloadBytes)
@@ -268,9 +280,8 @@ namespace AssetStudio.ExternalMiddleware.Video
                         }
                         else
                         {
-                            byte[] payload = new byte[(int)chunk.PayloadLength];
-                            int read = ReadExactOrEof(stream, payload, 0, payload.Length);
-                            if (read < payload.Length)
+                            byte[]? payload = ReadPayloadIfComplete(stream, (int)chunk.PayloadLength, streamLength >= 0);
+                            if (payload == null)
                             {
                                 diagnostics.Add(new ExternalDiagnostic(
                                     "CRI_USM_TRUNCATED_PAYLOAD",
@@ -590,7 +601,6 @@ namespace AssetStudio.ExternalMiddleware.Video
                             }
 
                             chunkCount++;
-                            limits.EnsureWithinEntryLimit(chunkCount, $"CRI USM demux chunks ({sourceFileName})");
 
                             if (!TryParseChunkHeader(headerBuf, position, streamLength, out var chunk, out _))
                             {
@@ -618,8 +628,10 @@ namespace AssetStudio.ExternalMiddleware.Video
                                         throw new EndOfStreamException($"Unexpected EOF while demuxing CRI USM track '{writerState.Track.TrackId}'.");
                                     }
 
+                                    // Demuxing is a 1:1 copy of payload bytes already present in the source file,
+                                    // so the output is physically bounded by the input size; no decompression
+                                    // limit applies to long, multi-GB movies.
                                     totalWritten += n;
-                                    limits.EnsureWithinDecompressedSizeLimit(totalWritten, 0, sourceFileName);
                                     writerState.Stream.Write(copyBuf, 0, n);
                                     writerState.BytesWritten += n;
                                     remaining -= n;
@@ -1186,6 +1198,45 @@ namespace AssetStudio.ExternalMiddleware.Video
         }
 
         private static char ToPrintableAscii(byte b) => b >= 0x20 && b <= 0x7E ? (char)b : '.';
+
+        /// <summary>
+        /// Reads <paramref name="expectedLength"/> bytes from <paramref name="stream"/>. When the stream length is
+        /// unknown (non-seekable), reads incrementally in bounded chunks so a truncated stream whose header claims
+        /// a large table does not allocate the full declared size upfront.
+        /// </summary>
+        private static byte[]? ReadPayloadIfComplete(Stream stream, int expectedLength, bool hasKnownLength)
+        {
+            if (hasKnownLength || expectedLength <= CopyBufferSize)
+            {
+                byte[] buffer = new byte[expectedLength];
+                return ReadExactOrEof(stream, buffer, 0, expectedLength) == expectedLength ? buffer : null;
+            }
+
+            using var ms = new MemoryStream(CopyBufferSize);
+            byte[] scratch = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+            try
+            {
+                int remaining = expectedLength;
+                while (remaining > 0)
+                {
+                    int toRead = Math.Min(remaining, scratch.Length);
+                    int n = stream.Read(scratch, 0, toRead);
+                    if (n <= 0)
+                    {
+                        return null;
+                    }
+
+                    ms.Write(scratch, 0, n);
+                    remaining -= n;
+                }
+
+                return ms.ToArray();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
+            }
+        }
 
         private static int ReadExactOrEof(Stream stream, byte[] buffer, int offset, int count)
         {

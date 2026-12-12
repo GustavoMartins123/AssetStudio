@@ -148,7 +148,7 @@ namespace AssetStudio
             if (version[0] >= 4) //4.0 and up
             {
                 var m_ChannelsSize = reader.ReadInt32();
-                reader.CheckArrayLength(m_ChannelsSize);
+                reader.CheckArrayLength(m_ChannelsSize, 4);
                 m_Channels = new ChannelInfo[m_ChannelsSize];
                 for (int i = 0; i < m_ChannelsSize; i++)
                 {
@@ -165,7 +165,7 @@ namespace AssetStudio
                 else
                 {
                     var streamCount = reader.ReadInt32();
-                    reader.CheckArrayLength(streamCount);
+                    reader.CheckArrayLength(streamCount, 12);
                     m_Streams = new StreamInfo[streamCount];
                 }
 
@@ -188,7 +188,7 @@ namespace AssetStudio
             {
                 int dataLen = reader.ReadInt32();
                 reader.CheckArrayLength(dataLen);
-                long remainingInObject = reader.byteSize - (reader.Position - reader.byteStart);
+                long remainingInObject = reader.RemainingBytes;
                 const int DeferredThresholdBytes = 16384;
                 if (dataLen >= DeferredThresholdBytes
                     && dataLen <= remainingInObject
@@ -217,11 +217,11 @@ namespace AssetStudio
         {
             var streamCount = m_Channels.Length > 0 ? m_Channels.Max(x => x.stream) + 1 : 0;
             m_Streams = new StreamInfo[streamCount];
-            uint offset = 0;
+            ulong offset = 0;
             for (int s = 0; s < streamCount; s++)
             {
                 uint chnMask = 0;
-                uint stride = 0;
+                ulong stride = 0;
                 for (int chn = 0; chn < m_Channels.Length; chn++)
                 {
                     var m_Channel = m_Channels[chn];
@@ -229,26 +229,57 @@ namespace AssetStudio
                     {
                         if (m_Channel.dimension > 0)
                         {
+                            if (chn >= 32)
+                            {
+                                continue;
+                            }
                             if (version[0] < 2018 && chn == 2 && m_Channel.format == 2) //kShaderChannelColor && kChannelFormatColor
                             {
                                 m_Channel.dimension = 4;
                             }
+                            MeshHelper.VertexFormat vertexFormat;
+                            uint formatSize;
+                            try
+                            {
+                                vertexFormat = MeshHelper.ToVertexFormat(m_Channel.format, version);
+                                formatSize = MeshHelper.GetFormatSize(vertexFormat);
+                            }
+                            catch (ArgumentOutOfRangeException ex)
+                            {
+                                throw new InvalidDataException($"Invalid mesh vertex channel format {m_Channel.format}.", ex);
+                            }
                             chnMask |= 1u << chn;
-                            stride += m_Channel.dimension * MeshHelper.GetFormatSize(MeshHelper.ToVertexFormat(m_Channel.format, version));
+                            stride += (ulong)m_Channel.dimension * formatSize;
+                            if (stride > uint.MaxValue)
+                            {
+                                throw new InvalidDataException($"Vertex stream stride overflow ({stride}).");
+                            }
                         }
                     }
+                }
+                if (offset > uint.MaxValue)
+                {
+                    throw new InvalidDataException($"Vertex stream offset overflow ({offset}).");
                 }
                 m_Streams[s] = new StreamInfo
                 {
                     channelMask = chnMask,
-                    offset = offset,
-                    stride = stride,
+                    offset = (uint)offset,
+                    stride = (uint)stride,
                     dividerOp = 0,
                     frequency = 0
                 };
+                if (stride > 0 && m_VertexCount > (ulong.MaxValue - offset) / stride)
+                {
+                    throw new InvalidDataException($"Vertex stream size overflow (vertexCount={m_VertexCount}, stride={stride}).");
+                }
                 offset += m_VertexCount * stride;
                 //static size_t AlignStreamSize (size_t size) { return (size + (kVertexStreamAlign-1)) & ~(kVertexStreamAlign-1); }
-                offset = (offset + (16u - 1u)) & ~(16u - 1u);
+                if (offset > ulong.MaxValue - 15UL)
+                {
+                    throw new InvalidDataException($"Vertex stream aligned offset overflow ({offset}).");
+                }
+                offset = (offset + 15UL) & ~15UL;
             }
         }
 
@@ -394,7 +425,7 @@ namespace AssetStudio
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
             {
                 int numVerts = reader.ReadInt32();
-                reader.CheckArrayLength(numVerts);
+                reader.CheckArrayLength(numVerts, 40);
                 vertices = new BlendShapeVertex[numVerts];
                 for (int i = 0; i < numVerts; i++)
                 {
@@ -402,7 +433,7 @@ namespace AssetStudio
                 }
 
                 int numShapes = reader.ReadInt32();
-                reader.CheckArrayLength(numShapes);
+                reader.CheckArrayLength(numShapes, 12);
                 shapes = new MeshBlendShape[numShapes];
                 for (int i = 0; i < numShapes; i++)
                 {
@@ -410,7 +441,7 @@ namespace AssetStudio
                 }
 
                 int numChannels = reader.ReadInt32();
-                reader.CheckArrayLength(numChannels);
+                reader.CheckArrayLength(numChannels, 16);
                 channels = new MeshBlendShapeChannel[numChannels];
                 for (int i = 0; i < numChannels; i++)
                 {
@@ -422,7 +453,7 @@ namespace AssetStudio
             else
             {
                 var m_ShapesSize = reader.ReadInt32();
-                reader.CheckArrayLength(m_ShapesSize);
+                reader.CheckArrayLength(m_ShapesSize, 38);
                 var m_Shapes = new MeshBlendShape[m_ShapesSize];
                 for (int i = 0; i < m_ShapesSize; i++)
                 {
@@ -430,7 +461,7 @@ namespace AssetStudio
                 }
                 reader.AlignStream();
                 var m_ShapeVerticesSize = reader.ReadInt32();
-                reader.CheckArrayLength(m_ShapeVerticesSize);
+                reader.CheckArrayLength(m_ShapeVerticesSize, 40);
                 var m_ShapeVertices = new BlendShapeVertex[m_ShapeVerticesSize]; //MeshBlendShapeVertex
                 for (int i = 0; i < m_ShapeVerticesSize; i++)
                 {
@@ -561,33 +592,42 @@ namespace AssetStudio
 
         public List<uint> m_Indices = new List<uint>();
 
+        private static void SkipBytesChecked(ObjectReader reader, long byteCount)
+        {
+            if (byteCount < 0 || reader.RemainingBytes < byteCount || (reader.BaseStream.CanSeek && reader.BaseStream.Length - reader.Position < byteCount))
+            {
+                throw new EndOfStreamException($"Cannot skip {byteCount} bytes; only {reader.RemainingBytes} bytes remain in mesh object.");
+            }
+            reader.Position += byteCount;
+        }
+
         private static TuanjieVirtualGeometryData? ReadTuanjieMeshExtraData(ObjectReader reader)
         {
             // Tuanjie inserts GIFacetMesh, GISDFMesh, and SharedClusterData between m_KeepIndices and m_IndexFormat.
             // 1) GIFacetMesh: MinMaxAABB (24B) + bool m_doubleSide (aligned) + vector<GIFacetInfo> (52B each aligned)
-            reader.Position += 24;
+            SkipBytesChecked(reader, 24);
             _ = reader.ReadBoolean();
             reader.AlignStream();
             int facetCount = reader.ReadInt32();
-            reader.CheckArrayLength(facetCount);
+            reader.CheckArrayLength(facetCount, 52);
             for (int i = 0; i < facetCount; i++)
             {
-                reader.Position += 48; // Matrix3x4f
+                SkipBytesChecked(reader, 48); // Matrix3x4f
                 _ = reader.ReadByte(); // orientation
                 reader.AlignStream();
             }
 
             // 2) GISDFMesh: AABB (24B) + float sdfGenBias (4B) + bool is2Sided (aligned) + vector<GISDFMeshLOD>
-            reader.Position += 28;
+            SkipBytesChecked(reader, 28);
             _ = reader.ReadBoolean();
             reader.AlignStream();
             int lodCount = reader.ReadInt32();
-            reader.CheckArrayLength(lodCount);
+            reader.CheckArrayLength(lodCount, 52);
             for (int i = 0; i < lodCount; i++)
             {
-                reader.Position += 44; // 3x uint brickMappingSize + 6x float scale/bias + 2x float SDFDecodeScale/Bias
+                SkipBytesChecked(reader, 44); // 3x uint brickMappingSize + 6x float scale/bias + 2x float SDFDecodeScale/Bias
                 int brickIdsCount = reader.ReadInt32();
-                reader.CheckArrayLength(brickIdsCount);
+                reader.CheckArrayLength(brickIdsCount, 4);
                 reader.Position += (long)brickIdsCount * 4;
                 int brickDataCount = reader.ReadInt32();
                 reader.CheckArrayLength(brickDataCount);
@@ -604,7 +644,7 @@ namespace AssetStudio
             reader.AlignStream();
 
             int hierarchyNodeCount = reader.ReadInt32();
-            reader.CheckArrayLength(hierarchyNodeCount);
+            reader.CheckArrayLength(hierarchyNodeCount, TuanjieVirtualGeometryDecoder.HierarchyNodeByteSize);
             var hierarchyNodes = hierarchyNodeCount > 0 ? new TuanjieVgHierarchyNode[hierarchyNodeCount] : Array.Empty<TuanjieVgHierarchyNode>();
             for (int i = 0; i < hierarchyNodeCount; i++)
             {
@@ -613,7 +653,7 @@ namespace AssetStudio
             }
 
             int pageStreamingInfoCount = reader.ReadInt32();
-            reader.CheckArrayLength(pageStreamingInfoCount);
+            reader.CheckArrayLength(pageStreamingInfoCount, TuanjieVirtualGeometryDecoder.PageStreamingInfoByteSize);
             var pageInfos = pageStreamingInfoCount > 0 ? new TuanjieVgPageStreamingInfo[pageStreamingInfoCount] : Array.Empty<TuanjieVgPageStreamingInfo>();
             for (int i = 0; i < pageStreamingInfoCount; i++)
             {
@@ -622,7 +662,7 @@ namespace AssetStudio
             }
 
             int depIndicesCount = reader.ReadInt32();
-            reader.CheckArrayLength(depIndicesCount);
+            reader.CheckArrayLength(depIndicesCount, 4);
             uint[] depIndices = depIndicesCount > 0 ? reader.ReadUInt32Array(depIndicesCount) : Array.Empty<uint>();
 
             int streamableClusterSize = reader.ReadInt32();
@@ -678,24 +718,34 @@ namespace AssetStudio
             if (version[0] == 2 && version[1] <= 5) //2.5 and down
             {
                 int m_IndexBuffer_size = reader.ReadInt32();
+                reader.CheckArrayLength(m_IndexBuffer_size);
 
                 if (m_Use16BitIndices)
                 {
-                    m_IndexBuffer = new uint[m_IndexBuffer_size / 2];
-                    for (int i = 0; i < m_IndexBuffer_size / 2; i++)
+                    int indexCount = m_IndexBuffer_size / 2;
+                    m_IndexBuffer = new uint[indexCount];
+                    for (int i = 0; i < indexCount; i++)
                     {
                         m_IndexBuffer[i] = reader.ReadUInt16();
+                    }
+                    if ((m_IndexBuffer_size & 1) != 0)
+                    {
+                        _ = reader.ReadByte();
                     }
                     reader.AlignStream();
                 }
                 else
                 {
                     m_IndexBuffer = reader.ReadUInt32Array(m_IndexBuffer_size / 4);
+                    if ((m_IndexBuffer_size & 3) != 0)
+                    {
+                        SkipBytesChecked(reader, m_IndexBuffer_size & 3);
+                    }
                 }
             }
 
             int m_SubMeshesSize = reader.ReadInt32();
-            reader.CheckArrayLength(m_SubMeshesSize);
+            reader.CheckArrayLength(m_SubMeshesSize, version[0] >= 3 ? 44 : 12);
             m_SubMeshes = new SubMesh[m_SubMeshesSize];
             for (int i = 0; i < m_SubMeshesSize; i++)
             {
@@ -719,7 +769,7 @@ namespace AssetStudio
                 if (version[0] >= 2019) //2019 and up
                 {
                     var m_BonesAABBSize = reader.ReadInt32();
-                    reader.CheckArrayLength(m_BonesAABBSize);
+                    reader.CheckArrayLength(m_BonesAABBSize, 24);
                     var m_BonesAABB = new MinMaxAABB[m_BonesAABBSize];
                     for (int i = 0; i < m_BonesAABBSize; i++)
                     {
@@ -757,7 +807,8 @@ namespace AssetStudio
                 }
 
                 int m_IndexBuffer_size = reader.ReadInt32();
-                long remainingIdxObjectBytes = reader.byteSize - (reader.Position - reader.byteStart);
+                reader.CheckArrayLength(m_IndexBuffer_size);
+                long remainingIdxObjectBytes = reader.RemainingBytes;
                 if (canDeferInline
                     && m_IndexBuffer_size >= 16384
                     && m_IndexBuffer_size <= remainingIdxObjectBytes
@@ -775,27 +826,36 @@ namespace AssetStudio
                 }
                 else if (m_Use16BitIndices)
                 {
-                    m_IndexBuffer = new uint[m_IndexBuffer_size / 2];
-                    for (int i = 0; i < m_IndexBuffer_size / 2; i++)
+                    int indexCount = m_IndexBuffer_size / 2;
+                    m_IndexBuffer = new uint[indexCount];
+                    for (int i = 0; i < indexCount; i++)
                     {
                         m_IndexBuffer[i] = reader.ReadUInt16();
+                    }
+                    if ((m_IndexBuffer_size & 1) != 0)
+                    {
+                        _ = reader.ReadByte();
                     }
                     reader.AlignStream();
                 }
                 else
                 {
                     m_IndexBuffer = reader.ReadUInt32Array(m_IndexBuffer_size / 4);
+                    if ((m_IndexBuffer_size & 3) != 0)
+                    {
+                        SkipBytesChecked(reader, m_IndexBuffer_size & 3);
+                    }
                 }
             }
 
             if (version[0] < 3 || (version[0] == 3 && version[1] < 5)) //3.4.2 and earlier
             {
                 m_VertexCount = reader.ReadInt32();
-                reader.CheckArrayLength(m_VertexCount);
-                m_Vertices = reader.ReadSingleArray(m_VertexCount * 3); //Vector3
+                reader.CheckArrayLength(m_VertexCount, 12);
+                m_Vertices = reader.ReadSingleArray(checked(m_VertexCount * 3)); //Vector3
 
                 var skinSize = reader.ReadInt32();
-                reader.CheckArrayLength(skinSize);
+                reader.CheckArrayLength(skinSize, 32);
                 m_Skin = new BoneWeights4[skinSize];
                 for (int s = 0; s < m_Skin.Length; s++)
                 {
@@ -804,15 +864,20 @@ namespace AssetStudio
 
                 m_BindPose = reader.ReadMatrixArray();
 
-                m_UV0 = reader.ReadSingleArray(reader.ReadInt32() * 2); //Vector2
+                int uv0Count = reader.ReadInt32();
+                reader.CheckArrayLength(uv0Count, 8);
+                m_UV0 = reader.ReadSingleArray(checked(uv0Count * 2)); //Vector2
 
-                m_UV1 = reader.ReadSingleArray(reader.ReadInt32() * 2); //Vector2
+                int uv1Count = reader.ReadInt32();
+                reader.CheckArrayLength(uv1Count, 8);
+                m_UV1 = reader.ReadSingleArray(checked(uv1Count * 2)); //Vector2
 
                 if (version[0] == 2 && version[1] <= 5) //2.5 and down
                 {
                     int m_TangentSpace_size = reader.ReadInt32();
-                    m_Normals = new float[m_TangentSpace_size * 3];
-                    m_Tangents = new float[m_TangentSpace_size * 4];
+                    reader.CheckArrayLength(m_TangentSpace_size, 28);
+                    m_Normals = new float[checked(m_TangentSpace_size * 3)];
+                    m_Tangents = new float[checked(m_TangentSpace_size * 4)];
                     for (int v = 0; v < m_TangentSpace_size; v++)
                     {
                         m_Normals[v * 3] = reader.ReadSingle();
@@ -826,9 +891,13 @@ namespace AssetStudio
                 }
                 else //2.6.0 and later
                 {
-                    m_Tangents = reader.ReadSingleArray(reader.ReadInt32() * 4); //Vector4
+                    int tangentCount = reader.ReadInt32();
+                    reader.CheckArrayLength(tangentCount, 16);
+                    m_Tangents = reader.ReadSingleArray(checked(tangentCount * 4)); //Vector4
 
-                    m_Normals = reader.ReadSingleArray(reader.ReadInt32() * 3); //Vector3
+                    int normalCount = reader.ReadInt32();
+                    reader.CheckArrayLength(normalCount, 12);
+                    m_Normals = reader.ReadSingleArray(checked(normalCount * 3)); //Vector3
                 }
             }
             else
@@ -836,7 +905,7 @@ namespace AssetStudio
                 if (version[0] < 2018 || (version[0] == 2018 && version[1] < 2)) //2018.2 down
                 {
                     var skinSize = reader.ReadInt32();
-                    reader.CheckArrayLength(skinSize);
+                    reader.CheckArrayLength(skinSize, 32);
                     m_Skin = new BoneWeights4[skinSize];
                     for (int s = 0; s < m_Skin.Length; s++)
                     {
@@ -857,19 +926,22 @@ namespace AssetStudio
                 m_CompressedMesh = new CompressedMesh(reader);
             }
 
-            reader.Position += 24; //AABB m_LocalAABB
+            SkipBytesChecked(reader, 24); //AABB m_LocalAABB
 
             if (version[0] < 3 || (version[0] == 3 && version[1] <= 4)) //3.4.2 and earlier
             {
                 int m_Colors_size = reader.ReadInt32();
-                m_Colors = new float[m_Colors_size * 4];
-                for (int v = 0; v < m_Colors_size * 4; v++)
+                reader.CheckArrayLength(m_Colors_size, 4);
+                int colorComponentCount = checked(m_Colors_size * 4);
+                m_Colors = new float[colorComponentCount];
+                for (int v = 0; v < colorComponentCount; v++)
                 {
                     m_Colors[v] = (float)reader.ReadByte() / 0xFF;
                 }
 
                 int m_CollisionTriangles_size = reader.ReadInt32();
-                reader.Position += m_CollisionTriangles_size * 4; //UInt32 indices
+                reader.CheckArrayLength(m_CollisionTriangles_size, 4);
+                reader.Position += (long)m_CollisionTriangles_size * 4; //UInt32 indices
                 int m_CollisionVertexCount = reader.ReadInt32();
             }
 
@@ -916,11 +988,11 @@ namespace AssetStudio
                 var m_NumLevels = reader.ReadInt32();
                 reader.AlignStream();
                 var m_LodSubMeshesSize = reader.ReadInt32();
-                reader.CheckArrayLength(m_LodSubMeshesSize);
+                reader.CheckArrayLength(m_LodSubMeshesSize, 4);
                 for (int i = 0; i < m_LodSubMeshesSize; i++)
                 {
                     var m_LevelsSize = reader.ReadInt32();
-                    reader.CheckArrayLength(m_LevelsSize);
+                    reader.CheckArrayLength(m_LevelsSize, 8);
                     for (int j = 0; j < m_LevelsSize; j++)
                     {
                         var m_IndexStart = reader.ReadUInt32();
@@ -1086,11 +1158,11 @@ namespace AssetStudio
         {
             if (m_VertexData?.m_VertexCount > 0)
             {
-                return (int)m_VertexData.m_VertexCount;
+                return (int)Math.Min(m_VertexData.m_VertexCount, (uint)int.MaxValue);
             }
             if (m_CompressedMesh?.m_Vertices?.m_NumItems > 0)
             {
-                return (int)m_CompressedMesh.m_Vertices.m_NumItems / 3;
+                return (int)(m_CompressedMesh.m_Vertices.m_NumItems / 3u);
             }
             return m_VertexCount;
         }
@@ -1233,6 +1305,11 @@ namespace AssetStudio
                 return;
             }
 
+            if (m_VertexData.m_VertexCount > int.MaxValue)
+            {
+                throw new InvalidDataException($"Mesh vertex count {m_VertexData.m_VertexCount} exceeds supported signed 32-bit range.");
+            }
+
             m_VertexCount = (int)m_VertexData.m_VertexCount;
             bool hasBlendWeights = false;
             bool hasBlendIndices = false;
@@ -1243,17 +1320,39 @@ namespace AssetStudio
                 var m_Channel = m_VertexData.m_Channels[chn];
                 if (m_Channel.dimension > 0)
                 {
+                    if (chn >= 32)
+                    {
+                        continue;
+                    }
+                    if (m_Channel.stream >= m_VertexData.m_Streams.Length)
+                    {
+                        throw new InvalidDataException($"Vertex channel {chn} references out-of-range stream {m_Channel.stream} (stream count {m_VertexData.m_Streams.Length}).");
+                    }
                     var m_Stream = m_VertexData.m_Streams[m_Channel.stream];
-                    var channelMask = new BitArray(new[] { (int)m_Stream.channelMask });
-                    if (channelMask.Get(chn))
+                    if ((m_Stream.channelMask & (1u << chn)) != 0)
                     {
                         if (version[0] < 2018 && chn == 2 && m_Channel.format == 2) //kShaderChannelColor && kChannelFormatColor
                         {
                             m_Channel.dimension = 4;
                         }
 
-                        var vertexFormat = MeshHelper.ToVertexFormat(m_Channel.format, version);
-                        int baseOffset = (int)m_Stream.offset + m_Channel.offset;
+                        MeshHelper.VertexFormat vertexFormat;
+                        try
+                        {
+                            vertexFormat = MeshHelper.ToVertexFormat(m_Channel.format, version);
+                        }
+                        catch (ArgumentOutOfRangeException ex)
+                        {
+                            throw new InvalidDataException($"Invalid vertex channel format {m_Channel.format} on channel {chn}.", ex);
+                        }
+
+                        long baseOffsetLong = (long)m_Stream.offset + m_Channel.offset;
+                        if (baseOffsetLong > int.MaxValue || m_Stream.stride > int.MaxValue)
+                        {
+                            throw new InvalidDataException($"Vertex stream layout overflow (offset={baseOffsetLong}, stride={m_Stream.stride}).");
+                        }
+
+                        int baseOffset = (int)baseOffsetLong;
                         int streamStride = (int)m_Stream.stride;
                         bool isBigEndian = reader.Endian == EndianType.BigEndian;
 
@@ -1317,7 +1416,8 @@ namespace AssetStudio
                                     }
                                     {
                                         int weightCount = m_Channel.dimension;
-                                        for (int i = 0; i < m_VertexCount; i++)
+                                        int skinCount = Math.Min(m_VertexCount, m_Skin.Length);
+                                        for (int i = 0; i < skinCount; i++)
                                         {
                                             if (weightCount > m_Skin[i].weight.Length)
                                             {
@@ -1343,7 +1443,8 @@ namespace AssetStudio
                                     }
                                     {
                                         int indexCount = m_Channel.dimension;
-                                        for (int i = 0; i < m_VertexCount; i++)
+                                        int skinCount = Math.Min(m_VertexCount, m_Skin.Length);
+                                        for (int i = 0; i < skinCount; i++)
                                         {
                                             if (indexCount > m_Skin[i].boneIndex.Length)
                                             {
@@ -1403,31 +1504,43 @@ namespace AssetStudio
             {
                 if (blendIndicesDim == 2 && m_VariableBoneCountWeights != null && m_VariableBoneCountWeights.Length > 0)
                 {
+                    ulong weightBufferLen = (ulong)m_VariableBoneCountWeights.Length;
                     for (int i = 0; i < m_VertexCount && i < m_Skin.Length; i++)
                     {
-                        uint start = (uint)m_Skin[i].boneIndex[0];
+                        if (m_Skin[i].boneIndex.Length < 2)
+                        {
+                            continue;
+                        }
+                        ulong start = (uint)m_Skin[i].boneIndex[0];
                         int count = m_Skin[i].boneIndex[1];
                         if (count <= 0)
                         {
                             continue;
                         }
+                        ulong end = start + (ulong)(uint)count;
+                        bool isPairFormat = end <= weightBufferLen / 2UL;
+                        bool isPackedFormat = !isPairFormat && end <= weightBufferLen;
+                        if (!isPairFormat && !isPackedFormat)
+                        {
+                            throw new InvalidDataException($"Variable bone weight range [{start}, {end}) exceeds m_VariableBoneCountWeights length {weightBufferLen}.");
+                        }
                         int slotCount = Math.Max(4, count);
                         var newIndices = new int[slotCount];
                         var newWeights = new float[slotCount];
-                        if ((ulong)(start + (uint)count) * 2UL <= (ulong)m_VariableBoneCountWeights.Length)
+                        if (isPairFormat)
                         {
                             for (int k = 0; k < count; k++)
                             {
-                                uint pairOffset = (start + (uint)k) * 2u;
+                                int pairOffset = (int)((start + (ulong)(uint)k) * 2UL);
                                 newIndices[k] = (int)m_VariableBoneCountWeights[pairOffset];
-                                newWeights[k] = BitConverter.UInt32BitsToSingle(m_VariableBoneCountWeights[pairOffset + 1u]);
+                                newWeights[k] = BitConverter.UInt32BitsToSingle(m_VariableBoneCountWeights[pairOffset + 1]);
                             }
                         }
-                        else if ((ulong)(start + (uint)count) <= (ulong)m_VariableBoneCountWeights.Length)
+                        else
                         {
                             for (int k = 0; k < count; k++)
                             {
-                                uint packed = m_VariableBoneCountWeights[start + (uint)k];
+                                uint packed = m_VariableBoneCountWeights[(int)(start + (ulong)(uint)k)];
                                 newIndices[k] = (int)(packed & 0xFFFFu);
                                 newWeights[k] = (packed >> 16) / 65535f;
                             }
@@ -1456,15 +1569,60 @@ namespace AssetStudio
                 return;
             }
 
+            // Compute physically backed upper bounds for zero-bit (0-byte-data) compressed vectors so a corrupt
+            // m_NumItems with m_BitSize == 0 cannot amplify 0 input bytes into tens of megabytes of allocations.
+            ulong backedIndexUpperBound = (ulong)(m_IndexBuffer?.Length ?? 0);
+            if (m_CompressedMesh.m_Triangles.m_BitSize > 0 && m_CompressedMesh.m_Triangles.m_Data != null)
+            {
+                ulong triFromData = ((ulong)m_CompressedMesh.m_Triangles.m_Data.Length * 8UL) / m_CompressedMesh.m_Triangles.m_BitSize;
+                if (triFromData > backedIndexUpperBound)
+                {
+                    backedIndexUpperBound = triFromData;
+                }
+            }
+            ulong subMeshMaxIndexEnd = 0;
+            ulong subMeshVertexBound = 0;
+            if (m_SubMeshes != null)
+            {
+                ulong idxDiv = m_Use16BitIndices ? 2UL : 4UL;
+                foreach (var sm in m_SubMeshes)
+                {
+                    ulong end = (sm.firstByte / idxDiv) + sm.indexCount;
+                    if (end > subMeshMaxIndexEnd)
+                    {
+                        subMeshMaxIndexEnd = end;
+                    }
+                    ulong vEnd = (ulong)sm.firstVertex + sm.vertexCount;
+                    if (vEnd > subMeshVertexBound)
+                    {
+                        subMeshVertexBound = vEnd;
+                    }
+                }
+            }
+
             //Vertex
             if (m_CompressedMesh.m_Vertices.m_NumItems > 0)
             {
-                m_VertexCount = (int)m_CompressedMesh.m_Vertices.m_NumItems / 3;
+                if (m_CompressedMesh.m_Vertices.m_BitSize == 0)
+                {
+                    ulong claimedVertices = m_CompressedMesh.m_Vertices.m_NumItems / 3UL;
+                    ulong backedVertices = Math.Max((ulong)Math.Max(0, m_VertexCount), backedIndexUpperBound);
+                    ulong allowedZeroBitVertices = subMeshVertexBound > 0 ? Math.Min(subMeshVertexBound, Math.Max(backedVertices, 4096UL)) : backedVertices;
+                    if (claimedVertices > allowedZeroBitVertices)
+                    {
+                        throw new InvalidDataException($"Zero-bit compressed vertex count ({claimedVertices}) exceeds backed mesh bounds ({allowedZeroBitVertices}).");
+                    }
+                }
                 m_Vertices = m_CompressedMesh.m_Vertices.UnpackFloats(3, 3 * 4);
+                m_VertexCount = m_Vertices.Length / 3;
             }
             //UV
             if (m_CompressedMesh.m_UV.m_NumItems > 0)
             {
+                if (m_VertexCount < 0)
+                {
+                    throw new InvalidDataException($"Invalid mesh vertex count {m_VertexCount} for compressed UV unpacking.");
+                }
                 var m_UVInfo = m_CompressedMesh.m_UVInfo;
                 if (m_UVInfo != 0)
                 {
@@ -1483,16 +1641,23 @@ namespace AssetStudio
                             var uvDim = 1 + (int)(texCoordBits & kUVDimensionMask);
                             var m_UV = m_CompressedMesh.m_UV.UnpackFloats(uvDim, uvDim * 4, uvSrcOffset, m_VertexCount);
                             SetUV(uv, m_UV);
-                            uvSrcOffset += uvDim * m_VertexCount;
+                            try
+                            {
+                                uvSrcOffset = checked(uvSrcOffset + checked(uvDim * m_VertexCount));
+                            }
+                            catch (OverflowException ex)
+                            {
+                                throw new InvalidDataException("Compressed UV offset overflow.", ex);
+                            }
                         }
                     }
                 }
                 else
                 {
                     m_UV0 = m_CompressedMesh.m_UV.UnpackFloats(2, 2 * 4, 0, m_VertexCount);
-                    if (m_CompressedMesh.m_UV.m_NumItems >= m_VertexCount * 4)
+                    if (m_CompressedMesh.m_UV.m_NumItems >= (long)m_VertexCount * 4L)
                     {
-                        m_UV1 = m_CompressedMesh.m_UV.UnpackFloats(2, 2 * 4, m_VertexCount * 2, m_VertexCount);
+                        m_UV1 = m_CompressedMesh.m_UV.UnpackFloats(2, 2 * 4, checked(m_VertexCount * 2), m_VertexCount);
                     }
                 }
             }
@@ -1501,10 +1666,19 @@ namespace AssetStudio
             {
                 if (m_CompressedMesh.m_BindPoses?.m_NumItems > 0)
                 {
-                    m_BindPose = new Matrix4x4[m_CompressedMesh.m_BindPoses.m_NumItems / 16];
+                    if (m_CompressedMesh.m_BindPoses.m_BitSize == 0)
+                    {
+                        ulong maxBones = Math.Max((ulong)(m_BoneNameHashes?.Length ?? 0), (ulong)Math.Max(0, m_VertexCount));
+                        if (m_CompressedMesh.m_BindPoses.m_NumItems / 16UL > maxBones)
+                        {
+                            throw new InvalidDataException($"Zero-bit compressed bind pose count ({m_CompressedMesh.m_BindPoses.m_NumItems / 16UL}) exceeds backed bone bounds ({maxBones}).");
+                        }
+                    }
                     var m_BindPoses_Unpacked = m_CompressedMesh.m_BindPoses.UnpackFloats(16, 4 * 16);
+                    int matrixCount = m_BindPoses_Unpacked.Length / 16;
+                    m_BindPose = new Matrix4x4[matrixCount];
                     var buffer = new float[16];
-                    for (int i = 0; i < m_BindPose.Length; i++)
+                    for (int i = 0; i < matrixCount; i++)
                     {
                         Array.Copy(m_BindPoses_Unpacked, i * 16, buffer, 0, 16);
                         m_BindPose[i] = new Matrix4x4(buffer);
@@ -1514,10 +1688,24 @@ namespace AssetStudio
             //Normal
             if (m_CompressedMesh.m_Normals.m_NumItems > 0)
             {
+                uint expectedNormalCount = m_CompressedMesh.m_Normals.m_NumItems / 2u;
+                if (m_CompressedMesh.m_NormalSigns.m_NumItems < expectedNormalCount)
+                {
+                    throw new InvalidDataException($"Compressed normal signs count ({m_CompressedMesh.m_NormalSigns.m_NumItems}) is smaller than normal count ({expectedNormalCount}).");
+                }
+                if (m_CompressedMesh.m_Normals.m_BitSize == 0 && expectedNormalCount > (ulong)Math.Max(0, m_VertexCount))
+                {
+                    throw new InvalidDataException($"Zero-bit compressed normal count ({expectedNormalCount}) exceeds mesh vertex count ({m_VertexCount}).");
+                }
                 var normalData = m_CompressedMesh.m_Normals.UnpackFloats(2, 4 * 2);
                 var signs = m_CompressedMesh.m_NormalSigns.UnpackInts();
-                m_Normals = new float[m_CompressedMesh.m_Normals.m_NumItems / 2 * 3];
-                for (int i = 0; i < m_CompressedMesh.m_Normals.m_NumItems / 2; ++i)
+                int normalCount = normalData.Length / 2;
+                if (signs.Length < normalCount)
+                {
+                    throw new InvalidDataException($"Compressed normal signs count ({signs.Length}) is smaller than normal count ({normalCount}).");
+                }
+                m_Normals = new float[checked(normalCount * 3)];
+                for (int i = 0; i < normalCount; ++i)
                 {
                     var x = normalData[i * 2 + 0];
                     var y = normalData[i * 2 + 1];
@@ -1544,10 +1732,24 @@ namespace AssetStudio
             //Tangent
             if (m_CompressedMesh.m_Tangents.m_NumItems > 0)
             {
+                uint expectedTangentCount = m_CompressedMesh.m_Tangents.m_NumItems / 2u;
+                if (m_CompressedMesh.m_TangentSigns.m_NumItems < (ulong)expectedTangentCount * 2UL)
+                {
+                    throw new InvalidDataException($"Compressed tangent signs count ({m_CompressedMesh.m_TangentSigns.m_NumItems}) is smaller than required ({(ulong)expectedTangentCount * 2UL}).");
+                }
+                if (m_CompressedMesh.m_Tangents.m_BitSize == 0 && expectedTangentCount > (ulong)Math.Max(0, m_VertexCount))
+                {
+                    throw new InvalidDataException($"Zero-bit compressed tangent count ({expectedTangentCount}) exceeds mesh vertex count ({m_VertexCount}).");
+                }
                 var tangentData = m_CompressedMesh.m_Tangents.UnpackFloats(2, 4 * 2);
                 var signs = m_CompressedMesh.m_TangentSigns.UnpackInts();
-                m_Tangents = new float[m_CompressedMesh.m_Tangents.m_NumItems / 2 * 4];
-                for (int i = 0; i < m_CompressedMesh.m_Tangents.m_NumItems / 2; ++i)
+                int tangentCount = tangentData.Length / 2;
+                if (signs.Length < (long)tangentCount * 2L)
+                {
+                    throw new InvalidDataException($"Compressed tangent signs count ({signs.Length}) is smaller than required ({(long)tangentCount * 2L}).");
+                }
+                m_Tangents = new float[checked(tangentCount * 4)];
+                for (int i = 0; i < tangentCount; ++i)
                 {
                     var x = tangentData[i * 2 + 0];
                     var y = tangentData[i * 2 + 1];
@@ -1578,14 +1780,28 @@ namespace AssetStudio
             {
                 if (m_CompressedMesh.m_FloatColors?.m_NumItems > 0)
                 {
+                    if (m_CompressedMesh.m_FloatColors.m_BitSize == 0 && m_CompressedMesh.m_FloatColors.m_NumItems > (ulong)Math.Max(0, m_VertexCount) * 4UL)
+                    {
+                        throw new InvalidDataException($"Zero-bit compressed float color count ({m_CompressedMesh.m_FloatColors.m_NumItems}) exceeds mesh vertex count ({m_VertexCount}).");
+                    }
                     m_Colors = m_CompressedMesh.m_FloatColors.UnpackFloats(1, 4);
                 }
             }
             //Skin
             if (m_CompressedMesh.m_Weights.m_NumItems > 0)
             {
+                if (m_VertexCount <= 0
+                    || m_CompressedMesh.m_BoneIndices.m_NumItems < m_CompressedMesh.m_Weights.m_NumItems
+                    || (m_CompressedMesh.m_Weights.m_BitSize == 0 && m_CompressedMesh.m_Weights.m_NumItems > (ulong)m_VertexCount * 3UL))
+                {
+                    throw new InvalidDataException($"Compressed mesh skin weight count ({m_CompressedMesh.m_Weights.m_NumItems}) is inconsistent with vertex count ({m_VertexCount}) or bone index count ({m_CompressedMesh.m_BoneIndices.m_NumItems}).");
+                }
                 var weights = m_CompressedMesh.m_Weights.UnpackInts();
                 var boneIndices = m_CompressedMesh.m_BoneIndices.UnpackInts();
+                if (m_Vertices == null && m_VertexCount > weights.Length)
+                {
+                    throw new InvalidDataException($"Compressed mesh skin vertex count ({m_VertexCount}) is inconsistent with backing vertex/weight data (weights={weights.Length}).");
+                }
 
                 InitMSkin();
 
@@ -1594,8 +1810,13 @@ namespace AssetStudio
                 int j = 0;
                 int sum = 0;
 
-                for (int i = 0; i < m_CompressedMesh.m_Weights.m_NumItems; i++)
+                for (int i = 0; i < weights.Length; i++)
                 {
+                    if (bonePos >= m_Skin.Length || boneIndexPos >= boneIndices.Length)
+                    {
+                        throw new InvalidDataException($"Compressed skin stream exceeded vertex skin ({m_Skin.Length}) or bone index ({boneIndices.Length}) bounds.");
+                    }
+
                     //read bone index and weight.
                     m_Skin[bonePos].weight[j] = weights[i] / 31.0f;
                     m_Skin[bonePos].boneIndex[j] = boneIndices[boneIndexPos++];
@@ -1618,6 +1839,10 @@ namespace AssetStudio
                     //missing bone index. continue with next vertex.
                     else if (j == 3)
                     {
+                        if (boneIndexPos >= boneIndices.Length)
+                        {
+                            throw new InvalidDataException($"Compressed skin stream missing fourth bone index at position {boneIndexPos} (length {boneIndices.Length}).");
+                        }
                         m_Skin[bonePos].weight[j] = (31 - sum) / 31.0f;
                         m_Skin[bonePos].boneIndex[j] = boneIndices[boneIndexPos++];
                         bonePos++;
@@ -1629,6 +1854,14 @@ namespace AssetStudio
             //IndexBuffer
             if (m_CompressedMesh.m_Triangles.m_NumItems > 0)
             {
+                if (m_CompressedMesh.m_Triangles.m_BitSize == 0)
+                {
+                    ulong allowedZeroBitIndices = subMeshMaxIndexEnd > 0 ? Math.Min(subMeshMaxIndexEnd, Math.Max(backedIndexUpperBound, 4096UL)) : backedIndexUpperBound;
+                    if (m_CompressedMesh.m_Triangles.m_NumItems > allowedZeroBitIndices)
+                    {
+                        throw new InvalidDataException($"Zero-bit compressed triangle index count ({m_CompressedMesh.m_Triangles.m_NumItems}) exceeds backed submesh bounds ({allowedZeroBitIndices}).");
+                    }
+                }
                 m_IndexBuffer = Array.ConvertAll(m_CompressedMesh.m_Triangles.UnpackInts(), x => (uint)x);
             }
             //Color
@@ -1636,13 +1869,21 @@ namespace AssetStudio
             {
                 if (!m_CompressedColorsAdjusted)
                 {
+                    if (m_CompressedMesh.m_Colors.m_NumItems > uint.MaxValue / 4u)
+                    {
+                        throw new InvalidDataException($"Compressed color count overflow ({m_CompressedMesh.m_Colors.m_NumItems}).");
+                    }
                     m_CompressedMesh.m_Colors.m_NumItems *= 4;
                     m_CompressedMesh.m_Colors.m_BitSize /= 4;
                     m_CompressedColorsAdjusted = true;
                 }
+                if (m_CompressedMesh.m_Colors.m_BitSize == 0 && m_CompressedMesh.m_Colors.m_NumItems > (ulong)Math.Max(0, m_VertexCount) * 4UL)
+                {
+                    throw new InvalidDataException($"Zero-bit compressed color count ({m_CompressedMesh.m_Colors.m_NumItems}) exceeds mesh vertex count ({m_VertexCount}).");
+                }
                 var tempColors = m_CompressedMesh.m_Colors.UnpackInts();
-                m_Colors = new float[m_CompressedMesh.m_Colors.m_NumItems];
-                for (int v = 0; v < m_CompressedMesh.m_Colors.m_NumItems; v++)
+                m_Colors = new float[tempColors.Length];
+                for (int v = 0; v < tempColors.Length; v++)
                 {
                     m_Colors[v] = tempColors[v] / 255f;
                 }
@@ -1687,42 +1928,48 @@ namespace AssetStudio
                 }
             }
 
+            ulong indexBufferLength = (ulong)(m_IndexBuffer?.Length ?? 0);
             foreach (var m_SubMesh in m_SubMeshes)
             {
-                var firstIndex = m_SubMesh.firstByte / 2;
-                if (!m_Use16BitIndices)
-                {
-                    firstIndex /= 2;
-                }
-                var indexCount = m_SubMesh.indexCount;
+                ulong firstIndex = m_SubMesh.firstByte / (m_Use16BitIndices ? 2UL : 4UL);
+                ulong indexCount = m_SubMesh.indexCount;
                 var topology = m_SubMesh.topology;
                 if (topology == GfxPrimitiveType.Triangles)
                 {
-                    for (int i = 0; i < indexCount; i += 3)
+                    if (indexCount > 0 && (firstIndex > indexBufferLength || indexCount > indexBufferLength - firstIndex))
                     {
-                        m_Indices.Add(m_IndexBuffer[firstIndex + i]);
-                        m_Indices.Add(m_IndexBuffer[firstIndex + i + 1]);
-                        m_Indices.Add(m_IndexBuffer[firstIndex + i + 2]);
+                        throw new InvalidDataException($"SubMesh triangle index range [{firstIndex}, {firstIndex} + {indexCount}) exceeds index buffer length {indexBufferLength}.");
+                    }
+                    for (ulong i = 0; i + 2UL < indexCount; i += 3UL)
+                    {
+                        int baseIdx = (int)(firstIndex + i);
+                        m_Indices.Add(m_IndexBuffer![baseIdx]);
+                        m_Indices.Add(m_IndexBuffer[baseIdx + 1]);
+                        m_Indices.Add(m_IndexBuffer[baseIdx + 2]);
                     }
                 }
                 else if (version[0] < 4 || topology == GfxPrimitiveType.TriangleStrip)
                 {
+                    if (indexCount > 0 && (firstIndex > indexBufferLength || indexCount > indexBufferLength - firstIndex))
+                    {
+                        throw new InvalidDataException($"SubMesh strip index range [{firstIndex}, {firstIndex} + {indexCount}) exceeds index buffer length {indexBufferLength}.");
+                    }
                     // de-stripify :
                     uint triIndex = 0;
-                    // 'i + 2 < indexCount' instead of 'i < indexCount - 2': indexCount is uint and
-                    // would underflow to 0xFFFFFFFE for strips with fewer than 2 indices.
-                    for (int i = 0; i + 2 < indexCount; i++)
+                    // 'i + 2UL < indexCount' prevents underflow for strips with fewer than 2 indices and signed wraparound for large counts.
+                    for (ulong i = 0; i + 2UL < indexCount; i++)
                     {
-                        var a = m_IndexBuffer[firstIndex + i];
-                        var b = m_IndexBuffer[firstIndex + i + 1];
-                        var c = m_IndexBuffer[firstIndex + i + 2];
+                        int baseIdx = (int)(firstIndex + i);
+                        var a = m_IndexBuffer![baseIdx];
+                        var b = m_IndexBuffer[baseIdx + 1];
+                        var c = m_IndexBuffer[baseIdx + 2];
 
                         // skip degenerates
                         if (a == b || a == c || b == c)
                             continue;
 
                         // do the winding flip-flop of strips :
-                        if ((i & 1) == 1)
+                        if ((i & 1UL) == 1UL)
                         {
                             m_Indices.Add(b);
                             m_Indices.Add(a);
@@ -1733,24 +1980,43 @@ namespace AssetStudio
                             m_Indices.Add(b);
                         }
                         m_Indices.Add(c);
-                        triIndex += 3;
+                        try
+                        {
+                            triIndex = checked(triIndex + 3u);
+                        }
+                        catch (OverflowException ex)
+                        {
+                            throw new InvalidDataException("Triangle strip expansion overflowed index count.", ex);
+                        }
                     }
                     //fix indexCount
                     m_SubMesh.indexCount = triIndex;
                 }
                 else if (topology == GfxPrimitiveType.Quads)
                 {
-                    for (int q = 0; q < indexCount; q += 4)
+                    if (indexCount > 0 && (firstIndex > indexBufferLength || indexCount > indexBufferLength - firstIndex))
                     {
-                        m_Indices.Add(m_IndexBuffer[firstIndex + q]);
-                        m_Indices.Add(m_IndexBuffer[firstIndex + q + 1]);
-                        m_Indices.Add(m_IndexBuffer[firstIndex + q + 2]);
-                        m_Indices.Add(m_IndexBuffer[firstIndex + q]);
-                        m_Indices.Add(m_IndexBuffer[firstIndex + q + 2]);
-                        m_Indices.Add(m_IndexBuffer[firstIndex + q + 3]);
+                        throw new InvalidDataException($"SubMesh quad index range [{firstIndex}, {firstIndex} + {indexCount}) exceeds index buffer length {indexBufferLength}.");
+                    }
+                    for (ulong q = 0; q + 3UL < indexCount; q += 4UL)
+                    {
+                        int baseIdx = (int)(firstIndex + q);
+                        m_Indices.Add(m_IndexBuffer![baseIdx]);
+                        m_Indices.Add(m_IndexBuffer[baseIdx + 1]);
+                        m_Indices.Add(m_IndexBuffer[baseIdx + 2]);
+                        m_Indices.Add(m_IndexBuffer[baseIdx]);
+                        m_Indices.Add(m_IndexBuffer[baseIdx + 2]);
+                        m_Indices.Add(m_IndexBuffer[baseIdx + 3]);
                     }
                     //fix indexCount
-                    m_SubMesh.indexCount = indexCount / 2 * 3;
+                    try
+                    {
+                        m_SubMesh.indexCount = checked((uint)(indexCount / 4UL) * 6u);
+                    }
+                    catch (OverflowException ex)
+                    {
+                        throw new InvalidDataException("Quad triangulation overflowed index count.", ex);
+                    }
                 }
                 else
                 {
@@ -1763,6 +2029,10 @@ namespace AssetStudio
         [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(m_Skin))]
         private void InitMSkin()
         {
+            if (m_VertexCount < 0)
+            {
+                throw new InvalidDataException($"Invalid mesh vertex count {m_VertexCount} for skin initialization.");
+            }
             m_Skin = new BoneWeights4[m_VertexCount];
             for (int i = 0; i < m_VertexCount; i++)
             {
@@ -1948,6 +2218,10 @@ namespace AssetStudio
             }
             else
             {
+                if (format < (int)VertexFormat.Float || format > (int)VertexFormat.SInt32)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(format), format, null);
+                }
                 return (VertexFormat)format;
             }
         }
@@ -1982,6 +2256,47 @@ namespace AssetStudio
             return format >= VertexFormat.UInt8;
         }
 
+        private static void ValidateStridedReadParameters(
+            byte[] data,
+            int vertexCount,
+            int baseOffset,
+            int streamStride,
+            int dimension,
+            int componentByteSize,
+            out int outputLength)
+        {
+            if (data == null)
+            {
+                throw new InvalidDataException("Vertex data buffer is null.");
+            }
+            if (vertexCount < 0 || dimension < 0 || baseOffset < 0 || streamStride < 0)
+            {
+                throw new InvalidDataException($"Invalid vertex read parameters (vertexCount={vertexCount}, dimension={dimension}, baseOffset={baseOffset}, streamStride={streamStride}).");
+            }
+            if (vertexCount == 0 || dimension == 0)
+            {
+                outputLength = 0;
+                return;
+            }
+            if (vertexCount > 1 && streamStride <= 0)
+            {
+                throw new InvalidDataException($"Invalid zero stream stride for {vertexCount} vertices.");
+            }
+            long totalOutput = (long)vertexCount * dimension;
+            if (totalOutput > Array.MaxLength)
+            {
+                throw new InvalidDataException($"Vertex component count {totalOutput} exceeds maximum array length.");
+            }
+            long channelSpan = (long)dimension * componentByteSize;
+            long lastVertexOffset = (long)(vertexCount - 1) * streamStride;
+            long requiredBytes = baseOffset + lastVertexOffset + channelSpan;
+            if (requiredBytes > data.Length)
+            {
+                throw new InvalidDataException($"Vertex buffer too small ({data.Length} bytes); channel requires {requiredBytes} bytes (vertices={vertexCount}, offset={baseOffset}, stride={streamStride}, dim={dimension}, elemSize={componentByteSize}).");
+            }
+            outputLength = (int)totalOutput;
+        }
+
         public static float[] ReadStridedFloatArray(
             byte[] data,
             int vertexCount,
@@ -1992,7 +2307,13 @@ namespace AssetStudio
             bool bigEndian)
         {
             int componentByteSize = (int)GetFormatSize(format);
-            var result = new float[checked(vertexCount * dimension)];
+            ValidateStridedReadParameters(data, vertexCount, baseOffset, streamStride, dimension, componentByteSize, out int outputLength);
+            if (outputLength == 0)
+            {
+                return Array.Empty<float>();
+            }
+
+            var result = new float[outputLength];
             ReadOnlySpan<byte> src = data;
             int outIdx = 0;
 
@@ -2035,7 +2356,13 @@ namespace AssetStudio
             bool bigEndian)
         {
             int componentByteSize = (int)GetFormatSize(format);
-            var result = new int[checked(vertexCount * dimension)];
+            ValidateStridedReadParameters(data, vertexCount, baseOffset, streamStride, dimension, componentByteSize, out int outputLength);
+            if (outputLength == 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            var result = new int[outputLength];
             ReadOnlySpan<byte> src = data;
             int outIdx = 0;
 
@@ -2070,6 +2397,7 @@ namespace AssetStudio
 
         public static float[] BytesToFloatArray(byte[] inputBytes, VertexFormat format)
         {
+            ArgumentNullException.ThrowIfNull(inputBytes);
             var size = GetFormatSize(format);
             var len = inputBytes.Length / size;
             var result = new float[len];
@@ -2102,6 +2430,7 @@ namespace AssetStudio
 
         public static int[] BytesToIntArray(byte[] inputBytes, VertexFormat format)
         {
+            ArgumentNullException.ThrowIfNull(inputBytes);
             var size = GetFormatSize(format);
             var len = inputBytes.Length / size;
             var result = new int[len];

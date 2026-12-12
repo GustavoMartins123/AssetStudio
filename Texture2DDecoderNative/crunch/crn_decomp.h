@@ -2195,8 +2195,12 @@ namespace crnd
       bool decoder_tables::init(uint32 num_syms, const uint8* pCodesizes, uint32 table_bits)
       {
          uint32 min_codes[cMaxExpectedCodeSize];
-         if ((!num_syms) || (table_bits > cMaxTableBits))
+         if ((!num_syms) || (!pCodesizes) || (table_bits > cMaxTableBits))
             return false;
+
+         utils::zero_object(min_codes);
+         utils::zero_object(m_max_codes);
+         utils::zero_object(m_val_ptrs);
 
          m_num_syms = num_syms;
 
@@ -2206,11 +2210,14 @@ namespace crnd
          for (uint32 i = 0; i < num_syms; i++)
          {
             uint32 c = pCodesizes[i];
+            if (c > cMaxExpectedCodeSize)
+               return false;
             if (c)
                num_codes[c]++;
          }
 
          uint32 sorted_positions[cMaxExpectedCodeSize + 1];
+         utils::zero_object(sorted_positions);
 
          uint32 cur_code = 0;
 
@@ -2225,6 +2232,10 @@ namespace crnd
                m_max_codes[i - 1] = 0;//UINT_MAX;
             else
             {
+               const uint32 max_codes_at_len = 1U << i;
+               if ((cur_code > max_codes_at_len) || (n > (max_codes_at_len - cur_code)))
+                  return false;
+
                min_code_size = math::minimum(min_code_size, i);
                max_code_size = math::maximum(max_code_size, i);
 
@@ -2243,6 +2254,9 @@ namespace crnd
 
             cur_code <<= 1;
          }
+
+         if (!total_used_syms)
+            return false;
 
          m_total_used_syms = total_used_syms;
 
@@ -2312,6 +2326,9 @@ namespace crnd
                const uint32 max_code = get_unshifted_max_code(codesize);
                const uint32 val_ptr = m_val_ptrs[codesize - 1];
 
+               if ((max_code < min_code) || (max_code >= (1U << codesize)) || (val_ptr + (max_code - min_code) >= total_used_syms))
+                  return false;
+
                for (uint32 code = min_code; code <= max_code; code++)
                {
                   const uint32 sym_index = m_sorted_symbol_order[ val_ptr + code - min_code ];
@@ -2320,10 +2337,8 @@ namespace crnd
                   for (uint32 j = 0; j < fillnum; j++)
                   {
                      const uint32 t = j + (code << fillsize);
-
-                     CRND_ASSERT(t < (1U << table_bits));
-
-                     CRND_ASSERT(m_lookup[t] == cUINT32_MAX);
+                     if (t >= table_size)
+                        return false;
 
                      m_lookup[t] = sym_index | (codesize << 16U);
                   }
@@ -3101,6 +3116,8 @@ bool symbol_codec::decode_receive_static_data_model(static_huffman_data_model& m
    if (!dm.m_code_sizes.resize(cMaxCodelengthCodes))
       return false;
 
+   memset(&dm.m_code_sizes[0], 0, sizeof(dm.m_code_sizes[0]) * cMaxCodelengthCodes);
+
    for (uint32 i = 0; i < num_codelength_codes_to_send; i++)
       dm.m_code_sizes[g_most_probable_codelength_codes[i]] = static_cast<uint8>(decode_bits(3));
 
@@ -3223,6 +3240,8 @@ uint32 symbol_codec::get_bits(uint32 num_bits)
 uint32 symbol_codec::decode(const static_huffman_data_model& model)
 {
    const prefix_coding::decoder_tables* pTables = model.m_pDecode_tables;
+   if (!pTables)
+      return 0;
 
    if (m_bit_count < 24)
    {
@@ -3250,31 +3269,39 @@ uint32 symbol_codec::decode(const static_huffman_data_model& model)
 
    if (k <= pTables->m_table_max_code)
    {
+      if (!pTables->m_lookup || !pTables->m_table_bits)
+         return 0;
+
       uint32 t = pTables->m_lookup[m_bit_buf >> (32 - pTables->m_table_bits)];
 
-      CRND_ASSERT(t != cUINT32_MAX);
+      if (t == cUINT32_MAX)
+         return 0;
       sym = t & cUINT16_MAX;
       len = t >> 16;
-
-      CRND_ASSERT(model.m_code_sizes[sym] == len);
+      if (!len || len > prefix_coding::cMaxExpectedCodeSize)
+         return 0;
    }
    else
    {
       len = pTables->m_decode_start_code_size;
+      if (!len || len > prefix_coding::cMaxExpectedCodeSize)
+         return 0;
 
-      for ( ; ; )
+      while (len <= prefix_coding::cMaxExpectedCodeSize)
       {
          if (k <= pTables->m_max_codes[len - 1])
             break;
          len++;
       }
 
+      if (len > prefix_coding::cMaxExpectedCodeSize || !pTables->m_sorted_symbol_order)
+         return 0;
+
       int val_ptr = pTables->m_val_ptrs[len - 1] + (m_bit_buf >> (32 - len));
 
-      if (((uint32)val_ptr >= model.m_total_syms))
+      if (((uint32)val_ptr >= pTables->m_total_used_syms) || ((uint32)val_ptr >= model.m_total_syms))
       {
          // corrupted stream, or a bug
-         CRND_ASSERT(0);
          return 0;
       }
 
@@ -3687,13 +3714,21 @@ namespace crnd
          void** pDst, uint32 dst_size_in_bytes, uint32 row_pitch_in_bytes,
          uint32 level_index)
       {
+         if ((!m_pHeader) || (!m_pHeader->m_levels) || (m_pHeader->m_levels > cCRNMaxLevels) || (level_index >= m_pHeader->m_levels))
+            return false;
+
+         const uint32 min_header_size = 70U + 4U * m_pHeader->m_levels;
+         if ((m_pHeader->m_header_size < min_header_size) || (m_pHeader->m_header_size > m_data_size))
+            return false;
+
          uint32 cur_level_ofs = m_pHeader->m_level_ofs[level_index];
 
          uint32 next_level_ofs = m_data_size;
          if ((level_index + 1) < (m_pHeader->m_levels))
             next_level_ofs = m_pHeader->m_level_ofs[level_index + 1];
 
-         CRND_ASSERT(next_level_ofs > cur_level_ofs);
+         if ((cur_level_ofs < m_pHeader->m_header_size) || (cur_level_ofs >= m_data_size) || (next_level_ofs > m_data_size) || (next_level_ofs <= cur_level_ofs))
+            return false;
 
          return unpack_level(m_pData + cur_level_ofs, next_level_ofs - cur_level_ofs, pDst, dst_size_in_bytes, row_pitch_in_bytes, level_index);
       }
@@ -3703,13 +3738,12 @@ namespace crnd
          void** pDst, uint32 dst_size_in_bytes, uint32 row_pitch_in_bytes,
          uint32 level_index)
       {
-         dst_size_in_bytes;
+         if ((!m_pHeader) || (!pSrc) || (!pDst) || (level_index >= m_pHeader->m_levels) || (m_pHeader->m_faces == 0) || (m_pHeader->m_faces > 6))
+            return false;
 
-#ifdef CRND_BUILD_DEBUG
          for (uint32 f = 0; f < m_pHeader->m_faces; f++)
             if (!pDst[f])
                return false;
-#endif
 
          const uint32 width = math::maximum(m_pHeader->m_width >> level_index, 1U);
          const uint32 height = math::maximum(m_pHeader->m_height >> level_index, 1U);
@@ -3722,7 +3756,7 @@ namespace crnd
             row_pitch_in_bytes = minimal_row_pitch;
          else if ((row_pitch_in_bytes < minimal_row_pitch) || (row_pitch_in_bytes & 3))
             return false;
-         if (dst_size_in_bytes < row_pitch_in_bytes * blocks_y)
+         if (static_cast<uint64>(row_pitch_in_bytes) * blocks_y > dst_size_in_bytes)
             return false;
 
          const uint32 chunks_x = (blocks_x + 1) >> 1;
@@ -3791,7 +3825,12 @@ namespace crnd
 
       bool init_tables()
       {
-         if (!m_codec.start_decoding(m_pData + m_pHeader->m_tables_ofs, m_pHeader->m_tables_size))
+         const uint32 tables_ofs = m_pHeader->m_tables_ofs;
+         const uint32 tables_size = m_pHeader->m_tables_size;
+         if ((tables_ofs > m_data_size) || (tables_size > m_data_size - tables_ofs))
+            return false;
+
+         if (!m_codec.start_decoding(m_pData + tables_ofs, tables_size))
             return false;
 
          if (!m_codec.decode_receive_static_data_model(m_chunk_encoding_dm))
@@ -3837,11 +3876,15 @@ namespace crnd
       bool decode_color_endpoints()
       {
          const uint32 num_color_endpoints = m_pHeader->m_color_endpoints.m_num;
+         const uint32 ofs = m_pHeader->m_color_endpoints.m_ofs;
+         const uint32 size = m_pHeader->m_color_endpoints.m_size;
+         if (!num_color_endpoints || (ofs > m_data_size) || (size > m_data_size - ofs))
+            return false;
 
          if (!m_color_endpoints.resize(num_color_endpoints))
             return false;
 
-         if (!m_codec.start_decoding(m_pData + m_pHeader->m_color_endpoints.m_ofs, m_pHeader->m_color_endpoints.m_size))
+         if (!m_codec.start_decoding(m_pData + ofs, size))
             return false;
 
          static_huffman_data_model dm[2];
@@ -3904,8 +3947,12 @@ namespace crnd
          const uint32 cMaxUniqueSelectorDeltas = cMaxSelectorValue * 2U + 1U;
 
          const uint32 num_color_selectors = m_pHeader->m_color_selectors.m_num;
+         const uint32 ofs = m_pHeader->m_color_selectors.m_ofs;
+         const uint32 size = m_pHeader->m_color_selectors.m_size;
+         if (!num_color_selectors || (ofs > m_data_size) || (size > m_data_size - ofs))
+            return false;
 
-         if (!m_codec.start_decoding(m_pData + m_pHeader->m_color_selectors.m_ofs, m_pHeader->m_color_selectors.m_size))
+         if (!m_codec.start_decoding(m_pData + ofs, size))
             return false;
 
          static_huffman_data_model dm;
@@ -3949,6 +3996,11 @@ namespace crnd
             {
                int32 sym;
                CRND_HUFF_DECODE(m_codec, dm, sym);
+               if ((uint32)sym >= (cMaxUniqueSelectorDeltas * cMaxUniqueSelectorDeltas))
+               {
+                  m_codec.stop_decoding();
+                  return false;
+               }
 
 #if CRND_CREATE_BYTE_STREAMS
                byte_stream.push_back(sym);
@@ -3991,8 +4043,12 @@ namespace crnd
       bool decode_alpha_endpoints()
       {
          const uint32 num_alpha_endpoints = m_pHeader->m_alpha_endpoints.m_num;
+         const uint32 ofs = m_pHeader->m_alpha_endpoints.m_ofs;
+         const uint32 size = m_pHeader->m_alpha_endpoints.m_size;
+         if (!num_alpha_endpoints || (ofs > m_data_size) || (size > m_data_size - ofs))
+            return false;
 
-         if (!m_codec.start_decoding(m_pData + m_pHeader->m_alpha_endpoints.m_ofs, m_pHeader->m_alpha_endpoints.m_size))
+         if (!m_codec.start_decoding(m_pData + ofs, size))
             return false;
 
          static_huffman_data_model dm;
@@ -4031,8 +4087,12 @@ namespace crnd
          const uint32 cMaxUniqueSelectorDeltas = cMaxSelectorValue * 2U + 1U;
 
          const uint32 num_alpha_selectors = m_pHeader->m_alpha_selectors.m_num;
+         const uint32 ofs = m_pHeader->m_alpha_selectors.m_ofs;
+         const uint32 size = m_pHeader->m_alpha_selectors.m_size;
+         if (!num_alpha_selectors || (ofs > m_data_size) || (size > m_data_size - ofs))
+            return false;
 
-         if (!m_codec.start_decoding(m_pData + m_pHeader->m_alpha_selectors.m_ofs, m_pHeader->m_alpha_selectors.m_size))
+         if (!m_codec.start_decoding(m_pData + ofs, size))
             return false;
 
          static_huffman_data_model dm;
@@ -4072,6 +4132,11 @@ namespace crnd
             {
                int32 sym;
                CRND_HUFF_DECODE(m_codec, dm, sym);
+               if ((uint32)sym >= (cMaxUniqueSelectorDeltas * cMaxUniqueSelectorDeltas))
+               {
+                  m_codec.stop_decoding();
+                  return false;
+               }
 
                cur[j*2+0] = (delta0[sym] + cur[j*2+0]) & 7;
                cur[j*2+1] = (delta1[sym] + cur[j*2+1]) & 7;
@@ -4131,9 +4196,10 @@ namespace crnd
 
       static inline void limit(uint& x, uint n)
       {
-         int v = x - n;
-         int msk = (v >> 31);
-         x = (x & msk) | (v & ~msk);
+         if (!n)
+            x = 0;
+         else if (x >= n)
+            x %= n;
       }
 
       bool unpack_dxt1(uint8** pDst, uint32 dst_size_in_bytes, uint32 row_pitch_in_bytes, uint32 blocks_x, uint32 blocks_y, uint32 chunks_x, uint32 chunks_y)
@@ -4144,6 +4210,8 @@ namespace crnd
 
          const uint32 num_color_endpoints = m_color_endpoints.size();
          const uint32 num_color_selectors = m_color_selectors.size();
+         if (!num_color_endpoints || !num_color_selectors)
+            return false;
 
          uint32 prev_color_endpoint_index = 0;
          uint32 prev_color_selector_index = 0;
@@ -4331,7 +4399,9 @@ namespace crnd
          const uint32 num_color_endpoints = m_color_endpoints.size();
          const uint32 num_color_selectors = m_color_selectors.size();
          const uint32 num_alpha_endpoints = m_alpha_endpoints.size();
-         const uint32 num_alpha_selectors = m_pHeader->m_alpha_selectors.m_num;
+         const uint32 num_alpha_selectors = m_alpha_selectors.size() / 3U;
+         if (!num_color_endpoints || !num_color_selectors || !num_alpha_endpoints || !num_alpha_selectors)
+            return false;
 
          uint32 prev_color_endpoint_index = 0;
          uint32 prev_color_selector_index = 0;
@@ -4472,7 +4542,9 @@ namespace crnd
          uint32 chunk_encoding_bits = 1;
 
          const uint32 num_alpha_endpoints = m_alpha_endpoints.size();
-         const uint32 num_alpha_selectors = m_pHeader->m_alpha_selectors.m_num;
+         const uint32 num_alpha_selectors = m_alpha_selectors.size() / 3U;
+         if (!num_alpha_endpoints || !num_alpha_selectors)
+            return false;
 
          uint32 prev_alpha0_endpoint_index = 0;
          uint32 prev_alpha0_selector_index = 0;
@@ -4614,7 +4686,9 @@ namespace crnd
          uint32 chunk_encoding_bits = 1;
 
          const uint32 num_alpha_endpoints = m_alpha_endpoints.size();
-         const uint32 num_alpha_selectors = m_pHeader->m_alpha_selectors.m_num;
+         const uint32 num_alpha_selectors = m_alpha_selectors.size() / 3U;
+         if (!num_alpha_endpoints || !num_alpha_selectors)
+            return false;
 
          uint32 prev_alpha0_endpoint_index = 0;
          uint32 prev_alpha0_selector_index = 0;

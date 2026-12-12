@@ -71,6 +71,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public Action? SaveCurrentAssetFilter { get; set; }
         public Func<Task>? OpenStructuredInspectorAsync { get; set; }
         public Func<Task>? OpenStructuredEditWorkbenchAsync { get; set; }
+        public Func<Task>? ExportSanitizedDiagnosticReportAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -207,6 +208,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SaveCurrentAssetFilter = null;
             OpenStructuredInspectorAsync = null;
             OpenStructuredEditWorkbenchAsync = null;
+            ExportSanitizedDiagnosticReportAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -417,6 +419,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SaveCurrentAssetFilterCommand = new RelayCommand(ExecuteSaveCurrentAssetFilter, canExecute: () => !_disposed);
             OpenStructuredInspectorCommand = new AsyncRelayCommand(ExecuteOpenStructuredInspectorAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             OpenStructuredEditWorkbenchCommand = new AsyncRelayCommand(ExecuteOpenStructuredEditWorkbenchAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            ExportSanitizedDiagnosticReportCommand = new AsyncRelayCommand(ExecuteExportSanitizedDiagnosticReportAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -654,6 +657,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand SaveCurrentAssetFilterCommand { get; }
         public AsyncRelayCommand OpenStructuredInspectorCommand { get; }
         public AsyncRelayCommand OpenStructuredEditWorkbenchCommand { get; }
+        public AsyncRelayCommand ExportSanitizedDiagnosticReportCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1608,6 +1612,17 @@ namespace AssetStudio.Avalonia.ViewModels
             StatusText = "Ready to open Structured Edit & Transaction Workbench.";
         }
 
+        private async Task ExecuteExportSanitizedDiagnosticReportAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.ExportSanitizedDiagnosticReportAsync != null)
+            {
+                await CommandHandlers.ExportSanitizedDiagnosticReportAsync();
+                return;
+            }
+            StatusText = "Ready to export sanitized diagnostic report.";
+        }
+
         private async Task ExecuteOpenFullScene3DPreviewAsync()
         {
             if (_disposed)
@@ -2545,6 +2560,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SaveCurrentAssetFilterCommand.NotifyCanExecuteChanged();
             OpenStructuredInspectorCommand.NotifyCanExecuteChanged();
             OpenStructuredEditWorkbenchCommand.NotifyCanExecuteChanged();
+            ExportSanitizedDiagnosticReportCommand.NotifyCanExecuteChanged();
             CheckForUpdatesCommand.NotifyCanExecuteChanged();
             ShowAboutDialogCommand.NotifyCanExecuteChanged();
         }

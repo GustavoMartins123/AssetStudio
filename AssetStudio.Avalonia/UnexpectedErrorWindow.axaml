@@ -57,7 +57,19 @@
                 <Button x:Name="CopyReportButton"
                         Content="Copy report"
                         Command="{Binding CopyReportCommand}" />
+                <Button x:Name="SaveSanitizedReportButton"
+                        Content="Save Sanitized Report..."
+                        Command="{Binding SaveSanitizedReportCommand}" />
             </StackPanel>
+
+            <TextBlock x:Name="SaveReportStatusText"
+                       Grid.Column="1"
+                       Text="{Binding SaveReportStatus}"
+                       IsVisible="{Binding HasSaveReportStatus}"
+                       VerticalAlignment="Center"
+                       Opacity="0.82"
+                       FontSize="12"
+                       TextTrimming="CharacterEllipsis" />
 
             <Button x:Name="CloseButton"
                     Grid.Column="2"

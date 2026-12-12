@@ -339,6 +339,13 @@
                         <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
                     </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="exportSanitizedDiagnosticReportMenuItem"
+                          Header="Export Sanitized Diagnostic Report (.json / .txt)..."
+                          Command="{Binding ExportSanitizedDiagnosticReportCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
             </MenuItem>
             <MenuItem x:Name="filterTypeMenu" Header="Filter _Type">
                 <MenuItem x:Name="filterTypeAll" Header="All" ToggleType="CheckBox" IsChecked="True" Command="{Binding FilterTypeAllCommand}" />
@@ -471,6 +478,13 @@
             </MenuItem>
             <MenuItem x:Name="helpMenu" Header="_Help">
                 <MenuItem x:Name="checkForUpdatesMenuItem" Header="Check for Updates..." Command="{Binding CheckForUpdatesCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="helpExportSanitizedDiagnosticReportMenuItem"
+                          Header="Export Sanitized Diagnostic Report..."
+                          Command="{Binding ExportSanitizedDiagnosticReportCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
                     </MenuItem.Icon>

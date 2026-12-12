@@ -636,16 +636,30 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 return actualFsbLength;
             }
 
-            limits.EnsureWithinEntryLimit(subsounds.Count + (long)numSamples, "FSB5 subsounds");
-
             long sampleHeadersEnd = (long)headerSize + sampleHeadersSize;
             long nameTableStart = sampleHeadersEnd;
             long audioDataStart = nameTableStart + nameTableSize;
             if (sampleHeadersEnd > fsbSpan.Length || audioDataStart > fsbSpan.Length)
             {
+                limits.EnsureWithinEntryLimit(subsounds.Count + (long)numSamples, "FSB5 subsounds");
                 diagnostics.Add($"FSB5 block #{currentFsbIndex} header/table sizes exceed available buffer.");
                 return actualFsbLength;
             }
+
+            // Every sample header occupies at least 8 bytes, so a count larger than the header section can
+            // hold is physically impossible; clamp before allocating per-sample tables.
+            uint maxRepresentableSamples = sampleHeadersSize / 8u;
+            if (numSamples > maxRepresentableSamples)
+            {
+                diagnostics.Add($"FSB5 block #{currentFsbIndex} declares {numSamples} subsounds but its {sampleHeadersSize}-byte sample header section can hold at most {maxRepresentableSamples}.");
+                numSamples = maxRepresentableSamples;
+                if (numSamples == 0)
+                {
+                    return actualFsbLength;
+                }
+            }
+
+            limits.EnsureWithinEntryLimit(subsounds.Count + (long)numSamples, "FSB5 subsounds");
 
             string[] names = ParseFsb5NameTable(fsbSpan.Slice((int)nameTableStart, (int)nameTableSize), (int)numSamples);
 
@@ -811,7 +825,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         private static string[] ParseFsb5NameTable(ReadOnlySpan<byte> nameTable, int numSamples)
         {
             var result = new string[numSamples];
-            if (nameTable.Length < numSamples * 4)
+            if (nameTable.Length < (long)numSamples * 4)
             {
                 return result;
             }

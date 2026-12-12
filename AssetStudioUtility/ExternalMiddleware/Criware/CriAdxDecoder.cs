@@ -227,6 +227,18 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
 
             int channels = header.ChannelCount;
+
+            // The declared sample count comes from the header; the stream can only physically yield as many
+            // samples as it has complete frame groups. Bounding by the bytes actually present prevents a tiny
+            // corrupt header from allocating a huge silent output buffer.
+            long availableDataBytes = Math.Max(0L, (long)adxData.Length - header.DataOffset);
+            long availableFrameGroups = availableDataBytes / ((long)header.BlockSize * channels);
+            long physicallyDecodableSamples = availableFrameGroups * ((header.BlockSize - 2L) * 2L);
+            if (samplesToDecode > physicallyDecodableSamples)
+            {
+                samplesToDecode = physicallyDecodableSamples;
+            }
+
             long pcmByteCount = checked(samplesToDecode * channels * 2L);
             bool writeSmpl = embedSmplLoopChunk
                 && header.HasLoop

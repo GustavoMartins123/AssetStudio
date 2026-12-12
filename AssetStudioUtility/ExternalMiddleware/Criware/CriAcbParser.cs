@@ -513,6 +513,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
         {
             var results = new List<int>();
             var visited = new HashSet<int>();
+            var visitedSynths = new Dictionary<int, int>();
 
             void AddWaveform(int index)
             {
@@ -528,6 +529,16 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 {
                     return;
                 }
+
+                // A synth reached again at the same or a deeper level (shared child, self-reference or cycle)
+                // contributes nothing new; skipping it keeps resolution linear instead of exponential in the
+                // fan-out of repeated references. Each synth is expanded at most once per depth level.
+                if (visitedSynths.TryGetValue(synthIndex, out int previousDepth) && previousDepth <= depth)
+                {
+                    return;
+                }
+
+                visitedSynths[synthIndex] = depth;
 
                 var row = synthTable.Rows[synthIndex];
                 if (row.TryGetBytes("ReferenceItems", out byte[] items) && items.Length >= 4)

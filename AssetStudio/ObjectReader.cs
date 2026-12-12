@@ -24,7 +24,7 @@ namespace AssetStudio
         public bool IsTuanjie => assetsFile.IsTuanjie;
         public bool IsUnity7 => version is [>= 7000, ..];
         public bool HasSharedTypeTrees => m_Version == SerializedFileFormatVersion.SharedTypeTrees;
-        public long RemainingBytes => Position < byteStart ? 0L : Math.Max(0L, (long)byteSize - (Position - byteStart));
+        public long RemainingBytes => byteStart < 0 || Position < byteStart ? 0L : Math.Max(0L, (long)byteSize - (Position - byteStart));
 
         public bool TryGetTuanjieVersion(out TuanjieVersionInfo? info)
         {
@@ -63,7 +63,7 @@ namespace AssetStudio
 
         public override byte[] ReadBytes(int count)
         {
-            if (Position < byteStart)
+            if (byteStart < 0 || Position < byteStart)
             {
                 throw new EndOfStreamException($"Object {m_PathID} read position {Position} precedes object byteStart {byteStart}.");
             }

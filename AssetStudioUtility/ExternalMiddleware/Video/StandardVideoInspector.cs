@@ -269,11 +269,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                     boxSize = size32;
                 }
 
-                long boxEnd = pos + boxSize;
-                if (boxEnd > endOffset)
-                {
-                    boxEnd = endOffset;
-                }
+                long boxEnd = ClampEndOffset(pos, boxSize, endOffset);
 
                 long payloadStart = pos + headerSize;
                 long payloadLen = boxEnd - payloadStart;
@@ -679,7 +675,7 @@ namespace AssetStudio.ExternalMiddleware.Video
             }
 
             state.ElementCount++;
-            long ebmlEnd = firstUnknown ? fileLength : Math.Min(fileLength, stream.Position + firstSize);
+            long ebmlEnd = firstUnknown ? fileLength : ClampEndOffset(stream.Position, firstSize, fileLength);
             ParseEbmlHeader(stream, ebmlEnd, depth: 1, state, cancellationToken);
             stream.Position = ebmlEnd;
 
@@ -694,7 +690,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                 state.ElementCount++;
                 effectiveLimits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({sourceName})");
 
-                long elemEnd = unknownSize ? fileLength : Math.Min(fileLength, stream.Position + size);
+                long elemEnd = unknownSize ? fileLength : ClampEndOffset(stream.Position, size, fileLength);
                 if (id == 0x18538067) // Segment
                 {
                     ParseEbmlSegment(stream, elemEnd, depth: 1, state, cancellationToken);
@@ -763,7 +759,9 @@ namespace AssetStudio.ExternalMiddleware.Video
                     Height = trk.PixelHeight,
                     FrameRate = Math.Round(fps, 6),
                     DurationSeconds = Math.Round(durationSeconds, 6),
-                    SampleRate = (int)Math.Round(trk.SamplingFrequency),
+                    SampleRate = double.IsFinite(trk.SamplingFrequency) && trk.SamplingFrequency >= 0d && trk.SamplingFrequency <= int.MaxValue
+                        ? (int)Math.Round(trk.SamplingFrequency)
+                        : 0,
                     Channels = trk.Channels,
                     Language = trk.Language,
                     IsEncrypted = trk.IsEncrypted,
@@ -822,7 +820,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
 
                 if (id == 0x4282) // DocType
                 {
@@ -856,7 +854,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
 
                 long elemStart = stream.Position;
-                long elemEnd = unknown ? endOffset : Math.Min(endOffset, elemStart + size);
+                long elemEnd = unknown ? endOffset : ClampEndOffset(elemStart, size, endOffset);
 
                 if (id == 0x1549A966) // Info
                 {
@@ -904,7 +902,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
                 long payloadLen = elemEnd - stream.Position;
 
                 switch (id)
@@ -946,7 +944,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
 
                 if (id == 0xAE) // TrackEntry
                 {
@@ -978,7 +976,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
                 long payloadLen = elemEnd - stream.Position;
 
                 switch (id)
@@ -1035,7 +1033,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
                 long payloadLen = elemEnd - stream.Position;
 
                 if (id == 0xB0) // PixelWidth
@@ -1070,7 +1068,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
                 long payloadLen = elemEnd - stream.Position;
 
                 if (id == 0xB5) // SamplingFrequency
@@ -1105,7 +1103,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
 
                 if (id == 0x6240) // ContentEncoding
                 {
@@ -1135,7 +1133,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 state.ElementCount++;
                 state.Limits.EnsureWithinEntryLimit(state.ElementCount, $"EBML elements ({state.SourceName})");
-                long elemEnd = Math.Min(endOffset, stream.Position + size);
+                long elemEnd = ClampEndOffset(stream.Position, size, endOffset);
                 long payloadLen = elemEnd - stream.Position;
 
                 if (id == 0x5033 && ReadEbmlUInt(stream, payloadLen) == 1) // ContentEncodingType == 1 (Encryption)
@@ -1394,8 +1392,12 @@ namespace AssetStudio.ExternalMiddleware.Video
                     track.LastGranule = granule;
                 }
 
+                if (!tracksBySerial.ContainsKey(serial))
+                {
+                    trackOrder.Add(serial);
+                }
+
                 tracksBySerial[serial] = track;
-                trackOrder.Add(serial);
             }
 
             if (!sawOgg)
@@ -1606,6 +1608,17 @@ namespace AssetStudio.ExternalMiddleware.Video
                     }
                 }
             }
+        }
+
+        private static long ClampEndOffset(long start, long size, long endOffset)
+        {
+            if (size <= 0 || start >= endOffset)
+            {
+                return Math.Min(start, endOffset);
+            }
+
+            long remaining = endOffset - start;
+            return size > remaining ? endOffset : start + size;
         }
 
         private static int ReadExact(Stream stream, byte[] buffer, int offset, int count)

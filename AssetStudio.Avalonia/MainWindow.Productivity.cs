@@ -631,6 +631,15 @@ public partial class MainWindow
             },
             new()
             {
+                Id = "tools.export-sanitized-diagnostics",
+                Title = "Export Sanitized Diagnostic Report",
+                Category = "Diagnostics",
+                Description = "Export shareable JSON or text error/diagnostic report with personal paths, machine names, and secrets redacted",
+                Keywords = "bug report crash log sanitize redact diagnostic export",
+                ExecuteAsync = ExportSanitizedDiagnosticReportCommandHandlerAsync
+            },
+            new()
+            {
                 Id = "tools.plugin-manager",
                 Title = "Plugin Manager",
                 Category = "Tools",

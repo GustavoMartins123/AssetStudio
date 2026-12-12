@@ -52,7 +52,8 @@ public static class SafePathValidator
 
     /// <summary>
     /// Returns true if the given path segment matches a reserved Windows DOS device name
-    /// (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9), either bare or with any extension/trailing spaces.
+    /// (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, and the superscript-digit forms using U+00B9, U+00B2 and
+    /// U+00B3 that Windows also maps to COM/LPT devices), either bare or with any extension/trailing spaces.
     /// </summary>
     public static bool IsWindowsReservedDeviceName(string? segment)
     {
@@ -77,7 +78,8 @@ public static class SafePathValidator
         }
 
         char last = stem[3];
-        if (last < '1' || last > '9')
+        bool isDeviceDigit = (last >= '1' && last <= '9') || last is '\u00B9' or '\u00B2' or '\u00B3';
+        if (!isDeviceDigit)
         {
             return false;
         }
