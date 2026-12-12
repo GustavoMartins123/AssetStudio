@@ -16,6 +16,7 @@ namespace AssetStudio
     {
         public const int DefaultMaxCachedBlocks = 8;
         private const int UncompressedSegmentBytes = 128 * 1024;
+        internal const int DirectZeroCopyReadThresholdBytes = 32 * 1024;
 
         private struct CachedBlockSlot
         {
@@ -43,12 +44,14 @@ namespace AssetStudio
         private int _lastBlockIndex = -1;
         private long _decompressedBlockReadCount;
         private long _totalDecompressedBytes;
+        private long _directZeroCopyReadBytes;
         private int _disposed;
 
         internal object SyncRoot => _syncRoot;
         public int BlockCount => _blocksInfo.Length;
         public long DecompressedBlockReadCount => Volatile.Read(ref _decompressedBlockReadCount);
         public long TotalDecompressedBytes => Volatile.Read(ref _totalDecompressedBytes);
+        public long DirectZeroCopyReadBytes => Volatile.Read(ref _directZeroCopyReadBytes);
 
         internal UnityFsBlockStream(
             SharedFileHandle sharedHandle,
@@ -176,6 +179,19 @@ namespace AssetStudio
                     if (offsetInBlock < 0 || offsetInBlock >= blockLen)
                     {
                         break;
+                    }
+
+                    int remainingInBlock = (int)Math.Min(toRead - copied, blockLen - offsetInBlock);
+                    if (IsUncompressed(_blocksInfo[blockIdx]) && remainingInBlock >= DirectZeroCopyReadThresholdBytes)
+                    {
+                        // Zero-copy direct read into caller's span: avoids double-copying large uncompressed
+                        // payloads (e.g. .resS textures/meshes/audio) and prevents evicting hot LZ4 LRU blocks.
+                        long sourceOffset = _sourceBaseOffset + _compressedOffsets[blockIdx] + offsetInBlock;
+                        ReadExactFromSourceLocked(buffer.Slice(copied, remainingInBlock), sourceOffset);
+                        Interlocked.Add(ref _directZeroCopyReadBytes, remainingInBlock);
+                        copied += remainingInBlock;
+                        pos += remainingInBlock;
+                        continue;
                     }
 
                     long segmentStart = IsUncompressed(_blocksInfo[blockIdx])

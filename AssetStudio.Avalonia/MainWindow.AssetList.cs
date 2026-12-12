@@ -307,6 +307,7 @@ public partial class MainWindow
             AssetListViewModel.TryGetAssetSelectionKey(newSelectedItem, out var newSelectedKey);
             if (newSelectedKey != oldSelectedKey)
             {
+                SyncAssetGallerySelection();
                 _currentlySelectedUniqueID = AssetListViewModel.GetAssetUniqueKey(newSelectedItem);
                 if (newSelectedItem != null)
                 {

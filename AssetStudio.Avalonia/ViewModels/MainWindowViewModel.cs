@@ -450,6 +450,8 @@ namespace AssetStudio.Avalonia.ViewModels
             StopIndexingCommand = new RelayCommand(ExecuteStopIndexing, () => IsStopEnabled);
 
             ClearClassFilterCommand = new RelayCommand(ExecuteClearClassFilter);
+            SetAssetListViewModeCommand = new RelayCommand<string>(ExecuteSetAssetListViewMode);
+            SetGalleryTileSizeCommand = new RelayCommand<string>(ExecuteSetGalleryTileSize);
             CopyAssetCellTextCommand = new AsyncRelayCommand(ExecuteCopyAssetCellTextAsync, onException: HandleCommandException);
             GoToSceneHierarchyCommand = new RelayCommand(ExecuteGoToSceneHierarchy);
             ShowOriginalFileCommand = new AsyncRelayCommand(ExecuteShowOriginalFileAsync, onException: HandleCommandException);
@@ -698,6 +700,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand StopIndexingCommand { get; }
 
         public RelayCommand ClearClassFilterCommand { get; }
+        public RelayCommand<string> SetAssetListViewModeCommand { get; }
+        public RelayCommand<string> SetGalleryTileSizeCommand { get; }
         public AsyncRelayCommand CopyAssetCellTextCommand { get; }
         public RelayCommand GoToSceneHierarchyCommand { get; }
         public AsyncRelayCommand ShowOriginalFileCommand { get; }
@@ -1847,6 +1851,25 @@ namespace AssetStudio.Avalonia.ViewModels
             IsStopEnabled = false;
             StatusText = "Stopping/cancelling indexing...";
             CommandHandlers.StopIndexing?.Invoke();
+        }
+
+        private void ExecuteSetAssetListViewMode(string? modeKey)
+        {
+            var mode = string.Equals(modeKey?.Trim(), "gallery", StringComparison.OrdinalIgnoreCase)
+                ? AssetListViewMode.Gallery
+                : AssetListViewMode.Table;
+            AssetList.SetViewMode(mode);
+        }
+
+        private void ExecuteSetGalleryTileSize(string? sizeKey)
+        {
+            var size = sizeKey?.Trim().ToLowerInvariant() switch
+            {
+                "s" or "small" => AssetGalleryTileSize.Small,
+                "l" or "large" => AssetGalleryTileSize.Large,
+                _ => AssetGalleryTileSize.Medium
+            };
+            AssetList.SetGalleryTileSize(size);
         }
 
         private void ExecuteClearClassFilter()

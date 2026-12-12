@@ -49,7 +49,8 @@ namespace AssetStudio
                     var stringOffsets = new Dictionary<TypeTree, uint>();
                     AppendNodes(tree, 0, 0, 0);
                     tree.m_Nodes = nodes;
-                    tree.m_StringBuffer = strings.ToArray();
+                    // All node strings are already resolved on m_Type / m_Name; drop dead raw buffer to keep RAM minimal.
+                    tree.m_StringBuffer = Array.Empty<byte>();
 
                     void AppendNodes(TypeTree source, int start, int levelOffset, int indexOffset)
                     {

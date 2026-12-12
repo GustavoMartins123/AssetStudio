@@ -848,6 +848,15 @@
 
                     <Grid x:Name="AssetListTabContent" RowDefinitions="Auto, *" IsVisible="False">
                         <DockPanel Grid.Row="0" Margin="0,0,0,2">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2" Margin="4,0,0,0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="2" Margin="0,0,4,0" IsVisible="{Binding AssetList.IsGalleryViewMode}">
+                                    <ToggleButton Content="S" IsChecked="{Binding AssetList.IsGalleryTileSmall, Mode=OneWay}" Command="{Binding SetGalleryTileSizeCommand}" CommandParameter="s" MinWidth="24" Height="26" Padding="4,0" FontSize="10.5" ToolTip.Tip="Small gallery tiles" />
+                                    <ToggleButton Content="M" IsChecked="{Binding AssetList.IsGalleryTileMedium, Mode=OneWay}" Command="{Binding SetGalleryTileSizeCommand}" CommandParameter="m" MinWidth="24" Height="26" Padding="4,0" FontSize="10.5" ToolTip.Tip="Medium gallery tiles" />
+                                    <ToggleButton Content="L" IsChecked="{Binding AssetList.IsGalleryTileLarge, Mode=OneWay}" Command="{Binding SetGalleryTileSizeCommand}" CommandParameter="l" MinWidth="24" Height="26" Padding="4,0" FontSize="10.5" ToolTip.Tip="Large gallery tiles" />
+                                </StackPanel>
+                                <ToggleButton x:Name="AssetListTableModeBtn" Content="☰" IsChecked="{Binding AssetList.IsTableViewMode, Mode=OneWay}" Command="{Binding SetAssetListViewModeCommand}" CommandParameter="table" MinWidth="28" Height="26" Padding="6,0" FontSize="12" ToolTip.Tip="Table view" />
+                                <ToggleButton x:Name="AssetListGalleryModeBtn" Content="▦" IsChecked="{Binding AssetList.IsGalleryViewMode, Mode=OneWay}" Command="{Binding SetAssetListViewModeCommand}" CommandParameter="gallery" MinWidth="28" Height="26" Padding="6,0" FontSize="12" ToolTip.Tip="Visual gallery view (thumbnails)" />
+                            </StackPanel>
                             <Button x:Name="ClearClassFilterButton"
                                     Content="{Binding AssetList.ClassFilterButtonText}"
                                     Command="{Binding ClearClassFilterCommand}"
@@ -857,7 +866,8 @@
                                     Padding="6,2"/>
                             <TextBox x:Name="listSearch" PlaceholderText=" Filter " Text="{Binding AssetList.SearchText, Mode=TwoWay}" TextChanged="ListSearch_TextChanged"/>
                         </DockPanel>
-                        <DataGrid x:Name="AssetListDataGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetItem" SelectionChanged="AssetListDataGrid_SelectionChanged" CellPointerPressed="AssetListDataGrid_CellPointerPressed" Sorting="AssetListDataGrid_Sorting" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto" SelectionMode="Extended">
+                        <Panel Grid.Row="1">
+                        <DataGrid x:Name="AssetListDataGrid" IsVisible="{Binding $parent[local:MainWindow].ViewModel.AssetList.IsTableViewMode}" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetItem" SelectionChanged="AssetListDataGrid_SelectionChanged" CellPointerPressed="AssetListDataGrid_CellPointerPressed" Sorting="AssetListDataGrid_Sorting" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto" SelectionMode="Extended">
                             <DataGrid.ContextMenu>
                                 <ContextMenu x:DataType="vm:MainWindowViewModel" Opened="AssetListContextMenu_Opened">
                                     <MenuItem Header="Copy text" Command="{Binding CopyAssetCellTextCommand}" />
@@ -888,6 +898,106 @@
                                 <DataGridTextColumn Header="Size" Binding="{Binding FullSize}" SortMemberPath="FullSize" Width="90" MinWidth="70" />
                             </DataGrid.Columns>
                         </DataGrid>
+                        <ListBox x:Name="AssetGalleryListBox"
+                                 IsVisible="{Binding AssetList.IsGalleryViewMode}"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 Padding="2"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 ScrollViewer.VerticalScrollBarVisibility="Auto">
+                            <ListBox.Styles>
+                                <Style Selector="ListBoxItem">
+                                    <Setter Property="Padding" Value="0" />
+                                    <Setter Property="Margin" Value="0,0,0,6" />
+                                    <Setter Property="Background" Value="Transparent" />
+                                    <Setter Property="HorizontalContentAlignment" Value="Left" />
+                                </Style>
+                                <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
+                                <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
+                            </ListBox.Styles>
+                            <ListBox.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <VirtualizingStackPanel Orientation="Vertical" />
+                                </ItemsPanelTemplate>
+                            </ListBox.ItemsPanel>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:AssetGalleryRowViewModel" x:CompileBindings="True">
+                                    <ItemsControl ItemsSource="{Binding Cards, Mode=OneTime}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:AssetGalleryCardViewModel" x:CompileBindings="True">
+                                                <Border Width="{Binding CardWidth, Mode=OneTime}"
+                                                        Padding="5"
+                                                        CornerRadius="5"
+                                                        BorderThickness="{Binding CardBorderThickness}"
+                                                        BorderBrush="{Binding CardBorderBrush}"
+                                                        Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
+                                                        Cursor="Hand"
+                                                        ToolTip.Tip="{Binding TooltipText, Mode=OneTime}"
+                                                        PointerPressed="AssetGalleryCard_PointerPressed">
+                                                    <StackPanel Spacing="4">
+                                                        <Border Height="{Binding ThumbHeight, Mode=OneTime}"
+                                                                CornerRadius="3"
+                                                                Background="#181A1F"
+                                                                ClipToBounds="True">
+                                                            <Panel>
+                                                                <Border Background="{Binding SwatchBrush}"
+                                                                        IsVisible="{Binding HasSwatch}"
+                                                                        Opacity="0.88" />
+                                                                <Image Source="{Binding Thumbnail}"
+                                                                       Stretch="Uniform"
+                                                                       HorizontalAlignment="Center"
+                                                                       VerticalAlignment="Center" />
+                                                                <Border Padding="6,2"
+                                                                        CornerRadius="3"
+                                                                        Background="{Binding TypeAccentBrush, Mode=OneTime}"
+                                                                        HorizontalAlignment="Center"
+                                                                        VerticalAlignment="Center"
+                                                                        IsVisible="{Binding ShowPlaceholderBadge}">
+                                                                    <TextBlock Text="{Binding TypeBadge, Mode=OneTime}"
+                                                                               FontSize="10.5"
+                                                                               FontWeight="Bold"
+                                                                               Foreground="White" />
+                                                                </Border>
+                                                                <Border Padding="4,1"
+                                                                        CornerRadius="2"
+                                                                        Margin="3"
+                                                                        Background="{Binding TypeAccentBrush, Mode=OneTime}"
+                                                                        HorizontalAlignment="Left"
+                                                                        VerticalAlignment="Top"
+                                                                        IsVisible="{Binding HasThumbnail}">
+                                                                    <TextBlock Text="{Binding TypeBadge, Mode=OneTime}"
+                                                                               FontSize="8.5"
+                                                                               FontWeight="Bold"
+                                                                               Foreground="White" />
+                                                                </Border>
+                                                            </Panel>
+                                                        </Border>
+                                                        <TextBlock Text="{Binding DisplayName, Mode=OneTime}"
+                                                                   FontSize="11"
+                                                                   FontWeight="SemiBold"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding Subtitle}"
+                                                                   FontSize="9.5"
+                                                                   Opacity="0.72"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        </Panel>
                     </Grid>
 
                     <Grid x:Name="AssetClassesTabContent" RowDefinitions="Auto, *" IsVisible="False">

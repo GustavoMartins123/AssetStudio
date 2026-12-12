@@ -35,6 +35,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private AssetClassItem? _classFilterOverride;
         private bool _isRefreshing;
         private bool _isRefreshingClasses;
+        private AssetListViewMode _viewMode = AssetListViewMode.Table;
+        private AssetGalleryTileSize _galleryTileSize = AssetGalleryTileSize.Medium;
 
         private readonly HashSet<ClassIDType> _selectedClassTypes = new();
         private HashSet<ClassIDType> _exportableAssetTypes = new();
@@ -85,6 +87,53 @@ namespace AssetStudio.Avalonia.ViewModels
             get => _searchText;
             set => SetProperty(ref _searchText, value ?? string.Empty);
         }
+
+        public AssetListViewMode ViewMode
+        {
+            get => _viewMode;
+            set
+            {
+                if (SetProperty(ref _viewMode, value))
+                {
+                    OnPropertyChanged(nameof(IsTableViewMode));
+                    OnPropertyChanged(nameof(IsGalleryViewMode));
+                }
+            }
+        }
+
+        public bool IsTableViewMode => _viewMode == AssetListViewMode.Table;
+        public bool IsGalleryViewMode => _viewMode == AssetListViewMode.Gallery;
+
+        public AssetGalleryTileSize GalleryTileSize
+        {
+            get => _galleryTileSize;
+            set
+            {
+                if (SetProperty(ref _galleryTileSize, value))
+                {
+                    OnPropertyChanged(nameof(IsGalleryTileSmall));
+                    OnPropertyChanged(nameof(IsGalleryTileMedium));
+                    OnPropertyChanged(nameof(IsGalleryTileLarge));
+                    OnPropertyChanged(nameof(GalleryCardWidth));
+                    OnPropertyChanged(nameof(GalleryThumbHeight));
+                }
+            }
+        }
+
+        public bool IsGalleryTileSmall => _galleryTileSize == AssetGalleryTileSize.Small;
+        public bool IsGalleryTileMedium => _galleryTileSize == AssetGalleryTileSize.Medium;
+        public bool IsGalleryTileLarge => _galleryTileSize == AssetGalleryTileSize.Large;
+        public double GalleryCardWidth => (double)_galleryTileSize;
+        public double GalleryThumbHeight => _galleryTileSize switch
+        {
+            AssetGalleryTileSize.Small => 64.0,
+            AssetGalleryTileSize.Large => 112.0,
+            _ => 84.0
+        };
+
+        public void SetViewMode(AssetListViewMode mode) => ViewMode = mode;
+
+        public void SetGalleryTileSize(AssetGalleryTileSize size) => GalleryTileSize = size;
 
         public string ClassSearchText
         {

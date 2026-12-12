@@ -201,6 +201,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         AssetListDataGrid.ItemsSource = visibleAssetItems;
         AssetListDataGrid.SelectionChanged += OnAssetListInspectorSelectionChanged;
+        InitializeAssetGallery();
         AssetClassesDataGrid.ItemsSource = visibleAssetClassItems;
         GLPreviewControl.LoadMeshPreviewGeometryCache = LoadMeshPreviewGeometryCache;
         GLPreviewControl.SaveMeshPreviewGeometryCache = SaveMeshPreviewGeometryCache;
@@ -1115,6 +1116,7 @@ public partial class MainWindow : Window
                         if (missingPaths)
                         {
                             assetsManager.ProjectIndex.Clear();
+                            ResetAssetGalleryThumbnails();
                             return (Loaded: false, MissingPaths: true, ExportableIndices: (List<int>?)null, ExportableBitset: (ulong[]?)null, ExportableTypes: (HashSet<ClassIDType>?)null, ClassItems: (List<AssetClassItem>?)null, VisibleIndices: (int[]?)null);
                         }
 
@@ -2674,6 +2676,7 @@ public partial class MainWindow : Window
         sceneTreeNodes.Clear();
         treeSearchResults.Clear();
         SceneTreeView.ItemsSource = null;
+        DisposeAssetGallery();
         AssetListDataGrid.SelectionChanged -= OnAssetListInspectorSelectionChanged;
         AssetListDataGrid.ItemsSource = null;
         AssetClassesDataGrid.ItemsSource = null;

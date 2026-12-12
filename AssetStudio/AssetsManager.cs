@@ -95,6 +95,8 @@ namespace AssetStudio
         public DecompressedBundleCache? DecompressionCache { get; set; }
         /// <summary>TypeTrees loaded from extracted TypeTree data archives (Unity 6000.5+ ExtractTypeTree builds).</summary>
         public TypeTreeStore TypeTreeStore { get; } = new TypeTreeStore();
+        /// <summary>Project-scoped canonical pool deduplicating parsed TypeTrees and field strings without fixed caps.</summary>
+        public TypeTreeCanonicalPool TypeTreePool { get; } = new TypeTreeCanonicalPool();
 
         private AssetReaderLimits readerLimits = AssetReaderLimits.Default;
         /// <summary>Configurable resource and recursion safety limits applied when reading containers, bundles, and TypeTrees.</summary>
@@ -3886,6 +3888,7 @@ namespace AssetStudio
         public void Clear(bool resetSharedState)
         {
             AdvanceSessionGeneration();
+            TypeTreePool.Clear();
 
             if (resetSharedState)
             {

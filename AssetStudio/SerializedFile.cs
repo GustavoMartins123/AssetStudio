@@ -1,4 +1,7 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -234,75 +237,88 @@ namespace AssetStudio
             m_Objects = new CompactObjectInfoList(objectStore);
             ObjectInfoDic = new CompactObjectInfoDictionary(objectStore);
             Dictionary<ExtraTypeDescriptor, int>? legacyExtraInternMap = null;
-            for (int i = 0; i < objectCount; i++)
+
+            bool canUseBulkObjectFastPath = objectCount >= 32
+                && bigIDEnabled == 0
+                && objectOffsetFields == null
+                && header.m_Version >= SerializedFileFormatVersion.RefactorTypeData;
+
+            if (canUseBulkObjectFastPath)
             {
-                long pathId;
-                if (bigIDEnabled != 0)
+                ReadModernObjectTableBulk(objectCount, objectStore, ref legacyExtraInternMap);
+            }
+            else
+            {
+                for (int i = 0; i < objectCount; i++)
                 {
-                    pathId = reader.ReadInt64();
-                }
-                else if (header.m_Version < SerializedFileFormatVersion.Unknown_14)
-                {
-                    pathId = reader.ReadInt32();
-                }
-                else
-                {
-                    reader.AlignStream();
-                    pathId = reader.ReadInt64();
-                }
-
-                objectOffsetFields?.Add(pathId, reader.Position);
-                long byteStart = header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport
-                    ? reader.ReadInt64()
-                    : reader.ReadUInt32();
-
-                byteStart += header.m_DataOffset;
-                uint byteSize = reader.ReadUInt32();
-                int typeId = reader.ReadInt32();
-                int classId;
-                SerializedType? serializedType;
-                bool canPackInline;
-                if (header.m_Version < SerializedFileFormatVersion.RefactoredClassId)
-                {
-                    classId = reader.ReadUInt16();
-                    serializedTypeByClassId!.TryGetValue(typeId, out serializedType);
-                    canPackInline = false;
-                }
-                else
-                {
-                    if (typeId < 0 || typeId >= m_Types.Count)
+                    long pathId;
+                    if (bigIDEnabled != 0)
                     {
-                        throw new InvalidDataException($"Object {pathId} references type index {typeId}, but only {m_Types.Count} types are defined.");
+                        pathId = reader.ReadInt64();
                     }
-                    serializedType = m_Types[typeId];
-                    classId = serializedType.classID;
-                    canPackInline = typeId <= CompactObjectInfo.MaxInlineTypeIndex;
-                }
+                    else if (header.m_Version < SerializedFileFormatVersion.Unknown_14)
+                    {
+                        pathId = reader.ReadInt32();
+                    }
+                    else
+                    {
+                        reader.AlignStream();
+                        pathId = reader.ReadInt64();
+                    }
 
-                ushort isDestroyed = 0;
-                if (header.m_Version < SerializedFileFormatVersion.HasScriptTypeIndex)
-                {
-                    isDestroyed = reader.ReadUInt16();
-                    canPackInline = false;
-                }
-                if (header.m_Version >= SerializedFileFormatVersion.HasScriptTypeIndex && header.m_Version < SerializedFileFormatVersion.RefactorTypeData)
-                {
-                    var m_ScriptTypeIndex = reader.ReadInt16();
-                    if (serializedType != null)
-                        serializedType.m_ScriptTypeIndex = m_ScriptTypeIndex;
-                }
-                byte stripped = 0;
-                if (header.m_Version == SerializedFileFormatVersion.SupportsStrippedObject || header.m_Version == SerializedFileFormatVersion.RefactoredClassId)
-                {
-                    stripped = reader.ReadByte();
-                }
+                    objectOffsetFields?.Add(pathId, reader.Position);
+                    long byteStart = header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport
+                        ? reader.ReadInt64()
+                        : reader.ReadUInt32();
 
-                int packedTypeOrExt = canPackInline
-                    ? CompactObjectInfo.PackInline(typeId, stripped)
-                    : CompactObjectInfo.PackExtra(objectStore.InternExtraDuringLoad(
-                        typeId, classId, isDestroyed, stripped, serializedType, ref legacyExtraInternMap));
+                    byteStart += header.m_DataOffset;
+                    uint byteSize = reader.ReadUInt32();
+                    int typeId = reader.ReadInt32();
+                    int classId;
+                    SerializedType? serializedType;
+                    bool canPackInline;
+                    if (header.m_Version < SerializedFileFormatVersion.RefactoredClassId)
+                    {
+                        classId = reader.ReadUInt16();
+                        serializedTypeByClassId!.TryGetValue(typeId, out serializedType);
+                        canPackInline = false;
+                    }
+                    else
+                    {
+                        if (typeId < 0 || typeId >= m_Types.Count)
+                        {
+                            throw new InvalidDataException($"Object {pathId} references type index {typeId}, but only {m_Types.Count} types are defined.");
+                        }
+                        serializedType = m_Types[typeId];
+                        classId = serializedType.classID;
+                        canPackInline = typeId <= CompactObjectInfo.MaxInlineTypeIndex;
+                    }
 
-                objectStore.AddDuringLoad(new CompactObjectInfo(pathId, byteStart, byteSize, packedTypeOrExt));
+                    ushort isDestroyed = 0;
+                    if (header.m_Version < SerializedFileFormatVersion.HasScriptTypeIndex)
+                    {
+                        isDestroyed = reader.ReadUInt16();
+                        canPackInline = false;
+                    }
+                    if (header.m_Version >= SerializedFileFormatVersion.HasScriptTypeIndex && header.m_Version < SerializedFileFormatVersion.RefactorTypeData)
+                    {
+                        var m_ScriptTypeIndex = reader.ReadInt16();
+                        if (serializedType != null)
+                            serializedType.m_ScriptTypeIndex = m_ScriptTypeIndex;
+                    }
+                    byte stripped = 0;
+                    if (header.m_Version == SerializedFileFormatVersion.SupportsStrippedObject || header.m_Version == SerializedFileFormatVersion.RefactoredClassId)
+                    {
+                        stripped = reader.ReadByte();
+                    }
+
+                    int packedTypeOrExt = canPackInline
+                        ? CompactObjectInfo.PackInline(typeId, stripped)
+                        : CompactObjectInfo.PackExtra(objectStore.InternExtraDuringLoad(
+                            typeId, classId, isDestroyed, stripped, serializedType, ref legacyExtraInternMap));
+
+                    objectStore.AddDuringLoad(new CompactObjectInfo(pathId, byteStart, byteSize, packedTypeOrExt));
+                }
             }
 
             if (header.m_Version >= SerializedFileFormatVersion.HasScriptTypeIndex)
@@ -345,7 +361,8 @@ namespace AssetStudio
                     m_External.type = reader.ReadInt32();
                 }
                 m_External.pathName = reader.ReadStringToNull();
-                m_External.fileName = Path.GetFileName(m_External.pathName.Replace('\\', '/'));
+                var rawExternalName = Path.GetFileName(m_External.pathName.Replace('\\', '/'));
+                m_External.fileName = assetsManager?.TypeTreePool.InternString(rawExternalName) ?? rawExternalName;
                 m_Externals.Add(m_External);
             }
 
@@ -371,24 +388,189 @@ namespace AssetStudio
             //reader.AlignStream(16);
         }
 
+        private readonly record struct ParsedUnityVersionInfo(
+            string CanonicalVersion,
+            BuildType BuildType,
+            int[] VersionComponents,
+            EngineVariant Variant);
+
+        private static readonly ConcurrentDictionary<string, ParsedUnityVersionInfo> ParsedVersionCache = new(StringComparer.Ordinal);
+
+        private void ReadModernObjectTableBulk(
+            int objectCount,
+            CompactObjectInfoStore objectStore,
+            ref Dictionary<ExtraTypeDescriptor, int>? legacyExtraInternMap)
+        {
+            reader.AlignStream();
+            bool largeFiles = header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport;
+            bool bigEndian = reader.Endian == EndianType.BigEndian;
+            int entrySize = largeFiles ? 24 : 20;
+            long dataOffset = header.m_DataOffset;
+            int typeCount = m_Types.Count;
+
+            const int chunkBufferBytes = 65_536;
+            int maxEntriesPerChunk = Math.Max(1, chunkBufferBytes / entrySize);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(maxEntriesPerChunk * entrySize);
+            try
+            {
+                int remaining = objectCount;
+                while (remaining > 0)
+                {
+                    int batchCount = Math.Min(remaining, maxEntriesPerChunk);
+                    int batchBytes = batchCount * entrySize;
+                    reader.ReadExactly(rented.AsSpan(0, batchBytes));
+                    ReadOnlySpan<byte> span = rented.AsSpan(0, batchBytes);
+
+                    for (int b = 0; b < batchCount; b++)
+                    {
+                        var rec = span.Slice(b * entrySize, entrySize);
+                        long pathId;
+                        long byteStart;
+                        uint byteSize;
+                        int typeId;
+
+                        if (bigEndian)
+                        {
+                            pathId = BinaryPrimitives.ReadInt64BigEndian(rec.Slice(0, 8));
+                            if (largeFiles)
+                            {
+                                byteStart = BinaryPrimitives.ReadInt64BigEndian(rec.Slice(8, 8)) + dataOffset;
+                                byteSize = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(16, 4));
+                                typeId = BinaryPrimitives.ReadInt32BigEndian(rec.Slice(20, 4));
+                            }
+                            else
+                            {
+                                byteStart = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(8, 4)) + dataOffset;
+                                byteSize = BinaryPrimitives.ReadUInt32BigEndian(rec.Slice(12, 4));
+                                typeId = BinaryPrimitives.ReadInt32BigEndian(rec.Slice(16, 4));
+                            }
+                        }
+                        else
+                        {
+                            pathId = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(0, 8));
+                            if (largeFiles)
+                            {
+                                byteStart = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(8, 8)) + dataOffset;
+                                byteSize = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(16, 4));
+                                typeId = BinaryPrimitives.ReadInt32LittleEndian(rec.Slice(20, 4));
+                            }
+                            else
+                            {
+                                byteStart = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(8, 4)) + dataOffset;
+                                byteSize = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(12, 4));
+                                typeId = BinaryPrimitives.ReadInt32LittleEndian(rec.Slice(16, 4));
+                            }
+                        }
+
+                        if ((uint)typeId >= (uint)typeCount)
+                        {
+                            throw new InvalidDataException($"Object {pathId} references type index {typeId}, but only {typeCount} types are defined.");
+                        }
+
+                        int packedTypeOrExt = typeId <= CompactObjectInfo.MaxInlineTypeIndex
+                            ? CompactObjectInfo.PackInline(typeId, 0)
+                            : CompactObjectInfo.PackExtra(objectStore.InternExtraDuringLoad(
+                                typeId, m_Types[typeId].classID, 0, 0, m_Types[typeId], ref legacyExtraInternMap));
+
+                        objectStore.AddDuringLoad(new CompactObjectInfo(pathId, byteStart, byteSize, packedTypeOrExt));
+                    }
+
+                    remaining -= batchCount;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
         public void SetVersion(string? stringVersion)
         {
             if (stringVersion != null && stringVersion != strippedVersion)
             {
-                unityVersion = stringVersion;
-                // Build type letter ("f", "p", "b", "a"...) is optional, e.g. "2021.3.16" has none.
-                var buildSplit = Regex.Replace(stringVersion, @"\d", "").Split(new[] { "." }, StringSplitOptions.RemoveEmptyEntries);
-                buildType = new BuildType(buildSplit.Length > 0 ? buildSplit[0] : string.Empty);
-                var versionSplit = Regex.Replace(stringVersion, @"\D", ".").Split(new[] { "." }, StringSplitOptions.RemoveEmptyEntries);
-                // Deserializers index version[0..3] unconditionally, so always keep at least 4 components.
-                var parsedVersion = new int[Math.Max(4, versionSplit.Length)];
-                for (int i = 0; i < versionSplit.Length; i++)
+                if (!ParsedVersionCache.TryGetValue(stringVersion, out var parsed))
                 {
-                    int.TryParse(versionSplit[i], NumberStyles.None, CultureInfo.InvariantCulture, out parsedVersion[i]);
+                    parsed = ParseUnityVersionNoRegex(stringVersion);
+                    if (ParsedVersionCache.Count >= 512)
+                    {
+                        ParsedVersionCache.Clear();
+                    }
+
+                    ParsedVersionCache.TryAdd(stringVersion, parsed);
                 }
-                version = parsedVersion;
-                EngineVariant = TuanjieDetector.DetectVariant(stringVersion);
+
+                unityVersion = parsed.CanonicalVersion;
+                buildType = parsed.BuildType;
+                version = (int[])parsed.VersionComponents.Clone();
+                EngineVariant = parsed.Variant;
             }
+        }
+
+        private static ParsedUnityVersionInfo ParseUnityVersionNoRegex(string stringVersion)
+        {
+            // Match exact behavior of Regex.Replace(stringVersion, @"\d", "").Split(".", RemoveEmptyEntries)[0]
+            string firstBuildToken = string.Empty;
+            var tokenChars = new List<char>(8);
+            bool foundBuildToken = false;
+            for (int i = 0; i < stringVersion.Length; i++)
+            {
+                char ch = stringVersion[i];
+                if (ch is >= '0' and <= '9')
+                {
+                    continue;
+                }
+
+                if (ch == '.')
+                {
+                    if (tokenChars.Count > 0)
+                    {
+                        firstBuildToken = new string(tokenChars.ToArray());
+                        foundBuildToken = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                tokenChars.Add(ch);
+            }
+
+            if (!foundBuildToken && tokenChars.Count > 0)
+            {
+                firstBuildToken = new string(tokenChars.ToArray());
+            }
+
+            // Match exact behavior of Regex.Replace(stringVersion, @"\D", ".").Split(".", RemoveEmptyEntries)
+            var numericParts = new List<int>(6);
+            int idx = 0;
+            while (idx < stringVersion.Length)
+            {
+                if (stringVersion[idx] is < '0' or > '9')
+                {
+                    idx++;
+                    continue;
+                }
+
+                int start = idx;
+                while (idx < stringVersion.Length && stringVersion[idx] is >= '0' and <= '9')
+                {
+                    idx++;
+                }
+
+                int.TryParse(stringVersion.AsSpan(start, idx - start), NumberStyles.None, CultureInfo.InvariantCulture, out int partVal);
+                numericParts.Add(partVal);
+            }
+
+            var parsedVersion = new int[Math.Max(4, numericParts.Count)];
+            for (int i = 0; i < numericParts.Count; i++)
+            {
+                parsedVersion[i] = numericParts[i];
+            }
+
+            return new ParsedUnityVersionInfo(
+                CanonicalVersion: stringVersion,
+                BuildType: new BuildType(firstBuildToken),
+                VersionComponents: parsedVersion,
+                Variant: TuanjieDetector.DetectVariant(stringVersion));
         }
 
         private void ValidateObjectTable(int count, long metadataEnd, int maxObjects)
@@ -597,7 +779,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid TypeTree data block in {sourceName}: {numberOfNodes} nodes and {stringBufferSize} string bytes do not fill {blockSize} bytes.");
             }
-            ReadTypeTreeBlobNodes(reader, m_Type, numberOfNodes, stringBufferSize, hasRefTypeHash: true, sourceName);
+            ReadTypeTreeBlobNodes(reader, m_Type, numberOfNodes, stringBufferSize, hasRefTypeHash: true, sourceName, retainStringBuffer: shared, canonicalPool: null);
             Guid[] hashes = Array.Empty<Guid>();
             if (shared)
             {
@@ -623,66 +805,94 @@ namespace AssetStudio
         {
             int numberOfNodes = reader.ReadInt32();
             int stringBufferSize = reader.ReadInt32();
-            ReadTypeTreeBlobNodes(reader, m_Type, numberOfNodes, stringBufferSize, header.m_Version >= SerializedFileFormatVersion.TypeTreeNodeWithTypeFlags, fileName);
+            ReadTypeTreeBlobNodes(
+                reader,
+                m_Type,
+                numberOfNodes,
+                stringBufferSize,
+                header.m_Version >= SerializedFileFormatVersion.TypeTreeNodeWithTypeFlags,
+                fileName,
+                retainStringBuffer: false,
+                canonicalPool: assetsManager?.TypeTreePool);
         }
 
-        private static void ReadTypeTreeBlobNodes(EndianBinaryReader reader, TypeTree m_Type, int numberOfNodes, int stringBufferSize, bool hasRefTypeHash, string sourceName)
+        private static void ReadTypeTreeBlobNodes(
+            EndianBinaryReader reader,
+            TypeTree m_Type,
+            int numberOfNodes,
+            int stringBufferSize,
+            bool hasRefTypeHash,
+            string sourceName,
+            bool retainStringBuffer = false,
+            TypeTreeCanonicalPool? canonicalPool = null)
         {
             int nodeSize = hasRefTypeHash ? 32 : 24;
             ValidateCount(reader, numberOfNodes, nodeSize, "TypeTree node", sourceName);
             ValidateCount(reader, stringBufferSize, 1, "TypeTree string buffer byte", sourceName);
+            long totalBlobBytesLong = (long)numberOfNodes * nodeSize + stringBufferSize;
             long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
-            if ((long)numberOfNodes * nodeSize + stringBufferSize > remaining)
+            if (totalBlobBytesLong > remaining || totalBlobBytesLong > Array.MaxLength)
             {
                 throw new InvalidDataException($"Invalid TypeTree blob in {sourceName}: {numberOfNodes} nodes and {stringBufferSize} string bytes exceed remaining {remaining} bytes.");
             }
-            m_Type.m_Nodes.EnsureCapacity(m_Type.m_Nodes.Count + numberOfNodes);
-            for (int i = 0; i < numberOfNodes; i++)
+
+            int totalBlobBytes = (int)totalBlobBytesLong;
+            if (totalBlobBytes == 0)
             {
-                var typeTreeNode = new TypeTreeNode();
-                m_Type.m_Nodes.Add(typeTreeNode);
-                typeTreeNode.m_Version = reader.ReadUInt16();
-                typeTreeNode.m_Level = reader.ReadByte();
-                typeTreeNode.m_TypeFlags = reader.ReadByte();
-                typeTreeNode.m_TypeStrOffset = reader.ReadUInt32();
-                typeTreeNode.m_NameStrOffset = reader.ReadUInt32();
-                typeTreeNode.m_ByteSize = reader.ReadInt32();
-                typeTreeNode.m_Index = reader.ReadInt32();
-                typeTreeNode.m_MetaFlag = reader.ReadInt32();
-                if (hasRefTypeHash)
+                m_Type.m_StringBuffer = Array.Empty<byte>();
+                return;
+            }
+
+            byte[] rented = ArrayPool<byte>.Shared.Rent(totalBlobBytes);
+            try
+            {
+                var blobSpan = rented.AsSpan(0, totalBlobBytes);
+                reader.ReadExactly(blobSpan);
+
+                if (!retainStringBuffer && m_Type.m_Nodes.Count == 0 && canonicalPool != null)
                 {
-                    typeTreeNode.m_RefTypeHash = reader.ReadUInt64();
+                    // Project-scoped canonical deduplication (no fixed cap, no GC weak handles):
+                    // shares immutable TypeTree node lists across all bundles of the active AssetsManager
+                    // and drops the dead m_StringBuffer bytes immediately after parsing.
+                    m_Type.m_Nodes = canonicalPool.GetOrParseBlob(
+                        blobSpan,
+                        numberOfNodes,
+                        stringBufferSize,
+                        hasRefTypeHash,
+                        reader.Endian);
+                    m_Type.m_StringBuffer = Array.Empty<byte>();
                 }
-            }
-            m_Type.m_StringBuffer = new byte[stringBufferSize];
-            reader.ReadExactly(m_Type.m_StringBuffer);
-
-            var stringBufferReader = new EndianSpanReader(m_Type.m_StringBuffer, reader.Endian);
-            for (int i = 0; i < numberOfNodes; i++)
-            {
-                var m_Node = m_Type.m_Nodes[i];
-                m_Node.m_Type = ReadString(ref stringBufferReader, m_Node.m_TypeStrOffset);
-                m_Node.m_Name = ReadString(ref stringBufferReader, m_Node.m_NameStrOffset);
-            }
-
-            static string ReadString(ref EndianSpanReader stringBufferReader, uint value)
-            {
-                var isOffset = (value & 0x80000000) == 0;
-                if (isOffset)
+                else
                 {
-                    if (value >= (uint)stringBufferReader.Length)
+                    var parsedNodes = TypeTreeCanonicalPool.ParseBlobNodes(
+                        blobSpan,
+                        numberOfNodes,
+                        stringBufferSize,
+                        hasRefTypeHash,
+                        reader.Endian,
+                        canonicalPool);
+                    if (m_Type.m_Nodes.Count == 0)
                     {
-                        throw new InvalidDataException($"Invalid TypeTree string offset {value} (string buffer size {stringBufferReader.Length}).");
+                        m_Type.m_Nodes = parsedNodes;
                     }
-                    stringBufferReader.Position = (int)value;
-                    return stringBufferReader.ReadStringToNull();
+                    else
+                    {
+                        m_Type.m_Nodes.AddRange(parsedNodes);
+                    }
+
+                    if (retainStringBuffer && stringBufferSize > 0)
+                    {
+                        m_Type.m_StringBuffer = blobSpan.Slice(numberOfNodes * nodeSize, stringBufferSize).ToArray();
+                    }
+                    else
+                    {
+                        m_Type.m_StringBuffer = Array.Empty<byte>();
+                    }
                 }
-                var offset = value & 0x7FFFFFFF;
-                if (CommonString.StringBuffer.TryGetValue(offset, out var str))
-                {
-                    return str;
-                }
-                return offset.ToString();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
             }
         }
 
