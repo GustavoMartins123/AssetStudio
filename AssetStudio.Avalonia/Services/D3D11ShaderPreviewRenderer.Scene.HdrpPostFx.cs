@@ -873,6 +873,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             RenderPostFxBloom(frameCtx, bloom.Threshold, scatterLerp, clampMax: 0f, useAutoExp: useAutoExp);
         }
 
+        internal static float ComputeUrpBloomScatterLerp(float scatter) =>
+            0.05f + 0.90f * Math.Clamp(float.IsFinite(scatter) ? scatter : 0.7f, 0f, 1f);
+
         private void RenderUrpBloom(SceneFrameContext frameCtx, Scene3DUrpBloomState bloom)
         {
             frameCtx.HdrpBloomTexture = default;
@@ -881,7 +884,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            float scatterLerp = float.IsFinite(bloom.Scatter) ? Math.Clamp(bloom.Scatter, 0.05f, 0.95f) : 0.7f;
+            float scatterLerp = ComputeUrpBloomScatterLerp(bloom.Scatter);
             float clampMax = float.IsFinite(bloom.Clamp) && bloom.Clamp > 0f
                 ? Math.Clamp(bloom.Clamp, 1e-4f, 65472f)
                 : 65472f;

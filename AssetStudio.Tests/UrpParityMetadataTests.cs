@@ -1164,6 +1164,114 @@ public sealed class UrpParityMetadataTests
         }
     }
 
+    [Fact]
+    public void Scene3DTerrainMaterial_UsesStandardTerrainControlSplat_DetectsCustomTerrainShadersOmittingControlProperty()
+    {
+        var cache = new ShaderPreviewSceneCache();
+
+        static Shader CreateParsedShader(string[] propNames, string[] passBindingNames)
+        {
+            var shader = (Shader)RuntimeHelpers.GetUninitializedObject(typeof(Shader));
+            var parsed = (SerializedShader)RuntimeHelpers.GetUninitializedObject(typeof(SerializedShader));
+            var propInfo = (SerializedProperties)RuntimeHelpers.GetUninitializedObject(typeof(SerializedProperties));
+            propInfo.m_Props = propNames.Select(name =>
+            {
+                var prop = (SerializedProperty)RuntimeHelpers.GetUninitializedObject(typeof(SerializedProperty));
+                prop.m_Name = name;
+                return prop;
+            }).ToArray();
+
+            var pass = (SerializedPass)RuntimeHelpers.GetUninitializedObject(typeof(SerializedPass));
+            pass.m_NameIndices = passBindingNames.Select((name, idx) => new KeyValuePair<string, int>(name, idx)).ToArray();
+
+            var subShader = (SerializedSubShader)RuntimeHelpers.GetUninitializedObject(typeof(SerializedSubShader));
+            subShader.m_Passes = [pass];
+
+            parsed.m_PropInfo = propInfo;
+            parsed.m_SubShaders = [subShader];
+            shader.m_ParsedForm = parsed;
+            return shader;
+        }
+
+        // Standard URP/Built-in terrain shader declares _Control in m_PropInfo.
+        var standardTerrain = CreateParsedShader(["_Control", "_Splat0", "_Splat1"], ["_Control", "_Splat0"]);
+        Assert.True(Scene3DShaderAssetSession.UsesStandardTerrainControlSplat(standardTerrain, cache));
+
+        // Custom terrain shader omits _Control from m_PropInfo (injected by Unity MaterialPropertyBlock)
+        // while declaring _Splat0.._Splat3.
+        var customSplatPropOnly = CreateParsedShader(["_Splat0", "_Splat1", "_Splat2", "_Splat3"], ["_BaseColor"]);
+        Assert.True(Scene3DShaderAssetSession.UsesStandardTerrainControlSplat(customSplatPropOnly, cache));
+
+        // Custom terrain shader omits both from m_PropInfo but binds _Control or _Splat0 in compiled pass name indices.
+        var controlInPassOnly = CreateParsedShader(["_BaseColor"], ["_Control", "_Control_TexelSize"]);
+        Assert.True(Scene3DShaderAssetSession.UsesStandardTerrainControlSplat(controlInPassOnly, cache));
+
+        var splatInPassOnly = CreateParsedShader(["_BaseColor"], ["_Splat0"]);
+        Assert.True(Scene3DShaderAssetSession.UsesStandardTerrainControlSplat(splatInPassOnly, cache));
+
+        // Non-splat custom material applied to a Terrain must not be forced through control/splat binding.
+        var nonSplatCustom = CreateParsedShader(["_BaseMap", "_BaseColor"], ["_BaseMap", "_BaseColor"]);
+        Assert.False(Scene3DShaderAssetSession.UsesStandardTerrainControlSplat(nonSplatCustom, cache));
+
+        // Legacy text-script shader fallback resolves through ShaderPreviewSceneCache.GetOrAddReader.
+        using var manager = new AssetsManager();
+        var syntheticFile = CreateSyntheticSerializedFile(manager, "legacy_terrain.assets", majorVersion: 5, minorVersion: 4);
+
+        var scriptWithSplat = (Shader)RuntimeHelpers.GetUninitializedObject(typeof(Shader));
+        scriptWithSplat.assetsFile = syntheticFile;
+        scriptWithSplat.m_PathID = 9001L;
+        scriptWithSplat.m_Script = [1];
+        Assert.True(ShaderPreviewSceneCache.TryCreateReaderKey(scriptWithSplat, out var splatKey));
+        cache.GetOrAddReader(
+            splatKey,
+            () => new SyntheticShaderPreviewReader(
+                "Custom/LegacyTerrain",
+                [],
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["_Splat0"] = "white" }));
+        Assert.True(Scene3DShaderAssetSession.UsesStandardTerrainControlSplat(scriptWithSplat, cache));
+
+        var scriptNonTerrain = (Shader)RuntimeHelpers.GetUninitializedObject(typeof(Shader));
+        scriptNonTerrain.assetsFile = syntheticFile;
+        scriptNonTerrain.m_PathID = 9002L;
+        scriptNonTerrain.m_Script = [1];
+        Assert.True(ShaderPreviewSceneCache.TryCreateReaderKey(scriptNonTerrain, out var plainKey));
+        cache.GetOrAddReader(
+            plainKey,
+            () => new SyntheticShaderPreviewReader(
+                "Custom/PlainUnlit",
+                [],
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["_MainTex"] = "white" }));
+        Assert.False(Scene3DShaderAssetSession.UsesStandardTerrainControlSplat(scriptNonTerrain, cache));
+    }
+
+    [Fact]
+    public void UrpBloomParameters_ScatterLerpAndLuminanceNormalizedTint_MatchUnityUrp()
+    {
+        Assert.Equal(0.05f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(0f), 5);
+        Assert.Equal(0.95f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(1f), 5);
+        Assert.Equal(0.68f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(0.7f), 5);
+        Assert.Equal(0.68f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(float.NaN), 5);
+        Assert.Equal(0.05f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(-0.5f), 5);
+        Assert.Equal(0.95f, D3D11ShaderPreviewRenderer.SceneRenderer.ComputeUrpBloomScatterLerp(2.0f), 5);
+
+        var whiteNorm = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(NVector3.One);
+        Assert.Equal(1f, whiteNorm.X, 4);
+        Assert.Equal(1f, whiteNorm.Y, 4);
+        Assert.Equal(1f, whiteNorm.Z, 4);
+
+        var warmNorm = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(new NVector3(0.966f, 1.0f, 0.714f));
+        float warmLuma = warmNorm.X * 0.2126729f + warmNorm.Y * 0.7151522f + warmNorm.Z * 0.0721750f;
+        Assert.Equal(1f, warmLuma, 4);
+
+        var blueNorm = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(new NVector3(0f, 0f, 0.5f));
+        float blueLuma = blueNorm.X * 0.2126729f + blueNorm.Y * 0.7151522f + blueNorm.Z * 0.0721750f;
+        Assert.Equal(1f, blueLuma, 4);
+        Assert.True(blueNorm.Z > 10f);
+
+        var zeroFallback = D3D11ShaderPreviewRenderer.SceneRenderer.NormalizeUrpBloomTintLinear(NVector3.Zero);
+        Assert.Equal(NVector3.One, zeroFallback);
+    }
+
     // =========================================================================
     // Synthetic Unity Asset Builders (Zero External Dependencies)
     // =========================================================================

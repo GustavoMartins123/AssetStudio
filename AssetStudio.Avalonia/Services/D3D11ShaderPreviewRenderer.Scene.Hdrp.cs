@@ -3335,11 +3335,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             Vec4 bloomTintInt = default;
             if (bloomActive)
             {
-                var tint = new Vec3(
-                    float.IsFinite(urpBloom.TintLinear.X) ? MathF.Max(0f, urpBloom.TintLinear.X) : 1f,
-                    float.IsFinite(urpBloom.TintLinear.Y) ? MathF.Max(0f, urpBloom.TintLinear.Y) : 1f,
-                    float.IsFinite(urpBloom.TintLinear.Z) ? MathF.Max(0f, urpBloom.TintLinear.Z) : 1f);
-                bloomTintInt = new Vec4(tint, MathF.Max(0f, urpBloom.Intensity));
+                var tintNorm = NormalizeUrpBloomTintLinear(urpBloom.TintLinear);
+                bloomTintInt = new Vec4(tintNorm, MathF.Max(0f, urpBloom.Intensity));
             }
 
             Vec4 vigParams0 = default;
@@ -3442,6 +3439,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             return ExecuteGpuPostFxTonemapAndPresentCore(
                 hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, out sharedHandle, out presentSlotIndex);
+        }
+
+        internal static Vec3 NormalizeUrpBloomTintLinear(Vec3 tintLinear)
+        {
+            var tint = new Vec3(
+                float.IsFinite(tintLinear.X) ? MathF.Max(0f, tintLinear.X) : 1f,
+                float.IsFinite(tintLinear.Y) ? MathF.Max(0f, tintLinear.Y) : 1f,
+                float.IsFinite(tintLinear.Z) ? MathF.Max(0f, tintLinear.Z) : 1f);
+            float tintLum = tint.X * 0.2126729f + tint.Y * 0.7151522f + tint.Z * 0.0721750f;
+            return tintLum > 1e-5f ? (tint / tintLum) : Vec3.One;
         }
 
         internal static Vec3 ComputeWhiteBalanceLmsCoeffs(float temperature, float tint)

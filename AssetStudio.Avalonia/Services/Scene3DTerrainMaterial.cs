@@ -52,15 +52,7 @@ internal sealed partial class Scene3DShaderAssetSession
     {
         string shaderName = ShaderPreviewReader.ReadName(shader);
         bool hdrp = shaderName == HdrpTerrainLit.ShaderName;
-        bool lacksControlProperty = false;
-        if (!hdrp)
-        {
-            if (shader.m_ParsedForm?.m_PropInfo?.m_Props is { Length: > 0 } props)
-                lacksControlProperty = !props.Any(p => p.m_Name == "_Control");
-            else if (shader.m_ParsedForm?.m_SubShaders is { Length: > 0 } || shader.m_Script is { Length: > 0 })
-                lacksControlProperty = !cache.GetOrAddReader(shader).TextureDefaults.ContainsKey("_Control");
-        }
-        if (!hdrp && (options.ScenePipeline == RenderPipelineKind.Hdrp || lacksControlProperty))
+        if (!hdrp && (options.ScenePipeline == RenderPipelineKind.Hdrp || !UsesStandardTerrainControlSplat(shader, cache)))
             return prepare(shader, material, options);
         var mesh = options.TerrainMesh!;
         var data = mesh.SourceTerrain ?? ReadTerrainData(mesh.MeshSourceFileName, mesh.MeshOriginalPath, mesh.MeshPathId, token);
@@ -172,5 +164,55 @@ internal sealed partial class Scene3DShaderAssetSession
         static Vec4 ToVector(Vector4 value) => new(value.X, value.Y, value.Z, value.W);
         static bool IsLayerTexture(string name) => name.Length > 1 && name[^1] is >= '0' and <= '3'
             && name[..^1] is "_Splat" or "_Normal" or "_Mask";
+    }
+
+    internal static bool UsesStandardTerrainControlSplat(Shader shader, ShaderPreviewSceneCache cache)
+    {
+        if (shader.m_ParsedForm is { } parsed)
+        {
+            bool inspectedAny = false;
+            if (parsed.m_PropInfo?.m_Props is { Length: > 0 } props)
+            {
+                inspectedAny = true;
+                for (int i = 0; i < props.Length; i++)
+                {
+                    string propName = props[i].m_Name;
+                    if (propName is "_Control" or "_Splat0")
+                        return true;
+                }
+            }
+
+            if (parsed.m_SubShaders is { Length: > 0 } subShaders)
+            {
+                inspectedAny = true;
+                for (int s = 0; s < subShaders.Length; s++)
+                {
+                    var passes = subShaders[s].m_Passes;
+                    if (passes == null) continue;
+                    for (int p = 0; p < passes.Length; p++)
+                    {
+                        var names = passes[p].m_NameIndices;
+                        if (names == null) continue;
+                        for (int n = 0; n < names.Length; n++)
+                        {
+                            string key = names[n].Key;
+                            if (key is "_Control" or "_Splat0")
+                                return true;
+                        }
+                    }
+                }
+            }
+
+            if (inspectedAny)
+                return false;
+        }
+
+        if (shader.m_Script is { Length: > 0 })
+        {
+            var defaults = cache.GetOrAddReader(shader).TextureDefaults;
+            return defaults.ContainsKey("_Control") || defaults.ContainsKey("_Splat0");
+        }
+
+        return true;
     }
 }
