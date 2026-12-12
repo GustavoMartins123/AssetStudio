@@ -319,24 +319,19 @@ namespace AssetStudio.Analysis
 
             private static byte[]? ReadStreamedData(ObjectReader reader)
             {
-                if (reader.type is not (ClassIDType.Texture2D or ClassIDType.Texture2DArray or ClassIDType.Cubemap
-                    or ClassIDType.AudioClip or ClassIDType.Mesh or ClassIDType.VideoClip))
+                if (!PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(reader.type))
                 {
                     return null;
                 }
 
                 reader.Reset();
-                var resource = AssetsManager.CreateObjectFromReader(reader) switch
-                {
-                    Texture2D texture when !string.IsNullOrEmpty(texture.m_StreamData?.path) => texture.image_data,
-                    Texture2DArray array when !string.IsNullOrEmpty(array.m_StreamData?.path) => array.image_data,
-                    AudioClip clip => clip.m_AudioData,
-                    VideoClip video => video.m_VideoData,
-                    Mesh mesh when mesh.m_StreamData is { size: > 0 } stream && !string.IsNullOrEmpty(stream.path)
-                        => new ResourceReader(stream.path, reader.assetsFile, stream.offset, stream.size),
-                    _ => null
-                };
-                return resource?.GetData();
+                var parsedObject = AssetsManager.CreateObjectFromReader(reader);
+                return PortableBuildSnapshotBuilder.TryGetExternalStreamedResource(
+                    reader.assetsFile,
+                    parsedObject,
+                    out var resource)
+                    ? resource?.GetData()
+                    : null;
             }
 
             private static string Normalize(string? value)

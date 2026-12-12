@@ -434,6 +434,12 @@ namespace AssetStudio.Analysis
             File.WriteAllText(outputPath, json, Utf8NoBom);
         }
 
+        internal static void ExportJson(SnapshotBuildComparisonReport report, string outputPath)
+        {
+            EnsureParentDirectory(outputPath);
+            File.WriteAllText(outputPath, report.ToJson(), Utf8NoBom);
+        }
+
         public static void ExportCsv(BuildDiffReport report, string outputPath)
         {
             ArgumentNullException.ThrowIfNull(report);
@@ -480,6 +486,56 @@ namespace AssetStudio.Analysis
                     a.TargetByteSize.ToString(CultureInfo.InvariantCulture),
                     a.SizeDelta.ToString(CultureInfo.InvariantCulture),
                     a.Detail);
+            }
+
+            File.WriteAllText(outputPath, sb.ToString(), Utf8NoBom);
+        }
+
+        internal static void ExportCsv(SnapshotBuildComparisonReport report, string outputPath)
+        {
+            EnsureParentDirectory(outputPath);
+            var sb = new StringBuilder(4096);
+            sb.AppendLine("Scope,ChangeKind,Type,NameOrPath,PathID,BaselineSource,TargetSource,BaselineBytes,TargetBytes,SizeDelta,Detail,Confidence,ChangedFields");
+
+            foreach (var diff in report.FileDiffs)
+            {
+                AppendCsvRow(
+                    sb,
+                    "File",
+                    diff.ChangeKind.ToString(),
+                    (diff.TargetFile ?? diff.BaselineFile)!.ContainerKind,
+                    diff.RelativePath,
+                    string.Empty,
+                    diff.BaselineFile?.RelativePath ?? string.Empty,
+                    diff.TargetFile?.RelativePath ?? string.Empty,
+                    diff.BaselineFile?.FileSize.ToString(CultureInfo.InvariantCulture) ?? "0",
+                    diff.TargetFile?.FileSize.ToString(CultureInfo.InvariantCulture) ?? "0",
+                    diff.SizeDelta.ToString(CultureInfo.InvariantCulture),
+                    diff.Reason,
+                    diff.Confidence.ToString(),
+                    string.Join(";", diff.ChangedFields));
+            }
+
+            foreach (var diff in report.AssetDiffs)
+            {
+                var baseline = diff.BaselineAsset;
+                var target = diff.TargetAsset;
+                var asset = (target ?? baseline)!;
+                AppendCsvRow(
+                    sb,
+                    "Asset",
+                    diff.ChangeKind.ToString(),
+                    asset.Type.ToString(),
+                    asset.Name,
+                    asset.PathId.ToString(CultureInfo.InvariantCulture),
+                    baseline?.SerializedFileName ?? string.Empty,
+                    target?.SerializedFileName ?? string.Empty,
+                    baseline?.ByteSize.ToString(CultureInfo.InvariantCulture) ?? "0",
+                    target?.ByteSize.ToString(CultureInfo.InvariantCulture) ?? "0",
+                    ((target?.ByteSize ?? 0) - (baseline?.ByteSize ?? 0)).ToString(CultureInfo.InvariantCulture),
+                    diff.Reason,
+                    diff.Confidence.ToString(),
+                    string.Join(";", diff.ChangedFields));
             }
 
             File.WriteAllText(outputPath, sb.ToString(), Utf8NoBom);
