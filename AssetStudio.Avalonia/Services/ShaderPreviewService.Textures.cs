@@ -220,6 +220,7 @@ internal static partial class ShaderPreviewService
         }
         var (filterMode, wrapU, wrapV, wrapW, aniso, mipBias) = ClampTextureSettings(settings);
 
+        int effectiveMips = mips;
         bool isSwitch = texture.platform == BuildTarget.Switch;
         if (!isSwitch && TryMapDirectTextureFormat(texture.m_TextureFormat, out var format, out int bytesPerBlock, out bool blockCompressed, out bool allowFallbackOnSizeMismatch))
         {
@@ -230,7 +231,15 @@ internal static partial class ShaderPreviewService
                 {
                     throw new NotSupportedException($"Crunch cubemap '{texture.m_Name}' is not a supported preview texture.");
                 }
-                data = UnpackCrunchedMips(texture.m_Name, data, width, height, mips, bytesPerBlock);
+                if (IsUnityCrunchVersion(texture.version ?? texture.assetsFile?.version))
+                {
+                    data = UnpackUnityCrunchedMip0(texture.m_Name, data, width, height, bytesPerBlock);
+                    effectiveMips = 1;
+                }
+                else
+                {
+                    data = UnpackCrunchedMips(texture.m_Name, data, width, height, mips, bytesPerBlock);
+                }
             }
             else if (texture.m_TextureFormat == TextureFormat.RGB24)
             {
@@ -241,12 +250,12 @@ internal static partial class ShaderPreviewService
                 ConvertArgb32ToRgba32InPlace(data, texture.m_Name);
             }
 
-            if (!allowFallbackOnSizeMismatch || data.Length == ComputeExpectedTextureBytes(width, height, mips, faces, bytesPerBlock, blockCompressed))
+            if (!allowFallbackOnSizeMismatch || data.Length == ComputeExpectedTextureBytes(width, height, effectiveMips, faces, bytesPerBlock, blockCompressed))
             {
                 bool srgb = linearColorSpace && texture.m_ColorSpace == 1 && format is
                     PreviewTextureFormat.Bc1Unorm or PreviewTextureFormat.Bc3Unorm or PreviewTextureFormat.Bc7Unorm or
                     PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
-                return new ShaderPreviewTexture(width, height, mips, format, bytesPerBlock, blockCompressed, data,
+                return new ShaderPreviewTexture(width, height, effectiveMips, format, bytesPerBlock, blockCompressed, data,
                     filterMode, wrapU, aniso, mipBias, faces, Dimension: dimension, Srgb: srgb, WrapV: wrapV, WrapW: wrapW)
                 {
                     AssetCacheKey = assetCacheKey
@@ -818,6 +827,34 @@ internal static partial class ShaderPreviewService
         TextureFormat.EAC_R or TextureFormat.EAC_R_SIGNED or TextureFormat.EAC_RG or TextureFormat.EAC_RG_SIGNED or
         TextureFormat.ASTC_HDR_4x4 or TextureFormat.ASTC_HDR_5x5 or TextureFormat.ASTC_HDR_6x6 or
         TextureFormat.ASTC_HDR_8x8 or TextureFormat.ASTC_HDR_10x10 or TextureFormat.ASTC_HDR_12x12;
+
+    internal static bool IsUnityCrunchVersion(int[]? version) =>
+        version != null && (
+            (version.Length > 0 && version[0] > 2017) ||
+            (version.Length >= 2 && version[0] == 2017 && version[1] >= 3));
+
+    private static byte[] UnpackUnityCrunchedMip0(string name, byte[] data, int width, int height, int bytesPerBlock)
+    {
+        int columns = (Math.Max(1, width) + 3) / 4;
+        int rows = (Math.Max(1, height) + 3) / 4;
+        int expected = checked(columns * rows * bytesPerBlock);
+        if (expected > 128 * 1024 * 1024)
+        {
+            throw new InvalidDataException($"UnityCrunch texture '{name}' exceeds the preview texture size limit.");
+        }
+        byte[]? mip0 = TextureDecoder.UnpackUnityCrunch(data);
+        if (mip0 == null || mip0.Length < expected)
+        {
+            throw new InvalidDataException($"Could not unpack UnityCrunch texture '{name}'.");
+        }
+        if (mip0.Length == expected)
+        {
+            return mip0;
+        }
+        var trimmed = new byte[expected];
+        Buffer.BlockCopy(mip0, 0, trimmed, 0, expected);
+        return trimmed;
+    }
 
     private static byte[] UnpackCrunchedMips(string name, byte[] data, int width, int height, int mips, int bytesPerBlock)
     {

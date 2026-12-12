@@ -151,6 +151,8 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewDraw? HdrpDistortionDraw { get; init; }
     internal ShaderPreviewDraw? ShadowCasterDraw { get; init; }
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
+    internal bool FlatUvBake { get; init; }
+    internal int? OutputSizeOverride { get; init; }
 }
 
 internal enum UrpDynamicTextureKind : byte

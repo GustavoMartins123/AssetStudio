@@ -48,6 +48,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     private readonly ShaderPreviewScene _scene;
     private readonly IShaderPreviewDevice _device;
+    private readonly int _frameSize;
     private readonly BuiltInLightingPreview? _lighting;
     private readonly StereoCameraPreview? _stereo;
     private readonly ImageEffectPreview? _animatedEffect;
@@ -95,6 +96,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
         _scene = scene;
         _device = device;
+        _frameSize = Math.Clamp(scene.OutputSizeOverride ?? FrameSize, 64, 2048);
         try
         {
             using (_device.EnterContextScope())
@@ -123,16 +125,16 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 if (!depthBlit)
                 {
                     _target = _device.CreateTexture(new PreviewTextureDesc(
-                        Width: FrameSize,
-                        Height: FrameSize,
+                        Width: _frameSize,
+                        Height: _frameSize,
                         Format: PreviewTextureFormat.Rgba8Unorm,
                         Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
                         SampleCount: _multisampled ? sampleCount : 1,
                         Srgb: srgbTarget));
                 }
                 _depth = _device.CreateTexture(new PreviewTextureDesc(
-                    Width: FrameSize,
-                    Height: FrameSize,
+                    Width: _frameSize,
+                    Height: _frameSize,
                     Format: depthBlit ? PreviewTextureFormat.Depth32Float : PreviewTextureFormat.Depth24Stencil8,
                     Usage: PreviewTextureUsage.DepthStencil | (depthBlit ? PreviewTextureUsage.CopySource : PreviewTextureUsage.None),
                     SampleCount: _multisampled ? sampleCount : 1));
@@ -144,8 +146,8 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         _device.RequireMultisampling(PreviewTextureFormat.Depth32Float, depthSamples);
                     }
                     var depthInputTexture = _device.CreateTexture(new PreviewTextureDesc(
-                        Width: FrameSize,
-                        Height: FrameSize,
+                        Width: _frameSize,
+                        Height: _frameSize,
                         Format: PreviewTextureFormat.Depth32Float,
                         Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                         SampleCount: depthSamples));
@@ -155,15 +157,15 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                     _depthInput = new GpuTexture(depthInputTexture, depthInputSampler);
                 }
                 _colorCopyDesc = new PreviewTextureDesc(
-                    Width: FrameSize,
-                    Height: FrameSize,
+                    Width: _frameSize,
+                    Height: _frameSize,
                     Format: PreviewTextureFormat.Rgba8Unorm,
                     Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
                     Srgb: srgbTarget);
                 _resolved = _multisampled
                     ? _device.CreateTexture(new PreviewTextureDesc(
-                        Width: FrameSize,
-                        Height: FrameSize,
+                        Width: _frameSize,
+                        Height: _frameSize,
                         Format: PreviewTextureFormat.Rgba8Unorm,
                         Usage: PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
                         Srgb: srgbTarget))
@@ -172,22 +174,22 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 if (scene.ImageEffect == ImageEffectPass.Bokeh)
                 {
                     // The collection pass can append at most one point per pixel.
-                    _bokehPoints = _device.CreateAppendBuffer(FrameSize * FrameSize, BokehPointStride);
+                    _bokehPoints = _device.CreateAppendBuffer(_frameSize * _frameSize, BokehPointStride);
                 }
                 if (scene.StereoLayout is { } stereoLayout)
                 {
-                    _stereo = new StereoCameraPreview(stereoLayout, scene.Lights[0], FrameSize, scene.SerializedShader, scene.AmbientLinear);
+                    _stereo = new StereoCameraPreview(stereoLayout, scene.Lights[0], _frameSize, scene.SerializedShader, scene.AmbientLinear);
                     _cameraTextures = _stereo.Textures;
                 }
                 else if (scene.CameraTextures.Count != 0)
                 {
-                    _lighting = new BuiltInLightingPreview(scene.CameraTextures, scene.Lights[0], FrameSize, scene.ImageEffect,
+                    _lighting = new BuiltInLightingPreview(scene.CameraTextures, scene.Lights[0], _frameSize, scene.ImageEffect,
                         scene.SerializedShader, scene.AmbientLinear);
                     _cameraTextures = _lighting.Textures;
                 }
                 else if (scene.ImageEffect is { } effect && ImageEffectPreview.HasAnimatedInput(effect))
                 {
-                    _animatedEffect = new ImageEffectPreview(effect, FrameSize);
+                    _animatedEffect = new ImageEffectPreview(effect, _frameSize);
                     _cameraTextures = _animatedEffect.Textures;
                 }
             }
@@ -222,7 +224,12 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 // Pitch the preview camera above the heightfield so its surface is visible on the first frame.
                 renderCamera = renderCamera with { Pitch = Math.Clamp(renderCamera.Pitch + 0.60f, -1.50f, 1.50f) };
             }
-            var (view, eye) = CameraView(renderCamera, _scene.Geometry == ShaderPreviewGeometry.Skybox);
+            var (view, eye) = _scene.FlatUvBake
+                ? (NumericsMatrix4x4.CreateLookAt(new NumericsVector3(0f, 0f, 2f), NumericsVector3.Zero, NumericsVector3.UnitY), new NumericsVector3(0f, 0f, 2f))
+                : CameraView(renderCamera, _scene.Geometry == ShaderPreviewGeometry.Skybox);
+            var activeProjection = _scene.FlatUvBake
+                ? NumericsMatrix4x4.CreateOrthographic(2f, 2f, 0.1f, 10f)
+                : Projection;
             MotionPreviewFrame? motion = null;
             if (MotionPreview.UsesHistory(_scene.ImageEffect))
             {
@@ -302,7 +309,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             }
             else
             {
-                _device.ClearFrame(_target, _depth, FrameSize, _showBackgroundPattern, background: _animatedEffect == null ? 0.18f : 0f,
+                _device.ClearFrame(_target, _depth, _frameSize, _showBackgroundPattern, background: (_animatedEffect == null && !_scene.FlatUvBake) ? 0.18f : 0f,
                     depthValue: _scene.Geometry == ShaderPreviewGeometry.UiElements ? 0f : 1f);
             }
             var capturedNames = new HashSet<string>(StringComparer.Ordinal);
@@ -401,11 +408,14 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             }
             token.ThrowIfCancellationRequested();
             var pixels = _scene.DepthBlitSamples != 0 ? ReadDepthImage(renderCamera.Distance) :
-                _device.ReadPixels(_resolved, FrameSize, FrameSize, PreviewTextureFormat.Rgba8Unorm);
+                _device.ReadPixels(_resolved, _frameSize, _frameSize, PreviewTextureFormat.Rgba8Unorm);
             // The preview is already composited over its scene background.
-            for (int alpha = 3; alpha < pixels.Length; alpha += 4)
+            if (!_scene.FlatUvBake)
             {
-                pixels[alpha] = 255;
+                for (int alpha = 3; alpha < pixels.Length; alpha += 4)
+                {
+                    pixels[alpha] = 255;
+                }
             }
             token.ThrowIfCancellationRequested();
             if (motion.HasValue)
@@ -418,7 +428,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 _historyReadIndex ^= 1;
                 _historyReady = true;
             }
-            return new ShaderPreviewFrame(FrameSize, FrameSize, pixels);
+            return new ShaderPreviewFrame(_frameSize, _frameSize, pixels);
 
             void DrawPass(ShaderPreviewDraw draw)
             {
@@ -563,18 +573,18 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         Pipeline: gpu.DepthBlitPipeline,
                         ViewportX: 0,
                         ViewportY: 0,
-                        ViewportWidth: FrameSize,
-                        ViewportHeight: FrameSize));
+                        ViewportWidth: _frameSize,
+                        ViewportHeight: _frameSize));
                     var capture = draw with { Geometry = ShaderPreviewGeometry.Sphere };
                     int inputCount = BindDrawGeometry(capture, default);
-                    BindStage(pass.Vertex, capture, FrameSize, ShaderPreviewProgramKind.Vertex, null, gpu.UnusedVertexParameter,
+                    BindStage(pass.Vertex, capture, _frameSize, ShaderPreviewProgramKind.Vertex, null, gpu.UnusedVertexParameter,
                         ReversedProjection);
                     _device.DrawIndexed(inputCount);
                 }
 
                 _device.ClearBindings();
                 GpuTextureHandle targetTexture = _target;
-                int size = draw.Viewport?.Size ?? FrameSize;
+                int size = draw.Viewport?.Size ?? _frameSize;
                 int viewportHeight = draw.Output?.Height ?? size;
                 if (draw.Output is { } output)
                 {
@@ -700,7 +710,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 }
                 _device.ClearBindings();
                 _device.BindComputePipeline(pipeline);
-                BindStage(kernel.Stage, dispatch, FrameSize, kind, null);
+                BindStage(kernel.Stage, dispatch, _frameSize, kind, null);
                 foreach (var binding in kernel.Outputs)
                 {
                     if (!binding.Dimension.HasValue)
@@ -755,7 +765,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         throw new InvalidDataException($"Duplicate constant buffer binding b{buffer.Slot}.");
                     }
                     var data = operation is ShaderPreviewDraw draw
-                        ? ShaderPreviewService.BindConstants(_scene, draw, buffer, view, projection ?? Projection, eye, size, capturedNames,
+                        ? ShaderPreviewService.BindConstants(_scene, draw, buffer, view, projection ?? activeProjection, eye, size, capturedNames,
                             time, deltaTime, _lighting, _cameraTextures, motion, billboardTransform, unusedVertexParameter)
                         : ShaderPreviewService.BindComputeConstants(buffer, operation);
                     if (_constantBuffers.TryGetValue(buffer, out var gpuBuffer))
@@ -931,7 +941,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
 
     private byte[] ReadDepthImage(float cameraDistance)
     {
-        var pixels = _device.ReadPixels(_depth, FrameSize, FrameSize, PreviewTextureFormat.Depth32Float);
+        var pixels = _device.ReadPixels(_depth, _frameSize, _frameSize, PreviewTextureFormat.Depth32Float);
         var depths = MemoryMarshal.Cast<byte, float>(pixels);
         var parameters = BuiltInLightingPreview.DepthParameters(reversedDepth: true);
         const float near = ShaderPreviewCamera.Near;

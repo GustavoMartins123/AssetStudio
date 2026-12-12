@@ -423,6 +423,7 @@ public partial class MainWindow
                 {
                     using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                     using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+                    using var compositeBakerScope = PushCompositeAlbedoBakerScope();
 
                     if (resolvedGo != null)
                     {

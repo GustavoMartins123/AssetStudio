@@ -99,13 +99,27 @@ namespace AssetStudio
 
         public Avatar? SourceAvatar => avatar;
 
+        public delegate ImportedTexture? CompositeMaterialAlbedoBaker(
+            Material material,
+            Shader shader,
+            ShaderCompositeClassification composite,
+            ImageFormat imageFormat);
+
         private static readonly AsyncLocal<Func<Material, string, PPtr<Texture>?, Texture2D?>?> AmbientTextureResolver = new();
+        private static readonly AsyncLocal<CompositeMaterialAlbedoBaker?> AmbientCompositeAlbedoBaker = new();
 
         public static IDisposable PushTextureResolver(Func<Material, string, PPtr<Texture>?, Texture2D?>? resolver)
         {
             var previous = AmbientTextureResolver.Value;
             AmbientTextureResolver.Value = resolver;
             return new TextureResolverScope(previous);
+        }
+
+        public static IDisposable PushCompositeAlbedoBaker(CompositeMaterialAlbedoBaker? baker)
+        {
+            var previous = AmbientCompositeAlbedoBaker.Value;
+            AmbientCompositeAlbedoBaker.Value = baker;
+            return new CompositeAlbedoBakerScope(previous);
         }
 
         private sealed class TextureResolverScope : IDisposable
@@ -124,6 +138,26 @@ namespace AssetStudio
                 {
                     _disposed = true;
                     AmbientTextureResolver.Value = _previous;
+                }
+            }
+        }
+
+        private sealed class CompositeAlbedoBakerScope : IDisposable
+        {
+            private readonly CompositeMaterialAlbedoBaker? _previous;
+            private bool _disposed;
+
+            public CompositeAlbedoBakerScope(CompositeMaterialAlbedoBaker? previous)
+            {
+                _previous = previous;
+            }
+
+            public void Dispose()
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    AmbientCompositeAlbedoBaker.Value = _previous;
                 }
             }
         }

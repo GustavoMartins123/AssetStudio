@@ -337,6 +337,7 @@ public partial class MainWindow
                 using var exportMemoryScope = BeginSceneExportMemoryScope();
                 using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                 using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+                using var compositeBakerScope = PushCompositeAlbedoBakerScope(ctsToken);
 
                 ctsToken.ThrowIfCancellationRequested();
                 ReportSceneExportProgress(4, $"Loading {selectedBindings.Count} selected scene(s)...");
@@ -1796,6 +1797,7 @@ public partial class MainWindow
                 using var exportMemoryScope = BeginSceneExportMemoryScope();
                 using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                 using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+                using var compositeBakerScope = PushCompositeAlbedoBakerScope(ctsToken);
 
                 ctsToken.ThrowIfCancellationRequested();
                 var requiredObjectTypes = SceneGlbExportService.GetRequiredSceneObjectTypes(

@@ -96,7 +96,9 @@ namespace AssetStudio.Avalonia.ViewModels
         int CustomRenderQueue,
         bool EnableInstancingVariants,
         bool DoubleSidedGI,
-        string ShaderName = "")
+        string ShaderName = "",
+        ShaderPropertyMetadata? ShaderMetadata = null,
+        ShaderCompositeClassification? CompositeClassification = null)
     {
         public static MaterialEditorSnapshot FromMaterial(Material material, string? displayNameOverride = null)
         {
@@ -124,18 +126,25 @@ namespace AssetStudio.Avalonia.ViewModels
                 .ToArray();
 
             string shaderName = string.Empty;
+            ShaderPropertyMetadata? shaderMetadata = null;
+            ShaderCompositeClassification? compositeClassification = null;
             try
             {
-                if (material.m_Shader != null && material.m_Shader.TryGet(out var shader) && shader != null)
+                var shader = ShaderPropertyMetadata.ResolveMaterialShader(material);
+                if (shader != null)
                 {
                     shaderName = !string.IsNullOrWhiteSpace(shader.m_ParsedForm?.m_Name)
                         ? shader.m_ParsedForm.m_Name
                         : (shader.m_Name ?? string.Empty);
+                    shaderMetadata = ShaderPropertyMetadata.GetOrCreate(shader);
+                    compositeClassification = shaderMetadata?.ClassifyComposite(material);
                 }
             }
             catch
             {
                 shaderName = string.Empty;
+                shaderMetadata = null;
+                compositeClassification = null;
             }
 
             return new MaterialEditorSnapshot(
@@ -151,7 +160,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 CustomRenderQueue: material.m_CustomRenderQueue,
                 EnableInstancingVariants: material.m_EnableInstancingVariants,
                 DoubleSidedGI: material.m_DoubleSidedGI,
-                ShaderName: shaderName);
+                ShaderName: shaderName,
+                ShaderMetadata: shaderMetadata,
+                CompositeClassification: compositeClassification);
         }
     }
 
@@ -176,9 +187,19 @@ namespace AssetStudio.Avalonia.ViewModels
         private string? _validationError;
         private bool _suppressSync;
 
-        public MaterialColorRowViewModel(string propertyName, UnityColor initialColor, bool isAdded, Action onChanged)
+        public MaterialColorRowViewModel(
+            string propertyName,
+            UnityColor initialColor,
+            bool isAdded,
+            Action onChanged,
+            string? shaderDescription = null,
+            bool isInternalShaderProperty = false,
+            bool isStaleProperty = false)
         {
             PropertyName = propertyName ?? throw new ArgumentNullException(nameof(propertyName));
+            ShaderDescription = (shaderDescription ?? string.Empty).Trim();
+            IsInternalShaderProperty = isInternalShaderProperty;
+            IsStaleProperty = isStaleProperty;
             _originalColor = ClampColor(initialColor);
             IsAdded = isAdded;
             _onChanged = onChanged ?? throw new ArgumentNullException(nameof(onChanged));
@@ -200,6 +221,18 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public string PropertyName { get; }
+
+        public string ShaderDescription { get; }
+
+        public bool IsInternalShaderProperty { get; }
+
+        public bool IsStaleProperty { get; }
+
+        public string DisplayLabel =>
+            !string.IsNullOrWhiteSpace(ShaderDescription)
+            && !string.Equals(ShaderDescription, PropertyName, StringComparison.OrdinalIgnoreCase)
+                ? $"{ShaderDescription} ({PropertyName})"
+                : PropertyName;
 
         public bool IsAdded { get; }
 
@@ -431,7 +464,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string StatusBadgeText => _isRemoved
             ? (IsAdded ? "Discarded" : "Removed")
-            : (IsAdded ? "Added" : (IsModified ? "Modified" : string.Empty));
+            : (IsAdded
+                ? "Added"
+                : (IsModified
+                    ? "Modified"
+                    : (IsInternalShaderProperty ? "Internal" : (IsStaleProperty ? "Unused" : string.Empty))));
 
         public bool HasStatusBadge => !string.IsNullOrEmpty(StatusBadgeText);
 
@@ -732,9 +769,19 @@ namespace AssetStudio.Avalonia.ViewModels
         private string? _validationError;
         private bool _suppressSync;
 
-        public MaterialScalarRowViewModel(string propertyName, float initialValue, bool isAdded, Action onChanged)
+        public MaterialScalarRowViewModel(
+            string propertyName,
+            float initialValue,
+            bool isAdded,
+            Action onChanged,
+            string? shaderDescription = null,
+            bool isInternalShaderProperty = false,
+            bool isStaleProperty = false)
         {
             PropertyName = propertyName ?? throw new ArgumentNullException(nameof(propertyName));
+            ShaderDescription = (shaderDescription ?? string.Empty).Trim();
+            IsInternalShaderProperty = isInternalShaderProperty;
+            IsStaleProperty = isStaleProperty;
             IsInt = false;
             IsAdded = isAdded;
             _onChanged = onChanged ?? throw new ArgumentNullException(nameof(onChanged));
@@ -748,9 +795,19 @@ namespace AssetStudio.Avalonia.ViewModels
             ToggleRemoveCommand = new RelayCommand(ToggleRemove);
         }
 
-        public MaterialScalarRowViewModel(string propertyName, int initialValue, bool isAdded, Action onChanged)
+        public MaterialScalarRowViewModel(
+            string propertyName,
+            int initialValue,
+            bool isAdded,
+            Action onChanged,
+            string? shaderDescription = null,
+            bool isInternalShaderProperty = false,
+            bool isStaleProperty = false)
         {
             PropertyName = propertyName ?? throw new ArgumentNullException(nameof(propertyName));
+            ShaderDescription = (shaderDescription ?? string.Empty).Trim();
+            IsInternalShaderProperty = isInternalShaderProperty;
+            IsStaleProperty = isStaleProperty;
             IsInt = true;
             IsAdded = isAdded;
             _onChanged = onChanged ?? throw new ArgumentNullException(nameof(onChanged));
@@ -765,6 +822,18 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public string PropertyName { get; }
+
+        public string ShaderDescription { get; }
+
+        public bool IsInternalShaderProperty { get; }
+
+        public bool IsStaleProperty { get; }
+
+        public string DisplayLabel =>
+            !string.IsNullOrWhiteSpace(ShaderDescription)
+            && !string.Equals(ShaderDescription, PropertyName, StringComparison.OrdinalIgnoreCase)
+                ? $"{ShaderDescription} ({PropertyName})"
+                : PropertyName;
 
         public bool IsInt { get; }
 
@@ -928,7 +997,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string StatusBadgeText => _isRemoved
             ? (IsAdded ? "Discarded" : "Removed")
-            : (IsAdded ? "Added" : (IsModified ? "Modified" : string.Empty));
+            : (IsAdded
+                ? "Added"
+                : (IsModified
+                    ? "Modified"
+                    : (IsInternalShaderProperty ? "Internal" : (IsStaleProperty ? "Unused" : string.Empty))));
 
         public bool HasStatusBadge => !string.IsNullOrEmpty(StatusBadgeText);
 
@@ -1099,9 +1172,15 @@ namespace AssetStudio.Avalonia.ViewModels
             Vector2 offset,
             IReadOnlyList<MaterialTextureChoice> availableTextures,
             bool isAdded,
-            Action onChanged)
+            Action onChanged,
+            string? shaderDescription = null,
+            bool isInternalShaderSlot = false,
+            bool isStaleProperty = false)
         {
             PropertyName = propertyName ?? throw new ArgumentNullException(nameof(propertyName));
+            ShaderDescription = (shaderDescription ?? string.Empty).Trim();
+            IsInternalShaderSlot = isInternalShaderSlot;
+            IsStaleProperty = isStaleProperty;
             _availableTextures = availableTextures ?? Array.Empty<MaterialTextureChoice>();
             IsAdded = isAdded;
             _onChanged = onChanged ?? throw new ArgumentNullException(nameof(onChanged));
@@ -1145,6 +1224,18 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public string PropertyName { get; }
+
+        public string ShaderDescription { get; }
+
+        public bool IsInternalShaderSlot { get; }
+
+        public bool IsStaleProperty { get; }
+
+        public string DisplayLabel =>
+            !string.IsNullOrWhiteSpace(ShaderDescription)
+            && !string.Equals(ShaderDescription, PropertyName, StringComparison.OrdinalIgnoreCase)
+                ? $"{ShaderDescription} ({PropertyName})"
+                : PropertyName;
 
         public bool IsAdded { get; }
 
@@ -1590,7 +1681,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string StatusBadgeText => _isRemoved
             ? (IsAdded ? "Discarded" : "Removed")
-            : (HasLocalReplacementImage ? "Local Image" : (IsAdded ? "Added" : (IsModified ? "Modified" : string.Empty)));
+            : (HasLocalReplacementImage
+                ? "Local Image"
+                : (IsAdded
+                    ? "Added"
+                    : (IsModified
+                        ? "Modified"
+                        : (IsInternalShaderSlot ? "Internal" : (IsStaleProperty ? "Unused" : string.Empty)))));
 
         public bool HasStatusBadge => !string.IsNullOrEmpty(StatusBadgeText);
 
@@ -2163,8 +2260,10 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _isDockedMode;
         private bool _livePreviewEnabled = true;
         private bool _showEmptyTextureSlots = true;
+        private bool _showInternalAndUnusedProperties;
         private int _assignedTextureSlotCount;
         private int _emptyTextureSlotCount;
+        private int _internalOrUnusedPropertyCount;
 
         private string _searchText = string.Empty;
         private bool _showModifiedOnly;
@@ -2280,6 +2379,34 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
         }
+
+        public bool ShowInternalAndUnusedProperties
+        {
+            get => _showInternalAndUnusedProperties;
+            set
+            {
+                if (SetProperty(ref _showInternalAndUnusedProperties, value))
+                {
+                    RebuildFilteredCollections();
+                }
+            }
+        }
+
+        public int InternalOrUnusedPropertyCount => _internalOrUnusedPropertyCount;
+
+        public bool HasInternalOrUnusedProperties => _internalOrUnusedPropertyCount > 0;
+
+        public string ShowInternalAndUnusedLabel =>
+            string.Create(CultureInfo.InvariantCulture, $"Internal/Unused ({_internalOrUnusedPropertyCount})");
+
+        public ShaderCompositeClassification CompositeClassification =>
+            _snapshot.CompositeClassification ?? ShaderCompositeClassification.None;
+
+        public bool HasCompositeNotice => CompositeClassification.IsComposite;
+
+        public string CompositeNoticeText => HasCompositeNotice
+            ? $"Composite shader: {CompositeClassification.Reason}"
+            : string.Empty;
 
         public bool ShowEmptyTextureSlots
         {
@@ -3241,25 +3368,70 @@ namespace AssetStudio.Avalonia.ViewModels
             _suppressUpdates = true;
             try
             {
+                var shaderMeta = _snapshot.ShaderMetadata;
+                int internalOrUnusedCount = 0;
+
                 Colors.Clear();
                 foreach (var kv in _snapshot.Colors)
                 {
-                    Colors.Add(new MaterialColorRowViewModel(kv.Key, kv.Value, isAdded: false, OnRowChanged));
+                    ShaderPropertyDescriptor? desc = null;
+                    bool hasDesc = shaderMeta != null && shaderMeta.TryGetDescriptor(kv.Key, out desc) && desc != null;
+                    bool isInternal = hasDesc && desc!.IsHiddenInInspector;
+                    bool isStale = shaderMeta != null && shaderMeta.IsStaleUndeclaredProperty(kv.Key);
+                    if (isInternal || isStale) internalOrUnusedCount++;
+                    Colors.Add(new MaterialColorRowViewModel(
+                        kv.Key,
+                        kv.Value,
+                        isAdded: false,
+                        OnRowChanged,
+                        shaderDescription: hasDesc ? desc!.Description : null,
+                        isInternalShaderProperty: isInternal,
+                        isStaleProperty: isStale));
                 }
 
                 Scalars.Clear();
                 foreach (var kv in _snapshot.Floats)
                 {
-                    Scalars.Add(new MaterialScalarRowViewModel(kv.Key, kv.Value, isAdded: false, OnRowChanged));
+                    ShaderPropertyDescriptor? desc = null;
+                    bool hasDesc = shaderMeta != null && shaderMeta.TryGetDescriptor(kv.Key, out desc) && desc != null;
+                    bool isInternal = hasDesc && desc!.IsHiddenInInspector;
+                    bool isStale = shaderMeta != null && shaderMeta.IsStaleUndeclaredProperty(kv.Key);
+                    if (isInternal || isStale) internalOrUnusedCount++;
+                    Scalars.Add(new MaterialScalarRowViewModel(
+                        kv.Key,
+                        kv.Value,
+                        isAdded: false,
+                        OnRowChanged,
+                        shaderDescription: hasDesc ? desc!.Description : null,
+                        isInternalShaderProperty: isInternal,
+                        isStaleProperty: isStale));
                 }
                 foreach (var kv in _snapshot.Ints)
                 {
-                    Scalars.Add(new MaterialScalarRowViewModel(kv.Key, kv.Value, isAdded: false, OnRowChanged));
+                    ShaderPropertyDescriptor? desc = null;
+                    bool hasDesc = shaderMeta != null && shaderMeta.TryGetDescriptor(kv.Key, out desc) && desc != null;
+                    bool isInternal = hasDesc && desc!.IsHiddenInInspector;
+                    bool isStale = shaderMeta != null && shaderMeta.IsStaleUndeclaredProperty(kv.Key);
+                    if (isInternal || isStale) internalOrUnusedCount++;
+                    Scalars.Add(new MaterialScalarRowViewModel(
+                        kv.Key,
+                        kv.Value,
+                        isAdded: false,
+                        OnRowChanged,
+                        shaderDescription: hasDesc ? desc!.Description : null,
+                        isInternalShaderProperty: isInternal,
+                        isStaleProperty: isStale));
                 }
 
                 Textures.Clear();
                 foreach (var tex in _snapshot.Textures)
                 {
+                    ShaderPropertyDescriptor? desc = null;
+                    bool hasDesc = shaderMeta != null && shaderMeta.TryGetDescriptor(tex.PropertyName, out desc) && desc != null;
+                    bool isInternal = (hasDesc && (desc!.IsNonModifiableTexture || desc.IsHiddenInInspector || desc.IsPerRendererData))
+                        || ShaderPropertyMetadata.IsGeneratedInternalPropertyName(tex.PropertyName);
+                    bool isStale = shaderMeta != null && shaderMeta.IsStaleUndeclaredProperty(tex.PropertyName);
+                    if (isInternal || isStale) internalOrUnusedCount++;
                     Textures.Add(new MaterialTextureRowViewModel(
                         tex.PropertyName,
                         tex.FileId,
@@ -3268,8 +3440,13 @@ namespace AssetStudio.Avalonia.ViewModels
                         tex.Offset,
                         _availableTextures,
                         isAdded: false,
-                        OnRowChanged));
+                        OnRowChanged,
+                        shaderDescription: hasDesc ? desc!.Description : null,
+                        isInternalShaderSlot: isInternal,
+                        isStaleProperty: isStale));
                 }
+
+                _internalOrUnusedPropertyCount = internalOrUnusedCount;
 
                 Keywords.Clear();
                 foreach (var kw in _snapshot.ValidKeywords)
@@ -3289,7 +3466,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 if (initializeFilterDefaults)
                 {
-                    _showEmptyTextureSlots = !Textures.Any(static t => t.IsAssigned);
+                    _showEmptyTextureSlots = !Textures.Any(static t => t.IsAssigned && !t.IsInternalShaderSlot && !t.IsStaleProperty);
+                    _showInternalAndUnusedProperties = false;
                 }
             }
             finally
@@ -3303,6 +3481,10 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(ShaderFileIdText));
             OnPropertyChanged(nameof(ShaderPathIdText));
             OnPropertyChanged(nameof(ShowEmptyTextureSlots));
+            OnPropertyChanged(nameof(ShowInternalAndUnusedProperties));
+            OnPropertyChanged(nameof(InternalOrUnusedPropertyCount));
+            OnPropertyChanged(nameof(HasInternalOrUnusedProperties));
+            OnPropertyChanged(nameof(ShowInternalAndUnusedLabel));
             OnPropertyChanged(nameof(HeaderSubtitle));
 
             RebuildFilteredCollections();
@@ -3522,9 +3704,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     continue;
                 }
-                if (q.Length > 0
-                    && !row.PropertyName.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    && !row.HexText.Contains(q, StringComparison.OrdinalIgnoreCase))
+                if (q.Length > 0)
+                {
+                    if (!row.PropertyName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.ShaderDescription.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.HexText.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+                else if (!_showModifiedOnly && !_showInternalAndUnusedProperties && (row.IsInternalShaderProperty || row.IsStaleProperty) && !row.IsModified)
                 {
                     continue;
                 }
@@ -3538,10 +3727,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     continue;
                 }
-                if (q.Length > 0
-                    && !row.PropertyName.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    && !row.TypeLabel.Contains(q, StringComparison.OrdinalIgnoreCase)
-                    && !row.ValueText.Contains(q, StringComparison.OrdinalIgnoreCase))
+                if (q.Length > 0)
+                {
+                    if (!row.PropertyName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.ShaderDescription.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.TypeLabel.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.ValueText.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+                else if (!_showModifiedOnly && !_showInternalAndUnusedProperties && (row.IsInternalShaderProperty || row.IsStaleProperty) && !row.IsModified)
                 {
                     continue;
                 }
@@ -3561,6 +3757,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (q.Length > 0)
                 {
                     if (!row.PropertyName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        && !row.ShaderDescription.Contains(q, StringComparison.OrdinalIgnoreCase)
                         && !row.ResolvedTextureName.Contains(q, StringComparison.OrdinalIgnoreCase)
                         && !row.SourceFileDisplay.Contains(q, StringComparison.OrdinalIgnoreCase)
                         && !row.PathIdText.Contains(q, StringComparison.OrdinalIgnoreCase)
@@ -3569,9 +3766,16 @@ namespace AssetStudio.Avalonia.ViewModels
                         continue;
                     }
                 }
-                else if (!_showModifiedOnly && !_showEmptyTextureSlots && !row.IsAssigned && !row.IsModified)
+                else if (!_showModifiedOnly)
                 {
-                    continue;
+                    if (!_showInternalAndUnusedProperties && (row.IsInternalShaderSlot || row.IsStaleProperty) && !row.IsModified)
+                    {
+                        continue;
+                    }
+                    if (!_showEmptyTextureSlots && !row.IsAssigned && !row.IsModified)
+                    {
+                        continue;
+                    }
                 }
 
                 if (row.IsAssigned || row.IsModified)

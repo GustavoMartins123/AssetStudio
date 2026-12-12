@@ -90,7 +90,8 @@ public static class MaterialLivePreviewService
         LiveTextureOverrideMode maskMode = LiveTextureOverrideMode.KeepOriginal,
         MaterialLiveTexturePayload? maskTexture = null,
         LiveTextureOverrideMode emissionMode = LiveTextureOverrideMode.KeepOriginal,
-        MaterialLiveTexturePayload? emissionTexture = null)
+        MaterialLiveTexturePayload? emissionTexture = null,
+        ShaderPropertyMetadata? shaderMetadata = null)
     {
         var normalizedColors = EnsureIgnoreCaseDictionary(colors);
         var normalizedFloats = EnsureIgnoreCaseDictionary(floats);
@@ -106,7 +107,8 @@ public static class MaterialLivePreviewService
             normalizedTexEnvs,
             normalizedKeywords,
             normalizedTags,
-            renderQueue);
+            renderQueue,
+            shaderMetadata: shaderMetadata);
 
         var uvScaleOffset = ResolveUvScaleOffset(surface, normalizedTexEnvs);
 

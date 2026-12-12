@@ -529,6 +529,7 @@ public partial class MainWindow
 
         using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
         using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+        using var compositeBakerScope = PushCompositeAlbedoBakerScope();
 
         reportStage?.Invoke(10, "Loading selected assets...");
         EnsureLazyAssetsLoadedForExport(selectedAssets.Where(x => x != null).ToList());
@@ -1154,6 +1155,7 @@ public partial class MainWindow
             {
                 using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                 using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+                using var compositeBakerScope = PushCompositeAlbedoBakerScope();
 
                 if (!string.IsNullOrEmpty(exportFolder))
                 {
@@ -1789,6 +1791,7 @@ public partial class MainWindow
         {
             using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
         using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+        using var compositeBakerScope = PushCompositeAlbedoBakerScope();
             try
             {
                 if (target.SelectedAsset != null && target.SelectedAsset.Asset == null)
@@ -1857,6 +1860,7 @@ public partial class MainWindow
         List<string>? exportedFilePaths = null)
     {
         using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+        using var compositeBakerScope = PushCompositeAlbedoBakerScope();
         actualExportFile = exportFile;
         bool success = false;
 
@@ -1994,6 +1998,7 @@ public partial class MainWindow
         {
             using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
         using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+        using var compositeBakerScope = PushCompositeAlbedoBakerScope();
             try
             {
                 if (target.SelectedAsset != null && target.SelectedAsset.Asset == null)
@@ -2930,6 +2935,7 @@ public partial class MainWindow
         Renderer? explicitRenderer = null)
     {
         using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+        using var compositeBakerScope = PushCompositeAlbedoBakerScope();
         var effectiveOptions = optionsOverride ?? exportOptions;
         actualExportFile = exportFile;
         reportStage?.Invoke(20, $"Preparing mesh {mesh.m_Name}...");
@@ -3270,6 +3276,40 @@ public partial class MainWindow
         return null;
     }
 
+    private IDisposable PushCompositeAlbedoBakerScope(CancellationToken token = default)
+    {
+        var session = MaterialShaderBakeService.CreateSession(
+            EnsureIndexedExternalSourcesLoaded,
+            ResolveSemanticRelationHandleForPreview,
+            fallbackPipelineHint: GetDetectedProjectRenderPipelineHint(),
+            token: token);
+        var scope = ModelConverter.PushCompositeAlbedoBaker(session.BakeCompositeAlbedo);
+        return new CompositeBakeExportScope(session, scope);
+    }
+
+    private sealed class CompositeBakeExportScope : IDisposable
+    {
+        private readonly IDisposable _session;
+        private readonly IDisposable _scope;
+        private bool _disposed;
+
+        public CompositeBakeExportScope(IDisposable session, IDisposable scope)
+        {
+            _session = session;
+            _scope = scope;
+        }
+
+        public void Dispose()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                _scope.Dispose();
+                _session.Dispose();
+            }
+        }
+    }
+
     private Texture2D? ResolveTextureForModelConverter(Material? material, string? propertyName, PPtr<Texture>? textureRef)
     {
         if (material == null)
@@ -3465,6 +3505,7 @@ public partial class MainWindow
         }
 
         using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+        using var compositeBakerScope = PushCompositeAlbedoBakerScope();
         var resolved = ResolveModelGroupForExport(group, groupMeshes);
         if (resolved.Meshes.Count == 0 && resolved.Root == null)
         {

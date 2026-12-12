@@ -717,6 +717,7 @@ public partial class MainWindow
         string materialName = _dockedMaterialEditorDisplayName ?? vm.MaterialName;
 
         // First resolve the surface slot names so we map the exact Base/Normal/Mask/Emission channels cleanly.
+        var shaderMeta = vm.Snapshot.ShaderMetadata;
         var preliminarySurface = MaterialPbrApproximationResolver.ResolveFromMergedProperties(
             materialName,
             vm.ShaderName,
@@ -725,7 +726,8 @@ public partial class MainWindow
             new Dictionary<string, UnityTexEnv>(texEnvs, StringComparer.OrdinalIgnoreCase),
             new HashSet<string>(keywords, StringComparer.OrdinalIgnoreCase),
             tags ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-            renderQueue);
+            renderQueue,
+            shaderMetadata: shaderMeta);
 
         var (baseMode, baseTex) = ResolveLiveChannelTextureOverride(
             vm,
@@ -766,7 +768,8 @@ public partial class MainWindow
             maskMode: maskMode,
             maskTexture: maskTex,
             emissionMode: emissionMode,
-            emissionTexture: emissionTex);
+            emissionTexture: emissionTex,
+            shaderMetadata: shaderMeta);
 
         if (TryCommitScene3DSessionMaterial(vm, liveOverride))
         {

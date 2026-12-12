@@ -144,6 +144,7 @@ namespace AssetStudio
         public IReadOnlyList<string> ApproximatedFeatures { get; init; } = Array.Empty<string>();
         public IReadOnlyList<string> UnsupportedFeatures { get; init; } = Array.Empty<string>();
         public IReadOnlyList<string> UnmappedTextureSlots { get; init; } = Array.Empty<string>();
+        public ShaderCompositeClassification Composite { get; init; } = ShaderCompositeClassification.None;
 
         public string BuildSummaryBlock()
         {
@@ -231,6 +232,8 @@ namespace AssetStudio
         {
             "_BaseMap",
             "_BaseColorMap",
+            "_BASE_COLOR_MAP",
+            "_Base_Color_Map",
             "_MainTex",
             "_UnlitColorMap",
             "_BaseColorMap0",
@@ -267,6 +270,8 @@ namespace AssetStudio
         private static readonly string[] BaseColorTexSlotsHdrp =
         {
             "_BaseColorMap",
+            "_BASE_COLOR_MAP",
+            "_Base_Color_Map",
             "_BaseColorMap0",
             "_UnlitColorMap",
             "_BaseMap",
@@ -354,24 +359,27 @@ namespace AssetStudio
             "_EmissiveColorMap",
             "_EmissiveMap",
             "_EmissionTex",
-            "_GlowMap"
+            "_GlowMap",
+            "_Emission",
+            "_emission"
         };
 
         private static readonly HashSet<string> NonDiffuseAuxiliarySlots = new(StringComparer.OrdinalIgnoreCase)
         {
             "_BumpMap", "_NormalMap", "_NormalMap0", "_Normal", "_NormalTex", "_normalTexture", "_NORMAL_TEX", "_Bump", "Normal", "normal",
             "_DetailNormalMap", "_DetailAlbedoMap", "_DetailMask", "_DetailMap", "_DetailMap0",
-            "_MetallicGlossMap", "_MetallicMap", "_MetalnessMap", "_SpecGlossMap", "_SpecularColorMap",
+            "_MetallicGlossMap", "_MetallicMap", "_MetalnessMap", "_Metal", "_SpecGlossMap", "_SpecularColorMap",
             "_SpecularMap", "_SpecMap", "_RoughnessMap", "_SmoothnessMap", "_GlossMap", "_RoughnessTex",
             "_OcclusionMap", "_AOMap", "_AmbientOcclusionMap", "_Occlusion", "_AO",
-            "_EmissionMap", "_EmissiveColorMap", "_EmissiveMap", "_EmissionTex", "_GlowMap",
+            "_EmissionMap", "_EmissiveColorMap", "_EmissiveMap", "_EmissionTex", "_Emission", "_GlowMap",
             "_MaskMap", "_MaskMap0", "_MaskTexture", "_Mask", "_LayerMaskMap", "_ParallaxMap", "_HeightMap",
             "_HeightMap0", "_CoatMaskMap", "_SubsurfaceMaskMap", "_ThicknessMap", "_TransmissionMaskMap",
             "_IridescenceMaskMap", "_IridescenceThicknessMap", "_AnisotropyMap", "_TangentMap",
             "_BentNormalMap", "_ShadowMap", "_Cubemap", "_ReflectionTex", "_RampTex", "_ToonRamp", "_RampMap",
             "_MatcapMap", "_Matcap", "_MatcapTex", "_OutlineTex", "_OutlineMap", "_WeatheringMask",
             "_EmissionMask", "_BaseEyeHighlightMap", "_BaseEyeHighlightMapBackup", "_BaseEyePupilMap",
-            "_BaseEyePupilMapBackup", "_UVScrollTexture1", "_UVScrollTexture2", "_LUT", "_LutTex"
+            "_BaseEyePupilMapBackup", "_UVScrollTexture1", "_UVScrollTexture2", "_LUT", "_LutTex",
+            "_PaletteMap", "_SectionMap", "_DistortionMap", "_DistortMap", "_NoiseMap", "_NoiseTex"
         };
 
         internal static readonly HashSet<string> FoliageLeafTextureSlots = new(StringComparer.OrdinalIgnoreCase)
@@ -647,6 +655,7 @@ namespace AssetStudio
             }
 
             var shader = ResolveMaterialShader(material);
+            var shaderMeta = ShaderPropertyMetadata.GetOrCreate(shader);
             var resolvedShaderName = !string.IsNullOrWhiteSpace(shaderName)
                 ? shaderName.Trim()
                 : (!string.IsNullOrWhiteSpace(shader?.m_ParsedForm?.m_Name)
@@ -660,6 +669,7 @@ namespace AssetStudio
             var tags = CollectEffectiveTags(material);
             var renderQueue = ResolveEffectiveRenderQueue(material);
             var shaderCullOff = ResolveShaderCullOffFromMaterial(material);
+            var composite = shaderMeta?.ClassifyComposite(material) ?? ShaderCompositeClassification.None;
 
             return ResolveCore(
                 materialName: material.m_Name ?? string.Empty,
@@ -675,7 +685,9 @@ namespace AssetStudio
                 declaredTexturePropertyCount: 0,
                 hasAnySurfaceDefaultProp: false,
                 shaderCullOff: shaderCullOff,
-                mainTextureProperty: GetDeclaredMainTexture(shader));
+                mainTextureProperty: shaderMeta?.DeclaredMainTextureProperty ?? GetDeclaredMainTexture(shader),
+                shaderMetadata: shaderMeta,
+                composite: composite);
         }
 
         /// <summary>
@@ -691,7 +703,9 @@ namespace AssetStudio
             HashSet<string> keywords,
             Dictionary<string, string> tags,
             int renderQueue,
-            string? mainTextureProperty = null)
+            string? mainTextureProperty = null,
+            ShaderPropertyMetadata? shaderMetadata = null,
+            ShaderCompositeClassification? composite = null)
         {
             return ResolveCore(
                 materialName: materialName ?? string.Empty,
@@ -706,7 +720,9 @@ namespace AssetStudio
                 isFromShaderDefaults: false,
                 declaredTexturePropertyCount: 0,
                 hasAnySurfaceDefaultProp: false,
-                mainTextureProperty: mainTextureProperty);
+                mainTextureProperty: mainTextureProperty ?? shaderMetadata?.DeclaredMainTextureProperty,
+                shaderMetadata: shaderMetadata,
+                composite: composite);
         }
 
         public static MaterialPbrSurface ResolveFromShaderDefaults(Shader? shader, string? shaderName = null)
@@ -863,7 +879,9 @@ namespace AssetStudio
             int declaredTexturePropertyCount,
             bool hasAnySurfaceDefaultProp,
             bool shaderCullOff = false,
-            string? mainTextureProperty = null)
+            string? mainTextureProperty = null,
+            ShaderPropertyMetadata? shaderMetadata = null,
+            ShaderCompositeClassification? composite = null)
         {
             var (subFamily, subLabel) = ClassifySubFamily(shaderName, materialName);
             var shaderFamily = ShaderConversionClassifier.DescribeShaderFamily(shaderName);
@@ -901,7 +919,7 @@ namespace AssetStudio
                 or ShaderPreviewSubFamily.BuiltInSpriteOrUi
                 or ShaderPreviewSubFamily.CustomUnlit;
 
-            // Resolve Base Color
+            // Resolve Base Color: prefer shader-declared [MainColor] / Shader Graph Albedo color over stale undeclared _Color
             bool hasExplicitBaseColor;
             Color rawBaseColor;
             string baseColorPropName;
@@ -914,7 +932,7 @@ namespace AssetStudio
                 var baseColorOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
                     ? BaseColorPropertyOrderHdrpUnlit
                     : BaseColorPropertyOrderDefault;
-                hasExplicitBaseColor = TryGetFirstColor(colors, baseColorOrder, out rawBaseColor, out baseColorPropName);
+                hasExplicitBaseColor = TryResolveBaseColorWithMetadata(colors, baseColorOrder, shaderMetadata, out rawBaseColor, out baseColorPropName);
             }
 
             SysVec4 baseColor = hasExplicitBaseColor
@@ -930,25 +948,33 @@ namespace AssetStudio
                 baseColor = new SysVec4(0.18f, 0.48f, 0.62f, 0.65f);
             }
 
-            // Resolve Base Color Texture Slot: prioritize [MainTexture] (0x200) when declared and assigned,
-            // then known diffuse slots, then custom/ShaderGraph fallback scan.
+            // Resolve Base Color Texture Slot: prioritize [MainTexture] (0x200) / Shader Graph declared Main Tex,
+            // then known diffuse slots (preferring shader-declared slots), then guarded custom/ShaderGraph fallback scan.
             var baseTexOrder = subFamily == ShaderPreviewSubFamily.HdrpUnlit
                 ? BaseColorTexSlotsHdrpUnlit
                 : (isHdrp ? BaseColorTexSlotsHdrp : BaseColorTexSlotsDefault);
 
+            string? effectiveMainTexProp = !string.IsNullOrWhiteSpace(mainTextureProperty)
+                ? mainTextureProperty
+                : shaderMetadata?.DeclaredMainTextureProperty;
+
             MaterialPbrTextureSlot? baseColorSlot = null;
-            if (!string.IsNullOrWhiteSpace(mainTextureProperty))
+            if (!string.IsNullOrWhiteSpace(effectiveMainTexProp))
             {
-                baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, new[] { mainTextureProperty }, MaskMapPackingKind.None, consumedSlotNames);
+                baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, new[] { effectiveMainTexProp }, MaskMapPackingKind.None, consumedSlotNames, shaderMetadata, isDiffuseCandidate: true);
             }
             if (baseColorSlot == null)
             {
-                baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, baseTexOrder, MaskMapPackingKind.None, consumedSlotNames);
+                baseColorSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, baseTexOrder, MaskMapPackingKind.None, consumedSlotNames, shaderMetadata, isDiffuseCandidate: true);
             }
-            if (baseColorSlot == null && !isWaterMaterial)
+            bool isGlassOrWaterShader = subFamily == ShaderPreviewSubFamily.CustomWaterOrGlass
+                || ContainsAnyToken(shaderName, "water", "ocean", "river", "glass", "refract");
+            bool skipFallbackDiffuseScan = isGlassOrWaterShader
+                || (shaderMetadata != null && shaderMetadata.IsShaderGraph && !string.IsNullOrWhiteSpace(shaderMetadata.DeclaredMainTextureProperty));
+            if (baseColorSlot == null && !skipFallbackDiffuseScan)
             {
-                // Custom/ShaderGraph fallback: first assigned non-auxiliary texture slot
-                baseColorSlot = FindFirstFallbackDiffuseSlot(texEnvs, resolvedTextures, consumedSlotNames);
+                // Custom/ShaderGraph fallback: first assigned visible 2D non-auxiliary texture slot
+                baseColorSlot = FindFirstFallbackDiffuseSlot(texEnvs, resolvedTextures, consumedSlotNames, shaderMetadata);
             }
 
             // Ensure OpenGL PBR fallback renders water as translucent tinted water rather than an opaque white block
@@ -1033,7 +1059,11 @@ namespace AssetStudio
             float normalScale = 1f;
             if (!isUnlit)
             {
-                normalSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, NormalTexSlots, MaskMapPackingKind.None, consumedSlotNames);
+                normalSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, NormalTexSlots, MaskMapPackingKind.None, consumedSlotNames, shaderMetadata);
+                if (normalSlot == null && shaderMetadata != null)
+                {
+                    normalSlot = FindFirstAssignedSlotBySemanticRole(texEnvs, resolvedTextures, shaderMetadata, ShaderTextureSemanticRole.Normal, MaskMapPackingKind.None, consumedSlotNames);
+                }
                 if (TryGetFirstFloat(floats, out var parsedNormalScale, "_BumpScale", "_NormalScale", "_NormalStrength", "_NormalIntensity"))
                 {
                     normalScale = Math.Clamp(Sanitize(parsedNormalScale, 1f), 0f, 4f);
@@ -1241,7 +1271,11 @@ namespace AssetStudio
             float occlusionStrength = 1f;
             if (!isUnlit)
             {
-                occlusionSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, OcclusionTexSlots, MaskMapPackingKind.None, consumedSlotNames);
+                occlusionSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, OcclusionTexSlots, MaskMapPackingKind.None, consumedSlotNames, shaderMetadata);
+                if (occlusionSlot == null && shaderMetadata != null)
+                {
+                    occlusionSlot = FindFirstAssignedSlotBySemanticRole(texEnvs, resolvedTextures, shaderMetadata, ShaderTextureSemanticRole.Occlusion, MaskMapPackingKind.None, consumedSlotNames);
+                }
                 if (TryGetFirstFloat(floats, out var parsedOcc, "_OcclusionStrength", "_AOStrength", "_AmbientOcclusion"))
                 {
                     occlusionStrength = Clamp01(parsedOcc);
@@ -1253,7 +1287,11 @@ namespace AssetStudio
             }
 
             // Resolve Emission (supports HDR > 1)
-            MaterialPbrTextureSlot? emissionSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, EmissionTexSlots, MaskMapPackingKind.None, consumedSlotNames);
+            MaterialPbrTextureSlot? emissionSlot = FindFirstAssignedTextureSlot(texEnvs, resolvedTextures, EmissionTexSlots, MaskMapPackingKind.None, consumedSlotNames, shaderMetadata, rejectNormalMapAssets: true);
+            if (emissionSlot == null && shaderMetadata != null)
+            {
+                emissionSlot = FindFirstAssignedSlotBySemanticRole(texEnvs, resolvedTextures, shaderMetadata, ShaderTextureSemanticRole.Emission, MaskMapPackingKind.None, consumedSlotNames, rejectNormalMapAssets: true);
+            }
             SysVec3 emissionColor = SysVec3.Zero;
             bool hasEmissionKeyword = keywords.Contains("_EMISSION") || keywords.Contains("_EMISSIVE_COLOR_MAP");
             if (TryGetFirstColor(colors, new[] { "_EmissiveColor", "_EmissionColor", "_EmissiveColorLDR", "_GlowColor" }, out var rawEmission, out var emPropName))
@@ -1393,7 +1431,7 @@ namespace AssetStudio
                     continue;
                 }
 
-                bool hasTex = IsTextureSlotAssigned(kv.Key, kv.Value, resolvedTextures);
+                bool hasTex = IsTextureSlotAssigned(kv.Key, kv.Value, resolvedTextures, shaderMetadata, out _);
                 if (hasTex && !unmappedSlots.Contains(kv.Key, StringComparer.OrdinalIgnoreCase))
                 {
                     unmappedSlots.Add(kv.Key);
@@ -1476,7 +1514,8 @@ namespace AssetStudio
                 PreservedVisualChannels = preserved,
                 ApproximatedFeatures = approximated,
                 UnsupportedFeatures = unsupported,
-                UnmappedTextureSlots = unmappedSlots
+                UnmappedTextureSlots = unmappedSlots,
+                Composite = composite ?? ShaderCompositeClassification.None
             };
         }
 
@@ -1692,56 +1731,273 @@ namespace AssetStudio
             return MaterialPbrAlphaMode.Opaque;
         }
 
-        private static MaterialPbrTextureSlot? FindFirstAssignedTextureSlot(
+        private static bool TryResolveBaseColorWithMetadata(
+            Dictionary<string, Color> colors,
+            string[] candidateOrder,
+            ShaderPropertyMetadata? shaderMetadata,
+            out Color result,
+            out string matchedPropertyName)
+        {
+            if (shaderMetadata != null && shaderMetadata.HasDeclaredProperties)
+            {
+                var declaredMain = shaderMetadata.DeclaredMainColorProperty;
+                if (!string.IsNullOrWhiteSpace(declaredMain))
+                {
+                    if (colors.TryGetValue(declaredMain, out result))
+                    {
+                        matchedPropertyName = declaredMain;
+                        return true;
+                    }
+
+                    // If the shader declares its own main color (e.g. Shader Graph Color_XXXX "ALBEDO COLOR")
+                    // and does NOT declare any standard _Color/_BaseColor in candidateOrder, prefer its declared
+                    // default over stale undeclared _Color left in m_SavedProperties.
+                    bool declaresAnyStandard = false;
+                    for (int i = 0; i < candidateOrder.Length; i++)
+                    {
+                        if (shaderMetadata.ContainsDeclaredProperty(candidateOrder[i]))
+                        {
+                            declaresAnyStandard = true;
+                            break;
+                        }
+                    }
+
+                    if (!declaresAnyStandard && shaderMetadata.DeclaredMainColorDescriptor?.DefaultColor is Color defColor)
+                    {
+                        result = defColor;
+                        matchedPropertyName = declaredMain;
+                        return true;
+                    }
+                }
+
+                // Prefer shader-declared standard base colors before stale undeclared properties
+                for (int i = 0; i < candidateOrder.Length; i++)
+                {
+                    var key = candidateOrder[i];
+                    if (shaderMetadata.ContainsDeclaredProperty(key) && colors.TryGetValue(key, out result))
+                    {
+                        matchedPropertyName = key;
+                        return true;
+                    }
+                }
+            }
+
+            return TryGetFirstColor(colors, candidateOrder, out result, out matchedPropertyName);
+        }
+
+        private static MaterialPbrTextureSlot? FindFirstAssignedSlotBySemanticRole(
             Dictionary<string, UnityTexEnv> texEnvs,
             IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
-            string[] candidates,
+            ShaderPropertyMetadata shaderMetadata,
+            ShaderTextureSemanticRole role,
             MaskMapPackingKind packing,
-            HashSet<string> consumedSlotNames)
+            HashSet<string> consumedSlotNames,
+            bool rejectNormalMapAssets = false)
         {
-            foreach (var candidate in candidates)
+            var props = shaderMetadata.Properties;
+            for (int i = 0; i < props.Count; i++)
             {
-                if (!texEnvs.TryGetValue(candidate, out var env) || env == null)
+                var prop = props[i];
+                if (prop.Type != SerializedPropertyType.Texture
+                    || prop.IsNonModifiableTexture
+                    || prop.IsNon2DTexture
+                    || prop.InferredTextureRole != role
+                    || consumedSlotNames.Contains(prop.Name))
                 {
                     continue;
                 }
 
-                if (!IsTextureSlotAssigned(candidate, env, resolvedTextures, out var texName))
+                if (!texEnvs.TryGetValue(prop.Name, out var env) || env == null)
                 {
                     continue;
                 }
 
-                consumedSlotNames.Add(candidate);
-                return CreateSlot(candidate, env, packing, texName);
+                if (!IsTextureSlotAssigned(prop.Name, env, resolvedTextures, shaderMetadata, out var texName))
+                {
+                    continue;
+                }
+
+                if (rejectNormalMapAssets && ModelConverter.IsLikelyNormalMapTextureAssetName(texName))
+                {
+                    continue;
+                }
+
+                consumedSlotNames.Add(prop.Name);
+                return CreateSlot(prop.Name, env, packing, texName);
             }
 
             return null;
         }
 
-        private static MaterialPbrTextureSlot? FindFirstFallbackDiffuseSlot(
+        private static MaterialPbrTextureSlot? FindFirstAssignedTextureSlot(
             Dictionary<string, UnityTexEnv> texEnvs,
             IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
-            HashSet<string> consumedSlotNames)
+            string[] candidates,
+            MaskMapPackingKind packing,
+            HashSet<string> consumedSlotNames,
+            ShaderPropertyMetadata? shaderMetadata = null,
+            bool isDiffuseCandidate = false,
+            bool rejectNormalMapAssets = false)
         {
-            foreach (var kv in texEnvs)
+            // When shader metadata is available, try shader-declared slots first so stale undeclared properties
+            // left in m_SavedProperties do not shadow active properties.
+            int passes = shaderMetadata is { HasDeclaredProperties: true } ? 2 : 1;
+            for (int pass = 0; pass < passes; pass++)
             {
-                if (string.IsNullOrWhiteSpace(kv.Key)
-                    || consumedSlotNames.Contains(kv.Key)
-                    || NonDiffuseAuxiliarySlots.Contains(kv.Key))
+                bool requireDeclared = passes == 2 && pass == 0;
+                foreach (var candidate in candidates)
                 {
-                    continue;
-                }
+                    if (requireDeclared && !shaderMetadata!.ContainsDeclaredProperty(candidate))
+                    {
+                        continue;
+                    }
+                    if (!texEnvs.TryGetValue(candidate, out var env) || env == null)
+                    {
+                        continue;
+                    }
+                    if (shaderMetadata != null && shaderMetadata.IsNonModifiableTexture(candidate))
+                    {
+                        continue;
+                    }
+                    if (!IsTextureSlotAssigned(candidate, env, resolvedTextures, shaderMetadata, out var texName))
+                    {
+                        continue;
+                    }
+                    if (rejectNormalMapAssets && ModelConverter.IsLikelyNormalMapTextureAssetName(texName))
+                    {
+                        continue;
+                    }
+                    if (isDiffuseCandidate
+                        && IsGenericTextureSlotName(candidate)
+                        && ModelConverter.IsLikelyNonDiffuseTextureAssetName(texName))
+                    {
+                        continue;
+                    }
 
-                if (!IsTextureSlotAssigned(kv.Key, kv.Value, resolvedTextures, out var texName))
-                {
-                    continue;
+                    consumedSlotNames.Add(candidate);
+                    return CreateSlot(candidate, env, packing, texName);
                 }
-
-                consumedSlotNames.Add(kv.Key);
-                return CreateSlot(kv.Key, kv.Value, MaskMapPackingKind.None, texName);
             }
 
             return null;
+        }
+
+        private static bool IsGenericTextureSlotName(string slotName) =>
+            string.Equals(slotName, "_Texture", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(slotName, "texture", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(slotName, "_Tex", StringComparison.OrdinalIgnoreCase);
+
+        private static MaterialPbrTextureSlot? FindFirstFallbackDiffuseSlot(
+            Dictionary<string, UnityTexEnv> texEnvs,
+            IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
+            HashSet<string> consumedSlotNames,
+            ShaderPropertyMetadata? shaderMetadata = null)
+        {
+            int passes = shaderMetadata is { HasDeclaredProperties: true } ? 2 : 1;
+            for (int pass = 0; pass < passes; pass++)
+            {
+                bool requireDeclared = passes == 2 && pass == 0;
+                foreach (var kv in texEnvs)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key)
+                        || consumedSlotNames.Contains(kv.Key)
+                        || NonDiffuseAuxiliarySlots.Contains(kv.Key)
+                        || ShaderPropertyMetadata.IsGeneratedInternalPropertyName(kv.Key)
+                        || IsLikelyAuxiliaryFallbackSlotName(kv.Key))
+                    {
+                        continue;
+                    }
+
+                    if (requireDeclared && !shaderMetadata!.ContainsDeclaredProperty(kv.Key))
+                    {
+                        continue;
+                    }
+
+                    if (shaderMetadata != null)
+                    {
+                        if (shaderMetadata.IsNonModifiableTexture(kv.Key) || shaderMetadata.IsNon2DTexture(kv.Key))
+                        {
+                            continue;
+                        }
+
+                        var role = shaderMetadata.GetTextureRole(kv.Key);
+                        if (role != ShaderTextureSemanticRole.Unknown && role != ShaderTextureSemanticRole.Albedo)
+                        {
+                            continue;
+                        }
+                    }
+
+                    if (!IsTextureSlotAssigned(kv.Key, kv.Value, resolvedTextures, shaderMetadata, out var texName))
+                    {
+                        continue;
+                    }
+
+                    if (ModelConverter.IsLikelyNonDiffuseTextureAssetName(texName))
+                    {
+                        continue;
+                    }
+
+                    consumedSlotNames.Add(kv.Key);
+                    return CreateSlot(kv.Key, kv.Value, MaskMapPackingKind.None, texName);
+                }
+            }
+
+            return null;
+        }
+
+        private static bool IsLikelyAuxiliaryFallbackSlotName(string propertyName)
+        {
+            // Never run short substring matching on random 32-hex Shader Graph GUID names (e.g. Texture2D_125fd48c...)
+            if (ShaderPropertyMetadata.IsShaderGraphGuidPropertyName(propertyName))
+            {
+                return false;
+            }
+
+            return propertyName.IndexOf("Normal", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Bump", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("_Nrm", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Mask", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Palette", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("SectionMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Emission", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Emissive", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Glow", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Occlusion", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("_AO", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("AOMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Metal", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Spec", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Rough", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Smooth", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Gloss", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Parallax", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Disp", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Distort", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Noise", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Flow", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Dissolve", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Wind", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Cube", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Refl", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Env", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Ramp", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Lut", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Matcap", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Shadow", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Shade", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("LightMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Outline", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Caustic", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Foam", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Depth", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Camera", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Opaque", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Detail", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Sdf", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Curvature", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Thickness", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Cavity", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static bool HasAssignedSlot(
@@ -1765,15 +2021,21 @@ namespace AssetStudio
             string slotName,
             UnityTexEnv? env,
             IReadOnlyDictionary<string, Texture2D?>? resolvedTextures)
-            => IsTextureSlotAssigned(slotName, env, resolvedTextures, out _);
+            => IsTextureSlotAssigned(slotName, env, resolvedTextures, null, out _);
 
         private static bool IsTextureSlotAssigned(
             string slotName,
             UnityTexEnv? env,
             IReadOnlyDictionary<string, Texture2D?>? resolvedTextures,
+            ShaderPropertyMetadata? shaderMetadata,
             out string? textureName)
         {
             textureName = null;
+            if (shaderMetadata != null && shaderMetadata.IsNon2DTexture(slotName))
+            {
+                return false;
+            }
+
             if (resolvedTextures != null)
             {
                 if (TryLookupResolvedTexture(resolvedTextures, slotName, out var tex) && tex != null)
@@ -1786,10 +2048,18 @@ namespace AssetStudio
 
             if (env?.m_Texture != null && !env.m_Texture.IsNull)
             {
-                if (TryGetPPtrSafe<Texture, Texture2D>(env.m_Texture, out var directTex) && directTex != null)
+                if (TryGetPPtrSafe<Texture>(env.m_Texture, out var anyTex) && anyTex != null)
                 {
-                    textureName = directTex.m_Name;
+                    if (anyTex is Texture2D directTex)
+                    {
+                        textureName = directTex.m_Name;
+                        return true;
+                    }
+
+                    // Reject Cubemap, RenderTexture, Texture3D, Texture2DArray for 2D PBR slots.
+                    return false;
                 }
+
                 return true;
             }
 
@@ -1947,28 +2217,8 @@ namespace AssetStudio
         public static string? GetDeclaredMainTexture(Material? material) =>
             material == null ? null : GetDeclaredMainTexture(ResolveMaterialShader(material));
 
-        public static string? GetDeclaredMainTexture(Shader? shader)
-        {
-            var props = shader?.m_ParsedForm?.m_PropInfo?.m_Props;
-            if (props == null)
-            {
-                return null;
-            }
-
-            for (int i = 0; i < props.Length; i++)
-            {
-                var p = props[i];
-                if (p != null
-                    && p.m_Type == SerializedPropertyType.Texture
-                    && (p.m_Flags & MainTexturePropertyFlag) != 0
-                    && !string.IsNullOrWhiteSpace(p.m_Name))
-                {
-                    return p.m_Name;
-                }
-            }
-
-            return null;
-        }
+        public static string? GetDeclaredMainTexture(Shader? shader) =>
+            ShaderPropertyMetadata.GetOrCreate(shader)?.DeclaredMainTextureProperty;
 
         private static Shader? ResolveMaterialShader(Material mat)
         {

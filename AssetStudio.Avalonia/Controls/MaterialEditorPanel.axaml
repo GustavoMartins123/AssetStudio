@@ -40,6 +40,13 @@
                                Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
                                TextTrimming="CharacterEllipsis"
                                ToolTip.Tip="{Binding HeaderSubtitle}" />
+                    <TextBlock Text="{Binding CompositeNoticeText}"
+                               FontSize="10.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource SystemAccentColor}"
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding HasCompositeNotice}"
+                               ToolTip.Tip="{Binding CompositeNoticeText}" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -80,11 +87,18 @@
                 CornerRadius="6"
                 Padding="8,6">
             <StackPanel Spacing="5">
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
                     <TextBox Grid.Column="0"
-                             PlaceholderText="Filter properties, hex, textures, or keywords..."
+                             PlaceholderText="Filter properties, descriptions, hex, textures, or keywords..."
                              Text="{Binding SearchText, Mode=TwoWay}" />
                     <CheckBox Grid.Column="1"
+                              Content="{Binding ShowInternalAndUnusedLabel}"
+                              FontSize="11"
+                              IsChecked="{Binding ShowInternalAndUnusedProperties, Mode=TwoWay}"
+                              IsVisible="{Binding HasInternalOrUnusedProperties}"
+                              ToolTip.Tip="Show internal Shader Graph NonModifiableTextureData slots, hidden properties, and unused properties not declared by the current shader"
+                              VerticalAlignment="Center" />
+                    <CheckBox Grid.Column="2"
                               Content="Modified"
                               FontSize="11.5"
                               IsChecked="{Binding ShowModifiedOnly, Mode=TwoWay}"
@@ -210,11 +224,12 @@
                                                         <StackPanel Grid.Column="1" Spacing="3">
                                                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
                                                                 <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                                                    <TextBlock Text="{Binding PropertyName}"
+                                                                    <TextBlock Text="{Binding DisplayLabel}"
                                                                                FontFamily="{StaticResource AppMonoFontFamily}"
                                                                                FontWeight="SemiBold"
                                                                                FontSize="12"
                                                                                Margin="0,0,6,0"
+                                                                               ToolTip.Tip="{Binding PropertyName}"
                                                                                VerticalAlignment="Center" />
                                                                     <Border Classes="badge-chip" IsVisible="{Binding HasStatusBadge}" VerticalAlignment="Center">
                                                                         <TextBlock Text="{Binding StatusBadgeText}"
@@ -456,11 +471,12 @@
                                                                 Background="{Binding PreviewColor, Converter={x:Static controls:MaterialEditorPanel.PreviewColorToBrushConverter}}" />
 
                                                         <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding PropertyName}"
+                                                            <TextBlock Text="{Binding DisplayLabel}"
                                                                        FontWeight="SemiBold"
                                                                        FontFamily="{StaticResource AppMonoFontFamily}"
                                                                        FontSize="12"
                                                                        Margin="0,0,6,0"
+                                                                       ToolTip.Tip="{Binding PropertyName}"
                                                                        VerticalAlignment="Center" />
                                                             <Border Classes="badge-chip" IsVisible="{Binding HasStatusBadge}" VerticalAlignment="Center">
                                                                 <TextBlock Text="{Binding StatusBadgeText}"
@@ -588,7 +604,7 @@
                                                     <!-- Line 1: Property Name + Badges + Reset/Remove -->
                                                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                                                         <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding PropertyName}"
+                                                            <TextBlock Text="{Binding DisplayLabel}"
                                                                        FontFamily="{StaticResource AppMonoFontFamily}"
                                                                        FontWeight="SemiBold"
                                                                        FontSize="12"

@@ -67,6 +67,7 @@ namespace AssetStudio
                 var customRenderQueue = ResolveEffectiveRenderQueue(mat);
                 var (resolvedShader, shaderName) = ResolveMaterialShaderInfo(mat);
                 var shaderInspection = InspectParsedShader(resolvedShader);
+                var shaderMeta = ShaderPropertyMetadata.GetOrCreate(resolvedShader);
 
                 foreach (var kv in shaderInspection.SubShaderTags)
                 {
@@ -99,11 +100,6 @@ namespace AssetStudio
                 {
                     switch (col.Key)
                     {
-                        case "_Color":
-                        case "_BaseColor":
-                            iMat.Diffuse = col.Value;
-                            hasExplicitBaseColor = true;
-                            break;
                         case "_SColor":
                             iMat.Ambient = col.Value;
                             break;
@@ -120,6 +116,56 @@ namespace AssetStudio
                         case "_ReflectColor":
                             iMat.Reflection = col.Value;
                             break;
+                    }
+                }
+
+                // Resolve primary Diffuse/BaseColor: prefer shader-declared [MainColor] / Shader Graph Albedo color
+                // (e.g. Color_<hex> "ALBEDO COLOR") over stale undeclared _Color left in m_SavedProperties.
+                if (shaderMeta != null && shaderMeta.HasDeclaredProperties)
+                {
+                    var declaredMainColor = shaderMeta.DeclaredMainColorProperty;
+                    if (!string.IsNullOrWhiteSpace(declaredMainColor))
+                    {
+                        if (TryGetEffectiveColor(effectiveColors, declaredMainColor, out var declaredCol))
+                        {
+                            iMat.Diffuse = declaredCol;
+                            hasExplicitBaseColor = true;
+                        }
+                        else if (!shaderMeta.ContainsDeclaredProperty("_BaseColor")
+                            && !shaderMeta.ContainsDeclaredProperty("_Color")
+                            && shaderMeta.DeclaredMainColorDescriptor?.DefaultColor is Color defCol)
+                        {
+                            iMat.Diffuse = defCol;
+                            hasExplicitBaseColor = true;
+                        }
+                    }
+
+                    if (!hasExplicitBaseColor)
+                    {
+                        if (shaderMeta.ContainsDeclaredProperty("_BaseColor") && TryGetEffectiveColor(effectiveColors, "_BaseColor", out var bc))
+                        {
+                            iMat.Diffuse = bc;
+                            hasExplicitBaseColor = true;
+                        }
+                        else if (shaderMeta.ContainsDeclaredProperty("_Color") && TryGetEffectiveColor(effectiveColors, "_Color", out var c))
+                        {
+                            iMat.Diffuse = c;
+                            hasExplicitBaseColor = true;
+                        }
+                    }
+                }
+
+                if (!hasExplicitBaseColor)
+                {
+                    if (TryGetEffectiveColor(effectiveColors, "_BaseColor", out var baseCol))
+                    {
+                        iMat.Diffuse = baseCol;
+                        hasExplicitBaseColor = true;
+                    }
+                    else if (TryGetEffectiveColor(effectiveColors, "_Color", out var col))
+                    {
+                        iMat.Diffuse = col;
+                        hasExplicitBaseColor = true;
                     }
                 }
 
@@ -209,6 +255,7 @@ namespace AssetStudio
                 var activeResolver = textureResolver ?? AmbientTextureResolver.Value;
                 var effectiveTexEnvs = CollectEffectiveMaterialTexEnvs(mat);
                 ImportedMaterialTexture? fallbackDiffuseCandidate = null;
+                bool fallbackDiffuseIsDeclared = false;
                 var diffusePriorities = new Dictionary<ImportedMaterialTexture, int>();
                 var seenNonDiffuseTextures = new HashSet<Texture2D>();
                 var seenNonDiffuseTextureNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -220,6 +267,10 @@ namespace AssetStudio
                 foreach (var (ownerMat, texEnv) in effectiveTexEnvs)
                 {
                     if (texEnv.Value == null)
+                    {
+                        continue;
+                    }
+                    if (shaderMeta != null && shaderMeta.IsNon2DTexture(texEnv.Key))
                     {
                         continue;
                     }
@@ -246,7 +297,13 @@ namespace AssetStudio
                     {
                         if (textureRef != null && !textureRef.IsNull)
                         {
-                            Logger.Warning($"Unable to resolve texture reference for material {mat.m_Name}, property {texEnv.Key}, PathID {textureRef.m_PathID}.");
+                            // Do not warn for valid non-2D Texture assets (Cubemap, RenderTexture, Texture3D, etc.)
+                            bool isNon2DAsset = textureRef.TryGetAssetsFile(out var rf) && rf != null
+                                && textureRef.TryGet(out var anyTexObj) && anyTexObj != null && anyTexObj is not Texture2D;
+                            if (!isNon2DAsset)
+                            {
+                                Logger.Warning($"Unable to resolve texture reference for material {mat.m_Name}, property {texEnv.Key}, PathID {textureRef.m_PathID}.");
+                            }
                         }
                         continue;
                     }
@@ -254,10 +311,51 @@ namespace AssetStudio
                     var texture = new ImportedMaterialTexture();
                     iMat.Textures.Add(texture);
 
-                    int dest = GetTextureDestination(texEnv.Key);
-                    // Generic slots like _Texture / _Tex may carry a normal map in custom/ShaderGraph shaders;
-                    // never bind a texture whose asset name indicates a normal/bump map to Diffuse (Dest = 0).
-                    if (dest == 0 && GetDiffuseSlotPriority(texEnv.Key) >= 31 && IsLikelyNormalMapTextureAssetName(m_Texture2D.m_Name))
+                    bool isNonModifiableInternal = (shaderMeta != null && shaderMeta.IsNonModifiableTexture(texEnv.Key))
+                        || ShaderPropertyMetadata.IsGeneratedInternalPropertyName(texEnv.Key);
+                    bool isDeclaredMainTex = shaderMeta != null
+                        && !string.IsNullOrWhiteSpace(shaderMeta.DeclaredMainTextureProperty)
+                        && string.Equals(texEnv.Key, shaderMeta.DeclaredMainTextureProperty, StringComparison.OrdinalIgnoreCase);
+
+                    int dest = isNonModifiableInternal ? -1 : GetTextureDestination(texEnv.Key);
+                    if (isDeclaredMainTex && !isNonModifiableInternal)
+                    {
+                        dest = 0;
+                    }
+                    else if (dest < 0 && !isNonModifiableInternal && shaderMeta != null)
+                    {
+                        dest = shaderMeta.GetTextureRole(texEnv.Key) switch
+                        {
+                            ShaderTextureSemanticRole.Albedo when !IsLikelyNonDiffuseTextureAssetName(m_Texture2D.m_Name) => 0,
+                            ShaderTextureSemanticRole.Normal => 1,
+                            ShaderTextureSemanticRole.Specular => 2,
+                            ShaderTextureSemanticRole.Metallic => 3,
+                            ShaderTextureSemanticRole.Emission => 4,
+                            ShaderTextureSemanticRole.Occlusion => 5,
+                            ShaderTextureSemanticRole.Mask => 7,
+                            ShaderTextureSemanticRole.Roughness => 8,
+                            ShaderTextureSemanticRole.Alpha => 9,
+                            _ => -1
+                        };
+                    }
+
+                    // Generic non-auxiliary custom slots (e.g. _tx) carrying an explicitly named Albedo/BaseColor/Diffuse
+                    // texture asset (e.g. T_Character_Mask_Albedo) map directly to Diffuse (Dest = 0).
+                    if (dest < 0
+                        && !isNonModifiableInternal
+                        && !IsLikelyAuxiliaryTextureProperty(texEnv.Key)
+                        && ShaderPropertyMetadata.HasExplicitDiffuseTextureAssetSuffix(m_Texture2D.m_Name))
+                    {
+                        dest = 0;
+                    }
+
+                    // Generic slots like _Texture / _Tex (or misnamed emission slots) may carry a normal map in custom/ShaderGraph shaders;
+                    // never bind a texture whose asset name indicates a normal/bump map to Diffuse (Dest = 0) or Emission (Dest = 4).
+                    if (dest == 0 && !isDeclaredMainTex && GetDiffuseSlotPriority(texEnv.Key) >= 31 && IsLikelyNormalMapTextureAssetName(m_Texture2D.m_Name))
+                    {
+                        dest = 1;
+                    }
+                    else if (dest == 4 && IsLikelyNormalMapTextureAssetName(m_Texture2D.m_Name))
                     {
                         dest = 1;
                     }
@@ -270,7 +368,13 @@ namespace AssetStudio
 
                     if (texture.Dest == 0)
                     {
-                        diffusePriorities[texture] = GetDiffuseSlotPriority(texEnv.Key);
+                        int basePriority = isDeclaredMainTex ? 0 : GetDiffuseSlotPriority(texEnv.Key);
+                        // Deprioritize stale undeclared diffuse properties when shader metadata is available.
+                        if (shaderMeta != null && shaderMeta.HasDeclaredProperties && !shaderMeta.ContainsDeclaredProperty(texEnv.Key))
+                        {
+                            basePriority += 100;
+                        }
+                        diffusePriorities[texture] = basePriority;
                     }
                     else
                     {
@@ -286,11 +390,16 @@ namespace AssetStudio
                             }
                         }
                         else if (texture.Dest < 0
-                            && fallbackDiffuseCandidate == null
+                            && !isNonModifiableInternal
                             && !IsLikelyAuxiliaryTextureProperty(texEnv.Key)
                             && !IsLikelyNonDiffuseTextureAssetName(m_Texture2D.m_Name))
                         {
-                            fallbackDiffuseCandidate = texture;
+                            bool isDeclared = shaderMeta == null || !shaderMeta.HasDeclaredProperties || shaderMeta.ContainsDeclaredProperty(texEnv.Key);
+                            if (fallbackDiffuseCandidate == null || (isDeclared && !fallbackDiffuseIsDeclared))
+                            {
+                                fallbackDiffuseCandidate = texture;
+                                fallbackDiffuseIsDeclared = isDeclared;
+                            }
                         }
                     }
 
@@ -348,10 +457,14 @@ namespace AssetStudio
                     || (!hasExplicitDiffuseTexture && hasRefractionSpecificProperties && hasNormalMapSlot));
                 bool isSkyShader = !isInvisibleShader && !isWaterShader && IsSkyShaderName(shaderName);
 
-                // Custom/ShaderGraph shaders often name their primary color map generically (e.g. _Texture, Texture2D_XXXX).
+                // Custom/ShaderGraph shaders often name their primary color map generically (e.g. _Texture, _tx).
                 // If no standard diffuse slot was matched, promote the first non-auxiliary texture to diffuse (Dest = 0),
-                // EXCEPT on water/refractive/invisible shaders where bump/noise/mask maps must never masquerade as albedo.
-                if (!hasExplicitDiffuseTexture && !isWaterShader && !isRefractiveShader && !isInvisibleShader)
+                // EXCEPT on water/refractive/invisible shaders OR Shader Graph shaders whose declared main texture slot
+                // was intentionally left unassigned.
+                bool shaderGraphHasUnassignedDeclaredMainTex = shaderMeta != null
+                    && shaderMeta.IsShaderGraph
+                    && !string.IsNullOrWhiteSpace(shaderMeta.DeclaredMainTextureProperty);
+                if (!hasExplicitDiffuseTexture && !isWaterShader && !isRefractiveShader && !isInvisibleShader && !shaderGraphHasUnassignedDeclaredMainTex)
                 {
                     if (fallbackDiffuseCandidate != null)
                     {
@@ -382,6 +495,70 @@ namespace AssetStudio
                                 ConvertTexture2D(fallbackMainTex, fallbackTexEntry.Name, mat.m_Name, "_MainTex", forceNormalMapUnpack: false);
                                 hasExplicitDiffuseTexture = true;
                             }
+                        }
+                    }
+                }
+
+                // On-demand GPU UV-space albedo baking for composite custom / Shader Graph materials
+                // (e.g. channel-palette tinting, multi-layer makeup/decal overlays, procedural Shader Graph composites).
+                // Only invoked when an export session pushes a baker (glTF/FBX/OBJ); Unity Project export stays lossless.
+                var activeCompositeBaker = AmbientCompositeAlbedoBaker.Value;
+                if (activeCompositeBaker != null
+                    && resolvedShader != null
+                    && shaderMeta != null
+                    && !isWaterShader
+                    && !isRefractiveShader
+                    && !isInvisibleShader)
+                {
+                    var compositeInfo = shaderMeta.ClassifyComposite(mat);
+                    if (compositeInfo.IsComposite && compositeInfo.CanBakeAlbedoOnGpu)
+                    {
+                        try
+                        {
+                            var bakedTexture = activeCompositeBaker(mat, resolvedShader, compositeInfo, imageFormat);
+                            if (bakedTexture != null && bakedTexture.HasData && !string.IsNullOrWhiteSpace(bakedTexture.Name))
+                            {
+                                string uniqueBakedName = bakedTexture.Name;
+                                if (!IsTextureNameAllocated(uniqueBakedName))
+                                {
+                                    _allocatedTextureNames.Add(uniqueBakedName);
+                                    if (_tempBlobStore != null && bakedTexture.Data is { Length: >= DiskSpillTextureByteThreshold } bakedBytes)
+                                    {
+                                        var (blobOffset, blobLen) = _tempBlobStore.Append(bakedBytes);
+                                        TextureList.Add(new ImportedTexture(_tempBlobStore, blobOffset, blobLen, uniqueBakedName));
+                                    }
+                                    else
+                                    {
+                                        TextureList.Add(bakedTexture);
+                                    }
+                                }
+
+                                // Demote any uncomposited raw diffuse textures so exporters bind the baked composite albedo as primary.
+                                for (int i = 0; i < iMat.Textures.Count; i++)
+                                {
+                                    if (iMat.Textures[i].Dest == 0)
+                                    {
+                                        iMat.Textures[i].Dest = -1;
+                                    }
+                                }
+
+                                var bakedSlot = new ImportedMaterialTexture
+                                {
+                                    Name = uniqueBakedName,
+                                    Dest = 0,
+                                    Offset = Vector2.Zero,
+                                    Scale = new Vector2(1f, 1f)
+                                };
+                                iMat.Textures.Insert(0, bakedSlot);
+                                recordedTextureProperties["_BakedCompositeAlbedo"] = uniqueBakedName;
+                                // Composite colors are already evaluated into the baked texture; neutralize Diffuse RGB to prevent double-tinting.
+                                iMat.Diffuse = new Color(1f, 1f, 1f, iMat.Diffuse.A);
+                                hasExplicitDiffuseTexture = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Debug($"Composite albedo bake skipped for material '{mat.m_Name}' ({shaderName}): {ex.Message}");
                         }
                     }
                 }
@@ -1922,7 +2099,7 @@ namespace AssetStudio
             return false;
         }
 
-        private static bool IsLikelyNonDiffuseTextureAssetName(string? textureName)
+        public static bool IsLikelyNonDiffuseTextureAssetName(string? textureName)
         {
             if (IsLikelyNormalMapTextureAssetName(textureName))
             {
@@ -1932,6 +2109,22 @@ namespace AssetStudio
             if (string.IsNullOrWhiteSpace(textureName))
             {
                 return false;
+            }
+
+            // Explicit diffuse/albedo suffixes (e.g. T_Character_Mask_Albedo) override mid-name object tokens like "Mask".
+            if (ShaderPropertyMetadata.HasExplicitDiffuseTextureAssetSuffix(textureName))
+            {
+                return false;
+            }
+
+            if (textureName.IndexOf("SectionMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || textureName.IndexOf("Section_Map", StringComparison.OrdinalIgnoreCase) >= 0
+                || textureName.IndexOf("IdMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || textureName.IndexOf("Id_Map", StringComparison.OrdinalIgnoreCase) >= 0
+                || textureName.IndexOf("RegionMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || textureName.IndexOf("ColorMask", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
             }
 
             var tokens = SplitIdentifierTokens(textureName);
@@ -1953,6 +2146,7 @@ namespace AssetStudio
                     || tok.Equals("smoothness", StringComparison.OrdinalIgnoreCase)
                     || tok.Equals("metallic", StringComparison.OrdinalIgnoreCase)
                     || tok.Equals("metalness", StringComparison.OrdinalIgnoreCase)
+                    || tok.Equals("specular", StringComparison.OrdinalIgnoreCase)
                     || tok.Equals("height", StringComparison.OrdinalIgnoreCase)
                     || tok.Equals("parallax", StringComparison.OrdinalIgnoreCase)
                     || tok.Equals("displacement", StringComparison.OrdinalIgnoreCase)
@@ -1969,7 +2163,13 @@ namespace AssetStudio
                     || tok.Equals("lightmap", StringComparison.OrdinalIgnoreCase)
                     || tok.Equals("shadowmask", StringComparison.OrdinalIgnoreCase)
                     || tok.Equals("emissivemask", StringComparison.OrdinalIgnoreCase)
-                    || tok.Equals("emissionmask", StringComparison.OrdinalIgnoreCase))
+                    || tok.Equals("emissionmask", StringComparison.OrdinalIgnoreCase)
+                    || tok.Equals("palette", StringComparison.OrdinalIgnoreCase)
+                    || tok.Equals("palettemap", StringComparison.OrdinalIgnoreCase)
+                    || tok.Equals("sectionmap", StringComparison.OrdinalIgnoreCase)
+                    || tok.Equals("windmask", StringComparison.OrdinalIgnoreCase)
+                    || tok.Equals("idmap", StringComparison.OrdinalIgnoreCase)
+                    || tok.Equals("tintmask", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
@@ -2338,6 +2538,9 @@ namespace AssetStudio
                 case "_MaskTexture":
                 case "_MaskMap":
                 case "_Mask":
+                case "_PaletteMap":
+                case "_paletteMap":
+                case "_SectionMap":
                 case "_WeatheringMask":
                 case "_EmissionMask":
                 case "_DetailAlbedoMap":
@@ -2365,6 +2568,8 @@ namespace AssetStudio
                 case "_MainTexture":
                 case "_Main_Tex":
                 case "_BaseColorMap":
+                case "_BASE_COLOR_MAP":
+                case "_Base_Color_Map":
                 case "_BaseColorTexture":
                 case "_BaseColorTex":
                 case "_BaseTex":
@@ -2403,6 +2608,8 @@ namespace AssetStudio
                 case "_WaveNormalMap":
                 case "_NormalTex":
                 case "_NormalTex2":
+                case "_Normal":
+                case "_normal":
                 case "_BumpTex":
                 case "_BumpTex2":
                 case "_NrmMap":
@@ -2414,12 +2621,18 @@ namespace AssetStudio
                     return 2;
                 case "_MetallicGlossMap":
                 case "_MetallicMap":
+                case "_Metal":
+                case "_metal":
                     return 3;
                 case "_EmissionMap":
                 case "_EmissiveMap":
+                case "_Emission":
+                case "_emission":
                     return 4;
                 case "_OcclusionMap":
                 case "_AOMap":
+                case "_AO":
+                case "_ao":
                     return 5;
                 case "_ParallaxMap":
                 case "_HeightMap":
@@ -2472,7 +2685,10 @@ namespace AssetStudio
             {
                 return 4;
             }
-            if (propertyName.IndexOf("Occlusion", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (propertyName.IndexOf("Occlusion", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.Equals("_ao", StringComparison.OrdinalIgnoreCase)
+                || propertyName.IndexOf("_ao_", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("AOMap", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return 5;
             }
@@ -2489,6 +2705,7 @@ namespace AssetStudio
             }
             if (propertyName.IndexOf("Albedo", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("BaseColor", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Base_Color", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("BaseMap", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("BaseTex", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("MainTex", StringComparison.OrdinalIgnoreCase) >= 0
@@ -2559,15 +2776,25 @@ namespace AssetStudio
 
         private static bool IsLikelyAuxiliaryTextureProperty(string propertyName)
         {
-            if (string.IsNullOrWhiteSpace(propertyName))
+            if (string.IsNullOrWhiteSpace(propertyName)
+                || ShaderPropertyMetadata.IsGeneratedInternalPropertyName(propertyName))
             {
                 return true;
+            }
+
+            // Never run short substring checks on random hex Shader Graph GUID names (e.g. Texture2D_125fd48c...)
+            if (ShaderPropertyMetadata.IsShaderGraphGuidPropertyName(propertyName))
+            {
+                return false;
             }
 
             return propertyName.IndexOf("Ramp", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Lut", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Matcap", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Mask", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Palette", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("SectionMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Wind", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Weathering", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("WetTexture", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Highlight", StringComparison.OrdinalIgnoreCase) >= 0
@@ -2611,7 +2838,11 @@ namespace AssetStudio
                 || propertyName.IndexOf("Opaque", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Curvature", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Thickness", StringComparison.OrdinalIgnoreCase) >= 0
-                || propertyName.IndexOf("Cavity", StringComparison.OrdinalIgnoreCase) >= 0;
+                || propertyName.IndexOf("Cavity", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Emission", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Emissive", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Occlusion", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.Equals("_ao", StringComparison.OrdinalIgnoreCase);
         }
 
     }
