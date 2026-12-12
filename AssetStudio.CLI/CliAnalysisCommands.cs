@@ -1089,6 +1089,7 @@ namespace AssetStudio.CLI
                         engineVersion = snapshot.EngineVersion,
                         readProfile = snapshot.ReadProfile,
                         includesContentHashes = snapshot.IncludesContentHashes,
+                        includesResourceFiles = snapshot.IncludesResourceFiles,
                         fileCount = snapshot.Files.Count,
                         assetCount = snapshot.Assets.Count,
                         outputPath = snapshotOutput.Path,
@@ -1105,6 +1106,7 @@ namespace AssetStudio.CLI
                     stdout.WriteLine($"  EngineVersion:         {(string.IsNullOrEmpty(snapshot.EngineVersion) ? "(unknown)" : snapshot.EngineVersion)}");
                     stdout.WriteLine($"  ReadProfile:           {snapshot.ReadProfile}");
                     stdout.WriteLine($"  IncludesContentHashes: {snapshot.IncludesContentHashes}");
+                    stdout.WriteLine($"  IncludesResourceFiles: {snapshot.IncludesResourceFiles}");
                     stdout.WriteLine($"  Files:                 {snapshot.Files.Count}");
                     stdout.WriteLine($"  Assets:                {snapshot.Assets.Count}");
                     if (incrementalStats != null)
@@ -1324,6 +1326,7 @@ namespace AssetStudio.CLI
                         engineVersion = parsed?.EngineVersion ?? string.Empty,
                         readProfile = parsed?.ReadProfile ?? string.Empty,
                         includesContentHashes = parsed?.IncludesContentHashes ?? false,
+                        includesResourceFiles = parsed?.IncludesResourceFiles ?? false,
                         fileCount = parsed?.Files?.Count ?? 0,
                         assetCount = parsed?.Assets?.Count ?? 0,
                         errorCount = errors.Count,
@@ -1342,6 +1345,7 @@ namespace AssetStudio.CLI
                         sb.AppendLine($"  SchemaVersion:         {parsed.SchemaVersion}");
                         sb.AppendLine($"  EngineVersion:         {(string.IsNullOrEmpty(parsed.EngineVersion) ? "(unknown)" : parsed.EngineVersion)}");
                         sb.AppendLine($"  IncludesContentHashes: {parsed.IncludesContentHashes}");
+                        sb.AppendLine($"  IncludesResourceFiles: {parsed.IncludesResourceFiles}");
                         sb.AppendLine($"  Files:                 {parsed.Files?.Count ?? 0}");
                         sb.AppendLine($"  Assets:                {parsed.Assets?.Count ?? 0}");
                     }
@@ -1690,11 +1694,11 @@ namespace AssetStudio.CLI
             CancellationToken cancellationToken)
         {
             string fullPath = Path.GetFullPath(filePath);
-            string parentDir = Path.GetDirectoryName(fullPath) ?? Path.GetPathRoot(fullPath) ?? Environment.CurrentDirectory;
             string relativeName = Path.GetFileName(fullPath);
 
             if (previousSnapshot != null
-                && previousSnapshot.IncludesContentHashes == options.IncludeContentHashes)
+                && previousSnapshot.IncludesContentHashes == options.IncludeContentHashes
+                && previousSnapshot.IncludesResourceFiles == options.IncludeResourceFiles)
             {
                 var fi = new FileInfo(fullPath);
                 string currentSha = CliWritePolicy.ComputeFileSha256(fullPath, cancellationToken);
@@ -1708,37 +1712,42 @@ namespace AssetStudio.CLI
                     var prevAssets = previousSnapshot.Assets
                         .Where(a => string.Equals(a.RelativeFilePath, prevFile.RelativePath, StringComparison.Ordinal))
                         .ToList();
-                    var reused = PortableBuildSnapshotBuilder.Create(
-                        new[] { prevFile },
-                        prevAssets,
-                        options.IncludeContentHashes,
-                        engineVersion: null,
-                        readProfile: options.ReadProfile,
-                        createdUtc: options.CreatedUtcOverride);
-                    var stats = new SnapshotIncrementalStats
+                    // A single-file snapshot stores only the .assets SHA. These asset types
+                    // can hash bytes from a sibling .resS/.resource, so metadata alone cannot
+                    // prove that reusing their previous content hashes is safe.
+                    bool mayUseExternalResource = prevAssets.Any(static asset =>
+                        PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(asset.Type)
+                        || asset.Type == ClassIDType.UnknownType
+                        || asset.ExternalResources.Count > 0);
+                    if (!mayUseExternalResource)
                     {
-                        ReusedFilesCount = 1,
-                        RecomputedFilesCount = 0,
-                        RemovedFilesCount = Math.Max(0, previousSnapshot.Files.Count - 1),
-                        ReusedAssetsCount = prevAssets.Count,
-                        RecomputedAssetsCount = 0
-                    };
-                    return (reused, stats);
+                        var reused = PortableBuildSnapshotBuilder.Create(
+                            new[] { prevFile },
+                            prevAssets,
+                            options.IncludeContentHashes,
+                            engineVersion: null,
+                            readProfile: options.ReadProfile,
+                            createdUtc: options.CreatedUtcOverride,
+                            cancellationToken,
+                            includesResourceFiles: options.IncludeResourceFiles);
+                        var stats = new SnapshotIncrementalStats
+                        {
+                            ReusedFilesCount = 1,
+                            RecomputedFilesCount = 0,
+                            RemovedFilesCount = Math.Max(0, previousSnapshot.Files.Count - 1),
+                            ReusedAssetsCount = prevAssets.Count,
+                            RecomputedAssetsCount = 0
+                        };
+                        return (reused, stats);
+                    }
                 }
             }
 
-            using var manager = CliRunner.CreateHeadlessAssetsManager(
-                useDecompressionCache,
+            var created = PortableBuildSnapshotBuilder.CreateFromFile(
                 fullPath,
-                stderr,
-                lazyLoading: false);
-            manager.LoadFiles(new string?[] { fullPath }, cancellationToken);
-            if (manager.assetsFileList.Count == 0)
-            {
-                throw new InvalidDataException($"No readable Unity serialized assets were found in '{filePath}'.");
-            }
-
-            var created = PortableBuildSnapshotBuilder.CreateFromLoadedManager(manager, parentDir, options);
+                options,
+                path => CliRunner.CreateHeadlessAssetsManager(useDecompressionCache, path, stderr, lazyLoading: false),
+                cancellationToken);
             SnapshotIncrementalStats? recomputeStats = previousSnapshot == null
                 ? null
                 : new SnapshotIncrementalStats
