@@ -1,0 +1,827 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+
+namespace AssetStudio.ProjectStorage;
+
+public sealed class AssetBookmarkEntry
+{
+    public string ProjectKey { get; set; } = string.Empty;
+    public string UniqueId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string TypeName { get; set; } = string.Empty;
+    public string SourceFile { get; set; } = string.Empty;
+    public long PathId { get; set; }
+    public string Container { get; set; } = string.Empty;
+    public string Note { get; set; } = string.Empty;
+    public List<string> Tags { get; set; } = new();
+    public DateTime CreatedUtc { get; set; }
+
+    internal AssetBookmarkEntry Clone()
+    {
+        return new AssetBookmarkEntry
+        {
+            ProjectKey = ProjectKey,
+            UniqueId = UniqueId,
+            Name = Name,
+            TypeName = TypeName,
+            SourceFile = SourceFile,
+            PathId = PathId,
+            Container = Container,
+            Note = Note,
+            Tags = Tags != null ? new List<string>(Tags) : new List<string>(),
+            CreatedUtc = CreatedUtc
+        };
+    }
+}
+
+public sealed class RecentAssetEntry
+{
+    public string ProjectKey { get; set; } = string.Empty;
+    public string UniqueId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string TypeName { get; set; } = string.Empty;
+    public string SourceFile { get; set; } = string.Empty;
+    public long PathId { get; set; }
+    public string Container { get; set; } = string.Empty;
+    public DateTime VisitedUtc { get; set; }
+
+    internal RecentAssetEntry Clone()
+    {
+        return new RecentAssetEntry
+        {
+            ProjectKey = ProjectKey,
+            UniqueId = UniqueId,
+            Name = Name,
+            TypeName = TypeName,
+            SourceFile = SourceFile,
+            PathId = PathId,
+            Container = Container,
+            VisitedUtc = VisitedUtc
+        };
+    }
+}
+
+public sealed class SavedFilterQueryEntry
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string ProjectKey { get; set; } = string.Empty;
+    public string QueryText { get; set; } = string.Empty;
+    public string TypeFilter { get; set; } = string.Empty;
+    public string ContainerFilter { get; set; } = string.Empty;
+    public long? MinByteSize { get; set; }
+    public long? MaxByteSize { get; set; }
+    public bool UseRegex { get; set; }
+    public bool FavoritesOnly { get; set; }
+    public bool ModifiedOnly { get; set; }
+    public bool IncludeTextAssetContents { get; set; }
+    public DateTime CreatedUtc { get; set; }
+
+    internal SavedFilterQueryEntry Clone()
+    {
+        return new SavedFilterQueryEntry
+        {
+            Id = Id,
+            Name = Name,
+            ProjectKey = ProjectKey,
+            QueryText = QueryText,
+            TypeFilter = TypeFilter,
+            ContainerFilter = ContainerFilter,
+            MinByteSize = MinByteSize,
+            MaxByteSize = MaxByteSize,
+            UseRegex = UseRegex,
+            FavoritesOnly = FavoritesOnly,
+            ModifiedOnly = ModifiedOnly,
+            IncludeTextAssetContents = IncludeTextAssetContents,
+            CreatedUtc = CreatedUtc
+        };
+    }
+}
+
+/// <summary>
+/// Thread-safe, atomic-write JSON persistence store for workspace bookmarks/favorites,
+/// bounded per-project recent asset history, and reusable saved filter queries.
+/// </summary>
+public sealed class WorkspaceProductivityStore
+{
+    public const int MaxRecentAssetsPerProject = 50;
+
+    private static readonly JsonSerializerOptions SerializerOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static readonly Lazy<WorkspaceProductivityStore> SharedInstance =
+        new(() => new WorkspaceProductivityStore());
+
+    private readonly object _syncRoot = new();
+    private readonly string _storePath;
+    private WorkspaceProductivityDocument _document = new();
+
+    public WorkspaceProductivityStore(string? storePath = null)
+    {
+        _storePath = string.IsNullOrWhiteSpace(storePath)
+            ? DefaultStorePath
+            : storePath.Trim();
+
+        LoadCore();
+    }
+
+    public static string DefaultStorePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "AssetStudio",
+        "workspace-productivity.json");
+
+    public static WorkspaceProductivityStore Shared => SharedInstance.Value;
+
+    public string StorePath => _storePath;
+
+    public void Reload()
+    {
+        lock (_syncRoot)
+        {
+            LoadCore();
+        }
+    }
+
+    public bool ToggleBookmark(
+        string projectKey,
+        string uniqueId,
+        string name,
+        string typeName,
+        string sourceFile = "",
+        long pathId = 0,
+        string container = "",
+        string note = "",
+        IEnumerable<string>? tags = null)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedUniqueId = NormalizeUniqueId(uniqueId);
+        if (string.IsNullOrEmpty(normalizedUniqueId))
+        {
+            return false;
+        }
+
+        lock (_syncRoot)
+        {
+            var existingIndex = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
+            if (existingIndex >= 0)
+            {
+                _document.Bookmarks.RemoveAt(existingIndex);
+                SaveUnsafe();
+                return false;
+            }
+
+            var entry = new AssetBookmarkEntry
+            {
+                ProjectKey = normalizedProject,
+                UniqueId = normalizedUniqueId,
+                Name = (name ?? string.Empty).Trim(),
+                TypeName = (typeName ?? string.Empty).Trim(),
+                SourceFile = (sourceFile ?? string.Empty).Trim(),
+                PathId = pathId,
+                Container = (container ?? string.Empty).Trim(),
+                Note = (note ?? string.Empty).Trim(),
+                Tags = NormalizeTags(tags),
+                CreatedUtc = DateTime.UtcNow
+            };
+
+            _document.Bookmarks.Add(entry);
+            SaveUnsafe();
+            return true;
+        }
+    }
+
+    public bool ToggleBookmark(AssetBookmarkEntry entry)
+    {
+        if (entry == null)
+        {
+            throw new ArgumentNullException(nameof(entry));
+        }
+
+        return ToggleBookmark(
+            entry.ProjectKey,
+            entry.UniqueId,
+            entry.Name,
+            entry.TypeName,
+            entry.SourceFile,
+            entry.PathId,
+            entry.Container,
+            entry.Note,
+            entry.Tags);
+    }
+
+    public bool IsBookmarked(string projectKey, string uniqueId)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedUniqueId = NormalizeUniqueId(uniqueId);
+        if (string.IsNullOrEmpty(normalizedUniqueId))
+        {
+            return false;
+        }
+
+        lock (_syncRoot)
+        {
+            return FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId) >= 0;
+        }
+    }
+
+    public IReadOnlyList<AssetBookmarkEntry> GetBookmarks(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            return _document.Bookmarks
+                .Where(b => ProjectKeysEqual(b.ProjectKey, normalizedProject))
+                .OrderByDescending(b => b.CreatedUtc)
+                .ThenBy(b => b.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(b => b.UniqueId, StringComparer.Ordinal)
+                .Select(b => b.Clone())
+                .ToList();
+        }
+    }
+
+    public bool UpdateBookmarkNoteAndTags(
+        string projectKey,
+        string uniqueId,
+        string? note,
+        IEnumerable<string>? tags)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedUniqueId = NormalizeUniqueId(uniqueId);
+        if (string.IsNullOrEmpty(normalizedUniqueId))
+        {
+            return false;
+        }
+
+        lock (_syncRoot)
+        {
+            var index = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            var bookmark = _document.Bookmarks[index];
+            bookmark.Note = (note ?? string.Empty).Trim();
+            bookmark.Tags = NormalizeTags(tags);
+            SaveUnsafe();
+            return true;
+        }
+    }
+
+    public bool RemoveBookmark(string projectKey, string uniqueId)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedUniqueId = NormalizeUniqueId(uniqueId);
+        if (string.IsNullOrEmpty(normalizedUniqueId))
+        {
+            return false;
+        }
+
+        lock (_syncRoot)
+        {
+            var index = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            _document.Bookmarks.RemoveAt(index);
+            SaveUnsafe();
+            return true;
+        }
+    }
+
+    public HashSet<string> GetBookmarkedUniqueIds(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var bookmark in _document.Bookmarks)
+            {
+                if (ProjectKeysEqual(bookmark.ProjectKey, normalizedProject)
+                    && !string.IsNullOrEmpty(bookmark.UniqueId))
+                {
+                    ids.Add(bookmark.UniqueId);
+                }
+            }
+
+            return ids;
+        }
+    }
+
+    public RecentAssetEntry? RecordRecentAsset(
+        string projectKey,
+        string uniqueId,
+        string name,
+        string typeName,
+        string sourceFile = "",
+        long pathId = 0,
+        string container = "",
+        DateTime? visitedUtc = null)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedUniqueId = NormalizeUniqueId(uniqueId);
+        if (string.IsNullOrEmpty(normalizedUniqueId))
+        {
+            return null;
+        }
+
+        var timestamp = visitedUtc.HasValue
+            ? (visitedUtc.Value.Kind == DateTimeKind.Unspecified
+                ? DateTime.SpecifyKind(visitedUtc.Value, DateTimeKind.Utc)
+                : visitedUtc.Value.ToUniversalTime())
+            : DateTime.UtcNow;
+
+        lock (_syncRoot)
+        {
+            for (var i = _document.RecentAssets.Count - 1; i >= 0; i--)
+            {
+                var existing = _document.RecentAssets[i];
+                if (ProjectKeysEqual(existing.ProjectKey, normalizedProject)
+                    && string.Equals(existing.UniqueId, normalizedUniqueId, StringComparison.Ordinal))
+                {
+                    _document.RecentAssets.RemoveAt(i);
+                }
+            }
+
+            var entry = new RecentAssetEntry
+            {
+                ProjectKey = normalizedProject,
+                UniqueId = normalizedUniqueId,
+                Name = (name ?? string.Empty).Trim(),
+                TypeName = (typeName ?? string.Empty).Trim(),
+                SourceFile = (sourceFile ?? string.Empty).Trim(),
+                PathId = pathId,
+                Container = (container ?? string.Empty).Trim(),
+                VisitedUtc = timestamp
+            };
+
+            _document.RecentAssets.Insert(0, entry);
+            EnforceRecentLruForProjectUnsafe(normalizedProject, reorderByTimestamp: visitedUtc.HasValue);
+            SaveUnsafe();
+            return entry.Clone();
+        }
+    }
+
+    public IReadOnlyList<RecentAssetEntry> GetRecentAssets(string projectKey, int maxCount = 25)
+    {
+        if (maxCount <= 0)
+        {
+            return Array.Empty<RecentAssetEntry>();
+        }
+
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var matches = _document.RecentAssets
+                .Where(r => ProjectKeysEqual(r.ProjectKey, normalizedProject))
+                .OrderByDescending(r => r.VisitedUtc)
+                .Take(maxCount)
+                .Select(r => r.Clone())
+                .ToList();
+
+            return matches;
+        }
+    }
+
+    public int ClearRecentAssets(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var removed = _document.RecentAssets.RemoveAll(r => ProjectKeysEqual(r.ProjectKey, normalizedProject));
+            if (removed > 0)
+            {
+                SaveUnsafe();
+            }
+
+            return removed;
+        }
+    }
+
+    public SavedFilterQueryEntry SaveFilterQuery(SavedFilterQueryEntry query)
+    {
+        if (query == null)
+        {
+            throw new ArgumentNullException(nameof(query));
+        }
+
+        lock (_syncRoot)
+        {
+            var id = string.IsNullOrWhiteSpace(query.Id)
+                ? Guid.NewGuid().ToString("N")
+                : query.Id.Trim();
+
+            var existingIndex = _document.SavedFilterQueries.FindIndex(
+                q => string.Equals(q.Id, id, StringComparison.OrdinalIgnoreCase));
+
+            var createdUtc = query.CreatedUtc != default
+                ? (query.CreatedUtc.Kind == DateTimeKind.Unspecified
+                    ? DateTime.SpecifyKind(query.CreatedUtc, DateTimeKind.Utc)
+                    : query.CreatedUtc.ToUniversalTime())
+                : (existingIndex >= 0 ? _document.SavedFilterQueries[existingIndex].CreatedUtc : DateTime.UtcNow);
+
+            var normalizedName = string.IsNullOrWhiteSpace(query.Name)
+                ? (!string.IsNullOrWhiteSpace(query.QueryText) ? query.QueryText.Trim() : "Saved Filter")
+                : query.Name.Trim();
+
+            var normalized = new SavedFilterQueryEntry
+            {
+                Id = id,
+                Name = normalizedName,
+                ProjectKey = NormalizeProjectKey(query.ProjectKey),
+                QueryText = (query.QueryText ?? string.Empty).Trim(),
+                TypeFilter = (query.TypeFilter ?? string.Empty).Trim(),
+                ContainerFilter = (query.ContainerFilter ?? string.Empty).Trim(),
+                MinByteSize = query.MinByteSize is >= 0 ? query.MinByteSize : null,
+                MaxByteSize = query.MaxByteSize is >= 0 ? query.MaxByteSize : null,
+                UseRegex = query.UseRegex,
+                FavoritesOnly = query.FavoritesOnly,
+                ModifiedOnly = query.ModifiedOnly,
+                IncludeTextAssetContents = query.IncludeTextAssetContents,
+                CreatedUtc = createdUtc
+            };
+
+            if (existingIndex >= 0)
+            {
+                _document.SavedFilterQueries[existingIndex] = normalized;
+            }
+            else
+            {
+                _document.SavedFilterQueries.Add(normalized);
+            }
+
+            SaveUnsafe();
+            return normalized.Clone();
+        }
+    }
+
+    public bool DeleteFilterQuery(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return false;
+        }
+
+        var trimmedId = id.Trim();
+
+        lock (_syncRoot)
+        {
+            var removed = _document.SavedFilterQueries.RemoveAll(
+                q => string.Equals(q.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+            {
+                SaveUnsafe();
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    public IReadOnlyList<SavedFilterQueryEntry> GetSavedFilterQueries(string? projectKey = null)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            return _document.SavedFilterQueries
+                .Where(q => string.IsNullOrEmpty(q.ProjectKey)
+                    || (!string.IsNullOrEmpty(normalizedProject) && ProjectKeysEqual(q.ProjectKey, normalizedProject)))
+                .OrderBy(q => string.IsNullOrEmpty(q.ProjectKey) ? 1 : 0)
+                .ThenBy(q => q.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenByDescending(q => q.CreatedUtc)
+                .ThenBy(q => q.Id, StringComparer.Ordinal)
+                .Select(q => q.Clone())
+                .ToList();
+        }
+    }
+
+    internal static string NormalizeProjectKey(string? projectKey)
+    {
+        if (string.IsNullOrWhiteSpace(projectKey))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = projectKey.Trim();
+        if (trimmed.Length > 1)
+        {
+            var withoutTrailing = trimmed.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.IsNullOrEmpty(withoutTrailing))
+            {
+                if (withoutTrailing.Length == 2 && withoutTrailing[1] == ':')
+                {
+                    return withoutTrailing + Path.DirectorySeparatorChar;
+                }
+
+                return withoutTrailing;
+            }
+        }
+
+        return trimmed;
+    }
+
+    private static string NormalizeUniqueId(string? uniqueId)
+    {
+        return string.IsNullOrWhiteSpace(uniqueId) ? string.Empty : uniqueId.Trim();
+    }
+
+    private static bool ProjectKeysEqual(string? left, string? right)
+    {
+        return string.Equals(
+            NormalizeProjectKey(left),
+            NormalizeProjectKey(right),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static List<string> NormalizeTags(IEnumerable<string>? tags)
+    {
+        var result = new List<string>();
+        if (tags == null)
+        {
+            return result;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in tags)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            var cleaned = raw.Trim();
+            if (seen.Add(cleaned))
+            {
+                result.Add(cleaned);
+            }
+        }
+
+        return result;
+    }
+
+    private int FindBookmarkIndexUnsafe(string normalizedProject, string normalizedUniqueId)
+    {
+        for (var i = 0; i < _document.Bookmarks.Count; i++)
+        {
+            var item = _document.Bookmarks[i];
+            if (ProjectKeysEqual(item.ProjectKey, normalizedProject)
+                && string.Equals(item.UniqueId, normalizedUniqueId, StringComparison.Ordinal))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private void EnforceRecentLruForProjectUnsafe(string normalizedProject, bool reorderByTimestamp)
+    {
+        var projectEntries = new List<RecentAssetEntry>();
+        var otherEntries = new List<RecentAssetEntry>(_document.RecentAssets.Count);
+
+        foreach (var entry in _document.RecentAssets)
+        {
+            if (ProjectKeysEqual(entry.ProjectKey, normalizedProject))
+            {
+                projectEntries.Add(entry);
+            }
+            else
+            {
+                otherEntries.Add(entry);
+            }
+        }
+
+        IEnumerable<RecentAssetEntry> orderedProjectEntries = reorderByTimestamp
+            ? projectEntries.OrderByDescending(e => e.VisitedUtc)
+            : projectEntries;
+
+        var keptProjectEntries = orderedProjectEntries
+            .Take(MaxRecentAssetsPerProject)
+            .ToList();
+
+        _document.RecentAssets.Clear();
+        _document.RecentAssets.AddRange(keptProjectEntries);
+        _document.RecentAssets.AddRange(otherEntries);
+    }
+
+    private void LoadCore()
+    {
+        try
+        {
+            if (!File.Exists(_storePath))
+            {
+                _document = new WorkspaceProductivityDocument();
+                return;
+            }
+
+            var json = File.ReadAllText(_storePath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                _document = new WorkspaceProductivityDocument();
+                return;
+            }
+
+            var loaded = JsonSerializer.Deserialize<WorkspaceProductivityDocument>(json, SerializerOptions);
+            _document = SanitizeDocument(loaded);
+        }
+        catch
+        {
+            _document = new WorkspaceProductivityDocument();
+        }
+    }
+
+    private static WorkspaceProductivityDocument SanitizeDocument(WorkspaceProductivityDocument? raw)
+    {
+        var sanitized = new WorkspaceProductivityDocument();
+        if (raw == null)
+        {
+            return sanitized;
+        }
+
+        if (raw.Bookmarks != null)
+        {
+            var seenBookmarks = new HashSet<(string Project, string UniqueId)>();
+            foreach (var b in raw.Bookmarks)
+            {
+                if (b == null)
+                {
+                    continue;
+                }
+
+                var projectKey = NormalizeProjectKey(b.ProjectKey);
+                var uniqueId = NormalizeUniqueId(b.UniqueId);
+                if (string.IsNullOrEmpty(uniqueId))
+                {
+                    continue;
+                }
+
+                if (!seenBookmarks.Add((projectKey.ToLowerInvariant(), uniqueId)))
+                {
+                    continue;
+                }
+
+                sanitized.Bookmarks.Add(new AssetBookmarkEntry
+                {
+                    ProjectKey = projectKey,
+                    UniqueId = uniqueId,
+                    Name = (b.Name ?? string.Empty).Trim(),
+                    TypeName = (b.TypeName ?? string.Empty).Trim(),
+                    SourceFile = (b.SourceFile ?? string.Empty).Trim(),
+                    PathId = b.PathId,
+                    Container = (b.Container ?? string.Empty).Trim(),
+                    Note = (b.Note ?? string.Empty).Trim(),
+                    Tags = NormalizeTags(b.Tags),
+                    CreatedUtc = b.CreatedUtc == default ? DateTime.UtcNow : b.CreatedUtc.ToUniversalTime()
+                });
+            }
+        }
+
+        if (raw.RecentAssets != null)
+        {
+            var countByProject = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var seenRecent = new HashSet<(string Project, string UniqueId)>();
+            foreach (var r in raw.RecentAssets)
+            {
+                if (r == null)
+                {
+                    continue;
+                }
+
+                var projectKey = NormalizeProjectKey(r.ProjectKey);
+                var uniqueId = NormalizeUniqueId(r.UniqueId);
+                if (string.IsNullOrEmpty(uniqueId))
+                {
+                    continue;
+                }
+
+                if (!seenRecent.Add((projectKey.ToLowerInvariant(), uniqueId)))
+                {
+                    continue;
+                }
+
+                countByProject.TryGetValue(projectKey, out var currentCount);
+                if (currentCount >= MaxRecentAssetsPerProject)
+                {
+                    continue;
+                }
+
+                countByProject[projectKey] = currentCount + 1;
+                sanitized.RecentAssets.Add(new RecentAssetEntry
+                {
+                    ProjectKey = projectKey,
+                    UniqueId = uniqueId,
+                    Name = (r.Name ?? string.Empty).Trim(),
+                    TypeName = (r.TypeName ?? string.Empty).Trim(),
+                    SourceFile = (r.SourceFile ?? string.Empty).Trim(),
+                    PathId = r.PathId,
+                    Container = (r.Container ?? string.Empty).Trim(),
+                    VisitedUtc = r.VisitedUtc == default ? DateTime.UtcNow : r.VisitedUtc.ToUniversalTime()
+                });
+            }
+        }
+
+        if (raw.SavedFilterQueries != null)
+        {
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var q in raw.SavedFilterQueries)
+            {
+                if (q == null)
+                {
+                    continue;
+                }
+
+                var id = string.IsNullOrWhiteSpace(q.Id) ? Guid.NewGuid().ToString("N") : q.Id.Trim();
+                if (!seenIds.Add(id))
+                {
+                    continue;
+                }
+
+                sanitized.SavedFilterQueries.Add(new SavedFilterQueryEntry
+                {
+                    Id = id,
+                    Name = string.IsNullOrWhiteSpace(q.Name) ? "Saved Filter" : q.Name.Trim(),
+                    ProjectKey = NormalizeProjectKey(q.ProjectKey),
+                    QueryText = (q.QueryText ?? string.Empty).Trim(),
+                    TypeFilter = (q.TypeFilter ?? string.Empty).Trim(),
+                    ContainerFilter = (q.ContainerFilter ?? string.Empty).Trim(),
+                    MinByteSize = q.MinByteSize is >= 0 ? q.MinByteSize : null,
+                    MaxByteSize = q.MaxByteSize is >= 0 ? q.MaxByteSize : null,
+                    UseRegex = q.UseRegex,
+                    FavoritesOnly = q.FavoritesOnly,
+                    ModifiedOnly = q.ModifiedOnly,
+                    IncludeTextAssetContents = q.IncludeTextAssetContents,
+                    CreatedUtc = q.CreatedUtc == default ? DateTime.UtcNow : q.CreatedUtc.ToUniversalTime()
+                });
+            }
+        }
+
+        return sanitized;
+    }
+
+    private void SaveUnsafe()
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(_storePath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            var json = JsonSerializer.Serialize(_document, SerializerOptions);
+            var tempPath = _storePath + $".{Guid.NewGuid():N}.tmp";
+
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                {
+                    writer.Write(json);
+                    writer.Flush();
+                    fs.Flush(flushToDisk: true);
+                }
+
+                File.Move(tempPath, _storePath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private sealed class WorkspaceProductivityDocument
+    {
+        public int SchemaVersion { get; set; } = 1;
+        public List<AssetBookmarkEntry> Bookmarks { get; set; } = new();
+        public List<RecentAssetEntry> RecentAssets { get; set; } = new();
+        public List<SavedFilterQueryEntry> SavedFilterQueries { get; set; } = new();
+    }
+}

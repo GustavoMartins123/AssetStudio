@@ -1,0 +1,848 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+        x:Class="AssetStudio.Avalonia.StructuredEditWorkbenchWindow"
+        x:CompileBindings="True"
+        x:DataType="vm:StructuredEditWorkbenchViewModel"
+        Title="{Binding DialogTitle}"
+        Width="1120"
+        Height="760"
+        MinWidth="880"
+        MinHeight="600"
+        WindowStartupLocation="CenterOwner">
+
+    <Grid RowDefinitions="Auto,*,Auto" Margin="14" RowSpacing="10">
+        <!-- Container Probe Header -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,8">
+            <Grid RowDefinitions="Auto,Auto" RowSpacing="8">
+                <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8">
+                    <TextBlock Grid.Column="0"
+                               Text="Container:"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                    <TextBox Grid.Column="1"
+                             PlaceholderText="Path to Unity SerializedFile (.assets) or UnityFS bundle..."
+                             Text="{Binding ContainerFilePath, Mode=TwoWay}" />
+                    <Button Grid.Column="2"
+                            Content="Browse..."
+                            Padding="10,5"
+                            Command="{Binding BrowseContainerCommand}" />
+                    <Button Grid.Column="3"
+                            Content="Probe Container"
+                            Padding="12,5"
+                            FontWeight="SemiBold"
+                            Command="{Binding ProbeContainerCommand}" />
+                </Grid>
+
+                <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,Auto,*" ColumnSpacing="14">
+                    <TextBlock Grid.Column="0" FontSize="11.5" VerticalAlignment="Center">
+                        <Run Text="Storage: " FontWeight="SemiBold" />
+                        <Run Text="{Binding StorageKindText}" />
+                    </TextBlock>
+                    <TextBlock Grid.Column="1" FontSize="11.5" VerticalAlignment="Center">
+                        <Run Text="Compression: " FontWeight="SemiBold" />
+                        <Run Text="{Binding CompressionKindText}" />
+                    </TextBlock>
+                    <TextBlock Grid.Column="2" FontSize="11.5" VerticalAlignment="Center">
+                        <Run Text="Support: " FontWeight="SemiBold" />
+                        <Run Text="{Binding SupportLevelText}" />
+                    </TextBlock>
+                    <TextBlock Grid.Column="3"
+                               FontSize="11"
+                               FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               VerticalAlignment="Center"
+                               ToolTip.Tip="{Binding SourceSha256}">
+                        <Run Text="SHA-256: " FontWeight="SemiBold" />
+                        <Run Text="{Binding SourceSha256Short}" />
+                    </TextBlock>
+                    <TextBlock Grid.Column="4"
+                               Text="{Binding ProbeDiagnostics}"
+                               FontSize="11"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding ProbeDiagnostics}"
+                               VerticalAlignment="Center" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- Main 3-Tab Workbench -->
+        <TabControl Grid.Row="1" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
+            <!-- Tab 1: Stage Structured Edits -->
+            <TabItem Header="1. Stage Structured Edits">
+                <Grid ColumnDefinitions="340,6,*" Margin="0,8,0,0">
+                    <!-- Left: Objects List -->
+                    <Border Grid.Column="0"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4">
+                        <Grid RowDefinitions="Auto,Auto,*">
+                            <Border Grid.Row="0"
+                                    Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="8,6">
+                                <TextBox PlaceholderText="Filter objects by class, name, PathID..."
+                                         Text="{Binding ObjectFilterText, Mode=TwoWay}" />
+                            </Border>
+
+                            <Border Grid.Row="1"
+                                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="8,4">
+                                <Grid ColumnDefinitions="*,78" ColumnSpacing="6">
+                                    <TextBlock Grid.Column="0" Text="Object (Class / Name / PathID)" FontWeight="SemiBold" FontSize="11" />
+                                    <TextBlock Grid.Column="1" Text="Support" FontWeight="SemiBold" FontSize="11" />
+                                </Grid>
+                            </Border>
+
+                            <ListBox Grid.Row="2"
+                                     ItemsSource="{Binding FilteredEditableObjects}"
+                                     SelectedItem="{Binding SelectedObject, Mode=TwoWay}"
+                                     Background="Transparent"
+                                     BorderThickness="0">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:EditableObjectEntry" x:CompileBindings="True">
+                                        <Grid ColumnDefinitions="*,78" ColumnSpacing="6" Margin="2,2">
+                                            <StackPanel Grid.Column="0" Spacing="1">
+                                                <TextBlock Text="{Binding DisplayLabel}"
+                                                           FontSize="11.5"
+                                                           FontWeight="Medium"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip.Tip="{Binding DisplayLabel}" />
+                                                <TextBlock FontSize="10.5"
+                                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                           TextTrimming="CharacterEllipsis">
+                                                    <Run Text="{Binding SerializedFileName}" />
+                                                    <Run Text="  |  " />
+                                                    <Run Text="{Binding TypeTreeBadgeText}" />
+                                                    <Run Text="  |  " />
+                                                    <Run Text="{Binding ByteSizeText}" />
+                                                </TextBlock>
+                                            </StackPanel>
+                                            <TextBlock Grid.Column="1"
+                                                       Text="{Binding SupportLevelText}"
+                                                       FontSize="10.5"
+                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                       VerticalAlignment="Center"
+                                                       ToolTip.Tip="{Binding SupportReason}" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Grid>
+                    </Border>
+
+                    <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent" />
+
+                    <!-- Right: Field/Transform/Text Editor + Staged Queue -->
+                    <Grid Grid.Column="2" RowDefinitions="*,6,210">
+                        <!-- Top Right: Structured Object Editor -->
+                        <Border Grid.Row="0"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="10,8">
+                            <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="8">
+                                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <TextBlock Grid.Column="0"
+                                               Text="{Binding SelectedObjectHeaderText}"
+                                               FontWeight="SemiBold"
+                                               FontSize="12"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center" />
+                                    <Button Grid.Column="1"
+                                            Content="Stage Edit"
+                                            Padding="12,5"
+                                            FontWeight="SemiBold"
+                                            Command="{Binding StageEditCommand}" />
+                                </Grid>
+
+                                <!-- Dedicated Transform TRS Editor -->
+                                <Border Grid.Row="1"
+                                        IsVisible="{Binding IsTransformSelected}"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="8,6">
+                                    <Grid RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6">
+                                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                                            <TextBlock Grid.Column="0" Text="Transform Local TRS" FontWeight="SemiBold" FontSize="11.5" VerticalAlignment="Center" />
+                                            <Button Grid.Column="1"
+                                                    Content="Stage Transform Edit"
+                                                    Padding="10,3"
+                                                    FontSize="11.5"
+                                                    Command="{Binding StageTransformEditCommand}" />
+                                        </Grid>
+
+                                        <Grid Grid.Row="1" ColumnDefinitions="78,Auto,*,Auto,*,Auto,*" ColumnSpacing="6">
+                                            <TextBlock Grid.Column="0" Text="Position:" FontSize="11.5" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="1" Text="X" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="2" Text="{Binding PositionX, Mode=TwoWay}" />
+                                            <TextBlock Grid.Column="3" Text="Y" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="4" Text="{Binding PositionY, Mode=TwoWay}" />
+                                            <TextBlock Grid.Column="5" Text="Z" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="6" Text="{Binding PositionZ, Mode=TwoWay}" />
+                                        </Grid>
+
+                                        <Grid Grid.Row="2" ColumnDefinitions="78,Auto,*,Auto,*,Auto,*,Auto,*" ColumnSpacing="6">
+                                            <TextBlock Grid.Column="0" Text="Rotation:" FontSize="11.5" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="1" Text="X" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="2" Text="{Binding RotationX, Mode=TwoWay}" />
+                                            <TextBlock Grid.Column="3" Text="Y" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="4" Text="{Binding RotationY, Mode=TwoWay}" />
+                                            <TextBlock Grid.Column="5" Text="Z" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="6" Text="{Binding RotationZ, Mode=TwoWay}" />
+                                            <TextBlock Grid.Column="7" Text="W" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="8" Text="{Binding RotationW, Mode=TwoWay}" />
+                                        </Grid>
+
+                                        <Grid Grid.Row="3" ColumnDefinitions="78,Auto,*,Auto,*,Auto,*" ColumnSpacing="6">
+                                            <TextBlock Grid.Column="0" Text="Scale:" FontSize="11.5" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="1" Text="X" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="2" Text="{Binding ScaleX, Mode=TwoWay}" />
+                                            <TextBlock Grid.Column="3" Text="Y" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="4" Text="{Binding ScaleY, Mode=TwoWay}" />
+                                            <TextBlock Grid.Column="5" Text="Z" FontSize="11" VerticalAlignment="Center" />
+                                            <TextBox Grid.Column="6" Text="{Binding ScaleZ, Mode=TwoWay}" />
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Dedicated TextAsset Editor -->
+                                <Border Grid.Row="2"
+                                        IsVisible="{Binding IsTextAssetSelected}"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="8,6">
+                                    <Grid RowDefinitions="Auto,Auto" RowSpacing="6">
+                                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                                            <TextBlock Grid.Column="0" Text="TextAsset Content (UTF-8)" FontWeight="SemiBold" FontSize="11.5" VerticalAlignment="Center" />
+                                            <Button Grid.Column="1"
+                                                    Content="Stage TextAsset Edit"
+                                                    Padding="10,3"
+                                                    FontSize="11.5"
+                                                    Command="{Binding StageTextAssetEditCommand}" />
+                                        </Grid>
+                                        <TextBox Grid.Row="1"
+                                                 Text="{Binding TextAssetContent, Mode=TwoWay}"
+                                                 AcceptsReturn="True"
+                                                 TextWrapping="Wrap"
+                                                 Height="96"
+                                                 FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                 FontSize="11.5" />
+                                    </Grid>
+                                </Border>
+
+                                <!-- Serialized TypeTree Fields Table -->
+                                <Border Grid.Row="3"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4">
+                                    <Grid RowDefinitions="Auto,*">
+                                        <Border Grid.Row="0"
+                                                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                BorderThickness="0,0,0,1"
+                                                Padding="8,5">
+                                            <Grid ColumnDefinitions="*,110,180,Auto" ColumnSpacing="8">
+                                                <TextBlock Grid.Column="0" Text="Serialized Field Path" FontWeight="SemiBold" FontSize="11" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="1" Text="TypeTree Type" FontWeight="SemiBold" FontSize="11" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="2" Text="Value" FontWeight="SemiBold" FontSize="11" VerticalAlignment="Center" />
+                                                <Button Grid.Column="3"
+                                                        Content="Stage Field Edit"
+                                                        Padding="8,2"
+                                                        FontSize="11"
+                                                        Command="{Binding StageFieldEditCommand}" />
+                                            </Grid>
+                                        </Border>
+
+                                        <ListBox Grid.Row="1"
+                                                 ItemsSource="{Binding EditableFields}"
+                                                 SelectedItem="{Binding SelectedField, Mode=TwoWay}"
+                                                 Background="Transparent"
+                                                 BorderThickness="0">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:EditableFieldRow" x:CompileBindings="True">
+                                                    <Grid ColumnDefinitions="*,110,180,68" ColumnSpacing="8" Margin="2,1">
+                                                        <TextBlock Grid.Column="0"
+                                                                   Text="{Binding FieldPath}"
+                                                                   FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                   FontSize="11"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   ToolTip.Tip="{Binding FieldPath}"
+                                                                   VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="1"
+                                                                   Text="{Binding TypeName}"
+                                                                   FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                   FontSize="11"
+                                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                   VerticalAlignment="Center" />
+                                                        <TextBox Grid.Column="2"
+                                                                 Text="{Binding CurrentValueText, Mode=TwoWay}"
+                                                                 FontSize="11.5"
+                                                                 Padding="6,3" />
+                                                        <TextBlock Grid.Column="3"
+                                                                   Text="{Binding ModifiedBadgeText}"
+                                                                   FontSize="10.5"
+                                                                   FontWeight="SemiBold"
+                                                                   VerticalAlignment="Center" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Validation Feedback -->
+                                <Border Grid.Row="4"
+                                        IsVisible="{Binding HasValidationIssues}"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="8,6">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="{Binding EditorValidationSummary}"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="11.5"
+                                                   TextWrapping="Wrap" />
+                                        <ItemsControl ItemsSource="{Binding ValidationIssueMessages}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="x:String" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding}"
+                                                               FontSize="11"
+                                                               TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+                        </Border>
+
+                        <GridSplitter Grid.Row="1" ResizeDirection="Rows" Background="Transparent" />
+
+                        <!-- Bottom Right: Staged Edit Command Queue -->
+                        <Border Grid.Row="2"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4">
+                            <Grid RowDefinitions="Auto,Auto,*">
+                                <Border Grid.Row="0"
+                                        Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="0,0,0,1"
+                                        Padding="8,5">
+                                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding StagedQueueSummaryText}"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="11.5"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                        <Button Grid.Column="1"
+                                                Content="Remove Selected"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Command="{Binding RemoveSelectedStagedEditCommand}" />
+                                        <Button Grid.Column="2"
+                                                Content="Clear Queue"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Command="{Binding ClearStagedEditsCommand}" />
+                                    </Grid>
+                                </Border>
+
+                                <Border Grid.Row="1"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="0,0,0,1"
+                                        Padding="8,4">
+                                    <Grid ColumnDefinitions="155,175,140,*,68" ColumnSpacing="8">
+                                        <TextBlock Grid.Column="0" Text="Command Kind" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="1" Text="Target Object" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="2" Text="Field" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="3" Text="Description" FontWeight="SemiBold" FontSize="11" />
+                                        <TextBlock Grid.Column="4" Text="Action" FontWeight="SemiBold" FontSize="11" />
+                                    </Grid>
+                                </Border>
+
+                                <Grid Grid.Row="2">
+                                    <ListBox ItemsSource="{Binding StagedEdits}"
+                                             SelectedItem="{Binding SelectedStagedEdit, Mode=TwoWay}"
+                                             Background="Transparent"
+                                             BorderThickness="0">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:StagedEditCommandRow" x:CompileBindings="True">
+                                                <Grid ColumnDefinitions="155,175,140,*,68" ColumnSpacing="8" Margin="2,1">
+                                                    <TextBlock Grid.Column="0"
+                                                               Text="{Binding KindText}"
+                                                               FontWeight="SemiBold"
+                                                               FontSize="11"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1"
+                                                               Text="{Binding TargetSummary}"
+                                                               FontSize="11"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding TargetSummary}"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="2"
+                                                               Text="{Binding FieldPath}"
+                                                               FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                               FontSize="11"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="3"
+                                                               Text="{Binding Summary}"
+                                                               FontSize="11"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding Summary}"
+                                                               VerticalAlignment="Center" />
+                                                    <Button Grid.Column="4"
+                                                            Content="Remove"
+                                                            Padding="6,2"
+                                                            FontSize="10.5"
+                                                            Command="{Binding RemoveCommand}"
+                                                            VerticalAlignment="Center" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+
+                                    <TextBlock Text="No edits staged yet. Stage field/Transform/TextAsset edits above or switch to Tab 2 for a verified No-Op Bundle Repack."
+                                               IsVisible="{Binding HasNoStagedEdits}"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               TextWrapping="Wrap"
+                                               Margin="14"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                </Grid>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 2: Verify & Commit (Transaction) -->
+            <TabItem Header="2. Verify &amp; Commit (Transaction)">
+                <ScrollViewer Margin="0,8,0,0">
+                    <StackPanel Spacing="10">
+                        <!-- Commit Configuration -->
+                        <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="12,10">
+                            <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="10">
+                                <TextBlock Grid.Row="0"
+                                           Text="Commit &amp; Repack Configuration"
+                                           FontWeight="SemiBold"
+                                           FontSize="13" />
+
+                                <Grid Grid.Row="1" ColumnDefinitions="150,*,24,150,*" ColumnSpacing="8">
+                                    <TextBlock Grid.Column="0" Text="Write Mode:" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <ComboBox Grid.Column="1"
+                                              ItemsSource="{Binding CommitModeOptions}"
+                                              SelectedIndex="{Binding SelectedCommitModeIndex, Mode=TwoWay}"
+                                              HorizontalAlignment="Stretch" />
+
+                                    <TextBlock Grid.Column="3" Text="Bundle Compression:" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <ComboBox Grid.Column="4"
+                                              ItemsSource="{Binding CompressionOptions}"
+                                              SelectedIndex="{Binding SelectedCompressionIndex, Mode=TwoWay}"
+                                              HorizontalAlignment="Stretch" />
+                                </Grid>
+
+                                <!-- Verified Copy Output Path -->
+                                <Grid Grid.Row="2"
+                                      IsVisible="{Binding IsVerifiedCopyMode}"
+                                      ColumnDefinitions="150,*,Auto"
+                                      ColumnSpacing="8">
+                                    <TextBlock Grid.Column="0" Text="Verified Copy Output:" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <TextBox Grid.Column="1"
+                                             PlaceholderText="Destination path for non-destructive verified copy..."
+                                             Text="{Binding OutputCopyPath, Mode=TwoWay}" />
+                                    <Button Grid.Column="2"
+                                            Content="Browse..."
+                                            Padding="10,5"
+                                            Command="{Binding BrowseOutputCopyCommand}" />
+                                </Grid>
+
+                                <!-- Transactional In-Place Settings -->
+                                <Border Grid.Row="3"
+                                        IsVisible="{Binding IsTransactionalInPlaceMode}"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="10,8">
+                                    <StackPanel Spacing="8">
+                                        <Grid ColumnDefinitions="150,*" ColumnSpacing="8">
+                                            <TextBlock Grid.Column="0" Text="Backup Policy:" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                            <ComboBox Grid.Column="1"
+                                                      ItemsSource="{Binding BackupPolicyOptions}"
+                                                      SelectedIndex="{Binding SelectedBackupModeIndex, Mode=TwoWay}"
+                                                      HorizontalAlignment="Stretch" />
+                                        </Grid>
+
+                                        <TextBlock FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" TextWrapping="Wrap">
+                                            <Run Text="Write-Ahead Journal Directory: " FontWeight="SemiBold" />
+                                            <Run Text="{Binding JournalDirectoryPath}" />
+                                        </TextBlock>
+
+                                        <CheckBox Content="I understand this executes a crash-safe Transactional In-Place replacement (with SHA-256 concurrency check, pre-commit round-trip verification, and write-ahead journal)."
+                                                  IsChecked="{Binding ConfirmInPlaceTransaction, Mode=TwoWay}"
+                                                  FontWeight="SemiBold" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Action Buttons -->
+                                <WrapPanel Grid.Row="4" Orientation="Horizontal">
+                                    <Button Content="Preview Impact (Dry Run)"
+                                            Margin="0,0,8,4"
+                                            Padding="12,6"
+                                            Command="{Binding PreviewImpactCommand}" />
+                                    <Button Content="{Binding CommitButtonText}"
+                                            Margin="0,0,8,4"
+                                            Padding="14,6"
+                                            FontWeight="SemiBold"
+                                            Command="{Binding ExecuteCommitCommand}" />
+                                    <Button Content="Run No-Op Verified Repack (0 Edits)"
+                                            Margin="0,0,0,4"
+                                            Padding="12,6"
+                                            Command="{Binding ExecuteNoOpRepackCommand}" />
+                                </WrapPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- Pre-Commit Impact Preview -->
+                        <Border Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="12,10">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="Pre-Commit Impact Preview" FontWeight="SemiBold" FontSize="12.5" />
+                                <TextBlock Text="{Binding PreviewSummaryText}" FontSize="11.5" TextWrapping="Wrap" />
+
+                                <Grid IsVisible="{Binding HasImpactPreview}"
+                                      ColumnDefinitions="*,*,*,*"
+                                      ColumnSpacing="12">
+                                    <TextBlock Grid.Column="0" FontSize="11.5">
+                                        <Run Text="Source Size: " FontWeight="SemiBold" />
+                                        <Run Text="{Binding PreviewSourceByteLength}" />
+                                        <Run Text=" B" />
+                                    </TextBlock>
+                                    <TextBlock Grid.Column="1" FontSize="11.5">
+                                        <Run Text="Staged Size: " FontWeight="SemiBold" />
+                                        <Run Text="{Binding PreviewPatchedByteLength}" />
+                                        <Run Text=" B" />
+                                    </TextBlock>
+                                    <TextBlock Grid.Column="2" FontSize="11.5">
+                                        <Run Text="Size Delta: " FontWeight="SemiBold" />
+                                        <Run Text="{Binding PreviewByteDeltaText}" />
+                                    </TextBlock>
+                                    <TextBlock Grid.Column="3" FontSize="11.5">
+                                        <Run Text="Affected Objects: " FontWeight="SemiBold" />
+                                        <Run Text="{Binding PreviewAffectedObjectCount}" />
+                                    </TextBlock>
+                                </Grid>
+
+                                <ItemsControl ItemsSource="{Binding PreviewValidationIssues}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="x:String" x:CompileBindings="True">
+                                            <TextBlock Text="{Binding}" FontSize="11" TextWrapping="Wrap" />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Independent Post-Write Round-Trip Verification Report -->
+                        <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="12,10">
+                            <StackPanel Spacing="8">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Grid.Column="0"
+                                               Text="Independent Post-Write Round-Trip Verification Report"
+                                               FontWeight="SemiBold"
+                                               FontSize="12.5"
+                                               VerticalAlignment="Center" />
+                                    <Border Grid.Column="1"
+                                            Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="10,3">
+                                        <TextBlock Text="{Binding VerificationBadgeText}"
+                                                   FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="11.5" />
+                                    </Border>
+                                </Grid>
+
+                                <TextBlock Text="{Binding VerificationSummary}"
+                                           FontSize="11.5"
+                                           TextWrapping="Wrap" />
+
+                                <Grid ColumnDefinitions="*,*,*,*,*" ColumnSpacing="10">
+                                    <Border Grid.Column="0" Background="{DynamicResource SystemControlBackgroundBaseLowBrush}" BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}" BorderThickness="1" CornerRadius="4" Padding="8,6">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="Total Objects" FontSize="10.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Text="{Binding TotalObjectsVerified}" FontSize="15" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Grid.Column="1" Background="{DynamicResource SystemControlBackgroundBaseLowBrush}" BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}" BorderThickness="1" CornerRadius="4" Padding="8,6">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="Untouched Bit-Identical" FontSize="10.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Text="{Binding UntouchedObjectsVerified}" FontSize="15" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Grid.Column="2" Background="{DynamicResource SystemControlBackgroundBaseLowBrush}" BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}" BorderThickness="1" CornerRadius="4" Padding="8,6">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="Edited Verified" FontSize="10.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Text="{Binding EditedObjectsVerified}" FontSize="15" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Grid.Column="3" Background="{DynamicResource SystemControlBackgroundBaseLowBrush}" BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}" BorderThickness="1" CornerRadius="4" Padding="8,6">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="Untouched PPtrs" FontSize="10.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Text="{Binding UntouchedPPtrsVerified}" FontSize="15" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Grid.Column="4" Background="{DynamicResource SystemControlBackgroundBaseLowBrush}" BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}" BorderThickness="1" CornerRadius="4" Padding="8,6">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="Bundle Nodes" FontSize="10.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Text="{Binding BundleNodesVerified}" FontSize="15" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+
+                                <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+                                    <StackPanel Grid.Column="0" Spacing="3">
+                                        <TextBlock FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding LastTransactionStatusText}">
+                                            <Run Text="Transaction Status: " FontWeight="SemiBold" />
+                                            <Run Text="{Binding LastTransactionStatusText}" />
+                                        </TextBlock>
+                                        <TextBlock FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding LastWrittenOutputPath}">
+                                            <Run Text="Written File: " FontWeight="SemiBold" />
+                                            <Run Text="{Binding LastWrittenOutputPath}" />
+                                        </TextBlock>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Spacing="3">
+                                        <TextBlock FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding LastJournalPath}">
+                                            <Run Text="Journal Path: " FontWeight="SemiBold" />
+                                            <Run Text="{Binding LastJournalPath}" />
+                                        </TextBlock>
+                                        <TextBlock FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding LastBackupDirectory}">
+                                            <Run Text="Backup Folder: " FontWeight="SemiBold" />
+                                            <Run Text="{Binding LastBackupDirectory}" />
+                                        </TextBlock>
+                                    </StackPanel>
+                                </Grid>
+
+                                <Border IsVisible="{Binding HasVerificationIssues}"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="8,6">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Verification Issues" FontWeight="SemiBold" FontSize="11.5" />
+                                        <ItemsControl ItemsSource="{Binding VerificationIssues}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="x:String" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding}"
+                                                               FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                               FontSize="11"
+                                                               TextWrapping="Wrap" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 3: Journals & Recovery -->
+            <TabItem Header="3. Journals &amp; Recovery">
+                <Grid RowDefinitions="Auto,Auto,*,6,170" Margin="0,8,0,0" RowSpacing="8">
+                    <!-- Journal Directory Bar -->
+                    <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" ColumnSpacing="8">
+                        <TextBlock Grid.Column="0" Text="Journal Folder:" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1"
+                                 PlaceholderText="Directory storing write-ahead .txjournal.json files..."
+                                 Text="{Binding JournalDirectoryPath, Mode=TwoWay}" />
+                        <Button Grid.Column="2" Content="Browse..." Padding="10,5" Command="{Binding BrowseJournalDirectoryCommand}" />
+                        <Button Grid.Column="3" Content="Refresh Journals" Padding="10,5" Command="{Binding RefreshJournalsCommand}" />
+                        <Button Grid.Column="4"
+                                Content="Recover / Rollback Incomplete"
+                                Padding="12,5"
+                                FontWeight="SemiBold"
+                                Command="{Binding RecoverIncompleteJournalsCommand}" />
+                        <Button Grid.Column="5" Content="Open Folder" Padding="10,5" Command="{Binding OpenJournalFolderCommand}" />
+                    </Grid>
+
+                    <!-- Journals Summary -->
+                    <Border Grid.Row="1"
+                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4"
+                            Padding="10,6">
+                        <TextBlock Text="{Binding JournalsSummaryText}" FontWeight="SemiBold" FontSize="11.5" />
+                    </Border>
+
+                    <!-- Journal Table -->
+                    <Border Grid.Row="2"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4">
+                        <Grid RowDefinitions="Auto,*">
+                            <Border Grid.Row="0"
+                                    Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="10,6">
+                                <Grid ColumnDefinitions="210,125,165,78,120,*" ColumnSpacing="8">
+                                    <TextBlock Grid.Column="0" Text="Transaction ID" FontWeight="SemiBold" FontSize="11" />
+                                    <TextBlock Grid.Column="1" Text="State" FontWeight="SemiBold" FontSize="11" />
+                                    <TextBlock Grid.Column="2" Text="Created (UTC)" FontWeight="SemiBold" FontSize="11" />
+                                    <TextBlock Grid.Column="3" Text="Files" FontWeight="SemiBold" FontSize="11" />
+                                    <TextBlock Grid.Column="4" Text="Recovery" FontWeight="SemiBold" FontSize="11" />
+                                    <TextBlock Grid.Column="5" Text="Journal File" FontWeight="SemiBold" FontSize="11" />
+                                </Grid>
+                            </Border>
+
+                            <Grid Grid.Row="1">
+                                <ListBox ItemsSource="{Binding Journals}"
+                                         SelectedItem="{Binding SelectedJournal, Mode=TwoWay}"
+                                         Background="Transparent"
+                                         BorderThickness="0">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:TransactionJournalRowViewModel" x:CompileBindings="True">
+                                            <Grid ColumnDefinitions="210,125,165,78,120,*" ColumnSpacing="8" Margin="2,2">
+                                                <TextBlock Grid.Column="0"
+                                                           Text="{Binding TransactionId}"
+                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                           FontSize="11"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip.Tip="{Binding TransactionId}"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="1"
+                                                           Text="{Binding StateText}"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="11"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="2"
+                                                           Text="{Binding CreatedUtcText}"
+                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                           FontSize="10.5"
+                                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="3"
+                                                           Text="{Binding FileCountText}"
+                                                           FontSize="11"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="4"
+                                                           Text="{Binding NeedsRecoveryText}"
+                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                           FontSize="10.5"
+                                                           FontWeight="SemiBold"
+                                                           VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="5"
+                                                           Text="{Binding JournalPath}"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip.Tip="{Binding DetailSummary}"
+                                                           VerticalAlignment="Center" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <TextBlock Text="No write-ahead transaction journals found in this folder."
+                                           IsVisible="{Binding HasNoJournals}"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                            </Grid>
+                        </Grid>
+                    </Border>
+
+                    <GridSplitter Grid.Row="3" ResizeDirection="Rows" Background="Transparent" />
+
+                    <!-- Recovery Log -->
+                    <Border Grid.Row="4"
+                            Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4"
+                            Padding="10,8">
+                        <Grid RowDefinitions="Auto,*" RowSpacing="6">
+                            <TextBlock Grid.Row="0"
+                                       Text="{Binding RecoverySummaryText}"
+                                       FontWeight="SemiBold"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap" />
+                            <ListBox Grid.Row="1"
+                                     ItemsSource="{Binding RecoveryLogEntries}"
+                                     Background="Transparent"
+                                     BorderThickness="0">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="x:String" x:CompileBindings="True">
+                                        <TextBlock Text="{Binding}"
+                                                   FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                   FontSize="11"
+                                                   TextWrapping="Wrap" />
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Grid>
+                    </Border>
+                </Grid>
+            </TabItem>
+        </TabControl>
+
+        <!-- Bottom Status Bar -->
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding StatusMessage}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                       TextTrimming="CharacterEllipsis"
+                       ToolTip.Tip="{Binding StatusMessage}"
+                       VerticalAlignment="Center" />
+            <ProgressBar Grid.Column="1"
+                         Width="110"
+                         Height="6"
+                         IsIndeterminate="True"
+                         IsVisible="{Binding IsBusy}"
+                         VerticalAlignment="Center" />
+            <Button Grid.Column="2"
+                    Content="Close"
+                    Padding="14,5"
+                    Command="{Binding CloseCommand}" />
+        </Grid>
+    </Grid>
+</Window>

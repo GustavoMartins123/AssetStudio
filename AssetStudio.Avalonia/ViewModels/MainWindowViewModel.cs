@@ -66,6 +66,11 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? OpenExternalMiddlewareAsync { get; set; }
         public Func<Task>? OpenPluginManagerAsync { get; set; }
         public Func<Task>? RunPluginAnalyzerOnSelectedAssetAsync { get; set; }
+        public Func<Task>? OpenCommandPaletteAsync { get; set; }
+        public Action? ToggleSelectedAssetBookmark { get; set; }
+        public Action? SaveCurrentAssetFilter { get; set; }
+        public Func<Task>? OpenStructuredInspectorAsync { get; set; }
+        public Func<Task>? OpenStructuredEditWorkbenchAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -197,6 +202,11 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenExternalMiddlewareAsync = null;
             OpenPluginManagerAsync = null;
             RunPluginAnalyzerOnSelectedAssetAsync = null;
+            OpenCommandPaletteAsync = null;
+            ToggleSelectedAssetBookmark = null;
+            SaveCurrentAssetFilter = null;
+            OpenStructuredInspectorAsync = null;
+            OpenStructuredEditWorkbenchAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -402,6 +412,11 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenExternalMiddlewareCommand = new AsyncRelayCommand(ExecuteOpenExternalMiddlewareAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             OpenPluginManagerCommand = new AsyncRelayCommand(ExecuteOpenPluginManagerAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             RunPluginAnalyzerOnSelectedAssetCommand = new AsyncRelayCommand(ExecuteRunPluginAnalyzerOnSelectedAssetAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenCommandPaletteCommand = new AsyncRelayCommand(ExecuteOpenCommandPaletteAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            ToggleSelectedAssetBookmarkCommand = new RelayCommand(ExecuteToggleSelectedAssetBookmark, canExecute: () => !_disposed);
+            SaveCurrentAssetFilterCommand = new RelayCommand(ExecuteSaveCurrentAssetFilter, canExecute: () => !_disposed);
+            OpenStructuredInspectorCommand = new AsyncRelayCommand(ExecuteOpenStructuredInspectorAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenStructuredEditWorkbenchCommand = new AsyncRelayCommand(ExecuteOpenStructuredEditWorkbenchAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -634,6 +649,11 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand OpenExternalMiddlewareCommand { get; }
         public AsyncRelayCommand OpenPluginManagerCommand { get; }
         public AsyncRelayCommand RunPluginAnalyzerOnSelectedAssetCommand { get; }
+        public AsyncRelayCommand OpenCommandPaletteCommand { get; }
+        public RelayCommand ToggleSelectedAssetBookmarkCommand { get; }
+        public RelayCommand SaveCurrentAssetFilterCommand { get; }
+        public AsyncRelayCommand OpenStructuredInspectorCommand { get; }
+        public AsyncRelayCommand OpenStructuredEditWorkbenchCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1531,6 +1551,61 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
             StatusText = "Ready to run plugin analyzers on selected asset.";
+        }
+
+        private async Task ExecuteOpenCommandPaletteAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.OpenCommandPaletteAsync != null)
+            {
+                await CommandHandlers.OpenCommandPaletteAsync();
+                return;
+            }
+            StatusText = "Ready to open Command Palette.";
+        }
+
+        private void ExecuteToggleSelectedAssetBookmark()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.ToggleSelectedAssetBookmark != null)
+            {
+                CommandHandlers.ToggleSelectedAssetBookmark();
+                return;
+            }
+            StatusText = "Ready to toggle bookmark on selected asset.";
+        }
+
+        private void ExecuteSaveCurrentAssetFilter()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.SaveCurrentAssetFilter != null)
+            {
+                CommandHandlers.SaveCurrentAssetFilter();
+                return;
+            }
+            StatusText = "Ready to save current asset filter.";
+        }
+
+        private async Task ExecuteOpenStructuredInspectorAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.OpenStructuredInspectorAsync != null)
+            {
+                await CommandHandlers.OpenStructuredInspectorAsync();
+                return;
+            }
+            StatusText = "Ready to open Structured Object & Component Inspector.";
+        }
+
+        private async Task ExecuteOpenStructuredEditWorkbenchAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.OpenStructuredEditWorkbenchAsync != null)
+            {
+                await CommandHandlers.OpenStructuredEditWorkbenchAsync();
+                return;
+            }
+            StatusText = "Ready to open Structured Edit & Transaction Workbench.";
         }
 
         private async Task ExecuteOpenFullScene3DPreviewAsync()
@@ -2465,6 +2540,11 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenExternalMiddlewareCommand.NotifyCanExecuteChanged();
             OpenPluginManagerCommand.NotifyCanExecuteChanged();
             RunPluginAnalyzerOnSelectedAssetCommand.NotifyCanExecuteChanged();
+            OpenCommandPaletteCommand.NotifyCanExecuteChanged();
+            ToggleSelectedAssetBookmarkCommand.NotifyCanExecuteChanged();
+            SaveCurrentAssetFilterCommand.NotifyCanExecuteChanged();
+            OpenStructuredInspectorCommand.NotifyCanExecuteChanged();
+            OpenStructuredEditWorkbenchCommand.NotifyCanExecuteChanged();
             CheckForUpdatesCommand.NotifyCanExecuteChanged();
             ShowAboutDialogCommand.NotifyCanExecuteChanged();
         }

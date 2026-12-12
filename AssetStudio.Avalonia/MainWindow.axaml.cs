@@ -448,6 +448,11 @@ public partial class MainWindow : Window
         handlers.OpenExternalMiddlewareAsync = OpenExternalMiddlewareCommandHandlerAsync;
         handlers.OpenPluginManagerAsync = OpenPluginManagerCommandHandlerAsync;
         handlers.RunPluginAnalyzerOnSelectedAssetAsync = RunPluginAnalyzerOnSelectedAssetCommandHandlerAsync;
+        handlers.OpenCommandPaletteAsync = () => OpenCommandPaletteCommandHandlerAsync();
+        handlers.ToggleSelectedAssetBookmark = ToggleSelectedAssetBookmarkCommandHandler;
+        handlers.SaveCurrentAssetFilter = () => _ = SaveCurrentAssetListFilterQuery();
+        handlers.OpenStructuredInspectorAsync = OpenStructuredInspectorCommandHandlerAsync;
+        handlers.OpenStructuredEditWorkbenchAsync = OpenStructuredEditWorkbenchCommandHandlerAsync;
         InitializeScene3DAndLive2DPreviewHooks();
         InitializeScene3DPickingHooks();
         WireSceneHierarchyViewModelHandlers();

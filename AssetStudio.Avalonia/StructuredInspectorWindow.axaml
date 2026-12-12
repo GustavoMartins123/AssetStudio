@@ -1,0 +1,380 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:AssetStudio.Avalonia"
+        xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+        x:Class="AssetStudio.Avalonia.StructuredInspectorWindow"
+        x:CompileBindings="True"
+        x:DataType="vm:StructuredInspectorViewModel"
+        Title="{Binding WindowTitle}"
+        Width="1080"
+        Height="720"
+        MinWidth="820"
+        MinHeight="520"
+        WindowStartupLocation="CenterOwner">
+
+    <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="12" RowSpacing="8">
+        <!-- Top Identity Card -->
+        <Border Grid.Row="0" Classes="inspector-card">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="5">
+                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding ObjectName}"
+                                   FontSize="15"
+                                   FontWeight="SemiBold"
+                                   Margin="0,0,8,2"
+                                   VerticalAlignment="Center" />
+                        <Border Classes="badge-chip" Margin="0,0,6,2">
+                            <TextBlock Text="{Binding ClassName}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                        <Border Classes="badge-chip"
+                                Margin="0,0,6,2"
+                                IsVisible="{Binding HasAssetIdentity}">
+                            <TextBlock Text="{Binding AssetIdentity}"
+                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                       FontSize="11"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                        <Border Classes="badge-chip" Margin="0,0,6,2">
+                            <TextBlock Text="{Binding ByteSizeText}"
+                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                        <Border Classes="badge-chip"
+                                Margin="0,0,6,2"
+                                IsVisible="{Binding HasUnityVersion}">
+                            <TextBlock Text="{Binding UnityVersion}"
+                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                    </WrapPanel>
+
+                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Classes="badge-chip"
+                                Margin="0,0,6,2"
+                                IsVisible="{Binding HasComponents}">
+                            <TextBlock Text="{Binding ComponentsBadgeText}"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource AppLinkAccentBrush}"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                        <Border Classes="badge-chip" Margin="0,0,6,2">
+                            <TextBlock Text="{Binding FieldsBadgeText}"
+                                       FontSize="11"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                        <Border Classes="badge-chip" Margin="0,0,8,2">
+                            <TextBlock Text="{Binding PPtrsBadgeText}"
+                                       FontSize="11"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock FontSize="11.5"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center"
+                                   IsVisible="{Binding HasContainer}"
+                                   ToolTip.Tip="{Binding Container}">
+                            <Run Text="Container: " FontWeight="SemiBold" />
+                            <Run Text="{Binding Container}" />
+                        </TextBlock>
+                    </WrapPanel>
+
+                    <TextBlock Text="{Binding TruncationNotice}"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource AppWarningAccentBrush}"
+                               TextWrapping="Wrap"
+                               IsVisible="{Binding HasTruncationNotice}" />
+
+                    <TextBlock Text="{Binding MetadataFallbackNotice}"
+                               FontSize="11"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               TextWrapping="Wrap"
+                               IsVisible="{Binding UsedMetadataFallback}" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
+                            Spacing="6"
+                            VerticalAlignment="Top">
+                    <Button Classes="toolbar-btn"
+                            Content="Copy Identity"
+                            Command="{Binding CopyIdentityCommand}"
+                            ToolTip.Tip="Copy SerializedFile#PathID identity to clipboard" />
+                    <Button Classes="toolbar-btn"
+                            Content="Export JSON..."
+                            Command="{Binding ExportJsonCommand}"
+                            ToolTip.Tip="Export structured inspection tree as indented JSON" />
+                    <Button Classes="toolbar-btn"
+                            Content="Export CSV..."
+                            Command="{Binding ExportCsvCommand}"
+                            ToolTip.Tip="Export flattened field table as RFC-4180 CSV" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Filter Toolbar -->
+        <Border Grid.Row="1"
+                Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,7">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8">
+                <TextBox Grid.Column="0"
+                         PlaceholderText="Search field path, name, type, value, or PPtr..."
+                         Text="{Binding SearchQuery, Mode=TwoWay}" />
+                <CheckBox Grid.Column="1"
+                          Content="PPtrs Only"
+                          IsChecked="{Binding OnlyPPtrs, Mode=TwoWay}"
+                          VerticalAlignment="Center" />
+                <Button Grid.Column="2"
+                        Classes="toolbar-btn"
+                        Content="Expand All"
+                        Command="{Binding ExpandAllCommand}" />
+                <Button Grid.Column="3"
+                        Classes="toolbar-btn"
+                        Content="Collapse All"
+                        Command="{Binding CollapseAllCommand}" />
+                <Button Grid.Column="4"
+                        Classes="toolbar-btn"
+                        Content="Clear"
+                        Command="{Binding ClearFilterCommand}" />
+                <TextBlock Grid.Column="5"
+                           Classes="mono-counter"
+                           Text="{Binding MatchCounterText}"
+                           VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+
+        <!-- Main Split: TreeView + Selected Field Detail Card -->
+        <Grid Grid.Row="2" ColumnDefinitions="*,6,360">
+            <!-- Hierarchical Field Tree -->
+            <Border Grid.Column="0"
+                    Background="{DynamicResource AppPanelBackgroundBrush}"
+                    BorderBrush="{DynamicResource AppCardBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="4">
+                <Grid>
+                    <TreeView x:Name="InspectorTreeView"
+                              ItemsSource="{Binding VisibleRoots}"
+                              SelectedItem="{Binding SelectedNode, Mode=TwoWay}"
+                              Background="Transparent"
+                              BorderThickness="0">
+                        <TreeView.ContextMenu>
+                            <ContextMenu>
+                                <MenuItem Header="Copy Field Path"
+                                          Command="{Binding CopyFieldPathCommand}" />
+                                <MenuItem Header="Copy Value"
+                                          Command="{Binding CopyFieldValueCommand}" />
+                                <MenuItem Header="Copy Path = Value"
+                                          Command="{Binding CopyPathAndValueCommand}" />
+                                <Separator />
+                                <MenuItem Header="Navigate to Target PPtr"
+                                          Command="{Binding NavigateSelectedPPtrCommand}" />
+                            </ContextMenu>
+                        </TreeView.ContextMenu>
+                        <TreeView.Styles>
+                            <Style Selector="TreeViewItem" x:DataType="vm:StructuredInspectorNodeViewModel">
+                                <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                            </Style>
+                        </TreeView.Styles>
+                        <TreeView.ItemTemplate>
+                            <TreeDataTemplate ItemsSource="{Binding Children, Mode=OneTime}"
+                                              x:DataType="vm:StructuredInspectorNodeViewModel"
+                                              x:CompileBindings="True">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Border Classes="badge-chip"
+                                            IsVisible="{Binding IsComponentHeader, Mode=OneTime}">
+                                        <TextBlock Text="Component"
+                                                   FontSize="10"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource AppLinkAccentBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}"
+                                               FontFamily="{StaticResource AppMonoFontFamily}"
+                                               FontWeight="SemiBold"
+                                               FontSize="12"
+                                               VerticalAlignment="Center" />
+                                    <Border Classes="badge-chip"
+                                            IsVisible="{Binding HasTypeName, Mode=OneTime}">
+                                        <TextBlock Text="{Binding TypeName, Mode=OneTime}"
+                                                   FontSize="10"
+                                                   Opacity="0.82"
+                                                   VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock Text="{Binding TreeValuePreview, Mode=OneTime}"
+                                               FontFamily="{StaticResource AppMonoFontFamily}"
+                                               FontSize="12"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center"
+                                               IsVisible="{Binding HasValuePreview, Mode=OneTime}" />
+                                    <Button Classes="pptr-link"
+                                            Content="{Binding PPtrJumpButtonText, Mode=OneTime}"
+                                            ToolTip.Tip="{Binding PPtrJumpTooltip, Mode=OneTime}"
+                                            IsVisible="{Binding IsPPtrNavigable, Mode=OneTime}"
+                                            Command="{Binding $parent[local:StructuredInspectorWindow].ViewModel.NavigateNodePPtrCommand}"
+                                            CommandParameter="{Binding}" />
+                                    <TextBlock Text="{Binding PPtrTargetLabel, Mode=OneTime}"
+                                               FontFamily="{StaticResource AppMonoFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                               FontStyle="Italic"
+                                               VerticalAlignment="Center"
+                                               IsVisible="{Binding IsPPtrNonNavigable, Mode=OneTime}" />
+                                </StackPanel>
+                            </TreeDataTemplate>
+                        </TreeView.ItemTemplate>
+                    </TreeView>
+
+                    <TextBlock Text="No fields match the current filter."
+                               IsVisible="{Binding HasNoVisibleNodes}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               FontSize="12" />
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="1"
+                          ResizeDirection="Columns"
+                          Background="Transparent" />
+
+            <!-- Selected Field Detail Card -->
+            <Border Grid.Column="2" Classes="inspector-card">
+                <Grid>
+                    <Grid RowDefinitions="Auto,Auto,*,Auto,Auto"
+                          RowSpacing="8"
+                          IsVisible="{Binding HasSelectedNode}">
+                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <TextBlock Grid.Column="0"
+                                       Text="Selected Field"
+                                       FontSize="13"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Classes="badge-chip">
+                                <TextBlock Text="{Binding SelectedTypeName}"
+                                           FontFamily="{StaticResource AppMonoFontFamily}"
+                                           FontSize="11"
+                                           VerticalAlignment="Center" />
+                            </Border>
+                        </Grid>
+
+                        <StackPanel Grid.Row="1" Spacing="3">
+                            <TextBlock Text="Canonical Field Path"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                            <TextBox Text="{Binding SelectedFieldPath, Mode=OneWay}"
+                                     IsReadOnly="True"
+                                     FontFamily="{StaticResource AppMonoFontFamily}"
+                                     FontSize="11.5" />
+                        </StackPanel>
+
+                        <Grid Grid.Row="2" RowDefinitions="Auto,*" RowSpacing="3">
+                            <TextBlock Grid.Row="0"
+                                       Text="Value"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                            <TextBox Grid.Row="1"
+                                     Text="{Binding SelectedRawValueText, Mode=OneWay}"
+                                     IsReadOnly="True"
+                                     AcceptsReturn="True"
+                                     TextWrapping="Wrap"
+                                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                     FontFamily="{StaticResource AppMonoFontFamily}"
+                                     FontSize="11.5"
+                                     VerticalContentAlignment="Top" />
+                        </Grid>
+
+                        <Border Grid.Row="3"
+                                Background="{DynamicResource AppCardBackgroundBrush}"
+                                BorderBrush="{DynamicResource AppCardBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="8,6"
+                                IsVisible="{Binding SelectedIsPPtr}">
+                            <StackPanel Spacing="3">
+                                <TextBlock Text="PPtr Target"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                <TextBlock Text="{Binding SelectedPPtrTargetLabel}"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding SelectedPPtrIdentity}"
+                                           FontFamily="{StaticResource AppMonoFontFamily}"
+                                           FontSize="11"
+                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                           IsVisible="{Binding HasSelectedPPtrIdentity}"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <StackPanel Grid.Row="4" Spacing="6">
+                            <WrapPanel Orientation="Horizontal">
+                                <Button Classes="toolbar-btn"
+                                        Content="Copy Field Path"
+                                        Margin="0,0,6,6"
+                                        Command="{Binding CopyFieldPathCommand}" />
+                                <Button Classes="toolbar-btn"
+                                        Content="Copy Value"
+                                        Margin="0,0,6,6"
+                                        Command="{Binding CopyFieldValueCommand}" />
+                                <Button Classes="toolbar-btn"
+                                        Content="Copy Path = Value"
+                                        Margin="0,0,0,6"
+                                        Command="{Binding CopyPathAndValueCommand}" />
+                            </WrapPanel>
+                            <Button Classes="pptr-link"
+                                    Content="Navigate to Target PPtr"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Padding="10,6"
+                                    IsVisible="{Binding SelectedIsPPtr}"
+                                    Command="{Binding NavigateSelectedPPtrCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock Text="Select a field in the tree to inspect its full canonical path, value, and PPtr target."
+                               IsVisible="{Binding HasNoSelectedNode}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               TextAlignment="Center"
+                               TextWrapping="Wrap"
+                               Margin="16"
+                               FontSize="12"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Bottom Status Bar -->
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding StatusMessage}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+            <Button Grid.Column="1"
+                    Classes="toolbar-btn"
+                    Content="Close"
+                    MinWidth="76"
+                    IsCancel="True"
+                    Command="{Binding CloseCommand}" />
+        </Grid>
+    </Grid>
+</Window>

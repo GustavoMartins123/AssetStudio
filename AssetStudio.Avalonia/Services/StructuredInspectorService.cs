@@ -1,0 +1,2788 @@
+#nullable enable
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Threading;
+using AssetStudio;
+using AssetStudio.Indexing;
+using AssetStudio.Models;
+
+namespace AssetStudio.Avalonia.Services;
+
+public sealed class StructuredInspectorBuildOptions
+{
+    public static readonly StructuredInspectorBuildOptions Default = new();
+
+    public int MaxDepth { get; init; } = 24;
+    public int MaxTotalNodes { get; init; } = 50_000;
+    public int MaxArrayElements { get; init; } = 4_096;
+    public int MaxValueStringLength { get; init; } = 65_536;
+}
+
+public sealed class StructuredInspectorMetadata
+{
+    public string ObjectName { get; init; } = string.Empty;
+    public string ClassName { get; init; } = string.Empty;
+    public int ClassId { get; init; }
+    public ClassIDType ClassType { get; init; } = ClassIDType.UnknownType;
+    public string SerializedFileName { get; init; } = string.Empty;
+    public long PathId { get; init; }
+    public string AssetIdentity { get; init; } = string.Empty;
+    public string UniqueId { get; init; } = string.Empty;
+    public long ByteSize { get; init; }
+    public string Container { get; init; } = string.Empty;
+    public string UnityVersion { get; init; } = string.Empty;
+}
+
+public sealed class StructuredInspectorNode
+{
+    public string DisplayName { get; init; } = string.Empty;
+    public string CanonicalFieldPath { get; init; } = string.Empty;
+    public string TypeName { get; init; } = string.Empty;
+    public string ValueText { get; init; } = string.Empty;
+    public object? RawValue { get; init; }
+    public bool IsComponentHeader { get; init; }
+    public bool IsTruncationNotice { get; init; }
+    public bool IsArrayContainer { get; init; }
+    public bool IsPPtr { get; init; }
+    public int PPtrFileId { get; init; }
+    public long PPtrPathId { get; init; }
+    public string PPtrTargetName { get; init; } = string.Empty;
+    public string PPtrTargetLabel { get; init; } = string.Empty;
+    public string PPtrTargetFileName { get; init; } = string.Empty;
+    public string PPtrTargetUniqueId { get; init; } = string.Empty;
+    public ClassIDType PPtrTargetType { get; init; } = ClassIDType.UnknownType;
+    public bool IsPPtrNull { get; init; }
+    public bool IsPPtrUnresolved { get; init; }
+    public IReadOnlyList<StructuredInspectorNode> Children { get; init; } = Array.Empty<StructuredInspectorNode>();
+
+    public bool HasChildren => Children.Count > 0;
+
+    public bool IsPPtrNavigable =>
+        IsPPtr
+        && !IsPPtrNull
+        && !IsPPtrUnresolved
+        && (!string.IsNullOrWhiteSpace(PPtrTargetUniqueId) || PPtrPathId != 0);
+
+    public string PPtrIdentity
+    {
+        get
+        {
+            if (!IsPPtr || IsPPtrNull)
+            {
+                return string.Empty;
+            }
+
+            if (!string.IsNullOrWhiteSpace(PPtrTargetFileName))
+            {
+                return $"{PPtrTargetFileName}#{PPtrPathId.ToString(CultureInfo.InvariantCulture)}";
+            }
+
+            if (!string.IsNullOrWhiteSpace(PPtrTargetUniqueId))
+            {
+                return PPtrTargetUniqueId;
+            }
+
+            return $"FileID:{PPtrFileId.ToString(CultureInfo.InvariantCulture)}#PathID:{PPtrPathId.ToString(CultureInfo.InvariantCulture)}";
+        }
+    }
+
+    public AssetReferenceItem? ToReferenceItem()
+    {
+        if (!IsPPtrNavigable)
+        {
+            return null;
+        }
+
+        var typeName = PPtrTargetType != ClassIDType.UnknownType
+            ? AssetItem.GetCachedTypeString(PPtrTargetType)
+            : "Object";
+        var name = !string.IsNullOrWhiteSpace(PPtrTargetName)
+            ? PPtrTargetName
+            : (!string.IsNullOrWhiteSpace(PPtrTargetLabel)
+                ? PPtrTargetLabel
+                : $"{typeName} ({PPtrPathId.ToString(CultureInfo.InvariantCulture)})");
+
+        return new AssetReferenceItem
+        {
+            AssetUniqueId = PPtrTargetUniqueId,
+            Name = name,
+            AssetType = PPtrTargetType,
+            TypeName = typeName,
+            Relation = !string.IsNullOrWhiteSpace(CanonicalFieldPath) ? CanonicalFieldPath : DisplayName,
+            PathId = PPtrPathId,
+            SerializedFileName = PPtrTargetFileName,
+            Direction = AssetReferenceDirection.References
+        };
+    }
+
+    internal StructuredInspectorNode CloneWithChildren(IReadOnlyList<StructuredInspectorNode> children)
+    {
+        return new StructuredInspectorNode
+        {
+            DisplayName = DisplayName,
+            CanonicalFieldPath = CanonicalFieldPath,
+            TypeName = TypeName,
+            ValueText = ValueText,
+            RawValue = RawValue,
+            IsComponentHeader = IsComponentHeader,
+            IsTruncationNotice = IsTruncationNotice,
+            IsArrayContainer = IsArrayContainer,
+            IsPPtr = IsPPtr,
+            PPtrFileId = PPtrFileId,
+            PPtrPathId = PPtrPathId,
+            PPtrTargetName = PPtrTargetName,
+            PPtrTargetLabel = PPtrTargetLabel,
+            PPtrTargetFileName = PPtrTargetFileName,
+            PPtrTargetUniqueId = PPtrTargetUniqueId,
+            PPtrTargetType = PPtrTargetType,
+            IsPPtrNull = IsPPtrNull,
+            IsPPtrUnresolved = IsPPtrUnresolved,
+            Children = children
+        };
+    }
+}
+
+public sealed class StructuredInspectorDocument
+{
+    public static readonly StructuredInspectorDocument Empty = new();
+
+    public string ObjectName { get; init; } = string.Empty;
+    public string ClassName { get; init; } = string.Empty;
+    public int ClassId { get; init; }
+    public ClassIDType ClassType { get; init; } = ClassIDType.UnknownType;
+    public string SerializedFileName { get; init; } = string.Empty;
+    public long PathId { get; init; }
+    public string AssetIdentity { get; init; } = string.Empty;
+    public string UniqueId { get; init; } = string.Empty;
+    public long ByteSize { get; init; }
+    public string Container { get; init; } = string.Empty;
+    public string UnityVersion { get; init; } = string.Empty;
+    public int TotalFieldCount { get; init; }
+    public int TotalPPtrCount { get; init; }
+    public int TotalComponentCount { get; init; }
+    public bool IsMultiComponent { get; init; }
+    public bool WasTruncated { get; init; }
+    public string TruncationNotice { get; init; } = string.Empty;
+    public bool UsedMetadataFallback { get; init; }
+    public IReadOnlyList<StructuredInspectorNode> Roots { get; init; } = Array.Empty<StructuredInspectorNode>();
+}
+
+public sealed class StructuredInspectorFilterResult
+{
+    public static readonly StructuredInspectorFilterResult Empty = new();
+
+    public IReadOnlyList<StructuredInspectorNode> Roots { get; init; } = Array.Empty<StructuredInspectorNode>();
+    public int MatchCount { get; init; }
+    public int VisibleNodeCount { get; init; }
+}
+
+public static class StructuredInspectorService
+{
+    private const int MaxByteArrayPreviewBytes = 16;
+
+    public static StructuredInspectorDocument Build(
+        AssetStudio.Object? target,
+        string? container = null,
+        string? displayNameOverride = null,
+        Func<SerializedFile?, int, long, ClassIDType, string, AssetReferenceItem?>? pptrResolver = null,
+        Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver = null,
+        Func<SerializedFile?, int, long, AssetStudio.Object?>? componentObjectResolver = null,
+        ProjectIndex? projectIndex = null,
+        StructuredInspectorBuildOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (target == null)
+        {
+            return StructuredInspectorDocument.Empty;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var effectiveOptions = NormalizeOptions(options);
+        var sourceFile = target.assetsFile;
+        var className = AssetItem.GetCachedTypeString(target.type);
+        var sfName = sourceFile?.fileName ?? string.Empty;
+        var pathId = target.m_PathID;
+        var assetIdentity = BuildAssetIdentity(sfName, pathId);
+        var uniqueId = sourceFile != null
+            ? AssetHandle.BuildUniqueID(sourceFile, pathId)
+            : assetIdentity;
+        var unityVersion = ResolveUnityVersion(target, sourceFile);
+        var objectName = ResolveObjectDisplayName(target, displayNameOverride, sourceFile, pptrResolver, projectIndex);
+
+        var state = new BuildState(
+            effectiveOptions,
+            sourceFile,
+            pptrResolver,
+            projectIndex,
+            cancellationToken);
+
+        var roots = new List<StructuredInspectorNode>();
+        var isMultiComponent = false;
+        var componentCount = 0;
+        var usedMetadataFallback = false;
+
+        if (target is GameObject gameObject)
+        {
+            isMultiComponent = true;
+            BuildGameObjectRoots(
+                gameObject,
+                roots,
+                state,
+                monoBehaviourTypeTreeResolver,
+                componentObjectResolver,
+                out componentCount,
+                out usedMetadataFallback);
+        }
+        else
+        {
+            var fields = TryReadObjectTypeTreeFields(target, monoBehaviourTypeTreeResolver);
+            if (fields != null && fields.Count > 0)
+            {
+                AppendOrderedDictionaryNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
+            }
+            else
+            {
+                usedMetadataFallback = true;
+                AppendFallbackObjectFields(target, parentPath: string.Empty, roots, state);
+            }
+        }
+
+        var truncationNotice = BuildTruncationNotice(state);
+        return new StructuredInspectorDocument
+        {
+            ObjectName = objectName,
+            ClassName = className,
+            ClassId = (int)target.type,
+            ClassType = target.type,
+            SerializedFileName = sfName,
+            PathId = pathId,
+            AssetIdentity = assetIdentity,
+            UniqueId = uniqueId,
+            ByteSize = target.byteSize,
+            Container = container ?? string.Empty,
+            UnityVersion = unityVersion,
+            TotalFieldCount = state.TotalFieldNodes,
+            TotalPPtrCount = state.TotalPPtrCount,
+            TotalComponentCount = componentCount,
+            IsMultiComponent = isMultiComponent,
+            WasTruncated = state.WasTruncated,
+            TruncationNotice = truncationNotice,
+            UsedMetadataFallback = usedMetadataFallback,
+            Roots = roots
+        };
+    }
+
+    public static StructuredInspectorDocument BuildFromFields(
+        OrderedDictionary? fields,
+        StructuredInspectorMetadata? metadata = null,
+        Func<int, long, AssetReferenceItem?>? pptrResolver = null,
+        StructuredInspectorBuildOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var effectiveOptions = NormalizeOptions(options);
+        var meta = metadata ?? new StructuredInspectorMetadata();
+
+        Func<SerializedFile?, int, long, ClassIDType, string, AssetReferenceItem?>? wrappedResolver = null;
+        if (pptrResolver != null)
+        {
+            wrappedResolver = (_, fileId, pathId, _, _) => pptrResolver(fileId, pathId);
+        }
+
+        var state = new BuildState(
+            effectiveOptions,
+            sourceFile: null,
+            wrappedResolver,
+            projectIndex: null,
+            cancellationToken);
+
+        var roots = new List<StructuredInspectorNode>();
+        if (fields != null && fields.Count > 0)
+        {
+            AppendOrderedDictionaryNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
+        }
+
+        var sfName = meta.SerializedFileName;
+        var assetIdentity = !string.IsNullOrWhiteSpace(meta.AssetIdentity)
+            ? meta.AssetIdentity
+            : BuildAssetIdentity(sfName, meta.PathId);
+        var uniqueId = !string.IsNullOrWhiteSpace(meta.UniqueId) ? meta.UniqueId : assetIdentity;
+        var className = !string.IsNullOrWhiteSpace(meta.ClassName)
+            ? meta.ClassName
+            : (meta.ClassType != ClassIDType.UnknownType ? AssetItem.GetCachedTypeString(meta.ClassType) : "Object");
+        var objectName = !string.IsNullOrWhiteSpace(meta.ObjectName)
+            ? meta.ObjectName
+            : (meta.PathId != 0
+                ? $"{className} ({meta.PathId.ToString(CultureInfo.InvariantCulture)})"
+                : className);
+
+        return new StructuredInspectorDocument
+        {
+            ObjectName = objectName,
+            ClassName = className,
+            ClassId = meta.ClassId != 0 ? meta.ClassId : (int)meta.ClassType,
+            ClassType = meta.ClassType,
+            SerializedFileName = sfName,
+            PathId = meta.PathId,
+            AssetIdentity = assetIdentity,
+            UniqueId = uniqueId,
+            ByteSize = meta.ByteSize,
+            Container = meta.Container,
+            UnityVersion = meta.UnityVersion,
+            TotalFieldCount = state.TotalFieldNodes,
+            TotalPPtrCount = state.TotalPPtrCount,
+            TotalComponentCount = 0,
+            IsMultiComponent = false,
+            WasTruncated = state.WasTruncated,
+            TruncationNotice = BuildTruncationNotice(state),
+            UsedMetadataFallback = false,
+            Roots = roots
+        };
+    }
+
+    public static StructuredInspectorFilterResult FilterTree(
+        IReadOnlyList<StructuredInspectorNode>? roots,
+        string? query,
+        bool onlyPPtrs,
+        CancellationToken cancellationToken = default)
+    {
+        if (roots == null || roots.Count == 0)
+        {
+            return StructuredInspectorFilterResult.Empty;
+        }
+
+        var tokens = SplitSearchTokens(query);
+        if (tokens.Length == 0 && !onlyPPtrs)
+        {
+            var total = CountNodes(roots);
+            return new StructuredInspectorFilterResult
+            {
+                Roots = roots,
+                MatchCount = total,
+                VisibleNodeCount = total
+            };
+        }
+
+        var matchCount = 0;
+        var visibleCount = 0;
+        var filteredRoots = new List<StructuredInspectorNode>();
+
+        for (var i = 0; i < roots.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var filtered = FilterNodeRecursive(
+                roots[i],
+                tokens,
+                onlyPPtrs,
+                ref matchCount,
+                ref visibleCount,
+                cancellationToken);
+            if (filtered != null)
+            {
+                filteredRoots.Add(filtered);
+            }
+        }
+
+        return new StructuredInspectorFilterResult
+        {
+            Roots = filteredRoots,
+            MatchCount = matchCount,
+            VisibleNodeCount = visibleCount
+        };
+    }
+
+    public static string FormatCopyPropertyPath(StructuredInspectorNode? node)
+    {
+        if (node == null)
+        {
+            return string.Empty;
+        }
+
+        return !string.IsNullOrWhiteSpace(node.CanonicalFieldPath)
+            ? node.CanonicalFieldPath
+            : node.DisplayName;
+    }
+
+    public static string FormatCopyPropertyValue(StructuredInspectorNode? node)
+    {
+        if (node == null)
+        {
+            return string.Empty;
+        }
+
+        if (node.IsPPtr)
+        {
+            if (node.IsPPtrNull)
+            {
+                return "None (null)";
+            }
+
+            if (node.IsPPtrUnresolved)
+            {
+                if (!string.IsNullOrWhiteSpace(node.PPtrTargetFileName))
+                {
+                    return $"{node.PPtrTargetFileName}#{node.PPtrPathId.ToString(CultureInfo.InvariantCulture)} (Unresolved)";
+                }
+
+                return $"FileID={node.PPtrFileId.ToString(CultureInfo.InvariantCulture)}, PathID={node.PPtrPathId.ToString(CultureInfo.InvariantCulture)} (Unresolved)";
+            }
+
+            var identityPart = !string.IsNullOrWhiteSpace(node.PPtrTargetFileName)
+                ? $"{node.PPtrTargetFileName}#{node.PPtrPathId.ToString(CultureInfo.InvariantCulture)}"
+                : (!string.IsNullOrWhiteSpace(node.PPtrTargetUniqueId)
+                    ? node.PPtrTargetUniqueId
+                    : $"FileID:{node.PPtrFileId.ToString(CultureInfo.InvariantCulture)}#{node.PPtrPathId.ToString(CultureInfo.InvariantCulture)}");
+
+            var targetName = !string.IsNullOrWhiteSpace(node.PPtrTargetName)
+                ? node.PPtrTargetName
+                : node.PPtrTargetLabel;
+
+            return !string.IsNullOrWhiteSpace(targetName)
+                ? $"{identityPart} ({targetName})"
+                : identityPart;
+        }
+
+        if (node.RawValue is string rawString)
+        {
+            return rawString;
+        }
+
+        return node.ValueText;
+    }
+
+    public static string FormatCopyPathAndValue(StructuredInspectorNode? node)
+    {
+        if (node == null)
+        {
+            return string.Empty;
+        }
+
+        var path = FormatCopyPropertyPath(node);
+        var value = FormatCopyPropertyValue(node);
+
+        if (string.IsNullOrEmpty(path))
+        {
+            return value;
+        }
+
+        if (string.IsNullOrEmpty(value))
+        {
+            return path;
+        }
+
+        return $"{path} = {value}";
+    }
+
+    public static string FormatCopyIdentity(StructuredInspectorDocument? document)
+    {
+        if (document == null)
+        {
+            return string.Empty;
+        }
+
+        if (!string.IsNullOrWhiteSpace(document.AssetIdentity))
+        {
+            return document.AssetIdentity;
+        }
+
+        return document.UniqueId;
+    }
+
+    public static string ExportJson(StructuredInspectorDocument? document)
+    {
+        var doc = document ?? StructuredInspectorDocument.Empty;
+        using var stream = new MemoryStream();
+        var writerOptions = new JsonWriterOptions
+        {
+            Indented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        using (var writer = new Utf8JsonWriter(stream, writerOptions))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("objectName", doc.ObjectName);
+            writer.WriteString("className", doc.ClassName);
+            writer.WriteNumber("classId", doc.ClassId);
+            writer.WriteString("serializedFileName", doc.SerializedFileName);
+            writer.WriteNumber("pathId", doc.PathId);
+            writer.WriteString("assetIdentity", doc.AssetIdentity);
+            writer.WriteString("uniqueId", doc.UniqueId);
+            writer.WriteNumber("byteSize", doc.ByteSize);
+            writer.WriteString("container", doc.Container);
+            writer.WriteString("unityVersion", doc.UnityVersion);
+            writer.WriteBoolean("isMultiComponent", doc.IsMultiComponent);
+            writer.WriteBoolean("usedMetadataFallback", doc.UsedMetadataFallback);
+            writer.WriteBoolean("wasTruncated", doc.WasTruncated);
+            if (!string.IsNullOrEmpty(doc.TruncationNotice))
+            {
+                writer.WriteString("truncationNotice", doc.TruncationNotice);
+            }
+
+            writer.WriteNumber("totalComponentCount", doc.TotalComponentCount);
+            writer.WriteNumber("totalFieldCount", doc.TotalFieldCount);
+            writer.WriteNumber("totalPPtrCount", doc.TotalPPtrCount);
+
+            var fieldNodes = new List<StructuredInspectorNode>();
+            var componentNodes = new List<StructuredInspectorNode>();
+            for (var i = 0; i < doc.Roots.Count; i++)
+            {
+                var root = doc.Roots[i];
+                if (root.IsComponentHeader)
+                {
+                    componentNodes.Add(root);
+                }
+                else
+                {
+                    fieldNodes.Add(root);
+                }
+            }
+
+            writer.WritePropertyName("fields");
+            WriteNodesAsJsonObject(writer, fieldNodes);
+
+            if (doc.IsMultiComponent || componentNodes.Count > 0)
+            {
+                writer.WritePropertyName("components");
+                writer.WriteStartArray();
+                for (var i = 0; i < componentNodes.Count; i++)
+                {
+                    var comp = componentNodes[i];
+                    writer.WriteStartObject();
+                    writer.WriteString("displayName", comp.DisplayName);
+                    writer.WriteString("path", comp.CanonicalFieldPath);
+                    writer.WriteString("type", comp.TypeName);
+                    if (comp.IsPPtr)
+                    {
+                        writer.WriteNumber("fileId", comp.PPtrFileId);
+                        writer.WriteNumber("pathId", comp.PPtrPathId);
+                        writer.WriteBoolean("isUnresolved", comp.IsPPtrUnresolved);
+                        writer.WriteString("targetIdentity", comp.PPtrIdentity);
+                    }
+
+                    writer.WritePropertyName("fields");
+                    WriteNodesAsJsonObject(writer, comp.Children);
+                    writer.WriteEndObject();
+                }
+
+                writer.WriteEndArray();
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    public static string ExportFlatCsv(StructuredInspectorDocument? document)
+    {
+        var doc = document ?? StructuredInspectorDocument.Empty;
+        var sb = new StringBuilder(1024);
+        sb.Append("FieldPath,Type,Value,PPtrTarget,PPtrIdentity\r\n");
+
+        for (var i = 0; i < doc.Roots.Count; i++)
+        {
+            AppendNodeCsvRows(doc.Roots[i], sb);
+        }
+
+        return sb.ToString();
+    }
+
+    internal static string EscapeCsvField(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var requiresQuotes = false;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (c == ',' || c == '"' || c == '\r' || c == '\n')
+            {
+                requiresQuotes = true;
+                break;
+            }
+        }
+
+        if (!requiresQuotes)
+        {
+            return value;
+        }
+
+        var sb = new StringBuilder(value.Length + 4);
+        sb.Append('"');
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (c == '"')
+            {
+                sb.Append("\"\"");
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    private static void AppendNodeCsvRows(StructuredInspectorNode node, StringBuilder sb)
+    {
+        if (node.IsTruncationNotice)
+        {
+            return;
+        }
+
+        if (node.HasChildren && !node.IsPPtr)
+        {
+            for (var i = 0; i < node.Children.Count; i++)
+            {
+                AppendNodeCsvRows(node.Children[i], sb);
+            }
+
+            return;
+        }
+
+        var fieldPath = FormatCopyPropertyPath(node);
+        var typeName = node.TypeName;
+        var value = node.IsPPtr
+            ? FormatCopyPropertyValue(node)
+            : (node.RawValue is string rawStr ? rawStr : node.ValueText);
+        var pptrTarget = node.IsPPtr ? node.PPtrTargetLabel : string.Empty;
+        var pptrIdentity = node.IsPPtr ? node.PPtrIdentity : string.Empty;
+
+        sb.Append(EscapeCsvField(fieldPath));
+        sb.Append(',');
+        sb.Append(EscapeCsvField(typeName));
+        sb.Append(',');
+        sb.Append(EscapeCsvField(value));
+        sb.Append(',');
+        sb.Append(EscapeCsvField(pptrTarget));
+        sb.Append(',');
+        sb.Append(EscapeCsvField(pptrIdentity));
+        sb.Append("\r\n");
+    }
+
+    private static void WriteNodesAsJsonObject(Utf8JsonWriter writer, IReadOnlyList<StructuredInspectorNode> nodes)
+    {
+        writer.WriteStartObject();
+        var usedKeys = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < nodes.Count; i++)
+        {
+            var node = nodes[i];
+            if (node.IsTruncationNotice)
+            {
+                var noticeKey = MakeUniqueJsonKey("$truncated", usedKeys);
+                writer.WriteString(noticeKey, node.ValueText);
+                continue;
+            }
+
+            var baseKey = !string.IsNullOrEmpty(node.DisplayName) ? node.DisplayName : $"field_{i.ToString(CultureInfo.InvariantCulture)}";
+            var key = MakeUniqueJsonKey(baseKey, usedKeys);
+            writer.WritePropertyName(key);
+            WriteNodeValueAsJson(writer, node);
+        }
+
+        writer.WriteEndObject();
+    }
+
+    private static void WriteNodeValueAsJson(Utf8JsonWriter writer, StructuredInspectorNode node)
+    {
+        if (node.IsPPtr)
+        {
+            writer.WriteStartObject();
+            writer.WriteBoolean("$pptr", true);
+            writer.WriteNumber("fileId", node.PPtrFileId);
+            writer.WriteNumber("pathId", node.PPtrPathId);
+            writer.WriteBoolean("isNull", node.IsPPtrNull);
+            writer.WriteBoolean("isUnresolved", node.IsPPtrUnresolved);
+            writer.WriteString("target", node.PPtrTargetLabel);
+            writer.WriteString("targetFile", node.PPtrTargetFileName);
+            writer.WriteString("identity", node.PPtrIdentity);
+            writer.WriteEndObject();
+            return;
+        }
+
+        if (node.IsArrayContainer)
+        {
+            writer.WriteStartArray();
+            for (var i = 0; i < node.Children.Count; i++)
+            {
+                var child = node.Children[i];
+                if (child.IsTruncationNotice)
+                {
+                    writer.WriteStringValue(child.ValueText);
+                }
+                else
+                {
+                    WriteNodeValueAsJson(writer, child);
+                }
+            }
+
+            writer.WriteEndArray();
+            return;
+        }
+
+        if (node.HasChildren)
+        {
+            WriteNodesAsJsonObject(writer, node.Children);
+            return;
+        }
+
+        WriteScalarJsonValue(writer, node.RawValue, node.ValueText, node.TypeName);
+    }
+
+    private static void WriteScalarJsonValue(Utf8JsonWriter writer, object? rawValue, string valueText, string typeName)
+    {
+        if (rawValue == null)
+        {
+            if (string.Equals(typeName, "null", StringComparison.OrdinalIgnoreCase))
+            {
+                writer.WriteNullValue();
+            }
+            else
+            {
+                writer.WriteStringValue(valueText);
+            }
+
+            return;
+        }
+
+        switch (rawValue)
+        {
+            case bool b:
+                writer.WriteBooleanValue(b);
+                break;
+            case byte u8:
+                writer.WriteNumberValue(u8);
+                break;
+            case sbyte s8:
+                writer.WriteNumberValue(s8);
+                break;
+            case short s16:
+                writer.WriteNumberValue(s16);
+                break;
+            case ushort u16:
+                writer.WriteNumberValue(u16);
+                break;
+            case int s32:
+                writer.WriteNumberValue(s32);
+                break;
+            case uint u32:
+                writer.WriteNumberValue(u32);
+                break;
+            case long s64:
+                writer.WriteNumberValue(s64);
+                break;
+            case ulong u64:
+                writer.WriteNumberValue(u64);
+                break;
+            case float f:
+                if (float.IsFinite(f))
+                {
+                    writer.WriteNumberValue(f);
+                }
+                else
+                {
+                    writer.WriteStringValue(f.ToString(CultureInfo.InvariantCulture));
+                }
+
+                break;
+            case double d:
+                if (double.IsFinite(d))
+                {
+                    writer.WriteNumberValue(d);
+                }
+                else
+                {
+                    writer.WriteStringValue(d.ToString(CultureInfo.InvariantCulture));
+                }
+
+                break;
+            case decimal dec:
+                writer.WriteNumberValue(dec);
+                break;
+            case string str:
+                writer.WriteStringValue(str);
+                break;
+            default:
+                writer.WriteStringValue(valueText);
+                break;
+        }
+    }
+
+    private static string MakeUniqueJsonKey(string baseKey, HashSet<string> usedKeys)
+    {
+        if (usedKeys.Add(baseKey))
+        {
+            return baseKey;
+        }
+
+        var suffix = 2;
+        while (true)
+        {
+            var candidate = $"{baseKey}#{suffix.ToString(CultureInfo.InvariantCulture)}";
+            if (usedKeys.Add(candidate))
+            {
+                return candidate;
+            }
+
+            suffix++;
+        }
+    }
+
+    private static void BuildGameObjectRoots(
+        GameObject gameObject,
+        List<StructuredInspectorNode> roots,
+        BuildState state,
+        Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver,
+        Func<SerializedFile?, int, long, AssetStudio.Object?>? componentObjectResolver,
+        out int componentCount,
+        out bool usedMetadataFallback)
+    {
+        usedMetadataFallback = false;
+        componentCount = 0;
+
+        // Emit core GameObject fields first (preferring TypeTree when present, excluding raw m_Component list since resolved sections follow).
+        var goFields = TryReadObjectTypeTreeFields(gameObject, monoBehaviourTypeTreeResolver);
+        if (goFields != null && goFields.Count > 0)
+        {
+            foreach (DictionaryEntry entry in goFields)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                var key = entry.Key?.ToString() ?? string.Empty;
+                if (string.Equals(key, "m_Component", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.MarkNodeBudgetExceeded();
+                    roots.Add(CreateTruncationNoticeNode("... (remaining GameObject fields truncated due to node budget)"));
+                    return;
+                }
+
+                roots.Add(BuildNodeFromValue(key, entry.Value, key, depth: 0, state));
+            }
+        }
+        else
+        {
+            usedMetadataFallback = true;
+            AppendFallbackGameObjectFields(gameObject, roots, state);
+        }
+
+        // Resolve attached components into top-level collapsible section nodes.
+        var sourceFile = gameObject.assetsFile;
+        if (gameObject.m_Components != null && gameObject.m_Components.Length > 0)
+        {
+            for (var i = 0; i < gameObject.m_Components.Length; i++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                var compPtr = gameObject.m_Components[i];
+                if (compPtr == null)
+                {
+                    continue;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.MarkNodeBudgetExceeded();
+                    roots.Add(CreateTruncationNoticeNode("... (remaining components truncated due to node budget)"));
+                    break;
+                }
+
+                var sectionPath = $"Components[{componentCount.ToString(CultureInfo.InvariantCulture)}]";
+                if (compPtr.IsNull)
+                {
+                    roots.Add(new StructuredInspectorNode
+                    {
+                        DisplayName = $"{sectionPath}: None (null)",
+                        CanonicalFieldPath = sectionPath,
+                        TypeName = "Component",
+                        ValueText = "None (null)",
+                        IsComponentHeader = true,
+                        IsPPtr = true,
+                        PPtrFileId = compPtr.m_FileID,
+                        PPtrPathId = 0,
+                        PPtrTargetLabel = "None (null)",
+                        IsPPtrNull = true
+                    });
+                    state.TotalPPtrCount++;
+                    componentCount++;
+                    continue;
+                }
+
+                var resolvedComponent = TryResolveComponentObject(sourceFile, compPtr.m_FileID, compPtr.m_PathID, componentObjectResolver);
+                if (resolvedComponent != null)
+                {
+                    var sectionNode = BuildComponentSectionNode(
+                        componentCount,
+                        sectionPath,
+                        resolvedComponent,
+                        state,
+                        monoBehaviourTypeTreeResolver,
+                        ref usedMetadataFallback);
+                    roots.Add(sectionNode);
+                }
+                else
+                {
+                    var unresolvedSection = BuildUnresolvedComponentSectionNode(
+                        componentCount,
+                        sectionPath,
+                        sourceFile,
+                        compPtr.m_FileID,
+                        compPtr.m_PathID,
+                        state);
+                    roots.Add(unresolvedSection);
+                }
+
+                componentCount++;
+            }
+
+            return;
+        }
+
+        // Fallback when m_Components is absent (e.g., synthetic GameObjects with shortcut references populated).
+        var shortcutComponents = CollectGameObjectShortcutComponents(gameObject);
+        for (var i = 0; i < shortcutComponents.Count; i++)
+        {
+            state.CancellationToken.ThrowIfCancellationRequested();
+            if (!state.TryConsumeNodeBudget())
+            {
+                state.MarkNodeBudgetExceeded();
+                roots.Add(CreateTruncationNoticeNode("... (remaining components truncated due to node budget)"));
+                break;
+            }
+
+            var sectionPath = $"Components[{componentCount.ToString(CultureInfo.InvariantCulture)}]";
+            var sectionNode = BuildComponentSectionNode(
+                componentCount,
+                sectionPath,
+                shortcutComponents[i],
+                state,
+                monoBehaviourTypeTreeResolver,
+                ref usedMetadataFallback);
+            roots.Add(sectionNode);
+            componentCount++;
+        }
+    }
+
+    private static StructuredInspectorNode BuildComponentSectionNode(
+        int componentIndex,
+        string sectionPath,
+        AssetStudio.Object component,
+        BuildState state,
+        Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver,
+        ref bool usedMetadataFallback)
+    {
+        var typeName = AssetItem.GetCachedTypeString(component.type);
+        var sectionTitle = BuildComponentHeaderLabel(componentIndex, component, typeName, state);
+        var children = new List<StructuredInspectorNode>();
+
+        var previousFile = state.CurrentSourceFile;
+        state.CurrentSourceFile = component.assetsFile ?? previousFile;
+        try
+        {
+            var fields = TryReadObjectTypeTreeFields(component, monoBehaviourTypeTreeResolver);
+            if (fields != null && fields.Count > 0)
+            {
+                AppendOrderedDictionaryNodes(fields, parentPath: sectionPath, depth: 1, children, state);
+            }
+            else
+            {
+                usedMetadataFallback = true;
+                AppendFallbackObjectFields(component, parentPath: sectionPath, children, state);
+            }
+        }
+        finally
+        {
+            state.CurrentSourceFile = previousFile;
+        }
+
+        var summary = children.Count == 1
+            ? $"PathID {component.m_PathID.ToString(CultureInfo.InvariantCulture)} • 1 field"
+            : $"PathID {component.m_PathID.ToString(CultureInfo.InvariantCulture)} • {children.Count.ToString(CultureInfo.InvariantCulture)} fields";
+
+        return new StructuredInspectorNode
+        {
+            DisplayName = sectionTitle,
+            CanonicalFieldPath = sectionPath,
+            TypeName = typeName,
+            ValueText = summary,
+            IsComponentHeader = true,
+            Children = children
+        };
+    }
+
+    private static StructuredInspectorNode BuildUnresolvedComponentSectionNode(
+        int componentIndex,
+        string sectionPath,
+        SerializedFile? sourceFile,
+        int fileId,
+        long pathId,
+        BuildState state)
+    {
+        var resolved = ResolvePPtrTarget(
+            sourceFile,
+            fileId,
+            pathId,
+            ClassIDType.Component,
+            sectionPath,
+            state,
+            out var isUnresolved,
+            out var externalFileName);
+
+        var typeName = resolved != null && !string.IsNullOrWhiteSpace(resolved.TypeName)
+            ? resolved.TypeName
+            : "Component";
+        var targetName = resolved?.Name ?? string.Empty;
+        var targetLabel = resolved != null
+            ? FormatPPtrTargetLabel(resolved)
+            : FormatUnresolvedLabel(fileId, pathId, externalFileName);
+        var displayHeader = !isUnresolved && !string.IsNullOrWhiteSpace(targetName)
+            ? $"Components[{componentIndex.ToString(CultureInfo.InvariantCulture)}]: {typeName} ({targetName})"
+            : $"Components[{componentIndex.ToString(CultureInfo.InvariantCulture)}]: {typeName} (Unloaded)";
+
+        state.TotalPPtrCount++;
+        return new StructuredInspectorNode
+        {
+            DisplayName = displayHeader,
+            CanonicalFieldPath = sectionPath,
+            TypeName = typeName,
+            ValueText = isUnresolved
+                ? FormatUnresolvedLabel(fileId, pathId, externalFileName)
+                : $"{targetLabel} (Not materialized in memory)",
+            IsComponentHeader = true,
+            IsPPtr = true,
+            PPtrFileId = fileId,
+            PPtrPathId = pathId,
+            PPtrTargetName = targetName,
+            PPtrTargetLabel = targetLabel,
+            PPtrTargetFileName = resolved?.SerializedFileName ?? externalFileName,
+            PPtrTargetUniqueId = isUnresolved ? string.Empty : (resolved?.AssetUniqueId ?? string.Empty),
+            PPtrTargetType = resolved?.AssetType ?? ClassIDType.Component,
+            IsPPtrNull = false,
+            IsPPtrUnresolved = isUnresolved
+        };
+    }
+
+    private static string BuildComponentHeaderLabel(
+        int componentIndex,
+        AssetStudio.Object component,
+        string typeName,
+        BuildState state)
+    {
+        var prefix = $"Components[{componentIndex.ToString(CultureInfo.InvariantCulture)}]: ";
+        if (component is MonoBehaviour mb)
+        {
+            var scriptName = ResolveMonoScriptName(mb, component.assetsFile, state.PPtrResolver, state.ProjectIndex);
+            if (!string.IsNullOrWhiteSpace(scriptName))
+            {
+                return $"{prefix}MonoBehaviour ({scriptName})";
+            }
+
+            return $"{prefix}MonoBehaviour";
+        }
+
+        return $"{prefix}{typeName}";
+    }
+
+    private static List<AssetStudio.Object> CollectGameObjectShortcutComponents(GameObject go)
+    {
+        var list = new List<AssetStudio.Object>(7);
+        if (go.m_Transform != null) list.Add(go.m_Transform);
+        if (go.m_MeshFilter != null) list.Add(go.m_MeshFilter);
+        if (go.m_MeshRenderer != null) list.Add(go.m_MeshRenderer);
+        if (go.m_SkinnedMeshRenderer != null) list.Add(go.m_SkinnedMeshRenderer);
+        if (go.m_SpriteRenderer != null) list.Add(go.m_SpriteRenderer);
+        if (go.m_Animator != null) list.Add(go.m_Animator);
+        if (go.m_Animation != null) list.Add(go.m_Animation);
+        return list;
+    }
+
+    private static OrderedDictionary? TryReadObjectTypeTreeFields(
+        AssetStudio.Object target,
+        Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver)
+    {
+        try
+        {
+            if (target is MonoBehaviour mb)
+            {
+                var tree = mb.serializedType?.m_Type ?? monoBehaviourTypeTreeResolver?.Invoke(mb);
+                return tree != null ? mb.ToType(tree) : null;
+            }
+
+            if (target.serializedType?.m_Type != null)
+            {
+                return target.ToType();
+            }
+
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void AppendOrderedDictionaryNodes(
+        OrderedDictionary fields,
+        string parentPath,
+        int depth,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        var processed = 0;
+        foreach (DictionaryEntry entry in fields)
+        {
+            state.CancellationToken.ThrowIfCancellationRequested();
+            if (!state.TryConsumeNodeBudget())
+            {
+                state.MarkNodeBudgetExceeded();
+                var remaining = fields.Count - processed;
+                targetList.Add(CreateTruncationNoticeNode(
+                    $"... ({remaining.ToString(CultureInfo.InvariantCulture)} more fields truncated due to node budget)"));
+                break;
+            }
+
+            var key = entry.Key?.ToString() ?? string.Empty;
+            var childPath = CombineFieldPath(parentPath, key);
+            targetList.Add(BuildNodeFromValue(key, entry.Value, childPath, depth, state));
+            processed++;
+        }
+    }
+
+    private static StructuredInspectorNode BuildNodeFromValue(
+        string displayName,
+        object? value,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        state.CancellationToken.ThrowIfCancellationRequested();
+
+        if (value == null)
+        {
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "null",
+                ValueText = "null",
+                RawValue = null
+            };
+        }
+
+        if (value is IDictionary dict)
+        {
+            if (MonoBehaviourTreeBuilder.TryReadPPtr(dict, out var fileId, out var pathId))
+            {
+                return BuildPPtrNode(displayName, canonicalPath, fileId, pathId, ClassIDType.UnknownType, state);
+            }
+
+            if (!state.ActiveContainers.Add(dict))
+            {
+                state.MarkCycleDetected();
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Object",
+                    ValueText = "{circular reference}",
+                    IsTruncationNotice = true
+                };
+            }
+
+            try
+            {
+                if (depth >= state.Options.MaxDepth)
+                {
+                    state.MarkDepthCapped();
+                    return new StructuredInspectorNode
+                    {
+                        DisplayName = displayName,
+                        CanonicalFieldPath = canonicalPath,
+                        TypeName = "Object",
+                        ValueText = $"{{{dict.Count.ToString(CultureInfo.InvariantCulture)} fields - max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached}}",
+                        Children = new[]
+                        {
+                            CreateTruncationNoticeNode($"... (max depth {state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)} reached)")
+                        }
+                    };
+                }
+
+                var children = new List<StructuredInspectorNode>(Math.Min(dict.Count, 64));
+                var processed = 0;
+                foreach (DictionaryEntry entry in dict)
+                {
+                    state.CancellationToken.ThrowIfCancellationRequested();
+                    if (!state.TryConsumeNodeBudget())
+                    {
+                        state.MarkNodeBudgetExceeded();
+                        var remaining = dict.Count - processed;
+                        children.Add(CreateTruncationNoticeNode(
+                            $"... ({remaining.ToString(CultureInfo.InvariantCulture)} more fields truncated due to node budget)"));
+                        break;
+                    }
+
+                    var childKey = entry.Key?.ToString() ?? string.Empty;
+                    var childPath = CombineFieldPath(canonicalPath, childKey);
+                    children.Add(BuildNodeFromValue(childKey, entry.Value, childPath, depth + 1, state));
+                    processed++;
+                }
+
+                var summary = TryFormatCompactStructSummary(dict)
+                    ?? $"{{{dict.Count.ToString(CultureInfo.InvariantCulture)} {(dict.Count == 1 ? "field" : "fields")}}}";
+
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = InferStructTypeName(dict),
+                    ValueText = summary,
+                    Children = children
+                };
+            }
+            finally
+            {
+                state.ActiveContainers.Remove(dict);
+            }
+        }
+
+        if (value is KeyValuePair<object, object> kvp)
+        {
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.MarkDepthCapped();
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Pair",
+                    ValueText = "{pair - max depth reached}"
+                };
+            }
+
+            var children = new List<StructuredInspectorNode>(2);
+            if (state.TryConsumeNodeBudget())
+            {
+                children.Add(BuildNodeFromValue("Key", kvp.Key, CombineFieldPath(canonicalPath, "Key"), depth + 1, state));
+            }
+            else
+            {
+                state.MarkNodeBudgetExceeded();
+            }
+
+            if (state.TryConsumeNodeBudget())
+            {
+                children.Add(BuildNodeFromValue("Value", kvp.Value, CombineFieldPath(canonicalPath, "Value"), depth + 1, state));
+            }
+            else
+            {
+                state.MarkNodeBudgetExceeded();
+            }
+
+            var pairSummary = children.Count == 2
+                ? $"{children[0].ValueText} => {children[1].ValueText}"
+                : "{pair}";
+
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Pair",
+                ValueText = pairSummary,
+                Children = children
+            };
+        }
+
+        if (value is byte[] bytes)
+        {
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "byte[]",
+                ValueText = FormatByteArrayPreview(bytes),
+                RawValue = FormatByteArrayPreview(bytes)
+            };
+        }
+
+        if (value is string str)
+        {
+            var safeValue = str.Length > state.Options.MaxValueStringLength
+                ? str.Substring(0, state.Options.MaxValueStringLength) + $"... ({str.Length.ToString("N0", CultureInfo.InvariantCulture)} chars)"
+                : str;
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "string",
+                ValueText = $"\"{safeValue}\"",
+                RawValue = safeValue
+            };
+        }
+
+        if (value is IEnumerable enumerable)
+        {
+            if (!state.ActiveContainers.Add(enumerable))
+            {
+                state.MarkCycleDetected();
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Array",
+                    ValueText = "[circular reference]",
+                    IsArrayContainer = true,
+                    IsTruncationNotice = true
+                };
+            }
+
+            try
+            {
+                var knownCount = value is ICollection col ? col.Count : (int?)null;
+                if (depth >= state.Options.MaxDepth)
+                {
+                    state.MarkDepthCapped();
+                    var depthLabel = knownCount.HasValue
+                        ? $"[{knownCount.Value.ToString(CultureInfo.InvariantCulture)} items - max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached]"
+                        : $"[... max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached]";
+                    return new StructuredInspectorNode
+                    {
+                        DisplayName = displayName,
+                        CanonicalFieldPath = canonicalPath,
+                        TypeName = "Array",
+                        ValueText = depthLabel,
+                        IsArrayContainer = true,
+                        Children = new[]
+                        {
+                            CreateTruncationNoticeNode($"... (max depth {state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)} reached)")
+                        }
+                    };
+                }
+
+                var children = new List<StructuredInspectorNode>(knownCount.HasValue
+                    ? Math.Min(knownCount.Value, Math.Min(state.Options.MaxArrayElements, 256))
+                    : 16);
+                var index = 0;
+                var truncatedByCount = false;
+
+                foreach (var elem in enumerable)
+                {
+                    state.CancellationToken.ThrowIfCancellationRequested();
+
+                    if (index >= state.Options.MaxArrayElements)
+                    {
+                        truncatedByCount = true;
+                        state.MarkArrayCapped();
+                        var msg = knownCount.HasValue
+                            ? $"... ({(knownCount.Value - index).ToString(CultureInfo.InvariantCulture)} more items truncated)"
+                            : $"... (array truncated at {state.Options.MaxArrayElements.ToString(CultureInfo.InvariantCulture)} items)";
+                        children.Add(CreateTruncationNoticeNode(msg));
+                        break;
+                    }
+
+                    if (!state.TryConsumeNodeBudget())
+                    {
+                        truncatedByCount = true;
+                        state.MarkNodeBudgetExceeded();
+                        children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node budget)"));
+                        break;
+                    }
+
+                    var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                    var childPath = string.IsNullOrEmpty(canonicalPath) ? indexLabel : $"{canonicalPath}{indexLabel}";
+                    children.Add(BuildNodeFromValue(indexLabel, elem, childPath, depth + 1, state));
+                    index++;
+                }
+
+                var countDisplay = knownCount.HasValue
+                    ? knownCount.Value.ToString(CultureInfo.InvariantCulture)
+                    : (truncatedByCount ? $"{index.ToString(CultureInfo.InvariantCulture)}+" : index.ToString(CultureInfo.InvariantCulture));
+
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Array",
+                    ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                    IsArrayContainer = true,
+                    Children = children
+                };
+            }
+            finally
+            {
+                state.ActiveContainers.Remove(enumerable);
+            }
+        }
+
+        var (typeName, formattedValue) = FormatScalar(value);
+        return new StructuredInspectorNode
+        {
+            DisplayName = displayName,
+            CanonicalFieldPath = canonicalPath,
+            TypeName = typeName,
+            ValueText = formattedValue,
+            RawValue = value
+        };
+    }
+
+    private static StructuredInspectorNode BuildPPtrNode(
+        string displayName,
+        string canonicalPath,
+        int fileId,
+        long pathId,
+        ClassIDType fallbackType,
+        BuildState state)
+    {
+        state.TotalPPtrCount++;
+
+        if (pathId == 0)
+        {
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "PPtr",
+                ValueText = "None (null)",
+                IsPPtr = true,
+                PPtrFileId = fileId,
+                PPtrPathId = 0,
+                PPtrTargetName = string.Empty,
+                PPtrTargetLabel = "None (null)",
+                PPtrTargetFileName = string.Empty,
+                PPtrTargetUniqueId = string.Empty,
+                PPtrTargetType = fallbackType,
+                IsPPtrNull = true,
+                IsPPtrUnresolved = false
+            };
+        }
+
+        var resolved = ResolvePPtrTarget(
+            state.CurrentSourceFile,
+            fileId,
+            pathId,
+            fallbackType,
+            canonicalPath,
+            state,
+            out var isUnresolved,
+            out var externalFileName);
+
+        if (isUnresolved || resolved == null)
+        {
+            var unresolvedLabel = FormatUnresolvedLabel(fileId, pathId, externalFileName);
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "PPtr",
+                ValueText = unresolvedLabel,
+                IsPPtr = true,
+                PPtrFileId = fileId,
+                PPtrPathId = pathId,
+                PPtrTargetName = string.Empty,
+                PPtrTargetLabel = unresolvedLabel,
+                PPtrTargetFileName = externalFileName,
+                PPtrTargetUniqueId = string.Empty,
+                PPtrTargetType = fallbackType,
+                IsPPtrNull = false,
+                IsPPtrUnresolved = true
+            };
+        }
+
+        var targetLabel = FormatPPtrTargetLabel(resolved);
+        var fileName = !string.IsNullOrWhiteSpace(resolved.SerializedFileName)
+            ? resolved.SerializedFileName
+            : externalFileName;
+        var identityPart = !string.IsNullOrWhiteSpace(fileName)
+            ? $"{fileName}#{pathId.ToString(CultureInfo.InvariantCulture)}"
+            : resolved.AssetUniqueId;
+        var valueText = !string.IsNullOrWhiteSpace(identityPart)
+            ? $"{targetLabel} ({identityPart})"
+            : targetLabel;
+
+        return new StructuredInspectorNode
+        {
+            DisplayName = displayName,
+            CanonicalFieldPath = canonicalPath,
+            TypeName = "PPtr",
+            ValueText = valueText,
+            IsPPtr = true,
+            PPtrFileId = fileId,
+            PPtrPathId = pathId,
+            PPtrTargetName = resolved.Name,
+            PPtrTargetLabel = targetLabel,
+            PPtrTargetFileName = fileName,
+            PPtrTargetUniqueId = resolved.AssetUniqueId,
+            PPtrTargetType = resolved.AssetType,
+            IsPPtrNull = false,
+            IsPPtrUnresolved = false
+        };
+    }
+
+    private static AssetReferenceItem? ResolvePPtrTarget(
+        SerializedFile? sourceFile,
+        int fileId,
+        long pathId,
+        ClassIDType fallbackType,
+        string relation,
+        BuildState state,
+        out bool isUnresolved,
+        out string externalFileName)
+    {
+        isUnresolved = false;
+        externalFileName = ResolveExternalFileName(sourceFile, fileId);
+
+        if (state.PPtrResolver != null)
+        {
+            try
+            {
+                var custom = state.PPtrResolver(sourceFile, fileId, pathId, fallbackType, relation);
+                if (custom != null)
+                {
+                    var hasAnyIdentity = !string.IsNullOrWhiteSpace(custom.AssetUniqueId)
+                        || !string.IsNullOrWhiteSpace(custom.SerializedFileName)
+                        || custom.AssetType != ClassIDType.UnknownType;
+                    if (hasAnyIdentity)
+                    {
+                        return custom;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+            }
+        }
+
+        var loaded = TryGetLoadedObjectRaw(sourceFile, fileId, pathId);
+        if (loaded != null)
+        {
+            return BuildReferenceFromObject(loaded, relation);
+        }
+
+        var uniqueId = string.Empty;
+        var resolvedFileName = externalFileName;
+        if (sourceFile != null)
+        {
+            if (fileId == 0)
+            {
+                resolvedFileName = sourceFile.fileName ?? string.Empty;
+                uniqueId = AssetHandle.BuildUniqueID(sourceFile, pathId);
+            }
+            else if (fileId > 0 && sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count)
+            {
+                var ext = sourceFile.m_Externals[fileId - 1];
+                if (sourceFile.assetsManager != null
+                    && sourceFile.assetsManager.TryFindSerializedFile(ext?.fileName, ext?.pathName, out var extFile)
+                    && extFile != null)
+                {
+                    resolvedFileName = extFile.fileName ?? resolvedFileName;
+                    uniqueId = AssetHandle.BuildUniqueID(extFile, pathId);
+                }
+            }
+        }
+
+        if (state.ProjectIndex != null)
+        {
+            AssetHandle? handle = !string.IsNullOrWhiteSpace(uniqueId)
+                ? state.ProjectIndex.GetHandle(uniqueId)
+                : null;
+            if (handle == null && !string.IsNullOrWhiteSpace(resolvedFileName))
+            {
+                handle = state.ProjectIndex.GetHandlesForFile(resolvedFileName)
+                    .FirstOrDefault(h => h.PathID == pathId);
+            }
+
+            if (handle != null)
+            {
+                return new AssetReferenceItem
+                {
+                    AssetUniqueId = handle.UniqueID,
+                    Name = !string.IsNullOrWhiteSpace(handle.Name)
+                        ? handle.Name
+                        : $"{AssetItem.GetCachedTypeString(handle.Type)} ({handle.PathID.ToString(CultureInfo.InvariantCulture)})",
+                    AssetType = handle.Type,
+                    TypeName = AssetItem.GetCachedTypeString(handle.Type),
+                    Relation = relation,
+                    PathId = handle.PathID,
+                    SerializedFileName = handle.SerializedFileName ?? resolvedFileName,
+                    Direction = AssetReferenceDirection.References
+                };
+            }
+        }
+
+        if (fileId == 0 && sourceFile?.ObjectInfoDic != null && sourceFile.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
+        {
+            var resolvedType = (ClassIDType)objInfo.classID;
+            var typeLabel = AssetItem.GetCachedTypeString(resolvedType);
+            return new AssetReferenceItem
+            {
+                AssetUniqueId = uniqueId,
+                Name = $"{typeLabel} ({pathId.ToString(CultureInfo.InvariantCulture)})",
+                AssetType = resolvedType,
+                TypeName = typeLabel,
+                Relation = relation,
+                PathId = pathId,
+                SerializedFileName = resolvedFileName,
+                Direction = AssetReferenceDirection.References
+            };
+        }
+
+        isUnresolved = true;
+        return null;
+    }
+
+    private static void AppendFallbackGameObjectFields(
+        GameObject go,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        TryAddScalarFallback(targetList, string.Empty, "m_Name", go.m_Name ?? string.Empty, state);
+        TryAddScalarFallback(targetList, string.Empty, "m_IsActive", go.m_IsActive, state);
+        TryAddScalarFallback(targetList, string.Empty, "m_Layer", go.m_Layer, state);
+        TryAddScalarFallback(targetList, string.Empty, "m_Tag", go.m_Tag, state);
+    }
+
+    private static void AppendFallbackObjectFields(
+        AssetStudio.Object obj,
+        string parentPath,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        var initialCount = targetList.Count;
+
+        if (obj is Component comp && comp.m_GameObject != null)
+        {
+            TryAddPPtrFallback(targetList, parentPath, "m_GameObject", comp.m_GameObject.m_FileID, comp.m_GameObject.m_PathID, ClassIDType.GameObject, state);
+        }
+
+        if (obj is Behaviour behaviour)
+        {
+            TryAddScalarFallback(targetList, parentPath, "m_Enabled", behaviour.m_Enabled != 0, state);
+        }
+
+        switch (obj)
+        {
+            case RectTransform rect:
+                AppendTransformFallbackFields(rect, parentPath, targetList, state);
+                TryAddVector2Fallback(targetList, parentPath, "m_AnchorMin", rect.m_AnchorMin, state);
+                TryAddVector2Fallback(targetList, parentPath, "m_AnchorMax", rect.m_AnchorMax, state);
+                TryAddVector2Fallback(targetList, parentPath, "m_AnchoredPosition", rect.m_AnchoredPosition, state);
+                TryAddVector2Fallback(targetList, parentPath, "m_SizeDelta", rect.m_SizeDelta, state);
+                TryAddVector2Fallback(targetList, parentPath, "m_Pivot", rect.m_Pivot, state);
+                break;
+
+            case Transform transform:
+                AppendTransformFallbackFields(transform, parentPath, targetList, state);
+                break;
+
+            case MeshFilter meshFilter:
+                if (meshFilter.m_Mesh != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_Mesh", meshFilter.m_Mesh.m_FileID, meshFilter.m_Mesh.m_PathID, ClassIDType.Mesh, state);
+                }
+
+                break;
+
+            case SkinnedMeshRenderer smr:
+                AppendRendererFallbackFields(smr, parentPath, targetList, state);
+                if (smr.m_Mesh != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_Mesh", smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, ClassIDType.Mesh, state);
+                }
+
+                if (smr.m_RootBone != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_RootBone", smr.m_RootBone.m_FileID, smr.m_RootBone.m_PathID, ClassIDType.Transform, state);
+                }
+
+                if (smr.m_Bones != null)
+                {
+                    TryAddPPtrArrayFallback(targetList, parentPath, "m_Bones", smr.m_Bones, ClassIDType.Transform, state);
+                }
+
+                break;
+
+            case Renderer renderer:
+                AppendRendererFallbackFields(renderer, parentPath, targetList, state);
+                break;
+
+            case Animator animator:
+                if (animator.m_Avatar != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_Avatar", animator.m_Avatar.m_FileID, animator.m_Avatar.m_PathID, ClassIDType.Avatar, state);
+                }
+
+                if (animator.m_Controller != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_Controller", animator.m_Controller.m_FileID, animator.m_Controller.m_PathID, ClassIDType.RuntimeAnimatorController, state);
+                }
+
+                TryAddScalarFallback(targetList, parentPath, "m_HasTransformHierarchy", animator.m_HasTransformHierarchy, state);
+                break;
+
+            case Camera camera:
+                TryAddScalarFallback(targetList, parentPath, "m_FieldOfView", camera.m_FieldOfView, state);
+                TryAddScalarFallback(targetList, parentPath, "m_NearClipPlane", camera.m_NearClipPlane, state);
+                TryAddScalarFallback(targetList, parentPath, "m_FarClipPlane", camera.m_FarClipPlane, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Orthographic", camera.m_Orthographic, state);
+                TryAddScalarFallback(targetList, parentPath, "m_OrthographicSize", camera.m_OrthographicSize, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Depth", camera.m_Depth, state);
+                break;
+
+            case Light light:
+                TryAddScalarFallback(targetList, parentPath, "m_Type", light.m_Type, state);
+                TryAddColorFallback(targetList, parentPath, "m_Color", light.m_Color, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Intensity", light.m_Intensity, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Range", light.m_Range, state);
+                TryAddScalarFallback(targetList, parentPath, "m_SpotAngle", light.m_SpotAngle, state);
+                break;
+
+            case MonoBehaviour monoBehaviour:
+                if (monoBehaviour.m_Script != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_Script", monoBehaviour.m_Script.m_FileID, monoBehaviour.m_Script.m_PathID, ClassIDType.MonoScript, state);
+                }
+
+                TryAddScalarFallback(targetList, parentPath, "m_Name", monoBehaviour.m_Name ?? string.Empty, state);
+                break;
+
+            case MonoScript monoScript:
+                TryAddScalarFallback(targetList, parentPath, "m_Name", monoScript.m_Name ?? string.Empty, state);
+                TryAddScalarFallback(targetList, parentPath, "m_ClassName", monoScript.m_ClassName ?? string.Empty, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Namespace", monoScript.m_Namespace ?? string.Empty, state);
+                TryAddScalarFallback(targetList, parentPath, "m_AssemblyName", monoScript.m_AssemblyName ?? string.Empty, state);
+                break;
+
+            case Material material:
+                TryAddScalarFallback(targetList, parentPath, "m_Name", material.m_Name ?? string.Empty, state);
+                if (material.m_Shader != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_Shader", material.m_Shader.m_FileID, material.m_Shader.m_PathID, ClassIDType.Shader, state);
+                }
+
+                if (material.m_Parent != null)
+                {
+                    TryAddPPtrFallback(targetList, parentPath, "m_Parent", material.m_Parent.m_FileID, material.m_Parent.m_PathID, ClassIDType.Material, state);
+                }
+
+                TryAddScalarFallback(targetList, parentPath, "m_CustomRenderQueue", material.m_CustomRenderQueue, state);
+                TryAddScalarFallback(targetList, parentPath, "m_EnableInstancingVariants", material.m_EnableInstancingVariants, state);
+                TryAddScalarFallback(targetList, parentPath, "m_DoubleSidedGI", material.m_DoubleSidedGI, state);
+                break;
+
+            case Texture2D tex:
+                TryAddScalarFallback(targetList, parentPath, "m_Name", tex.m_Name ?? string.Empty, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Width", tex.m_Width, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Height", tex.m_Height, state);
+                TryAddScalarFallback(targetList, parentPath, "m_TextureFormat", tex.m_TextureFormat, state);
+                TryAddScalarFallback(targetList, parentPath, "m_MipCount", tex.m_MipCount, state);
+                TryAddScalarFallback(targetList, parentPath, "m_IsReadable", tex.m_IsReadable, state);
+                break;
+
+            case AudioClip clip:
+                TryAddScalarFallback(targetList, parentPath, "m_Name", clip.m_Name ?? string.Empty, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Channels", clip.m_Channels, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Frequency", clip.m_Frequency, state);
+                TryAddScalarFallback(targetList, parentPath, "m_BitsPerSample", clip.m_BitsPerSample, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Length", clip.m_Length, state);
+                TryAddScalarFallback(targetList, parentPath, "m_Type", clip.m_Type, state);
+                break;
+
+            case TextAsset textAsset:
+                TryAddScalarFallback(targetList, parentPath, "m_Name", textAsset.m_Name ?? string.Empty, state);
+                if (textAsset.m_Script != null)
+                {
+                    if (state.TryConsumeNodeBudget())
+                    {
+                        var path = CombineFieldPath(parentPath, "m_Script");
+                        targetList.Add(BuildNodeFromValue("m_Script", textAsset.m_Script, path, depth: 1, state));
+                    }
+                    else
+                    {
+                        state.MarkNodeBudgetExceeded();
+                    }
+                }
+
+                break;
+
+            case NamedObject namedObject:
+                TryAddScalarFallback(targetList, parentPath, "m_Name", namedObject.m_Name ?? string.Empty, state);
+                break;
+        }
+
+        // If no typed subclass fields were emitted, expose truthful base AssetStudio.Object header metadata only.
+        if (targetList.Count == initialCount)
+        {
+            TryAddScalarFallback(targetList, parentPath, "m_PathID", obj.m_PathID, state);
+            TryAddScalarFallback(targetList, parentPath, "type", AssetItem.GetCachedTypeString(obj.type), state);
+            TryAddScalarFallback(targetList, parentPath, "byteSize", obj.byteSize, state);
+            TryAddScalarFallback(targetList, parentPath, "platform", obj.platform, state);
+        }
+    }
+
+    private static void AppendTransformFallbackFields(
+        Transform transform,
+        string parentPath,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        TryAddQuaternionFallback(targetList, parentPath, "m_LocalRotation", transform.m_LocalRotation, state);
+        TryAddVector3Fallback(targetList, parentPath, "m_LocalPosition", transform.m_LocalPosition, state);
+        TryAddVector3Fallback(targetList, parentPath, "m_LocalScale", transform.m_LocalScale, state);
+        if (transform.m_Father != null)
+        {
+            TryAddPPtrFallback(targetList, parentPath, "m_Father", transform.m_Father.m_FileID, transform.m_Father.m_PathID, ClassIDType.Transform, state);
+        }
+
+        if (transform.m_Children != null)
+        {
+            TryAddPPtrArrayFallback(targetList, parentPath, "m_Children", transform.m_Children, ClassIDType.Transform, state);
+        }
+    }
+
+    private static void AppendRendererFallbackFields(
+        Renderer renderer,
+        string parentPath,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        TryAddScalarFallback(targetList, parentPath, "m_Enabled", renderer.m_Enabled, state);
+        TryAddScalarFallback(targetList, parentPath, "m_CastShadows", renderer.m_CastShadows, state);
+        TryAddScalarFallback(targetList, parentPath, "m_ReceiveShadows", renderer.m_ReceiveShadows, state);
+        if (renderer.m_Materials != null)
+        {
+            TryAddPPtrArrayFallback(targetList, parentPath, "m_Materials", renderer.m_Materials, ClassIDType.Material, state);
+        }
+
+        if (renderer.m_ProbeAnchor != null)
+        {
+            TryAddPPtrFallback(targetList, parentPath, "m_ProbeAnchor", renderer.m_ProbeAnchor.m_FileID, renderer.m_ProbeAnchor.m_PathID, ClassIDType.Transform, state);
+        }
+    }
+
+    private static void TryAddScalarFallback(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        object value,
+        BuildState state)
+    {
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        if (value is string str)
+        {
+            targetList.Add(new StructuredInspectorNode
+            {
+                DisplayName = name,
+                CanonicalFieldPath = path,
+                TypeName = "string",
+                ValueText = $"\"{str}\"",
+                RawValue = str
+            });
+            return;
+        }
+
+        var (typeName, formatted) = FormatScalar(value);
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = name,
+            CanonicalFieldPath = path,
+            TypeName = typeName,
+            ValueText = formatted,
+            RawValue = value
+        });
+    }
+
+    private static void TryAddPPtrFallback(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        int fileId,
+        long pathId,
+        ClassIDType expectedType,
+        BuildState state)
+    {
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        targetList.Add(BuildPPtrNode(name, path, fileId, pathId, expectedType, state));
+    }
+
+    private static void TryAddPPtrArrayFallback<T>(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        PPtr<T>[]? items,
+        ClassIDType expectedType,
+        BuildState state) where T : AssetStudio.Object
+    {
+        if (items == null)
+        {
+            return;
+        }
+
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        var children = new List<StructuredInspectorNode>(Math.Min(items.Length, state.Options.MaxArrayElements));
+        for (var i = 0; i < items.Length; i++)
+        {
+            if (i >= state.Options.MaxArrayElements)
+            {
+                state.MarkArrayCapped();
+                children.Add(CreateTruncationNoticeNode($"... ({(items.Length - i).ToString(CultureInfo.InvariantCulture)} more items truncated)"));
+                break;
+            }
+
+            if (!state.TryConsumeNodeBudget())
+            {
+                state.MarkNodeBudgetExceeded();
+                children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node budget)"));
+                break;
+            }
+
+            var item = items[i];
+            var idxLabel = $"[{i.ToString(CultureInfo.InvariantCulture)}]";
+            var itemPath = $"{path}{idxLabel}";
+            children.Add(BuildPPtrNode(idxLabel, itemPath, item?.m_FileID ?? 0, item?.m_PathID ?? 0, expectedType, state));
+        }
+
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = name,
+            CanonicalFieldPath = path,
+            TypeName = "Array",
+            ValueText = $"[{items.Length.ToString(CultureInfo.InvariantCulture)} {(items.Length == 1 ? "item" : "items")}]",
+            IsArrayContainer = true,
+            Children = children
+        });
+    }
+
+    private static void TryAddVector2Fallback(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        Vector2 v,
+        BuildState state)
+    {
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        var children = new List<StructuredInspectorNode>(2);
+        TryAddScalarFallback(children, path, "x", v.X, state);
+        TryAddScalarFallback(children, path, "y", v.Y, state);
+
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = name,
+            CanonicalFieldPath = path,
+            TypeName = "Vector2",
+            ValueText = $"({FormatCompactNumber(v.X)}, {FormatCompactNumber(v.Y)})",
+            Children = children
+        });
+    }
+
+    private static void TryAddVector3Fallback(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        Vector3 v,
+        BuildState state)
+    {
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        var children = new List<StructuredInspectorNode>(3);
+        TryAddScalarFallback(children, path, "x", v.X, state);
+        TryAddScalarFallback(children, path, "y", v.Y, state);
+        TryAddScalarFallback(children, path, "z", v.Z, state);
+
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = name,
+            CanonicalFieldPath = path,
+            TypeName = "Vector3",
+            ValueText = $"({FormatCompactNumber(v.X)}, {FormatCompactNumber(v.Y)}, {FormatCompactNumber(v.Z)})",
+            Children = children
+        });
+    }
+
+    private static void TryAddQuaternionFallback(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        Quaternion q,
+        BuildState state)
+    {
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        var children = new List<StructuredInspectorNode>(4);
+        TryAddScalarFallback(children, path, "x", q.X, state);
+        TryAddScalarFallback(children, path, "y", q.Y, state);
+        TryAddScalarFallback(children, path, "z", q.Z, state);
+        TryAddScalarFallback(children, path, "w", q.W, state);
+
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = name,
+            CanonicalFieldPath = path,
+            TypeName = "Quaternion",
+            ValueText = $"({FormatCompactNumber(q.X)}, {FormatCompactNumber(q.Y)}, {FormatCompactNumber(q.Z)}, {FormatCompactNumber(q.W)})",
+            Children = children
+        });
+    }
+
+    private static void TryAddColorFallback(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        Color c,
+        BuildState state)
+    {
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        var children = new List<StructuredInspectorNode>(4);
+        TryAddScalarFallback(children, path, "r", c.R, state);
+        TryAddScalarFallback(children, path, "g", c.G, state);
+        TryAddScalarFallback(children, path, "b", c.B, state);
+        TryAddScalarFallback(children, path, "a", c.A, state);
+
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = name,
+            CanonicalFieldPath = path,
+            TypeName = "Color",
+            ValueText = $"RGBA({FormatCompactNumber(c.R)}, {FormatCompactNumber(c.G)}, {FormatCompactNumber(c.B)}, {FormatCompactNumber(c.A)})",
+            Children = children
+        });
+    }
+
+    private static StructuredInspectorNode? FilterNodeRecursive(
+        StructuredInspectorNode node,
+        string[] tokens,
+        bool onlyPPtrs,
+        ref int matchCount,
+        ref int visibleCount,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var matchesDirect = MatchesNode(node, tokens, onlyPPtrs);
+        if (!node.HasChildren)
+        {
+            if (!matchesDirect)
+            {
+                return null;
+            }
+
+            matchCount++;
+            visibleCount++;
+            return node;
+        }
+
+        List<StructuredInspectorNode>? matchedChildren = null;
+        for (var i = 0; i < node.Children.Count; i++)
+        {
+            var childFiltered = FilterNodeRecursive(
+                node.Children[i],
+                tokens,
+                onlyPPtrs,
+                ref matchCount,
+                ref visibleCount,
+                cancellationToken);
+            if (childFiltered != null)
+            {
+                matchedChildren ??= new List<StructuredInspectorNode>();
+                matchedChildren.Add(childFiltered);
+            }
+        }
+
+        if (matchedChildren != null && matchedChildren.Count > 0)
+        {
+            if (matchesDirect)
+            {
+                matchCount++;
+            }
+
+            visibleCount++;
+            return node.CloneWithChildren(matchedChildren);
+        }
+
+        if (matchesDirect)
+        {
+            matchCount++;
+            if (onlyPPtrs)
+            {
+                visibleCount++;
+                return node.CloneWithChildren(Array.Empty<StructuredInspectorNode>());
+            }
+
+            visibleCount += CountNodes(node);
+            return node;
+        }
+
+        return null;
+    }
+
+    private static bool MatchesNode(StructuredInspectorNode node, string[] tokens, bool onlyPPtrs)
+    {
+        if (node.IsTruncationNotice)
+        {
+            return false;
+        }
+
+        if (onlyPPtrs && !node.IsPPtr)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            if (!MatchesSingleToken(node, tokens[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool MatchesSingleToken(StructuredInspectorNode node, string token)
+    {
+        if ((!string.IsNullOrEmpty(node.DisplayName) && node.DisplayName.Contains(token, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(node.CanonicalFieldPath) && node.CanonicalFieldPath.Contains(token, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(node.TypeName) && node.TypeName.Contains(token, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(node.ValueText) && node.ValueText.Contains(token, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(node.PPtrTargetLabel) && node.PPtrTargetLabel.Contains(token, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(node.PPtrTargetName) && node.PPtrTargetName.Contains(token, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(node.PPtrTargetFileName) && node.PPtrTargetFileName.Contains(token, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(node.PPtrTargetUniqueId) && node.PPtrTargetUniqueId.Contains(token, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (node.IsPPtr && node.PPtrPathId != 0
+            && node.PPtrPathId.ToString(CultureInfo.InvariantCulture).Contains(token, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string[] SplitSearchTokens(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return Array.Empty<string>();
+        }
+
+        return query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    private static int CountNodes(IReadOnlyList<StructuredInspectorNode> roots)
+    {
+        var total = 0;
+        for (var i = 0; i < roots.Count; i++)
+        {
+            total += CountNodes(roots[i]);
+        }
+
+        return total;
+    }
+
+    private static int CountNodes(StructuredInspectorNode node)
+    {
+        var count = 0;
+        var stack = new Stack<StructuredInspectorNode>();
+        stack.Push(node);
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            if (!current.IsTruncationNotice)
+            {
+                count++;
+            }
+
+            for (var i = current.Children.Count - 1; i >= 0; i--)
+            {
+                stack.Push(current.Children[i]);
+            }
+        }
+
+        return count;
+    }
+
+    private static AssetStudio.Object? TryResolveComponentObject(
+        SerializedFile? sourceFile,
+        int fileId,
+        long pathId,
+        Func<SerializedFile?, int, long, AssetStudio.Object?>? componentObjectResolver)
+    {
+        var loaded = TryGetLoadedObjectRaw(sourceFile, fileId, pathId);
+        if (loaded != null)
+        {
+            return loaded;
+        }
+
+        if (componentObjectResolver != null)
+        {
+            try
+            {
+                return componentObjectResolver(sourceFile, fileId, pathId);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private static AssetStudio.Object? TryGetLoadedObjectRaw(SerializedFile? sourceFile, int fileId, long pathId)
+    {
+        if (sourceFile == null || pathId == 0)
+        {
+            return null;
+        }
+
+        if (fileId == 0)
+        {
+            return sourceFile.TryGetObject(pathId, out var localObj) ? localObj : null;
+        }
+
+        if (fileId > 0 && sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count)
+        {
+            var ext = sourceFile.m_Externals[fileId - 1];
+            if (sourceFile.assetsManager != null
+                && sourceFile.assetsManager.TryFindSerializedFile(ext?.fileName, ext?.pathName, out var extFile)
+                && extFile != null
+                && extFile.TryGetObject(pathId, out var extObj))
+            {
+                return extObj;
+            }
+        }
+
+        return null;
+    }
+
+    private static AssetReferenceItem BuildReferenceFromObject(AssetStudio.Object obj, string relation)
+    {
+        var uniqueId = obj.assetsFile != null
+            ? AssetHandle.BuildUniqueID(obj.assetsFile, obj.m_PathID)
+            : string.Empty;
+        var name = obj switch
+        {
+            NamedObject named when !string.IsNullOrWhiteSpace(named.m_Name) => named.m_Name,
+            GameObject go when !string.IsNullOrWhiteSpace(go.m_Name) => go.m_Name,
+            MonoBehaviour mb when !string.IsNullOrWhiteSpace(mb.m_Name) => mb.m_Name,
+            _ => $"{AssetItem.GetCachedTypeString(obj.type)} ({obj.m_PathID.ToString(CultureInfo.InvariantCulture)})"
+        };
+
+        return new AssetReferenceItem
+        {
+            AssetUniqueId = uniqueId,
+            Name = name,
+            AssetType = obj.type,
+            TypeName = AssetItem.GetCachedTypeString(obj.type),
+            Relation = relation,
+            PathId = obj.m_PathID,
+            SerializedFileName = obj.assetsFile?.fileName ?? string.Empty,
+            Direction = AssetReferenceDirection.References
+        };
+    }
+
+    private static string ResolveObjectDisplayName(
+        AssetStudio.Object target,
+        string? displayNameOverride,
+        SerializedFile? sourceFile,
+        Func<SerializedFile?, int, long, ClassIDType, string, AssetReferenceItem?>? pptrResolver,
+        ProjectIndex? projectIndex)
+    {
+        if (!string.IsNullOrWhiteSpace(displayNameOverride))
+        {
+            return displayNameOverride;
+        }
+
+        if (target is GameObject go && !string.IsNullOrWhiteSpace(go.m_Name))
+        {
+            return go.m_Name;
+        }
+
+        if (target is NamedObject named && !string.IsNullOrWhiteSpace(named.m_Name))
+        {
+            return named.m_Name;
+        }
+
+        if (target is MonoBehaviour mb)
+        {
+            var scriptName = ResolveMonoScriptName(mb, sourceFile, pptrResolver, projectIndex);
+            if (!string.IsNullOrWhiteSpace(mb.m_Name) && !string.IsNullOrWhiteSpace(scriptName)
+                && !string.Equals(mb.m_Name, scriptName, StringComparison.OrdinalIgnoreCase))
+            {
+                return $"{mb.m_Name} ({scriptName})";
+            }
+
+            if (!string.IsNullOrWhiteSpace(mb.m_Name))
+            {
+                return mb.m_Name;
+            }
+
+            if (!string.IsNullOrWhiteSpace(scriptName))
+            {
+                return scriptName;
+            }
+        }
+
+        return $"{AssetItem.GetCachedTypeString(target.type)} ({target.m_PathID.ToString(CultureInfo.InvariantCulture)})";
+    }
+
+    private static string ResolveMonoScriptName(
+        MonoBehaviour mb,
+        SerializedFile? sourceFile,
+        Func<SerializedFile?, int, long, ClassIDType, string, AssetReferenceItem?>? pptrResolver,
+        ProjectIndex? projectIndex)
+    {
+        if (mb.m_Script == null || mb.m_Script.IsNull)
+        {
+            return string.Empty;
+        }
+
+        if (TryGetLoadedObjectRaw(sourceFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID) is MonoScript script)
+        {
+            if (!string.IsNullOrWhiteSpace(script.m_ClassName))
+            {
+                return !string.IsNullOrWhiteSpace(script.m_Namespace)
+                    ? $"{script.m_Namespace}.{script.m_ClassName}"
+                    : script.m_ClassName;
+            }
+
+            if (!string.IsNullOrWhiteSpace(script.m_Name))
+            {
+                return script.m_Name;
+            }
+        }
+
+        if (pptrResolver != null)
+        {
+            try
+            {
+                var resolved = pptrResolver(sourceFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID, ClassIDType.MonoScript, "m_Script");
+                if (resolved != null && !string.IsNullOrWhiteSpace(resolved.Name))
+                {
+                    return resolved.Name;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        if (projectIndex != null && sourceFile != null)
+        {
+            var uid = mb.m_Script.m_FileID == 0
+                ? AssetHandle.BuildUniqueID(sourceFile, mb.m_Script.m_PathID)
+                : string.Empty;
+            var handle = !string.IsNullOrWhiteSpace(uid) ? projectIndex.GetHandle(uid) : null;
+            if (handle != null && !string.IsNullOrWhiteSpace(handle.Name))
+            {
+                return handle.Name;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static string ResolveUnityVersion(AssetStudio.Object target, SerializedFile? sourceFile)
+    {
+        if (sourceFile != null && !string.IsNullOrWhiteSpace(sourceFile.unityVersion) && !sourceFile.IsVersionStripped)
+        {
+            return sourceFile.unityVersion;
+        }
+
+        if (target.version != null && target.version.Length > 0 && target.version.Any(v => v != 0))
+        {
+            return string.Join(".", target.version.Select(v => v.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        return sourceFile?.unityVersion ?? string.Empty;
+    }
+
+    private static string ResolveExternalFileName(SerializedFile? sourceFile, int fileId)
+    {
+        if (sourceFile == null)
+        {
+            return string.Empty;
+        }
+
+        if (fileId == 0)
+        {
+            return sourceFile.fileName ?? string.Empty;
+        }
+
+        if (fileId > 0 && sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count)
+        {
+            var ext = sourceFile.m_Externals[fileId - 1];
+            var candidate = !string.IsNullOrWhiteSpace(ext?.fileName) ? ext!.fileName : (ext?.pathName ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return string.Empty;
+            }
+
+            var normalized = candidate.Replace('\\', '/').TrimEnd('/');
+            var slash = normalized.LastIndexOf('/');
+            return slash >= 0 ? normalized.Substring(slash + 1) : normalized;
+        }
+
+        return string.Empty;
+    }
+
+    private static string BuildAssetIdentity(string serializedFileName, long pathId)
+    {
+        if (!string.IsNullOrWhiteSpace(serializedFileName))
+        {
+            return $"{serializedFileName}#{pathId.ToString(CultureInfo.InvariantCulture)}";
+        }
+
+        return pathId != 0 ? $"PathID:{pathId.ToString(CultureInfo.InvariantCulture)}" : string.Empty;
+    }
+
+    private static string CombineFieldPath(string parentPath, string childSegment)
+    {
+        if (string.IsNullOrEmpty(parentPath))
+        {
+            return childSegment;
+        }
+
+        if (string.IsNullOrEmpty(childSegment))
+        {
+            return parentPath;
+        }
+
+        if (childSegment[0] == '[')
+        {
+            return parentPath + childSegment;
+        }
+
+        return $"{parentPath}.{childSegment}";
+    }
+
+    private static string FormatPPtrTargetLabel(AssetReferenceItem item)
+    {
+        var typeLabel = !string.IsNullOrWhiteSpace(item.TypeName)
+            ? item.TypeName
+            : AssetItem.GetCachedTypeString(item.AssetType);
+        var nameLabel = !string.IsNullOrWhiteSpace(item.Name)
+            ? item.Name
+            : $"PathID {item.PathIdText}";
+        return $"[{typeLabel}] {nameLabel}";
+    }
+
+    private static string FormatUnresolvedLabel(int fileId, long pathId, string externalFileName)
+    {
+        if (!string.IsNullOrWhiteSpace(externalFileName))
+        {
+            return $"Unresolved ({externalFileName}#{pathId.ToString(CultureInfo.InvariantCulture)})";
+        }
+
+        return $"Unresolved (FileID={fileId.ToString(CultureInfo.InvariantCulture)}, PathID={pathId.ToString(CultureInfo.InvariantCulture)})";
+    }
+
+    private static StructuredInspectorNode CreateTruncationNoticeNode(string message)
+    {
+        return new StructuredInspectorNode
+        {
+            DisplayName = "...",
+            CanonicalFieldPath = string.Empty,
+            TypeName = "truncated",
+            ValueText = message,
+            IsTruncationNotice = true
+        };
+    }
+
+    private static string BuildTruncationNotice(BuildState state)
+    {
+        if (!state.WasTruncated)
+        {
+            return string.Empty;
+        }
+
+        var reasons = new List<string>(3);
+        if (state.HitNodeBudget)
+        {
+            reasons.Add($"node budget ({state.Options.MaxTotalNodes.ToString("N0", CultureInfo.InvariantCulture)})");
+        }
+
+        if (state.HitDepthCap)
+        {
+            reasons.Add($"depth limit ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)})");
+        }
+
+        if (state.HitArrayCap)
+        {
+            reasons.Add($"array cap ({state.Options.MaxArrayElements.ToString("N0", CultureInfo.InvariantCulture)})");
+        }
+
+        if (state.HitCycle)
+        {
+            reasons.Add("circular reference safeguard");
+        }
+
+        return reasons.Count > 0
+            ? $"Inspection output truncated due to {string.Join(", ", reasons)}."
+            : "Inspection output truncated due to safety limits.";
+    }
+
+    private static StructuredInspectorBuildOptions NormalizeOptions(StructuredInspectorBuildOptions? options)
+    {
+        var source = options ?? StructuredInspectorBuildOptions.Default;
+        return new StructuredInspectorBuildOptions
+        {
+            MaxDepth = Math.Clamp(source.MaxDepth, 1, 128),
+            MaxTotalNodes = Math.Clamp(source.MaxTotalNodes, 1, 500_000),
+            MaxArrayElements = Math.Clamp(source.MaxArrayElements, 1, 100_000),
+            MaxValueStringLength = Math.Clamp(source.MaxValueStringLength, 64, 1_048_576)
+        };
+    }
+
+    private static string InferStructTypeName(IDictionary dict)
+    {
+        if (dict.Count == 2 && dict.Contains("x") && dict.Contains("y")
+            && IsNumericValue(dict["x"]) && IsNumericValue(dict["y"]))
+        {
+            return "Vector2";
+        }
+
+        if (dict.Count == 3 && dict.Contains("x") && dict.Contains("y") && dict.Contains("z")
+            && IsNumericValue(dict["x"]) && IsNumericValue(dict["y"]) && IsNumericValue(dict["z"]))
+        {
+            return "Vector3";
+        }
+
+        if (dict.Count == 4 && dict.Contains("x") && dict.Contains("y") && dict.Contains("z") && dict.Contains("w")
+            && IsNumericValue(dict["x"]) && IsNumericValue(dict["y"]) && IsNumericValue(dict["z"]) && IsNumericValue(dict["w"]))
+        {
+            return "Vector4";
+        }
+
+        if (dict.Count == 4 && dict.Contains("r") && dict.Contains("g") && dict.Contains("b") && dict.Contains("a")
+            && IsNumericValue(dict["r"]) && IsNumericValue(dict["g"]) && IsNumericValue(dict["b"]) && IsNumericValue(dict["a"]))
+        {
+            return "Color";
+        }
+
+        return "Object";
+    }
+
+    private static string? TryFormatCompactStructSummary(IDictionary dict)
+    {
+        if (dict.Count is < 2 or > 4)
+        {
+            return null;
+        }
+
+        if (dict.Count == 2 && dict.Contains("x") && dict.Contains("y")
+            && IsNumericValue(dict["x"]) && IsNumericValue(dict["y"]))
+        {
+            return $"({FormatCompactNumber(dict["x"])}, {FormatCompactNumber(dict["y"])})";
+        }
+
+        if (dict.Count == 3 && dict.Contains("x") && dict.Contains("y") && dict.Contains("z")
+            && IsNumericValue(dict["x"]) && IsNumericValue(dict["y"]) && IsNumericValue(dict["z"]))
+        {
+            return $"({FormatCompactNumber(dict["x"])}, {FormatCompactNumber(dict["y"])}, {FormatCompactNumber(dict["z"])})";
+        }
+
+        if (dict.Count == 4 && dict.Contains("x") && dict.Contains("y") && dict.Contains("z") && dict.Contains("w")
+            && IsNumericValue(dict["x"]) && IsNumericValue(dict["y"]) && IsNumericValue(dict["z"]) && IsNumericValue(dict["w"]))
+        {
+            return $"({FormatCompactNumber(dict["x"])}, {FormatCompactNumber(dict["y"])}, {FormatCompactNumber(dict["z"])}, {FormatCompactNumber(dict["w"])})";
+        }
+
+        if (dict.Count == 4 && dict.Contains("r") && dict.Contains("g") && dict.Contains("b") && dict.Contains("a")
+            && IsNumericValue(dict["r"]) && IsNumericValue(dict["g"]) && IsNumericValue(dict["b"]) && IsNumericValue(dict["a"]))
+        {
+            return $"RGBA({FormatCompactNumber(dict["r"])}, {FormatCompactNumber(dict["g"])}, {FormatCompactNumber(dict["b"])}, {FormatCompactNumber(dict["a"])})";
+        }
+
+        return null;
+    }
+
+    private static bool IsNumericValue(object? value)
+    {
+        return value is byte or sbyte or short or ushort or int or uint or long or ulong or float or double or decimal;
+    }
+
+    private static string FormatCompactNumber(object? value)
+    {
+        return value switch
+        {
+            float f => f.ToString("0.###", CultureInfo.InvariantCulture),
+            double d => d.ToString("0.###", CultureInfo.InvariantCulture),
+            IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+            _ => value?.ToString() ?? string.Empty
+        };
+    }
+
+    private static string FormatByteArrayPreview(byte[] bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            return "byte[0]";
+        }
+
+        var previewCount = Math.Min(bytes.Length, MaxByteArrayPreviewBytes);
+        var sb = new StringBuilder(32 + previewCount * 3);
+        sb.Append("byte[");
+        sb.Append(bytes.Length.ToString("N0", CultureInfo.InvariantCulture));
+        sb.Append("] ");
+        for (var i = 0; i < previewCount; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(' ');
+            }
+
+            sb.Append(bytes[i].ToString("X2", CultureInfo.InvariantCulture));
+        }
+
+        if (bytes.Length > previewCount)
+        {
+            sb.Append(" ...");
+        }
+
+        return sb.ToString();
+    }
+
+    private static (string TypeName, string ValueText) FormatScalar(object value)
+    {
+        return value switch
+        {
+            bool b => ("bool", b ? "true" : "false"),
+            byte u8 => ("byte", u8.ToString(CultureInfo.InvariantCulture)),
+            sbyte s8 => ("sbyte", s8.ToString(CultureInfo.InvariantCulture)),
+            short s16 => ("short", s16.ToString(CultureInfo.InvariantCulture)),
+            ushort u16 => ("ushort", u16.ToString(CultureInfo.InvariantCulture)),
+            int s32 => ("int", s32.ToString(CultureInfo.InvariantCulture)),
+            uint u32 => ("uint", u32.ToString(CultureInfo.InvariantCulture)),
+            long s64 => ("long", s64.ToString(CultureInfo.InvariantCulture)),
+            ulong u64 => ("ulong", u64.ToString(CultureInfo.InvariantCulture)),
+            float f => ("float", f.ToString("G7", CultureInfo.InvariantCulture)),
+            double d => ("double", d.ToString("G15", CultureInfo.InvariantCulture)),
+            decimal dec => ("decimal", dec.ToString(CultureInfo.InvariantCulture)),
+            char c => ("char", $"'{c}'"),
+            Enum e => (e.GetType().Name, e.ToString()),
+            IFormattable formattable => (value.GetType().Name, formattable.ToString(null, CultureInfo.InvariantCulture)),
+            _ => (value.GetType().Name, value.ToString() ?? string.Empty)
+        };
+    }
+
+    private sealed class BuildState
+    {
+        public BuildState(
+            StructuredInspectorBuildOptions options,
+            SerializedFile? sourceFile,
+            Func<SerializedFile?, int, long, ClassIDType, string, AssetReferenceItem?>? pptrResolver,
+            ProjectIndex? projectIndex,
+            CancellationToken cancellationToken)
+        {
+            Options = options;
+            CurrentSourceFile = sourceFile;
+            PPtrResolver = pptrResolver;
+            ProjectIndex = projectIndex;
+            CancellationToken = cancellationToken;
+        }
+
+        public StructuredInspectorBuildOptions Options { get; }
+        public SerializedFile? CurrentSourceFile { get; set; }
+        public Func<SerializedFile?, int, long, ClassIDType, string, AssetReferenceItem?>? PPtrResolver { get; }
+        public ProjectIndex? ProjectIndex { get; }
+        public CancellationToken CancellationToken { get; }
+        public HashSet<object> ActiveContainers { get; } = new(ReferenceEqualityComparer.Instance);
+        public int TotalFieldNodes { get; private set; }
+        public int TotalPPtrCount { get; set; }
+        public bool HitNodeBudget { get; private set; }
+        public bool HitDepthCap { get; private set; }
+        public bool HitArrayCap { get; private set; }
+        public bool HitCycle { get; private set; }
+        public bool WasTruncated => HitNodeBudget || HitDepthCap || HitArrayCap || HitCycle;
+
+        public bool TryConsumeNodeBudget()
+        {
+            if (TotalFieldNodes >= Options.MaxTotalNodes)
+            {
+                return false;
+            }
+
+            TotalFieldNodes++;
+            return true;
+        }
+
+        public void MarkNodeBudgetExceeded() => HitNodeBudget = true;
+        public void MarkDepthCapped() => HitDepthCap = true;
+        public void MarkArrayCapped() => HitArrayCap = true;
+        public void MarkCycleDetected() => HitCycle = true;
+    }
+}

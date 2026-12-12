@@ -1,0 +1,236 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+        x:Class="AssetStudio.Avalonia.CommandPaletteWindow"
+        x:CompileBindings="True"
+        x:DataType="vm:CommandPaletteViewModel"
+        Title="{Binding DialogTitle}"
+        Width="780"
+        Height="560"
+        MinWidth="600"
+        MinHeight="400"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False">
+
+    <Window.Styles>
+        <Style Selector="ToggleButton.scope-pill">
+            <Setter Property="Padding" Value="10,4" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="CornerRadius" Value="12" />
+            <Setter Property="MinHeight" Value="26" />
+        </Style>
+        <Style Selector="Button.row-action">
+            <Setter Property="Padding" Value="6,2" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="MinHeight" Value="24" />
+            <Setter Property="MinWidth" Value="26" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="BorderBrush" Value="{DynamicResource SystemControlBorderBackgroundBrush}" />
+            <Setter Property="CornerRadius" Value="4" />
+        </Style>
+    </Window.Styles>
+
+    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Margin="12" RowSpacing="8">
+        <!-- Search Box Header -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,8">
+            <Grid RowDefinitions="Auto,Auto" RowSpacing="6">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBox x:Name="SearchTextBox"
+                             Grid.Column="0"
+                             FontSize="14"
+                             PlaceholderText="Search assets, commands (&gt;), favorites (*), recent (#), saved filters (@)..."
+                             Text="{Binding QueryText, Mode=TwoWay}" />
+                    <Button Grid.Column="1"
+                            Content="Clear"
+                            Padding="10,5"
+                            Command="{Binding ClearQueryCommand}" />
+                </Grid>
+
+                <TextBlock Grid.Row="1"
+                           Text="{Binding ScopeHintText}"
+                           FontSize="11"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                           TextTrimming="CharacterEllipsis" />
+            </Grid>
+        </Border>
+
+        <!-- Scope Pills -->
+        <WrapPanel Grid.Row="1" Orientation="Horizontal">
+            <ToggleButton Classes="scope-pill"
+                          Margin="0,0,6,2"
+                          Content="All"
+                          IsChecked="{Binding IsScopeAll, Mode=OneWay}"
+                          Command="{Binding SelectScopeCommand}"
+                          CommandParameter="All" />
+            <ToggleButton Classes="scope-pill"
+                          Margin="0,0,6,2"
+                          Content="Assets"
+                          IsChecked="{Binding IsScopeAssets, Mode=OneWay}"
+                          Command="{Binding SelectScopeCommand}"
+                          CommandParameter="Assets" />
+            <ToggleButton Classes="scope-pill"
+                          Margin="0,0,6,2"
+                          Content="Favorites (*)"
+                          IsChecked="{Binding IsScopeFavorites, Mode=OneWay}"
+                          Command="{Binding SelectScopeCommand}"
+                          CommandParameter="Favorites" />
+            <ToggleButton Classes="scope-pill"
+                          Margin="0,0,6,2"
+                          Content="Recent (#)"
+                          IsChecked="{Binding IsScopeRecent, Mode=OneWay}"
+                          Command="{Binding SelectScopeCommand}"
+                          CommandParameter="Recent" />
+            <ToggleButton Classes="scope-pill"
+                          Margin="0,0,6,2"
+                          Content="Commands (&gt;)"
+                          IsChecked="{Binding IsScopeCommands, Mode=OneWay}"
+                          Command="{Binding SelectScopeCommand}"
+                          CommandParameter="Commands" />
+            <ToggleButton Classes="scope-pill"
+                          Margin="0,0,0,2"
+                          Content="Saved Filters (@)"
+                          IsChecked="{Binding IsScopeSavedFilters, Mode=OneWay}"
+                          Command="{Binding SelectScopeCommand}"
+                          CommandParameter="SavedFilters" />
+        </WrapPanel>
+
+        <!-- Inline Diagnostic Banner -->
+        <Border Grid.Row="2"
+                IsVisible="{Binding HasFilterDiagnostic}"
+                Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="4"
+                Padding="10,6">
+            <TextBlock Text="{Binding FilterDiagnosticText}"
+                       FontSize="11.5"
+                       FontWeight="SemiBold"
+                       TextWrapping="Wrap" />
+        </Border>
+
+        <!-- Results List -->
+        <Border Grid.Row="3"
+                Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6">
+            <Grid>
+                <ListBox x:Name="ResultsListBox"
+                         ItemsSource="{Binding Results}"
+                         SelectedItem="{Binding SelectedItem, Mode=TwoWay}"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:CommandPaletteItemViewModel" x:CompileBindings="True">
+                            <Grid ColumnDefinitions="62,*,Auto,Auto,Auto" ColumnSpacing="8" Margin="2,3">
+                                <!-- Kind Badge -->
+                                <Border Grid.Column="0"
+                                        Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="4,2"
+                                        VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding BadgeText}"
+                                               FontSize="10"
+                                               FontWeight="SemiBold"
+                                               FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center" />
+                                </Border>
+
+                                <!-- Title & Subtitle -->
+                                <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Title}"
+                                               FontSize="12.5"
+                                               FontWeight="SemiBold"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding Subtitle}"
+                                               FontSize="11"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+
+                                <!-- Shortcut / PathID / Scope Hint -->
+                                <TextBlock Grid.Column="2"
+                                           Text="{Binding RightHintText}"
+                                           FontSize="11"
+                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                           VerticalAlignment="Center"
+                                           Margin="4,0" />
+
+                                <!-- Inline Favorite Toggle -->
+                                <Button Grid.Column="3"
+                                        Classes="row-action"
+                                        Content="{Binding BookmarkGlyph}"
+                                        IsVisible="{Binding CanToggleBookmark}"
+                                        ToolTip.Tip="{Binding BookmarkActionLabel}"
+                                        Click="OnRowToggleBookmarkClick"
+                                        VerticalAlignment="Center" />
+
+                                <!-- Inline Delete Saved Filter -->
+                                <Button Grid.Column="4"
+                                        Classes="row-action"
+                                        Content="✕"
+                                        IsVisible="{Binding CanDeleteSavedFilter}"
+                                        ToolTip.Tip="Delete Saved Filter"
+                                        Click="OnRowDeleteSavedFilterClick"
+                                        VerticalAlignment="Center" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <TextBlock Text="No matching commands, assets, favorites, recent items, or saved filters."
+                           IsVisible="{Binding HasNoResults}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                           FontSize="12"
+                           Margin="16"
+                           TextWrapping="Wrap" />
+            </Grid>
+        </Border>
+
+        <!-- Footer Status & Action Bar -->
+        <Grid Grid.Row="4" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                <TextBlock Text="{Binding StatusText}"
+                           FontSize="11.5"
+                           FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" />
+                <TextBlock Text="Up/Down Navigate  •  Enter Execute/Jump  •  Tab Cycle Scope  •  Ctrl+D Favorite  •  Esc Close"
+                           FontSize="10.5"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Button Content="{Binding SelectedBookmarkActionLabel}"
+                        Padding="10,5"
+                        IsVisible="{Binding CanToggleSelectedBookmark}"
+                        Command="{Binding ToggleSelectedBookmarkCommand}" />
+                <Button Content="Delete Filter"
+                        Padding="10,5"
+                        IsVisible="{Binding CanDeleteSelectedSavedFilter}"
+                        Command="{Binding DeleteSelectedSavedFilterCommand}" />
+                <Button Content="{Binding SelectedPrimaryActionLabel}"
+                        Padding="12,5"
+                        FontWeight="SemiBold"
+                        IsEnabled="{Binding HasSelectedItem}"
+                        Command="{Binding ExecuteSelectedCommand}" />
+                <Button Content="Close"
+                        Padding="10,5"
+                        Command="{Binding CancelCommand}" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

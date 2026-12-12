@@ -259,6 +259,11 @@ public partial class MainWindow
 
         try
         {
+            if (await TryApplyAdvancedInlineAssetListFilterAsync(ViewModel.AssetList.SearchText, token))
+            {
+                return;
+            }
+
             var applied = await ViewModel.AssetList.FilterAsync(token);
             if (!applied)
             {

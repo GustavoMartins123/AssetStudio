@@ -22,6 +22,12 @@
     <Window.KeyBindings>
         <KeyBinding Gesture="Ctrl+Shift+P" Command="{Binding OpenProjectManagerCommand}" />
         <KeyBinding Gesture="Ctrl+Shift+M" Command="{Binding OpenModdingHubCommand}" />
+        <KeyBinding Gesture="Ctrl+K" Command="{Binding OpenCommandPaletteCommand}" />
+        <KeyBinding Gesture="Ctrl+P" Command="{Binding OpenCommandPaletteCommand}" />
+        <KeyBinding Gesture="Ctrl+Shift+F" Command="{Binding OpenGlobalSearchDialogCommand}" />
+        <KeyBinding Gesture="Ctrl+D" Command="{Binding ToggleSelectedAssetBookmarkCommand}" />
+        <KeyBinding Gesture="Ctrl+Shift+I" Command="{Binding OpenStructuredInspectorCommand}" />
+        <KeyBinding Gesture="Ctrl+Shift+E" Command="{Binding OpenStructuredEditWorkbenchCommand}" />
     </Window.KeyBindings>
 
     <DockPanel>
@@ -338,11 +344,46 @@
                 <MenuItem x:Name="filterTypeAll" Header="All" ToggleType="CheckBox" IsChecked="True" Command="{Binding FilterTypeAllCommand}" />
             </MenuItem>
             <MenuItem Header="_Analysis">
-                <MenuItem x:Name="globalProjectSearchMenuItem" Header="Global Project Search (PathID / GUID / TextAsset)..." Command="{Binding OpenGlobalSearchDialogCommand}">
+                <MenuItem x:Name="commandPaletteMenuItem"
+                          Header="Quick Search &amp; Command Palette..."
+                          InputGesture="Ctrl+K"
+                          Command="{Binding OpenCommandPaletteCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
                     </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="globalProjectSearchMenuItem"
+                          Header="Global Project Search (PathID / GUID / TextAsset)..."
+                          InputGesture="Ctrl+Shift+F"
+                          Command="{Binding OpenGlobalSearchDialogCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="structuredInspectorMenuItem"
+                          Header="Structured Object &amp; Component Inspector..."
+                          InputGesture="Ctrl+Shift+I"
+                          Command="{Binding OpenStructuredInspectorCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_preview}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="toggleBookmarkMenuItem"
+                          Header="Toggle Favorite / Bookmark on Selected Asset"
+                          InputGesture="Ctrl+D"
+                          Command="{Binding ToggleSelectedAssetBookmarkCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="saveCurrentFilterMenuItem"
+                          Header="Save Current Asset List Filter Query"
+                          Command="{Binding SaveCurrentAssetFilterCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_settings}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <Separator />
                 <MenuItem x:Name="semanticUsageGraphMenuItem" Header="Find Who Uses Selected Asset (Usage Graph)..." Command="{Binding QuerySelectedAssetGraphUsageCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
@@ -377,6 +418,14 @@
                           Header="Modding Hub &amp; History (Restore / Installed Mods)..."
                           InputGesture="Ctrl+Shift+M"
                           Command="{Binding OpenModdingHubCommand}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_settings}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="openStructuredEditWorkbenchMenuItem"
+                          Header="Structured Edit &amp; Transaction Workbench (Repack &amp; Verify)..."
+                          InputGesture="Ctrl+Shift+E"
+                          Command="{Binding OpenStructuredEditWorkbenchCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_settings}" Width="16" Height="16" />
                     </MenuItem.Icon>

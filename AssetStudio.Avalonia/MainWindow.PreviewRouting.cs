@@ -110,6 +110,7 @@ public partial class MainWindow : Window
                 PreviewSession.ShaderPreview.Clear();
             }
             _currentlySelectedUniqueID = id;
+            RecordRecentAssetSelection(assetItem);
 
             if (RightTabControl.SelectedIndex == 1)
             {
