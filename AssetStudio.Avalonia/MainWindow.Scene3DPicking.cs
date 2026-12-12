@@ -33,6 +33,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectMaterialRequested += OnScene3DInspectMaterialRequested;
         ViewModel.Scene3DPreview.EditMaterialRequested += OnScene3DEditMaterialRequested;
         ViewModel.Scene3DPreview.EditTransformRequested += OnScene3DEditTransformRequested;
+        ViewModel.Scene3DPreview.GizmoSpaceChangedRequested += OnScene3DGizmoSpaceChangedRequested;
         ViewModel.Scene3DPreview.ExportSelectedItemRequested += OnScene3DExportSelectedItemRequested;
         ViewModel.Scene3DPreview.InspectDumpRequested += OnScene3DInspectDumpRequested;
         ViewModel.Scene3DPreview.InspectReferencesRequested += OnScene3DInspectReferencesRequested;
@@ -57,6 +58,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectMaterialRequested -= OnScene3DInspectMaterialRequested;
         ViewModel.Scene3DPreview.EditMaterialRequested -= OnScene3DEditMaterialRequested;
         ViewModel.Scene3DPreview.EditTransformRequested -= OnScene3DEditTransformRequested;
+        ViewModel.Scene3DPreview.GizmoSpaceChangedRequested -= OnScene3DGizmoSpaceChangedRequested;
         ViewModel.Scene3DPreview.ExportSelectedItemRequested -= OnScene3DExportSelectedItemRequested;
         ViewModel.Scene3DPreview.InspectDumpRequested -= OnScene3DInspectDumpRequested;
         ViewModel.Scene3DPreview.InspectReferencesRequested -= OnScene3DInspectReferencesRequested;

@@ -224,7 +224,7 @@ public partial class MainWindow
             GLPreviewControl.RemoveScene3DLiveTransformOverride(edit.SourceFileName, edit.GameObjectPathId);
         }
 
-        if (openVm != null && ReferenceEquals(_dockedTransformSessionEdit, edit))
+        if (openVm != null && ReferenceEquals(_dockedTransformSessionEdit, edit) && !GLPreviewControl.IsTransformGizmoDragging)
         {
             SyncDockedTransformGizmo();
         }

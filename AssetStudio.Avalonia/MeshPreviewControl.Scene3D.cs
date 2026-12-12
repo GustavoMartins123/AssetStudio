@@ -1061,6 +1061,10 @@ void main()
             }
         }
 
+        private Scene3DPreviewSnapshot? lastUnifiedOverlayOnlySnapshot;
+        private System.Numerics.Matrix4x4 lastUnifiedOverlayOnlyViewProj;
+        private bool lastUnifiedOverlayOnlyValid;
+
         public void ApplyScene3DLiveMaterialOverride(MaterialLivePreviewOverride? liveOverride)
         {
             lock (scene3DUploadLock)
@@ -1069,10 +1073,7 @@ void main()
                 pendingLiveOverrideGpuSync = true;
             }
 
-            if (isScene3DMode)
-            {
-                MarkSceneShaderDirty();
-            }
+            NotifySceneShaderLiveEditChanged();
             RequestNextFrameRendering();
         }
 
@@ -1093,10 +1094,7 @@ void main()
                 }
             }
 
-            if (isScene3DMode)
-            {
-                MarkSceneShaderDirty();
-            }
+            NotifySceneShaderLiveEditChanged();
             RequestNextFrameRendering();
         }
 
@@ -1356,6 +1354,42 @@ void main()
             }
         }
 
+        private int scene3DPickRequestSeq;
+        private System.Threading.CancellationTokenSource? scene3DPickCts;
+
+        public sealed record Scene3DGpuPickRequest(
+            Scene3DPreviewSnapshot Snapshot,
+            IReadOnlyList<Scene3DRayPicker.AabbCandidate> Candidates,
+            float ClickX,
+            float ClickY,
+            float ViewportWidth,
+            float ViewportHeight,
+            System.Numerics.Matrix4x4 ViewRightHanded,
+            System.Numerics.Matrix4x4 ProjectionOpenGl,
+            System.Numerics.Vector3 EyeRightHanded,
+            float NearPlane,
+            float FarPlane,
+            bool Uses2DRenderer);
+
+        public sealed record Scene3DGpuPickOutcome(
+            Scene3DPickHit? Hit,
+            bool UsedGpuPick,
+            HashSet<int>? UnresolvedCandidateIndices);
+
+        public Func<Scene3DGpuPickRequest, System.Threading.CancellationToken, System.Threading.Tasks.Task<Scene3DGpuPickOutcome?>>? Scene3DGpuPickAsync { get; set; }
+
+        private void ApplyScene3DPickResult(Scene3DPickHit? hit, int clickCount)
+        {
+            scene3DSelectedItemIndex = hit?.Item.Index ?? -1;
+            if (clickCount >= 2 && hit != null)
+            {
+                FocusCameraOnScene3DItem(hit.Item);
+            }
+
+            RequestNextFrameRendering();
+            Scene3DObjectPicked?.Invoke(hit);
+        }
+
         private void OnScene3DPointerReleased(object? sender, PointerReleasedEventArgs e)
         {
             if (!IsUnifiedSceneRendererActive || !scene3DPointerDownLeft)
@@ -1378,15 +1412,193 @@ void main()
                 return;
             }
 
-            var hit = TryPickScene3DAtViewportPoint(upPos.X, upPos.Y);
-            scene3DSelectedItemIndex = hit?.Item.Index ?? -1;
-            if (scene3DPointerClickCount >= 2 && hit != null)
+            int clickCount = scene3DPointerClickCount;
+            if (TryStartAsyncGpuScene3DPick(upPos.X, upPos.Y, clickCount))
             {
-                FocusCameraOnScene3DItem(hit.Item);
+                return;
             }
 
-            RequestNextFrameRendering();
-            Scene3DObjectPicked?.Invoke(hit);
+            var hit = TryPickScene3DAtViewportPoint(upPos.X, upPos.Y);
+            ApplyScene3DPickResult(hit, clickCount);
+        }
+
+        private bool TryStartAsyncGpuScene3DPick(double x, double y, int clickCount)
+        {
+            var snapshot = activeSceneSnapshot;
+            var vm = activeSceneViewModel;
+            var gpuPick = Scene3DGpuPickAsync;
+            bool isUnifiedSingle = isUnifiedAssetPreviewMode && !isScene3DMode;
+            if (isUnifiedSingle
+                || gpuPick == null
+                || !IsUnifiedSceneRendererActive
+                || snapshot == null
+                || vm == null
+                || !vm.IsShaderViewEnabled
+                || !IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode())
+                || Bounds.Width <= 1.0
+                || Bounds.Height <= 1.0)
+            {
+                return false;
+            }
+
+            float width = (float)Bounds.Width;
+            float height = (float)Bounds.Height;
+            ComputeActiveScene3DMatrices(vm, width / height, out var sysView, out var sysProj, out var activeCamPos);
+            GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane);
+            var sysViewProj = sysView * sysProj;
+            if (!Scene3DRayPicker.CreateCameraRayFromViewportPoint((float)x, (float)y, width, height, sysViewProj, out var rayOrigin, out var rayDir))
+            {
+                return false;
+            }
+
+            var filters = vm.CreateFilterOptions();
+            uint[]? pickLodMasks = null;
+            var pickAccelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+            if (pickAccelerator.HasLodGroups)
+            {
+                pickLodMasks = new uint[pickAccelerator.LodGroupCount];
+                Scene3DCullingAccelerator.ExtractLodProjectionParameters(in sysProj, out float pickFovY, out bool pickIsOrtho, out float pickOrthoSize);
+                pickAccelerator.EvaluateActiveLodMasks(activeCamPos, pickFovY, pickIsOrtho, pickOrthoSize, filters.EnableLodGroups, lodBias: 1f, pickLodMasks);
+            }
+
+            Scene3DLiveTransformOverride[] transformOverrides;
+            lock (scene3DUploadLock)
+            {
+                transformOverrides = EffectiveSceneTransformOverridesLocked();
+            }
+
+            Func<Scene3DRenderItem, System.Numerics.Matrix4x4?>? worldOverride = transformOverrides.Length > 0
+                ? item => FindTransformOverrideForItem(item, transformOverrides)?.WorldMatrix
+                : null;
+
+            Func<Scene3DRenderItem, bool> visibilityFilter = item =>
+            {
+                var ov = transformOverrides.Length > 0 ? FindTransformOverrideForItem(item, transformOverrides) : null;
+                bool effectiveActive = ov != null ? ov.IsActive : item.IsActive;
+                return PassesFilterWithOverride(item, filters, effectiveActive)
+                    && (pickLodMasks == null || Scene3DCullingAccelerator.PassesLodMask(item, pickLodMasks));
+            };
+
+            var candidates = Scene3DRayPicker.CollectRayAabbCandidates(
+                rayOrigin,
+                rayDir,
+                snapshot,
+                visibilityFilter,
+                worldOverride);
+
+            var prevCts = scene3DPickCts;
+            scene3DPickCts = null;
+            if (prevCts != null)
+            {
+                try { prevCts.Cancel(); } catch { }
+                prevCts.Dispose();
+            }
+
+            int seq = ++scene3DPickRequestSeq;
+            if (candidates.Count == 0)
+            {
+                ApplyScene3DPickResult(null, clickCount);
+                return true;
+            }
+
+            var occludersSnapshot = sceneOccluderMeshes;
+            IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluders = occludersSnapshot != null
+                ? new SceneOccluderArrayDictionary(occludersSnapshot)
+                : null;
+            var gpuMeshes = sceneUniqueGpuMeshes;
+            int meshCount = gpuMeshes?.Length ?? 0;
+
+            var pickRequest = new Scene3DGpuPickRequest(
+                Snapshot: snapshot,
+                Candidates: candidates,
+                ClickX: (float)x,
+                ClickY: (float)y,
+                ViewportWidth: width,
+                ViewportHeight: height,
+                ViewRightHanded: sysView,
+                ProjectionOpenGl: sysProj,
+                EyeRightHanded: activeCamPos,
+                NearPlane: nearPlane,
+                FarPlane: farPlane,
+                Uses2DRenderer: vm.Uses2DRenderer);
+
+            var cts = new System.Threading.CancellationTokenSource();
+            scene3DPickCts = cts;
+            var token = cts.Token;
+
+            _ = gpuPick(pickRequest, token).ContinueWith(task =>
+            {
+                Scene3DGpuPickOutcome? outcome = null;
+                if (task.IsCompletedSuccessfully)
+                {
+                    outcome = task.Result;
+                }
+
+                Scene3DPickHit? finalHit = null;
+                if (outcome is { UsedGpuPick: true })
+                {
+                    finalHit = outcome.Hit;
+
+                    // Test any non-GPU candidates (e.g. wireframe colliders or still-streaming meshes) on CPU
+                    // and keep whichever surface is closer along the camera-to-mouse ray.
+                    var unresolved = outcome.UnresolvedCandidateIndices;
+                    if (unresolved != null && unresolved.Count > 0)
+                    {
+                        var cpuFallbackHit = Scene3DRayPicker.PickClosestItem(
+                            rayOrigin,
+                            rayDir,
+                            snapshot,
+                            visibilityFilter: item =>
+                                unresolved.Contains(item.Index)
+                                && (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null)),
+                            occluderMeshesByMeshIndex: occluders,
+                            worldMatrixOverride: worldOverride);
+                        if (cpuFallbackHit != null)
+                        {
+                            if (finalHit == null)
+                            {
+                                // Only allow an AABB-only fallback to replace an authoritative GPU miss if
+                                // the unresolved candidate is non-enclosing (or used real triangles).
+                                if (cpuFallbackHit.UsedTriangleTest || cpuFallbackHit.Distance > 0f)
+                                {
+                                    finalHit = cpuFallbackHit;
+                                }
+                            }
+                            else if (cpuFallbackHit.UsedTriangleTest && cpuFallbackHit.Distance < finalHit.Distance)
+                            {
+                                finalHit = cpuFallbackHit;
+                            }
+                        }
+                    }
+                }
+                else if (!token.IsCancellationRequested)
+                {
+                    finalHit = Scene3DRayPicker.PickClosestItem(
+                        rayOrigin,
+                        rayDir,
+                        snapshot,
+                        visibilityFilter: item =>
+                            (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
+                            && visibilityFilter(item),
+                        occluderMeshesByMeshIndex: occluders,
+                        worldMatrixOverride: worldOverride);
+                }
+
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (token.IsCancellationRequested
+                        || seq != scene3DPickRequestSeq
+                        || !IsUnifiedSceneRendererActive
+                        || !ReferenceEquals(activeSceneSnapshot, snapshot))
+                    {
+                        return;
+                    }
+
+                    ApplyScene3DPickResult(finalHit, clickCount);
+                }, DispatcherPriority.Input);
+            }, System.Threading.Tasks.TaskScheduler.Default);
+
+            return true;
         }
 
         private Scene3DPickHit? TryPickScene3DAtViewportPoint(double x, double y)
@@ -1447,9 +1659,22 @@ void main()
                 rayDir,
                 snapshot,
                 visibilityFilter: item =>
-                    (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
-                    && (filters == null || Scene3DSceneBuilder.PassesFilter(item, filters))
-                    && (pickLodMasks == null || Scene3DCullingAccelerator.PassesLodMask(item, pickLodMasks)),
+                {
+                    if (!(gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null)))
+                    {
+                        return false;
+                    }
+                    if (filters != null)
+                    {
+                        var ov = transformOverrides.Length > 0 ? FindTransformOverrideForItem(item, transformOverrides) : null;
+                        bool effectiveActive = ov != null ? ov.IsActive : item.IsActive;
+                        if (!PassesFilterWithOverride(item, filters, effectiveActive))
+                        {
+                            return false;
+                        }
+                    }
+                    return pickLodMasks == null || Scene3DCullingAccelerator.PassesLodMask(item, pickLodMasks);
+                },
                 occluderMeshesByMeshIndex: occluders,
                 worldMatrixOverride: transformOverrides.Length > 0
                     ? item => FindTransformOverrideForItem(item, transformOverrides)?.WorldMatrix
@@ -3067,6 +3292,43 @@ void main()
             var sessionSlots = sessionMaterialSlotsFrame;
 
             var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
+
+            // Fast overlay-only path when D3D11 Unified Shader View already presented the scene and OpenGL has
+            // ZERO colliders to draw: skip scanning 30,000+ scene items on every gizmo hover/drag/selection redraw!
+            bool unifiedOverlayOnly = unifiedPresented
+                && !isUnifiedSingle
+                && (filters == null || !filters.ShowColliders || accelerator.ColliderSlots.Length == 0);
+            if (unifiedOverlayOnly
+                && lastUnifiedOverlayOnlyValid
+                && ReferenceEquals(lastUnifiedOverlayOnlySnapshot, snapshot)
+                && sysViewProj == lastUnifiedOverlayOnlyViewProj)
+            {
+                var fastGlView = ToOpenTkMatrix(sysView);
+                var fastGlProj = ToOpenTkMatrix(sysProj);
+                if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
+                {
+                    var selectedItem = items[scene3DSelectedItemIndex];
+                    RenderSelectedScene3DHighlight(selectedItem, snapshot, transformOverrides.Length > 0 ? FindTransformOverrideForItem(selectedItem, transformOverrides) : null, ref fastGlView, ref fastGlProj);
+                }
+                if (IsTransformGizmoActive)
+                {
+                    RenderScene3DTransformGizmo(ref fastGlView, ref fastGlProj, activeCamPos);
+                }
+                GL.Disable(EnableCap.CullFace);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+                return;
+            }
+
+            if (unifiedOverlayOnly)
+            {
+                lastUnifiedOverlayOnlySnapshot = snapshot;
+                lastUnifiedOverlayOnlyViewProj = sysViewProj;
+                lastUnifiedOverlayOnlyValid = true;
+            }
+            else
+            {
+                lastUnifiedOverlayOnlyValid = false;
+            }
             var activeLodMasks = EvaluateSceneActiveLodMasks(
                 accelerator,
                 in sysProj,

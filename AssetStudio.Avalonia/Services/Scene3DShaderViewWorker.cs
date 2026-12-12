@@ -18,6 +18,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal const double DefaultUploadBudgetMs = 10.0;
 
     private readonly object _sync = new();
+    private readonly Queue<UploadWorkItem> _interactiveQueue = new();
     private readonly Queue<UploadWorkItem> _uploadQueue = new();
     private readonly Func<D3D11ShaderPreviewRenderer.SceneRenderer> _rendererFactory;
     private readonly double _uploadBudgetMs;
@@ -97,6 +98,34 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work, CancellationToken cancellationToken) =>
         EnqueueUploadAsync(work, cancellationToken);
 
+    /// <summary>
+    /// Schedules high-priority interactive work (such as GPU pixel picking on click) ahead of
+    /// background streaming uploads and queued renders so UI interactions stay sub-millisecond.
+    /// </summary>
+    public Task<T> ScheduleInteractiveAsync<T>(
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<T>(cancellationToken);
+        }
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return Task.FromCanceled<T>(cancellationToken.CanBeCanceled ? cancellationToken : new CancellationToken(canceled: true));
+            }
+
+            var item = new UploadWorkItem<T>(work, cancellationToken, _workEpoch);
+            _interactiveQueue.Enqueue(item);
+            Monitor.Pulse(_sync);
+            return item.Task;
+        }
+    }
+
     public Task<T> EnqueueUploadAsync<T>(
         Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
         CancellationToken cancellationToken = default)
@@ -171,9 +200,13 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         {
             _workEpoch++;
 
-            if (_uploadQueue.Count > 0)
+            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_uploadQueue.Count);
+                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count);
+                while (_interactiveQueue.Count > 0)
+                {
+                    canceledUploads.Add(_interactiveQueue.Dequeue());
+                }
                 while (_uploadQueue.Count > 0)
                 {
                     canceledUploads.Add(_uploadQueue.Dequeue());
@@ -204,9 +237,13 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             _disposed = true;
             _workEpoch++;
 
-            if (_uploadQueue.Count > 0)
+            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_uploadQueue.Count);
+                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count);
+                while (_interactiveQueue.Count > 0)
+                {
+                    canceledUploads.Add(_interactiveQueue.Dequeue());
+                }
                 while (_uploadQueue.Count > 0)
                 {
                     canceledUploads.Add(_uploadQueue.Dequeue());
@@ -235,11 +272,12 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             while (true)
             {
                 RenderWorkItem? renderItem = null;
+                UploadWorkItem? interactiveItem = null;
                 UploadWorkItem? uploadItem = null;
 
                 lock (_sync)
                 {
-                    while (!_disposed && _pendingRender == null && _uploadQueue.Count == 0)
+                    while (!_disposed && _interactiveQueue.Count == 0 && _pendingRender == null && _uploadQueue.Count == 0)
                     {
                         Monitor.Wait(_sync);
                     }
@@ -249,7 +287,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                         break;
                     }
 
-                    if (_pendingRender != null)
+                    if (_interactiveQueue.Count > 0)
+                    {
+                        interactiveItem = _interactiveQueue.Dequeue();
+                    }
+                    else if (_pendingRender != null)
                     {
                         renderItem = _pendingRender;
                         _pendingRender = null;
@@ -260,7 +302,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                     }
                 }
 
-                if (renderItem != null)
+                if (interactiveItem != null)
+                {
+                    ExecuteUpload(interactiveItem);
+                }
+                else if (renderItem != null)
                 {
                     ExecuteRender(renderItem);
 
@@ -303,7 +349,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             {
                 lock (_sync)
                 {
-                    if (_disposed || _uploadQueue.Count == 0)
+                    if (_disposed || _uploadQueue.Count == 0 || _interactiveQueue.Count > 0)
                     {
                         return;
                     }
@@ -421,9 +467,13 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         lock (_sync)
         {
-            if (_uploadQueue.Count > 0)
+            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_uploadQueue.Count);
+                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count);
+                while (_interactiveQueue.Count > 0)
+                {
+                    canceledUploads.Add(_interactiveQueue.Dequeue());
+                }
                 while (_uploadQueue.Count > 0)
                 {
                     canceledUploads.Add(_uploadQueue.Dequeue());

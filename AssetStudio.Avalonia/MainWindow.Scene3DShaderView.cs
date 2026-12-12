@@ -774,6 +774,124 @@ public partial class MainWindow
         GLPreviewControl.SceneShaderLiveUpdateRequested += OnScene3DShaderLiveUpdateRequested;
         GLPreviewControl.Scene3DMeshBatchReceived += OnScene3DShaderStreamedMeshBatch;
         GLPreviewControl.Scene3DGlFallbackSyncRequested += OnScene3DGlFallbackSyncRequested;
+        GLPreviewControl.Scene3DGpuPickAsync = PickScene3DItemOnGpuAsync;
+    }
+
+    private async Task<MeshPreviewControl.Scene3DGpuPickOutcome?> PickScene3DItemOnGpuAsync(
+        MeshPreviewControl.Scene3DGpuPickRequest request,
+        CancellationToken cancellationToken)
+    {
+        var worker = _scene3DShaderWorker;
+        if (worker == null
+            || _scene3DShaderDeviceFailed
+            || !ReferenceEquals(_scene3DShaderSnapshot, request.Snapshot)
+            || request.Candidates.Count == 0)
+        {
+            return null;
+        }
+
+        var drawState = GetOrBuildScene3DShaderDrawStateSnapshot();
+        var gpuCandidates = new List<Scene3DGpuPickCandidate>(request.Candidates.Count);
+        var itemsByIndex = new Dictionary<int, Scene3DRenderItem>(request.Candidates.Count);
+        HashSet<int>? unresolvedIndices = null;
+
+        var environment = request.Snapshot.Environment;
+        bool enableFog = ViewModel.Scene3DPreview.EnableSceneFog;
+
+        for (int i = 0; i < request.Candidates.Count; i++)
+        {
+            var cand = request.Candidates[i];
+            var item = cand.Item;
+            if (item == null || ShouldSkipHeightFogItem(environment, item, enableFog, out _))
+            {
+                continue;
+            }
+
+            if (item.IsCollider || !drawState.TryResolveMeshKey(item.Index, item.MeshIndex, out int meshKey))
+            {
+                unresolvedIndices ??= new HashSet<int>();
+                unresolvedIndices.Add(item.Index);
+                continue;
+            }
+
+            int materialKey = 0;
+            bool isFallbackPbr = false;
+            int liveKey = LiveOverrideFallbackMaterialKey(item.Index);
+            if (drawState.ReadyLiveOverrideMaterials.Contains(liveKey))
+            {
+                materialKey = liveKey;
+                isFallbackPbr = true;
+            }
+            else if (TryGetScene3DShaderRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out int realMatKey, out _, out _, out _))
+            {
+                materialKey = realMatKey;
+                isFallbackPbr = false;
+            }
+
+            bool fallbackDoubleSided = item.IsDoubleSided || item.AlphaMode != 0;
+            var worldUnity = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(cand.World);
+            gpuCandidates.Add(new Scene3DGpuPickCandidate(
+                ItemIndex: item.Index,
+                MeshKey: meshKey,
+                MaterialKey: materialKey,
+                IsFallbackPbr: isFallbackPbr,
+                WorldUnity: worldUnity,
+                FallbackDoubleSided: fallbackDoubleSided));
+            itemsByIndex[item.Index] = item;
+        }
+
+        if (gpuCandidates.Count == 0)
+        {
+            return new MeshPreviewControl.Scene3DGpuPickOutcome(
+                Hit: null,
+                UsedGpuPick: false,
+                UnresolvedCandidateIndices: unresolvedIndices);
+        }
+
+        try
+        {
+            var pickResult = await worker.ScheduleInteractiveAsync(
+                renderer => renderer.PickItemAtPixel(
+                    gpuCandidates,
+                    request.ClickX,
+                    request.ClickY,
+                    request.ViewportWidth,
+                    request.ViewportHeight,
+                    request.ViewRightHanded,
+                    request.ProjectionOpenGl,
+                    request.EyeRightHanded,
+                    request.NearPlane,
+                    request.FarPlane,
+                    cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+
+            Scene3DPickHit? hit = null;
+            if (pickResult.HasValue && itemsByIndex.TryGetValue(pickResult.Value.ItemIndex, out var hitItem))
+            {
+                hit = new Scene3DPickHit(
+                    hitItem,
+                    pickResult.Value.Distance,
+                    pickResult.Value.WorldHitRH,
+                    UsedTriangleTest: true);
+            }
+
+            return new MeshPreviewControl.Scene3DGpuPickOutcome(
+                Hit: hit,
+                UsedGpuPick: true,
+                UnresolvedCandidateIndices: unresolvedIndices);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            LogScene3DShaderWarningOnce(
+                "gpu-pick",
+                ex.Message,
+                $"Scene 3D GPU picking fell back to CPU ray picker: {ex.Message}");
+            return null;
+        }
     }
 
     private void OnScene3DShaderOptionsChanged()

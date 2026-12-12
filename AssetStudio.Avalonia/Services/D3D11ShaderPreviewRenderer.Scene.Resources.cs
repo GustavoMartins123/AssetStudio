@@ -2654,6 +2654,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DisposeShadowResources();
                     DisposeEnvironmentResources();
                     DisposeFallbackPbrResources();
+                    DisposePickResources();
                     DisposeGpuCullingResources();
                     ReleaseGBufferTargets();
                     ReleaseHdrpDBuffer();

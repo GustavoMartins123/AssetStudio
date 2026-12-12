@@ -69,6 +69,7 @@ namespace AssetStudio.Avalonia
 
             if (removed)
             {
+                NotifySceneShaderLiveEditChanged(immediate: true);
                 RequestNextFrameRendering();
             }
         }
@@ -119,6 +120,7 @@ namespace AssetStudio.Avalonia
                 sessionOverridesVersion++;
             }
 
+            NotifySceneShaderLiveEditChanged();
             RequestNextFrameRendering();
         }
 
@@ -137,6 +139,7 @@ namespace AssetStudio.Avalonia
 
             if (removed)
             {
+                NotifySceneShaderLiveEditChanged(immediate: true);
                 RequestNextFrameRendering();
             }
         }
@@ -157,6 +160,7 @@ namespace AssetStudio.Avalonia
 
             if (changed)
             {
+                NotifySceneShaderLiveEditChanged(immediate: true);
                 RequestNextFrameRendering();
             }
         }
@@ -226,6 +230,7 @@ namespace AssetStudio.Avalonia
                 sessionOverridesVersion++;
             }
 
+            NotifySceneShaderLiveEditChanged(immediate: true);
             RequestNextFrameRendering();
         }
 
@@ -244,6 +249,7 @@ namespace AssetStudio.Avalonia
 
             if (removed)
             {
+                NotifySceneShaderLiveEditChanged(immediate: true);
                 RequestNextFrameRendering();
             }
         }
@@ -258,6 +264,7 @@ namespace AssetStudio.Avalonia
                 sessionOverridesVersion++;
             }
 
+            NotifySceneShaderLiveEditChanged(immediate: true);
             RequestNextFrameRendering();
         }
 
@@ -276,6 +283,7 @@ namespace AssetStudio.Avalonia
 
             if (removed)
             {
+                NotifySceneShaderLiveEditChanged(immediate: true);
                 RequestNextFrameRendering();
             }
         }
@@ -294,6 +302,7 @@ namespace AssetStudio.Avalonia
                 pendingSessionMeshGpuSync = true;
             }
 
+            NotifySceneShaderLiveEditChanged(immediate: true);
             RequestNextFrameRendering();
         }
 

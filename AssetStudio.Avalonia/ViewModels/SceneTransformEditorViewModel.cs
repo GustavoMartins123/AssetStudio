@@ -56,6 +56,13 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _scaleYText;
         private string _scaleZText;
 
+        private string _globalPositionXText = "0";
+        private string _globalPositionYText = "0";
+        private string _globalPositionZText = "0";
+        private string _globalRotationXText = "0";
+        private string _globalRotationYText = "0";
+        private string _globalRotationZText = "0";
+
         private bool _isActive;
         private int _layer;
         private string _layerText;
@@ -69,6 +76,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _summaryText = "No pending edits";
         private string _statusText = "Drag the 3D gizmo axes or edit numeric values for live preview.";
         private string _worldPositionReadout = string.Empty;
+        private string _secondarySpaceReadout = string.Empty;
         private bool _suppressSync;
 
         private string? _positionError;
@@ -143,12 +151,15 @@ namespace AssetStudio.Avalonia.ViewModels
             SetTranslateModeCommand = new RelayCommand(() => GizmoMode = Scene3DGizmoMode.Translate);
             SetRotateModeCommand = new RelayCommand(() => GizmoMode = Scene3DGizmoMode.Rotate);
             SetScaleModeCommand = new RelayCommand(() => GizmoMode = Scene3DGizmoMode.Scale);
+            SetLocalSpaceCommand = new RelayCommand(() => GizmoSpace = Scene3DGizmoSpace.Local);
+            SetGlobalSpaceCommand = new RelayCommand(() => GizmoSpace = Scene3DGizmoSpace.World);
             ToggleGizmoSpaceCommand = new RelayCommand(() =>
                 GizmoSpace = GizmoSpace == Scene3DGizmoSpace.World ? Scene3DGizmoSpace.Local : Scene3DGizmoSpace.World);
             SaveCommand = new RelayCommand(ExecuteSave, () => CanSave);
             QueueCommand = new RelayCommand(ExecuteQueue, () => CanSave);
             CancelCommand = new RelayCommand(ExecuteCancel);
 
+            SyncGlobalTextsFromLocal();
             RecalculateState(raiseLivePreview: false);
         }
 
@@ -200,6 +211,111 @@ namespace AssetStudio.Avalonia.ViewModels
         public NumQuaternion CurrentLocalRotation => _currentLocalRotation;
 
         public NumVector3 CurrentLocalScale => new(_scaleX, _scaleY, _scaleZ);
+
+        public NumVector3 CurrentGlobalPosition =>
+            Scene3DGizmoMath.LocalPositionLHToWorldPositionLH(CurrentLocalPosition, _parentWorldMatrixLH);
+
+        public NumQuaternion CurrentGlobalRotation =>
+            Scene3DGizmoMath.LocalRotationLHToWorldRotationLH(_currentLocalRotation, _parentWorldMatrixLH);
+
+        public NumVector3 CurrentGlobalEulerDegrees =>
+            QuaternionToEulerDegrees(CurrentGlobalRotation);
+
+        public string ActivePositionXText
+        {
+            get => IsLocalSpace ? _positionXText : _globalPositionXText;
+            set
+            {
+                if (IsLocalSpace)
+                {
+                    PositionXText = value;
+                }
+                else
+                {
+                    UpdateGlobalPositionText(ref _globalPositionXText, value, axisIndex: 0);
+                }
+            }
+        }
+
+        public string ActivePositionYText
+        {
+            get => IsLocalSpace ? _positionYText : _globalPositionYText;
+            set
+            {
+                if (IsLocalSpace)
+                {
+                    PositionYText = value;
+                }
+                else
+                {
+                    UpdateGlobalPositionText(ref _globalPositionYText, value, axisIndex: 1);
+                }
+            }
+        }
+
+        public string ActivePositionZText
+        {
+            get => IsLocalSpace ? _positionZText : _globalPositionZText;
+            set
+            {
+                if (IsLocalSpace)
+                {
+                    PositionZText = value;
+                }
+                else
+                {
+                    UpdateGlobalPositionText(ref _globalPositionZText, value, axisIndex: 2);
+                }
+            }
+        }
+
+        public string ActiveRotationXText
+        {
+            get => IsLocalSpace ? _rotationXText : _globalRotationXText;
+            set
+            {
+                if (IsLocalSpace)
+                {
+                    RotationXText = value;
+                }
+                else
+                {
+                    UpdateGlobalRotationText(ref _globalRotationXText, value);
+                }
+            }
+        }
+
+        public string ActiveRotationYText
+        {
+            get => IsLocalSpace ? _rotationYText : _globalRotationYText;
+            set
+            {
+                if (IsLocalSpace)
+                {
+                    RotationYText = value;
+                }
+                else
+                {
+                    UpdateGlobalRotationText(ref _globalRotationYText, value);
+                }
+            }
+        }
+
+        public string ActiveRotationZText
+        {
+            get => IsLocalSpace ? _rotationZText : _globalRotationZText;
+            set
+            {
+                if (IsLocalSpace)
+                {
+                    RotationZText = value;
+                }
+                else
+                {
+                    UpdateGlobalRotationText(ref _globalRotationZText, value);
+                }
+            }
+        }
 
         public bool EffectiveLiveIsActive => LivePreviewEnabled ? _isActive : _initialIsActive;
 
@@ -416,6 +532,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     OnPropertyChanged(nameof(IsTranslateMode));
                     OnPropertyChanged(nameof(IsRotateMode));
                     OnPropertyChanged(nameof(IsScaleMode));
+                    OnPropertyChanged(nameof(SpaceHintText));
                     GizmoStateChanged?.Invoke();
                 }
             }
@@ -432,17 +549,39 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _gizmoSpace, value))
                 {
+                    // Refresh Global text mirror cleanly from authoritative Local state without mutating or dirtying anything.
+                    SyncGlobalTextsFromLocal();
+                    _positionError = null;
+                    _rotationError = null;
+
                     OnPropertyChanged(nameof(IsWorldSpace));
+                    OnPropertyChanged(nameof(IsGlobalSpace));
                     OnPropertyChanged(nameof(IsLocalSpace));
                     OnPropertyChanged(nameof(GizmoSpaceLabel));
+                    OnPropertyChanged(nameof(GizmoSpaceDisplayName));
+                    OnPropertyChanged(nameof(PositionSectionTitle));
+                    OnPropertyChanged(nameof(RotationSectionTitle));
+                    OnPropertyChanged(nameof(SpaceHintText));
+                    NotifyActiveSpaceFieldsChanged();
+                    UpdateSpaceReadouts();
                     GizmoStateChanged?.Invoke();
                 }
             }
         }
 
         public bool IsWorldSpace => _gizmoSpace == Scene3DGizmoSpace.World;
+        public bool IsGlobalSpace => _gizmoSpace == Scene3DGizmoSpace.World;
         public bool IsLocalSpace => _gizmoSpace == Scene3DGizmoSpace.Local;
         public string GizmoSpaceLabel => _gizmoSpace == Scene3DGizmoSpace.World ? "World" : "Local";
+        public string GizmoSpaceDisplayName => _gizmoSpace == Scene3DGizmoSpace.World ? "Global" : "Local";
+        public string PositionSectionTitle => IsLocalSpace ? "Local Position" : "Global Position";
+        public string RotationSectionTitle => IsLocalSpace ? "Local Rotation (deg)" : "Global Rotation (deg)";
+        public string ScaleSectionTitle => "Local Scale";
+        public string SpaceHintText => IsScaleMode
+            ? "Scale handles always use Local axes · Press X to toggle Local / Global"
+            : (IsLocalSpace
+                ? "Local space (relative to parent & object pivot) · Press X for Global"
+                : "Global world space (scene X, Y, Z axes) · Press X for Local");
 
         public string WorldPositionReadout
         {
@@ -450,9 +589,17 @@ namespace AssetStudio.Avalonia.ViewModels
             private set => SetProperty(ref _worldPositionReadout, value);
         }
 
+        public string SecondarySpaceReadout
+        {
+            get => _secondarySpaceReadout;
+            private set => SetProperty(ref _secondarySpaceReadout, value);
+        }
+
         public RelayCommand SetTranslateModeCommand { get; }
         public RelayCommand SetRotateModeCommand { get; }
         public RelayCommand SetScaleModeCommand { get; }
+        public RelayCommand SetLocalSpaceCommand { get; }
+        public RelayCommand SetGlobalSpaceCommand { get; }
         public RelayCommand ToggleGizmoSpaceCommand { get; }
 
         public void ApplyFromGizmo(NumVector3 localPos, NumQuaternion localRot, NumVector3 localScale)
@@ -495,6 +642,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 _scaleYText = FormatFloat(_scaleY);
                 _scaleZText = FormatFloat(_scaleZ);
                 _scaleError = null;
+
+                SyncGlobalTextsFromLocal();
             }
             finally
             {
@@ -522,6 +671,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(ScaleYText));
             OnPropertyChanged(nameof(ScaleZText));
             OnPropertyChanged(nameof(CurrentLocalScale));
+            NotifyActiveSpaceFieldsChanged();
             RecalculateState(raiseLivePreview: true);
         }
 
@@ -738,6 +888,7 @@ namespace AssetStudio.Avalonia.ViewModels
             try
             {
                 textBacking = FormatFloat(value);
+                SyncGlobalPositionTextsFromLocal();
                 RevalidatePositionTexts();
             }
             finally
@@ -748,6 +899,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(valueProp);
             OnPropertyChanged(textProp);
             OnPropertyChanged(nameof(CurrentLocalPosition));
+            NotifyActivePositionFieldsChanged();
             RecalculateState(raiseLivePreview: true);
         }
 
@@ -773,12 +925,87 @@ namespace AssetStudio.Avalonia.ViewModels
             if (valid)
             {
                 numBacking = parsed;
+                SyncGlobalPositionTextsFromLocal();
                 OnPropertyChanged(numProp);
                 OnPropertyChanged(nameof(CurrentLocalPosition));
             }
 
+            OnPropertyChanged(nameof(ActivePositionXText));
+            OnPropertyChanged(nameof(ActivePositionYText));
+            OnPropertyChanged(nameof(ActivePositionZText));
             RevalidatePositionTexts();
             RecalculateState(raiseLivePreview: valid);
+        }
+
+        private void UpdateGlobalPositionText(ref string globalTextBacking, string? value, int axisIndex)
+        {
+            if (!CanEditTransform)
+            {
+                return;
+            }
+
+            string next = value ?? string.Empty;
+            if (string.Equals(globalTextBacking, next, StringComparison.Ordinal) || _suppressSync)
+            {
+                return;
+            }
+
+            globalTextBacking = next;
+            OnPropertyChanged(axisIndex switch
+            {
+                0 => nameof(ActivePositionXText),
+                1 => nameof(ActivePositionYText),
+                _ => nameof(ActivePositionZText)
+            });
+
+            bool validX = TryParseFiniteFloat(_globalPositionXText, out float gx);
+            bool validY = TryParseFiniteFloat(_globalPositionYText, out float gy);
+            bool validZ = TryParseFiniteFloat(_globalPositionZText, out float gz);
+
+            if (!validX)
+            {
+                _positionError = "Global Position X must be a finite number.";
+            }
+            else if (!validY)
+            {
+                _positionError = "Global Position Y must be a finite number.";
+            }
+            else if (!validZ)
+            {
+                _positionError = "Global Position Z must be a finite number.";
+            }
+            else
+            {
+                _positionError = null;
+                var local = Scene3DGizmoMath.WorldPositionLHToLocalPositionLH(
+                    new NumVector3(gx, gy, gz),
+                    _parentWorldMatrixLH);
+                _suppressSync = true;
+                try
+                {
+                    _positionX = local.X;
+                    _positionY = local.Y;
+                    _positionZ = local.Z;
+                    _positionXText = FormatFloat(_positionX);
+                    _positionYText = FormatFloat(_positionY);
+                    _positionZText = FormatFloat(_positionZ);
+                }
+                finally
+                {
+                    _suppressSync = false;
+                }
+
+                OnPropertyChanged(nameof(PositionX));
+                OnPropertyChanged(nameof(PositionY));
+                OnPropertyChanged(nameof(PositionZ));
+                OnPropertyChanged(nameof(PositionXText));
+                OnPropertyChanged(nameof(PositionYText));
+                OnPropertyChanged(nameof(PositionZText));
+                OnPropertyChanged(nameof(CurrentLocalPosition));
+                OnPropertyChanged(nameof(CurrentGlobalPosition));
+            }
+
+            RecalculateState(raiseLivePreview: validX && validY && validZ);
         }
 
         private void UpdateRotationComponent(
@@ -811,9 +1038,11 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             SyncQuaternionFromEuler();
+            SyncGlobalRotationTextsFromLocal();
             OnPropertyChanged(valueProp);
             OnPropertyChanged(textProp);
             OnPropertyChanged(nameof(CurrentLocalRotation));
+            NotifyActiveRotationFieldsChanged();
             RecalculateState(raiseLivePreview: true);
         }
 
@@ -840,12 +1069,141 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 numBacking = parsed;
                 SyncQuaternionFromEuler();
+                SyncGlobalRotationTextsFromLocal();
                 OnPropertyChanged(numProp);
                 OnPropertyChanged(nameof(CurrentLocalRotation));
             }
 
+            OnPropertyChanged(nameof(ActiveRotationXText));
+            OnPropertyChanged(nameof(ActiveRotationYText));
+            OnPropertyChanged(nameof(ActiveRotationZText));
             RevalidateRotationTexts();
             RecalculateState(raiseLivePreview: valid);
+        }
+
+        private void UpdateGlobalRotationText(ref string globalTextBacking, string? value)
+        {
+            if (!CanEditTransform)
+            {
+                return;
+            }
+
+            string next = value ?? string.Empty;
+            if (string.Equals(globalTextBacking, next, StringComparison.Ordinal) || _suppressSync)
+            {
+                return;
+            }
+
+            globalTextBacking = next;
+            OnPropertyChanged(nameof(ActiveRotationXText));
+            OnPropertyChanged(nameof(ActiveRotationYText));
+            OnPropertyChanged(nameof(ActiveRotationZText));
+
+            bool validX = TryParseFiniteFloat(_globalRotationXText, out float rx);
+            bool validY = TryParseFiniteFloat(_globalRotationYText, out float ry);
+            bool validZ = TryParseFiniteFloat(_globalRotationZText, out float rz);
+
+            if (!validX)
+            {
+                _rotationError = "Global Rotation X must be a finite number (degrees).";
+            }
+            else if (!validY)
+            {
+                _rotationError = "Global Rotation Y must be a finite number (degrees).";
+            }
+            else if (!validZ)
+            {
+                _rotationError = "Global Rotation Z must be a finite number (degrees).";
+            }
+            else
+            {
+                _rotationError = null;
+                var worldQ = EulerDegreesToQuaternion(rx, ry, rz);
+                var localQ = Scene3DGizmoMath.WorldRotationLHToLocalRotationLH(worldQ, _parentWorldMatrixLH);
+                var localEuler = QuaternionToEulerDegrees(localQ);
+
+                _suppressSync = true;
+                try
+                {
+                    if (QuaternionsEquivalent(localQ, _initialLocalRotation))
+                    {
+                        _currentLocalRotation = _initialLocalRotation;
+                        _isRotationDirty = false;
+                    }
+                    else
+                    {
+                        _currentLocalRotation = localQ;
+                        _isRotationDirty = true;
+                    }
+                    _rotationX = localEuler.X;
+                    _rotationY = localEuler.Y;
+                    _rotationZ = localEuler.Z;
+                    _rotationXText = FormatFloat(_rotationX);
+                    _rotationYText = FormatFloat(_rotationY);
+                    _rotationZText = FormatFloat(_rotationZ);
+                }
+                finally
+                {
+                    _suppressSync = false;
+                }
+
+                OnPropertyChanged(nameof(RotationX));
+                OnPropertyChanged(nameof(RotationY));
+                OnPropertyChanged(nameof(RotationZ));
+                OnPropertyChanged(nameof(RotationXText));
+                OnPropertyChanged(nameof(RotationYText));
+                OnPropertyChanged(nameof(RotationZText));
+                OnPropertyChanged(nameof(CurrentLocalRotation));
+                OnPropertyChanged(nameof(CurrentGlobalRotation));
+                OnPropertyChanged(nameof(CurrentGlobalEulerDegrees));
+            }
+
+            RecalculateState(raiseLivePreview: validX && validY && validZ);
+        }
+
+        private void SyncGlobalPositionTextsFromLocal()
+        {
+            var gp = CurrentGlobalPosition;
+            _globalPositionXText = FormatFloat(gp.X);
+            _globalPositionYText = FormatFloat(gp.Y);
+            _globalPositionZText = FormatFloat(gp.Z);
+        }
+
+        private void SyncGlobalRotationTextsFromLocal()
+        {
+            var gr = CurrentGlobalEulerDegrees;
+            _globalRotationXText = FormatFloat(gr.X);
+            _globalRotationYText = FormatFloat(gr.Y);
+            _globalRotationZText = FormatFloat(gr.Z);
+        }
+
+        private void SyncGlobalTextsFromLocal()
+        {
+            SyncGlobalPositionTextsFromLocal();
+            SyncGlobalRotationTextsFromLocal();
+        }
+
+        private void NotifyActivePositionFieldsChanged()
+        {
+            OnPropertyChanged(nameof(CurrentGlobalPosition));
+            OnPropertyChanged(nameof(ActivePositionXText));
+            OnPropertyChanged(nameof(ActivePositionYText));
+            OnPropertyChanged(nameof(ActivePositionZText));
+        }
+
+        private void NotifyActiveRotationFieldsChanged()
+        {
+            OnPropertyChanged(nameof(CurrentGlobalRotation));
+            OnPropertyChanged(nameof(CurrentGlobalEulerDegrees));
+            OnPropertyChanged(nameof(ActiveRotationXText));
+            OnPropertyChanged(nameof(ActiveRotationYText));
+            OnPropertyChanged(nameof(ActiveRotationZText));
+        }
+
+        private void NotifyActiveSpaceFieldsChanged()
+        {
+            NotifyActivePositionFieldsChanged();
+            NotifyActiveRotationFieldsChanged();
         }
 
         private void UpdateScaleComponent(
@@ -999,6 +1357,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 _positionXText = FormatFloat(_positionX);
                 _positionYText = FormatFloat(_positionY);
                 _positionZText = FormatFloat(_positionZ);
+                SyncGlobalPositionTextsFromLocal();
                 _positionError = null;
             }
             finally
@@ -1013,6 +1372,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(PositionYText));
             OnPropertyChanged(nameof(PositionZText));
             OnPropertyChanged(nameof(CurrentLocalPosition));
+            NotifyActivePositionFieldsChanged();
             RecalculateState(raiseLivePreview: true);
         }
 
@@ -1029,6 +1389,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 _rotationZText = FormatFloat(_rotationZ);
                 _currentLocalRotation = _initialLocalRotation;
                 _isRotationDirty = false;
+                SyncGlobalRotationTextsFromLocal();
                 _rotationError = null;
             }
             finally
@@ -1043,6 +1404,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(RotationYText));
             OnPropertyChanged(nameof(RotationZText));
             OnPropertyChanged(nameof(CurrentLocalRotation));
+            NotifyActiveRotationFieldsChanged();
             RecalculateState(raiseLivePreview: true);
         }
 
@@ -1109,6 +1471,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 _layer = _initialLayer;
                 _layerText = _layer.ToString(CultureInfo.InvariantCulture);
                 _layerError = null;
+                SyncGlobalTextsFromLocal();
             }
             finally
             {
@@ -1136,6 +1499,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(ScaleYText));
             OnPropertyChanged(nameof(ScaleZText));
             OnPropertyChanged(nameof(CurrentLocalScale));
+            NotifyActiveSpaceFieldsChanged();
             OnPropertyChanged(nameof(IsActive));
             OnPropertyChanged(nameof(EffectiveLiveIsActive));
             OnPropertyChanged(nameof(Layer));
@@ -1210,16 +1574,29 @@ namespace AssetStudio.Avalonia.ViewModels
             SaveCommand.NotifyCanExecuteChanged();
             QueueCommand.NotifyCanExecuteChanged();
 
-            var liveWorldLH = Scene3DGizmoMath.BuildUnityLocalMatrixLH(CurrentLocalPosition, CurrentLocalRotation, CurrentLocalScale) * _parentWorldMatrixLH;
-            var wp = liveWorldLH.Translation;
-            WorldPositionReadout = string.Create(
-                CultureInfo.InvariantCulture,
-                $"World: {FormatFloat(wp.X)}, {FormatFloat(wp.Y)}, {FormatFloat(wp.Z)}");
+            UpdateSpaceReadouts();
 
             if (raiseLivePreview && !HasValidationErrors)
             {
                 LivePreviewChanged?.Invoke();
             }
+        }
+
+        private void UpdateSpaceReadouts()
+        {
+            var wp = CurrentGlobalPosition;
+            var wr = CurrentGlobalEulerDegrees;
+            WorldPositionReadout = string.Create(
+                CultureInfo.InvariantCulture,
+                $"World: {FormatFloat(wp.X)}, {FormatFloat(wp.Y)}, {FormatFloat(wp.Z)}");
+
+            SecondarySpaceReadout = IsLocalSpace
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Global: Pos ({FormatFloat(wp.X)}, {FormatFloat(wp.Y)}, {FormatFloat(wp.Z)}) · Rot ({FormatFloat(wr.X)}°, {FormatFloat(wr.Y)}°, {FormatFloat(wr.Z)}°)")
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Local: Pos ({FormatFloat(_positionX)}, {FormatFloat(_positionY)}, {FormatFloat(_positionZ)}) · Rot ({FormatFloat(_rotationX)}°, {FormatFloat(_rotationY)}°, {FormatFloat(_rotationZ)}°)");
         }
 
         private static bool TryParseFiniteFloat(string? text, out float value)

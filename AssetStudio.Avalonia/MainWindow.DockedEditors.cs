@@ -50,6 +50,8 @@ public partial class MainWindow
     private string? _dockedTransformEditorSourcePath;
     private string? _dockedTransformEditorSerializedEntryName;
     private bool _dockedTransformLivePreviewApplied;
+    private Scene3DGizmoMode _preferredScene3DGizmoMode = Scene3DGizmoMode.Translate;
+    private Scene3DGizmoSpace _preferredScene3DGizmoSpace = Scene3DGizmoSpace.World;
 
     internal void UpdateDockedEditorHostVisibility()
     {
@@ -70,14 +72,17 @@ public partial class MainWindow
         }
     }
 
-    internal void CloseAllDockedEditors(bool restoreLivePreview = true)
+    internal void CloseAllDockedEditors(bool restoreLivePreview = true, bool deferHostVisibilityUpdate = false)
     {
-        CloseDockedMaterialEditor(restoreLivePreview);
-        CloseDockedMonoBehaviourEditor();
-        CloseDockedTexture2DEditor(restoreLivePreview);
-        CloseDockedMeshEditor(restoreLivePreview);
-        CloseDockedTransformEditor(restoreLivePreview);
-        UpdateDockedEditorHostVisibility();
+        CloseDockedMaterialEditor(restoreLivePreview, updateHostVisibility: false);
+        CloseDockedMonoBehaviourEditor(updateHostVisibility: false);
+        CloseDockedTexture2DEditor(restoreLivePreview, updateHostVisibility: false);
+        CloseDockedMeshEditor(restoreLivePreview, updateHostVisibility: false);
+        CloseDockedTransformEditor(restoreLivePreview, updateHostVisibility: false);
+        if (!deferHostVisibilityUpdate)
+        {
+            UpdateDockedEditorHostVisibility();
+        }
     }
 
     private void ShowDockedEditorHost()
@@ -102,7 +107,7 @@ public partial class MainWindow
         string? serializedEntryName,
         TypeTree? externalTypeTreeForBatch)
     {
-        CloseAllDockedEditors(restoreLivePreview: true);
+        CloseAllDockedEditors(restoreLivePreview: true, deferHostVisibilityUpdate: true);
 
         var editorVm = new MonoBehaviourEditorViewModel(
             item.Name,
@@ -144,7 +149,7 @@ public partial class MainWindow
         StatusStripUpdate($"Editing MonoBehaviour '{item.Name}' fields (docked panel).");
     }
 
-    internal void CloseDockedMonoBehaviourEditor()
+    internal void CloseDockedMonoBehaviourEditor(bool updateHostVisibility = true)
     {
         if (_dockedMonoBehaviourEditorVm != null)
         {
@@ -166,7 +171,10 @@ public partial class MainWindow
             DockedMonoBehaviourEditorPanel.IsVisible = false;
         }
 
-        UpdateDockedEditorHostVisibility();
+        if (updateHostVisibility)
+        {
+            UpdateDockedEditorHostVisibility();
+        }
     }
 
     private void OnDockedMonoBehaviourEditorRequestClose(bool confirmed)
@@ -302,7 +310,7 @@ public partial class MainWindow
         string sourcePath,
         string? serializedEntryName)
     {
-        CloseAllDockedEditors(restoreLivePreview: true);
+        CloseAllDockedEditors(restoreLivePreview: true, deferHostVisibilityUpdate: true);
 
         var editorVm = resolvedTexture != null
             ? new Texture2DEditorViewModel(resolvedTexture, originalThumbnailPngBytes: null, isDockedMode: true)
@@ -375,7 +383,7 @@ public partial class MainWindow
         }
     }
 
-    internal void CloseDockedTexture2DEditor(bool restoreLivePreview = true)
+    internal void CloseDockedTexture2DEditor(bool restoreLivePreview = true, bool updateHostVisibility = true)
     {
         if (_dockedTexture2DPreviewCts != null)
         {
@@ -407,7 +415,10 @@ public partial class MainWindow
             DockedTexture2DEditorPanel.IsVisible = false;
         }
 
-        UpdateDockedEditorHostVisibility();
+        if (updateHostVisibility)
+        {
+            UpdateDockedEditorHostVisibility();
+        }
 
         if (shouldRestore && !IsWindowClosingOrClosed)
         {
@@ -650,7 +661,7 @@ public partial class MainWindow
         string sourcePath,
         string? serializedEntryName)
     {
-        CloseAllDockedEditors(restoreLivePreview: true);
+        CloseAllDockedEditors(restoreLivePreview: true, deferHostVisibilityUpdate: true);
 
         resolvedMesh?.EnsureProcessed();
         var editorVm = resolvedMesh != null
@@ -689,7 +700,7 @@ public partial class MainWindow
         StatusStripUpdate($"Editing Mesh '{editorVm.AssetName}' (docked live 3D preview).");
     }
 
-    internal void CloseDockedMeshEditor(bool restoreLivePreview = true)
+    internal void CloseDockedMeshEditor(bool restoreLivePreview = true, bool updateHostVisibility = true)
     {
         if (_dockedMeshEditorVm != null)
         {
@@ -717,7 +728,10 @@ public partial class MainWindow
             DockedMeshEditorPanel.IsVisible = false;
         }
 
-        UpdateDockedEditorHostVisibility();
+        if (updateHostVisibility)
+        {
+            UpdateDockedEditorHostVisibility();
+        }
 
         if (shouldRestore && !IsWindowClosingOrClosed)
         {
@@ -914,15 +928,13 @@ public partial class MainWindow
 
         StatusStripUpdate($"Resolving Transform for '{item.Name}'...");
 
-        var goItem = await ResolveScene3DAssetItemAsync(
+        // Zero-I/O lookup first: avoid calling ResolveScene3DAssetItemAsync which forces LoadFilesForPreview
+        // and WaitForAssetsFileLoaded(5000ms) for the entire scene file just to edit one Transform.
+        var goItem = ResolveScene3DAssetItem(
             item.SourceFileName,
             item.GameObjectPathId,
             ClassIDType.GameObject,
             item.Name);
-        if (IsWindowClosingOrClosed)
-        {
-            return;
-        }
 
         string? sourcePath = goItem != null ? ResolveEditableSourceFilePath(goItem) : null;
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
@@ -966,31 +978,27 @@ public partial class MainWindow
             bool hasRealTransform = false;
             System.Numerics.Matrix4x4? resolvedParentWorldLH = null;
 
-            var go = goItem != null ? (goItem.Asset as GameObject ?? ResolveAssetForPreview(goItem) as GameObject) : null;
-            Transform? tr = null;
+            // Targeted O(depth) resolution when the SerializedFile is already in memory:
+            // materialize ONLY the target GameObject, its single Transform, and its direct m_Father chain
+            // instead of loading all 30,000+ objects in the entire scene file!
+            GameObject? go = goItem?.Asset as GameObject;
+            if (go == null && goItem?.SourceFile != null && goItem.SourceFile.TryGetObject(item.GameObjectPathId, out var existingGoObj))
+            {
+                go = existingGoObj as GameObject;
+            }
+            if (go == null && goItem?.Handle?.SourceFile != null)
+            {
+                go = ResolveAssetForPreview(goItem) as GameObject;
+            }
+
             if (go != null)
             {
-                EnsureLocalHierarchyObjectsLoadedForFile(go.assetsFile);
-                SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
-
                 goPathIdResolved = go.m_PathID;
                 if (!string.IsNullOrWhiteSpace(go.m_Name)) objectNameResolved = go.m_Name;
                 isActiveResolved = go.m_IsActive;
                 layerResolved = go.m_Layer;
 
-                tr = go.m_Transform;
-                if (tr == null && go.m_Components != null)
-                {
-                    for (int c = 0; c < go.m_Components.Length; c++)
-                    {
-                        if (go.m_Components[c].TryGet(out var comp) && comp is Transform foundTr)
-                        {
-                            tr = foundTr;
-                            break;
-                        }
-                    }
-                }
-
+                var tr = ResolveGameObjectTransformTargeted(go);
                 if (tr != null)
                 {
                     trPathIdResolved = tr.m_PathID;
@@ -998,17 +1006,7 @@ public partial class MainWindow
                     initRotResolved = new System.Numerics.Quaternion(tr.m_LocalRotation.X, tr.m_LocalRotation.Y, tr.m_LocalRotation.Z, tr.m_LocalRotation.W);
                     initScaleResolved = new System.Numerics.Vector3(tr.m_LocalScale.X, tr.m_LocalScale.Y, tr.m_LocalScale.Z);
                     hasRealTransform = true;
-
-                    if (tr.m_Father != null && !tr.m_Father.IsNull && tr.m_Father.TryGet(out var parentTr) && parentTr != null)
-                    {
-                        var cache = new Dictionary<Transform, System.Numerics.Matrix4x4>();
-                        var visiting = new HashSet<Transform>();
-                        resolvedParentWorldLH = Scene3DSceneBuilder.ResolveWorldMatrix(parentTr, cache, visiting);
-                    }
-                    else if (tr.m_Father == null || tr.m_Father.IsNull)
-                    {
-                        resolvedParentWorldLH = System.Numerics.Matrix4x4.Identity;
-                    }
+                    resolvedParentWorldLH = ResolveTransformParentWorldTargeted(tr);
                 }
             }
 
@@ -1155,7 +1153,7 @@ public partial class MainWindow
         string sourcePath,
         string? serializedEntryName)
     {
-        CloseAllDockedEditors(restoreLivePreview: true);
+        CloseAllDockedEditors(restoreLivePreview: true, deferHostVisibilityUpdate: true);
 
         var vm = new SceneTransformEditorViewModel(
             objectName: objectName,
@@ -1167,7 +1165,11 @@ public partial class MainWindow
             initialLocalScale: initialLocalScale,
             initialIsActive: initialIsActive,
             initialLayer: initialLayer,
-            parentWorldMatrixLH: parentWorldMatrixLH);
+            parentWorldMatrixLH: parentWorldMatrixLH)
+        {
+            GizmoMode = _preferredScene3DGizmoMode,
+            GizmoSpace = _preferredScene3DGizmoSpace
+        };
 
         _dockedTransformEditorVm = vm;
         _dockedTransformEditorSourcePath = sourcePath;
@@ -1191,6 +1193,7 @@ public partial class MainWindow
         {
             GLPreviewControl.Scene3DGizmoTransformUpdated += OnScene3DGizmoTransformUpdated;
             GLPreviewControl.Scene3DGizmoModeShortcutRequested += OnScene3DGizmoModeShortcutRequested;
+            GLPreviewControl.Scene3DGizmoSpaceToggleRequested += OnScene3DGizmoSpaceToggleRequested;
         }
 
         if (DockedTransformEditorPanel != null)
@@ -1215,8 +1218,13 @@ public partial class MainWindow
         if (!vm.CanEditTransform)
         {
             GLPreviewControl.DisableTransformGizmo();
+            ViewModel.Scene3DPreview.UpdateGizmoSpaceState(isActive: false, vm.GizmoSpace);
             return;
         }
+
+        _preferredScene3DGizmoMode = vm.GizmoMode;
+        _preferredScene3DGizmoSpace = vm.GizmoSpace;
+        ViewModel.Scene3DPreview.UpdateGizmoSpaceState(isActive: true, vm.GizmoSpace);
 
         var worldRh = vm.ComputeLiveWorldMatrixRH();
         GLPreviewControl.SetTransformGizmoState(
@@ -1252,12 +1260,31 @@ public partial class MainWindow
         }
     }
 
-    internal void CloseDockedTransformEditor(bool restoreLivePreview = true)
+    private void OnScene3DGizmoSpaceToggleRequested()
+    {
+        if (_dockedTransformEditorVm != null && !IsWindowClosingOrClosed)
+        {
+            _dockedTransformEditorVm.ToggleGizmoSpaceCommand.Execute();
+        }
+    }
+
+    private void OnScene3DGizmoSpaceChangedRequested(Scene3DGizmoSpace space)
+    {
+        _preferredScene3DGizmoSpace = space;
+        if (_dockedTransformEditorVm != null && !IsWindowClosingOrClosed)
+        {
+            _dockedTransformEditorVm.GizmoSpace = space;
+        }
+    }
+
+    internal void CloseDockedTransformEditor(bool restoreLivePreview = true, bool updateHostVisibility = true)
     {
         var sessionEdit = _dockedTransformSessionEdit;
         _dockedTransformSessionEdit = null;
         if (_dockedTransformEditorVm != null)
         {
+            _preferredScene3DGizmoMode = _dockedTransformEditorVm.GizmoMode;
+            _preferredScene3DGizmoSpace = _dockedTransformEditorVm.GizmoSpace;
             _dockedTransformEditorVm.LivePreviewChanged -= OnDockedTransformEditorLivePreviewChanged;
             _dockedTransformEditorVm.GizmoStateChanged -= SyncDockedTransformGizmo;
             _dockedTransformEditorVm.RequestClose -= OnDockedTransformEditorRequestClose;
@@ -1268,8 +1295,10 @@ public partial class MainWindow
         {
             GLPreviewControl.Scene3DGizmoTransformUpdated -= OnScene3DGizmoTransformUpdated;
             GLPreviewControl.Scene3DGizmoModeShortcutRequested -= OnScene3DGizmoModeShortcutRequested;
+            GLPreviewControl.Scene3DGizmoSpaceToggleRequested -= OnScene3DGizmoSpaceToggleRequested;
             GLPreviewControl.DisableTransformGizmo();
         }
+        ViewModel.Scene3DPreview.UpdateGizmoSpaceState(isActive: false, _preferredScene3DGizmoSpace);
 
         bool shouldRestore = restoreLivePreview && _dockedTransformLivePreviewApplied;
         _dockedTransformLivePreviewApplied = false;
@@ -1282,7 +1311,10 @@ public partial class MainWindow
             DockedTransformEditorPanel.IsVisible = false;
         }
 
-        UpdateDockedEditorHostVisibility();
+        if (updateHostVisibility)
+        {
+            UpdateDockedEditorHostVisibility();
+        }
 
         if (sessionEdit != null)
         {
@@ -1297,6 +1329,144 @@ public partial class MainWindow
         {
             GLPreviewControl?.ClearScene3DLiveTransformOverrides();
         }
+    }
+
+    internal Transform? ResolveGameObjectTransformTargeted(GameObject go)
+    {
+        if (go == null)
+        {
+            return null;
+        }
+
+        if (go.m_Transform != null)
+        {
+            return go.m_Transform;
+        }
+
+        if (go.m_Components == null)
+        {
+            return null;
+        }
+
+        var sf = go.assetsFile;
+        for (int c = 0; c < go.m_Components.Length; c++)
+        {
+            var ptr = go.m_Components[c];
+            if (ptr == null || ptr.IsNull)
+            {
+                continue;
+            }
+
+            if (ptr.TryGet(out var loadedComp) && loadedComp is Transform loadedTr)
+            {
+                go.m_Transform = loadedTr;
+                return loadedTr;
+            }
+
+            if (ptr.m_FileID == 0 && sf != null && TryMaterializeSingleObjectFromSerializedFile<Transform>(sf, ptr.m_PathID, out var materializedTr) && materializedTr != null)
+            {
+                go.m_Transform = materializedTr;
+                return materializedTr;
+            }
+        }
+
+        return null;
+    }
+
+    internal System.Numerics.Matrix4x4? ResolveTransformParentWorldTargeted(Transform tr)
+    {
+        if (tr.m_Father == null || tr.m_Father.IsNull)
+        {
+            return System.Numerics.Matrix4x4.Identity;
+        }
+
+        var chain = new List<Transform>(8);
+        var visited = new HashSet<long> { tr.m_PathID };
+        var fatherPtr = tr.m_Father;
+        var currentSf = tr.assetsFile;
+        int guard = 0;
+
+        while (fatherPtr != null && !fatherPtr.IsNull && guard++ < 64 && visited.Add(fatherPtr.m_PathID))
+        {
+            Transform? parentTr = null;
+            if (!fatherPtr.TryGet(out parentTr) || parentTr == null)
+            {
+                if (fatherPtr.m_FileID == 0 && currentSf != null)
+                {
+                    TryMaterializeSingleObjectFromSerializedFile(currentSf, fatherPtr.m_PathID, out parentTr);
+                }
+            }
+
+            if (parentTr == null)
+            {
+                return null;
+            }
+
+            chain.Add(parentTr);
+            currentSf = parentTr.assetsFile ?? currentSf;
+            fatherPtr = parentTr.m_Father;
+        }
+
+        var accum = System.Numerics.Matrix4x4.Identity;
+        for (int i = 0; i < chain.Count; i++)
+        {
+            var pt = chain[i];
+            accum *= Scene3DGizmoMath.BuildUnityLocalMatrixLH(
+                new System.Numerics.Vector3(pt.m_LocalPosition.X, pt.m_LocalPosition.Y, pt.m_LocalPosition.Z),
+                new System.Numerics.Quaternion(pt.m_LocalRotation.X, pt.m_LocalRotation.Y, pt.m_LocalRotation.Z, pt.m_LocalRotation.W),
+                new System.Numerics.Vector3(pt.m_LocalScale.X, pt.m_LocalScale.Y, pt.m_LocalScale.Z));
+        }
+
+        return accum;
+    }
+
+    internal bool TryMaterializeSingleObjectFromSerializedFile<T>(SerializedFile sf, long pathId, out T? resolved)
+        where T : AssetStudio.Object
+    {
+        resolved = null;
+        if (sf == null || pathId == 0)
+        {
+            return false;
+        }
+
+        if (sf.TryGetObject(pathId, out var existing) && existing is T existingTyped)
+        {
+            resolved = existingTyped;
+            return true;
+        }
+
+        if (sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(pathId, out var info) && info != null)
+        {
+            var classId = (ClassIDType)info.classID;
+            if (typeof(T) == typeof(Transform) && classId is not (ClassIDType.Transform or ClassIDType.RectTransform))
+            {
+                return false;
+            }
+            if (typeof(T) == typeof(MonoBehaviour) && classId != ClassIDType.MonoBehaviour)
+            {
+                return false;
+            }
+        }
+
+        var handle = TryFindIndexedHandle(sf.fileName, pathId);
+        if (handle != null)
+        {
+            handle.SourceFile ??= sf;
+            try
+            {
+                var obj = assetsManager.ResolveHandle(handle);
+                if (obj is T typed)
+                {
+                    resolved = typed;
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return false;
     }
 
     private void OnDockedTransformEditorLivePreviewChanged()

@@ -75,6 +75,7 @@ void main()
 
         public event Action<NumVec3, NumQuat, NumVec3>? Scene3DGizmoTransformUpdated;
         public event Action<Scene3DGizmoMode>? Scene3DGizmoModeShortcutRequested;
+        public event Action? Scene3DGizmoSpaceToggleRequested;
 
         internal bool IsTransformGizmoActive => scene3DGizmoEnabled && isScene3DMode && activeSceneViewModel != null;
         internal bool IsTransformGizmoDragging => scene3DGizmoDragAxis != Scene3DGizmoAxis.None;
@@ -89,13 +90,27 @@ void main()
             NumQuat localRot,
             NumVec3 localScale)
         {
+            var normalizedRot = localRot.LengthSquared() > 1e-12f ? NumQuat.Normalize(localRot) : NumQuat.Identity;
+            bool unchanged = scene3DGizmoEnabled == enabled
+                && scene3DGizmoMode == mode
+                && scene3DGizmoSpace == space
+                && scene3DGizmoWorldMatrixRH == liveWorldMatrixRH
+                && scene3DGizmoParentWorldLH == parentWorldMatrixLH
+                && scene3DGizmoLocalPos == localPos
+                && scene3DGizmoLocalRot == normalizedRot
+                && scene3DGizmoLocalScale == localScale;
+            if (unchanged)
+            {
+                return;
+            }
+
             scene3DGizmoEnabled = enabled;
             scene3DGizmoMode = mode;
             scene3DGizmoSpace = space;
             scene3DGizmoWorldMatrixRH = liveWorldMatrixRH;
             scene3DGizmoParentWorldLH = parentWorldMatrixLH;
             scene3DGizmoLocalPos = localPos;
-            scene3DGizmoLocalRot = localRot.LengthSquared() > 1e-12f ? NumQuat.Normalize(localRot) : NumQuat.Identity;
+            scene3DGizmoLocalRot = normalizedRot;
             scene3DGizmoLocalScale = localScale;
 
             if (!enabled)
@@ -163,6 +178,7 @@ void main()
             Scene3DGizmoMath.ComputeGizmoBasisRH(
                 scene3DGizmoWorldMatrixRH,
                 scene3DGizmoSpace,
+                scene3DGizmoMode,
                 out var pivot,
                 out var axisX,
                 out var axisY,
@@ -440,6 +456,7 @@ void main()
             Scene3DGizmoMath.ComputeGizmoBasisRH(
                 scene3DGizmoWorldMatrixRH,
                 scene3DGizmoSpace,
+                scene3DGizmoMode,
                 out var pivot,
                 out var axisX,
                 out var axisY,

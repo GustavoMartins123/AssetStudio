@@ -100,6 +100,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private string _selectedItemMaterialSummary = string.Empty;
     private string _selectedItemShadingModeBadge = string.Empty;
     private string _selectedItemFeaturesText = string.Empty;
+    private bool _isTransformGizmoActive;
+    private Scene3DGizmoSpace _gizmoSpace = Scene3DGizmoSpace.World;
 
     public Scene3DPreviewViewModel()
         : this(isShaderViewAvailable: null)
@@ -255,6 +257,15 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ClearSelectionCommand = new RelayCommand(
             () => ClearSelectionCore(raiseClearedEvent: true),
             () => HasSelectedItem);
+        SetGizmoLocalSpaceCommand = new RelayCommand(
+            () => GizmoSpaceChangedRequested?.Invoke(Scene3DGizmoSpace.Local),
+            () => _isTransformGizmoActive);
+        SetGizmoGlobalSpaceCommand = new RelayCommand(
+            () => GizmoSpaceChangedRequested?.Invoke(Scene3DGizmoSpace.World),
+            () => _isTransformGizmoActive);
+        ToggleGizmoSpaceCommand = new RelayCommand(
+            () => GizmoSpaceChangedRequested?.Invoke(_gizmoSpace == Scene3DGizmoSpace.Local ? Scene3DGizmoSpace.World : Scene3DGizmoSpace.Local),
+            () => _isTransformGizmoActive);
     }
 
     public event Action? FiltersChanged;
@@ -262,6 +273,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action? CameraChanged;
     public event Action? ExitSceneModeRequested;
     public event Action? CancelLoadingRequested;
+    public event Action<Scene3DGizmoSpace>? GizmoSpaceChangedRequested;
     public event Action<Scene3DRenderItem>? FocusInHierarchyRequested;
     public event Action<Scene3DRenderItem>? InspectMeshRequested;
     public event Action<Scene3DRenderItem>? InspectMaterialRequested;
@@ -1433,6 +1445,34 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         CameraPositionText = string.Create(
             CultureInfo.InvariantCulture,
             $"Pos: ({position.X:F1}, {position.Y:F1}, {position.Z:F1})");
+    }
+
+    public bool IsTransformGizmoActive => _isTransformGizmoActive;
+    public bool IsGizmoLocalSpace => _gizmoSpace == Scene3DGizmoSpace.Local;
+    public bool IsGizmoGlobalSpace => _gizmoSpace == Scene3DGizmoSpace.World;
+    public RelayCommand SetGizmoLocalSpaceCommand { get; }
+    public RelayCommand SetGizmoGlobalSpaceCommand { get; }
+    public RelayCommand ToggleGizmoSpaceCommand { get; }
+
+    public void UpdateGizmoSpaceState(bool isActive, Scene3DGizmoSpace space)
+    {
+        bool activeChanged = _isTransformGizmoActive != isActive;
+        bool spaceChanged = _gizmoSpace != space;
+        _isTransformGizmoActive = isActive;
+        _gizmoSpace = space;
+
+        if (activeChanged)
+        {
+            OnPropertyChanged(nameof(IsTransformGizmoActive));
+            SetGizmoLocalSpaceCommand.NotifyCanExecuteChanged();
+            SetGizmoGlobalSpaceCommand.NotifyCanExecuteChanged();
+            ToggleGizmoSpaceCommand.NotifyCanExecuteChanged();
+        }
+        if (spaceChanged)
+        {
+            OnPropertyChanged(nameof(IsGizmoLocalSpace));
+            OnPropertyChanged(nameof(IsGizmoGlobalSpace));
+        }
     }
 
     private void SetAllLayersVisible(bool visible)

@@ -599,11 +599,25 @@ public partial class MainWindow
             return choices;
         }
 
-        EnsureLocalHierarchyObjectsLoadedForFile(go.assetsFile);
-        SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+        var sf = go.assetsFile;
         foreach (var componentPtr in go.m_Components)
         {
-            if (componentPtr == null || !componentPtr.TryGet(out var component) || component is not MonoBehaviour mb)
+            if (componentPtr == null || componentPtr.IsNull)
+            {
+                continue;
+            }
+
+            MonoBehaviour? mb = null;
+            if (componentPtr.TryGet(out var component))
+            {
+                mb = component as MonoBehaviour;
+            }
+            else if (componentPtr.m_FileID == 0 && sf != null)
+            {
+                TryMaterializeSingleObjectFromSerializedFile(sf, componentPtr.m_PathID, out mb);
+            }
+
+            if (mb == null)
             {
                 continue;
             }

@@ -495,6 +495,25 @@ void main()
             UpdateScene3DShaderCameraSnapshot(sysView, sysProj, activeCamPos, nearPlane, farPlane);
         }
 
+        private long lastSceneLiveEditNotifyTimestamp;
+
+        internal void NotifySceneShaderLiveEditChanged(bool immediate = false)
+        {
+            if (!isScene3DMode || scene3DSuspendedByHiddenTab)
+            {
+                return;
+            }
+
+            MarkSceneShaderDirty();
+            long now = Stopwatch.GetTimestamp();
+            long prevNotify = Volatile.Read(ref lastSceneLiveEditNotifyTimestamp);
+            if (immediate || prevNotify == 0 || (now - prevNotify) * 1000.0 / Stopwatch.Frequency >= 12.0)
+            {
+                Volatile.Write(ref lastSceneLiveEditNotifyTimestamp, now);
+                SceneShaderLiveUpdateRequested?.Invoke();
+            }
+        }
+
         private void NotifySceneCameraMoved(bool pointerDrag = false)
         {
             if (!isScene3DMode)

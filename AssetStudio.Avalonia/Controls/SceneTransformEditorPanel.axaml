@@ -100,8 +100,8 @@
                         Padding="10,8"
                         IsEnabled="{Binding CanEditTransform}">
                     <StackPanel Spacing="10">
-                        <!-- Interactive 3D Gizmo Mode Bar -->
-                        <StackPanel Spacing="4">
+                        <!-- Interactive 3D Gizmo Mode & Coordinate Space Bar (Unity-style Local / Global) -->
+                        <StackPanel Spacing="6">
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4">
                                     <Button Content="Move"
@@ -123,29 +123,50 @@
                                             Padding="8,4"
                                             FontSize="11"
                                             Classes.accent="{Binding IsScaleMode}"
-                                            ToolTip.Tip="Scale along X, Y, Z handles or center cube in 3D viewport (key 3 or R in Orbit mode)"
+                                            ToolTip.Tip="Scale along Local X, Y, Z handles or center cube in 3D viewport (key 3 or R in Orbit mode)"
                                             Command="{Binding SetScaleModeCommand}" />
                                 </StackPanel>
-                                <Button Grid.Column="1"
-                                        Content="{Binding GizmoSpaceLabel}"
-                                        Classes="toolbar-btn"
-                                        Padding="8,4"
-                                        FontSize="11"
-                                        ToolTip.Tip="Toggle World / Local gizmo axes"
-                                        Command="{Binding ToggleGizmoSpaceCommand}" />
+                                <Border Grid.Column="1"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="2">
+                                    <StackPanel Orientation="Horizontal" Spacing="2">
+                                        <Button Content="Local"
+                                                Classes="toolbar-btn"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Classes.accent="{Binding IsLocalSpace}"
+                                                ToolTip.Tip="Local space: gizmo &amp; fields relative to object pivot and parent (shortcut: X)"
+                                                Command="{Binding SetLocalSpaceCommand}" />
+                                        <Button Content="Global"
+                                                Classes="toolbar-btn"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Classes.accent="{Binding IsGlobalSpace}"
+                                                ToolTip.Tip="Global space: gizmo &amp; fields aligned to world X, Y, Z axes (shortcut: X)"
+                                                Command="{Binding SetGlobalSpaceCommand}" />
+                                    </StackPanel>
+                                </Border>
                             </Grid>
-                            <TextBlock Text="{Binding WorldPositionReadout}"
+                            <TextBlock Text="{Binding SpaceHintText}"
+                                       FontSize="10.5"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                       TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding SecondarySpaceReadout}"
                                        FontFamily="{StaticResource AppMonoFontFamily}"
                                        FontSize="10.5"
                                        Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
-                                       TextTrimming="CharacterEllipsis" />
+                                       TextTrimming="CharacterEllipsis"
+                                       ToolTip.Tip="{Binding SecondarySpaceReadout}" />
                         </StackPanel>
 
-                        <!-- Position -->
+                        <!-- Position (Local or Global depending on active space) -->
                         <StackPanel Spacing="4">
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                                 <TextBlock Grid.Column="0"
-                                           Text="Local Position"
+                                           Text="{Binding PositionSectionTitle}"
                                            FontSize="12"
                                            FontWeight="SemiBold"
                                            VerticalAlignment="Center" />
@@ -159,24 +180,24 @@
                             <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
                                 <Grid Grid.Column="0" ColumnDefinitions="14,*" ColumnSpacing="4">
                                     <TextBlock Grid.Column="0" Text="X" FontSize="11" FontWeight="Bold" Foreground="#E05252" VerticalAlignment="Center" />
-                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding PositionXText, Mode=TwoWay}" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ActivePositionXText, Mode=TwoWay}" />
                                 </Grid>
                                 <Grid Grid.Column="1" ColumnDefinitions="14,*" ColumnSpacing="4">
                                     <TextBlock Grid.Column="0" Text="Y" FontSize="11" FontWeight="Bold" Foreground="#48B858" VerticalAlignment="Center" />
-                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding PositionYText, Mode=TwoWay}" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ActivePositionYText, Mode=TwoWay}" />
                                 </Grid>
                                 <Grid Grid.Column="2" ColumnDefinitions="14,*" ColumnSpacing="4">
                                     <TextBlock Grid.Column="0" Text="Z" FontSize="11" FontWeight="Bold" Foreground="#4C8EF0" VerticalAlignment="Center" />
-                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding PositionZText, Mode=TwoWay}" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ActivePositionZText, Mode=TwoWay}" />
                                 </Grid>
                             </Grid>
                         </StackPanel>
 
-                        <!-- Rotation (deg) -->
+                        <!-- Rotation (Local or Global depending on active space) -->
                         <StackPanel Spacing="4">
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                                 <TextBlock Grid.Column="0"
-                                           Text="Rotation (deg)"
+                                           Text="{Binding RotationSectionTitle}"
                                            FontSize="12"
                                            FontWeight="SemiBold"
                                            VerticalAlignment="Center" />
@@ -190,24 +211,24 @@
                             <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
                                 <Grid Grid.Column="0" ColumnDefinitions="14,*" ColumnSpacing="4">
                                     <TextBlock Grid.Column="0" Text="X" FontSize="11" FontWeight="Bold" Foreground="#E05252" VerticalAlignment="Center" />
-                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding RotationXText, Mode=TwoWay}" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ActiveRotationXText, Mode=TwoWay}" />
                                 </Grid>
                                 <Grid Grid.Column="1" ColumnDefinitions="14,*" ColumnSpacing="4">
                                     <TextBlock Grid.Column="0" Text="Y" FontSize="11" FontWeight="Bold" Foreground="#48B858" VerticalAlignment="Center" />
-                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding RotationYText, Mode=TwoWay}" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ActiveRotationYText, Mode=TwoWay}" />
                                 </Grid>
                                 <Grid Grid.Column="2" ColumnDefinitions="14,*" ColumnSpacing="4">
                                     <TextBlock Grid.Column="0" Text="Z" FontSize="11" FontWeight="Bold" Foreground="#4C8EF0" VerticalAlignment="Center" />
-                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding RotationZText, Mode=TwoWay}" />
+                                    <TextBox Grid.Column="1" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11.5" Text="{Binding ActiveRotationZText, Mode=TwoWay}" />
                                 </Grid>
                             </Grid>
                         </StackPanel>
 
-                        <!-- Scale -->
+                        <!-- Local Scale -->
                         <StackPanel Spacing="4">
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                                 <TextBlock Grid.Column="0"
-                                           Text="Scale"
+                                           Text="{Binding ScaleSectionTitle}"
                                            FontSize="12"
                                            FontWeight="SemiBold"
                                            VerticalAlignment="Center" />

@@ -4793,17 +4793,29 @@ public static class Scene3DSceneBuilder
 /// </summary>
 public static class Scene3DRayPicker
 {
-    private readonly struct AabbCandidate
+    public readonly struct AabbCandidate
     {
-        public AabbCandidate(Scene3DRenderItem item, float tAabb, Matrix4x4 world)
+        public AabbCandidate(
+            Scene3DRenderItem item,
+            float tEnter,
+            float tExit,
+            float aabbVolume,
+            Matrix4x4 world)
         {
             Item = item;
-            TAabb = tAabb;
+            TEnter = tEnter;
+            TExit = tExit;
+            TAabb = tEnter >= 0f ? tEnter : 0f;
+            AabbVolume = aabbVolume;
             World = world;
         }
 
         public Scene3DRenderItem Item { get; }
+        public float TEnter { get; }
+        public float TExit { get; }
         public float TAabb { get; }
+        public bool IsEnclosing => TEnter < 0f;
+        public float AabbVolume { get; }
         public Matrix4x4 World { get; }
     }
 
@@ -4854,28 +4866,22 @@ public static class Scene3DRayPicker
         return true;
     }
 
-    public static Scene3DPickHit? PickClosestItem(
+    public static List<AabbCandidate> CollectRayAabbCandidates(
         System.Numerics.Vector3 rayOrigin,
-        System.Numerics.Vector3 rayDirection,
+        System.Numerics.Vector3 normalizedRayDirection,
         Scene3DPreviewSnapshot snapshot,
         Func<Scene3DRenderItem, bool>? visibilityFilter = null,
-        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshesByMeshIndex = null,
-        Func<Scene3DRenderItem, Matrix4x4?>? worldMatrixOverride = null)
+        Func<Scene3DRenderItem, Matrix4x4?>? worldMatrixOverride = null,
+        float minDistance = 0f)
     {
+        var candidates = new List<AabbCandidate>(32);
         if (snapshot == null || snapshot.Items.Count == 0)
         {
-            return null;
+            return candidates;
         }
 
-        float dirLenSq = rayDirection.LengthSquared();
-        if (!float.IsFinite(dirLenSq) || dirLenSq < 1e-12f)
-        {
-            return null;
-        }
-
-        var dir = rayDirection / MathF.Sqrt(dirLenSq);
         var items = snapshot.Items;
-        var candidates = new List<AabbCandidate>(32);
+        float clampedMinDist = float.IsFinite(minDistance) && minDistance > 0f ? minDistance : 0f;
 
         for (int i = 0; i < items.Count; i++)
         {
@@ -4901,29 +4907,78 @@ public static class Scene3DRayPicker
                 world = overriddenWorld;
             }
 
-            if (TryIntersectRayAabb(rayOrigin, dir, worldMin, worldMax, out float tEnter, out float tExit))
+            if (TryIntersectRayAabb(rayOrigin, normalizedRayDirection, worldMin, worldMax, out float tEnter, out float tExit))
             {
-                if (tExit < 0f) continue;
-                float tAabb = tEnter >= 0f ? tEnter : 0f;
-                candidates.Add(new AabbCandidate(item, tAabb, world));
+                if (tExit < clampedMinDist) continue;
+                var size = System.Numerics.Vector3.Max(worldMax - worldMin, System.Numerics.Vector3.Zero);
+                float volume = size.X * size.Y * size.Z;
+                if (!float.IsFinite(volume))
+                {
+                    volume = float.PositiveInfinity;
+                }
+                candidates.Add(new AabbCandidate(item, tEnter, tExit, volume, world));
             }
         }
 
+        candidates.Sort(static (a, b) =>
+        {
+            int cmp = a.TAabb.CompareTo(b.TAabb);
+            if (cmp != 0) return cmp;
+            return a.TExit.CompareTo(b.TExit);
+        });
+
+        return candidates;
+    }
+
+    public static Scene3DPickHit? PickClosestItem(
+        System.Numerics.Vector3 rayOrigin,
+        System.Numerics.Vector3 rayDirection,
+        Scene3DPreviewSnapshot snapshot,
+        Func<Scene3DRenderItem, bool>? visibilityFilter = null,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshesByMeshIndex = null,
+        Func<Scene3DRenderItem, Matrix4x4?>? worldMatrixOverride = null,
+        Func<int, Scene3DOccluderMesh?>? resolveMeshTriangles = null,
+        float minDistance = 0f)
+    {
+        if (snapshot == null || snapshot.Items.Count == 0)
+        {
+            return null;
+        }
+
+        float dirLenSq = rayDirection.LengthSquared();
+        if (!float.IsFinite(dirLenSq) || dirLenSq < 1e-12f)
+        {
+            return null;
+        }
+
+        var dir = rayDirection / MathF.Sqrt(dirLenSq);
+        float clampedMinDist = float.IsFinite(minDistance) && minDistance > 0f ? minDistance : 0f;
+        var candidates = CollectRayAabbCandidates(rayOrigin, dir, snapshot, visibilityFilter, worldMatrixOverride, clampedMinDist);
         if (candidates.Count == 0)
         {
             return null;
         }
 
-        candidates.Sort(static (a, b) => a.TAabb.CompareTo(b.TAabb));
-
         var uniqueMeshes = snapshot.UniqueMeshes;
-        float bestDist = float.PositiveInfinity;
-        Scene3DPickHit? bestHit = null;
+        float bestFrontTriDist = float.PositiveInfinity;
+        Scene3DPickHit? bestFrontTriHit = null;
+
+        float bestBackTriDist = float.PositiveInfinity;
+        Scene3DPickHit? bestBackTriHit = null;
+
+        float bestNonEnclosingAabbDist = float.PositiveInfinity;
+        Scene3DPickHit? bestNonEnclosingAabbHit = null;
+
+        float bestEnclosingAabbExitDist = float.PositiveInfinity;
+        float bestEnclosingAabbVolume = float.PositiveInfinity;
+        Scene3DPickHit? bestEnclosingAabbHit = null;
 
         for (int i = 0; i < candidates.Count; i++)
         {
             var candidate = candidates[i];
-            if (candidate.TAabb > bestDist)
+            // Only early-out once a real front-facing triangle hit is closer than all remaining AABBs.
+            // Never allow an AABB fallback or an enclosing room box (TAabb == 0) to abort testing interior objects!
+            if (candidate.TAabb > bestFrontTriDist)
             {
                 break;
             }
@@ -4943,6 +4998,15 @@ public static class Scene3DRayPicker
                 }
             }
 
+            if (occMesh == null && resolveMeshTriangles != null)
+            {
+                var resolved = resolveMeshTriangles(item.MeshIndex);
+                if (resolved is { IsValid: true })
+                {
+                    occMesh = resolved;
+                }
+            }
+
             var candidateWorld = candidate.World;
             if (occMesh != null && Matrix4x4.Invert(candidateWorld, out var invWorld))
             {
@@ -4952,15 +5016,40 @@ public static class Scene3DRayPicker
                 if (float.IsFinite(localDirLenSq) && localDirLenSq > 1e-12f)
                 {
                     var localDir = localDirUnnorm / MathF.Sqrt(localDirLenSq);
-                    if (TryIntersectOccluderMesh(localOrigin, localDir, occMesh, out float localT))
+                    bool isDoubleSided = item.IsDoubleSided || item.AlphaMode != 0 || item.IsCollider;
+                    bool flipWinding = Scene3DOcclusionCuller.ComputeUpper3x3Determinant(in candidateWorld) < 0f;
+
+                    if (TryIntersectOccluderMesh(
+                        localOrigin,
+                        localDir,
+                        occMesh,
+                        isDoubleSided,
+                        flipWinding,
+                        out float frontLocalT,
+                        out float backLocalT))
                     {
-                        var localHit = localOrigin + localDir * localT;
-                        var worldHit = System.Numerics.Vector3.Transform(localHit, candidateWorld);
-                        float worldDist = System.Numerics.Vector3.Dot(worldHit - rayOrigin, dir);
-                        if (float.IsFinite(worldDist) && worldDist >= 0f && worldDist < bestDist)
+                        if (float.IsFinite(frontLocalT))
                         {
-                            bestDist = worldDist;
-                            bestHit = new Scene3DPickHit(item, worldDist, worldHit, UsedTriangleTest: true);
+                            var localHit = localOrigin + localDir * frontLocalT;
+                            var worldHit = System.Numerics.Vector3.Transform(localHit, candidateWorld);
+                            float worldDist = System.Numerics.Vector3.Dot(worldHit - rayOrigin, dir);
+                            if (float.IsFinite(worldDist) && worldDist >= clampedMinDist && worldDist < bestFrontTriDist)
+                            {
+                                bestFrontTriDist = worldDist;
+                                bestFrontTriHit = new Scene3DPickHit(item, worldDist, worldHit, UsedTriangleTest: true);
+                            }
+                        }
+
+                        if (float.IsFinite(backLocalT))
+                        {
+                            var localHit = localOrigin + localDir * backLocalT;
+                            var worldHit = System.Numerics.Vector3.Transform(localHit, candidateWorld);
+                            float worldDist = System.Numerics.Vector3.Dot(worldHit - rayOrigin, dir);
+                            if (float.IsFinite(worldDist) && worldDist >= clampedMinDist && worldDist < bestBackTriDist)
+                            {
+                                bestBackTriDist = worldDist;
+                                bestBackTriHit = new Scene3DPickHit(item, worldDist, worldHit, UsedTriangleTest: true);
+                            }
                         }
                     }
 
@@ -4969,19 +5058,51 @@ public static class Scene3DRayPicker
                 }
             }
 
-            // Fallback to AABB hit distance when mesh triangles are not available yet.
-            if (candidate.TAabb < bestDist)
+            // Fallback to AABB hit distance ONLY when mesh triangles are unavailable.
+            // Strictly separate non-enclosing interior/foreground boxes from enclosing room/house boxes so
+            // standing inside a room AABB (tEnter < 0) NEVER steals clicks from objects inside the room!
+            if (!candidate.IsEnclosing)
             {
-                bestDist = candidate.TAabb;
-                bestHit = new Scene3DPickHit(
-                    item,
-                    candidate.TAabb,
-                    rayOrigin + dir * candidate.TAabb,
-                    UsedTriangleTest: false);
+                float hitDist = MathF.Max(candidate.TEnter, clampedMinDist);
+                if (hitDist < bestNonEnclosingAabbDist)
+                {
+                    bestNonEnclosingAabbDist = hitDist;
+                    bestNonEnclosingAabbHit = new Scene3DPickHit(
+                        item,
+                        hitDist,
+                        rayOrigin + dir * hitDist,
+                        UsedTriangleTest: false);
+                }
+            }
+            else
+            {
+                float exitDist = MathF.Max(candidate.TExit, clampedMinDist);
+                bool isCloserEnclosing = exitDist < bestEnclosingAabbExitDist - 1e-3f
+                    || (MathF.Abs(exitDist - bestEnclosingAabbExitDist) <= 1e-3f && candidate.AabbVolume < bestEnclosingAabbVolume);
+                if (isCloserEnclosing)
+                {
+                    bestEnclosingAabbExitDist = exitDist;
+                    bestEnclosingAabbVolume = candidate.AabbVolume;
+                    bestEnclosingAabbHit = new Scene3DPickHit(
+                        item,
+                        exitDist,
+                        rayOrigin + dir * exitDist,
+                        UsedTriangleTest: false);
+                }
             }
         }
 
-        return bestHit;
+        if (bestFrontTriHit != null)
+        {
+            return bestFrontTriHit;
+        }
+
+        if (bestBackTriHit != null)
+        {
+            return bestBackTriHit;
+        }
+
+        return bestNonEnclosingAabbHit ?? bestEnclosingAabbHit;
     }
 
     public static bool TryIntersectRayAabb(
@@ -5026,9 +5147,13 @@ public static class Scene3DRayPicker
         System.Numerics.Vector3 localOrigin,
         System.Numerics.Vector3 localDir,
         Scene3DOccluderMesh mesh,
-        out float bestLocalT)
+        bool isDoubleSided,
+        bool flipWinding,
+        out float bestFrontLocalT,
+        out float bestBackLocalT)
     {
-        bestLocalT = float.PositiveInfinity;
+        bestFrontLocalT = float.PositiveInfinity;
+        bestBackLocalT = float.PositiveInfinity;
         var positions = mesh.Positions;
         var indices = mesh.Indices;
         int vertexCount = positions.Length / 3;
@@ -5051,9 +5176,20 @@ public static class Scene3DRayPicker
             var v1 = new System.Numerics.Vector3(positions[o1], positions[o1 + 1], positions[o1 + 2]);
             var v2 = new System.Numerics.Vector3(positions[o2], positions[o2 + 1], positions[o2 + 2]);
 
-            if (TryIntersectRayTriangle(localOrigin, localDir, v0, v1, v2, out float t) && t < bestLocalT)
+            if (TryIntersectRayTriangle(localOrigin, localDir, v0, v1, v2, out float t, out float det))
             {
-                bestLocalT = t;
+                bool isFront = isDoubleSided || (flipWinding ? det < 0f : det > 0f);
+                if (isFront)
+                {
+                    if (t < bestFrontLocalT)
+                    {
+                        bestFrontLocalT = t;
+                    }
+                }
+                else if (t < bestBackLocalT)
+                {
+                    bestBackLocalT = t;
+                }
                 hitAny = true;
             }
         }
@@ -5071,13 +5207,24 @@ public static class Scene3DRayPicker
         System.Numerics.Vector3 v1,
         System.Numerics.Vector3 v2,
         out float t)
+        => TryIntersectRayTriangle(origin, dir, v0, v1, v2, out t, out _);
+
+    public static bool TryIntersectRayTriangle(
+        System.Numerics.Vector3 origin,
+        System.Numerics.Vector3 dir,
+        System.Numerics.Vector3 v0,
+        System.Numerics.Vector3 v1,
+        System.Numerics.Vector3 v2,
+        out float t,
+        out float det)
     {
         t = 0f;
+        det = 0f;
         const float epsilon = 1e-7f;
         var edge1 = v1 - v0;
         var edge2 = v2 - v0;
         var pvec = System.Numerics.Vector3.Cross(dir, edge2);
-        float det = System.Numerics.Vector3.Dot(edge1, pvec);
+        det = System.Numerics.Vector3.Dot(edge1, pvec);
         if (MathF.Abs(det) < epsilon)
         {
             return false;

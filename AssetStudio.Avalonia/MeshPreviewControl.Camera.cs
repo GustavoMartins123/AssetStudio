@@ -534,6 +534,12 @@ namespace AssetStudio.Avalonia
                     e.Handled = true;
                     return;
                 }
+                if (e.Key == Key.X)
+                {
+                    Scene3DGizmoSpaceToggleRequested?.Invoke();
+                    e.Handled = true;
+                    return;
+                }
             }
 
             if (!isCtrl && IsUnifiedSceneRendererActive)

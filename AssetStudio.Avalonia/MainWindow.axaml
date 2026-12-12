@@ -1609,6 +1609,30 @@
                                             IsEnabled="{Binding Scene3DPreview.CanEditSelectedTransform}"
                                             ToolTip.Tip="Edit Position, Rotation, Scale and Active state live in the 3D scene"
                                             Command="{Binding Scene3DPreview.EditSelectedTransformCommand}" />
+                                    <Border Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="1"
+                                            IsVisible="{Binding Scene3DPreview.IsTransformGizmoActive}"
+                                            VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" Spacing="1">
+                                            <Button Content="Local"
+                                                    Height="20"
+                                                    Padding="6,0"
+                                                    FontSize="10.5"
+                                                    Classes.accent="{Binding Scene3DPreview.IsGizmoLocalSpace}"
+                                                    ToolTip.Tip="Local gizmo &amp; Transform space (shortcut: X)"
+                                                    Command="{Binding Scene3DPreview.SetGizmoLocalSpaceCommand}" />
+                                            <Button Content="Global"
+                                                    Height="20"
+                                                    Padding="6,0"
+                                                    FontSize="10.5"
+                                                    Classes.accent="{Binding Scene3DPreview.IsGizmoGlobalSpace}"
+                                                    ToolTip.Tip="Global world gizmo &amp; Transform space (shortcut: X)"
+                                                    Command="{Binding Scene3DPreview.SetGizmoGlobalSpaceCommand}" />
+                                        </StackPanel>
+                                    </Border>
                                     <Button Content="Edit Mesh"
                                             Height="22"
                                             Padding="7,1"

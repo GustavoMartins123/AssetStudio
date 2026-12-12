@@ -314,7 +314,7 @@
                                                                      FontSize="11"
                                                                      Text="{Binding PickerSearchText, Mode=TwoWay}" />
                                                             <ScrollViewer MaxHeight="200" VerticalScrollBarVisibility="Auto">
-                                                                <ItemsControl ItemsSource="{Binding FilteredPickerTextures}">
+                                                                <ItemsControl ItemsSource="{Binding ActivePickerTextures}">
                                                                     <ItemsControl.ItemTemplate>
                                                                         <DataTemplate x:DataType="vm:MaterialTextureChoice" x:CompileBindings="True">
                                                                             <Button HorizontalAlignment="Stretch"

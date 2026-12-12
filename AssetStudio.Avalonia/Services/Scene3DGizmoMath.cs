@@ -117,9 +117,22 @@ public static class Scene3DGizmoMath
         out Vector3 axisX,
         out Vector3 axisY,
         out Vector3 axisZ)
+        => ComputeGizmoBasisRH(liveWorldRH, space, Scene3DGizmoMode.Translate, out pivotRH, out axisX, out axisY, out axisZ);
+
+    public static void ComputeGizmoBasisRH(
+        Matrix4x4 liveWorldRH,
+        Scene3DGizmoSpace space,
+        Scene3DGizmoMode mode,
+        out Vector3 pivotRH,
+        out Vector3 axisX,
+        out Vector3 axisY,
+        out Vector3 axisZ)
     {
         pivotRH = SanitizeVec3(liveWorldRH.Translation, Vector3.Zero);
-        if (space == Scene3DGizmoSpace.World)
+        // Just like Unity, Scale handles always align with the Transform's Local axes because
+        // Unity Transforms store scale strictly in local space. Move & Rotate obey Global/Local space.
+        Scene3DGizmoSpace effectiveSpace = mode == Scene3DGizmoMode.Scale ? Scene3DGizmoSpace.Local : space;
+        if (effectiveSpace == Scene3DGizmoSpace.World)
         {
             axisX = Vector3.UnitX;
             axisY = Vector3.UnitY;
@@ -134,6 +147,52 @@ public static class Scene3DGizmoMath
         axisX = rx.LengthSquared() > 1e-8f ? Vector3.Normalize(rx) : Vector3.UnitX;
         axisY = ry.LengthSquared() > 1e-8f ? Vector3.Normalize(ry) : Vector3.UnitY;
         axisZ = rz.LengthSquared() > 1e-8f ? Vector3.Normalize(rz) : Vector3.UnitZ;
+    }
+
+    public static Quaternion ExtractParentWorldRotationLH(Matrix4x4 parentWorldLH)
+    {
+        if (Matrix4x4.Decompose(parentWorldLH, out _, out var qParent, out _) && qParent.LengthSquared() > 1e-12f)
+        {
+            return Quaternion.Normalize(qParent);
+        }
+
+        return Quaternion.Identity;
+    }
+
+    public static Vector3 LocalPositionLHToWorldPositionLH(Vector3 localPosLH, Matrix4x4 parentWorldLH)
+    {
+        var world = Vector3.Transform(localPosLH, parentWorldLH);
+        return SanitizeVec3(world, localPosLH);
+    }
+
+    public static Vector3 WorldPositionLHToLocalPositionLH(Vector3 worldPosLH, Matrix4x4 parentWorldLH)
+    {
+        if (Matrix4x4.Invert(parentWorldLH, out var invParent))
+        {
+            var local = Vector3.Transform(worldPosLH, invParent);
+            return SanitizeVec3(local, worldPosLH);
+        }
+
+        return worldPosLH;
+    }
+
+    public static Quaternion LocalRotationLHToWorldRotationLH(Quaternion localRotLH, Matrix4x4 parentWorldLH)
+    {
+        var qLocal = localRotLH.LengthSquared() > 1e-12f ? Quaternion.Normalize(localRotLH) : Quaternion.Identity;
+        var qParent = ExtractParentWorldRotationLH(parentWorldLH);
+        var rWorld = Matrix4x4.CreateFromQuaternion(qLocal) * Matrix4x4.CreateFromQuaternion(qParent);
+        var qWorld = Quaternion.CreateFromRotationMatrix(rWorld);
+        return qWorld.LengthSquared() > 1e-12f ? Quaternion.Normalize(qWorld) : qLocal;
+    }
+
+    public static Quaternion WorldRotationLHToLocalRotationLH(Quaternion worldRotLH, Matrix4x4 parentWorldLH)
+    {
+        var qWorld = worldRotLH.LengthSquared() > 1e-12f ? Quaternion.Normalize(worldRotLH) : Quaternion.Identity;
+        var qParent = ExtractParentWorldRotationLH(parentWorldLH);
+        var rParentInv = Matrix4x4.Transpose(Matrix4x4.CreateFromQuaternion(qParent));
+        var rLocal = Matrix4x4.CreateFromQuaternion(qWorld) * rParentInv;
+        var qLocal = Quaternion.CreateFromRotationMatrix(rLocal);
+        return qLocal.LengthSquared() > 1e-12f ? Quaternion.Normalize(qLocal) : qWorld;
     }
 
     public static float ComputeGizmoWorldScale(Vector3 pivotRH, Vector3 cameraPosRH)
