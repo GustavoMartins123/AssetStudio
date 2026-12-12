@@ -1401,15 +1401,16 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             EmitInst(body, DxbcOpcode.DclConstantBuffer, 0, [OpCb(0, 8)]);
             EmitInst(body, DxbcOpcode.DclInput, 0, [OpReg(DxbcOperandType.Input, 0, 0xF)]);
             EmitInst(body, DxbcOpcode.DclOutputSiv, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), (uint)DxbcSystemValue.Position]);
-            EmitInst(body, DxbcOpcode.DclTemps, 0, [1u]);
+            EmitInst(body, DxbcOpcode.DclTemps, 0, [2u]);
 
             // r0 = mul(v0, unity_ObjectToWorld)
             EmitMatrixTransformFromInput(body, 0, 0, 0, 0);
-            // o0 = mul(r0, unity_MatrixVP)
-            EmitInst(body, DxbcOpcode.Mul, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 0), OpCbSrc(0, 4)]);
-            EmitInst(body, DxbcOpcode.Mad, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 1), OpCbSrc(0, 5), OpSrc(DxbcOperandType.Output, 0)]);
-            EmitInst(body, DxbcOpcode.Mad, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 2), OpCbSrc(0, 6), OpSrc(DxbcOperandType.Output, 0)]);
-            EmitInst(body, DxbcOpcode.Mad, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 3), OpCbSrc(0, 7), OpSrc(DxbcOperandType.Output, 0)]);
+            // r1 = mul(r0, unity_MatrixVP); o0 = r1 (DXBC output registers are write-only; reading o0 crashes WARP)
+            EmitInst(body, DxbcOpcode.Mul, 0, [OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 0), OpCbSrc(0, 4)]);
+            EmitInst(body, DxbcOpcode.Mad, 0, [OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 1), OpCbSrc(0, 5), OpSrc(DxbcOperandType.Temp, 1)]);
+            EmitInst(body, DxbcOpcode.Mad, 0, [OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 2), OpCbSrc(0, 6), OpSrc(DxbcOperandType.Temp, 1)]);
+            EmitInst(body, DxbcOpcode.Mad, 0, [OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 3), OpCbSrc(0, 7), OpSrc(DxbcOperandType.Temp, 1)]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrc(DxbcOperandType.Temp, 1)]);
             EmitInst(body, DxbcOpcode.Ret, 0, []);
 
             var bytecode = Assemble(DxbcShaderStage.Vertex, 5, 0,
