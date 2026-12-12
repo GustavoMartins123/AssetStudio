@@ -396,6 +396,38 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void MeshPreviewSolidRanges_MergesAdjacentCompatibleSubmeshes_AndPreservesPassOrder()
+        {
+            var opaque = new List<MeshPreviewControl.SolidDrawRange>();
+            var transparent = new List<MeshPreviewControl.SolidDrawRange>();
+            var tint = new global::OpenTK.Mathematics.Vector4(0.4f, 0.6f, 0.8f, 1f);
+
+            MeshPreviewControl.BuildSolidDrawRanges(
+                indexLength: 24,
+                counts: new[] { 6, 6, 6, 6 },
+                tints: new[] { tint, tint, global::OpenTK.Mathematics.Vector4.One, global::OpenTK.Mathematics.Vector4.One },
+                textures: new[] { 4, 4, 5, 5 },
+                textureMap: null,
+                hasAlpha: new[] { false, false, false, true },
+                opaque,
+                transparent);
+
+            Assert.Equal(
+                new[]
+                {
+                    new MeshPreviewControl.SolidDrawRange(0, 12, 4, tint),
+                    new MeshPreviewControl.SolidDrawRange(12, 6, 5, global::OpenTK.Mathematics.Vector4.One)
+                },
+                opaque);
+            Assert.Equal(
+                new[]
+                {
+                    new MeshPreviewControl.SolidDrawRange(18, 6, 5, global::OpenTK.Mathematics.Vector4.One)
+                },
+                transparent);
+        }
+
+        [Fact]
         public void MaterialPbrApproximationResolver_PrioritizesDeclaredMainTextureFlag_AndPreservesFallbackDiffuseAndFoliageSlots()
         {
             // 1) Shader declaring [MainTexture] (0x200) on _CustomAlbedo overrides _MainTex/_BaseMap

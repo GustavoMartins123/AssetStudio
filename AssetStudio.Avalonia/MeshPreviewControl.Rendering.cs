@@ -986,6 +986,41 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        internal readonly record struct SolidDrawRange(int Offset, int Count, int Texture, Vector4 Tint);
+
+        private readonly List<SolidDrawRange> solidOpaqueRanges = new();
+        private readonly List<SolidDrawRange> solidTransparentRanges = new();
+        private readonly List<(int SubMeshIndex, int OffsetElements, int IndexCount)> skinnedOpaqueRanges = new();
+        private readonly List<(int SubMeshIndex, int OffsetElements, int IndexCount)> skinnedTransparentRanges = new();
+
+        internal static void BuildSolidDrawRanges(int indexLength, int[] counts, Vector4[]? tints,
+            int[]? textures, int[]? textureMap, bool[]? hasAlpha,
+            List<SolidDrawRange> opaque, List<SolidDrawRange> transparent)
+        {
+            opaque.Clear();
+            transparent.Clear();
+            int offset = 0;
+            for (int i = 0; i < counts.Length && offset < indexLength; i++)
+            {
+                int count = Math.Min(counts[i], indexLength - offset);
+                if (count <= 0) continue;
+                int texture = ResolveSubMeshTextureId(textures, textureMap, i);
+                var tint = tints != null && i < tints.Length ? tints[i] : Vector4.One;
+                var ranges = IsSubMeshTransparent(i, textureMap, hasAlpha, tint) ? transparent : opaque;
+                // Keep both pass orders stable. A partial triangle must never join the next range.
+                if (ranges.Count > 0 && ranges[^1] is var last && last.Offset + last.Count == offset
+                    && last.Count % 3 == 0 && last.Texture == texture && last.Tint == tint)
+                {
+                    ranges[^1] = last with { Count = last.Count + count };
+                }
+                else
+                {
+                    ranges.Add(new SolidDrawRange(offset, count, texture, tint));
+                }
+                offset += count;
+            }
+        }
+
         private void RenderMeshSolidPass(int[] indices)
         {
             if (!isGles)
@@ -1016,84 +1051,44 @@ namespace AssetStudio.Avalonia
 
             if (drawBySubMesh && localSubMeshIndexCounts != null)
             {
-                var drawRanges = new List<(int SubMeshIndex, int OffsetElements, int IndexCount, int TexId, Vector4 Tint, bool IsTransparent)>(localSubMeshIndexCounts.Length);
-                int flatOffsetElements = 0;
-                bool hasOpaque = false;
-                bool hasTransparent = false;
+                BuildSolidDrawRanges(indices.Length, localSubMeshIndexCounts, localMaterialTints,
+                    effectiveTextures ? localTextureIds : null, previewSubMeshTextureMap,
+                    effectiveTextures ? localTextureHasAlpha : null, solidOpaqueRanges, solidTransparentRanges);
 
-                for (int i = 0; i < localSubMeshIndexCounts.Length; i++)
-                {
-                    int indexCount = localSubMeshIndexCounts[i];
-                    if (indexCount <= 0)
-                    {
-                        continue;
-                    }
-
-                    if (flatOffsetElements >= indices.Length)
-                    {
-                        break;
-                    }
-
-                    indexCount = Math.Min(indexCount, indices.Length - flatOffsetElements);
-                    int texId = ResolveSubMeshTextureId(localTextureIds, previewSubMeshTextureMap, i);
-                    var tint = GetMaterialTint(i);
-                    bool isTransparent = IsSubMeshTransparent(
-                        i,
-                        previewSubMeshTextureMap,
-                        effectiveTextures ? localTextureHasAlpha : null,
-                        tint);
-
-                    if (isTransparent)
-                    {
-                        hasTransparent = true;
-                    }
-                    else
-                    {
-                        hasOpaque = true;
-                    }
-
-                    drawRanges.Add((i, flatOffsetElements, indexCount, texId, tint, isTransparent));
-                    flatOffsetElements += indexCount;
-                }
-
-                // Pass 1: Opaque submeshes with depth writes enabled.
+                // The VAO and camera matrices stay fixed for this entire pass.
+                int boundTexture = -1;
                 GL.DepthMask(true);
-                for (int i = 0; i < drawRanges.Count; i++)
+                DrawRanges(solidOpaqueRanges);
+                if (solidTransparentRanges.Count > 0)
                 {
-                    var range = drawRanges[i];
-                    if (range.IsTransparent)
-                    {
-                        continue;
-                    }
-
-                    BindMeshShaderProgram(range.TexId, range.Tint);
-                    GL.DrawElements(PrimitiveType.Triangles, range.IndexCount, DrawElementsType.UnsignedInt, (IntPtr)(range.OffsetElements * 4));
-                }
-
-                // Pass 2: Transparent & decal overlay submeshes drawn last with polygon offset and depth writes disabled over opaque geometry.
-                if (hasTransparent)
-                {
-                    GL.DepthMask(!hasOpaque);
+                    GL.DepthMask(solidOpaqueRanges.Count == 0);
                     GL.Enable(EnableCap.PolygonOffsetFill);
                     GL.PolygonOffset(-1.0f, -1.0f);
-
-                    for (int i = 0; i < drawRanges.Count; i++)
-                    {
-                        var range = drawRanges[i];
-                        if (!range.IsTransparent)
-                        {
-                            continue;
-                        }
-
-                        BindMeshShaderProgram(range.TexId, range.Tint);
-                        GL.DrawElements(PrimitiveType.Triangles, range.IndexCount, DrawElementsType.UnsignedInt, (IntPtr)(range.OffsetElements * 4));
-                    }
-
+                    DrawRanges(solidTransparentRanges);
                     GL.Disable(EnableCap.PolygonOffsetFill);
                     GL.DepthMask(true);
                 }
-
                 return;
+
+                void DrawRanges(List<SolidDrawRange> ranges)
+                {
+                    foreach (var range in ranges)
+                    {
+                        int texture = uvData == null ? 0 : range.Texture;
+                        if (texture != boundTexture)
+                        {
+                            BindMeshShaderProgram(texture, range.Tint);
+                            boundTexture = texture;
+                        }
+                        else
+                        {
+                            SetMaterialTint(texture != 0 ? uniformMaterialTintTex :
+                                shadeMode == 0 ? uniformMaterialTint : uniformMaterialTintColor, range.Tint);
+                        }
+                        GL.DrawElements(PrimitiveType.Triangles, range.Count, DrawElementsType.UnsignedInt,
+                            (IntPtr)(range.Offset * sizeof(int)));
+                    }
+                }
             }
 
             GL.DepthMask(true);
@@ -1280,8 +1275,10 @@ namespace AssetStudio.Avalonia
                 ? localSubMeshIndexCounts.Length
                 : 1;
 
-            var opaqueRanges = new List<(int SubMeshIndex, int OffsetElements, int IndexCount)>(subMeshCount);
-            var transparentRanges = new List<(int SubMeshIndex, int OffsetElements, int IndexCount)>();
+            var opaqueRanges = skinnedOpaqueRanges;
+            var transparentRanges = skinnedTransparentRanges;
+            opaqueRanges.Clear();
+            transparentRanges.Clear();
 
             int flatOffset = 0;
             for (int i = 0; i < subMeshCount; i++)
