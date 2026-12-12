@@ -63,6 +63,9 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? ApplyModPatchPackageAsync { get; set; }
         public Func<Task>? RestoreModPatchPackageAsync { get; set; }
         public Func<Task>? OpenModdingHubAsync { get; set; }
+        public Func<Task>? OpenExternalMiddlewareAsync { get; set; }
+        public Func<Task>? OpenPluginManagerAsync { get; set; }
+        public Func<Task>? RunPluginAnalyzerOnSelectedAssetAsync { get; set; }
 
         public Func<Task>? ExportAllAssetsAsync { get; set; }
         public Func<Task>? ExportSelectedAssetsAsync { get; set; }
@@ -191,6 +194,9 @@ namespace AssetStudio.Avalonia.ViewModels
             ApplyModPatchPackageAsync = null;
             RestoreModPatchPackageAsync = null;
             OpenModdingHubAsync = null;
+            OpenExternalMiddlewareAsync = null;
+            OpenPluginManagerAsync = null;
+            RunPluginAnalyzerOnSelectedAssetAsync = null;
 
             ExportAllAssetsAsync = null;
             ExportSelectedAssetsAsync = null;
@@ -393,6 +399,9 @@ namespace AssetStudio.Avalonia.ViewModels
             ApplyModPatchPackageCommand = new AsyncRelayCommand(ExecuteApplyModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             RestoreModPatchPackageCommand = new AsyncRelayCommand(ExecuteRestoreModPatchPackageAsync, canExecute: () => !_disposed, onException: HandleCommandException);
             OpenModdingHubCommand = new AsyncRelayCommand(ExecuteOpenModdingHubAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenExternalMiddlewareCommand = new AsyncRelayCommand(ExecuteOpenExternalMiddlewareAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            OpenPluginManagerCommand = new AsyncRelayCommand(ExecuteOpenPluginManagerAsync, canExecute: () => !_disposed, onException: HandleCommandException);
+            RunPluginAnalyzerOnSelectedAssetCommand = new AsyncRelayCommand(ExecuteRunPluginAnalyzerOnSelectedAssetAsync, canExecute: () => !_disposed, onException: HandleCommandException);
 
             ExportAllAssetsCommand = new AsyncRelayCommand(ExecuteExportAllAssetsAsync, onException: HandleCommandException);
             ExportSelectedAssetsCommand = new AsyncRelayCommand(ExecuteExportSelectedAssetsAsync, onException: HandleCommandException);
@@ -622,6 +631,9 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand ApplyModPatchPackageCommand { get; }
         public AsyncRelayCommand RestoreModPatchPackageCommand { get; }
         public AsyncRelayCommand OpenModdingHubCommand { get; }
+        public AsyncRelayCommand OpenExternalMiddlewareCommand { get; }
+        public AsyncRelayCommand OpenPluginManagerCommand { get; }
+        public AsyncRelayCommand RunPluginAnalyzerOnSelectedAssetCommand { get; }
 
         public AsyncRelayCommand ExportAllAssetsCommand { get; }
         public AsyncRelayCommand ExportSelectedAssetsCommand { get; }
@@ -1486,6 +1498,39 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
             StatusText = "Ready to open Modding Hub & History.";
+        }
+
+        private async Task ExecuteOpenExternalMiddlewareAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.OpenExternalMiddlewareAsync != null)
+            {
+                await CommandHandlers.OpenExternalMiddlewareAsync();
+                return;
+            }
+            StatusText = "Ready to open External Middleware Browser.";
+        }
+
+        private async Task ExecuteOpenPluginManagerAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.OpenPluginManagerAsync != null)
+            {
+                await CommandHandlers.OpenPluginManagerAsync();
+                return;
+            }
+            StatusText = "Ready to open Plugin & Extension Manager.";
+        }
+
+        private async Task ExecuteRunPluginAnalyzerOnSelectedAssetAsync()
+        {
+            if (_disposed) return;
+            if (CommandHandlers.RunPluginAnalyzerOnSelectedAssetAsync != null)
+            {
+                await CommandHandlers.RunPluginAnalyzerOnSelectedAssetAsync();
+                return;
+            }
+            StatusText = "Ready to run plugin analyzers on selected asset.";
         }
 
         private async Task ExecuteOpenFullScene3DPreviewAsync()
@@ -2417,6 +2462,9 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenGlobalSearchDialogCommand.NotifyCanExecuteChanged();
             QuerySelectedAssetGraphUsageCommand.NotifyCanExecuteChanged();
             OpenModdingHubCommand.NotifyCanExecuteChanged();
+            OpenExternalMiddlewareCommand.NotifyCanExecuteChanged();
+            OpenPluginManagerCommand.NotifyCanExecuteChanged();
+            RunPluginAnalyzerOnSelectedAssetCommand.NotifyCanExecuteChanged();
             CheckForUpdatesCommand.NotifyCanExecuteChanged();
             ShowAboutDialogCommand.NotifyCanExecuteChanged();
         }

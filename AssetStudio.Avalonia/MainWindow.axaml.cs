@@ -224,6 +224,7 @@ public partial class MainWindow : Window
         WireViewModelCommandsAndOptions();
         WireUnreadableFiles();
         EnsureLocalDecryptionLoaded(projectContext?.Project.ProjectRoot);
+        EnsurePluginRuntimeInitialized(EnsureExternalMiddlewareRegistry());
         assetsManager.ProjectRoot = appSettings.ProjectRoot;
         _shouldYieldForUserInteractionDelegate = ShouldPauseBackgroundWork;
         AssetsManager.ShouldYieldForUserInteraction = _shouldYieldForUserInteractionDelegate;
@@ -444,6 +445,9 @@ public partial class MainWindow : Window
         handlers.ApplyModPatchPackageAsync = ApplyModPatchPackageCommandHandlerAsync;
         handlers.RestoreModPatchPackageAsync = RestoreModPatchPackageCommandHandlerAsync;
         handlers.OpenModdingHubAsync = OpenModdingHubCommandHandlerAsync;
+        handlers.OpenExternalMiddlewareAsync = OpenExternalMiddlewareCommandHandlerAsync;
+        handlers.OpenPluginManagerAsync = OpenPluginManagerCommandHandlerAsync;
+        handlers.RunPluginAnalyzerOnSelectedAssetAsync = RunPluginAnalyzerOnSelectedAssetCommandHandlerAsync;
         InitializeScene3DAndLive2DPreviewHooks();
         InitializeScene3DPickingHooks();
         WireSceneHierarchyViewModelHandlers();
@@ -2685,6 +2689,7 @@ public partial class MainWindow : Window
             assemblyLoader.Clear();
         }
         DisposeScriptDecompilerService();
+        DisposePluginRuntime();
 
         ViewModel.ResetSession();
         ViewModel.Dispose();

@@ -1,0 +1,826 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:AssetStudio.Avalonia"
+        xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+        x:Class="AssetStudio.Avalonia.PluginManagerWindow"
+        x:CompileBindings="True"
+        x:DataType="vm:PluginManagerViewModel"
+        Title="{Binding DialogTitle}"
+        Width="1120"
+        Height="740"
+        MinWidth="860"
+        MinHeight="560"
+        WindowStartupLocation="CenterOwner">
+
+    <Grid RowDefinitions="Auto,*,Auto" Margin="14" RowSpacing="10">
+        <!-- Top Search, Filter & Action Bar -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,8">
+            <Grid RowDefinitions="Auto,Auto" RowSpacing="8">
+                <Grid Grid.Row="0" ColumnDefinitions="*,180,Auto,Auto,Auto" ColumnSpacing="8">
+                    <TextBox Grid.Column="0"
+                             PlaceholderText="Search plugins by name, ID, publisher, capability, or path..."
+                             Text="{Binding SearchText, Mode=TwoWay}" />
+
+                    <ComboBox Grid.Column="1"
+                              ItemsSource="{Binding StatusFilterOptions}"
+                              SelectedIndex="{Binding SelectedStatusFilterIndex, Mode=TwoWay}"
+                              HorizontalAlignment="Stretch"
+                              VerticalAlignment="Center" />
+
+                    <Button Grid.Column="2"
+                            Content="Reload Plugins"
+                            Padding="10,5"
+                            Command="{Binding ReloadPluginsCommand}" />
+
+                    <Button Grid.Column="3"
+                            Content="Add Folder..."
+                            Padding="10,5"
+                            Command="{Binding AddPluginDirectoryCommand}" />
+
+                    <Button Grid.Column="4"
+                            Content="Open Plugins Folder"
+                            Padding="10,5"
+                            Command="{Binding OpenPluginsDirectoryCommand}" />
+                </Grid>
+
+                <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding SummaryBadgeText}"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               VerticalAlignment="Center" />
+                    <ProgressBar Grid.Column="1"
+                                 Width="120"
+                                 Height="6"
+                                 IsIndeterminate="True"
+                                 IsVisible="{Binding IsBusy}"
+                                 VerticalAlignment="Center" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- Split Pane: Discovered Plugins (Left) + Detail Tabs (Right) -->
+        <Grid Grid.Row="1" ColumnDefinitions="360,6,*">
+            <!-- Left Pane: Unified Plugin List -->
+            <Border Grid.Column="0"
+                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}">
+                <Grid RowDefinitions="Auto,*">
+                    <Border Grid.Row="0"
+                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,7"
+                            CornerRadius="5,5,0,0">
+                        <TextBlock Text="Discovered Plugins &amp; Extensions"
+                                   FontWeight="SemiBold"
+                                   FontSize="12" />
+                    </Border>
+
+                    <Grid Grid.Row="1">
+                        <ListBox ItemsSource="{Binding FilteredPlugins}"
+                                 SelectedItem="{Binding SelectedPlugin, Mode=TwoWay}"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 Padding="4">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:PluginItemViewModel" x:CompileBindings="True">
+                                    <Border Padding="8,7"
+                                            Margin="2,2"
+                                            CornerRadius="4"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1">
+                                        <StackPanel Spacing="4">
+                                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                                <TextBlock Grid.Column="0"
+                                                           Text="{Binding Name}"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="12.5"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip.Tip="{Binding Name}" />
+                                                <TextBlock Grid.Column="1"
+                                                           Text="{Binding VersionDisplay}"
+                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                           VerticalAlignment="Center" />
+                                            </Grid>
+
+                                            <TextBlock Text="{Binding Id}"
+                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                       FontSize="10.5"
+                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip.Tip="{Binding Id}" />
+
+                                            <WrapPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                                <Border Margin="0,0,5,3"
+                                                        Padding="6,2"
+                                                        CornerRadius="10"
+                                                        BorderThickness="1"
+                                                        Background="{Binding Status, Converter={x:Static local:PluginManagerConverters.StatusToBackground}}"
+                                                        BorderBrush="{Binding Status, Converter={x:Static local:PluginManagerConverters.StatusToBorder}}">
+                                                    <TextBlock Text="{Binding StatusBadge}"
+                                                               FontSize="10"
+                                                               FontWeight="SemiBold" />
+                                                </Border>
+
+                                                <Border Margin="0,0,5,3"
+                                                        Padding="6,2"
+                                                        CornerRadius="10"
+                                                        BorderThickness="1"
+                                                        Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}">
+                                                    <TextBlock Text="{Binding IsolationLabel}"
+                                                               FontSize="10"
+                                                               FontWeight="Medium" />
+                                                </Border>
+
+                                                <Border Margin="0,0,0,3"
+                                                        Padding="6,2"
+                                                        CornerRadius="10"
+                                                        BorderThickness="1"
+                                                        Background="{Binding RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBackground}}"
+                                                        BorderBrush="{Binding RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBorder}}">
+                                                    <TextBlock Text="{Binding RiskBadge}"
+                                                               FontSize="10"
+                                                               FontWeight="SemiBold" />
+                                                </Border>
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                        <TextBlock Text="No plugins match the current search or status filter. Click 'Add Folder...' or place packages in your user Plugins folder and click 'Reload Plugins'."
+                                   IsVisible="{Binding HasNoPlugins}"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center"
+                                   Margin="18"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="1"
+                          ResizeDirection="Columns"
+                          Background="Transparent" />
+
+            <!-- Right Pane: Detail Tabs -->
+            <Border Grid.Column="2"
+                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="10,8"
+                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}">
+                <TabControl>
+                    <!-- Tab 1: Overview & Actions -->
+                    <TabItem Header="Overview &amp; Actions">
+                        <Grid Margin="0,8,0,0">
+                            <TextBlock Text="Select a plugin from the list to inspect metadata, verify package integrity, or enable/disable it."
+                                       IsVisible="{Binding HasNoSelectedPlugin}"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       Margin="20"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+
+                            <ScrollViewer IsVisible="{Binding HasSelectedPlugin}"
+                                          HorizontalScrollBarVisibility="Disabled"
+                                          VerticalScrollBarVisibility="Auto">
+                                <StackPanel Spacing="10" Margin="0,0,6,6">
+                                    <!-- Plugin Header & Actions -->
+                                    <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="12,10">
+                                        <StackPanel Spacing="8">
+                                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                                <StackPanel Grid.Column="0" Spacing="2">
+                                                    <TextBlock Text="{Binding SelectedPlugin.Name}"
+                                                               FontSize="16"
+                                                               FontWeight="SemiBold"
+                                                               TextWrapping="Wrap" />
+                                                    <TextBlock FontSize="11.5"
+                                                               FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}">
+                                                        <Run Text="{Binding SelectedPlugin.Id}" />
+                                                        <Run Text="  |  " />
+                                                        <Run Text="{Binding SelectedPlugin.VersionDisplay}" />
+                                                    </TextBlock>
+                                                </StackPanel>
+
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
+                                                    <Border Padding="8,3"
+                                                            CornerRadius="11"
+                                                            BorderThickness="1"
+                                                            Background="{Binding SelectedPlugin.Status, Converter={x:Static local:PluginManagerConverters.StatusToBackground}}"
+                                                            BorderBrush="{Binding SelectedPlugin.Status, Converter={x:Static local:PluginManagerConverters.StatusToBorder}}">
+                                                        <TextBlock Text="{Binding SelectedPlugin.StatusBadge}"
+                                                                   FontSize="11"
+                                                                   FontWeight="SemiBold" />
+                                                    </Border>
+                                                    <Border Padding="8,3"
+                                                            CornerRadius="11"
+                                                            BorderThickness="1"
+                                                            Background="{Binding SelectedPlugin.RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBackground}}"
+                                                            BorderBrush="{Binding SelectedPlugin.RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBorder}}">
+                                                        <TextBlock FontSize="11" FontWeight="SemiBold">
+                                                            <Run Text="Risk: " />
+                                                            <Run Text="{Binding SelectedPlugin.RiskBadge}" />
+                                                        </TextBlock>
+                                                    </Border>
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <WrapPanel Orientation="Horizontal">
+                                                <Button Content="Enable"
+                                                        Margin="0,0,8,4"
+                                                        Padding="12,5"
+                                                        FontWeight="SemiBold"
+                                                        Command="{Binding EnableSelectedPluginCommand}" />
+                                                <Button Content="Disable"
+                                                        Margin="0,0,8,4"
+                                                        Padding="12,5"
+                                                        Command="{Binding DisableSelectedPluginCommand}" />
+                                                <Button Content="Verify / Conformance"
+                                                        Margin="0,0,8,4"
+                                                        Padding="12,5"
+                                                        Command="{Binding VerifySelectedPluginCommand}" />
+                                                <Button Content="Open Package Folder"
+                                                        Margin="0,0,0,4"
+                                                        Padding="10,5"
+                                                        Command="{Binding OpenSelectedPackageDirectoryCommand}" />
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Inline In-Process Consent Warning Banner -->
+                                    <Border IsVisible="{Binding ShowSelectedPluginConsentBanner}"
+                                            Background="#2CF59E0B"
+                                            BorderBrush="#D97706"
+                                            BorderThickness="1.5"
+                                            CornerRadius="6"
+                                            Padding="12,10">
+                                        <StackPanel Spacing="8">
+                                            <TextBlock Text="Explicit In-Process Trust Consent Required"
+                                                       FontWeight="Bold"
+                                                       FontSize="13" />
+                                            <TextBlock Text="This plugin runs inside the AssetStudio host process with full access to host memory and system APIs. Managed assembly load contexts are not a security sandbox. Review the declared permissions and SHA-256 digest below before trusting this binary."
+                                                       FontSize="12"
+                                                       TextWrapping="Wrap" />
+                                            <TextBlock Text="{Binding SelectedPlugin.RiskSummary}"
+                                                       FontSize="11.5"
+                                                       FontWeight="SemiBold"
+                                                       TextWrapping="Wrap" />
+                                            <TextBlock FontSize="11"
+                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                       TextWrapping="Wrap">
+                                                <Run Text="SHA-256: " FontWeight="SemiBold" />
+                                                <Run Text="{Binding SelectedPlugin.Sha256}" />
+                                            </TextBlock>
+
+                                            <ItemsControl ItemsSource="{Binding SelectedPlugin.PermissionRisks}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:PluginPermissionRiskItemViewModel" x:CompileBindings="True">
+                                                        <Grid ColumnDefinitions="70,190,*" ColumnSpacing="8" Margin="0,2">
+                                                            <Border Grid.Column="0"
+                                                                    Padding="5,1"
+                                                                    CornerRadius="8"
+                                                                    BorderThickness="1"
+                                                                    HorizontalAlignment="Left"
+                                                                    VerticalAlignment="Center"
+                                                                    Background="{Binding RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBackground}}"
+                                                                    BorderBrush="{Binding RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBorder}}">
+                                                                <TextBlock Text="{Binding RiskBadge}"
+                                                                           FontSize="10"
+                                                                           FontWeight="SemiBold" />
+                                                            </Border>
+                                                            <TextBlock Grid.Column="1"
+                                                                       Text="{Binding Permission}"
+                                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                       FontSize="11"
+                                                                       FontWeight="SemiBold"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="2"
+                                                                       Text="{Binding UserSummary}"
+                                                                       FontSize="11.5"
+                                                                       TextWrapping="Wrap"
+                                                                       VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+
+                                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,2,0,0">
+                                                <Button Content="Trust &amp; Enable"
+                                                        Padding="14,6"
+                                                        FontWeight="Bold"
+                                                        Command="{Binding ConfirmTrustInProcessConsentCommand}" />
+                                                <Button Content="Cancel"
+                                                        Padding="12,6"
+                                                        Command="{Binding CancelTrustInProcessConsentCommand}" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Last Fault Warning Banner -->
+                                    <Border IsVisible="{Binding SelectedPlugin.HasLastFault}"
+                                            Background="#2CEF4444"
+                                            BorderBrush="#DC2626"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="10,8">
+                                        <StackPanel Spacing="4">
+                                            <TextBlock Text="Last Runtime / Load Fault"
+                                                       FontWeight="SemiBold"
+                                                       FontSize="12" />
+                                            <TextBlock Text="{Binding SelectedPlugin.LastFaultSummary}"
+                                                       FontSize="11.5"
+                                                       TextWrapping="Wrap" />
+                                            <TextBlock Text="{Binding SelectedPlugin.LastFaultDetail}"
+                                                       IsVisible="{Binding SelectedPlugin.HasLastFaultDetail}"
+                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                       FontSize="10.5"
+                                                       TextWrapping="Wrap"
+                                                       MaxHeight="110" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Package Metadata Grid -->
+                                    <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="12,10">
+                                        <Grid ColumnDefinitions="170,*"
+                                              RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
+                                              ColumnSpacing="10"
+                                              RowSpacing="6">
+                                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Plugin ID" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <SelectableTextBlock Grid.Row="0" Grid.Column="1" Text="{Binding SelectedPlugin.Id}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="11.5" TextWrapping="Wrap" />
+
+                                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Version" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SelectedPlugin.Version}" FontSize="11.5" />
+
+                                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Origin &amp; Isolation" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Grid.Row="2" Grid.Column="1" FontSize="11.5">
+                                                <Run Text="{Binding SelectedPlugin.OriginLabel}" />
+                                                <Run Text=" (" />
+                                                <Run Text="{Binding SelectedPlugin.IsolationLabel}" />
+                                                <Run Text=")" />
+                                            </TextBlock>
+
+                                            <TextBlock Grid.Row="3" Grid.Column="0" Text="API Compatibility" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding SelectedPlugin.ApiCompatibilitySummary}" FontSize="11.5" TextWrapping="Wrap" />
+
+                                            <TextBlock Grid.Row="4" Grid.Column="0" Text="Publisher" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding SelectedPlugin.Publisher}" FontSize="11.5" TextWrapping="Wrap" />
+
+                                            <TextBlock Grid.Row="5" Grid.Column="0" Text="License (SPDX)" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding SelectedPlugin.LicenseSpdx}" FontSize="11.5" />
+
+                                            <TextBlock Grid.Row="6" Grid.Column="0" Text="SHA-256 Digest" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <SelectableTextBlock Grid.Row="6" Grid.Column="1" Text="{Binding SelectedPlugin.Sha256}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="11" TextWrapping="Wrap" />
+
+                                            <TextBlock Grid.Row="7" Grid.Column="0" Text="Package Path" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <SelectableTextBlock Grid.Row="7" Grid.Column="1" Text="{Binding SelectedPlugin.PackageRootDirectoryDisplay}" FontSize="11.5" TextWrapping="Wrap" />
+
+                                            <TextBlock Grid.Row="8" Grid.Column="0" Text="Entry Assembly" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <SelectableTextBlock Grid.Row="8" Grid.Column="1" Text="{Binding SelectedPlugin.EntryAssemblyPathDisplay}" FontSize="11.5" TextWrapping="Wrap" />
+
+                                            <TextBlock Grid.Row="9" Grid.Column="0" Text="Declared Capabilities" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Grid.Row="9" Grid.Column="1" Text="{Binding SelectedPlugin.CapabilitiesSummary}" FontSize="11.5" TextWrapping="Wrap" />
+
+                                            <TextBlock Grid.Row="10" Grid.Column="0" Text="Registered Providers" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            <TextBlock Grid.Row="10" Grid.Column="1" Text="{Binding SelectedPlugin.RegisteredProvidersSummary}" FontSize="11.5" TextWrapping="Wrap" />
+                                        </Grid>
+                                    </Border>
+
+                                    <!-- Latest Verification & Conformance Results -->
+                                    <Border IsVisible="{Binding SelectedPlugin.HasLastVerificationSummary}"
+                                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="12,10">
+                                        <StackPanel Spacing="6">
+                                            <TextBlock Text="Latest Verification &amp; Conformance Report"
+                                                       FontWeight="SemiBold"
+                                                       FontSize="12" />
+                                            <TextBlock Text="{Binding SelectedPlugin.LastVerificationSummary}"
+                                                       FontSize="11.5"
+                                                       TextWrapping="Wrap" />
+
+                                            <ItemsControl ItemsSource="{Binding SelectedPlugin.ConformanceChecks}"
+                                                          IsVisible="{Binding SelectedPlugin.HasConformanceChecks}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:PluginConformanceCheckItemViewModel" x:CompileBindings="True">
+                                                        <Grid ColumnDefinitions="54,160,*" ColumnSpacing="8" Margin="0,2">
+                                                            <Border Grid.Column="0"
+                                                                    Padding="6,1"
+                                                                    CornerRadius="8"
+                                                                    HorizontalAlignment="Left"
+                                                                    VerticalAlignment="Center"
+                                                                    Background="{Binding Passed, Converter={x:Static local:PluginManagerConverters.ConformancePassToBackground}}">
+                                                                <TextBlock Text="{Binding StatusBadge}"
+                                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                           FontSize="10"
+                                                                           FontWeight="Bold" />
+                                                            </Border>
+                                                            <TextBlock Grid.Column="1"
+                                                                       Text="{Binding CheckName}"
+                                                                       FontWeight="SemiBold"
+                                                                       FontSize="11.5"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="2"
+                                                                       Text="{Binding Detail}"
+                                                                       FontSize="11"
+                                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                       TextWrapping="Wrap"
+                                                                       VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+                    </TabItem>
+
+                    <!-- Tab 2: Capabilities & Permissions -->
+                    <TabItem Header="Capabilities &amp; Permissions">
+                        <Grid Margin="0,8,0,0">
+                            <TextBlock Text="Select a plugin to inspect its declared capabilities and permission risk report."
+                                       IsVisible="{Binding HasNoSelectedPlugin}"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       Margin="20"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+
+                            <Grid IsVisible="{Binding HasSelectedPlugin}"
+                                  RowDefinitions="*,8,*"
+                                  Margin="0,0,0,2">
+                                <!-- Declared Capabilities -->
+                                <Border Grid.Row="0"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="6">
+                                    <Grid RowDefinitions="Auto,Auto,*">
+                                        <Border Grid.Row="0"
+                                                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                BorderThickness="0,0,0,1"
+                                                Padding="10,6"
+                                                CornerRadius="5,5,0,0">
+                                            <TextBlock Text="Declared Capabilities"
+                                                       FontWeight="SemiBold"
+                                                       FontSize="12" />
+                                        </Border>
+
+                                        <Border Grid.Row="1"
+                                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                BorderThickness="0,0,0,1"
+                                                Padding="10,5">
+                                            <Grid ColumnDefinitions="128,130,105,58,76,*" ColumnSpacing="8">
+                                                <TextBlock Grid.Column="0" Text="Kind" FontWeight="SemiBold" FontSize="11" />
+                                                <TextBlock Grid.Column="1" Text="Format IDs" FontWeight="SemiBold" FontSize="11" />
+                                                <TextBlock Grid.Column="2" Text="Extensions" FontWeight="SemiBold" FontSize="11" />
+                                                <TextBlock Grid.Column="3" Text="Priority" FontWeight="SemiBold" FontSize="11" />
+                                                <TextBlock Grid.Column="4" Text="Access" FontWeight="SemiBold" FontSize="11" />
+                                                <TextBlock Grid.Column="5" Text="Description" FontWeight="SemiBold" FontSize="11" />
+                                            </Grid>
+                                        </Border>
+
+                                        <Grid Grid.Row="2">
+                                            <ListBox ItemsSource="{Binding SelectedPlugin.Capabilities}"
+                                                     Background="Transparent"
+                                                     BorderThickness="0">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:PluginCapabilityItemViewModel" x:CompileBindings="True">
+                                                        <Grid ColumnDefinitions="128,130,105,58,76,*" ColumnSpacing="8" Margin="2,2">
+                                                            <TextBlock Grid.Column="0" Text="{Binding Kind}" FontWeight="SemiBold" FontSize="11.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="1" Text="{Binding FormatIdsText}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding FormatIdsText}" VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="2" Text="{Binding ExtensionsText}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding ExtensionsText}" VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="3" Text="{Binding PriorityText}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="11" VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="4" Text="{Binding ReadOnlyText}" FontSize="11" VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="5" Text="{Binding Description}" FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Description}" VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+
+                                            <TextBlock Text="No extension SDK capabilities declared by this plugin."
+                                                       IsVisible="{Binding SelectedPlugin.HasNoCapabilities}"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Permission & Security Risk Report -->
+                                <Border Grid.Row="2"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="6">
+                                    <Grid RowDefinitions="Auto,Auto,*">
+                                        <Border Grid.Row="0"
+                                                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                BorderThickness="0,0,0,1"
+                                                Padding="10,6"
+                                                CornerRadius="5,5,0,0">
+                                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                                <TextBlock Grid.Column="0"
+                                                           Text="Permission &amp; Security Risk Report"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="12"
+                                                           VerticalAlignment="Center" />
+                                                <Border Grid.Column="1"
+                                                        Padding="8,2"
+                                                        CornerRadius="10"
+                                                        BorderThickness="1"
+                                                        Background="{Binding SelectedPlugin.RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBackground}}"
+                                                        BorderBrush="{Binding SelectedPlugin.RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBorder}}">
+                                                    <TextBlock FontSize="10.5" FontWeight="SemiBold">
+                                                        <Run Text="Overall: " />
+                                                        <Run Text="{Binding SelectedPlugin.RiskBadge}" />
+                                                    </TextBlock>
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+
+                                        <Border Grid.Row="1"
+                                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                BorderThickness="0,0,0,1"
+                                                Padding="10,6">
+                                            <TextBlock Text="{Binding SelectedPlugin.RiskSummary}"
+                                                       FontSize="11.5"
+                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                       TextWrapping="Wrap" />
+                                        </Border>
+
+                                        <Grid Grid.Row="2">
+                                            <ListBox ItemsSource="{Binding SelectedPlugin.PermissionRisks}"
+                                                     Background="Transparent"
+                                                     BorderThickness="0">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:PluginPermissionRiskItemViewModel" x:CompileBindings="True">
+                                                        <Grid ColumnDefinitions="76,205,*" ColumnSpacing="8" Margin="2,3">
+                                                            <Border Grid.Column="0"
+                                                                    Padding="6,2"
+                                                                    CornerRadius="9"
+                                                                    BorderThickness="1"
+                                                                    HorizontalAlignment="Left"
+                                                                    VerticalAlignment="Center"
+                                                                    Background="{Binding RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBackground}}"
+                                                                    BorderBrush="{Binding RiskLevel, Converter={x:Static local:PluginManagerConverters.RiskToBorder}}">
+                                                                <TextBlock Text="{Binding RiskBadge}"
+                                                                           FontSize="10.5"
+                                                                           FontWeight="SemiBold" />
+                                                            </Border>
+                                                            <TextBlock Grid.Column="1"
+                                                                       Text="{Binding Permission}"
+                                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                       FontSize="11.5"
+                                                                       FontWeight="SemiBold"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       ToolTip.Tip="{Binding Permission}"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="2"
+                                                                       Text="{Binding UserSummary}"
+                                                                       FontSize="11.5"
+                                                                       TextWrapping="Wrap"
+                                                                       VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+
+                                            <TextBlock Text="No permission risk items reported."
+                                                       IsVisible="{Binding SelectedPlugin.HasNoPermissionRisks}"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </Grid>
+                    </TabItem>
+
+                    <!-- Tab 3: Directories & Diagnostics -->
+                    <TabItem Header="Directories &amp; Diagnostics">
+                        <Grid RowDefinitions="165,8,Auto,8,*" Margin="0,8,0,0">
+                            <!-- Configured Plugin Search Directories -->
+                            <Border Grid.Row="0"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="6">
+                                <Grid RowDefinitions="Auto,*">
+                                    <Border Grid.Row="0"
+                                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="0,0,0,1"
+                                            Padding="10,6"
+                                            CornerRadius="5,5,0,0">
+                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                            <TextBlock Grid.Column="0"
+                                                       Text="Configured Plugin Search Directories"
+                                                       FontWeight="SemiBold"
+                                                       FontSize="12"
+                                                       VerticalAlignment="Center" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                                <Button Content="Add Folder..."
+                                                        Padding="8,3"
+                                                        FontSize="11.5"
+                                                        Command="{Binding AddPluginDirectoryCommand}" />
+                                                <Button Content="Remove Selected"
+                                                        Padding="8,3"
+                                                        FontSize="11.5"
+                                                        Command="{Binding RemoveSelectedPluginDirectoryCommand}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+
+                                    <Grid Grid.Row="1">
+                                        <ListBox ItemsSource="{Binding PluginDirectories}"
+                                                 SelectedItem="{Binding SelectedPluginDirectory, Mode=TwoWay}"
+                                                 Background="Transparent"
+                                                 BorderThickness="0">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate x:DataType="x:String" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding}"
+                                                               FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                               FontSize="11.5"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding}"
+                                                               Margin="2,2" />
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+
+                                        <TextBlock Text="No plugin search directories configured."
+                                                   IsVisible="{Binding HasNoPluginDirectories}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                    </Grid>
+                                </Grid>
+                            </Border>
+
+                            <!-- Capability Conflict Resolutions -->
+                            <Border Grid.Row="2"
+                                    IsVisible="{Binding HasConflictResolutions}"
+                                    BorderBrush="#D97706"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Background="#1CF59E0B"
+                                    Padding="10,7">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Capability Conflict Resolutions"
+                                               FontWeight="SemiBold"
+                                               FontSize="12" />
+                                    <ItemsControl ItemsSource="{Binding ConflictResolutions}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ExtensionDiagnosticItemViewModel" x:CompileBindings="True">
+                                                <TextBlock FontSize="11.5" TextWrapping="Wrap" Margin="0,1">
+                                                    <Run Text="[" />
+                                                    <Run Text="{Binding SourceExtensionId}" FontWeight="SemiBold" />
+                                                    <Run Text="] " />
+                                                    <Run Text="{Binding Message}" />
+                                                </TextBlock>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Diagnostics List (Selected Plugin + Host) -->
+                            <Border Grid.Row="4"
+                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="6">
+                                <Grid RowDefinitions="Auto,Auto,*">
+                                    <Border Grid.Row="0"
+                                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="0,0,0,1"
+                                            Padding="10,6"
+                                            CornerRadius="5,5,0,0">
+                                        <TextBlock Text="Verification Diagnostics, Conflicts &amp; Host Log"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                    </Border>
+
+                                    <Border Grid.Row="1"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="0,0,0,1"
+                                            Padding="10,5">
+                                        <Grid ColumnDefinitions="64,170,130,*" ColumnSpacing="8">
+                                            <TextBlock Grid.Column="0" Text="Level" FontWeight="SemiBold" FontSize="11" />
+                                            <TextBlock Grid.Column="1" Text="Code" FontWeight="SemiBold" FontSize="11" />
+                                            <TextBlock Grid.Column="2" Text="Source" FontWeight="SemiBold" FontSize="11" />
+                                            <TextBlock Grid.Column="3" Text="Message" FontWeight="SemiBold" FontSize="11" />
+                                        </Grid>
+                                    </Border>
+
+                                    <Grid Grid.Row="2">
+                                        <ListBox ItemsSource="{Binding HostDiagnostics}"
+                                                 Background="Transparent"
+                                                 BorderThickness="0">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ExtensionDiagnosticItemViewModel" x:CompileBindings="True">
+                                                    <StackPanel Spacing="2" Margin="2,2">
+                                                        <Grid ColumnDefinitions="64,170,130,*" ColumnSpacing="8">
+                                                            <Border Grid.Column="0"
+                                                                    Padding="5,1"
+                                                                    CornerRadius="8"
+                                                                    HorizontalAlignment="Left"
+                                                                    VerticalAlignment="Center"
+                                                                    Background="{Binding Severity, Converter={x:Static local:PluginManagerConverters.DiagnosticSeverityToBackground}}">
+                                                                <TextBlock Text="{Binding SeverityBadge}"
+                                                                           FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                           FontSize="10"
+                                                                           FontWeight="Bold" />
+                                                            </Border>
+                                                            <TextBlock Grid.Column="1"
+                                                                       Text="{Binding Code}"
+                                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                       FontSize="11"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       ToolTip.Tip="{Binding Code}"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="2"
+                                                                       Text="{Binding SourceExtensionId}"
+                                                                       FontSize="11"
+                                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       ToolTip.Tip="{Binding SourceExtensionId}"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="3"
+                                                                       Text="{Binding Message}"
+                                                                       FontSize="11.5"
+                                                                       TextWrapping="Wrap"
+                                                                       VerticalAlignment="Center" />
+                                                        </Grid>
+                                                        <TextBlock Text="{Binding Detail}"
+                                                                   IsVisible="{Binding HasDetail}"
+                                                                   Margin="72,0,0,0"
+                                                                   FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                   FontSize="10.5"
+                                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                   TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+
+                                        <TextBlock Text="No diagnostics recorded."
+                                                   IsVisible="{Binding HasNoHostDiagnostics}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                    </Grid>
+                                </Grid>
+                            </Border>
+                        </Grid>
+                    </TabItem>
+                </TabControl>
+            </Border>
+        </Grid>
+
+        <!-- Footer Status Bar -->
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding StatusText}"
+                       ToolTip.Tip="{Binding StatusText}"
+                       VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis"
+                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+            <Button Grid.Column="1"
+                    Content="Close"
+                    MinWidth="88"
+                    IsCancel="True"
+                    Command="{Binding CloseCommand}" />
+        </Grid>
+    </Grid>
+</Window>

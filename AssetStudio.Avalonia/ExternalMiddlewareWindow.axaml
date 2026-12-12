@@ -1,0 +1,803 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
+        xmlns:controls="using:AssetStudio.Avalonia.Controls"
+        x:Class="AssetStudio.Avalonia.ExternalMiddlewareWindow"
+        x:CompileBindings="True"
+        x:DataType="vm:ExternalMiddlewareViewModel"
+        Title="{Binding DialogTitle}"
+        Width="1240"
+        Height="780"
+        MinWidth="920"
+        MinHeight="600"
+        WindowStartupLocation="CenterOwner">
+
+    <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="12" RowSpacing="8">
+        <!-- Top Toolbar -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,8">
+            <Grid RowDefinitions="Auto,Auto" RowSpacing="8">
+                <!-- Row 0: Root Folder & Scan Actions -->
+                <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="8">
+                    <TextBlock Grid.Column="0"
+                               Text="Root Folder"
+                               FontWeight="SemiBold"
+                               FontSize="12"
+                               VerticalAlignment="Center" />
+                    <TextBox Grid.Column="1"
+                             PlaceholderText="Select a folder containing FMOD (.bank/.fsb), Wwise (.bnk/.wem), CRIWARE (.acb/.awb/.usm), video, or auxiliary files..."
+                             Text="{Binding ScanRootDirectory, Mode=TwoWay}" />
+                    <Button Grid.Column="2"
+                            Content="Browse..."
+                            Padding="10,5"
+                            Command="{Binding BrowseRootFolderCommand}" />
+                    <Button Grid.Column="3"
+                            Content="Scan"
+                            MinWidth="82"
+                            Padding="12,5"
+                            FontWeight="SemiBold"
+                            IsDefault="True"
+                            Command="{Binding ScanCommand}" />
+                    <Button Grid.Column="4"
+                            Content="Cancel"
+                            MinWidth="74"
+                            Padding="10,5"
+                            Command="{Binding CancelScanCommand}" />
+                </Grid>
+
+                <!-- Row 1: Search, Filters, Scan/Export Options & Batch Export -->
+                <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto,Auto,Auto" ColumnSpacing="8">
+                    <TextBox Grid.Column="0"
+                             PlaceholderText="Filter by name, relative path, format, codec, stream, or event..."
+                             Text="{Binding SearchText, Mode=TwoWay}" />
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Text="Module"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   VerticalAlignment="Center" />
+                        <ComboBox Width="140"
+                                  ItemsSource="{Binding ModuleFilterOptions}"
+                                  SelectedItem="{Binding SelectedModuleFilter, Mode=TwoWay}" />
+                        <TextBlock Text="Kind"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   VerticalAlignment="Center" />
+                        <ComboBox Width="128"
+                                  ItemsSource="{Binding KindFilterOptions}"
+                                  SelectedItem="{Binding SelectedKindFilter, Mode=TwoWay}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                        <CheckBox Content="Recursive"
+                                  IsChecked="{Binding RecursiveScan, Mode=TwoWay}"
+                                  VerticalAlignment="Center" />
+                        <CheckBox Content="Probe unknown"
+                                  IsChecked="{Binding ProbeUnknownExtensions, Mode=TwoWay}"
+                                  ToolTip.Tip="Inspect header signatures of files with unrecognized extensions (slower)."
+                                  VerticalAlignment="Center" />
+                        <CheckBox Content="Raw copy"
+                                  IsChecked="{Binding ExportRawCopy, Mode=TwoWay}"
+                                  ToolTip.Tip="Include a non-destructive copy of the raw container file when exporting."
+                                  VerticalAlignment="Center" />
+                        <CheckBox Content="Metadata JSON"
+                                  IsChecked="{Binding ExportMetadataSidecar, Mode=TwoWay}"
+                                  ToolTip.Tip="Write a deterministic .metadata.json sidecar when exporting."
+                                  VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <Button Grid.Column="3"
+                            Content="Export Selected..."
+                            Padding="10,5"
+                            Command="{Binding ExportSelectedCommand}" />
+
+                    <Button Grid.Column="4"
+                            Content="Export All..."
+                            Padding="10,5"
+                            FontWeight="SemiBold"
+                            Command="{Binding ExportAllFilteredCommand}" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- Summary & Busy Bar -->
+        <Border Grid.Row="1"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10,6"
+                Background="{DynamicResource SystemControlBackgroundBaseLowBrush}">
+            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding SummaryBadgeText}"
+                           FontWeight="SemiBold"
+                           FontSize="12"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Button Grid.Column="1"
+                        Content="Clear Filters"
+                        Classes="toolbar-btn"
+                        Command="{Binding ClearFiltersCommand}" />
+                <ProgressBar Grid.Column="2"
+                             Width="120"
+                             Height="6"
+                             IsIndeterminate="True"
+                             IsVisible="{Binding IsBusy}"
+                             VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+
+        <!-- Main 3-Pane Layout -->
+        <Grid Grid.Row="2" ColumnDefinitions="1.1*,6,1.35*,6,1.45*">
+            <!-- Left Pane: Discovered Resources -->
+            <Border Grid.Column="0"
+                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                    BorderThickness="1"
+                    CornerRadius="4">
+                <Grid RowDefinitions="Auto,*">
+                    <Border Grid.Row="0"
+                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,6">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Grid.Column="0"
+                                       Text="Discovered External Resources"
+                                       FontWeight="SemiBold"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1"
+                                       Text="FMOD / Wwise / CRIWARE / Video / Aux"
+                                       FontSize="10.5"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                       VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+
+                    <Grid Grid.Row="1">
+                        <ListBox ItemsSource="{Binding FilteredResources}"
+                                 SelectedItem="{Binding SelectedResource, Mode=TwoWay}"
+                                 Background="Transparent"
+                                 BorderThickness="0">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ExternalResourceItemViewModel" x:CompileBindings="True">
+                                    <StackPanel Spacing="2" Margin="2,3">
+                                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                                            <TextBlock Grid.Column="0"
+                                                       Text="{Binding DisplayName}"
+                                                       FontWeight="SemiBold"
+                                                       FontSize="12"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip.Tip="{Binding RelativePath}" />
+                                            <Border Grid.Column="1"
+                                                    Classes="badge-chip"
+                                                    IsVisible="{Binding IsProtected}">
+                                                <TextBlock Text="{Binding ProtectionBadge}"
+                                                           FontSize="10"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource AppWarningAccentBrush}" />
+                                            </Border>
+                                            <Border Grid.Column="2"
+                                                    Classes="badge-chip"
+                                                    IsVisible="{Binding HasDiagnostics}">
+                                                <TextBlock Text="{Binding DiagnosticCount, StringFormat='{}{0} note(s)'}"
+                                                           FontSize="10"
+                                                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                            </Border>
+                                        </Grid>
+
+                                        <TextBlock Text="{Binding RelativePath}"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding RelativePath}" />
+
+                                        <TextBlock Text="{Binding SummarySubtitle}"
+                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                   FontSize="10.5"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                        <TextBlock Text="No external middleware resources match the current filter. Select a project folder and click Scan."
+                                   IsVisible="{Binding HasNoResources}"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   Margin="16"
+                                   TextAlignment="Center"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="1"
+                          ResizeDirection="Columns"
+                          Background="Transparent" />
+
+            <!-- Center Pane: Streams / Tracks / Events -->
+            <Border Grid.Column="2"
+                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                    BorderThickness="1"
+                    CornerRadius="4">
+                <Grid RowDefinitions="Auto,Auto,*,Auto">
+                    <Border Grid.Row="0"
+                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,6">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <TextBlock Grid.Column="0"
+                                       Text="Streams &amp; Tracks"
+                                       FontWeight="SemiBold"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center" />
+                            <Button Grid.Column="1"
+                                    Content="Export Stream..."
+                                    Classes="toolbar-btn"
+                                    Command="{Binding ExportSelectedStreamCommand}" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Column Header Bar -->
+                    <Border Grid.Row="1"
+                            Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="10,5">
+                        <Grid ColumnDefinitions="1.3*,82,48,68,62,74,90" ColumnSpacing="6">
+                            <TextBlock Grid.Column="0" Text="Name" FontWeight="SemiBold" FontSize="11" />
+                            <TextBlock Grid.Column="1" Text="Codec" FontWeight="SemiBold" FontSize="11" />
+                            <TextBlock Grid.Column="2" Text="Ch" FontWeight="SemiBold" FontSize="11" />
+                            <TextBlock Grid.Column="3" Text="Rate" FontWeight="SemiBold" FontSize="11" />
+                            <TextBlock Grid.Column="4" Text="Duration" FontWeight="SemiBold" FontSize="11" />
+                            <TextBlock Grid.Column="5" Text="Loop" FontWeight="SemiBold" FontSize="11" />
+                            <TextBlock Grid.Column="6" Text="Status" FontWeight="SemiBold" FontSize="11" />
+                        </Grid>
+                    </Border>
+
+                    <Grid Grid.Row="2">
+                        <ListBox ItemsSource="{Binding SelectedResourceStreams}"
+                                 SelectedItem="{Binding SelectedStream, Mode=TwoWay}"
+                                 Background="Transparent"
+                                 BorderThickness="0">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ExternalStreamItemViewModel" x:CompileBindings="True">
+                                    <Grid ColumnDefinitions="1.3*,82,48,68,62,74,90" ColumnSpacing="6" Margin="2,2">
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding Name}"
+                                                   FontSize="11.5"
+                                                   FontWeight="Medium"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding StreamId}"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding Codec}"
+                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                   FontSize="11"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding ChannelsText}"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="3"
+                                                   Text="{Binding SampleRateText}"
+                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                   FontSize="10.5"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="4"
+                                                   Text="{Binding DurationText}"
+                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                   FontSize="10.5"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="5"
+                                                   Text="{Binding LoopText}"
+                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                   FontSize="10.5"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="6"
+                                                   Text="{Binding StatusText}"
+                                                   FontSize="10.5"
+                                                   FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding UnsupportedReason}"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                        <TextBlock Text="Select a resource on the left to inspect its streams, tracks, and metadata."
+                                   IsVisible="{Binding HasNoStreams}"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   Margin="16"
+                                   TextAlignment="Center"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                    </Grid>
+
+                    <!-- Inline Unsupported / Protection Notice for Selected Stream -->
+                    <Border Grid.Row="3"
+                            IsVisible="{Binding HasSelectedStreamUnsupportedReason}"
+                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                            BorderThickness="0,1,0,0"
+                            Padding="10,6">
+                        <TextBlock Text="{Binding SelectedStreamUnsupportedReason}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource AppWarningAccentBrush}"
+                                   TextWrapping="Wrap" />
+                    </Border>
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="3"
+                          ResizeDirection="Columns"
+                          Background="Transparent" />
+
+            <!-- Right Pane: Preview, Metadata & Associations, Diagnostics & Modules -->
+            <Border Grid.Column="4"
+                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                    BorderThickness="1"
+                    CornerRadius="4"
+                    Padding="6">
+                <TabControl>
+                    <!-- Tab 1: Preview -->
+                    <TabItem Header="Preview">
+                        <Grid RowDefinitions="Auto,*" RowSpacing="8" Margin="0,6,0,0">
+                            <!-- Audio Preview Card -->
+                            <Border Grid.Row="0" Classes="inspector-card">
+                                <StackPanel Spacing="8">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Grid.Column="0"
+                                                   Text="Audio Preview"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12.5"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding AudioTimeDisplay}"
+                                                   Classes="mono-counter"
+                                                   FontSize="11.5" />
+                                    </Grid>
+
+                                    <TextBlock Text="{Binding AudioPreviewSummary}"
+                                               FontSize="11.5"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                               TextWrapping="Wrap" />
+
+                                    <Slider x:Name="AudioSeekSlider"
+                                            Minimum="0"
+                                            Maximum="1000"
+                                            Value="0"
+                                            IsEnabled="{Binding CanPlaySelectedStream}"
+                                            ValueChanged="AudioSeekSlider_ValueChanged" />
+
+                                    <Grid ColumnDefinitions="Auto,Auto,*,Auto,90" ColumnSpacing="8">
+                                        <Button x:Name="AudioPlayPauseButton"
+                                                Grid.Column="0"
+                                                Content="{Binding AudioPlayPauseButtonLabel}"
+                                                Classes="transport-btn"
+                                                FontWeight="SemiBold"
+                                                IsEnabled="{Binding CanPlaySelectedStream}"
+                                                Click="AudioPlayPauseButton_Click" />
+                                        <Button x:Name="AudioStopButton"
+                                                Grid.Column="1"
+                                                Content="Stop"
+                                                Classes="transport-btn"
+                                                IsEnabled="{Binding CanPlaySelectedStream}"
+                                                Click="AudioStopButton_Click" />
+                                        <TextBlock Grid.Column="3"
+                                                   Text="Vol"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <Slider x:Name="AudioVolumeSlider"
+                                                Grid.Column="4"
+                                                Minimum="0"
+                                                Maximum="100"
+                                                Value="{Binding AudioVolume, Mode=TwoWay}"
+                                                VerticalAlignment="Center"
+                                                ValueChanged="AudioVolumeSlider_ValueChanged" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Video Preview Card -->
+                            <Border Grid.Row="1" Classes="inspector-card">
+                                <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" RowSpacing="6">
+                                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                                        <TextBlock Grid.Column="0"
+                                                   Text="Video Preview"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12.5"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding VideoTimeDisplay}"
+                                                   Classes="mono-counter"
+                                                   FontSize="11.5" />
+                                    </Grid>
+
+                                    <TextBlock Grid.Row="1"
+                                               Text="{Binding VideoPreviewSummary}"
+                                               FontSize="11.5"
+                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                               TextWrapping="Wrap" />
+
+                                    <Border Grid.Row="2"
+                                            Background="Black"
+                                            BorderBrush="{DynamicResource AppOverlayBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            ClipToBounds="True"
+                                            MinHeight="180">
+                                        <Grid>
+                                            <controls:VideoPlayerControl x:Name="ExternalVideoPlayer"
+                                                                         HorizontalAlignment="Stretch"
+                                                                         VerticalAlignment="Stretch"
+                                                                         ShowControls="False"
+                                                                         ShowOpenButton="False"
+                                                                         Volume="80" />
+                                            <Border IsVisible="{Binding HasVideoPlaceholder}"
+                                                    Background="{DynamicResource AppOverlayBackgroundBrush}"
+                                                    BorderBrush="{DynamicResource AppOverlayBorderBrush}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="6"
+                                                    Padding="12,8"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center"
+                                                    MaxWidth="360">
+                                                <TextBlock Text="Press Play or Prepare to load video preview (or demux selected CRIWARE USM elementary track)."
+                                                           Foreground="{DynamicResource AppOverlayTextBrush}"
+                                                           FontSize="11.5"
+                                                           TextWrapping="Wrap"
+                                                           TextAlignment="Center" />
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+
+                                    <Slider x:Name="VideoSeekSlider"
+                                            Grid.Row="3"
+                                            Minimum="0"
+                                            Maximum="1000"
+                                            Value="0"
+                                            IsEnabled="{Binding CanPreviewVideo}"
+                                            ValueChanged="VideoSeekSlider_ValueChanged" />
+
+                                    <Grid Grid.Row="4" ColumnDefinitions="Auto,Auto,Auto,*,Auto,90" ColumnSpacing="6">
+                                        <Button x:Name="VideoPlayPauseButton"
+                                                Grid.Column="0"
+                                                Content="{Binding VideoPlayPauseButtonLabel}"
+                                                Classes="transport-btn"
+                                                FontWeight="SemiBold"
+                                                IsEnabled="{Binding CanPreviewVideo}"
+                                                Click="VideoPlayPauseButton_Click" />
+                                        <Button x:Name="VideoStopButton"
+                                                Grid.Column="1"
+                                                Content="Stop"
+                                                Classes="transport-btn"
+                                                IsEnabled="{Binding CanPreviewVideo}"
+                                                Click="VideoStopButton_Click" />
+                                        <Button x:Name="VideoPrepareButton"
+                                                Grid.Column="2"
+                                                Content="Prepare"
+                                                Classes="transport-btn"
+                                                IsEnabled="{Binding CanPreviewVideo}"
+                                                ToolTip.Tip="Prepare container or demux selected CRIWARE USM track to preview first frame."
+                                                Click="VideoPrepareButton_Click" />
+                                        <TextBlock Grid.Column="4"
+                                                   Text="Vol"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <Slider x:Name="VideoVolumeSlider"
+                                                Grid.Column="5"
+                                                Minimum="0"
+                                                Maximum="100"
+                                                Value="{Binding VideoVolume, Mode=TwoWay}"
+                                                VerticalAlignment="Center"
+                                                ValueChanged="VideoVolumeSlider_ValueChanged" />
+                                    </Grid>
+                                </Grid>
+                            </Border>
+                        </Grid>
+                    </TabItem>
+
+                    <!-- Tab 2: Metadata & Associations -->
+                    <TabItem Header="Metadata &amp; Associations">
+                        <ScrollViewer Margin="0,6,0,0">
+                            <StackPanel Spacing="10" Margin="0,0,6,0">
+                                <!-- Container Properties -->
+                                <Border Classes="inspector-card">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="Container Properties"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                        <ItemsControl ItemsSource="{Binding SelectedResourceMetadata}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ExternalKeyValueItemViewModel" x:CompileBindings="True">
+                                                    <Grid ColumnDefinitions="130,*" ColumnSpacing="8" Margin="0,2">
+                                                        <TextBlock Grid.Column="0"
+                                                                   Text="{Binding Key}"
+                                                                   FontSize="11"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Grid.Column="1"
+                                                                   Text="{Binding Value}"
+                                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                                   FontSize="11"
+                                                                   TextWrapping="Wrap" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Selected Stream Properties -->
+                                <Border Classes="inspector-card" IsVisible="{Binding HasSelectedStream}">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="Selected Stream Properties &amp; Loop Info"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                        <ItemsControl ItemsSource="{Binding SelectedStreamMetadata}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ExternalKeyValueItemViewModel" x:CompileBindings="True">
+                                                    <Grid ColumnDefinitions="130,*" ColumnSpacing="8" Margin="0,2">
+                                                        <TextBlock Grid.Column="0"
+                                                                   Text="{Binding Key}"
+                                                                   FontSize="11"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Grid.Column="1"
+                                                                   Text="{Binding Value}"
+                                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                                   FontSize="11"
+                                                                   TextWrapping="Wrap" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Cues & Events -->
+                                <Border Classes="inspector-card" IsVisible="{Binding HasSelectedEvents}">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="Cues &amp; Events"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                        <ItemsControl ItemsSource="{Binding SelectedResourceEvents}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ExternalEventItemViewModel" x:CompileBindings="True">
+                                                    <StackPanel Spacing="1" Margin="0,2">
+                                                        <TextBlock Text="{Binding Name}"
+                                                                   FontWeight="SemiBold"
+                                                                   FontSize="11.5" />
+                                                        <TextBlock Text="{Binding Path}"
+                                                                   FontFamily="{StaticResource AppMonoFontFamily}"
+                                                                   FontSize="10.5"
+                                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                   TextWrapping="Wrap" />
+                                                        <TextBlock FontSize="10.5"
+                                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                   TextWrapping="Wrap">
+                                                            <Run Text="Streams: " FontWeight="SemiBold" />
+                                                            <Run Text="{Binding LinkedStreamsText}" />
+                                                        </TextBlock>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Companion Files -->
+                                <Border Classes="inspector-card" IsVisible="{Binding HasSelectedCompanions}">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Companion Files"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                        <ItemsControl ItemsSource="{Binding SelectedResourceCompanions}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="x:String" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding}"
+                                                               FontFamily="{StaticResource AppMonoFontFamily}"
+                                                               FontSize="11"
+                                                               TextWrapping="Wrap"
+                                                               Margin="0,1" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Project Associations -->
+                                <Border Classes="inspector-card" IsVisible="{Binding HasSelectedAssociations}">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="Project Associations"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                        <ItemsControl ItemsSource="{Binding SelectedResourceAssociations}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ExternalKeyValueItemViewModel" x:CompileBindings="True">
+                                                    <StackPanel Spacing="1" Margin="0,2">
+                                                        <TextBlock Text="{Binding Key}"
+                                                                   FontWeight="SemiBold"
+                                                                   FontSize="11"
+                                                                   TextWrapping="Wrap" />
+                                                        <TextBlock Text="{Binding Value}"
+                                                                   FontSize="11"
+                                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                   TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- License Info -->
+                                <Border Classes="inspector-card">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="Module License &amp; Runtime"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12" />
+                                        <TextBlock Text="{Binding SelectedResourceLicenseSummary}"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- Tab 3: Diagnostics & Modules -->
+                    <TabItem Header="Diagnostics &amp; Modules">
+                        <Grid RowDefinitions="*,6,*" Margin="0,6,0,0">
+                            <!-- Diagnostics Section -->
+                            <Border Grid.Row="0" Classes="inspector-card">
+                                <Grid RowDefinitions="Auto,*" RowSpacing="6">
+                                    <TextBlock Grid.Row="0"
+                                               Text="Diagnostics (Warnings, Protection &amp; Scan Notices)"
+                                               FontWeight="SemiBold"
+                                               FontSize="12" />
+                                    <Grid Grid.Row="1">
+                                        <ListBox ItemsSource="{Binding AllDiagnostics}"
+                                                 Background="Transparent"
+                                                 BorderThickness="0">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ExternalDiagnosticItemViewModel" x:CompileBindings="True">
+                                                    <StackPanel Spacing="2" Margin="0,2">
+                                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                                            <Border Classes="badge-chip">
+                                                                <TextBlock Text="{Binding SeverityText}"
+                                                                           FontFamily="{StaticResource AppMonoFontFamily}"
+                                                                           FontSize="10"
+                                                                           FontWeight="SemiBold" />
+                                                            </Border>
+                                                            <TextBlock Text="{Binding Code}"
+                                                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                                                       FontSize="10.5"
+                                                                       FontWeight="SemiBold"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Text="{Binding Context}"
+                                                                       FontSize="10.5"
+                                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                        <TextBlock Text="{Binding Message}"
+                                                                   FontSize="11"
+                                                                   TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+
+                                        <TextBlock Text="No diagnostics recorded."
+                                                   IsVisible="{Binding !HasAllDiagnostics}"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+                                    </Grid>
+                                </Grid>
+                            </Border>
+
+                            <GridSplitter Grid.Row="1"
+                                          ResizeDirection="Rows"
+                                          Background="Transparent" />
+
+                            <!-- Registered Module Capability & License Matrix -->
+                            <Border Grid.Row="2" Classes="inspector-card">
+                                <Grid RowDefinitions="Auto,*" RowSpacing="6">
+                                    <TextBlock Grid.Row="0"
+                                               Text="Registered Modules (Capability &amp; License Matrix)"
+                                               FontWeight="SemiBold"
+                                               FontSize="12" />
+                                    <ListBox Grid.Row="1"
+                                             ItemsSource="{Binding ModuleMatrix}"
+                                             Background="Transparent"
+                                             BorderThickness="0">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ExternalModuleMatrixItemViewModel" x:CompileBindings="True">
+                                                <StackPanel Spacing="2" Margin="0,3">
+                                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                                        <TextBlock Grid.Column="0"
+                                                                   Text="{Binding DisplayName}"
+                                                                   FontWeight="SemiBold"
+                                                                   FontSize="11.5"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <Border Grid.Column="1" Classes="badge-chip">
+                                                            <TextBlock Text="{Binding LicenseSpdx}"
+                                                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                                                       FontSize="10"
+                                                                       FontWeight="SemiBold" />
+                                                        </Border>
+                                                    </Grid>
+                                                    <TextBlock FontFamily="{StaticResource AppMonoFontFamily}"
+                                                               FontSize="10.5"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                               TextWrapping="Wrap">
+                                                        <Run Text="{Binding ModuleId}" FontWeight="SemiBold" />
+                                                        <Run Text=" | Extensions: " />
+                                                        <Run Text="{Binding ExtensionsText}" />
+                                                    </TextBlock>
+                                                    <TextBlock FontSize="10.5"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                               TextWrapping="Wrap">
+                                                        <Run Text="Capabilities: " FontWeight="SemiBold" />
+                                                        <Run Text="{Binding CapabilitiesText}" />
+                                                        <Run Text=" | " />
+                                                        <Run Text="{Binding NativeOrSdkText}" />
+                                                        <Run Text=" | " />
+                                                        <Run Text="{Binding RedistributableText}" />
+                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding LicenseNotes}"
+                                                               FontSize="10.5"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                               TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </Grid>
+                            </Border>
+                        </Grid>
+                    </TabItem>
+                </TabControl>
+            </Border>
+        </Grid>
+
+        <!-- Footer Status Bar -->
+        <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding StatusText}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+            <Button Grid.Column="1"
+                    Content="Close"
+                    MinWidth="84"
+                    Padding="12,5"
+                    IsCancel="True"
+                    Command="{Binding CloseCommand}" />
+        </Grid>
+    </Grid>
+</Window>
