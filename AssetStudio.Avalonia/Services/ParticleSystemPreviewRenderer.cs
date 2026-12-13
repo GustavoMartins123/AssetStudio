@@ -128,16 +128,19 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         public readonly SKBitmap Bitmap;
         public readonly SKImage Image;
         public readonly SKShader Shader;
+        public readonly SKShader RepeatShader;
 
         public TextureCacheEntry(SKBitmap bitmap)
         {
             Bitmap = bitmap;
             Image = SKImage.FromBitmap(bitmap);
             Shader = SKShader.CreateBitmap(bitmap, SKShaderTileMode.Clamp, SKShaderTileMode.Clamp);
+            RepeatShader = SKShader.CreateBitmap(bitmap, SKShaderTileMode.Repeat, SKShaderTileMode.Repeat);
         }
 
         public void Dispose()
         {
+            RepeatShader.Dispose();
             Shader.Dispose();
             Image.Dispose();
         }
@@ -241,6 +244,22 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
                 var rel = part.Position - camPos;
                 float vz = Vector3.Dot(rel, camForward);
+                bool isMesh = spec.RenderMode == ParticleRenderMode.Mesh && spec.MeshPreview is { TriangleIndices.Length: >= 3 };
+                if (isMesh)
+                {
+                    float maxDim = MathF.Max(MathF.Abs(part.Size.X), MathF.Max(MathF.Abs(part.Size.Y), MathF.Abs(part.Size.Z)));
+                    float meshBound = maxDim * spec.MeshPreview!.BoundsRadius;
+                    if (vz + meshBound <= NearClip)
+                    {
+                        continue;
+                    }
+                    float safeZ = MathF.Max(NearClip, vz);
+                    float sx = halfW + (Vector3.Dot(rel, camRight) / safeZ) * focal;
+                    float sy = halfH - (Vector3.Dot(rel, camUp) / safeZ) * focal;
+                    _drawList.Add(new ProjectedParticle(e, p, spec.SortingOrder, safeZ, sx, sy));
+                    continue;
+                }
+
                 if (vz <= NearClip)
                 {
                     continue;
@@ -248,17 +267,17 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
                 float vx = Vector3.Dot(rel, camRight);
                 float vy = Vector3.Dot(rel, camUp);
-                float sx = halfW + (vx / vz) * focal;
-                float sy = halfH - (vy / vz) * focal;
+                float sx2 = halfW + (vx / vz) * focal;
+                float sy2 = halfH - (vy / vz) * focal;
 
                 // Quick off-screen cull with generous margin for large particles
                 float margin = MathF.Max(width, height) * 0.75f;
-                if (sx < -margin || sx > width + margin || sy < -margin || sy > height + margin)
+                if (sx2 < -margin || sx2 > width + margin || sy2 < -margin || sy2 > height + margin)
                 {
                     continue;
                 }
 
-                _drawList.Add(new ProjectedParticle(e, p, spec.SortingOrder, vz, sx, sy));
+                _drawList.Add(new ProjectedParticle(e, p, spec.SortingOrder, vz, sx2, sy2));
             }
         }
 
@@ -323,7 +342,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                 case ParticleRenderMode.Mesh:
                     if (spec.MeshPreview is { TriangleIndices.Length: >= 3 })
                     {
-                        DrawMeshParticle(canvas, paint, spec, spec.MeshPreview, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, combinedColor, skBlend);
+                        DrawMeshParticle(canvas, paint, spec, spec.MeshPreview, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
                     }
                     else
                     {
@@ -887,8 +906,10 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         float halfW,
         float halfH,
         TextureCacheEntry texEntry,
+        SKRect srcRect,
         Vector4 combinedColor,
-        SKBlendMode skBlend)
+        SKBlendMode skBlend,
+        ParticleBlendMode effectiveBlend)
     {
         var verts = mesh.Vertices;
         var indices = mesh.TriangleIndices;
@@ -899,72 +920,195 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             return;
         }
 
-        var rot = Quaternion.CreateFromAxisAngle(Vector3.UnitY, part.RotationZRad);
+        var localRot = spec.Rotation3D
+            ? Quaternion.CreateFromYawPitchRoll(part.RotationYRad, part.RotationXRad, part.RotationZRad)
+            : Quaternion.CreateFromAxisAngle(Vector3.UnitZ, part.RotationZRad);
+        var rot = localRot;
+        if (!spec.WorldSimulationSpace && Matrix4x4.Decompose(spec.WorldMatrix, out _, out var worldRot, out _) && worldRot.LengthSquared() > 1e-8f)
+        {
+            rot = Quaternion.Normalize(Quaternion.Multiply(Quaternion.Normalize(worldRot), localRot));
+        }
+
         var model = Matrix4x4.CreateScale(part.Size)
             * Matrix4x4.CreateFromQuaternion(rot)
             * Matrix4x4.CreateTranslation(part.Position);
 
-        var screenPts = new SKPoint[vertCount];
-        var inFront = new bool[vertCount];
-        var texPts = new SKPoint[vertCount];
-        var colors = new SKColor[vertCount];
+        var viewPos = new Vector3[vertCount];
+        var texPtsBase = new SKPoint[vertCount];
 
         int texW = texEntry.Bitmap.Width;
         int texH = texEntry.Bitmap.Height;
-        var baseColor = ToSkColor(combinedColor);
+        bool useSubRect = spec.TextureSheetAnimation.Enabled
+            && (spec.TextureSheetAnimation.TilesX > 1 || spec.TextureSheetAnimation.TilesY > 1);
+        var baseColor = ToSkColor(new Vector4(
+            Math.Clamp(combinedColor.X, 0f, 1f),
+            Math.Clamp(combinedColor.Y, 0f, 1f),
+            Math.Clamp(combinedColor.Z, 0f, 1f),
+            Math.Clamp(combinedColor.W, 0f, 1f)));
 
         for (int i = 0; i < vertCount; i++)
         {
             var wp = Vector3.Transform(verts[i], model);
             var rel = wp - camPos;
-            float vz = Vector3.Dot(rel, camForward);
-            if (vz > NearClip)
-            {
-                inFront[i] = true;
-                screenPts[i] = new SKPoint(
-                    halfW + (Vector3.Dot(rel, camRight) / vz) * focal,
-                    halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
-            }
+            viewPos[i] = new Vector3(
+                Vector3.Dot(rel, camRight),
+                Vector3.Dot(rel, camUp),
+                Vector3.Dot(rel, camForward));
 
             if (i < uvs.Length)
             {
-                float u = uvs[i].X * spec.TextureScale.X + spec.TextureOffset.X;
-                float v = 1f - (uvs[i].Y * spec.TextureScale.Y + spec.TextureOffset.Y);
-                texPts[i] = new SKPoint(Math.Clamp(u, 0f, 1f) * texW, Math.Clamp(v, 0f, 1f) * texH);
+                if (useSubRect)
+                {
+                    float ux = uvs[i].X;
+                    float uy = uvs[i].Y;
+                    float u = ux >= 0f && ux <= 1f ? ux : (ux > 0f && ux == MathF.Floor(ux) ? 1f : ux - MathF.Floor(ux));
+                    float vy = uy >= 0f && uy <= 1f ? uy : (uy > 0f && uy == MathF.Floor(uy) ? 1f : uy - MathF.Floor(uy));
+                    float v = 1f - vy;
+                    texPtsBase[i] = new SKPoint(
+                        srcRect.Left + u * srcRect.Width,
+                        srcRect.Top + v * srcRect.Height);
+                }
+                else
+                {
+                    float u = uvs[i].X * spec.TextureScale.X + spec.TextureOffset.X;
+                    float v = 1f - (uvs[i].Y * spec.TextureScale.Y + spec.TextureOffset.Y);
+                    texPtsBase[i] = new SKPoint(u * texW, v * texH);
+                }
             }
-            colors[i] = baseColor;
         }
 
         int triCount = indices.Length / 3;
-        var validIndices = new List<ushort>(indices.Length);
+        var outPositions = new List<SKPoint>(triCount * 3);
+        var outTexCoords = new List<SKPoint>(triCount * 3);
+        var sortedTris = new List<(float AvgZ, SKPoint P0, SKPoint P1, SKPoint P2, SKPoint T0, SKPoint T1, SKPoint T2)>(triCount);
+
+        static SKPoint ProjectViewPoint(in Vector3 vp, float focalVal, float hw, float hh)
+        {
+            float z = MathF.Max(NearClip, vp.Z);
+            return new SKPoint(hw + (vp.X / z) * focalVal, hh - (vp.Y / z) * focalVal);
+        }
+
+        Span<Vector3> polyV = stackalloc Vector3[4];
+        Span<SKPoint> polyT = stackalloc SKPoint[4];
+        Span<Vector3> triV = stackalloc Vector3[3];
+        Span<SKPoint> triT = stackalloc SKPoint[3];
+
         for (int t = 0; t < triCount; t++)
         {
             int i0 = indices[t * 3];
             int i1 = indices[t * 3 + 1];
             int i2 = indices[t * 3 + 2];
-            if (i0 < ushort.MaxValue && i1 < ushort.MaxValue && i2 < ushort.MaxValue
-                && inFront[i0] && inFront[i1] && inFront[i2])
+            if ((uint)i0 >= (uint)vertCount || (uint)i1 >= (uint)vertCount || (uint)i2 >= (uint)vertCount)
             {
-                validIndices.Add((ushort)i0);
-                validIndices.Add((ushort)i1);
-                validIndices.Add((ushort)i2);
+                continue;
+            }
+
+            Vector3 v0 = viewPos[i0];
+            Vector3 v1 = viewPos[i1];
+            Vector3 v2 = viewPos[i2];
+            bool in0 = v0.Z > NearClip;
+            bool in1 = v1.Z > NearClip;
+            bool in2 = v2.Z > NearClip;
+
+            if (!in0 && !in1 && !in2)
+            {
+                continue;
+            }
+
+            if (in0 && in1 && in2)
+            {
+                float avgZ = (v0.Z + v1.Z + v2.Z) * (1f / 3f);
+                sortedTris.Add((
+                    avgZ,
+                    ProjectViewPoint(in v0, focal, halfW, halfH),
+                    ProjectViewPoint(in v1, focal, halfW, halfH),
+                    ProjectViewPoint(in v2, focal, halfW, halfH),
+                    texPtsBase[i0],
+                    texPtsBase[i1],
+                    texPtsBase[i2]));
+                continue;
+            }
+
+            // Clip triangle against near plane (Z = NearClip) so large 3D mesh particles stay visible near the camera
+            triV[0] = v0; triV[1] = v1; triV[2] = v2;
+            triT[0] = texPtsBase[i0]; triT[1] = texPtsBase[i1]; triT[2] = texPtsBase[i2];
+            int polyCount = 0;
+            for (int eIdx = 0; eIdx < 3; eIdx++)
+            {
+                int nextIdx = (eIdx + 1) % 3;
+                var a = triV[eIdx];
+                var b = triV[nextIdx];
+                var ta = triT[eIdx];
+                var tb = triT[nextIdx];
+                bool aIn = a.Z > NearClip;
+                bool bIn = b.Z > NearClip;
+
+                if (aIn)
+                {
+                    polyV[polyCount] = a;
+                    polyT[polyCount] = ta;
+                    polyCount++;
+                }
+
+                if (aIn != bIn)
+                {
+                    float frac = (NearClip - a.Z) / (b.Z - a.Z);
+                    polyV[polyCount] = Vector3.Lerp(a, b, frac);
+                    polyV[polyCount].Z = NearClip;
+                    polyT[polyCount] = new SKPoint(
+                        ta.X + (tb.X - ta.X) * frac,
+                        ta.Y + (tb.Y - ta.Y) * frac);
+                    polyCount++;
+                }
+            }
+
+            for (int k = 1; k + 1 < polyCount; k++)
+            {
+                float avgZ = (polyV[0].Z + polyV[k].Z + polyV[k + 1].Z) * (1f / 3f);
+                sortedTris.Add((
+                    avgZ,
+                    ProjectViewPoint(in polyV[0], focal, halfW, halfH),
+                    ProjectViewPoint(in polyV[k], focal, halfW, halfH),
+                    ProjectViewPoint(in polyV[k + 1], focal, halfW, halfH),
+                    polyT[0],
+                    polyT[k],
+                    polyT[k + 1]));
             }
         }
 
-        if (validIndices.Count < 3)
+        if (sortedTris.Count == 0)
         {
             return;
         }
 
+        // Back-to-front painter's sort so overlapping 3D mesh particle faces compose cleanly
+        sortedTris.Sort(static (a, b) => b.AvgZ.CompareTo(a.AvgZ));
+        var colors = new SKColor[sortedTris.Count * 3];
+        for (int t = 0; t < sortedTris.Count; t++)
+        {
+            var tri = sortedTris[t];
+            outPositions.Add(tri.P0);
+            outPositions.Add(tri.P1);
+            outPositions.Add(tri.P2);
+            outTexCoords.Add(tri.T0);
+            outTexCoords.Add(tri.T1);
+            outTexCoords.Add(tri.T2);
+            int ci = t * 3;
+            colors[ci] = baseColor;
+            colors[ci + 1] = baseColor;
+            colors[ci + 2] = baseColor;
+        }
+
         using var skVerts = SKVertices.CreateCopy(
             SKVertexMode.Triangles,
-            screenPts,
-            texPts,
-            colors,
-            validIndices.ToArray());
+            outPositions.ToArray(),
+            outTexCoords.ToArray(),
+            colors);
 
         paint.ColorFilter = null;
-        paint.Shader = spec.TextureKey != null ? texEntry.Shader : null;
+        paint.Shader = spec.TextureKey != null
+            ? (useSubRect ? texEntry.Shader : texEntry.RepeatShader)
+            : null;
         paint.BlendMode = skBlend;
         paint.Color = SKColors.White;
         canvas.DrawVertices(skVerts, SKBlendMode.Modulate, paint);

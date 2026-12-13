@@ -15,6 +15,8 @@ public struct SimulatedParticle
     public Vector3 EffectiveVelocity;
     public Vector3 BaseSize;
     public Vector3 Size;
+    public float RotationXRad;
+    public float RotationYRad;
     public float RotationZRad;
     public float Age;
     public float Lifetime;
@@ -492,6 +494,8 @@ public sealed class ParticleSystemSimulator
         }
         baseSize *= state.ParticleScale;
 
+        float rotX = spec.Rotation3D ? spec.StartRotationX.Evaluate(emitterNormTime, state.NextFloat()) : 0f;
+        float rotY = spec.Rotation3D ? spec.StartRotationY.Evaluate(emitterNormTime, state.NextFloat()) : 0f;
         float rotZ = spec.StartRotationZ.Evaluate(emitterNormTime, state.NextFloat());
         var startColor = spec.StartColor.Evaluate(emitterNormTime, state.NextFloat());
 
@@ -534,6 +538,8 @@ public sealed class ParticleSystemSimulator
             EffectiveVelocity = initialEffectiveVel,
             BaseSize = baseSize,
             Size = initialSize,
+            RotationXRad = rotX,
+            RotationYRad = rotY,
             RotationZRad = rotZ,
             Age = 0f,
             Lifetime = lifetime,
@@ -709,6 +715,11 @@ public sealed class ParticleSystemSimulator
             // Rotation over Lifetime
             if (hasRot)
             {
+                if (spec.RotationOverLifetime.SeparateAxes)
+                {
+                    p.RotationXRad += spec.RotationOverLifetime.X.Evaluate(lifeT, p.RotRand) * edt;
+                    p.RotationYRad += spec.RotationOverLifetime.Y.Evaluate(lifeT, p.RotRand) * edt;
+                }
                 float angVel = spec.RotationOverLifetime.Z.Evaluate(lifeT, p.RotRand);
                 p.RotationZRad += angVel * edt;
             }

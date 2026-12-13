@@ -1049,6 +1049,779 @@ public sealed class UiCanvasAndParticlePreviewTests
         Assert.True(sawRising, "Expected EffectiveVelocity.Y to reflect scaled VelocityOverLifetime even when StartSpeed is 0.");
     }
 
+    [Theory]
+    [InlineData(5, 3, 1)]
+    [InlineData(2018, 4, 36)]
+    [InlineData(2022, 3, 62)]
+    [InlineData(6000, 0, 23)]
+    public void BinaryParticleSystemParser_ParsesStrippedParticleSystemAndRenderer_AcrossUnityVersions(int major, int minor, int patch)
+    {
+        using var am = new AssetsManager { LazyLoading = true };
+        var ver = new[] { major, minor, patch, 1 };
+        var sf = CreateSyntheticSf(am, $"CAB-ps-{major}_{minor}", $"synthetic_{major}_{minor}.assets");
+        sf.version = ver;
+        sf.unityVersion = $"{major}.{minor}.{patch}f1";
+        sf.header = new SerializedFileHeader { m_Version = SerializedFileFormatVersion.LargeFilesSupport };
+
+        byte[] psBytes = BuildSyntheticParticleSystemBytes(ver, duration: 3.5f, maxParticles: 250, tilesX: 2, tilesY: 8, shapeType: (int)ParticleShapeType.Sphere);
+        byte[] psrBytes = BuildSyntheticParticleSystemRendererBytes(ver, renderMode: ParticleRenderMode.Mesh, maxParticleSize: 0.75f, meshPathId: 9001L);
+
+        var combined = new byte[psBytes.Length + psrBytes.Length];
+        Buffer.BlockCopy(psBytes, 0, combined, 0, psBytes.Length);
+        Buffer.BlockCopy(psrBytes, 0, combined, psBytes.Length, psrBytes.Length);
+
+        sf.reader = new FileReader($"synthetic_{major}_{minor}.assets", new MemoryStream(combined, writable: false));
+        sf.reader.Endian = EndianType.LittleEndian;
+
+        var psInfo = new ObjectInfo
+        {
+            m_PathID = 101,
+            byteStart = 0,
+            byteSize = (uint)psBytes.Length,
+            classID = (int)ClassIDType.ParticleSystem
+        };
+        var psrInfo = new ObjectInfo
+        {
+            m_PathID = 102,
+            byteStart = psBytes.Length,
+            byteSize = (uint)psrBytes.Length,
+            classID = (int)ClassIDType.ParticleSystemRenderer
+        };
+        sf.ObjectInfoDic[101] = psInfo;
+        sf.ObjectInfoDic[102] = psrInfo;
+
+        var psObj = CreateSyntheticObj<AssetStudio.Object>(sf, 101, ClassIDType.ParticleSystem);
+        psObj.reader = new ObjectReader(sf.reader, sf, psInfo);
+        var psrObj = CreateSyntheticObj<AssetStudio.Object>(sf, 102, ClassIDType.ParticleSystemRenderer);
+        psrObj.reader = new ObjectReader(sf.reader, sf, psrInfo);
+
+        Assert.True(BinaryParticleSystemParser.TryParseParticleSystem(psObj, out var parsedPs));
+        Assert.NotNull(parsedPs);
+        Assert.Equal(3.5f, parsedPs!.Duration, 2);
+        Assert.True(parsedPs.Looping);
+        Assert.Equal(250, parsedPs.MaxParticles);
+        Assert.Equal(ParticleShapeType.Sphere, parsedPs.ShapeType);
+        // Legacy boxX/boxY/boxZ must not distort non-Box shapes in Unity 5.3-5.6
+        Assert.Equal(1f, parsedPs.ShapeScale.X, 2);
+        Assert.Single(parsedPs.Bursts);
+        Assert.True(parsedPs.TextureSheetAnimation.Enabled);
+        Assert.Equal(2, parsedPs.TextureSheetAnimation.TilesX);
+        Assert.Equal(8, parsedPs.TextureSheetAnimation.TilesY);
+
+        Assert.True(BinaryParticleSystemParser.TryParseParticleSystemRenderer(psrObj, out var parsedPsr));
+        Assert.NotNull(parsedPsr);
+        Assert.Equal(ParticleRenderMode.Mesh, parsedPsr!.RenderMode);
+        Assert.Equal(0.75f, parsedPsr.MaxParticleSize, 2);
+        Assert.Single(parsedPsr.Meshes);
+        Assert.Equal(9001L, parsedPsr.Meshes[0].m_PathID);
+    }
+
+    [Fact]
+    public void ParticleUrpAndBuiltinMaterials_PreserveRgbZeroAlphaTint_AndDetectBlendModes()
+    {
+        using var am = new AssetsManager { LazyLoading = true };
+        var sf = CreateSyntheticSf(am, "CAB-mat-urp-builtin", "synthetic_mat.assets");
+
+        // 1. Built-in Particles/Standard Unlit _Mode=4 (Additive) and _Mode=6 (Multiply)
+        var builtinAdd = CreateSyntheticObj<Material>(sf, 2001, ClassIDType.Material);
+        builtinAdd.m_Name = "Builtin_Add";
+        builtinAdd.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Floats = new[] { new KeyValuePair<string, float>("_Mode", 4f) }
+        };
+        Assert.Equal(ParticleBlendMode.Additive, ParticleSystemPreviewBuilder.DetectBlendMode(builtinAdd, "Particles/Standard Unlit"));
+
+        var builtinMul = CreateSyntheticObj<Material>(sf, 2002, ClassIDType.Material);
+        builtinMul.m_Name = "Builtin_Mul";
+        builtinMul.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Floats = new[] { new KeyValuePair<string, float>("_Mode", 6f) }
+        };
+        Assert.Equal(ParticleBlendMode.Multiply, ParticleSystemPreviewBuilder.DetectBlendMode(builtinMul, "Particles/Standard Unlit"));
+
+        // 2. URP custom Shader Graph explicitly named Additive with stale _Blend=0 float must stay Additive
+        var urpGraphAdd = CreateSyntheticObj<Material>(sf, 2003, ClassIDType.Material);
+        urpGraphAdd.m_Name = "URP_LightningAdd";
+        urpGraphAdd.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Floats = new[] { new KeyValuePair<string, float>("_Blend", 0f) }
+        };
+        Assert.Equal(ParticleBlendMode.Additive, ParticleSystemPreviewBuilder.DetectBlendMode(urpGraphAdd, "Shader Graphs/Additive_UVmove"));
+
+        // 3. Built-in _BUILTIN_SrcBlend / _BUILTIN_DstBlend fallback
+        var builtinFactors = CreateSyntheticObj<Material>(sf, 2004, ClassIDType.Material);
+        builtinFactors.m_Name = "Builtin_Factors";
+        builtinFactors.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Floats = new[]
+            {
+                new KeyValuePair<string, float>("_BUILTIN_SrcBlend", 5f),
+                new KeyValuePair<string, float>("_BUILTIN_DstBlend", 1f)
+            }
+        };
+        Assert.Equal(ParticleBlendMode.Additive, ParticleSystemPreviewBuilder.DetectBlendMode(builtinFactors, "Custom/Particle"));
+
+        // 4. URP material with RGB-only _MainColor=(1,1,1,0) and secondary _HighColor=(0.4,1,0.3,1) must stay white (A=1), not invisible or green
+        var urpWaterMat = CreateSyntheticObj<Material>(sf, 2005, ClassIDType.Material);
+        urpWaterMat.m_Name = "URP_WaterSplash";
+        urpWaterMat.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Colors = new[]
+            {
+                new KeyValuePair<string, Color>("_MainColor", new Color(1f, 1f, 1f, 0f)),
+                new KeyValuePair<string, Color>("_HighColor", new Color(0.4f, 1.0f, 0.3f, 1f))
+            }
+        };
+
+        var psFields = new OrderedDictionary
+        {
+            ["lengthInSec"] = 3f,
+            ["looping"] = true,
+            ["InitialModule"] = new OrderedDictionary
+            {
+                ["enabled"] = true,
+                ["startLifetime"] = new OrderedDictionary { ["minMaxState"] = (ushort)0, ["scalar"] = 1f },
+                ["startSpeed"] = new OrderedDictionary { ["minMaxState"] = (ushort)0, ["scalar"] = 0f },
+                ["startSize"] = new OrderedDictionary { ["minMaxState"] = (ushort)0, ["scalar"] = 1f },
+                ["maxNumParticles"] = 32
+            },
+            ["EmissionModule"] = new OrderedDictionary
+            {
+                ["enabled"] = true,
+                ["rateOverTime"] = new OrderedDictionary { ["minMaxState"] = (ushort)0, ["scalar"] = 10f }
+            }
+        };
+        var psrFields = new OrderedDictionary
+        {
+            ["m_Enabled"] = true,
+            ["m_Materials"] = new object[]
+            {
+                new OrderedDictionary { ["m_FileID"] = 0, ["m_PathID"] = 2005L }
+            }
+        };
+        var go = CreateSyntheticObj<GameObject>(sf, 2010, ClassIDType.GameObject);
+        go.m_Name = "WaterEmitter";
+        go.m_IsActive = true;
+        var psObj = CreateSyntheticObj<AssetStudio.Object>(sf, 2011, ClassIDType.ParticleSystem);
+        var psrObj = CreateSyntheticObj<AssetStudio.Object>(sf, 2012, ClassIDType.ParticleSystemRenderer);
+        go.m_Components = new[]
+        {
+            new PPtr<Component>(0, 2011, sf),
+            new PPtr<Component>(0, 2012, sf)
+        };
+
+        var resolver = new ParticleAssetResolver
+        {
+            ResolvePPtrObject = (src, fid, pid) => src.ObjectsDic.TryGetValue(pid, out var o) ? o : null,
+            ReadObjectFields = obj => obj.m_PathID switch
+            {
+                2011 => psFields,
+                2012 => psrFields,
+                _ => null
+            }
+        };
+
+        using var doc = ParticleSystemPreviewBuilder.BuildFromObject(go, resolver);
+        Assert.NotNull(doc);
+        Assert.Single(doc!.Emitters);
+        var tint = doc.Emitters[0].MaterialTint;
+        Assert.True(tint.W >= 0.99f, $"Expected RGB-only _MainColor alpha=0 to be promoted to 1.0, got {tint.W}");
+        Assert.True(tint.X >= 0.99f && tint.Y >= 0.99f && tint.Z >= 0.99f, $"Expected white tint (1,1,1,1) without _HighColor override, got {tint}");
+    }
+
+    [Fact]
+    public void ParticleTextureNormalizationAndComposition_HandleDxt5NoisyAlphaAndDarkMainSprite()
+    {
+        // DXT5-compressed opaque noise alpha in [210..255] over dark background must become transparent at corners
+        using var dxt5Like = new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        for (int y = 0; y < 64; y++)
+        {
+            for (int x = 0; x < 64; x++)
+            {
+                float dx = (x - 31.5f) / 18f;
+                float dy = (y - 31.5f) / 18f;
+                float d = MathF.Sqrt(dx * dx + dy * dy);
+                byte lum = d >= 1f ? (byte)0 : (byte)Math.Clamp((int)((1f - d) * 255f), 0, 255);
+                byte noisyA = (byte)(210 + ((x + y) % 45));
+                dxt5Like.SetPixel(x, y, new SKColor(lum, lum, lum, noisyA));
+            }
+        }
+        using var normDxt5 = ParticleSystemPreviewBuilder.NormalizeParticleTexture(dxt5Like, preferLumaForAdditive: true);
+        Assert.Equal((byte)0, normDxt5.GetPixel(0, 0).Alpha);
+        Assert.True(normDxt5.GetPixel(32, 32).Alpha >= 200);
+
+        // Composing a dark-background sprite (_Main) with an opaque-white mask (_Alpha) must NOT lift black background to gray
+        using var darkSprite = new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using var solidMask = new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        for (int y = 0; y < 64; y++)
+        {
+            for (int x = 0; x < 64; x++)
+            {
+                bool bolt = Math.Abs(x - 32) <= 2 && y >= 10 && y <= 54;
+                darkSprite.SetPixel(x, y, bolt ? new SKColor(255, 255, 255, 255) : new SKColor(0, 0, 0, 255));
+                solidMask.SetPixel(x, y, new SKColor(255, 255, 255, 255));
+            }
+        }
+
+        using var composed = ParticleSystemPreviewBuilder.ComposeParticleTextureWithAlphaMask(
+            darkSprite,
+            solidMask,
+            NumVec2.One,
+            NumVec2.One);
+        Assert.Equal((byte)0, composed.GetPixel(2, 2).Alpha);
+        Assert.True(composed.GetPixel(32, 32).Alpha >= 240);
+    }
+
+    [Fact]
+    public void ParticleRenderer_Draws3DMeshParticles_WithNearPlaneClippingAndWorldRotation()
+    {
+        var mesh = new ParticleMeshWireframe
+        {
+            Vertices = new[]
+            {
+                new NumVec3(-1f, -1f, 0f),
+                new NumVec3(1f, -1f, 0f),
+                new NumVec3(1f, 1f, 0f),
+                new NumVec3(-1f, 1f, 0f)
+            },
+            TriangleIndices = new[] { 0, 1, 2, 0, 2, 3 },
+            UVs = new[]
+            {
+                new NumVec2(0f, 0f),
+                new NumVec2(1f, 0f),
+                new NumVec2(1f, 1f),
+                new NumVec2(0f, 1f)
+            },
+            BoundsRadius = 1.42f
+        };
+
+        var tex = new SKBitmap(new SKImageInfo(32, 32, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var c = new SKCanvas(tex))
+        {
+            c.Clear(new SKColor(40, 180, 255, 255));
+        }
+
+        var spec = new ParticleEmitterSpec
+        {
+            Name = "MeshWave",
+            Duration = 3f,
+            Looping = true,
+            WorldSimulationSpace = false,
+            WorldMatrix = System.Numerics.Matrix4x4.CreateRotationY(0.5f),
+            StartLifetime = ParticleMinMaxCurve.FromConstant(2f),
+            StartSpeed = ParticleMinMaxCurve.FromConstant(0f),
+            StartSizeX = ParticleMinMaxCurve.FromConstant(2f),
+            StartColor = ParticleMinMaxGradient.FromColor(new NumVec4(0.5f, 0.9f, 1f, 1f)),
+            RateOverTime = ParticleMinMaxCurve.FromConstant(0f),
+            Bursts = new[] { new ParticleBurst(0f, ParticleMinMaxCurve.FromConstant(1f), 1, 0.01f, 1f) },
+            ShapeEnabled = false,
+            RenderMode = ParticleRenderMode.Mesh,
+            MeshPreview = mesh,
+            TextureKey = "water_mesh_tex",
+            TextureSheetAnimation = new ParticleUvModule { Enabled = true, TilesX = 2, TilesY = 2 }
+        };
+
+        using var doc = new ParticleEffectDocument
+        {
+            Title = "MeshWaveTest",
+            Emitters = new[] { spec },
+            Textures = new Dictionary<string, SKBitmap> { ["water_mesh_tex"] = tex },
+            SuggestedDuration = 3f,
+            BoundsCenter = NumVec3.Zero,
+            BoundsRadius = 3f
+        };
+
+        var sim = new ParticleSystemSimulator(doc);
+        sim.SeekTo(0.25f);
+        Assert.Equal(1, sim.ActiveParticleCount);
+
+        using var renderer = new ParticleSystemPreviewRenderer();
+        var options = new ParticleRenderOptions { ShowGrid = false, ShowEmitterShapes = false, Backdrop = ParticleBackdropMode.Dark };
+
+        // 1. Standard distance framing
+        var cam = new ParticleCameraState();
+        cam.FrameBounds(NumVec3.Zero, 3f);
+        using var frameNormal = renderer.RenderFrame(sim, cam, options, 256, 256);
+
+        // 2. Very close camera so part of the 3D mesh straddles behind NearClip (must still draw clipped triangles!)
+        var closeCam = new ParticleCameraState();
+        closeCam.FrameBounds(NumVec3.Zero, 0.4f);
+        using var frameClose = renderer.RenderFrame(sim, closeCam, options, 256, 256);
+
+        int countLitNormal = 0, countLitClose = 0;
+        for (int y = 0; y < 256; y += 2)
+        {
+            for (int x = 0; x < 256; x += 2)
+            {
+                var p1 = frameNormal.GetPixel(x, y);
+                if (p1.Blue > 80) countLitNormal++;
+                var p2 = frameClose.GetPixel(x, y);
+                if (p2.Blue > 80) countLitClose++;
+            }
+        }
+
+        Assert.True(countLitNormal > 50, $"Expected visible 3D mesh particle pixels at normal camera distance, got {countLitNormal}");
+        Assert.True(countLitClose > 50, $"Expected visible near-plane-clipped 3D mesh particle pixels at close camera distance, got {countLitClose}");
+    }
+
+    private static byte[] BuildSyntheticParticleSystemBytes(int[] ver, float duration, int maxParticles, int tilesX, int tilesY, int shapeType)
+    {
+        bool AtLeast(int maj, int min = 0) => ver[0] != maj ? ver[0] > maj : ver[1] >= min;
+        void Align(BinaryWriter w)
+        {
+            long rem = w.BaseStream.Position % 4;
+            if (rem != 0) w.Write(new byte[4 - rem]);
+        }
+        void WritePPtr(BinaryWriter w, int fid = 0, long pid = 0)
+        {
+            w.Write(fid);
+            w.Write(pid);
+        }
+        void WriteAnimCurve(BinaryWriter w)
+        {
+            w.Write(0); // 0 keyframes
+            if (AtLeast(2017, 1)) Align(w);
+            w.Write(2); // preInfinity
+            w.Write(2); // postInfinity
+            if (AtLeast(5, 3)) w.Write(4); // rotationOrder
+        }
+        void WriteMinMaxCurve(BinaryWriter w, float scalar)
+        {
+            if (!AtLeast(5, 6))
+            {
+                w.Write(scalar);
+                WriteAnimCurve(w);
+                WriteAnimCurve(w);
+                w.Write((short)0);
+                Align(w);
+            }
+            else if (!AtLeast(2017, 1))
+            {
+                w.Write((short)0);
+                Align(w);
+                w.Write(scalar);
+                WriteAnimCurve(w);
+                WriteAnimCurve(w);
+            }
+            else
+            {
+                w.Write((ushort)0);
+                Align(w);
+                w.Write(scalar);
+                w.Write(scalar);
+                WriteAnimCurve(w);
+                WriteAnimCurve(w);
+            }
+        }
+        void WriteGradient(BinaryWriter w)
+        {
+            bool floatKeys = AtLeast(5, 6);
+            for (int i = 0; i < 8; i++)
+            {
+                if (floatKeys) { w.Write(1f); w.Write(1f); w.Write(1f); w.Write(1f); }
+                else { w.Write(0xFFFFFFFFu); }
+            }
+            for (int i = 0; i < 8; i++) w.Write((ushort)0);
+            for (int i = 0; i < 8; i++) w.Write((ushort)0);
+            if (AtLeast(2022, 2)) { w.Write((byte)0); w.Write((sbyte)0); }
+            else if (AtLeast(5, 5)) { w.Write(0); }
+            w.Write((byte)2);
+            w.Write((byte)2);
+            Align(w);
+        }
+        void WriteMinMaxGradient(BinaryWriter w)
+        {
+            if (!AtLeast(5, 6))
+            {
+                WriteGradient(w);
+                WriteGradient(w);
+                if (AtLeast(5, 4)) { w.Write(1f); w.Write(1f); w.Write(1f); w.Write(1f); w.Write(1f); w.Write(1f); w.Write(1f); w.Write(1f); }
+                else { w.Write(0xFFFFFFFFu); w.Write(0xFFFFFFFFu); }
+                w.Write((short)0);
+                Align(w);
+            }
+            else if (!AtLeast(2017, 1))
+            {
+                w.Write((short)0);
+                Align(w);
+                WriteGradient(w);
+                WriteGradient(w);
+                for (int i = 0; i < 8; i++) w.Write(1f);
+            }
+            else
+            {
+                w.Write((ushort)0);
+                Align(w);
+                for (int i = 0; i < 8; i++) w.Write(1f);
+                WriteGradient(w);
+                WriteGradient(w);
+            }
+        }
+        void WriteMultiMode(BinaryWriter w, bool hasValue, float val)
+        {
+            if (hasValue) w.Write(val);
+            w.Write(0); // mode
+            w.Write(0f); // spread
+            WriteMinMaxCurve(w, 1f); // speed
+        }
+
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms);
+
+        // Header
+        WritePPtr(bw, 0, 500L); // m_GameObject
+        bw.Write(duration);
+        if (!AtLeast(5, 5))
+        {
+            WriteMinMaxCurve(bw, 0f); // startDelay
+            bw.Write(1f); // speed
+            bw.Write(12345u); // randomSeed
+            bw.Write(true); // looping
+            bw.Write(false); // prewarm
+            bw.Write(true); // playOnAwake
+            bw.Write(true); // moveWithTransform (local)
+            bw.Write(1); // scalingMode
+        }
+        else
+        {
+            bw.Write(1f); // simulationSpeed
+            if (AtLeast(2017, 2)) bw.Write(0); // stopAction
+            if (AtLeast(2018, 3)) { bw.Write(0); bw.Write(0); bw.Write(0f); bw.Write(1f); }
+            if (AtLeast(2021, 1)) bw.Write(0); // emitterVelocityMode
+            bw.Write(true); // looping
+            bw.Write(false); // prewarm
+            bw.Write(true); // playOnAwake
+            if (AtLeast(2017, 1)) bw.Write(false); // useUnscaledTime
+            bw.Write(true); // autoRandomSeed
+            if (AtLeast(2017, 1) && !AtLeast(2021, 1)) bw.Write(false);
+            Align(bw);
+            WriteMinMaxCurve(bw, 0f); // startDelay
+            Align(bw);
+            bw.Write(1); // moveWithTransform (local)
+            Align(bw);
+            WritePPtr(bw); // moveWithCustomTransform
+            bw.Write(1); // scalingMode
+            bw.Write(12345u); // randomSeed
+        }
+
+        // 1. InitialModule
+        bw.Write(true); Align(bw);
+        WriteMinMaxCurve(bw, 1.5f); // startLifetime
+        WriteMinMaxCurve(bw, 2f); // startSpeed
+        WriteMinMaxGradient(bw); // startColor
+        WriteMinMaxCurve(bw, 1f); // startSize
+        if (AtLeast(5, 4)) { WriteMinMaxCurve(bw, 1f); WriteMinMaxCurve(bw, 1f); }
+        WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f); // startRot XYZ
+        bw.Write(0f); // randomizeRotationDirection
+        if (!AtLeast(5, 5)) bw.Write(0f); // gravityModifier float
+        if (AtLeast(2022, 1)) bw.Write(0); // gravitySource
+        bw.Write(maxParticles);
+        if (AtLeast(2021, 1)) { bw.Write(0f); bw.Write(0f); bw.Write(0f); }
+        if (AtLeast(5, 4)) bw.Write(false); // size3D
+        bw.Write(false); // rotation3D
+        Align(bw);
+        if (AtLeast(5, 5)) WriteMinMaxCurve(bw, 0f); // gravityModifier
+
+        // 2. ShapeModule
+        bw.Write(true); Align(bw);
+        bw.Write(shapeType);
+        if (!AtLeast(5, 6))
+        {
+            bw.Write(2f); // radius
+            bw.Write(25f); // angle
+            bw.Write(5f); // length
+            bw.Write(99f); bw.Write(88f); bw.Write(77f); // stale boxX/Y/Z (must be ignored for Sphere!)
+            bw.Write(360f); // arc
+            bw.Write(0); // placementMode
+            WritePPtr(bw); WritePPtr(bw); WritePPtr(bw);
+            bw.Write(0); bw.Write(0f);
+            if (AtLeast(5, 5)) bw.Write(1f);
+            bw.Write(false); bw.Write(false); bw.Write(false); Align(bw);
+            if (AtLeast(5, 5)) { bw.Write(0f); bw.Write(0f); }
+        }
+        else if (!AtLeast(2017, 1))
+        {
+            bw.Write(25f); bw.Write(5f);
+            bw.Write(99f); bw.Write(88f); bw.Write(77f);
+            WriteMultiMode(bw, true, 2f);
+            WriteMultiMode(bw, true, 360f);
+            bw.Write(0); WritePPtr(bw); WritePPtr(bw); WritePPtr(bw);
+            bw.Write(0); bw.Write(0f); bw.Write(1f);
+            bw.Write(false); bw.Write(false); bw.Write(false); Align(bw);
+            bw.Write(0f); bw.Write(0f);
+        }
+        else
+        {
+            bw.Write(25f); bw.Write(5f); // angle, length
+            bw.Write(0f); bw.Write(0f); bw.Write(0f); // boxThickness
+            bw.Write(1f); bw.Write(0.2f); // radiusThickness, donutRadius
+            bw.Write(0f); bw.Write(0f); bw.Write(0f); // pos
+            bw.Write(0f); bw.Write(0f); bw.Write(0f); // rot
+            bw.Write(1f); bw.Write(1f); bw.Write(1f); // scale
+            bw.Write(0); // placementMode
+            if (AtLeast(2017, 3))
+            {
+                bw.Write(0); bw.Write(0f);
+                if (AtLeast(2018, 3)) WriteMultiMode(bw, false, 0f);
+                WritePPtr(bw); WritePPtr(bw); WritePPtr(bw);
+                if (AtLeast(2018, 2)) { WritePPtr(bw); WritePPtr(bw); }
+            }
+            else
+            {
+                WritePPtr(bw); WritePPtr(bw); WritePPtr(bw);
+                bw.Write(0); bw.Write(0f);
+            }
+            bw.Write(false); bw.Write(false); bw.Write(false); Align(bw);
+            if (AtLeast(2018, 1))
+            {
+                WritePPtr(bw); bw.Write(0); bw.Write(0f); bw.Write(0);
+                bw.Write(false); bw.Write(false); bw.Write(false); Align(bw);
+            }
+            bw.Write(0f); bw.Write(0f); bw.Write(0f);
+            WriteMultiMode(bw, true, 2f);
+            WriteMultiMode(bw, true, 360f);
+        }
+
+        // 3. EmissionModule (with 1 burst)
+        bw.Write(true); Align(bw);
+        if (!AtLeast(5, 5))
+        {
+            bw.Write(0); // Time
+            WriteMinMaxCurve(bw, 10f);
+            if (!AtLeast(5, 4))
+            {
+                bw.Write((ushort)5); bw.Write((ushort)0); bw.Write((ushort)0); bw.Write((ushort)0);
+                bw.Write((ushort)5); bw.Write((ushort)0); bw.Write((ushort)0); bw.Write((ushort)0);
+            }
+            else
+            {
+                bw.Write(5); bw.Write(0); bw.Write(0); bw.Write(0);
+                bw.Write(5); bw.Write(0); bw.Write(0); bw.Write(0);
+            }
+            bw.Write(0f); bw.Write(0f); bw.Write(0f); bw.Write(0f);
+            if (AtLeast(5, 4)) bw.Write(1); else bw.Write((byte)1);
+            Align(bw);
+        }
+        else if (!AtLeast(5, 6))
+        {
+            WriteMinMaxCurve(bw, 10f);
+            WriteMinMaxCurve(bw, 0f);
+            bw.Write(5); bw.Write(0); bw.Write(0); bw.Write(0);
+            bw.Write(5); bw.Write(0); bw.Write(0); bw.Write(0);
+            bw.Write(0f); bw.Write(0f); bw.Write(0f); bw.Write(0f);
+            bw.Write(1); Align(bw);
+        }
+        else
+        {
+            WriteMinMaxCurve(bw, 10f);
+            WriteMinMaxCurve(bw, 0f);
+            bw.Write(1); Align(bw);
+            bw.Write(1); // vector size
+            bw.Write(0f); // time
+            if (!AtLeast(2017, 2)) { bw.Write(5u); bw.Write(5u); bw.Write(1u); bw.Write(0.01f); }
+            else
+            {
+                WriteMinMaxCurve(bw, 5f);
+                if (AtLeast(2017, 3)) bw.Write(1);
+                bw.Write(0.01f);
+                if (AtLeast(2018, 3)) bw.Write(1f);
+            }
+            Align(bw);
+        }
+
+        // 4. SizeModule
+        bw.Write(false); Align(bw);
+        WriteMinMaxCurve(bw, 1f);
+        if (AtLeast(5, 4)) { WriteMinMaxCurve(bw, 1f); WriteMinMaxCurve(bw, 1f); bw.Write(false); Align(bw); }
+
+        // 5. RotationModule
+        bw.Write(false); Align(bw);
+        WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f);
+        bw.Write(false); Align(bw);
+
+        // 6. ColorModule
+        bw.Write(false); Align(bw);
+        WriteMinMaxGradient(bw);
+
+        // 7. UVModule
+        bw.Write(true); Align(bw);
+        if (AtLeast(2017, 1)) bw.Write(0);
+        if (AtLeast(2018, 3)) { bw.Write(0); bw.Write(30f); }
+        WriteMinMaxCurve(bw, 1f);
+        if (AtLeast(5, 4)) WriteMinMaxCurve(bw, 0f);
+        if (AtLeast(2018, 3)) { bw.Write(0f); bw.Write(1f); }
+        bw.Write(tilesX);
+        bw.Write(tilesY);
+        bw.Write(0); // animationType
+        bw.Write(0); // rowIndex
+        bw.Write(1f); // cycles
+        if (AtLeast(5, 4)) bw.Write(-1);
+        if (AtLeast(5, 5) && !AtLeast(2018, 3)) { bw.Write(0f); bw.Write(0f); }
+        if (AtLeast(2019, 1)) bw.Write(0); else { bw.Write(false); Align(bw); }
+        if (AtLeast(2017, 1)) { bw.Write(0); Align(bw); }
+        if (AtLeast(2018, 3)) { bw.Write(0f); bw.Write(0f); }
+
+        // 8. VelocityModule
+        bw.Write(false); Align(bw);
+        WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f);
+        if (AtLeast(2018, 1))
+        {
+            for (int i = 0; i < 7; i++) WriteMinMaxCurve(bw, 0f);
+        }
+        if (AtLeast(2017, 3)) WriteMinMaxCurve(bw, 1f);
+        bw.Write(false); Align(bw);
+
+        // 9. InheritVelocityModule
+        bw.Write(false); Align(bw); bw.Write(0); WriteMinMaxCurve(bw, 0f);
+
+        // 10. LifetimeByEmitterSpeedModule (2020.1+)
+        if (AtLeast(2020, 1)) { bw.Write(false); Align(bw); WriteMinMaxCurve(bw, 1f); bw.Write(0f); bw.Write(1f); }
+
+        // 11. ForceModule
+        bw.Write(false); Align(bw);
+        WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f);
+        bw.Write(false); bw.Write(false); Align(bw);
+
+        // 12. ExternalForcesModule
+        bw.Write(false); Align(bw);
+        if (AtLeast(2019, 1)) WriteMinMaxCurve(bw, 1f); else bw.Write(1f);
+        if (AtLeast(2018, 3)) { bw.Write(0); bw.Write(0u); bw.Write(0); Align(bw); }
+
+        // 13. ClampVelocityModule
+        bw.Write(false); Align(bw);
+        WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 0f); WriteMinMaxCurve(bw, 1f);
+        bw.Write(false); bw.Write(false);
+        if (AtLeast(2017, 2)) { bw.Write(false); bw.Write(false); }
+        Align(bw);
+        bw.Write(0f);
+        if (AtLeast(2017, 2)) WriteMinMaxCurve(bw, 0f);
+
+        // 14. NoiseModule (5.5+)
+        if (AtLeast(5, 5))
+        {
+            bw.Write(false); Align(bw);
+            WriteMinMaxCurve(bw, 1f); WriteMinMaxCurve(bw, 1f); WriteMinMaxCurve(bw, 1f);
+            bw.Write(false); Align(bw);
+            bw.Write(0.5f);
+            bw.Write(true); Align(bw);
+            bw.Write(1); bw.Write(0.5f); bw.Write(2f); bw.Write(2);
+            WriteMinMaxCurve(bw, 0f);
+        }
+
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildSyntheticParticleSystemRendererBytes(int[] ver, ParticleRenderMode renderMode, float maxParticleSize, long meshPathId)
+    {
+        bool AtLeast(int maj, int min = 0) => ver[0] != maj ? ver[0] > maj : ver[1] >= min;
+        void Align(BinaryWriter w)
+        {
+            long rem = w.BaseStream.Position % 4;
+            if (rem != 0) w.Write(new byte[4 - rem]);
+        }
+        void WritePPtr(BinaryWriter w, int fid = 0, long pid = 0)
+        {
+            w.Write(fid);
+            w.Write(pid);
+        }
+
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms);
+
+        // Exact AssetStudio.Renderer constructor layout (matching Renderer.cs across 5.3 - 6000.x)
+        WritePPtr(bw, 0, 500L); // m_GameObject
+        if (AtLeast(5, 4))
+        {
+            bw.Write(true); // m_Enabled
+            bw.Write((byte)0); // m_CastShadows
+            bw.Write((byte)0); // m_ReceiveShadows
+            if (AtLeast(2017, 2)) bw.Write((byte)0); // m_DynamicOccludee
+            if (AtLeast(2021, 1)) bw.Write((byte)0); // m_StaticShadowCaster
+            bw.Write((byte)0); // m_MotionVectors
+            bw.Write((byte)0); // m_LightProbeUsage
+            bw.Write((byte)0); // m_ReflectionProbeUsage
+            if (AtLeast(2019, 3)) bw.Write((byte)0); // m_RayTracingMode
+            if (AtLeast(2020, 1)) bw.Write((byte)0); // m_RayTraceProcedural
+            if (AtLeast(2023, 2)) { bw.Write((byte)0); bw.Write((byte)0); }
+            if (AtLeast(6000, 0)) bw.Write((byte)0); // m_SmallMeshCulling
+            Align(bw);
+        }
+        else
+        {
+            bw.Write(true); // m_Enabled
+            Align(bw);
+            bw.Write((byte)0); // m_CastShadows
+            bw.Write(false); // m_ReceiveShadows
+            Align(bw);
+        }
+        if (AtLeast(2018, 1)) bw.Write(1u); // m_RenderingLayerMask
+        if (AtLeast(2018, 3)) bw.Write(0); // m_RendererPriority
+        bw.Write((ushort)0xFFFF); // m_LightmapIndex
+        bw.Write((ushort)0xFFFF); // m_LightmapIndexDynamic
+        bw.Write(1f); bw.Write(1f); bw.Write(0f); bw.Write(0f); // m_LightmapTilingOffset
+        bw.Write(1f); bw.Write(1f); bw.Write(0f); bw.Write(0f); // m_LightmapTilingOffsetDynamic
+        bw.Write(0); // m_Materials.Length
+        if (!AtLeast(5, 5)) bw.Write(0); else { bw.Write((ushort)0); bw.Write((ushort)0); } // m_SubsetIndices / StaticBatchInfo
+        WritePPtr(bw); // m_StaticBatchRoot
+        if (AtLeast(5, 4))
+        {
+            WritePPtr(bw); // m_ProbeAnchor
+            WritePPtr(bw); // m_LightProbeVolumeOverride
+        }
+        else
+        {
+            bw.Write(false); // m_UseLightProbes
+            Align(bw);
+            bw.Write(0); // m_ReflectionProbeUsage
+            WritePPtr(bw); // m_ProbeAnchor
+        }
+        bw.Write(0u); // m_SortingLayerID
+        if (AtLeast(5, 6)) bw.Write((short)0); // m_SortingLayer
+        bw.Write((short)0); // m_SortingOrder
+        Align(bw);
+
+        // ParticleSystemRenderer tail
+        bw.Write((ushort)renderMode);
+        if (AtLeast(2021, 2)) { bw.Write((byte)0); bw.Write((byte)0); }
+        else { bw.Write((ushort)0); }
+        bw.Write(0f); // minParticleSize
+        bw.Write(maxParticleSize); // maxParticleSize
+        bw.Write(0f); // cameraVelocityScale
+        bw.Write(0f); // velocityScale
+        bw.Write(2f); // lengthScale
+        bw.Write(0f); // sortingFudge
+        bw.Write(1f); // normalDirection
+        if (AtLeast(2018, 3)) bw.Write(0f); // shadowBias
+        if (AtLeast(5, 3)) bw.Write(0); // renderAlignment
+        if (AtLeast(5, 3)) { bw.Write(0f); bw.Write(0f); bw.Write(0f); } // pivot
+        if (AtLeast(2018, 3)) { bw.Write(0f); bw.Write(0f); bw.Write(0f); } // flip
+        if (AtLeast(2022, 3))
+        {
+            bw.Write(false); bw.Write(true); bw.Write(true); bw.Write(false); bw.Write(false); Align(bw);
+            bw.Write(false); Align(bw);
+            bw.Write(0); Align(bw); // m_VertexStreams
+            bw.Write(false); Align(bw);
+            bw.Write(0); Align(bw); // m_TrailVertexStreams
+        }
+        else if (AtLeast(5, 5))
+        {
+            bw.Write(false);
+            if (AtLeast(2018, 1)) bw.Write(false);
+            if (AtLeast(2018, 2)) bw.Write(true);
+            if (AtLeast(2018, 3)) bw.Write(true);
+            if (AtLeast(2020, 1)) { bw.Write(false); bw.Write(false); }
+            Align(bw);
+            if (AtLeast(5, 6)) { bw.Write(0); Align(bw); }
+            else bw.Write(0);
+        }
+        WritePPtr(bw, 0, meshPathId); // m_Mesh
+        WritePPtr(bw); WritePPtr(bw); WritePPtr(bw); // m_Mesh1..3
+        if (AtLeast(2021, 2)) { bw.Write(1f); bw.Write(1f); bw.Write(1f); bw.Write(1f); }
+        if (AtLeast(2017, 1)) bw.Write(0); // m_MaskInteraction
+
+        return ms.ToArray();
+    }
+
     private static SerializedFile CreateSyntheticSf(AssetsManager am, string fileName, string originalPath)
     {
         var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
