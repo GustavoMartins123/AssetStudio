@@ -139,6 +139,104 @@ public sealed class StructuredEditWorkbenchUiTests
     }
 
     [Fact]
+    public async Task StagedEditHistory_UndoRedoRestoresOrderAndCoalescingWithoutWriting()
+    {
+        using var temp = new TempTestDir("as-wb-undo-");
+        string bundleCopy = CopyFixtureToTemp(BundleFixtureRelativePath, temp.Root, "source.unity3d");
+        string outputCopy = Path.Combine(temp.Root, "edited.unity3d");
+        string journalDir = Path.Combine(temp.Root, "journals");
+        byte[] originalBytes = File.ReadAllBytes(bundleCopy);
+
+        using var vm = new StructuredEditWorkbenchViewModel(bundleCopy, journalDirectoryPath: journalDir);
+        Assert.True(vm.ProbeContainer());
+        Assert.False(vm.UndoStagedEditCommand.CanExecute());
+        Assert.False(vm.RedoStagedEditCommand.CanExecute());
+        var transform = vm.EditableObjects.First(o => o.ClassId == ClassIDType.Transform);
+        vm.SelectedObject = transform;
+        const string fieldPath = "m_LocalPosition.x";
+
+        Assert.True(vm.StageFieldEdit(fieldPath, "11.25"));
+        AssetEditCommand first = Assert.Single(vm.StagedEdits).Command;
+        Assert.True(vm.StageFieldEdit(fieldPath, "42.5"));
+        AssetEditCommand second = vm.StagedEdits[1].Command;
+        Assert.True(vm.UndoStagedEditCommand.CanExecute());
+        Assert.True(await vm.PreviewImpactAsync());
+
+        vm.UndoStagedEditCommand.Execute();
+        Assert.False(vm.HasImpactPreview);
+        Assert.Equal(1, vm.StagedEditCount);
+        Assert.Same(first, Assert.Single(vm.StagedEdits).Command);
+        Assert.Null(vm.SelectedStagedEdit);
+        Assert.True(vm.RedoStagedEditCommand.CanExecute());
+
+        vm.UndoStagedEditCommand.Execute();
+        Assert.Empty(vm.StagedEdits);
+        Assert.True(vm.IsNoOpRepackMode);
+        Assert.False(vm.UndoStagedEditCommand.CanExecute());
+        Assert.True(vm.RedoStagedEditCommand.CanExecute());
+        Assert.Empty(vm.EditorValidationSummary);
+
+        Assert.False(vm.StageFieldEdit(fieldPath, "not_a_float"));
+        Assert.True(vm.HasValidationIssues);
+        vm.RedoStagedEditCommand.Execute();
+        Assert.Same(first, Assert.Single(vm.StagedEdits).Command);
+        Assert.False(vm.HasValidationIssues);
+        Assert.Empty(vm.ValidationIssueMessages);
+        vm.RedoStagedEditCommand.Execute();
+        Assert.Equal(new[] { first, second }, vm.StagedEdits.Select(edit => edit.Command));
+        Assert.Same(second, vm.SelectedStagedEdit?.Command);
+        Assert.False(vm.RedoStagedEditCommand.CanExecute());
+        Assert.Equal(originalBytes, File.ReadAllBytes(bundleCopy));
+        Assert.False(File.Exists(outputCopy));
+        Assert.False(Directory.Exists(journalDir));
+
+        Assert.True(await vm.PreviewImpactAsync());
+        Assert.Contains("2 staged (1 coalesced) across 1 object(s)", vm.PreviewSummaryText);
+        vm.OutputCopyPath = outputCopy;
+        Assert.True(await vm.ExecuteCommitAsync());
+
+        using var checkManager = CreateIsolatedManager();
+        checkManager.LoadFiles(outputCopy);
+        var edited = Assert.IsAssignableFrom<Transform>(Assert.Single(checkManager.assetsFileList).ObjectsDic[transform.PathId]);
+        Assert.Equal(42.5f, edited.m_LocalPosition.X);
+    }
+
+    [Fact]
+    public void StagedEditHistory_NewStagingAndQueueActionsDiscardRedo()
+    {
+        using var temp = new TempTestDir("as-wb-redo-");
+        string bundleCopy = CopyFixtureToTemp(BundleFixtureRelativePath, temp.Root, "source.unity3d");
+        string journalDir = Path.Combine(temp.Root, "journals");
+
+        using var vm = new StructuredEditWorkbenchViewModel(bundleCopy, journalDirectoryPath: journalDir);
+        Assert.True(vm.ProbeContainer());
+        vm.SelectedObject = vm.EditableObjects.First(o => o.ClassId == ClassIDType.TextAsset);
+        vm.TextAssetContent = "First staged value";
+        Assert.True(vm.StageTextAssetEdit());
+        vm.TextAssetContent = "Second staged value";
+        Assert.True(vm.StageTextAssetEdit());
+        Assert.True(vm.UndoStagedEdit());
+
+        vm.TextAssetContent = "New staged value";
+        Assert.True(vm.StageTextAssetEdit());
+        Assert.False(vm.RedoStagedEditCommand.CanExecute());
+        Assert.False(vm.RedoStagedEdit());
+
+        Assert.True(vm.UndoStagedEdit());
+        vm.RemoveStagedEdit(Assert.Single(vm.StagedEdits));
+        Assert.False(vm.UndoStagedEditCommand.CanExecute());
+        Assert.False(vm.RedoStagedEditCommand.CanExecute());
+
+        Assert.True(vm.StageTextAssetEdit());
+        Assert.True(vm.UndoStagedEdit());
+        Assert.True(vm.ClearStagedEditsCommand.CanExecute());
+        vm.ClearStagedEditsCommand.Execute();
+        Assert.Empty(vm.StagedEdits);
+        Assert.False(vm.RedoStagedEditCommand.CanExecute());
+        Assert.False(vm.ClearStagedEditsCommand.CanExecute());
+    }
+
+    [Fact]
     public async Task VerifiedCopyCommit_GenericFieldTransformAndNoOpRepack_PassIndependentRoundTripVerification()
     {
         using var temp = new TempTestDir("as-wb-copy-");

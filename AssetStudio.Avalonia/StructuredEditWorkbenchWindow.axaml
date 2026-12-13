@@ -345,7 +345,7 @@
                                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                         BorderThickness="0,0,0,1"
                                         Padding="8,5">
-                                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                                    <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto" ColumnSpacing="8">
                                         <TextBlock Grid.Column="0"
                                                    Text="{Binding StagedQueueSummaryText}"
                                                    FontWeight="SemiBold"
@@ -353,11 +353,23 @@
                                                    TextTrimming="CharacterEllipsis"
                                                    VerticalAlignment="Center" />
                                         <Button Grid.Column="1"
+                                                Content="Undo"
+                                                ToolTip.Tip="Undo the last staged edit"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Command="{Binding UndoStagedEditCommand}" />
+                                        <Button Grid.Column="2"
+                                                Content="Redo"
+                                                ToolTip.Tip="Restore the last undone staged edit"
+                                                Padding="8,3"
+                                                FontSize="11"
+                                                Command="{Binding RedoStagedEditCommand}" />
+                                        <Button Grid.Column="3"
                                                 Content="Remove Selected"
                                                 Padding="8,3"
                                                 FontSize="11"
                                                 Command="{Binding RemoveSelectedStagedEditCommand}" />
-                                        <Button Grid.Column="2"
+                                        <Button Grid.Column="4"
                                                 Content="Clear Queue"
                                                 Padding="8,3"
                                                 FontSize="11"

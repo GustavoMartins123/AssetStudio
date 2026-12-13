@@ -173,7 +173,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string Summary => Command.Description;
 
-        public string SupportLevelText => Command.ValidationResult?.SupportLevel.ToString() ?? EditSupportLevel.Supported.ToString();
+        internal AssetEditValidationResult Validation => Command.ValidationResult
+            ?? throw new InvalidOperationException("Staged edit is missing its validation result.");
+
+        public string SupportLevelText => Validation.SupportLevel.ToString();
 
         public RelayCommand RemoveCommand { get; }
     }
@@ -305,6 +308,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _editorValidationSummary = string.Empty;
 
         // Staged edits queue
+        private readonly AssetEditCommandHistory _stagedEditHistory = new();
+        private readonly ObservableCollection<StagedEditCommandRow> _stagedEdits = new();
         private StagedEditCommandRow? _selectedStagedEdit;
 
         // Commit options & impact preview
@@ -367,7 +372,7 @@ namespace AssetStudio.Avalonia.ViewModels
             EditableFields = new ObservableCollection<EditableFieldRow>();
             ValidationIssues = new ObservableCollection<AssetEditValidationIssue>();
             ValidationIssueMessages = new ObservableCollection<string>();
-            StagedEdits = new ObservableCollection<StagedEditCommandRow>();
+            StagedEdits = new ReadOnlyObservableCollection<StagedEditCommandRow>(_stagedEdits);
             PreviewSidecarFiles = new ObservableCollection<string>();
             PreviewValidationIssues = new ObservableCollection<string>();
             VerificationIssues = new ObservableCollection<string>();
@@ -384,7 +389,9 @@ namespace AssetStudio.Avalonia.ViewModels
             StageTransformEditCommand = new RelayCommand(() => StageTransformEdit(), () => !IsBusy && IsProbed && IsEditable && IsTransformSelected);
             StageTextAssetEditCommand = new RelayCommand(() => StageTextAssetEdit(), () => !IsBusy && IsProbed && IsEditable && IsTextAssetSelected);
             RemoveSelectedStagedEditCommand = new RelayCommand(RemoveSelectedStagedEdit, () => !IsBusy && SelectedStagedEdit != null);
-            ClearStagedEditsCommand = new RelayCommand(ClearStagedEdits, () => !IsBusy && StagedEdits.Count > 0);
+            ClearStagedEditsCommand = new RelayCommand(ClearStagedEdits, () => !IsBusy && (_stagedEditHistory.CanUndo || _stagedEditHistory.CanRedo));
+            UndoStagedEditCommand = new RelayCommand(() => UndoStagedEdit(), () => !IsBusy && _stagedEditHistory.CanUndo);
+            RedoStagedEditCommand = new RelayCommand(() => RedoStagedEdit(), () => !IsBusy && _stagedEditHistory.CanRedo);
 
             PreviewImpactCommand = new AsyncRelayCommand(ct => PreviewImpactAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
             ExecuteCommitCommand = new AsyncRelayCommand(ct => ExecuteCommitAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
@@ -424,7 +431,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public ObservableCollection<string> ValidationIssueMessages { get; }
 
-        public ObservableCollection<StagedEditCommandRow> StagedEdits { get; }
+        public ReadOnlyObservableCollection<StagedEditCommandRow> StagedEdits { get; }
 
         public ObservableCollection<string> PreviewSidecarFiles { get; }
 
@@ -455,6 +462,10 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand RemoveSelectedStagedEditCommand { get; }
 
         public RelayCommand ClearStagedEditsCommand { get; }
+
+        public RelayCommand UndoStagedEditCommand { get; }
+
+        public RelayCommand RedoStagedEditCommand { get; }
 
         public AsyncRelayCommand PreviewImpactCommand { get; }
 
@@ -1078,7 +1089,6 @@ namespace AssetStudio.Avalonia.ViewModels
             if (!preserveVerificationState)
             {
                 ClearStagedEditsInternal();
-                ResetImpactPreview();
             }
 
             if (string.IsNullOrWhiteSpace(ContainerFilePath))
@@ -1456,33 +1466,75 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void RemoveStagedEdit(StagedEditCommandRow row)
         {
-            if (row == null)
+            int index = _stagedEdits.IndexOf(row);
+            if (index < 0)
             {
                 return;
             }
 
-            if (StagedEdits.Remove(row))
+            // Removing a row discards it permanently. Restage the remaining rows in their original order.
+            _stagedEditHistory.Clear();
+            for (int i = 0; i < _stagedEdits.Count; i++)
             {
-                if (ReferenceEquals(SelectedStagedEdit, row))
+                if (i != index)
                 {
-                    SelectedStagedEdit = null;
+                    _stagedEditHistory.Stage(_stagedEdits[i].Command);
                 }
-
-                ResetImpactPreview();
-                NotifyStagedQueueChanged();
-                StatusMessage = $"Removed staged edit ({row.KindText} on {row.TargetSummary}).";
             }
+
+            RemoveStagedEditRow(index);
+            NotifyStagedQueueChanged();
+            StatusMessage = $"Removed staged edit ({row.KindText} on {row.TargetSummary}).";
+        }
+
+        public bool UndoStagedEdit()
+        {
+            if (IsBusy)
+            {
+                StatusMessage = "Wait for the current operation to finish before undoing a staged edit.";
+                return false;
+            }
+
+            if (_stagedEditHistory.Undo() is null)
+            {
+                StatusMessage = "No staged edit to undo.";
+                return false;
+            }
+
+            var row = RemoveStagedEditRow(_stagedEdits.Count - 1);
+            NotifyStagedQueueChanged();
+            StatusMessage = $"Undid staged edit ({row.KindText} on {row.TargetSummary}).";
+            return true;
+        }
+
+        public bool RedoStagedEdit()
+        {
+            if (IsBusy)
+            {
+                StatusMessage = "Wait for the current operation to finish before redoing a staged edit.";
+                return false;
+            }
+
+            if (_stagedEditHistory.Redo() is not { } command)
+            {
+                StatusMessage = "No staged edit to redo.";
+                return false;
+            }
+
+            var row = AddStagedEditRow(command);
+            NotifyStagedQueueChanged();
+            StatusMessage = $"Restored staged edit ({row.KindText} on {row.TargetSummary}).";
+            return true;
         }
 
         public void ClearStagedEdits()
         {
-            if (StagedEdits.Count == 0)
+            if (!_stagedEditHistory.CanUndo && !_stagedEditHistory.CanRedo)
             {
                 return;
             }
 
             ClearStagedEditsInternal();
-            ResetImpactPreview();
             StatusMessage = "Cleared all staged edits.";
         }
 
@@ -2013,7 +2065,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     LastWrittenOutputPath = sourcePath;
                     ClearStagedEditsInternal();
-                    ResetImpactPreview();
                     ProbeContainer(preloadedManager: null, preserveVerificationState: true);
                     StatusMessage = string.Create(
                         CultureInfo.InvariantCulture,
@@ -2180,18 +2231,15 @@ namespace AssetStudio.Avalonia.ViewModels
                 ProbedCompressionKind,
                 ProbedStorageKind);
 
-            ApplyValidationIssues(validation.Issues, validation.ToSummaryString());
-
             if (!validation.IsValid)
             {
+                ApplyValidationIssues(validation.Issues, validation.ToSummaryString());
                 StatusMessage = $"Validation blocked staging: {validation.ToSummaryString()}";
                 return false;
             }
 
-            var row = new StagedEditCommandRow(command, RemoveStagedEdit, () => !IsBusy);
-            StagedEdits.Add(row);
-            SelectedStagedEdit = row;
-            ResetImpactPreview();
+            _stagedEditHistory.Stage(command);
+            var row = AddStagedEditRow(command);
             NotifyStagedQueueChanged();
             StatusMessage = $"Staged {command.Kind} on {row.TargetSummary} ({row.FieldPath}).";
             return true;
@@ -2389,15 +2437,47 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        private StagedEditCommandRow AddStagedEditRow(AssetEditCommand command)
+        {
+            var row = new StagedEditCommandRow(command, RemoveStagedEdit, () => !IsBusy);
+            _stagedEdits.Add(row);
+            SelectedStagedEdit = row;
+            return row;
+        }
+
+        private StagedEditCommandRow RemoveStagedEditRow(int index)
+        {
+            var row = _stagedEdits[index];
+            _stagedEdits.RemoveAt(index);
+            if (ReferenceEquals(SelectedStagedEdit, row))
+            {
+                SelectedStagedEdit = null;
+            }
+
+            return row;
+        }
+
         private void ClearStagedEditsInternal()
         {
-            StagedEdits.Clear();
+            _stagedEditHistory.Clear();
+            _stagedEdits.Clear();
             SelectedStagedEdit = null;
             NotifyStagedQueueChanged();
         }
 
         private void NotifyStagedQueueChanged()
         {
+            if (_stagedEdits.Count == 0)
+            {
+                ClearValidationIssues();
+            }
+            else
+            {
+                var validation = _stagedEdits[^1].Validation;
+                ApplyValidationIssues(validation.Issues, validation.ToSummaryString());
+            }
+
+            ResetImpactPreview();
             OnPropertyChanged(nameof(StagedEditCount));
             OnPropertyChanged(nameof(HasStagedEdits));
             OnPropertyChanged(nameof(HasNoStagedEdits));
@@ -2509,21 +2589,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 or ContainerStorageKind.EncryptedUnityFsReversible
             && (StagedEdits.Count == 0 || IsEditable);
 
-        private IReadOnlyList<AssetEditCommand> GetCoalescedCommands()
-        {
-            if (StagedEdits.Count == 0)
-            {
-                return Array.Empty<AssetEditCommand>();
-            }
-
-            var history = new AssetEditCommandHistory();
-            foreach (var row in StagedEdits)
-            {
-                history.Stage(row.Command);
-            }
-
-            return history.GetCoalescedCommands();
-        }
+        private IReadOnlyList<AssetEditCommand> GetCoalescedCommands() => _stagedEditHistory.GetCoalescedCommands();
 
         private UnityFsCompressionMode? ResolveTargetBundleCompression() => SelectedCompression switch
         {
@@ -2643,6 +2709,8 @@ namespace AssetStudio.Avalonia.ViewModels
             StageTextAssetEditCommand.NotifyCanExecuteChanged();
             RemoveSelectedStagedEditCommand.NotifyCanExecuteChanged();
             ClearStagedEditsCommand.NotifyCanExecuteChanged();
+            UndoStagedEditCommand.NotifyCanExecuteChanged();
+            RedoStagedEditCommand.NotifyCanExecuteChanged();
             PreviewImpactCommand.NotifyCanExecuteChanged();
             ExecuteCommitCommand.NotifyCanExecuteChanged();
             ExecuteNoOpRepackCommand.NotifyCanExecuteChanged();
