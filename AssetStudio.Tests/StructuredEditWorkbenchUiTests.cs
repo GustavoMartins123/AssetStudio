@@ -139,6 +139,43 @@ public sealed class StructuredEditWorkbenchUiTests
     }
 
     [Fact]
+    public async Task StageAndCommit_PPtrField_UsesStrictFormatAndPersistsPointerChange()
+    {
+        using var temp = new TempTestDir("as-wb-pptr-");
+        string bundleCopy = CopyFixtureToTemp(BundleFixtureRelativePath, temp.Root, "pptr_bundle.unity3d");
+        string outputCopy = Path.Combine(temp.Root, "pptr_edited.unity3d");
+        string journalDir = Path.Combine(temp.Root, "journals");
+
+        using var vm = new StructuredEditWorkbenchViewModel(
+            initialContainerFilePath: bundleCopy,
+            journalDirectoryPath: journalDir);
+        Assert.True(vm.ProbeContainer());
+
+        var transform = vm.EditableObjects.First(o => o.ClassId == ClassIDType.Transform);
+        vm.SelectedObject = transform;
+        var gameObjectField = vm.EditableFields.Single(f => f.FieldPath == "m_GameObject");
+        Assert.StartsWith("PPtr<", gameObjectField.TypeName, StringComparison.Ordinal);
+        Assert.Matches("^fileID=\\d+,pathID=-?\\d+$", gameObjectField.CurrentValueText);
+
+        gameObjectField.CurrentValueText = "fileID=0,pathID=0";
+        Assert.True(vm.StageFieldEdit());
+        Assert.Single(vm.StagedEdits);
+
+        vm.CommitMode = StructuredEditCommitMode.VerifiedCopy;
+        vm.OutputCopyPath = outputCopy;
+        Assert.True(await vm.ExecuteCommitAsync());
+        Assert.True(vm.VerificationPassed, vm.VerificationSummary);
+
+        using var checkManager = CreateIsolatedManager();
+        checkManager.LoadFiles(outputCopy);
+        var editedTransform = Assert.IsType<Transform>(
+            Assert.Single(checkManager.assetsFileList).ObjectsDic[transform.PathId]);
+        Assert.NotNull(editedTransform.m_GameObject);
+        Assert.Equal(0, editedTransform.m_GameObject!.m_FileID);
+        Assert.Equal(0, editedTransform.m_GameObject.m_PathID);
+    }
+
+    [Fact]
     public async Task StagedEditHistory_UndoRedoRestoresOrderAndCoalescingWithoutWriting()
     {
         using var temp = new TempTestDir("as-wb-undo-");

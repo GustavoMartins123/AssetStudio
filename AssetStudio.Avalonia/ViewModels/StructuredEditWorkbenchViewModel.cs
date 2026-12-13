@@ -2899,6 +2899,21 @@ namespace AssetStudio.Avalonia.ViewModels
                 ? node.m_Name
                 : $"{parentPath}.{node.m_Name}";
 
+            if (IsPPtrType(node.m_Type))
+            {
+                if (container.Contains(node.m_Name))
+                {
+                    string valueText = FormatPPtrValue(container[node.m_Name]);
+                    if (!string.IsNullOrWhiteSpace(valueText))
+                    {
+                        output.Add(new ExtractedScalarField(currentPath, node.m_Type, valueText));
+                    }
+                }
+
+                i = nodeEnd - 1;
+                return;
+            }
+
             if (IsScalarOrStringType(node.m_Type))
             {
                 if (container.Contains(node.m_Name))
@@ -2964,6 +2979,17 @@ namespace AssetStudio.Avalonia.ViewModels
             var elemNode = nodes[elemNodeIdx];
             int elemEnd = nextSibling[elemNodeIdx];
 
+            if (IsPPtrType(elemNode.m_Type))
+            {
+                string valueText = FormatPPtrValue(elemValue);
+                if (!string.IsNullOrWhiteSpace(valueText))
+                {
+                    output.Add(new ExtractedScalarField(elemPath, elemNode.m_Type, valueText));
+                }
+
+                return;
+            }
+
             if (IsScalarOrStringType(elemNode.m_Type))
             {
                 output.Add(new ExtractedScalarField(
@@ -2989,6 +3015,33 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     ExtractNode(nodes, nextSibling, ref child, elemPath, elemDict, output, depth + 1);
                 }
+            }
+        }
+
+        private static bool IsPPtrType(string? typeName) =>
+            !string.IsNullOrWhiteSpace(typeName)
+            && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
+            && typeName.EndsWith('>');
+
+        private static string FormatPPtrValue(object? value)
+        {
+            if (value is not IDictionary dict
+                || dict.Count != 2
+                || !dict.Contains("m_FileID")
+                || !dict.Contains("m_PathID"))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                int fileId = Convert.ToInt32(dict["m_FileID"], CultureInfo.InvariantCulture);
+                long pathId = Convert.ToInt64(dict["m_PathID"], CultureInfo.InvariantCulture);
+                return string.Create(CultureInfo.InvariantCulture, $"fileID={fileId},pathID={pathId}");
+            }
+            catch
+            {
+                return string.Empty;
             }
         }
 

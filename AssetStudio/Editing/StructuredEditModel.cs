@@ -3549,7 +3549,7 @@ internal static class TypeTreeFieldPatcher
             var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
             if (TryResolveParsedValue(parsed, fieldPath.Trim(), out object? val))
             {
-                valueText = Convert.ToString(val, CultureInfo.InvariantCulture);
+                valueText = FormatParsedValue(val);
                 return true;
             }
         }
@@ -3726,6 +3726,27 @@ internal static class TypeTreeFieldPatcher
         string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
         bool align = (node.m_MetaFlag & 0x4000) != 0;
 
+        if (IsPPtrType(node.m_Type))
+        {
+            int nodeIndex = i;
+            long fieldStart = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            if (!TryGetPPtrLayout(nodes, nextSibling, nodeIndex, fieldStart, out var layout, out string layoutError))
+            {
+                ReportUnsupportedPPtrLayout(currentPath, layoutError, patchMap, matchedPaths, issues);
+                return;
+            }
+
+            if (patchMap.TryGetValue(currentPath, out var patch))
+            {
+                matchedPaths.Add(currentPath);
+                ValidatePPtrPatch(node, layout, patch, currentPath, issues);
+            }
+
+            ReportPPtrComponentTargets(currentPath, patchMap, matchedPaths, issues);
+            return;
+        }
+
         if (IsScalarOrStringType(node.m_Type))
         {
             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
@@ -3871,6 +3892,27 @@ internal static class TypeTreeFieldPatcher
         var node = nodes[elemIndex];
         bool align = (node.m_MetaFlag & 0x4000) != 0;
 
+        if (IsPPtrType(node.m_Type))
+        {
+            int nodeIndex = elemIndex;
+            long fieldStart = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
+            if (!TryGetPPtrLayout(nodes, nextSibling, nodeIndex, fieldStart, out var layout, out string layoutError))
+            {
+                ReportUnsupportedPPtrLayout(elemPath, layoutError, patchMap, matchedPaths, issues);
+                return;
+            }
+
+            if (patchMap.TryGetValue(elemPath, out var patch))
+            {
+                matchedPaths.Add(elemPath);
+                ValidatePPtrPatch(node, layout, patch, elemPath, issues);
+            }
+
+            ReportPPtrComponentTargets(elemPath, patchMap, matchedPaths, issues);
+            return;
+        }
+
         if (IsScalarOrStringType(node.m_Type))
         {
             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
@@ -3988,6 +4030,44 @@ internal static class TypeTreeFieldPatcher
         var node = nodes[i];
         string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
         bool align = (node.m_MetaFlag & 0x4000) != 0;
+
+        if (IsPPtrType(node.m_Type))
+        {
+            int nodeIndex = i;
+            long fieldStart = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            long fieldEnd = reader.Position;
+
+            if (patchMap.TryGetValue(currentPath, out var patch))
+            {
+                if (!TryGetPPtrLayout(nodes, nextSibling, nodeIndex, fieldStart, out var layout, out string layoutError))
+                {
+                    throw new NotSupportedException($"PPtr field '{currentPath}' has an unsupported TypeTree layout: {layoutError}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+                    && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException($"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
+                }
+
+                WritePPtrValue(outMs, sourceBytes, fieldStart, fieldEnd, layout, patch.ValueText, currentPath);
+                appliedPaths.Add(currentPath);
+            }
+            else
+            {
+                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
+            }
+
+            foreach (string componentPath in patchMap.Keys.Where(k =>
+                         k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                         || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException($"PPtr field '{currentPath}' must be edited as a complete value. Component path '{componentPath}' is not supported.");
+            }
+
+            return;
+        }
 
         if (IsScalarOrStringType(node.m_Type))
         {
@@ -4109,6 +4189,44 @@ internal static class TypeTreeFieldPatcher
         var node = nodes[elemIndex];
         bool align = (node.m_MetaFlag & 0x4000) != 0;
 
+        if (IsPPtrType(node.m_Type))
+        {
+            int nodeIndex = elemIndex;
+            long fieldStart = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
+            long fieldEnd = reader.Position;
+
+            if (patchMap.TryGetValue(elemPath, out var patch))
+            {
+                if (!TryGetPPtrLayout(nodes, nextSibling, nodeIndex, fieldStart, out var layout, out string layoutError))
+                {
+                    throw new NotSupportedException($"PPtr field '{elemPath}' has an unsupported TypeTree layout: {layoutError}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+                    && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException($"Field '{elemPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
+                }
+
+                WritePPtrValue(outMs, sourceBytes, fieldStart, fieldEnd, layout, patch.ValueText, elemPath);
+                appliedPaths.Add(elemPath);
+            }
+            else
+            {
+                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
+            }
+
+            foreach (string componentPath in patchMap.Keys.Where(k =>
+                         k.StartsWith(elemPath + ".", StringComparison.Ordinal)
+                         || k.StartsWith(elemPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException($"PPtr field '{elemPath}' must be edited as a complete value. Component path '{componentPath}' is not supported.");
+            }
+
+            return;
+        }
+
         if (IsScalarOrStringType(node.m_Type))
         {
             long startPos = reader.Position;
@@ -4158,6 +4276,259 @@ internal static class TypeTreeFieldPatcher
         }
 
         elemIndex = nodeEnd - 1;
+    }
+
+    private readonly record struct PPtrLayout(
+        int FileIdOffset,
+        int PathIdOffset,
+        int PathIdByteSize,
+        int SerializedSize);
+
+    private static bool IsPPtrType(string? typeName) =>
+        !string.IsNullOrWhiteSpace(typeName)
+        && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
+        && typeName.EndsWith('>');
+
+    private static bool TryGetPPtrLayout(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        int nodeIndex,
+        long fieldStart,
+        out PPtrLayout layout,
+        out string error)
+    {
+        layout = default;
+        error = string.Empty;
+        if ((uint)nodeIndex >= (uint)nodes.Count)
+        {
+            error = "PPtr node index is outside the TypeTree.";
+            return false;
+        }
+
+        int nodeEnd = nextSibling[nodeIndex];
+        int fileIdIndex = nodeIndex + 1;
+        if (fileIdIndex >= nodeEnd)
+        {
+            error = "PPtr is missing its m_FileID child.";
+            return false;
+        }
+
+        int pathIdIndex = nextSibling[fileIdIndex];
+        if (pathIdIndex >= nodeEnd
+            || nextSibling[pathIdIndex] != nodeEnd
+            || !string.Equals(nodes[fileIdIndex].m_Name, "m_FileID", StringComparison.Ordinal)
+            || !string.Equals(nodes[pathIdIndex].m_Name, "m_PathID", StringComparison.Ordinal)
+            || !IsPPtrFileIdType(nodes[fileIdIndex].m_Type)
+            || !IsPPtrPathIdType(nodes[pathIdIndex].m_Type))
+        {
+            error = "PPtr must contain direct m_FileID and m_PathID primitive children.";
+            return false;
+        }
+
+        int offset = 0;
+        int fileIdOffset = offset;
+        offset += 4;
+        if ((nodes[fileIdIndex].m_MetaFlag & 0x4000) != 0)
+        {
+            offset = AlignRelative(fieldStart, offset);
+        }
+
+        int pathIdOffset = offset;
+        int pathIdByteSize = IsPPtrPathId64Type(nodes[pathIdIndex].m_Type) ? 8 : 4;
+        offset += pathIdByteSize;
+        if ((nodes[pathIdIndex].m_MetaFlag & 0x4000) != 0)
+        {
+            offset = AlignRelative(fieldStart, offset);
+        }
+
+        if ((nodes[nodeIndex].m_MetaFlag & 0x4000) != 0)
+        {
+            offset = AlignRelative(fieldStart, offset);
+        }
+
+        layout = new PPtrLayout(fileIdOffset, pathIdOffset, pathIdByteSize, offset);
+        return true;
+    }
+
+    private static bool IsPPtrFileIdType(string typeName) =>
+        typeName is "int" or "SInt32";
+
+    private static bool IsPPtrPathIdType(string typeName) =>
+        IsPPtrPathId64Type(typeName) || typeName is "int" or "SInt32";
+
+    private static bool IsPPtrPathId64Type(string typeName) =>
+        typeName is "long long" or "SInt64";
+
+    private static int AlignRelative(long fieldStart, int offset)
+    {
+        int remainder = checked((int)((fieldStart + offset) & 3));
+        return remainder == 0 ? offset : offset + (4 - remainder);
+    }
+
+    private static void ValidatePPtrPatch(
+        TypeTreeNode node,
+        PPtrLayout layout,
+        GenericSerializedFieldPatch patch,
+        string fieldPath,
+        List<AssetEditValidationIssue> issues)
+    {
+        if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+            && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "FIELD_TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"Field '{fieldPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.",
+                fieldPath));
+            return;
+        }
+
+        if (!TryParsePPtrText(patch.ValueText, layout.PathIdByteSize, out _, out _, out string error))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "INVALID_FIELD_VALUE",
+                AssetEditValidationSeverity.Error,
+                $"Cannot parse PPtr value for '{fieldPath}': {error}",
+                fieldPath));
+        }
+    }
+
+    private static void ReportPPtrComponentTargets(
+        string currentPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues)
+    {
+        foreach (string componentPath in patchMap.Keys.Where(k =>
+                     k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                     || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+        {
+            matchedPaths.Add(componentPath);
+            issues.Add(new AssetEditValidationIssue(
+                "PPTR_COMPONENT_TARGET",
+                AssetEditValidationSeverity.Error,
+                $"PPtr field '{currentPath}' must be edited as a complete value using 'fileID=<int>,pathID=<long>'. Component path '{componentPath}' is not supported.",
+                componentPath));
+        }
+    }
+
+    private static void ReportUnsupportedPPtrLayout(
+        string currentPath,
+        string layoutError,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues)
+    {
+        foreach (string targetPath in patchMap.Keys.Where(k =>
+                     k == currentPath
+                     || k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                     || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+        {
+            matchedPaths.Add(targetPath);
+            issues.Add(new AssetEditValidationIssue(
+                "UNSUPPORTED_PPTR_LAYOUT",
+                AssetEditValidationSeverity.Error,
+                $"PPtr field '{currentPath}' has an unsupported TypeTree layout: {layoutError}",
+                targetPath));
+        }
+    }
+
+    private static bool TryParsePPtrText(
+        string? text,
+        int pathIdByteSize,
+        out int fileId,
+        out long pathId,
+        out string error)
+    {
+        fileId = 0;
+        pathId = 0;
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            error = "expected 'fileID=<int>,pathID=<long>'.";
+            return false;
+        }
+
+        string[] parts = text.Split(',', StringSplitOptions.None);
+        if (parts.Length != 2
+            || !TryParsePPtrPart(parts[0], "fileID", out string fileIdText)
+            || !TryParsePPtrPart(parts[1], "pathID", out string pathIdText)
+            || !int.TryParse(fileIdText, NumberStyles.Integer, CultureInfo.InvariantCulture, out fileId)
+            || !long.TryParse(pathIdText, NumberStyles.Integer, CultureInfo.InvariantCulture, out pathId))
+        {
+            error = "expected 'fileID=<int>,pathID=<long>'.";
+            return false;
+        }
+
+        if (fileId < 0)
+        {
+            error = "fileID must be zero or positive.";
+            return false;
+        }
+
+        if (pathIdByteSize == 4 && (pathId < int.MinValue || pathId > int.MaxValue))
+        {
+            error = "pathID does not fit the TypeTree's 32-bit m_PathID field.";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryParsePPtrPart(string part, string expectedName, out string value)
+    {
+        value = string.Empty;
+        int equals = part.IndexOf('=');
+        if (equals <= 0 || equals != part.LastIndexOf('='))
+        {
+            return false;
+        }
+
+        string name = part[..equals].Trim();
+        value = part[(equals + 1)..].Trim();
+        return string.Equals(name, expectedName, StringComparison.Ordinal)
+            && value.Length > 0;
+    }
+
+    private static void WritePPtrValue(
+        MemoryStream outMs,
+        byte[] sourceBytes,
+        long fieldStart,
+        long fieldEnd,
+        PPtrLayout layout,
+        string text,
+        string fieldPath)
+    {
+        if (!TryParsePPtrText(text, layout.PathIdByteSize, out int fileId, out long pathId, out string error))
+        {
+            throw new InvalidDataException($"Cannot parse PPtr value for '{fieldPath}': {error}");
+        }
+
+        long fieldLength = fieldEnd - fieldStart;
+        if (fieldLength != layout.SerializedSize)
+        {
+            throw new InvalidDataException($"PPtr field '{fieldPath}' consumed {fieldLength} bytes, expected {layout.SerializedSize} bytes from its TypeTree layout.");
+        }
+
+        int start = checked((int)fieldStart);
+        int length = checked((int)fieldLength);
+        if (start < 0 || start > sourceBytes.Length - length)
+        {
+            throw new InvalidDataException($"PPtr field '{fieldPath}' is outside the serialized object bytes.");
+        }
+
+        byte[] fieldBytes = sourceBytes.AsSpan(start, length).ToArray();
+        BinaryPrimitives.WriteInt32LittleEndian(fieldBytes.AsSpan(layout.FileIdOffset, 4), fileId);
+        if (layout.PathIdByteSize == 8)
+        {
+            BinaryPrimitives.WriteInt64LittleEndian(fieldBytes.AsSpan(layout.PathIdOffset, 8), pathId);
+        }
+        else
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(fieldBytes.AsSpan(layout.PathIdOffset, 4), checked((int)pathId));
+        }
+
+        outMs.Write(fieldBytes);
     }
 
     private static bool IsScalarOrStringType(string typeName) => typeName is
@@ -4341,6 +4712,43 @@ internal static class TypeTreeFieldPatcher
         return true;
     }
 
+    private static string? FormatParsedValue(object? value)
+    {
+        if (value is IDictionary pptrDict
+            && TryReadPPtrComponents(pptrDict, out int fileId, out long pathId))
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"fileID={fileId},pathID={pathId}");
+        }
+
+        return Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryReadPPtrComponents(
+        IDictionary dict,
+        out int fileId,
+        out long pathId)
+    {
+        fileId = 0;
+        pathId = 0;
+        if (dict.Count != 2 || !dict.Contains("m_FileID") || !dict.Contains("m_PathID"))
+        {
+            return false;
+        }
+
+        try
+        {
+            fileId = Convert.ToInt32(dict["m_FileID"], CultureInfo.InvariantCulture);
+            pathId = Convert.ToInt64(dict["m_PathID"], CultureInfo.InvariantCulture);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void VerifyPatchedValue(OrderedDictionary root, string fieldPath, string expectedText)
     {
         if (!TryResolveParsedValue(root, fieldPath, out object? current))
@@ -4349,23 +4757,33 @@ internal static class TypeTreeFieldPatcher
         }
 
         var inv = CultureInfo.InvariantCulture;
-        bool matches = current switch
+        bool matches;
+        if (current is IDictionary pptrDict
+            && TryReadPPtrComponents(pptrDict, out int actualFileId, out long actualPathId)
+            && TryParsePPtrText(expectedText, pathIdByteSize: 8, out int expectedFileId, out long expectedPathId, out _))
         {
-            string s => string.Equals(s, expectedText, StringComparison.Ordinal),
-            bool b => b == (expectedText.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) || expectedText.Trim() == "1"),
-            sbyte v => v == sbyte.Parse(expectedText, inv),
-            byte v => v == ParseUInt8OrBool(expectedText, inv),
-            char c => expectedText.Length == 1 && c == expectedText[0],
-            short v => v == short.Parse(expectedText, inv),
-            ushort v => v == ushort.Parse(expectedText, inv),
-            int v => v == int.Parse(expectedText, inv),
-            uint v => v == uint.Parse(expectedText, inv),
-            long v => v == long.Parse(expectedText, inv),
-            ulong v => v == ulong.Parse(expectedText, inv),
-            float v => BitConverter.SingleToInt32Bits(v) == BitConverter.SingleToInt32Bits(float.Parse(expectedText, inv)),
-            double v => BitConverter.DoubleToInt64Bits(v) == BitConverter.DoubleToInt64Bits(double.Parse(expectedText, inv)),
-            _ => false
-        };
+            matches = actualFileId == expectedFileId && actualPathId == expectedPathId;
+        }
+        else
+        {
+            matches = current switch
+            {
+                string s => string.Equals(s, expectedText, StringComparison.Ordinal),
+                bool b => b == (expectedText.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) || expectedText.Trim() == "1"),
+                sbyte v => v == sbyte.Parse(expectedText, inv),
+                byte v => v == ParseUInt8OrBool(expectedText, inv),
+                char c => expectedText.Length == 1 && c == expectedText[0],
+                short v => v == short.Parse(expectedText, inv),
+                ushort v => v == ushort.Parse(expectedText, inv),
+                int v => v == int.Parse(expectedText, inv),
+                uint v => v == uint.Parse(expectedText, inv),
+                long v => v == long.Parse(expectedText, inv),
+                ulong v => v == ulong.Parse(expectedText, inv),
+                float v => BitConverter.SingleToInt32Bits(v) == BitConverter.SingleToInt32Bits(float.Parse(expectedText, inv)),
+                double v => BitConverter.DoubleToInt64Bits(v) == BitConverter.DoubleToInt64Bits(double.Parse(expectedText, inv)),
+                _ => false
+            };
+        }
 
         if (!matches)
         {
