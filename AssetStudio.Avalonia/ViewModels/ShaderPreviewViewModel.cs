@@ -124,11 +124,18 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                     {
                         _baseScene = scene;
                     }
+                    renderer ??= _rendererFactory.Create(scene);
                     if (_pendingLiveMaterialOverride != null)
                     {
+                        if (renderer.BackendKind != ShaderPreviewBackendKind.Direct3D11)
+                        {
+                            throw new InvalidOperationException(
+                                "DXBC live material preview requires the Direct3D11 backend.");
+                        }
                         scene = ShaderPreviewLiveMaterialPatch.Apply(_baseScene, _pendingLiveMaterialOverride);
+                        renderer.Dispose();
+                        renderer = _rendererFactory.Create(scene);
                     }
-                    renderer ??= _rendererFactory.Create(scene);
                     return renderer.Render(camera, token, time, deltaTime, resetMotionHistory);
                 }, token).ConfigureAwait(false);
             }
