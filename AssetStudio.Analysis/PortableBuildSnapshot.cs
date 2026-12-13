@@ -127,6 +127,15 @@ namespace AssetStudio.Analysis
             or ClassIDType.Cubemap or ClassIDType.AudioClip or ClassIDType.VideoClip
             or ClassIDType.Mesh or ClassIDType.AnimationClip;
 
+        internal static bool MayHaveExternalStreamedResource(ClassIDType type, SerializedFile? sf) => type switch
+        {
+            ClassIDType.Texture2D or ClassIDType.Texture2DArray or ClassIDType.Texture3D
+                or ClassIDType.Cubemap or ClassIDType.AudioClip or ClassIDType.VideoClip
+                or ClassIDType.Mesh => true,
+            ClassIDType.AnimationClip => sf == null || sf.IsTuanjie,
+            _ => false
+        };
+
         private const int Sha256BufferSize = 128 * 1024;
         private const int MaxProbeBlocksInfoBytes = 32 * 1024 * 1024;
 
@@ -1644,7 +1653,7 @@ namespace AssetStudio.Analysis
             CancellationToken cancellationToken)
         {
             // Without a decoded streaming asset, its serialized bytes alone cannot prove content identity.
-            if (info.byteSize > 0 && parsedObj == null && MayHaveExternalStreamedResource(type))
+            if (info.byteSize > 0 && parsedObj == null && MayHaveExternalStreamedResource(type, sf))
             {
                 return null;
             }
@@ -1675,18 +1684,39 @@ namespace AssetStudio.Analysis
                         remaining -= chunk;
                     }
 
-                    if (TryGetExternalStreamedResource(sf, parsedObj, out var resourceReader))
+                    var hasExternalResource = TryGetExternalStreamedResourceInfo(
+                        sf,
+                        parsedObj,
+                        out var resourceReader,
+                        out _,
+                        out _,
+                        out _);
+                    if (hasExternalResource)
                     {
-                        using var resource = resourceReader!.OpenReadSession();
-                        AppendField(hash, "stream-v1");
-                        AppendField(hash, resource.Size.ToString(CultureInfo.InvariantCulture));
-                        for (long offset = 0; offset < resource.Size;)
+                        if (resourceReader == null)
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            int chunk = (int)Math.Min(resource.Size - offset, buffer.Length);
-                            resource.ReadSegment(offset, buffer, 0, chunk);
-                            hash.AppendData(buffer, 0, chunk);
-                            offset += chunk;
+                            return null;
+                        }
+
+                        try
+                        {
+                            using var resource = resourceReader.OpenReadSession();
+                            AppendField(hash, "stream-v1");
+                            AppendField(hash, resource.Size.ToString(CultureInfo.InvariantCulture));
+                            for (long offset = 0; offset < resource.Size;)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                int chunk = (int)Math.Min(resource.Size - offset, buffer.Length);
+                                resource.ReadSegment(offset, buffer, 0, chunk);
+                                hash.AppendData(buffer, 0, chunk);
+                                offset += chunk;
+                            }
+                        }
+                        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or InvalidDataException or UnauthorizedAccessException)
+                        {
+                            // External streamed resource (.resS / .resource) is missing, truncated, or unreadable:
+                            // omit ContentHash so comparison marks this asset unverified instead of hashing header-only bytes.
+                            return null;
                         }
                     }
                 }
@@ -1718,7 +1748,7 @@ namespace AssetStudio.Analysis
             return hasMetadata && resourceReader != null;
         }
 
-        private static bool TryGetExternalStreamedResourceInfo(
+        internal static bool TryGetExternalStreamedResourceInfo(
             SerializedFile sf,
             Object? parsedObj,
             out ResourceReader? resourceReader,

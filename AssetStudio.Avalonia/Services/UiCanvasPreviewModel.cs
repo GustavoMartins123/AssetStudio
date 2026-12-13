@@ -71,6 +71,19 @@ public sealed class UiPreviewMaskData
 
     /// <summary>Padding in pixels: X = left, Y = bottom, Z = right, W = top.</summary>
     public Vector4 Padding { get; init; } = Vector4.Zero;
+
+    /// <summary>RectMask2D edge softness in pixels: X = horizontal, Y = vertical.</summary>
+    public Vector2 Softness { get; init; } = Vector2.Zero;
+}
+
+public sealed class UiPreviewGraphicEffectData
+{
+    public bool IsOutline { get; init; }
+    public Color EffectColor { get; init; } = new(0f, 0f, 0f, 0.5f);
+
+    /// <summary>Unity Y-up offset in canvas units (X = right, Y = up).</summary>
+    public Vector2 EffectDistance { get; init; } = new(1f, -1f);
+    public bool UseGraphicAlpha { get; init; } = true;
 }
 
 public enum UiPreviewLayoutGroupKind
@@ -131,6 +144,7 @@ public sealed class UiPreviewImageData
     /// <summary>Sprite 9-slice border in pixels: X = left, Y = bottom, Z = right, W = top.</summary>
     public Vector4 SpriteBorder { get; init; } = Vector4.Zero;
     public float SpritePixelsPerUnit { get; init; } = 100f;
+    public float PixelsPerUnitMultiplier { get; init; } = 1f;
 
     /// <summary>0 = Simple, 1 = Sliced, 2 = Tiled, 3 = Filled.</summary>
     public int ImageType { get; init; }
@@ -221,6 +235,15 @@ public sealed class UiPreviewTmpTextData
 
     /// <summary>Margin in pixels: X = left, Y = top, Z = right, W = bottom.</summary>
     public Vector4 Margin { get; init; } = Vector4.Zero;
+
+    /// <summary>0=Overflow, 1=Ellipsis, 2=Masking, 3=Truncate, 4=ScrollRect, 5=Page, 6=Linked.</summary>
+    public int OverflowMode { get; init; }
+    public Color OutlineColor { get; init; } = new(0f, 0f, 0f, 0f);
+    public float OutlineWidth { get; init; }
+    public Color ShadowColor { get; init; } = new(0f, 0f, 0f, 0f);
+
+    /// <summary>Drop shadow / underlay offset in canvas pixels (X = right, Y = down).</summary>
+    public Vector2 ShadowOffset { get; init; } = Vector2.Zero;
     public string? TmpFontResourceKey { get; init; }
     public string FontName { get; init; } = string.Empty;
 }
@@ -244,6 +267,8 @@ public sealed class UiPreviewNode
     public UiPreviewRawImageData? RawImage { get; set; }
     public UiPreviewTextData? LegacyText { get; set; }
     public UiPreviewTmpTextData? TmpText { get; set; }
+    public UiPreviewGraphicEffectData? OutlineEffect { get; set; }
+    public UiPreviewGraphicEffectData? ShadowEffect { get; set; }
     public List<UiPreviewNode> Children { get; init; } = new();
 
     public bool HasVisualComponent => Image != null || RawImage != null || LegacyText != null || TmpText != null;
@@ -352,6 +377,8 @@ public sealed class UiPreviewResourceBank : IDisposable
     private readonly Dictionary<string, SKBitmap> _bitmaps = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SKTypeface> _typefaces = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UiPreviewTmpFontCacheEntry> _tmpFonts = new(StringComparer.Ordinal);
+    private readonly object _imageCacheSync = new();
+    private readonly Dictionary<SKBitmap, SKImage> _cachedImages = new(ReferenceEqualityComparer.Instance);
     private bool _disposed;
 
     public int BitmapCount => _bitmaps.Count;
@@ -359,15 +386,60 @@ public sealed class UiPreviewResourceBank : IDisposable
     public int TmpFontCount => _tmpFonts.Count;
     public int TotalFontCount => _typefaces.Count + _tmpFonts.Count;
 
+    public int CachedImageCount
+    {
+        get
+        {
+            lock (_imageCacheSync)
+            {
+                return _cachedImages.Count;
+            }
+        }
+    }
+
     public bool ContainsBitmap(string key) => _bitmaps.ContainsKey(key);
     public bool ContainsTypeface(string key) => _typefaces.ContainsKey(key);
     public bool ContainsTmpFont(string key) => _tmpFonts.ContainsKey(key);
+
+    public SKImage GetOrCreateImage(SKBitmap bitmap)
+    {
+        ArgumentNullException.ThrowIfNull(bitmap);
+        lock (_imageCacheSync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_cachedImages.TryGetValue(bitmap, out var img))
+            {
+                img = SKImage.FromBitmap(bitmap);
+                _cachedImages[bitmap] = img;
+            }
+            return img;
+        }
+    }
+
+    private void EvictCachedImage(SKBitmap? bitmap)
+    {
+        if (bitmap == null)
+        {
+            return;
+        }
+
+        SKImage? toDispose = null;
+        lock (_imageCacheSync)
+        {
+            if (_cachedImages.Remove(bitmap, out var existing))
+            {
+                toDispose = existing;
+            }
+        }
+        toDispose?.Dispose();
+    }
 
     public void AddBitmap(string key, SKBitmap bitmap)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_bitmaps.TryGetValue(key, out var existing) && !ReferenceEquals(existing, bitmap))
         {
+            EvictCachedImage(existing);
             existing.Dispose();
         }
         _bitmaps[key] = bitmap;
@@ -408,6 +480,8 @@ public sealed class UiPreviewResourceBank : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_tmpFonts.TryGetValue(key, out var existing) && !ReferenceEquals(existing, entry))
         {
+            EvictCachedImage(existing.AlphaAtlasBitmap);
+            EvictCachedImage(existing.RawAtlasBitmap);
             existing.Dispose();
         }
         _tmpFonts[key] = entry;
@@ -425,11 +499,28 @@ public sealed class UiPreviewResourceBank : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        List<SKImage>? imagesToDispose = null;
+        lock (_imageCacheSync)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            if (_cachedImages.Count > 0)
+            {
+                imagesToDispose = new List<SKImage>(_cachedImages.Values);
+                _cachedImages.Clear();
+            }
         }
-        _disposed = true;
+
+        if (imagesToDispose != null)
+        {
+            for (int i = 0; i < imagesToDispose.Count; i++)
+            {
+                imagesToDispose[i].Dispose();
+            }
+        }
 
         foreach (var bmp in _bitmaps.Values)
         {

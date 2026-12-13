@@ -50,6 +50,7 @@ namespace AssetStudio.Analysis
         public string RelativePath { get; init; } = string.Empty;
         public SnapshotFileChangeKind ChangeKind { get; init; }
         public SnapshotFileComparisonConfidence Confidence { get; init; }
+        public bool ContentVerified { get; init; }
         public PortableSnapshotFileEntry? BaselineFile { get; init; }
         public PortableSnapshotFileEntry? TargetFile { get; init; }
         public long SizeDelta => (TargetFile?.FileSize ?? 0L) - (BaselineFile?.FileSize ?? 0L);
@@ -61,6 +62,7 @@ namespace AssetStudio.Analysis
     {
         public SnapshotAssetChangeKind ChangeKind { get; init; }
         public SnapshotMatchConfidence Confidence { get; init; }
+        public bool ContentVerified { get; init; }
         public PortableSnapshotAssetEntry? BaselineAsset { get; init; }
         public PortableSnapshotAssetEntry? TargetAsset { get; init; }
         public IReadOnlyList<string> ChangedFields { get; init; } = Array.Empty<string>();
@@ -81,6 +83,11 @@ namespace AssetStudio.Analysis
         public string TargetEngineVersion { get; init; } = string.Empty;
         public bool BaselineIncludesContentHashes { get; init; }
         public bool TargetIncludesContentHashes { get; init; }
+        public string ContentScopeNote { get; init; } = string.Empty;
+        public int ContentVerifiedAssetsCount { get; init; }
+        public int ContentUnverifiedAssetsCount { get; init; }
+        public int ContentVerifiedFilesCount { get; init; }
+        public int ContentUnverifiedFilesCount { get; init; }
 
         public IReadOnlyList<SnapshotFileDiffEntry> FileDiffs { get; init; } = Array.Empty<SnapshotFileDiffEntry>();
         public IReadOnlyList<SnapshotAssetDiffEntry> AssetDiffs { get; init; } = Array.Empty<SnapshotAssetDiffEntry>();
@@ -112,7 +119,11 @@ namespace AssetStudio.Analysis
             var sb = new StringBuilder(512);
             sb.AppendLine("Snapshot Build Comparison Report");
             sb.AppendLine($"Engine: {(string.IsNullOrEmpty(BaselineEngineVersion) ? "(unknown)" : BaselineEngineVersion)} -> {(string.IsNullOrEmpty(TargetEngineVersion) ? "(unknown)" : TargetEngineVersion)}");
-            sb.AppendLine($"Content hashes: baseline={BaselineIncludesContentHashes}, target={TargetIncludesContentHashes}");
+            sb.AppendLine($"Content hashes: baseline={BaselineIncludesContentHashes}, target={TargetIncludesContentHashes} (verified assets={ContentVerifiedAssetsCount}, unverified assets={ContentUnverifiedAssetsCount}, verified files={ContentVerifiedFilesCount}, unverified files={ContentUnverifiedFilesCount})");
+            if (!string.IsNullOrWhiteSpace(ContentScopeNote))
+            {
+                sb.AppendLine($"Content scope: {ContentScopeNote}");
+            }
             sb.AppendLine($"Files: +{AddedFilesCount} added, -{RemovedFilesCount} removed, ~{ModifiedFilesCount} modified, ={UnchangedFilesCount} unchanged");
             sb.AppendLine("Assets:");
             sb.AppendLine($"  UnchangedContentVerified: {UnchangedContentVerifiedCount}");
@@ -227,11 +238,52 @@ namespace AssetStudio.Analysis
                 [SnapshotAssetChangeKind.Repackaged] = 0
             };
 
+            int verifiedAssetsCount = 0;
+            int unverifiedAssetsCount = 0;
             for (int i = 0; i < assetDiffs.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                countsByKind[assetDiffs[i].ChangeKind]++;
+                var entry = assetDiffs[i];
+                countsByKind[entry.ChangeKind]++;
+                if (entry.BaselineAsset != null && entry.TargetAsset != null)
+                {
+                    if (entry.ContentVerified)
+                    {
+                        verifiedAssetsCount++;
+                    }
+                    else
+                    {
+                        unverifiedAssetsCount++;
+                    }
+                }
             }
+
+            int verifiedFilesCount = 0;
+            int unverifiedFilesCount = 0;
+            for (int i = 0; i < fileDiffs.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var entry = fileDiffs[i];
+                if (entry.BaselineFile != null && entry.TargetFile != null)
+                {
+                    if (entry.ContentVerified)
+                    {
+                        verifiedFilesCount++;
+                    }
+                    else
+                    {
+                        unverifiedFilesCount++;
+                    }
+                }
+            }
+
+            var contentScopeNote = BuildContentScopeNote(
+                baseline.IncludesContentHashes,
+                target.IncludesContentHashes,
+                verifiedAssetsCount,
+                unverifiedAssetsCount,
+                verifiedFilesCount,
+                unverifiedFilesCount);
 
             return new SnapshotBuildComparisonReport
             {
@@ -241,6 +293,11 @@ namespace AssetStudio.Analysis
                 TargetEngineVersion = target.EngineVersion,
                 BaselineIncludesContentHashes = baseline.IncludesContentHashes,
                 TargetIncludesContentHashes = target.IncludesContentHashes,
+                ContentScopeNote = contentScopeNote,
+                ContentVerifiedAssetsCount = verifiedAssetsCount,
+                ContentUnverifiedAssetsCount = unverifiedAssetsCount,
+                ContentVerifiedFilesCount = verifiedFilesCount,
+                ContentUnverifiedFilesCount = unverifiedFilesCount,
                 FileDiffs = fileDiffs,
                 AssetDiffs = assetDiffs,
                 AddedFilesCount = fileCounts.Added,
@@ -257,6 +314,40 @@ namespace AssetStudio.Analysis
                 RepackagedCount = countsByKind[SnapshotAssetChangeKind.Repackaged],
                 CountsByChangeKind = countsByKind
             };
+        }
+
+        private static string BuildContentScopeNote(
+            bool baselineIncludesContentHashes,
+            bool targetIncludesContentHashes,
+            int verifiedAssetsCount,
+            int unverifiedAssetsCount,
+            int verifiedFilesCount,
+            int unverifiedFilesCount)
+        {
+            if (verifiedAssetsCount == 0 && unverifiedAssetsCount == 0 && verifiedFilesCount == 0 && unverifiedFilesCount == 0)
+            {
+                return baselineIncludesContentHashes && targetIncludesContentHashes
+                    ? "Content verified: both snapshots include SHA-256 content hashes (no matched files or assets required byte comparison)."
+                    : "Content not verified: metadata-only snapshot comparison (identical metadata does not prove identical binary content).";
+            }
+
+            if (baselineIncludesContentHashes && targetIncludesContentHashes && unverifiedAssetsCount == 0 && unverifiedFilesCount == 0)
+            {
+                return string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Content verified: {verifiedAssetsCount:N0} matched asset(s) across all serialized Unity classes (including MonoBehaviour, Material, Shader, Sprite, AnimationClip, Font, TextAsset) and .resS/.resource streamed ranges, plus {verifiedFilesCount:N0} matched file(s), were compared using SHA-256 content hashes.");
+            }
+
+            if (verifiedAssetsCount > 0 || verifiedFilesCount > 0)
+            {
+                return string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Partial content verification: {verifiedAssetsCount:N0} matched asset(s) and {verifiedFilesCount:N0} matched file(s) were verified by SHA-256 content hash; {unverifiedAssetsCount:N0} matched asset(s) and {unverifiedFilesCount:N0} matched file(s) were compared by metadata/structure only (identical metadata does not prove identical binary content).");
+            }
+
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"Content not verified: metadata-only comparison ({unverifiedAssetsCount:N0} matched asset(s) and {unverifiedFilesCount:N0} matched file(s) compared without SHA-256 content hashes; identical metadata does not prove identical binary content).");
         }
 
         private static List<SnapshotFileDiffEntry> CompareFiles(
@@ -313,6 +404,7 @@ namespace AssetStudio.Analysis
                         RelativePath = path,
                         ChangeKind = SnapshotFileChangeKind.Modified,
                         Confidence = confidence,
+                        ContentVerified = hasBothHashes,
                         BaselineFile = bFile,
                         TargetFile = tFile,
                         ChangedFields = changed,
@@ -327,12 +419,13 @@ namespace AssetStudio.Analysis
                         RelativePath = path,
                         ChangeKind = SnapshotFileChangeKind.Unchanged,
                         Confidence = confidence,
+                        ContentVerified = hasBothHashes,
                         BaselineFile = bFile,
                         TargetFile = tFile,
                         ChangedFields = Array.Empty<string>(),
                         Reason = hasBothHashes
                             ? "File SHA-256 identical"
-                            : "Available file metadata unchanged"
+                            : "Available file metadata unchanged (file content not verified)"
                     });
                 }
             }
@@ -711,6 +804,7 @@ namespace AssetStudio.Analysis
                 {
                     ChangeKind = SnapshotAssetChangeKind.Modified,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
+                    ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = MergeFields(changedFields, packagingChanges),
@@ -728,6 +822,7 @@ namespace AssetStudio.Analysis
                     {
                         ChangeKind = SnapshotAssetChangeKind.Repackaged,
                         Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                        ContentVerified = true,
                         BaselineAsset = baseline,
                         TargetAsset = target,
                         ChangedFields = MergeFields(changedFields, packagingChanges),
@@ -741,6 +836,7 @@ namespace AssetStudio.Analysis
                     {
                         ChangeKind = SnapshotAssetChangeKind.Moved,
                         Confidence = matchedByContainer ? SnapshotMatchConfidence.ProvenContentHash : SnapshotMatchConfidence.ExactIdentity,
+                        ContentVerified = true,
                         BaselineAsset = baseline,
                         TargetAsset = target,
                         ChangedFields = changedFields,
@@ -754,6 +850,7 @@ namespace AssetStudio.Analysis
                     {
                         ChangeKind = SnapshotAssetChangeKind.Renamed,
                         Confidence = SnapshotMatchConfidence.ExactIdentity,
+                        ContentVerified = true,
                         BaselineAsset = baseline,
                         TargetAsset = target,
                         ChangedFields = changedFields,
@@ -767,6 +864,7 @@ namespace AssetStudio.Analysis
                     {
                         ChangeKind = SnapshotAssetChangeKind.Modified,
                         Confidence = SnapshotMatchConfidence.ExactIdentity,
+                        ContentVerified = true,
                         BaselineAsset = baseline,
                         TargetAsset = target,
                         ChangedFields = changedFields,
@@ -778,6 +876,7 @@ namespace AssetStudio.Analysis
                 {
                     ChangeKind = SnapshotAssetChangeKind.UnchangedContentVerified,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
+                    ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = changedFields,
@@ -854,6 +953,7 @@ namespace AssetStudio.Analysis
                 {
                     ChangeKind = SnapshotAssetChangeKind.Repackaged,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                    ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = MergeFields(changedFields, packagingChanges),
@@ -867,6 +967,7 @@ namespace AssetStudio.Analysis
                 {
                     ChangeKind = SnapshotAssetChangeKind.Moved,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                    ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = changedFields,
@@ -880,6 +981,7 @@ namespace AssetStudio.Analysis
                 {
                     ChangeKind = SnapshotAssetChangeKind.Renamed,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                    ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = changedFields,
@@ -895,6 +997,7 @@ namespace AssetStudio.Analysis
                 {
                     ChangeKind = SnapshotAssetChangeKind.Repackaged,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                    ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = changedFields,
@@ -906,6 +1009,7 @@ namespace AssetStudio.Analysis
             {
                 ChangeKind = SnapshotAssetChangeKind.UnchangedContentVerified,
                 Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                ContentVerified = true,
                 BaselineAsset = baseline,
                 TargetAsset = target,
                 ChangedFields = changedFields,
@@ -958,6 +1062,7 @@ namespace AssetStudio.Analysis
                 {
                     ChangeKind = SnapshotAssetChangeKind.Modified,
                     Confidence = SnapshotMatchConfidence.StructuralFingerprintOnly,
+                    ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = changedFields,

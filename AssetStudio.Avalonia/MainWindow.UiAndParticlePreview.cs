@@ -11,17 +11,13 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Input;
-using Avalonia.Media.Imaging;
-using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
-using SkiaSharp;
 
 namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
-    private WriteableBitmap? _uiCanvasDisplayBitmap;
     private Point _uiCanvasLastPointerPoint;
     private bool _uiCanvasIsPanning;
 
@@ -52,10 +48,10 @@ public partial class MainWindow
         ViewModel.UiCanvasPreview.FrameInvalidated += RenderUiCanvasPreviewFrame;
         ViewModel.UiCanvasPreview.CloseRequested += () =>
         {
-            DisposeUiCanvasDisplayBitmap();
             _activeUiRootGameObject = null;
             _activeUiTargets.Clear();
             ViewModel.UiCanvasPreview.Clear();
+            UiCanvasPreviewCanvas?.InvalidateVisual();
             PreviewLabel.IsVisible = true;
             StatusStripUpdate("Closed UI Canvas preview.");
         };
@@ -206,7 +202,7 @@ public partial class MainWindow
         {
             ViewModel.UiCanvasPreview.Clear();
         }
-        DisposeUiCanvasDisplayBitmap();
+        UiCanvasPreviewCanvas?.InvalidateVisual();
 
         if (ViewModel.ParticleSystemPreview.IsActive || ViewModel.ParticleSystemPreview.Document != null)
         {
@@ -260,74 +256,15 @@ public partial class MainWindow
         }
     }
 
-    private void DisposeUiCanvasDisplayBitmap()
-    {
-        if (UiCanvasPreviewImage != null)
-        {
-            UiCanvasPreviewImage.Source = null;
-        }
-        _uiCanvasDisplayBitmap?.Dispose();
-        _uiCanvasDisplayBitmap = null;
-    }
-
-    private static void BlitSkBitmapToWriteableBitmap(
-        SKBitmap source,
-        ref WriteableBitmap? target,
-        global::Avalonia.Controls.Image targetImage)
-    {
-        var pixelSize = new PixelSize(source.Width, source.Height);
-        if (target == null || target.PixelSize != pixelSize)
-        {
-            target?.Dispose();
-            target = new WriteableBitmap(
-                pixelSize,
-                new global::Avalonia.Vector(96, 96),
-                PixelFormat.Bgra8888,
-                AlphaFormat.Premul);
-            targetImage.Source = target;
-        }
-
-        using (var fb = target.Lock())
-        {
-            var srcSpan = source.GetPixelSpan();
-            int rowBytes = Math.Min(source.RowBytes, fb.RowBytes);
-            unsafe
-            {
-                fixed (byte* srcPtr = srcSpan)
-                {
-                    byte* dstBase = (byte*)fb.Address;
-                    for (int y = 0; y < source.Height; y++)
-                    {
-                        Buffer.MemoryCopy(
-                            srcPtr + (long)y * source.RowBytes,
-                            dstBase + (long)y * fb.RowBytes,
-                            fb.RowBytes,
-                            rowBytes);
-                    }
-                }
-            }
-        }
-
-        targetImage.InvalidateVisual();
-    }
-
     private void RenderUiCanvasPreviewFrame()
     {
-        if (IsWindowClosingOrClosed || !ViewModel.UiCanvasPreview.IsActive || UiCanvasPreviewImage == null)
+        if (IsWindowClosingOrClosed || !ViewModel.UiCanvasPreview.IsActive)
         {
             return;
         }
 
-        int width = Math.Clamp((int)Math.Ceiling(UiCanvasPreviewViewport?.Bounds.Width ?? 900), 256, 2048);
-        int height = Math.Clamp((int)Math.Ceiling(UiCanvasPreviewViewport?.Bounds.Height ?? 600), 256, 2048);
-
-        using var skBitmap = ViewModel.UiCanvasPreview.RenderCurrentFrame(width, height);
-        if (skBitmap == null)
-        {
-            return;
-        }
-
-        BlitSkBitmapToWriteableBitmap(skBitmap, ref _uiCanvasDisplayBitmap, UiCanvasPreviewImage);
+        // Direct GPU-accelerated Skia canvas invalidation (compositor-coalesced, zero CPU bitmap copy)
+        UiCanvasPreviewCanvas?.InvalidateVisual();
     }
 
     private void RenderParticlePreviewFrame()
@@ -362,17 +299,8 @@ public partial class MainWindow
         }
         else if (props.IsLeftButtonPressed)
         {
-            float x = (float)pos.X;
-            float y = (float)pos.Y;
-            if (_uiCanvasDisplayBitmap != null
-                && UiCanvasPreviewViewport.Bounds.Width > 1
-                && UiCanvasPreviewViewport.Bounds.Height > 1)
-            {
-                x *= (float)(_uiCanvasDisplayBitmap.PixelSize.Width / UiCanvasPreviewViewport.Bounds.Width);
-                y *= (float)(_uiCanvasDisplayBitmap.PixelSize.Height / UiCanvasPreviewViewport.Bounds.Height);
-            }
-
-            ViewModel.UiCanvasPreview.SelectAtViewportPoint(x, y);
+            var hitPos = UiCanvasPreviewCanvas != null ? e.GetPosition(UiCanvasPreviewCanvas) : pos;
+            ViewModel.UiCanvasPreview.SelectAtViewportPoint((float)hitPos.X, (float)hitPos.Y);
             e.Handled = true;
         }
     }
@@ -409,10 +337,13 @@ public partial class MainWindow
             return;
         }
 
-        var pos = e.GetPosition(UiCanvasPreviewViewport);
+        var pos = UiCanvasPreviewCanvas != null
+            ? e.GetPosition(UiCanvasPreviewCanvas)
+            : e.GetPosition(UiCanvasPreviewViewport);
         double factor = e.Delta.Y > 0 ? 1.15 : (1.0 / 1.15);
-        float vw = MathF.Max(1f, (float)UiCanvasPreviewViewport.Bounds.Width);
-        float vh = MathF.Max(1f, (float)UiCanvasPreviewViewport.Bounds.Height);
+        var bounds = UiCanvasPreviewCanvas?.Bounds ?? UiCanvasPreviewViewport.Bounds;
+        float vw = MathF.Max(1f, (float)bounds.Width);
+        float vh = MathF.Max(1f, (float)bounds.Height);
         ViewModel.UiCanvasPreview.ZoomAround(factor, (float)pos.X, (float)pos.Y, vw, vh);
         e.Handled = true;
     }

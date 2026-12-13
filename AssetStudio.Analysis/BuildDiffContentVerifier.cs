@@ -1,8 +1,11 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using AssetStudio;
 
@@ -29,18 +32,21 @@ namespace AssetStudio.Analysis
     internal sealed class BuildDiffContentVerifier
     {
         private const int CompareBufferSize = 1 << 20;
+        private const int HashBufferSize = 128 * 1024;
 
         private readonly StringComparer _pathComparer;
         private readonly Dictionary<(string Baseline, string Target), bool> _identicalContainers;
+        private readonly Dictionary<(string BaselineDir, string TargetDir), bool> _identicalDirectoryStreamedResources;
         private readonly Dictionary<string, ContainerDigests> _digests;
-        private readonly Dictionary<string, string[]> _streamedResourcesByDirectory;
+        private readonly Dictionary<string, Dictionary<string, string>> _streamedResourcesByDirectory;
 
         public BuildDiffContentVerifier(bool caseSensitivePaths)
         {
             _pathComparer = caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
             _identicalContainers = new Dictionary<(string, string), bool>();
+            _identicalDirectoryStreamedResources = new Dictionary<(string, string), bool>();
             _digests = new Dictionary<string, ContainerDigests>(_pathComparer);
-            _streamedResourcesByDirectory = new Dictionary<string, string[]>(_pathComparer);
+            _streamedResourcesByDirectory = new Dictionary<string, Dictionary<string, string>>(_pathComparer);
         }
 
         public int ContainersCompared { get; private set; }
@@ -78,7 +84,34 @@ namespace AssetStudio.Analysis
                 return BuildDiffContentVerdict.Unverified;
             }
 
-            return baselineDigest == targetDigest ? BuildDiffContentVerdict.Identical : BuildDiffContentVerdict.Different;
+            return string.Equals(baselineDigest, targetDigest, StringComparison.Ordinal)
+                ? BuildDiffContentVerdict.Identical
+                : BuildDiffContentVerdict.Different;
+        }
+
+        /// <summary>
+        /// Attempts to compare two files byte by byte. Returns false when either file cannot be opened
+        /// (for example, no longer exists on disk) so callers distinguish unverified files from modified files.
+        /// </summary>
+        public static bool TryFilesHaveIdenticalBytes(string baselinePath, string targetPath, CancellationToken ct, out bool identical)
+        {
+            identical = false;
+            if (string.IsNullOrWhiteSpace(baselinePath) || string.IsNullOrWhiteSpace(targetPath)
+                || !File.Exists(baselinePath) || !File.Exists(targetPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                identical = FilesHaveIdenticalBytes(baselinePath, targetPath, ct);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                identical = false;
+                return false;
+            }
         }
 
         /// <summary>Returns true when both files exist and hold exactly the same bytes.</summary>
@@ -143,66 +176,72 @@ namespace AssetStudio.Analysis
             return identical;
         }
 
-        // A loose serialized file (level0, sharedassets0.assets, ...) streams texture/audio/video data from sibling
-        // files such as "sharedassets0.assets.resS" or "sharedassets0.resource"; bundles carry them inside the archive.
+        // A loose serialized file (level0, sharedassets0.assets, ...) may stream texture/audio/mesh/video data
+        // from ANY sibling .resS/.resource file in its directory (for example level0 referencing sharedassets0.assets.resS
+        // or resources.resource); bundles carry their streamed resources inside the archive.
         private bool StreamedCompanionsIdentical(string baselinePath, string targetPath, CancellationToken ct)
         {
-            var baselineCompanions = ListStreamedCompanions(baselinePath);
-            var targetCompanions = ListStreamedCompanions(targetPath);
-            if (baselineCompanions.Count != targetCompanions.Count)
+            if (IsArchiveContainer(baselinePath) || IsArchiveContainer(targetPath))
             {
-                return false;
+                return true;
             }
 
-            foreach (var (name, path) in baselineCompanions)
+            var baselineDir = Path.GetDirectoryName(baselinePath);
+            var targetDir = Path.GetDirectoryName(targetPath);
+            if (string.IsNullOrEmpty(baselineDir) || string.IsNullOrEmpty(targetDir))
             {
-                if (!targetCompanions.TryGetValue(name, out var targetCompanion)
-                    || !FilesHaveIdenticalBytes(path, targetCompanion, ct))
+                return true;
+            }
+
+            var dirKey = (baselineDir, targetDir);
+            if (_identicalDirectoryStreamedResources.TryGetValue(dirKey, out var cached))
+            {
+                return cached;
+            }
+
+            var baselineCompanions = GetStreamedResourceMap(baselineDir);
+            var targetCompanions = GetStreamedResourceMap(targetDir);
+            bool identical = baselineCompanions.Count == targetCompanions.Count;
+            if (identical)
+            {
+                foreach (var (name, path) in baselineCompanions)
                 {
-                    return false;
+                    if (!targetCompanions.TryGetValue(name, out var targetCompanion)
+                        || !FilesHaveIdenticalBytes(path, targetCompanion, ct))
+                    {
+                        identical = false;
+                        break;
+                    }
                 }
             }
 
-            return true;
-        }
-
-        private Dictionary<string, string> ListStreamedCompanions(string containerPath)
-        {
-            var result = new Dictionary<string, string>(_pathComparer);
-            var directory = Path.GetDirectoryName(containerPath);
-            if (string.IsNullOrEmpty(directory) || IsArchiveContainer(containerPath))
-            {
-                return result;
-            }
-
-            var prefix = Path.GetFileNameWithoutExtension(containerPath) + ".";
-            foreach (var path in GetStreamedResourceFiles(directory))
-            {
-                var name = Path.GetFileName(path);
-                if (name.StartsWith(prefix, _pathComparer == StringComparer.Ordinal ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
-                {
-                    result[name] = path;
-                }
-            }
-
-            return result;
+            _identicalDirectoryStreamedResources[dirKey] = identical;
+            return identical;
         }
 
         // .resS/.resource files of a folder, listed once per folder.
-        private string[] GetStreamedResourceFiles(string directory)
+        private Dictionary<string, string> GetStreamedResourceMap(string directory)
         {
             if (_streamedResourcesByDirectory.TryGetValue(directory, out var cached))
             {
                 return cached;
             }
 
-            var files = Directory.Exists(directory)
-                ? Directory.EnumerateFiles(directory)
-                    .Where(p => p.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".resource", StringComparison.OrdinalIgnoreCase))
-                    .ToArray()
-                : Array.Empty<string>();
-            _streamedResourcesByDirectory[directory] = files;
-            return files;
+            var map = new Dictionary<string, string>(_pathComparer);
+            if (Directory.Exists(directory))
+            {
+                foreach (var path in Directory.EnumerateFiles(directory))
+                {
+                    if (path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
+                        || path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase))
+                    {
+                        map[Path.GetFileName(path)] = path;
+                    }
+                }
+            }
+
+            _streamedResourcesByDirectory[directory] = map;
+            return map;
         }
 
         // UnityFS/UnityWeb/UnityRaw/UnityArchive bundles and ZIP-based packages (APK, OBB) carry their streamed data inside.
@@ -230,19 +269,20 @@ namespace AssetStudio.Analysis
 
         private sealed class ContainerDigests
         {
-            private readonly Dictionary<(string SerializedFileName, long PathId), ulong> _byObject = new();
+            private readonly Dictionary<(string SerializedFileName, long PathId), string> _byObject = new();
             private readonly Dictionary<(string SerializedFileName, long PathId), string> _failures = new();
             private string? _error;
 
-            public bool TryGet(string serializedFileName, long pathId, out ulong digest, out string reason)
+            public bool TryGet(string serializedFileName, long pathId, out string digest, out string reason)
             {
                 var key = (Normalize(serializedFileName), pathId);
-                if (_byObject.TryGetValue(key, out digest))
+                if (_byObject.TryGetValue(key, out digest!))
                 {
                     reason = string.Empty;
                     return true;
                 }
 
+                digest = string.Empty;
                 reason = _failures.TryGetValue(key, out var failure)
                     ? failure
                     : _error ?? "asset was not found when the source file was reopened";
@@ -274,7 +314,7 @@ namespace AssetStudio.Analysis
                             var info = file.m_Objects[i];
                             try
                             {
-                                result._byObject[(fileKey, info.m_PathID)] = HashObject(file, info);
+                                result._byObject[(fileKey, info.m_PathID)] = HashObject(file, info, ct);
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
@@ -295,43 +335,78 @@ namespace AssetStudio.Analysis
                 return result;
             }
 
-            private static ulong HashObject(SerializedFile file, ObjectInfo info)
+            private static string HashObject(SerializedFile file, ObjectInfo info, CancellationToken ct)
             {
                 var reader = new ObjectReader(file.reader, file, info);
                 reader.Reset();
                 int size = checked((int)info.byteSize);
-                var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(size, 1));
-                ulong digest;
+                if (info.byteStart < 0 || info.byteStart + size > reader.BaseStream.Length)
+                {
+                    throw new InvalidDataException("Serialized data lies outside the source file.");
+                }
+
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                AppendTag(hash, "object-v2");
+                var buffer = ArrayPool<byte>.Shared.Rent(HashBufferSize);
                 try
                 {
-                    var span = buffer.AsSpan(0, size);
-                    reader.BaseStream.ReadExactly(span);
-                    digest = XxHash64.Compute(span);
+                    int remaining = size;
+                    while (remaining > 0)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        int chunk = Math.Min(remaining, buffer.Length);
+                        reader.BaseStream.ReadExactly(buffer.AsSpan(0, chunk));
+                        hash.AppendData(buffer, 0, chunk);
+                        remaining -= chunk;
+                    }
+
+                    if (PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(reader.type, reader.assetsFile))
+                    {
+                        reader.Reset();
+                        var parsedObject = AssetsManager.CreateObjectFromReader(reader);
+                        if (PortableBuildSnapshotBuilder.TryGetExternalStreamedResourceInfo(
+                                reader.assetsFile,
+                                parsedObject,
+                                out var resourceReader,
+                                out var sourcePath,
+                                out _,
+                                out _))
+                        {
+                            if (resourceReader == null)
+                            {
+                                throw new FileNotFoundException(
+                                    $"Streamed resource '{sourcePath}' referenced by {reader.type} could not be resolved.");
+                            }
+
+                            using var session = resourceReader.OpenReadSession();
+                            AppendTag(hash, "stream-v1");
+                            AppendTag(hash, session.Size.ToString(CultureInfo.InvariantCulture));
+                            for (long offset = 0; offset < session.Size;)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                int chunk = (int)Math.Min(session.Size - offset, buffer.Length);
+                                session.ReadSegment(offset, buffer, 0, chunk);
+                                hash.AppendData(buffer, 0, chunk);
+                                offset += chunk;
+                            }
+                        }
+                    }
                 }
                 finally
                 {
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
 
-                var streamed = ReadStreamedData(reader);
-                return streamed == null ? digest : FastHash64.Combine(digest, XxHash64.Compute(streamed));
+                return Convert.ToHexStringLower(hash.GetHashAndReset());
             }
 
-            private static byte[]? ReadStreamedData(ObjectReader reader)
+            private static void AppendTag(IncrementalHash hash, string value)
             {
-                if (!PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(reader.type))
-                {
-                    return null;
-                }
-
-                reader.Reset();
-                var parsedObject = AssetsManager.CreateObjectFromReader(reader);
-                return PortableBuildSnapshotBuilder.TryGetExternalStreamedResource(
-                    reader.assetsFile,
-                    parsedObject,
-                    out var resource)
-                    ? resource?.GetData()
-                    : null;
+                var bytes = Encoding.UTF8.GetBytes(value);
+                Span<byte> lengthBytes = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(lengthBytes, bytes.Length);
+                hash.AppendData(lengthBytes);
+                hash.AppendData(bytes);
             }
 
             private static string Normalize(string? value)

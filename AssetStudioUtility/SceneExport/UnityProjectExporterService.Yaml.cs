@@ -358,6 +358,22 @@ public sealed partial class UnityProjectExporterService
 
         if (tr is RectTransform rt)
         {
+            if (!float.IsFinite(rt.m_AnchorMin.X) || !float.IsFinite(rt.m_AnchorMin.Y)
+                || !float.IsFinite(rt.m_AnchorMax.X) || !float.IsFinite(rt.m_AnchorMax.Y)
+                || !float.IsFinite(rt.m_AnchoredPosition.X) || !float.IsFinite(rt.m_AnchoredPosition.Y)
+                || !float.IsFinite(rt.m_SizeDelta.X) || !float.IsFinite(rt.m_SizeDelta.Y)
+                || !float.IsFinite(rt.m_Pivot.X) || !float.IsFinite(rt.m_Pivot.Y))
+            {
+                state.RecordAssetPartial(
+                    "RectTransform",
+                    string.IsNullOrWhiteSpace(node.GameObject.m_Name) ? $"RectTransform_{rt.m_PathID}" : node.GameObject.m_Name,
+                    rt.assetsFile?.fileName,
+                    rt.m_PathID,
+                    "RectTransformNonFiniteField",
+                    "RectTransform",
+                    "RectTransform contained non-finite (NaN/Infinity) layout values that were sanitized to 0 for valid Unity YAML.");
+            }
+
             sw.Write("  m_AnchorMin: {x: ");
             WriteFloat(sw, rt.m_AnchorMin.X);
             sw.Write(", y: ");
@@ -560,7 +576,7 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < materials.Count; i++)
             {
                 var mat = materials[i];
-                if (mat != null)
+                if (mat != null && mat.Exported)
                 {
                     sw.Write("  - {fileID: 2100000, guid: ");
                     sw.Write(mat.Guid);
@@ -906,7 +922,22 @@ public sealed partial class UnityProjectExporterService
     private static void WriteColliderYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {
         var obj = comp.SourceObject!;
-        var hasProps = ColliderMeshConverter.TryExtractColliderProperties(obj, o => ReadColliderFields(o, state), out var props);
+        var hasProps = ColliderMeshConverter.TryExtractColliderProperties(
+            obj,
+            o => ReadColliderFields(o, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName),
+            out var props);
+
+        if (!hasProps)
+        {
+            state.RecordAssetPartial(
+                obj.type.ToString(),
+                string.IsNullOrWhiteSpace(comp.OwnerGameObjectName) ? $"{obj.type}_{obj.m_PathID}" : comp.OwnerGameObjectName,
+                obj.assetsFile?.fileName,
+                obj.m_PathID,
+                "ColliderFieldsUnavailableFallbackDefaults",
+                "colliderProperties",
+                $"{obj.type} properties could not be extracted (stripped TypeTree or unreadable payload); emitted Unity default collider values.");
+        }
 
         bool enabled = !hasProps || props.Enabled;
         bool isTrigger = hasProps && props.IsTrigger;
@@ -1070,31 +1101,48 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine("  m_EditorClassIdentifier: ");
 
-        var fields = ReadMonoBehaviourFields(mb, state);
+        var fields = ReadMonoBehaviourFields(mb, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
         if (fields != null && fields.Count > 0)
         {
-            var assetName = !string.IsNullOrWhiteSpace(mb.m_Name)
-                ? mb.m_Name
-                : (mb.m_Script != null && mb.m_Script.TryGet(out var ms) && !string.IsNullOrWhiteSpace(ms?.m_ClassName)
-                    ? ms.m_ClassName
-                    : $"MonoBehaviour_{mb.m_PathID}");
+            var assetName = GetMonoBehaviourDiagnosticName(mb, comp.OwnerGameObjectName);
             state.YamlFieldPathScratch.Clear();
             var ctx = new YamlSerializationContext(
                 assetName,
+                "MonoBehaviour",
                 mb.assetsFile?.fileName ?? string.Empty,
                 mb.m_PathID,
                 mb.assetsFile,
                 state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64,
                 Math.Max(0, state.Options.MaxYamlCollectionElements),
                 Math.Max(0, state.Options.MaxYamlByteArrayLength),
+                injectParticleStructVersions: false,
                 state);
 
+            int unnamedIndex = 0;
             foreach (DictionaryEntry entry in fields)
             {
-                var key = entry.Key?.ToString();
-                if (string.IsNullOrWhiteSpace(key) || MonoBehaviourHeaderFields.Contains(key))
+                var rawKey = entry.Key?.ToString();
+                if (!string.IsNullOrWhiteSpace(rawKey) && MonoBehaviourHeaderFields.Contains(rawKey))
                 {
                     continue;
+                }
+
+                string key;
+                if (string.IsNullOrWhiteSpace(rawKey))
+                {
+                    key = $"unnamed_{unnamedIndex++}";
+                    state.RecordAssetPartial(
+                        "MonoBehaviour",
+                        assetName,
+                        mb.assetsFile?.fileName,
+                        mb.m_PathID,
+                        "UnnamedYamlField",
+                        key,
+                        $"MonoBehaviour '{assetName}' contained a serialized field with an empty key; emitted as '{key}'.");
+                }
+                else
+                {
+                    key = rawKey;
                 }
 
                 int savedLen = ctx.PushRootSegment(key);
@@ -1108,40 +1156,50 @@ public sealed partial class UnityProjectExporterService
                 }
             }
         }
+        else if (fields == null && HasUnparsedMonoBehaviourPayload(mb))
+        {
+            sw.WriteLine("  # [AssetStudio] Serialized fields unavailable (stripped TypeTree or field read error)");
+        }
     }
 
     // =========================================================================
-    // Incremental Unity YAML Serializer for MonoBehaviour TypeTree Fields
+    // Incremental Unity YAML Serializer for MonoBehaviour & Native TypeTree Fields
     // =========================================================================
 
     private readonly struct YamlSerializationContext
     {
         public string AssetName { get; }
+        public string AssetType { get; }
         public string SourceFile { get; }
         public long PathId { get; }
         public SerializedFile? OwnerFile { get; }
         public int MaxDepth { get; }
         public int MaxCollectionElements { get; }
         public int MaxByteArrayLength { get; }
+        public bool InjectParticleStructVersions { get; }
         public ExportState State { get; }
 
         public YamlSerializationContext(
             string assetName,
+            string assetType,
             string sourceFile,
             long pathId,
             SerializedFile? ownerFile,
             int maxDepth,
             int maxCollectionElements,
             int maxByteArrayLength,
+            bool injectParticleStructVersions,
             ExportState state)
         {
             AssetName = assetName;
+            AssetType = string.IsNullOrWhiteSpace(assetType) ? "MonoBehaviour" : assetType;
             SourceFile = sourceFile;
             PathId = pathId;
             OwnerFile = ownerFile;
             MaxDepth = maxDepth;
             MaxCollectionElements = maxCollectionElements;
             MaxByteArrayLength = maxByteArrayLength;
+            InjectParticleStructVersions = injectParticleStructVersions;
             State = state;
         }
 
@@ -1185,7 +1243,7 @@ public sealed partial class UnityProjectExporterService
             State.TruncationDiagnostics.Add(new UnityProjectTruncationDiagnostic
             {
                 AssetName = AssetName,
-                AssetType = "MonoBehaviour",
+                AssetType = AssetType,
                 SourceFile = SourceFile,
                 PathId = PathId,
                 FieldPath = fieldPath,
@@ -1195,6 +1253,31 @@ public sealed partial class UnityProjectExporterService
                 OmittedCount = omittedCount
             });
             return fieldPath;
+        }
+
+        public void RecordUnresolvedPPtr(int fileId, long targetPathId, string targetFileName, string? resolvedTypeName)
+        {
+            var fieldPath = BuildCurrentFieldPath();
+            if (string.IsNullOrWhiteSpace(fieldPath))
+            {
+                fieldPath = "PPtr";
+            }
+
+            var typeInfo = !string.IsNullOrWhiteSpace(resolvedTypeName)
+                ? $" ({resolvedTypeName})"
+                : string.Empty;
+            var fileInfo = !string.IsNullOrWhiteSpace(targetFileName)
+                ? $" in '{targetFileName}'"
+                : string.Empty;
+
+            State.RecordAssetPartial(
+                AssetType,
+                AssetName,
+                SourceFile,
+                PathId,
+                "UnresolvedPPtrReference",
+                fieldPath,
+                $"Field '{fieldPath}' references non-exported or unresolved object{typeInfo} (fileID={fileId}, pathID={targetPathId}{fileInfo}); emitted {{fileID: 0}}.");
         }
     }
 
@@ -1272,7 +1355,7 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        if (TryWriteInlineScalarOrStruct(sw, " ", value, ctx.OwnerFile, ctx.State))
+        if (TryWriteInlineScalarOrStruct(sw, " ", value, ctx))
         {
             return;
         }
@@ -1301,14 +1384,41 @@ public sealed partial class UnityProjectExporterService
             }
 
             sw.WriteLine();
+            if (ctx.InjectParticleStructVersions && !dict.Contains("serializedVersion"))
+            {
+                int? forcedVersion = GetUnityParticleStructSerializedVersion(key, dict);
+                if (forcedVersion.HasValue)
+                {
+                    WriteIndent(sw, indentSpaces + 2);
+                    sw.Write("serializedVersion: ");
+                    WriteInvariant(sw, forcedVersion.Value);
+                    sw.WriteLine();
+                }
+            }
+
             int written = 0;
             int totalNonEmpty = 0;
+            int unnamedIdx = 0;
             foreach (DictionaryEntry child in dict)
             {
-                var childKey = child.Key?.ToString();
-                if (string.IsNullOrWhiteSpace(childKey))
+                var rawChildKey = child.Key?.ToString();
+                string childKey;
+                if (string.IsNullOrWhiteSpace(rawChildKey))
                 {
-                    continue;
+                    childKey = $"unnamed_{unnamedIdx++}";
+                    var parentPath = ctx.BuildCurrentFieldPath();
+                    ctx.State.RecordAssetPartial(
+                        ctx.AssetType,
+                        ctx.AssetName,
+                        ctx.SourceFile,
+                        ctx.PathId,
+                        "UnnamedYamlField",
+                        string.IsNullOrEmpty(parentPath) ? childKey : $"{parentPath}.{childKey}",
+                        $"Dictionary '{parentPath}' contained an entry with an empty key; emitted as '{childKey}'.");
+                }
+                else
+                {
+                    childKey = rawChildKey;
                 }
 
                 totalNonEmpty++;
@@ -1441,7 +1551,7 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        if (TryWriteInlineScalarOrStruct(sw, "- ", item, ctx.OwnerFile, ctx.State))
+        if (TryWriteInlineScalarOrStruct(sw, "- ", item, ctx))
         {
             return;
         }
@@ -1453,17 +1563,38 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        if (item is IDictionary dict && dict.Count > 0)
+        if (item is IDictionary dict)
         {
+            if (dict.Count == 0)
+            {
+                sw.WriteLine("- {}");
+                return;
+            }
+
             bool first = true;
             int written = 0;
             int totalNonEmpty = 0;
+            int unnamedIdx = 0;
             foreach (DictionaryEntry child in dict)
             {
-                var childKey = child.Key?.ToString();
-                if (string.IsNullOrWhiteSpace(childKey))
+                var rawChildKey = child.Key?.ToString();
+                string childKey;
+                if (string.IsNullOrWhiteSpace(rawChildKey))
                 {
-                    continue;
+                    childKey = $"unnamed_{unnamedIdx++}";
+                    var parentPath = ctx.BuildCurrentFieldPath();
+                    ctx.State.RecordAssetPartial(
+                        ctx.AssetType,
+                        ctx.AssetName,
+                        ctx.SourceFile,
+                        ctx.PathId,
+                        "UnnamedYamlField",
+                        string.IsNullOrEmpty(parentPath) ? childKey : $"{parentPath}.{childKey}",
+                        $"List dictionary '{parentPath}' contained an entry with an empty key; emitted as '{childKey}'.");
+                }
+                else
+                {
+                    childKey = rawChildKey;
                 }
 
                 totalNonEmpty++;
@@ -1484,24 +1615,54 @@ public sealed partial class UnityProjectExporterService
                         {
                             sw.WriteLine(" ");
                         }
-                        else if (TryWriteInlineScalarOrStruct(sw, " ", child.Value, ctx.OwnerFile, ctx.State))
+                        else if (TryWriteInlineScalarOrStruct(sw, " ", child.Value, ctx))
                         {
                         }
                         else if (child.Value is byte[] nestedBytes)
                         {
                             WriteYamlByteArrayHex(sw, nestedBytes, ctx);
                         }
-                        else if (depth + 1 > ctx.MaxDepth)
+                        else if (child.Value is IDictionary emptyNestedDict && emptyNestedDict.Count == 0)
                         {
-                            ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
-                            sw.Write(" {} # [AssetStudio] Truncated nested field at MaxDepth=");
-                            WriteInvariant(sw, ctx.MaxDepth);
-                            sw.WriteLine();
+                            sw.WriteLine(" {}");
+                        }
+                        else if (child.Value is IEnumerable nestedChildEnum && child.Value is not string && child.Value is not IDictionary && IsEmptyEnumerable(nestedChildEnum))
+                        {
+                            sw.WriteLine(" []");
+                        }
+                        else if (child.Value is IDictionary or IEnumerable)
+                        {
+                            if (depth + 1 > ctx.MaxDepth)
+                            {
+                                int omittedCount = CountNestedElements(child.Value);
+                                ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: omittedCount, omittedCount: omittedCount);
+                                sw.Write(child.Value is IDictionary ? " {} " : " [] ");
+                                sw.Write("# [AssetStudio] Truncated nested field at MaxDepth=");
+                                WriteInvariant(sw, ctx.MaxDepth);
+                                sw.WriteLine();
+                            }
+                            else
+                            {
+                                sw.WriteLine();
+                                if (ctx.InjectParticleStructVersions && child.Value is IDictionary nestedStructDict && !nestedStructDict.Contains("serializedVersion"))
+                                {
+                                    int? forcedVersion = GetUnityParticleStructSerializedVersion(childKey, nestedStructDict);
+                                    if (forcedVersion.HasValue)
+                                    {
+                                        WriteIndent(sw, indentSpaces + 4);
+                                        sw.Write("serializedVersion: ");
+                                        WriteInvariant(sw, forcedVersion.Value);
+                                        sw.WriteLine();
+                                    }
+                                }
+                                WriteYamlNestedValue(sw, child.Value, indentSpaces + 4, depth + 1, ctx);
+                            }
                         }
                         else
                         {
+                            sw.Write(' ');
+                            WriteYamlScalarString(sw, child.Value.ToString() ?? string.Empty);
                             sw.WriteLine();
-                            WriteYamlNestedValue(sw, child.Value, indentSpaces + 4, depth + 1, ctx);
                         }
                         first = false;
                     }
@@ -1540,9 +1701,16 @@ public sealed partial class UnityProjectExporterService
 
         if (item is IEnumerable nestedEnum && item is not string)
         {
+            if (IsEmptyEnumerable(nestedEnum))
+            {
+                sw.WriteLine("- []");
+                return;
+            }
+
             if (depth + 1 > ctx.MaxDepth)
             {
-                ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
+                int omittedCount = CountNestedElements(nestedEnum);
+                ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: omittedCount, omittedCount: omittedCount);
                 sw.Write("- [] # [AssetStudio] Truncated nested collection at MaxDepth=");
                 WriteInvariant(sw, ctx.MaxDepth);
                 sw.WriteLine();
@@ -1559,6 +1727,44 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
     }
 
+    private static bool IsEmptyEnumerable(IEnumerable enumerable)
+    {
+        var enumerator = enumerable.GetEnumerator();
+        try
+        {
+            return !enumerator.MoveNext();
+        }
+        finally
+        {
+            (enumerator as IDisposable)?.Dispose();
+        }
+    }
+
+    private static int CountNestedElements(object value)
+    {
+        if (value is IDictionary d)
+        {
+            return Math.Max(1, d.Count);
+        }
+
+        if (value is IEnumerable e && value is not string)
+        {
+            int count = 0;
+            var enumerator = e.GetEnumerator();
+            try
+            {
+                while (enumerator.MoveNext()) count++;
+            }
+            finally
+            {
+                (enumerator as IDisposable)?.Dispose();
+            }
+            return Math.Max(1, count);
+        }
+
+        return 1;
+    }
+
     private static void WriteYamlNestedValue(
         StreamWriter sw,
         object value,
@@ -1568,7 +1774,8 @@ public sealed partial class UnityProjectExporterService
     {
         if (depth > ctx.MaxDepth)
         {
-            var fieldPath = ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: 1, omittedCount: 1);
+            int omittedCount = CountNestedElements(value);
+            var fieldPath = ctx.RecordTruncation("MaxDepth", ctx.MaxDepth, totalCount: omittedCount, omittedCount: omittedCount);
             WriteIndent(sw, indentSpaces);
             sw.Write("# [AssetStudio] Truncated nested value '");
             sw.Write(fieldPath);
@@ -1582,10 +1789,29 @@ public sealed partial class UnityProjectExporterService
         {
             int written = 0;
             int totalNonEmpty = 0;
+            int unnamedIdx = 0;
             foreach (DictionaryEntry entry in dict)
             {
-                var k = entry.Key?.ToString();
-                if (string.IsNullOrWhiteSpace(k)) continue;
+                var rawKey = entry.Key?.ToString();
+                string k;
+                if (string.IsNullOrWhiteSpace(rawKey))
+                {
+                    k = $"unnamed_{unnamedIdx++}";
+                    var parentPath = ctx.BuildCurrentFieldPath();
+                    ctx.State.RecordAssetPartial(
+                        ctx.AssetType,
+                        ctx.AssetName,
+                        ctx.SourceFile,
+                        ctx.PathId,
+                        "UnnamedYamlField",
+                        string.IsNullOrEmpty(parentPath) ? k : $"{parentPath}.{k}",
+                        $"Nested dictionary '{parentPath}' contained an entry with an empty key; emitted as '{k}'.");
+                }
+                else
+                {
+                    k = rawKey;
+                }
+
                 totalNonEmpty++;
                 if (ctx.MaxCollectionElements > 0 && written >= ctx.MaxCollectionElements) continue;
                 int savedLen = ctx.PushChildSegment(k);
@@ -1613,6 +1839,11 @@ public sealed partial class UnityProjectExporterService
                 WriteInvariant(sw, totalNonEmpty);
                 sw.WriteLine(" entries omitted)");
             }
+        }
+        else if (value is byte[] bytes)
+        {
+            WriteIndent(sw, indentSpaces);
+            WriteYamlByteArrayHex(sw, bytes, ctx);
         }
         else if (value is IEnumerable enumerable && value is not string)
         {
@@ -1648,14 +1879,22 @@ public sealed partial class UnityProjectExporterService
                 sw.WriteLine(" elements omitted)");
             }
         }
+        else
+        {
+            WriteIndent(sw, indentSpaces);
+            if (!TryWriteInlineScalarOrStruct(sw, string.Empty, value, ctx))
+            {
+                WriteYamlScalarString(sw, value.ToString() ?? string.Empty);
+                sw.WriteLine();
+            }
+        }
     }
 
     private static bool TryWriteInlineScalarOrStruct(
         StreamWriter sw,
         string prefix,
         object value,
-        SerializedFile? ownerFile,
-        ExportState state)
+        in YamlSerializationContext ctx)
     {
         switch (value)
         {
@@ -1713,6 +1952,69 @@ public sealed partial class UnityProjectExporterService
                 WriteDouble(sw, f64);
                 sw.WriteLine();
                 return true;
+            case decimal dec:
+                sw.Write(prefix);
+                sw.WriteLine(dec.ToString(CultureInfo.InvariantCulture));
+                return true;
+            case Enum enumVal:
+                sw.Write(prefix);
+                WriteInvariant(sw, Convert.ToInt64(enumVal, CultureInfo.InvariantCulture));
+                sw.WriteLine();
+                return true;
+            case Vector2 v2:
+                sw.Write(prefix);
+                sw.Write("{x: ");
+                WriteFloat(sw, v2.X);
+                sw.Write(", y: ");
+                WriteFloat(sw, v2.Y);
+                sw.WriteLine("}");
+                return true;
+            case Vector3 v3:
+                sw.Write(prefix);
+                sw.Write("{x: ");
+                WriteFloat(sw, v3.X);
+                sw.Write(", y: ");
+                WriteFloat(sw, v3.Y);
+                sw.Write(", z: ");
+                WriteFloat(sw, v3.Z);
+                sw.WriteLine("}");
+                return true;
+            case Vector4 v4:
+                sw.Write(prefix);
+                sw.Write("{x: ");
+                WriteFloat(sw, v4.X);
+                sw.Write(", y: ");
+                WriteFloat(sw, v4.Y);
+                sw.Write(", z: ");
+                WriteFloat(sw, v4.Z);
+                sw.Write(", w: ");
+                WriteFloat(sw, v4.W);
+                sw.WriteLine("}");
+                return true;
+            case Quaternion q:
+                sw.Write(prefix);
+                sw.Write("{x: ");
+                WriteFloat(sw, q.X);
+                sw.Write(", y: ");
+                WriteFloat(sw, q.Y);
+                sw.Write(", z: ");
+                WriteFloat(sw, q.Z);
+                sw.Write(", w: ");
+                WriteFloat(sw, q.W, 1f);
+                sw.WriteLine("}");
+                return true;
+            case Color col:
+                sw.Write(prefix);
+                sw.Write("{r: ");
+                WriteFloat(sw, col.R);
+                sw.Write(", g: ");
+                WriteFloat(sw, col.G);
+                sw.Write(", b: ");
+                WriteFloat(sw, col.B);
+                sw.Write(", a: ");
+                WriteFloat(sw, col.A);
+                sw.WriteLine("}");
+                return true;
             case string str:
                 sw.Write(prefix);
                 WriteYamlScalarString(sw, str);
@@ -1732,7 +2034,7 @@ public sealed partial class UnityProjectExporterService
                     && TryConvertLong(dict["m_PathID"], out long pathId))
                 {
                     sw.Write(prefix);
-                    WriteRewrittenPPtr(sw, ownerFile, fileId, pathId, state);
+                    WriteRewrittenPPtr(sw, ctx.OwnerFile, fileId, pathId, ctx.State, ctx);
                     sw.WriteLine();
                     return true;
                 }
@@ -1821,7 +2123,13 @@ public sealed partial class UnityProjectExporterService
         return false;
     }
 
-    private static void WriteRewrittenPPtr(StreamWriter sw, SerializedFile? ownerFile, int fileId, long pathId, ExportState state)
+    private static void WriteRewrittenPPtr(
+        StreamWriter sw,
+        SerializedFile? ownerFile,
+        int fileId,
+        long pathId,
+        ExportState state,
+        in YamlSerializationContext ctx)
     {
         if (pathId == 0 || fileId < 0)
         {
@@ -1848,7 +2156,7 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        if (state.MaterialsByKey.TryGetValue(key, out var matAsset))
+        if (state.MaterialsByKey.TryGetValue(key, out var matAsset) && matAsset.Exported)
         {
             sw.Write("{fileID: 2100000, guid: ");
             sw.Write(matAsset.Guid);
@@ -1880,11 +2188,20 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
+        string? resolvedTypeName = null;
         if (ownerFile != null)
         {
             var resolved = ResolveExternalOrLocalObject(ownerFile, fileId, pathId, state);
             if (resolved != null)
             {
+                resolvedTypeName = resolved.type.ToString();
+                if (state.LocalFileIdByObject.TryGetValue(resolved, out long resolvedLocalId))
+                {
+                    sw.Write("{fileID: ");
+                    WriteInvariant(sw, resolvedLocalId);
+                    sw.Write('}');
+                    return;
+                }
                 if (resolved is Sprite sp && state.SpritesByRef.TryGetValue(sp, out var spByRef) && spByRef.Exported)
                 {
                     sw.Write("{fileID: 21300000, guid: ");
@@ -1906,7 +2223,7 @@ public sealed partial class UnityProjectExporterService
                     sw.Write(", type: 3}");
                     return;
                 }
-                if (resolved is Material m && state.MaterialsByRef.TryGetValue(m, out var matByRef))
+                if (resolved is Material m && state.MaterialsByRef.TryGetValue(m, out var matByRef) && matByRef.Exported)
                 {
                     sw.Write("{fileID: 2100000, guid: ");
                     sw.Write(matByRef.Guid);
@@ -1923,6 +2240,7 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
+        ctx.RecordUnresolvedPPtr(fileId, pathId, targetFileName, resolvedTypeName);
         sw.Write("{fileID: 0}");
     }
 

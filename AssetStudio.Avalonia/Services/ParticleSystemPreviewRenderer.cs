@@ -148,6 +148,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
     private readonly SKBitmap _fallbackGlowBitmap;
     private readonly TextureCacheEntry _fallbackGlowEntry;
+    private readonly SKBitmap _fallbackRibbonBitmap;
+    private readonly TextureCacheEntry _fallbackRibbonEntry;
     private readonly Dictionary<string, TextureCacheEntry> _textureCache = new(StringComparer.Ordinal);
     private readonly List<ProjectedParticle> _drawList = new(512);
     // Reusable scratch buffers for batched GPU quad rendering and low-churn CPU blitting
@@ -167,6 +169,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
     {
         _fallbackGlowBitmap = CreateSoftGlowBitmap(128);
         _fallbackGlowEntry = new TextureCacheEntry(_fallbackGlowBitmap);
+        _fallbackRibbonBitmap = CreateSoftRibbonBitmap(64, 64);
+        _fallbackRibbonEntry = new TextureCacheEntry(_fallbackRibbonBitmap);
     }
 
     public SKBitmap RenderFrame(
@@ -227,6 +231,9 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         {
             DrawEmitterShapes(canvas, simulator, camPos, camRight, camUp, camForward, focal, halfW, halfH);
         }
+
+        // Render active particle trails (ribbons) for all enabled emitters (including RenderMode == None trail-only emitters)
+        DrawParticleTrails(canvas, simulator, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, options, isGpuCanvas);
 
         // Gather all alive particles from enabled emitters and project their centers
         _drawList.Clear();
@@ -1656,6 +1663,387 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         _cachedDocument = null;
     }
 
+    private void DrawParticleTrails(
+        SKCanvas canvas,
+        ParticleSystemSimulator simulator,
+        Vector3 camPos,
+        Vector3 camRight,
+        Vector3 camUp,
+        Vector3 camForward,
+        float focal,
+        float halfW,
+        float halfH,
+        int viewportHeight,
+        ParticleRenderOptions options,
+        bool isGpuCanvas)
+    {
+        var emitters = simulator.Document.Emitters;
+        bool anyTrails = false;
+        for (int e = 0; e < emitters.Count; e++)
+        {
+            if (simulator.IsEmitterEnabled(e) && emitters[e].Trails.Enabled)
+            {
+                anyTrails = true;
+                break;
+            }
+        }
+        if (!anyTrails)
+        {
+            return;
+        }
+
+        TextureCacheEntry? activeTex = null;
+        SKBlendMode activeBlend = SKBlendMode.SrcOver;
+        bool activeRepeat = false;
+        _batchPositions.Clear();
+        _batchTexCoords.Clear();
+        _batchColors.Clear();
+        _batchIndices.Clear();
+
+        void FlushTrailBatch()
+        {
+            if (_batchIndices.Count == 0 || activeTex == null)
+            {
+                return;
+            }
+
+            using var verts = SKVertices.CreateCopy(
+                SKVertexMode.Triangles,
+                _batchPositions.ToArray(),
+                _batchTexCoords.ToArray(),
+                _batchColors.ToArray(),
+                _batchIndices.ToArray());
+            _spritePaint.ColorFilter = null;
+            _spritePaint.Shader = activeRepeat ? activeTex.RepeatShader : activeTex.Shader;
+            _spritePaint.BlendMode = activeBlend;
+            _spritePaint.Color = SKColors.White;
+            canvas.DrawVertices(verts, SKBlendMode.Modulate, _spritePaint);
+            _spritePaint.Shader = null;
+
+            _batchPositions.Clear();
+            _batchTexCoords.Clear();
+            _batchColors.Clear();
+            _batchIndices.Clear();
+        }
+
+        Span<SimulatedTrailVertex> trailVerts = stackalloc SimulatedTrailVertex[64];
+        Span<SKPoint> projectedScreen = stackalloc SKPoint[64];
+        Span<float> projectedZ = stackalloc float[64];
+        Span<float> arcLengths = stackalloc float[64];
+
+        for (int e = 0; e < emitters.Count; e++)
+        {
+            if (!simulator.IsEmitterEnabled(e))
+            {
+                continue;
+            }
+
+            var spec = emitters[e];
+            var trails = spec.Trails;
+            if (!trails.Enabled)
+            {
+                continue;
+            }
+
+            int trailCap = simulator.GetEmitterTrailCapacity(e);
+            if (trailCap <= 0)
+            {
+                continue;
+            }
+
+            var effectiveBlend = options.BlendOverride != ParticleBlendMode.Auto
+                ? options.BlendOverride
+                : (trails.HasTrailMaterial ? trails.TrailBlendMode : spec.DetectedBlendMode);
+
+            var skBlend = effectiveBlend switch
+            {
+                ParticleBlendMode.Additive => SKBlendMode.Plus,
+                ParticleBlendMode.Multiply => SKBlendMode.Modulate,
+                ParticleBlendMode.PremultipliedAlpha => SKBlendMode.SrcOver,
+                _ => SKBlendMode.SrcOver
+            };
+
+            var trailTint = trails.HasTrailMaterial ? trails.TrailMaterialTint : spec.MaterialTint;
+            TextureCacheEntry texEntry;
+            if (trails.HasTrailMaterial && !string.IsNullOrEmpty(trails.TrailTextureKey) && _textureCache.TryGetValue(trails.TrailTextureKey, out var dedicatedTex))
+            {
+                texEntry = dedicatedTex;
+            }
+            else if (!trails.HasTrailMaterial && !string.IsNullOrEmpty(spec.TextureKey) && _textureCache.TryGetValue(spec.TextureKey, out var fallbackPrimaryTex))
+            {
+                texEntry = fallbackPrimaryTex;
+            }
+            else
+            {
+                texEntry = _fallbackRibbonEntry;
+            }
+
+            bool useRepeat = trails.TextureMode == 1 || trails.TextureMode == 3
+                || MathF.Abs(trails.TextureScale.X - 1f) > 1e-3f
+                || (trails.HasTrailMaterial && MathF.Abs(trails.TrailTextureScale.X - 1f) > 1e-3f);
+
+            if (!isGpuCanvas || !ReferenceEquals(activeTex, texEntry) || activeBlend != skBlend || activeRepeat != useRepeat || _batchPositions.Count >= 56000)
+            {
+                FlushTrailBatch();
+                activeTex = texEntry;
+                activeBlend = skBlend;
+                activeRepeat = useRepeat;
+            }
+
+            int texW = texEntry.Bitmap.Width;
+            int texH = texEntry.Bitmap.Height;
+            float uScale = trails.TextureScale.X * (trails.HasTrailMaterial ? trails.TrailTextureScale.X : 1f);
+            if (!float.IsFinite(uScale) || MathF.Abs(uScale) < 1e-3f)
+            {
+                uScale = 1f;
+            }
+
+            for (int t = 0; t < trailCap; t++)
+            {
+                int count = simulator.CopyTrailVertices(e, t, trailVerts, out var meta);
+                if (count < 2)
+                {
+                    continue;
+                }
+
+                // Split into contiguous in-front-of-camera runs so points behind NearClip never create screen spikes
+                int runStart = 0;
+                while (runStart < count)
+                {
+                    int runLen = 0;
+                    int idx = runStart;
+                    while (idx < count)
+                    {
+                        var rel = trailVerts[idx].Position - camPos;
+                        float vz = Vector3.Dot(rel, camForward);
+                        if (vz <= NearClip)
+                        {
+                            break;
+                        }
+                        projectedZ[runLen] = vz;
+                        projectedScreen[runLen] = new SKPoint(
+                            halfW + (Vector3.Dot(rel, camRight) / vz) * focal,
+                            halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
+                        if (runLen == 0)
+                        {
+                            arcLengths[0] = 0f;
+                        }
+                        else
+                        {
+                            arcLengths[runLen] = arcLengths[runLen - 1]
+                                + (trailVerts[idx].Position - trailVerts[idx - 1].Position).Length();
+                        }
+                        runLen++;
+                        idx++;
+                    }
+
+                    if (runLen >= 2)
+                    {
+                        if (_batchPositions.Count + runLen * 2 > 62000)
+                        {
+                            FlushTrailBatch();
+                        }
+
+                        AppendTrailRibbonRun(
+                            trails,
+                            in meta,
+                            trailVerts.Slice(runStart, runLen),
+                            projectedScreen.Slice(0, runLen),
+                            projectedZ.Slice(0, runLen),
+                            arcLengths.Slice(0, runLen),
+                            focal,
+                            viewportHeight,
+                            texW,
+                            texH,
+                            uScale,
+                            trailTint);
+
+                        if (!isGpuCanvas)
+                        {
+                            FlushTrailBatch();
+                        }
+                    }
+
+                    runStart = idx + 1;
+                }
+            }
+        }
+
+        FlushTrailBatch();
+    }
+
+    private void AppendTrailRibbonRun(
+        ParticleTrailModule trails,
+        in SimulatedTrailMetadata meta,
+        ReadOnlySpan<SimulatedTrailVertex> runVerts,
+        ReadOnlySpan<SKPoint> screenPts,
+        ReadOnlySpan<float> viewZs,
+        ReadOnlySpan<float> arcLengths,
+        float focal,
+        int viewportHeight,
+        int texW,
+        int texH,
+        float uScale,
+        Vector4 trailTint)
+    {
+        int runLen = runVerts.Length;
+        int baseVertIndex = _batchPositions.Count;
+        if (baseVertIndex + runLen * 2 > ushort.MaxValue)
+        {
+            return;
+        }
+
+        float totalArc = arcLengths[runLen - 1];
+        bool useArcFraction = totalArc > 1e-4f;
+        Vector4 baseLifeColor = trails.ColorOverLifetime.Evaluate(meta.ParticleLifeT, meta.TrailRand) * trailTint;
+        if (trails.InheritParticleColor)
+        {
+            baseLifeColor *= meta.ParticleColor;
+        }
+
+        float prevDirX = 1f;
+        float prevDirY = 0f;
+
+        for (int k = 0; k < runLen; k++)
+        {
+            // Unity convention: trailT = 0 at head (newest vertex, k = runLen - 1), trailT = 1 at tail (oldest vertex, k = 0)
+            float progressHead = useArcFraction
+                ? arcLengths[k] / totalArc
+                : k / (float)(runLen - 1);
+            float trailT = Math.Clamp(1f - progressHead, 0f, 1f);
+
+            // Compute smooth mitered screen-space tangent & perpendicular normal
+            float dirX = 0f;
+            float dirY = 0f;
+            if (k > 0)
+            {
+                float dx0 = screenPts[k].X - screenPts[k - 1].X;
+                float dy0 = screenPts[k].Y - screenPts[k - 1].Y;
+                float len0 = MathF.Sqrt(dx0 * dx0 + dy0 * dy0);
+                if (len0 > 1e-4f)
+                {
+                    dirX += dx0 / len0;
+                    dirY += dy0 / len0;
+                }
+            }
+            if (k + 1 < runLen)
+            {
+                float dx1 = screenPts[k + 1].X - screenPts[k].X;
+                float dy1 = screenPts[k + 1].Y - screenPts[k].Y;
+                float len1 = MathF.Sqrt(dx1 * dx1 + dy1 * dy1);
+                if (len1 > 1e-4f)
+                {
+                    dirX += dx1 / len1;
+                    dirY += dy1 / len1;
+                }
+            }
+
+            float dirLen = MathF.Sqrt(dirX * dirX + dirY * dirY);
+            if (dirLen > 1e-4f)
+            {
+                dirX /= dirLen;
+                dirY /= dirLen;
+                prevDirX = dirX;
+                prevDirY = dirY;
+            }
+            else
+            {
+                dirX = prevDirX;
+                dirY = prevDirY;
+            }
+
+            float perpX = -dirY;
+            float perpY = dirX;
+
+            float widthCurve = MathF.Max(0f, trails.WidthOverTrail.Evaluate(trailT, meta.TrailRand));
+            float worldWidth = trails.SizeAffectsWidth
+                ? MathF.Max(0.01f, meta.ParticleSize) * widthCurve
+                : widthCurve;
+            float halfWidthPx = widthCurve <= 1e-4f
+                ? 0f
+                : Math.Clamp((worldWidth * 0.5f) * (focal / viewZs[k]), 0.75f, viewportHeight * 0.35f);
+
+            Vector4 vertColor = baseLifeColor * trails.ColorOverTrail.Evaluate(trailT, meta.TrailRand);
+            // Smooth fade on the oldest 10% of vertex lifetime so expiring tail segments never pop harshly
+            if (runVerts[k].Lifetime > 1e-4f)
+            {
+                float vLifeT = runVerts[k].Age / runVerts[k].Lifetime;
+                if (vLifeT > 0.90f)
+                {
+                    vertColor.W *= Math.Clamp((1f - vLifeT) * 10f, 0f, 1f);
+                }
+            }
+
+            var skColor = ToSkColor(new Vector4(
+                Math.Clamp(vertColor.X, 0f, 1f),
+                Math.Clamp(vertColor.Y, 0f, 1f),
+                Math.Clamp(vertColor.Z, 0f, 1f),
+                Math.Clamp(vertColor.W, 0f, 1f)));
+
+            float uCoord;
+            if (trails.TextureMode == 1 || trails.TextureMode == 3)
+            {
+                float tileWidth = MathF.Max(0.05f, worldWidth);
+                uCoord = (arcLengths[k] / tileWidth) * uScale * texW;
+            }
+            else
+            {
+                uCoord = trailT * uScale * texW;
+            }
+
+            float sx = screenPts[k].X;
+            float sy = screenPts[k].Y;
+            _batchPositions.Add(new SKPoint(sx + perpX * halfWidthPx, sy + perpY * halfWidthPx));
+            _batchPositions.Add(new SKPoint(sx - perpX * halfWidthPx, sy - perpY * halfWidthPx));
+            _batchTexCoords.Add(new SKPoint(uCoord, 0f));
+            _batchTexCoords.Add(new SKPoint(uCoord, texH));
+            _batchColors.Add(skColor);
+            _batchColors.Add(skColor);
+        }
+
+        for (int k = 0; k < runLen - 1; k++)
+        {
+            ushort v0L = (ushort)(baseVertIndex + k * 2);
+            ushort v0R = (ushort)(v0L + 1);
+            ushort v1L = (ushort)(v0L + 2);
+            ushort v1R = (ushort)(v0L + 3);
+
+            _batchIndices.Add(v0L);
+            _batchIndices.Add(v0R);
+            _batchIndices.Add(v1R);
+            _batchIndices.Add(v0L);
+            _batchIndices.Add(v1R);
+            _batchIndices.Add(v1L);
+        }
+    }
+
+    private static SKBitmap CreateSoftRibbonBitmap(int width, int height)
+    {
+        var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        var bmp = new SKBitmap(info);
+        var span = bmp.GetPixelSpan();
+        int rowBytes = bmp.RowBytes;
+
+        // Horizontal solid white core with smooth vertical soft edges across ribbon width (V = 0..1)
+        for (int y = 0; y < height; y++)
+        {
+            float v = (y + 0.5f) / height;
+            float edgeDist = MathF.Abs(v - 0.5f) * 2f; // 0 at center, 1 at top/bottom edge
+            float falloff = Math.Clamp(1f - edgeDist * edgeDist, 0f, 1f);
+            byte a = (byte)Math.Clamp((int)MathF.Round(falloff * 255f), 0, 255);
+            int row = y * rowBytes;
+            for (int x = 0; x < width; x++)
+            {
+                int i = row + x * 4;
+                span[i] = a;
+                span[i + 1] = a;
+                span[i + 2] = a;
+                span[i + 3] = a;
+            }
+        }
+        return bmp;
+    }
+
     private static SKBitmap CreateSoftGlowBitmap(int size)
     {
         var info = new SKImageInfo(size, size, SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -1697,6 +2085,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         _spritePaint.Dispose();
         _backdropPaint.Dispose();
         ClearTextureCache();
+        _fallbackRibbonEntry.Dispose();
+        _fallbackRibbonBitmap.Dispose();
         _fallbackGlowEntry.Dispose();
         _fallbackGlowBitmap.Dispose();
     }

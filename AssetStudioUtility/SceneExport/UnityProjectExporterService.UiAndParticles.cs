@@ -197,12 +197,22 @@ public sealed partial class UnityProjectExporterService
         return null;
     }
 
-    private static OrderedDictionary? ReadNativeObjectFields(AssetStudio.Object obj, ExportState state)
+    private static OrderedDictionary? ReadNativeObjectFields(
+        AssetStudio.Object obj,
+        ExportState state,
+        bool recordDiagnostics = false,
+        string? ownerGameObjectName = null)
     {
         if (obj == null)
         {
             return null;
         }
+
+        string assetType = obj.type.ToString();
+        string assetName = !string.IsNullOrWhiteSpace(ownerGameObjectName)
+            ? ownerGameObjectName
+            : $"{assetType}_{obj.m_PathID}";
+        string sourceFile = obj.assetsFile?.fileName ?? string.Empty;
 
         if (state.Options.NativeObjectFieldProvider != null)
         {
@@ -214,8 +224,19 @@ public sealed partial class UnityProjectExporterService
                     return custom;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (recordDiagnostics)
+                {
+                    state.RecordAssetFailure(
+                        assetType,
+                        assetName,
+                        sourceFile,
+                        obj.m_PathID,
+                        "NativeObjectFieldProviderError",
+                        "nativeFields",
+                        $"Custom native field provider failed for {assetType} '{assetName}': {ex.Message}");
+                }
             }
         }
 
@@ -225,8 +246,19 @@ public sealed partial class UnityProjectExporterService
             {
                 return obj.ToType(obj.serializedType.m_Type);
             }
-            catch
+            catch (Exception ex)
             {
+                if (recordDiagnostics)
+                {
+                    state.RecordAssetFailure(
+                        assetType,
+                        assetName,
+                        sourceFile,
+                        obj.m_PathID,
+                        "NativeObjectTypeTreeParseError",
+                        "nativeFields",
+                        $"Failed to parse {assetType} TypeTree for '{assetName}': {ex.Message}");
+                }
             }
         }
 
@@ -270,6 +302,14 @@ public sealed partial class UnityProjectExporterService
     {
         if (font.m_FontData == null || font.m_FontData.Length < 4)
         {
+            state.RecordAssetSkipped(
+                "Font",
+                string.IsNullOrWhiteSpace(font.m_Name) ? $"Font_{font.m_PathID}" : font.m_Name,
+                font.assetsFile?.fileName,
+                font.m_PathID,
+                "FontDataUnavailable",
+                "m_FontData",
+                $"Font '{font.m_Name ?? $"Font_{font.m_PathID}"}' has no embedded font payload (m_FontData is empty) and cannot be written as .ttf/.otf.");
             return null;
         }
 
@@ -332,7 +372,8 @@ public sealed partial class UnityProjectExporterService
         ExportState state,
         int depth)
     {
-        if (depth > 16 || ownerFile == null)
+        int maxDepth = state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64;
+        if (depth > maxDepth || ownerFile == null)
         {
             return;
         }
@@ -351,7 +392,7 @@ public sealed partial class UnityProjectExporterService
         foreach (DictionaryEntry entry in dict)
         {
             var key = entry.Key?.ToString();
-            if (string.IsNullOrEmpty(key) || MonoBehaviourHeaderFields.Contains(key))
+            if (!string.IsNullOrEmpty(key) && MonoBehaviourHeaderFields.Contains(key))
             {
                 continue;
             }
@@ -366,7 +407,8 @@ public sealed partial class UnityProjectExporterService
         ExportState state,
         int depth)
     {
-        if (value == null || depth > 16)
+        int maxDepth = state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64;
+        if (value == null || depth > maxDepth)
         {
             return;
         }
@@ -377,14 +419,16 @@ public sealed partial class UnityProjectExporterService
         }
         else if (value is IEnumerable enumerable && value is not string && value is not byte[])
         {
+            int maxElements = Math.Max(0, state.Options.MaxYamlCollectionElements);
             int count = 0;
             foreach (var elem in enumerable)
             {
-                if (++count > 256)
+                if (maxElements > 0 && count >= maxElements)
                 {
                     break;
                 }
                 ScanValueForReferencedAssets(elem, ownerFile, state, depth + 1);
+                count++;
             }
         }
     }
@@ -435,6 +479,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.Canvas,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerGameObjectName = go.m_Name ?? string.Empty,
                     SourceObject = compObj
                 });
                 return true;
@@ -451,6 +496,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.CanvasGroup,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerGameObjectName = go.m_Name ?? string.Empty,
                     SourceObject = compObj
                 });
                 return true;
@@ -467,6 +513,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.CanvasRenderer,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerGameObjectName = go.m_Name ?? string.Empty,
                     SourceObject = compObj
                 });
                 return true;
@@ -479,14 +526,12 @@ public sealed partial class UnityProjectExporterService
                 state.ParticleSystemCount++;
                 state.RequiresParticleSystemModule = true;
 
-                // Index any ShapeModule mesh/texture referenced by ParticleSystem TypeTree.
+                // Index any Mesh, Texture2D, Sprite, Material, or Font referenced across ALL ParticleSystem modules
+                // (ShapeModule, UVModule.m_Sprites, TrailModule, NoiseModule, CollisionModule, etc.).
                 var psFields = ReadNativeObjectFields(compObj, state);
                 if (psFields != null && compObj.assetsFile != null)
                 {
-                    if (psFields["ShapeModule"] is IDictionary shapeDict)
-                    {
-                        ScanDictionaryForReferencedAssets(shapeDict, compObj.assetsFile, state, depth: 0);
-                    }
+                    ScanDictionaryForReferencedAssets(psFields, compObj.assetsFile, state, depth: 0);
                 }
 
                 node.Components.Add(new ExportedComponentRecord
@@ -494,6 +539,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.ParticleSystem,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerGameObjectName = go.m_Name ?? string.Empty,
                     SourceObject = compObj
                 });
                 return true;
@@ -506,15 +552,17 @@ public sealed partial class UnityProjectExporterService
                 state.ParticleSystemRendererCount++;
                 state.RequiresParticleSystemModule = true;
 
-                var (mats, mesh) = ResolveParticleSystemRendererAssets(compObj, go.m_Name ?? string.Empty, state);
+                var (mats, mesh, extraMeshes) = ResolveParticleSystemRendererAssets(compObj, go.m_Name ?? string.Empty, state);
 
                 node.Components.Add(new ExportedComponentRecord
                 {
                     Kind = ExportedComponentKind.ParticleSystemRenderer,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerGameObjectName = go.m_Name ?? string.Empty,
                     SourceObject = compObj,
                     ResolvedMesh = mesh,
+                    ExtraResolvedMeshes = extraMeshes,
                     ResolvedMaterials = mats
                 });
                 return true;
@@ -525,13 +573,34 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
-    private static (List<ExportedMaterialAsset?> Materials, ExportedMeshAsset? Mesh) ResolveParticleSystemRendererAssets(
+    private static (List<ExportedMaterialAsset?> Materials, ExportedMeshAsset? Mesh, ExportedMeshAsset?[]? ExtraMeshes) ResolveParticleSystemRendererAssets(
         AssetStudio.Object rendererObj,
         string ownerName,
         ExportState state)
     {
         var materials = new List<ExportedMaterialAsset?>();
         ExportedMeshAsset? exportedMesh = null;
+        ExportedMeshAsset?[]? extraMeshes = null;
+
+        ExportedMeshAsset? ResolveParticleMeshSlot(OrderedDictionary fieldsDict, string fieldName)
+        {
+            if (!state.Options.ExportMeshes || rendererObj.assetsFile == null)
+            {
+                return null;
+            }
+
+            if (fieldsDict[fieldName] is IDictionary meshDict && TryReadPPtrPair(meshDict, out int mfId, out long mpId) && mpId != 0)
+            {
+                if (ResolveExternalOrLocalObject(rendererObj.assetsFile, mfId, mpId, state) is Mesh resolvedMesh)
+                {
+                    return RegisterMeshAsset(resolvedMesh, state);
+                }
+
+                state.RecordMissingAsset("Mesh", mpId, ResolvePPtrFileName(rendererObj.assetsFile, mfId), ownerName);
+            }
+
+            return null;
+        }
 
         var fields = ReadNativeObjectFields(rendererObj, state);
         if (fields != null && rendererObj.assetsFile != null)
@@ -558,15 +627,16 @@ public sealed partial class UnityProjectExporterService
                 }
             }
 
-            if (state.Options.ExportMeshes && fields["m_Mesh"] is IDictionary meshDict && TryReadPPtrPair(meshDict, out int mfId, out long mpId) && mpId != 0)
+            exportedMesh = ResolveParticleMeshSlot(fields, "m_Mesh");
+            var m1 = ResolveParticleMeshSlot(fields, "m_Mesh1");
+            var m2 = ResolveParticleMeshSlot(fields, "m_Mesh2");
+            var m3 = ResolveParticleMeshSlot(fields, "m_Mesh3");
+            if (m1 != null || m2 != null || m3 != null)
             {
-                if (ResolveExternalOrLocalObject(rendererObj.assetsFile, mfId, mpId, state) is Mesh resolvedMesh)
-                {
-                    exportedMesh = RegisterMeshAsset(resolvedMesh, state);
-                }
+                extraMeshes = new[] { m1, m2, m3 };
             }
 
-            return (materials, exportedMesh);
+            return (materials, exportedMesh, extraMeshes);
         }
 
         // Stripped TypeTree fallback: parse base Renderer binary layout to recover m_Materials cleanly.
@@ -600,7 +670,7 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
-        return (materials, exportedMesh);
+        return (materials, exportedMesh, extraMeshes);
     }
 
     private static bool TryReadBinaryParticleRenderer(AssetStudio.Object rendererObj, out BinaryParticleSystemRendererReader? parsed)
@@ -720,6 +790,14 @@ public sealed partial class UnityProjectExporterService
                 using var bmp = DecodeSpriteBitmapForUnityExport(asset.Sprite, state);
                 if (bmp == null)
                 {
+                    state.RecordAssetFailure(
+                        "Sprite",
+                        asset.Sprite.m_Name ?? asset.SafeName,
+                        asset.Sprite.assetsFile?.fileName,
+                        asset.Sprite.m_PathID,
+                        "SpriteDecodeFailed",
+                        asset.SafeName + ".png",
+                        $"Sprite '{asset.SafeName}' could not be decoded to an image.");
                     continue;
                 }
 
@@ -731,9 +809,21 @@ public sealed partial class UnityProjectExporterService
                 WriteSpriteMetaFile(metaPath, asset);
                 asset.Exported = true;
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 Logger.Warning($"UnityProjectExporter: failed to export sprite '{asset.SafeName}': {ex.Message}");
+                state.RecordAssetFailure(
+                    "Sprite",
+                    asset.Sprite.m_Name ?? asset.SafeName,
+                    asset.Sprite.assetsFile?.fileName,
+                    asset.Sprite.m_PathID,
+                    "SpriteExportError",
+                    asset.SafeName + ".png",
+                    $"Failed to export sprite '{asset.SafeName}': {ex.Message}");
             }
             finally
             {
@@ -885,6 +975,14 @@ public sealed partial class UnityProjectExporterService
             var asset = state.FontsToExport[i];
             if (asset.Font.m_FontData == null || asset.Font.m_FontData.Length == 0)
             {
+                state.RecordAssetSkipped(
+                    "Font",
+                    asset.Font.m_Name ?? asset.SafeName,
+                    asset.Font.assetsFile?.fileName,
+                    asset.Font.m_PathID,
+                    "FontDataEmpty",
+                    asset.SafeName + asset.Extension,
+                    $"Font '{asset.SafeName}' had no font binary data and was skipped.");
                 continue;
             }
 
@@ -896,9 +994,21 @@ public sealed partial class UnityProjectExporterService
                 WriteFontMetaFile(metaPath, asset);
                 asset.Exported = true;
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 Logger.Warning($"UnityProjectExporter: failed to export font '{asset.SafeName}': {ex.Message}");
+                state.RecordAssetFailure(
+                    "Font",
+                    asset.Font.m_Name ?? asset.SafeName,
+                    asset.Font.assetsFile?.fileName,
+                    asset.Font.m_PathID,
+                    "FontExportError",
+                    asset.SafeName + asset.Extension,
+                    $"Failed to export font '{asset.SafeName}': {ex.Message}");
             }
         }
     }
@@ -938,10 +1048,75 @@ public sealed partial class UnityProjectExporterService
     // Native Unity YAML 1.1 Writers: Canvas, CanvasGroup, CanvasRenderer, ParticleSystem(Renderer)
     // =========================================================================
 
+    private static readonly HashSet<string> CanvasKnownFields = new(StringComparer.Ordinal)
+    {
+        "m_Enabled", "m_RenderMode", "m_Camera", "m_PlaneDistance", "m_PixelPerfect",
+        "m_ReceivesEvents", "m_OverrideSorting", "m_OverridePixelPerfect",
+        "m_SortingBucketNormalizedSize", "m_AdditionalShaderChannelsFlag",
+        "m_SortingLayerID", "m_SortingOrder", "m_TargetDisplay"
+    };
+
+    private static readonly HashSet<string> CanvasGroupKnownFields = new(StringComparer.Ordinal)
+    {
+        "m_Enabled", "m_Alpha", "m_Interactable", "m_BlocksRaycasts", "m_IgnoreParentGroups"
+    };
+
+    private static readonly HashSet<string> CanvasRendererKnownFields = new(StringComparer.Ordinal)
+    {
+        "m_CullTransparentMesh"
+    };
+
+    private static readonly HashSet<string> ParticleSystemRendererKnownFields = new(StringComparer.Ordinal)
+    {
+        "m_Enabled", "m_CastShadows", "m_ReceiveShadows", "m_DynamicOccludee",
+        "m_StaticShadowCaster", "m_MotionVectors", "m_LightProbeUsage", "m_ReflectionProbeUsage",
+        "m_RayTracingMode", "m_RayTraceProcedural", "m_RenderingLayerMask", "m_RendererPriority",
+        "m_Materials", "m_StaticBatchInfo", "m_StaticBatchRoot", "m_ProbeAnchor",
+        "m_LightProbeVolumeOverride", "m_ScaleInLightmap", "m_ReceiveGI", "m_PreserveUVs",
+        "m_IgnoreNormalsForChartDetection", "m_ImportantGI", "m_StitchLightmapSeams",
+        "m_SelectedEditorRenderState", "m_MinimumChartSize", "m_AutoUVMaxDistance",
+        "m_AutoUVMaxAngle", "m_LightmapParameters", "m_SortingLayerID", "m_SortingLayer",
+        "m_SortingOrder", "m_RenderMode", "m_SortMode", "m_MinParticleSize", "m_MaxParticleSize",
+        "m_CameraVelocityScale", "m_VelocityScale", "m_LengthScale", "m_SortingFudge",
+        "m_NormalDirection", "m_ShadowBias", "m_RenderAlignment", "m_Pivot", "m_Flip",
+        "m_UseCustomVertexStreams", "m_EnableGPUInstancing", "m_ApplyActiveColorSpace",
+        "m_AllowRoll", "m_FreeformStretching", "m_RotateWithStretchDirection",
+        "m_Mesh", "m_Mesh1", "m_Mesh2", "m_Mesh3", "m_MaskInteraction"
+    };
+
+    private static void WriteExtraNativeFields(
+        StreamWriter sw,
+        OrderedDictionary fields,
+        HashSet<string> handledFields,
+        in YamlSerializationContext ctx)
+    {
+        foreach (DictionaryEntry entry in fields)
+        {
+            var key = entry.Key?.ToString();
+            if (string.IsNullOrWhiteSpace(key)
+                || NativeComponentHeaderFields.Contains(key)
+                || handledFields.Contains(key))
+            {
+                continue;
+            }
+
+            int savedLen = ctx.PushRootSegment(key);
+            try
+            {
+                WriteYamlProperty(sw, key, entry.Value, indentSpaces: 2, depth: 0, ctx);
+            }
+            finally
+            {
+                ctx.PopSegment(savedLen);
+            }
+        }
+    }
+
     private static void WriteCanvasYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {
         var obj = comp.SourceObject!;
-        var fields = ReadNativeObjectFields(obj, state);
+        var assetName = string.IsNullOrWhiteSpace(comp.OwnerGameObjectName) ? $"Canvas_{obj.m_PathID}" : comp.OwnerGameObjectName;
+        var fields = ReadNativeObjectFields(obj, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
 
         bool enabled = true;
         int renderMode = 0;
@@ -955,6 +1130,9 @@ public sealed partial class UnityProjectExporterService
         int sortingLayerId = 0;
         int sortingOrder = 0;
         int targetDisplay = 0;
+        int cameraFileId = 0;
+        long cameraPathId = 0;
+        bool hasCameraPtr = false;
 
         if (fields != null)
         {
@@ -970,12 +1148,55 @@ public sealed partial class UnityProjectExporterService
             sortingLayerId = ReadIntField(fields, "m_SortingLayerID", 0);
             sortingOrder = ReadIntField(fields, "m_SortingOrder", 0);
             targetDisplay = ReadIntField(fields, "m_TargetDisplay", 0);
+            if (fields["m_Camera"] is IDictionary camDict && TryReadPPtrPair(camDict, out cameraFileId, out cameraPathId))
+            {
+                hasCameraPtr = true;
+            }
         }
         else
         {
-            TryReadBinaryCanvasFields(obj, ref enabled, ref renderMode, ref planeDistance, ref pixelPerfect,
-                ref receivesEvents, ref overrideSorting, ref overridePixelPerfect, ref sortingOrder, ref targetDisplay);
+            bool recoveredBinary = TryReadBinaryCanvasFields(
+                obj,
+                ref enabled,
+                ref renderMode,
+                ref cameraFileId,
+                ref cameraPathId,
+                ref hasCameraPtr,
+                ref planeDistance,
+                ref pixelPerfect,
+                ref receivesEvents,
+                ref overrideSorting,
+                ref overridePixelPerfect,
+                ref sortingBucketNormalizedSize,
+                ref additionalShaderChannelsFlag,
+                ref sortingLayerId,
+                ref sortingOrder,
+                ref targetDisplay);
+
+            state.RecordAssetPartial(
+                "Canvas",
+                assetName,
+                obj.assetsFile?.fileName,
+                obj.m_PathID,
+                recoveredBinary ? "CanvasStrippedTypeTreeBinaryFallback" : "CanvasFieldsUnavailableFallbackDefaults",
+                "Canvas",
+                recoveredBinary
+                    ? $"Canvas '{assetName}' TypeTree was stripped; recovered core fields via binary layout fallback."
+                    : $"Canvas '{assetName}' fields were unavailable (stripped TypeTree and unreadable binary payload); emitted Unity defaults.");
         }
+
+        state.YamlFieldPathScratch.Clear();
+        var ctx = new YamlSerializationContext(
+            assetName,
+            "Canvas",
+            obj.assetsFile?.fileName ?? string.Empty,
+            obj.m_PathID,
+            obj.assetsFile,
+            state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64,
+            Math.Max(0, state.Options.MaxYamlCollectionElements),
+            Math.Max(0, state.Options.MaxYamlByteArrayLength),
+            injectParticleStructVersions: false,
+            state);
 
         sw.Write("--- !u!223 &");
         WriteInvariant(sw, comp.FileId);
@@ -995,9 +1216,17 @@ public sealed partial class UnityProjectExporterService
         WriteInvariant(sw, Math.Clamp(renderMode, 0, 2));
         sw.WriteLine();
         sw.Write("  m_Camera: ");
-        if (fields?["m_Camera"] is IDictionary camDict && TryReadPPtrPair(camDict, out int camFileId, out long camPathId))
+        if (hasCameraPtr)
         {
-            WriteRewrittenPPtr(sw, obj.assetsFile, camFileId, camPathId, state);
+            int savedLen = ctx.PushRootSegment("m_Camera");
+            try
+            {
+                WriteRewrittenPPtr(sw, obj.assetsFile, cameraFileId, cameraPathId, state, ctx);
+            }
+            finally
+            {
+                ctx.PopSegment(savedLen);
+            }
             sw.WriteLine();
         }
         else
@@ -1030,12 +1259,18 @@ public sealed partial class UnityProjectExporterService
         sw.Write("  m_TargetDisplay: ");
         WriteInvariant(sw, Math.Clamp(targetDisplay, 0, 7));
         sw.WriteLine();
+
+        if (fields != null)
+        {
+            WriteExtraNativeFields(sw, fields, CanvasKnownFields, ctx);
+        }
     }
 
     private static void WriteCanvasGroupYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {
         var obj = comp.SourceObject!;
-        var fields = ReadNativeObjectFields(obj, state);
+        var assetName = string.IsNullOrWhiteSpace(comp.OwnerGameObjectName) ? $"CanvasGroup_{obj.m_PathID}" : comp.OwnerGameObjectName;
+        var fields = ReadNativeObjectFields(obj, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
 
         bool enabled = true;
         float alpha = 1f;
@@ -1053,7 +1288,17 @@ public sealed partial class UnityProjectExporterService
         }
         else
         {
-            TryReadBinaryCanvasGroupFields(obj, ref enabled, ref alpha, ref interactable, ref blocksRaycasts, ref ignoreParentGroups);
+            bool recoveredBinary = TryReadBinaryCanvasGroupFields(obj, ref enabled, ref alpha, ref interactable, ref blocksRaycasts, ref ignoreParentGroups);
+            state.RecordAssetPartial(
+                "CanvasGroup",
+                assetName,
+                obj.assetsFile?.fileName,
+                obj.m_PathID,
+                recoveredBinary ? "CanvasGroupStrippedTypeTreeBinaryFallback" : "CanvasGroupFieldsUnavailableFallbackDefaults",
+                "CanvasGroup",
+                recoveredBinary
+                    ? $"CanvasGroup '{assetName}' TypeTree was stripped; recovered fields via binary layout fallback."
+                    : $"CanvasGroup '{assetName}' fields were unavailable; emitted Unity defaults.");
         }
 
         sw.Write("--- !u!225 &");
@@ -1078,13 +1323,50 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine(blocksRaycasts ? "1" : "0");
         sw.Write("  m_IgnoreParentGroups: ");
         sw.WriteLine(ignoreParentGroups ? "1" : "0");
+
+        if (fields != null)
+        {
+            state.YamlFieldPathScratch.Clear();
+            var ctx = new YamlSerializationContext(
+                assetName,
+                "CanvasGroup",
+                obj.assetsFile?.fileName ?? string.Empty,
+                obj.m_PathID,
+                obj.assetsFile,
+                state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64,
+                Math.Max(0, state.Options.MaxYamlCollectionElements),
+                Math.Max(0, state.Options.MaxYamlByteArrayLength),
+                injectParticleStructVersions: false,
+                state);
+            WriteExtraNativeFields(sw, fields, CanvasGroupKnownFields, ctx);
+        }
     }
 
     private static void WriteCanvasRendererYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {
         var obj = comp.SourceObject!;
-        var fields = ReadNativeObjectFields(obj, state);
-        bool cullTransparentMesh = fields == null || ReadBoolField(fields, "m_CullTransparentMesh", true);
+        var assetName = string.IsNullOrWhiteSpace(comp.OwnerGameObjectName) ? $"CanvasRenderer_{obj.m_PathID}" : comp.OwnerGameObjectName;
+        var fields = ReadNativeObjectFields(obj, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
+        bool cullTransparentMesh = true;
+
+        if (fields != null)
+        {
+            cullTransparentMesh = ReadBoolField(fields, "m_CullTransparentMesh", true);
+        }
+        else
+        {
+            bool recoveredBinary = TryReadBinaryCanvasRendererFields(obj, ref cullTransparentMesh);
+            state.RecordAssetPartial(
+                "CanvasRenderer",
+                assetName,
+                obj.assetsFile?.fileName,
+                obj.m_PathID,
+                recoveredBinary ? "CanvasRendererStrippedTypeTreeBinaryFallback" : "CanvasRendererFieldsUnavailableFallbackDefaults",
+                "m_CullTransparentMesh",
+                recoveredBinary
+                    ? $"CanvasRenderer '{assetName}' TypeTree was stripped; recovered m_CullTransparentMesh via binary layout fallback."
+                    : $"CanvasRenderer '{assetName}' fields were unavailable; emitted default m_CullTransparentMesh=1.");
+        }
 
         sw.Write("--- !u!222 &");
         WriteInvariant(sw, comp.FileId);
@@ -1099,12 +1381,30 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("}");
         sw.Write("  m_CullTransparentMesh: ");
         sw.WriteLine(cullTransparentMesh ? "1" : "0");
+
+        if (fields != null)
+        {
+            state.YamlFieldPathScratch.Clear();
+            var ctx = new YamlSerializationContext(
+                assetName,
+                "CanvasRenderer",
+                obj.assetsFile?.fileName ?? string.Empty,
+                obj.m_PathID,
+                obj.assetsFile,
+                state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64,
+                Math.Max(0, state.Options.MaxYamlCollectionElements),
+                Math.Max(0, state.Options.MaxYamlByteArrayLength),
+                injectParticleStructVersions: false,
+                state);
+            WriteExtraNativeFields(sw, fields, CanvasRendererKnownFields, ctx);
+        }
     }
 
     private static void WriteParticleSystemYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {
         var obj = comp.SourceObject!;
-        var fields = ReadNativeObjectFields(obj, state);
+        var assetName = string.IsNullOrWhiteSpace(comp.OwnerGameObjectName) ? $"ParticleSystem_{obj.m_PathID}" : comp.OwnerGameObjectName;
+        var fields = ReadNativeObjectFields(obj, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
 
         sw.Write("--- !u!198 &");
         WriteInvariant(sw, comp.FileId);
@@ -1123,13 +1423,15 @@ public sealed partial class UnityProjectExporterService
         {
             state.YamlFieldPathScratch.Clear();
             var ctx = new YamlSerializationContext(
-                $"ParticleSystem_{obj.m_PathID}",
+                assetName,
+                "ParticleSystem",
                 obj.assetsFile?.fileName ?? string.Empty,
                 obj.m_PathID,
                 obj.assetsFile,
                 state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64,
                 Math.Max(0, state.Options.MaxYamlCollectionElements),
                 Math.Max(0, state.Options.MaxYamlByteArrayLength),
+                injectParticleStructVersions: true,
                 state);
 
             foreach (DictionaryEntry entry in fields)
@@ -1143,7 +1445,7 @@ public sealed partial class UnityProjectExporterService
                 int savedLen = ctx.PushRootSegment(key);
                 try
                 {
-                    WriteParticleSystemYamlProperty(sw, key, entry.Value, indentSpaces: 2, depth: 0, ctx);
+                    WriteYamlProperty(sw, key, entry.Value, indentSpaces: 2, depth: 0, ctx);
                 }
                 finally
                 {
@@ -1153,71 +1455,27 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        // Stripped TypeTree fallback: emit a valid Unity 2022.3 ParticleSystem YAML skeleton with recovered lengthInSec.
-        float lengthInSec = TryReadBinaryParticleLength(obj, 5f);
-        WriteDefaultParticleSystemBody(sw, lengthInSec);
-    }
-
-    /// <summary>
-    /// Writes a ParticleSystem TypeTree property, injecting Unity's expected `serializedVersion: 2`
-    /// on known upgraded ParticleSystem structs (MinMaxCurve, MinMaxGradient, ShapeModule, EmissionModule, InitialModule)
-    /// when not already present in the raw binary TypeTree dictionary.
-    /// </summary>
-    private static void WriteParticleSystemYamlProperty(
-        StreamWriter sw,
-        string key,
-        object? value,
-        int indentSpaces,
-        int depth,
-        in YamlSerializationContext ctx)
-    {
-        if (value is IDictionary dict && dict.Count > 0 && !IsInlineCompactStruct(dict))
+        // Stripped TypeTree fallback: emit a valid Unity 2022.3 ParticleSystem YAML skeleton with recovered lengthInSec
+        // and explicitly record a structured Partial diagnostic so stripped modules are never silently lost.
+        bool recoveredLength = TryReadBinaryParticleLength(obj, out float lengthInSec);
+        if (!recoveredLength)
         {
-            int? forcedVersion = GetUnityParticleStructSerializedVersion(key, dict);
-            if (forcedVersion.HasValue && !dict.Contains("serializedVersion"))
-            {
-                WriteIndent(sw, indentSpaces);
-                WriteYamlKey(sw, key);
-                sw.WriteLine(':');
-                WriteIndent(sw, indentSpaces + 2);
-                sw.Write("serializedVersion: ");
-                WriteInvariant(sw, forcedVersion.Value);
-                sw.WriteLine();
-
-                foreach (DictionaryEntry child in dict)
-                {
-                    var childKey = child.Key?.ToString();
-                    if (string.IsNullOrWhiteSpace(childKey))
-                    {
-                        continue;
-                    }
-
-                    int savedLen = ctx.PushChildSegment(childKey);
-                    try
-                    {
-                        WriteParticleSystemYamlProperty(sw, childKey, child.Value, indentSpaces + 2, depth + 1, ctx);
-                    }
-                    finally
-                    {
-                        ctx.PopSegment(savedLen);
-                    }
-                }
-                return;
-            }
+            lengthInSec = 5f;
         }
 
-        WriteYamlProperty(sw, key, value, indentSpaces, depth, ctx);
-    }
+        state.RecordAssetPartial(
+            "ParticleSystem",
+            assetName,
+            obj.assetsFile?.fileName,
+            obj.m_PathID,
+            "ParticleSystemStrippedTypeTreeFallback",
+            "modules",
+            recoveredLength
+                ? $"ParticleSystem '{assetName}' TypeTree was stripped or unavailable; emitted default ParticleSystem skeleton with binary-recovered lengthInSec={lengthInSec.ToString(CultureInfo.InvariantCulture)} (module curves/settings could not be serialized)."
+                : $"ParticleSystem '{assetName}' TypeTree and binary header were unavailable; emitted default Unity ParticleSystem skeleton.");
 
-    private static bool IsInlineCompactStruct(IDictionary dict)
-    {
-        if (dict.Count == 2 && dict.Contains("m_FileID") && dict.Contains("m_PathID")) return true;
-        if (dict.Count == 2 && dict.Contains("x") && dict.Contains("y")) return true;
-        if (dict.Count == 3 && dict.Contains("x") && dict.Contains("y") && dict.Contains("z")) return true;
-        if (dict.Count == 4 && dict.Contains("x") && dict.Contains("y") && dict.Contains("z") && dict.Contains("w")) return true;
-        if (dict.Count == 4 && dict.Contains("r") && dict.Contains("g") && dict.Contains("b") && dict.Contains("a")) return true;
-        if (dict.Count == 4 && dict.Contains("x") && dict.Contains("y") && dict.Contains("width") && dict.Contains("height")) return true;
-        return false;
+        sw.WriteLine("  # [AssetStudio] Stripped TypeTree fallback: emitted default ParticleSystem module skeleton");
+        WriteDefaultParticleSystemBody(sw, lengthInSec);
     }
 
     private static int? GetUnityParticleStructSerializedVersion(string key, IDictionary dict)
@@ -1233,10 +1491,17 @@ public sealed partial class UnityProjectExporterService
             "ShapeModule" => 6,
             "EmissionModule" => 4,
             "SizeModule" => 2,
+            "SizeBySpeedModule" => 2,
             "RotationModule" => 2,
+            "RotationBySpeedModule" => 2,
+            "ColorModule" => 2,
+            "ColorBySpeedModule" => 2,
             "VelocityModule" => 2,
+            "InheritVelocityModule" => 2,
+            "LifetimeByEmitterSpeedModule" => 2,
             "ForceModule" => 2,
             "ClampVelocityModule" => 2,
+            "NoiseModule" => 2,
             "ExternalForcesModule" => 2,
             "CollisionModule" => 4,
             "TriggerModule" => 2,
@@ -1244,6 +1509,7 @@ public sealed partial class UnityProjectExporterService
             "UVModule" => 2,
             "LightsModule" => 2,
             "TrailModule" => 2,
+            "CustomDataModule" => 2,
             _ => null
         };
     }
@@ -1336,7 +1602,7 @@ public sealed partial class UnityProjectExporterService
         for (int i = 0; i < materials.Count; i++)
         {
             var mat = materials[i];
-            if (mat != null)
+            if (mat != null && mat.Exported)
             {
                 sw.Write("  - {fileID: 2100000, guid: ");
                 sw.Write(mat.Guid);
@@ -1349,55 +1615,153 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
+    private static void WriteParticleMeshRefYaml(StreamWriter sw, string fieldName, ExportedMeshAsset? mesh)
+    {
+        sw.Write("  ");
+        sw.Write(fieldName);
+        sw.Write(": ");
+        if (mesh != null && mesh.Exported)
+        {
+            sw.Write("{fileID: 4300000, guid: ");
+            sw.Write(mesh.Guid);
+            sw.WriteLine(", type: 3}");
+        }
+        else
+        {
+            sw.WriteLine("{fileID: 0}");
+        }
+    }
+
     private static void WriteParticleSystemRendererYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {
         var obj = comp.SourceObject!;
-        var fields = ReadNativeObjectFields(obj, state);
+        var assetName = string.IsNullOrWhiteSpace(comp.OwnerGameObjectName) ? $"ParticleSystemRenderer_{obj.m_PathID}" : comp.OwnerGameObjectName;
+        var fields = ReadNativeObjectFields(obj, state, recordDiagnostics: true, ownerGameObjectName: comp.OwnerGameObjectName);
 
         bool enabled = true;
         int castShadows = 0;
         bool receiveShadows = false;
+        int dynamicOccludee = 1;
+        int staticShadowCaster = 0;
+        int motionVectors = 1;
+        int lightProbeUsage = 0;
+        int reflectionProbeUsage = 0;
+        int rayTracingMode = 0;
+        int rayTraceProcedural = 0;
+        uint renderingLayerMask = 1u;
+        int rendererPriority = 0;
+        int sortingLayerId = 0;
+        int sortingLayer = 0;
+        int sortingOrder = 0;
         int renderMode = 0;
         int sortMode = 0;
         float lengthScale = 2f;
         float velocityScale = 0f;
         float cameraVelocityScale = 0f;
+        float sortingFudge = 0f;
         float normalDirection = 1f;
+        float shadowBias = 0f;
         float minParticleSize = 0f;
         float maxParticleSize = 0.5f;
-        int sortingOrder = 0;
         int alignment = 0;
         Vector3 pivot = Vector3.Zero;
+        Vector3 flip = Vector3.Zero;
+        bool useCustomVertexStreams = false;
+        bool enableGpuInstancing = false;
+        bool applyActiveColorSpace = true;
+        bool allowRoll = true;
+        bool freeformStretching = false;
+        bool rotateWithStretchDirection = false;
+        int maskInteraction = 0;
 
         if (fields != null)
         {
             enabled = ReadBoolField(fields, "m_Enabled", true);
             castShadows = ReadIntField(fields, "m_CastShadows", 0);
             receiveShadows = ReadBoolField(fields, "m_ReceiveShadows", false);
+            dynamicOccludee = ReadIntField(fields, "m_DynamicOccludee", 1);
+            staticShadowCaster = ReadIntField(fields, "m_StaticShadowCaster", 0);
+            motionVectors = ReadIntField(fields, "m_MotionVectors", 1);
+            lightProbeUsage = ReadIntField(fields, "m_LightProbeUsage", 0);
+            reflectionProbeUsage = ReadIntField(fields, "m_ReflectionProbeUsage", 0);
+            rayTracingMode = ReadIntField(fields, "m_RayTracingMode", 0);
+            rayTraceProcedural = ReadIntField(fields, "m_RayTraceProcedural", 0);
+            int rawMask = ReadIntField(fields, "m_RenderingLayerMask", 1);
+            renderingLayerMask = rawMask == 0 ? 1u : unchecked((uint)rawMask);
+            rendererPriority = ReadIntField(fields, "m_RendererPriority", 0);
+            sortingLayerId = ReadIntField(fields, "m_SortingLayerID", 0);
+            sortingLayer = ReadIntField(fields, "m_SortingLayer", 0);
+            sortingOrder = ReadIntField(fields, "m_SortingOrder", 0);
             renderMode = ReadIntField(fields, "m_RenderMode", 0);
             sortMode = ReadIntField(fields, "m_SortMode", 0);
             lengthScale = ReadFloatField(fields, "m_LengthScale", 2f);
             velocityScale = ReadFloatField(fields, "m_VelocityScale", 0f);
             cameraVelocityScale = ReadFloatField(fields, "m_CameraVelocityScale", 0f);
+            sortingFudge = ReadFloatField(fields, "m_SortingFudge", 0f);
             normalDirection = ReadFloatField(fields, "m_NormalDirection", 1f);
+            shadowBias = ReadFloatField(fields, "m_ShadowBias", 0f);
             minParticleSize = ReadFloatField(fields, "m_MinParticleSize", 0f);
             maxParticleSize = ReadFloatField(fields, "m_MaxParticleSize", 0.5f);
-            sortingOrder = ReadIntField(fields, "m_SortingOrder", 0);
             alignment = ReadIntField(fields, "m_RenderAlignment", 0);
-            if (fields["m_Pivot"] is IDictionary pd)
+            if (fields["m_Pivot"] is Vector3 pv)
+            {
+                pivot = pv;
+            }
+            else if (fields["m_Pivot"] is IDictionary pd)
             {
                 pivot = new Vector3(
                     ReadFloatField(pd, "x", 0f),
                     ReadFloatField(pd, "y", 0f),
                     ReadFloatField(pd, "z", 0f));
             }
+            if (fields["m_Flip"] is Vector3 fv)
+            {
+                flip = fv;
+            }
+            else if (fields["m_Flip"] is IDictionary fd)
+            {
+                flip = new Vector3(
+                    ReadFloatField(fd, "x", 0f),
+                    ReadFloatField(fd, "y", 0f),
+                    ReadFloatField(fd, "z", 0f));
+            }
+            useCustomVertexStreams = ReadBoolField(fields, "m_UseCustomVertexStreams", false);
+            enableGpuInstancing = ReadBoolField(fields, "m_EnableGPUInstancing", false);
+            applyActiveColorSpace = ReadBoolField(fields, "m_ApplyActiveColorSpace", true);
+            allowRoll = ReadBoolField(fields, "m_AllowRoll", true);
+            freeformStretching = ReadBoolField(fields, "m_FreeformStretching", false);
+            rotateWithStretchDirection = ReadBoolField(fields, "m_RotateWithStretchDirection", false);
+            maskInteraction = ReadIntField(fields, "m_MaskInteraction", 0);
         }
         else if (TryReadBinaryParticleRenderer(obj, out var bin) && bin != null)
         {
             enabled = bin.m_Enabled;
             castShadows = bin.m_CastShadows;
             receiveShadows = bin.m_ReceiveShadows != 0;
+            sortingLayer = bin.m_SortingLayer;
             sortingOrder = bin.m_SortingOrder;
+            renderingLayerMask = bin.m_RenderingLayerMask == 0 ? 1u : bin.m_RenderingLayerMask;
+            rendererPriority = bin.m_RendererPriority;
+
+            state.RecordAssetPartial(
+                "ParticleSystemRenderer",
+                assetName,
+                obj.assetsFile?.fileName,
+                obj.m_PathID,
+                "ParticleSystemRendererStrippedTypeTreeBinaryFallback",
+                "ParticleSystemRenderer",
+                $"ParticleSystemRenderer '{assetName}' TypeTree was stripped; recovered base Renderer fields via binary fallback (particle-specific renderer settings defaulted).");
+        }
+        else
+        {
+            state.RecordAssetPartial(
+                "ParticleSystemRenderer",
+                assetName,
+                obj.assetsFile?.fileName,
+                obj.m_PathID,
+                "ParticleSystemRendererFieldsUnavailableFallbackDefaults",
+                "ParticleSystemRenderer",
+                $"ParticleSystemRenderer '{assetName}' fields were unavailable (stripped TypeTree and unreadable binary payload); emitted Unity defaults.");
         }
 
         sw.Write("--- !u!199 &");
@@ -1418,15 +1782,33 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.Write("  m_ReceiveShadows: ");
         sw.WriteLine(receiveShadows ? "1" : "0");
-        sw.WriteLine("  m_DynamicOccludee: 1");
-        sw.WriteLine("  m_StaticShadowCaster: 0");
-        sw.WriteLine("  m_MotionVectors: 1");
-        sw.WriteLine("  m_LightProbeUsage: 0");
-        sw.WriteLine("  m_ReflectionProbeUsage: 0");
-        sw.WriteLine("  m_RayTracingMode: 0");
-        sw.WriteLine("  m_RayTraceProcedural: 0");
-        sw.WriteLine("  m_RenderingLayerMask: 1");
-        sw.WriteLine("  m_RendererPriority: 0");
+        sw.Write("  m_DynamicOccludee: ");
+        WriteInvariant(sw, dynamicOccludee);
+        sw.WriteLine();
+        sw.Write("  m_StaticShadowCaster: ");
+        WriteInvariant(sw, staticShadowCaster);
+        sw.WriteLine();
+        sw.Write("  m_MotionVectors: ");
+        WriteInvariant(sw, motionVectors);
+        sw.WriteLine();
+        sw.Write("  m_LightProbeUsage: ");
+        WriteInvariant(sw, lightProbeUsage);
+        sw.WriteLine();
+        sw.Write("  m_ReflectionProbeUsage: ");
+        WriteInvariant(sw, reflectionProbeUsage);
+        sw.WriteLine();
+        sw.Write("  m_RayTracingMode: ");
+        WriteInvariant(sw, rayTracingMode);
+        sw.WriteLine();
+        sw.Write("  m_RayTraceProcedural: ");
+        WriteInvariant(sw, rayTraceProcedural);
+        sw.WriteLine();
+        sw.Write("  m_RenderingLayerMask: ");
+        WriteInvariant(sw, renderingLayerMask);
+        sw.WriteLine();
+        sw.Write("  m_RendererPriority: ");
+        WriteInvariant(sw, rendererPriority);
+        sw.WriteLine();
         WriteMaterialsListYaml(sw, comp.ResolvedMaterials);
         sw.WriteLine("  m_StaticBatchInfo:");
         sw.WriteLine("    firstSubMesh: 0");
@@ -1445,8 +1827,11 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_AutoUVMaxDistance: 0.5");
         sw.WriteLine("  m_AutoUVMaxAngle: 89");
         sw.WriteLine("  m_LightmapParameters: {fileID: 0}");
-        sw.WriteLine("  m_SortingLayerID: 0");
-        sw.Write("  m_SortingLayer: 0");
+        sw.Write("  m_SortingLayerID: ");
+        WriteInvariant(sw, sortingLayerId);
+        sw.WriteLine();
+        sw.Write("  m_SortingLayer: ");
+        WriteInvariant(sw, sortingLayer);
         sw.WriteLine();
         sw.Write("  m_SortingOrder: ");
         WriteInvariant(sw, sortingOrder);
@@ -1473,11 +1858,15 @@ public sealed partial class UnityProjectExporterService
         sw.Write("  m_LengthScale: ");
         WriteFloat(sw, lengthScale, 2f);
         sw.WriteLine();
-        sw.WriteLine("  m_SortingFudge: 0");
+        sw.Write("  m_SortingFudge: ");
+        WriteFloat(sw, sortingFudge);
+        sw.WriteLine();
         sw.Write("  m_NormalDirection: ");
         WriteFloat(sw, normalDirection, 1f);
         sw.WriteLine();
-        sw.WriteLine("  m_ShadowBias: 0");
+        sw.Write("  m_ShadowBias: ");
+        WriteFloat(sw, shadowBias);
+        sw.WriteLine();
         sw.Write("  m_RenderAlignment: ");
         WriteInvariant(sw, alignment);
         sw.WriteLine();
@@ -1488,50 +1877,77 @@ public sealed partial class UnityProjectExporterService
         sw.Write(", z: ");
         WriteFloat(sw, pivot.Z);
         sw.WriteLine("}");
-        sw.WriteLine("  m_Flip: {x: 0, y: 0, z: 0}");
-        sw.WriteLine("  m_UseCustomVertexStreams: 0");
-        sw.WriteLine("  m_EnableGPUInstancing: 0");
-        sw.WriteLine("  m_ApplyActiveColorSpace: 1");
-        sw.WriteLine("  m_AllowRoll: 1");
-        sw.WriteLine("  m_FreeformStretching: 0");
-        sw.WriteLine("  m_RotateWithStretchDirection: 0");
-        sw.Write("  m_Mesh: ");
-        if (comp.ResolvedMesh != null && comp.ResolvedMesh.Exported)
+        sw.Write("  m_Flip: {x: ");
+        WriteFloat(sw, flip.X);
+        sw.Write(", y: ");
+        WriteFloat(sw, flip.Y);
+        sw.Write(", z: ");
+        WriteFloat(sw, flip.Z);
+        sw.WriteLine("}");
+        sw.Write("  m_UseCustomVertexStreams: ");
+        sw.WriteLine(useCustomVertexStreams ? "1" : "0");
+        sw.Write("  m_EnableGPUInstancing: ");
+        sw.WriteLine(enableGpuInstancing ? "1" : "0");
+        sw.Write("  m_ApplyActiveColorSpace: ");
+        sw.WriteLine(applyActiveColorSpace ? "1" : "0");
+        sw.Write("  m_AllowRoll: ");
+        sw.WriteLine(allowRoll ? "1" : "0");
+        sw.Write("  m_FreeformStretching: ");
+        sw.WriteLine(freeformStretching ? "1" : "0");
+        sw.Write("  m_RotateWithStretchDirection: ");
+        sw.WriteLine(rotateWithStretchDirection ? "1" : "0");
+        WriteParticleMeshRefYaml(sw, "m_Mesh", comp.ResolvedMesh);
+        WriteParticleMeshRefYaml(sw, "m_Mesh1", comp.ExtraResolvedMeshes is { Length: > 0 } ? comp.ExtraResolvedMeshes[0] : null);
+        WriteParticleMeshRefYaml(sw, "m_Mesh2", comp.ExtraResolvedMeshes is { Length: > 1 } ? comp.ExtraResolvedMeshes[1] : null);
+        WriteParticleMeshRefYaml(sw, "m_Mesh3", comp.ExtraResolvedMeshes is { Length: > 2 } ? comp.ExtraResolvedMeshes[2] : null);
+        sw.Write("  m_MaskInteraction: ");
+        WriteInvariant(sw, maskInteraction);
+        sw.WriteLine();
+
+        if (fields != null)
         {
-            sw.Write("{fileID: 4300000, guid: ");
-            sw.Write(comp.ResolvedMesh.Guid);
-            sw.WriteLine(", type: 3}");
+            state.YamlFieldPathScratch.Clear();
+            var ctx = new YamlSerializationContext(
+                assetName,
+                "ParticleSystemRenderer",
+                obj.assetsFile?.fileName ?? string.Empty,
+                obj.m_PathID,
+                obj.assetsFile,
+                state.Options.MaxYamlSerializationDepth > 0 ? state.Options.MaxYamlSerializationDepth : 64,
+                Math.Max(0, state.Options.MaxYamlCollectionElements),
+                Math.Max(0, state.Options.MaxYamlByteArrayLength),
+                injectParticleStructVersions: false,
+                state);
+            WriteExtraNativeFields(sw, fields, ParticleSystemRendererKnownFields, ctx);
         }
-        else
-        {
-            sw.WriteLine("{fileID: 0}");
-        }
-        sw.WriteLine("  m_Mesh1: {fileID: 0}");
-        sw.WriteLine("  m_Mesh2: {fileID: 0}");
-        sw.WriteLine("  m_Mesh3: {fileID: 0}");
-        sw.WriteLine("  m_MaskInteraction: 0");
     }
 
     // =========================================================================
     // Stripped Binary Fallbacks & Field Extraction Helpers
     // =========================================================================
 
-    private static void TryReadBinaryCanvasFields(
+    private static bool TryReadBinaryCanvasFields(
         AssetStudio.Object obj,
         ref bool enabled,
         ref int renderMode,
+        ref int cameraFileId,
+        ref long cameraPathId,
+        ref bool hasCameraPtr,
         ref float planeDistance,
         ref bool pixelPerfect,
         ref bool receivesEvents,
         ref bool overrideSorting,
         ref bool overridePixelPerfect,
+        ref float sortingBucketNormalizedSize,
+        ref int additionalShaderChannelsFlag,
+        ref int sortingLayerId,
         ref int sortingOrder,
         ref int targetDisplay)
     {
         var sf = obj.assetsFile;
-        if (sf?.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info) || info == null)
+        if (sf?.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info) || info == null || info.byteSize == 0)
         {
-            return;
+            return false;
         }
 
         try
@@ -1544,40 +1960,53 @@ public sealed partial class UnityProjectExporterService
             enabled = r.ReadByte() != 0;
             r.AlignStream();
             renderMode = Math.Clamp(r.ReadInt32(), 0, 2);
-            _ = new PPtr<Camera>(r); // m_Camera
+            var camPtr = new PPtr<Camera>(r);
+            if (!camPtr.IsNull)
+            {
+                cameraFileId = camPtr.m_FileID;
+                cameraPathId = camPtr.m_PathID;
+                hasCameraPtr = true;
+            }
             float pd = r.ReadSingle();
             if (float.IsFinite(pd) && pd >= 0.01f && pd <= 100000f) planeDistance = pd;
             pixelPerfect = r.ReadBoolean();
             receivesEvents = r.ReadBoolean();
             overrideSorting = r.ReadBoolean();
             overridePixelPerfect = r.ReadBoolean();
-            _ = r.ReadSingle(); // m_SortingBucketNormalizedSize
+            float bucket = r.ReadSingle();
+            if (float.IsFinite(bucket)) sortingBucketNormalizedSize = bucket;
             if (r.version[0] >= 5 && r.version[0] < 2022)
             {
-                _ = r.ReadInt32(); // m_AdditionalShaderChannelsFlag
+                additionalShaderChannelsFlag = r.ReadInt32();
             }
             else if (r.version[0] >= 2022)
             {
-                _ = r.ReadInt32(); // m_VertexColorAlwaysGammaSpace (bool+align) or m_AdditionalShaderChannelsFlag
+                int v1 = r.ReadInt32();
                 if (r.RemainingBytes >= 12)
                 {
-                    _ = r.ReadInt32();
+                    additionalShaderChannelsFlag = r.ReadInt32();
+                }
+                else
+                {
+                    additionalShaderChannelsFlag = v1;
                 }
             }
             if (r.RemainingBytes >= 8)
             {
-                _ = r.ReadInt32(); // m_SortingLayerID
+                sortingLayerId = r.ReadInt32();
                 int order = r.ReadInt16();
                 sortingOrder = order;
                 targetDisplay = Math.Clamp((int)r.ReadByte(), 0, 7);
             }
+            return true;
         }
         catch
         {
+            return false;
         }
     }
 
-    private static void TryReadBinaryCanvasGroupFields(
+    private static bool TryReadBinaryCanvasGroupFields(
         AssetStudio.Object obj,
         ref bool enabled,
         ref float alpha,
@@ -1586,9 +2015,9 @@ public sealed partial class UnityProjectExporterService
         ref bool ignoreParentGroups)
     {
         var sf = obj.assetsFile;
-        if (sf?.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info) || info == null)
+        if (sf?.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info) || info == null || info.byteSize == 0)
         {
-            return;
+            return false;
         }
 
         try
@@ -1605,18 +2034,51 @@ public sealed partial class UnityProjectExporterService
             interactable = r.ReadBoolean();
             blocksRaycasts = r.ReadBoolean();
             ignoreParentGroups = r.ReadBoolean();
+            return true;
         }
         catch
         {
+            return false;
         }
     }
 
-    private static float TryReadBinaryParticleLength(AssetStudio.Object obj, float fallback)
+    private static bool TryReadBinaryCanvasRendererFields(
+        AssetStudio.Object obj,
+        ref bool cullTransparentMesh)
     {
         var sf = obj.assetsFile;
-        if (sf?.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info) || info == null)
+        if (sf?.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info) || info == null || info.byteSize == 0)
         {
-            return fallback;
+            return false;
+        }
+
+        try
+        {
+            using var cloned = sf.reader.Clone();
+            var r = new ObjectReader(cloned, sf, info);
+            r.Reset();
+            if (r.platform == BuildTarget.NoTarget) r.ReadUInt32();
+            _ = new PPtr<GameObject>(r);
+            if (r.RemainingBytes >= 1)
+            {
+                cullTransparentMesh = r.ReadBoolean();
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadBinaryParticleLength(AssetStudio.Object obj, out float lengthInSec)
+    {
+        lengthInSec = 5f;
+        var sf = obj.assetsFile;
+        if (sf?.reader == null || sf.ObjectInfoDic == null || !sf.ObjectInfoDic.TryGetValue(obj.m_PathID, out var info) || info == null || info.byteSize == 0)
+        {
+            return false;
         }
 
         try
@@ -1631,7 +2093,8 @@ public sealed partial class UnityProjectExporterService
                 float len = r.ReadSingle();
                 if (float.IsFinite(len) && len >= 0.05f && len <= 600f)
                 {
-                    return len;
+                    lengthInSec = len;
+                    return true;
                 }
             }
         }
@@ -1639,7 +2102,7 @@ public sealed partial class UnityProjectExporterService
         {
         }
 
-        return fallback;
+        return false;
     }
 
     private static bool TryReadPPtrPair(IDictionary dict, out int fileId, out long pathId)

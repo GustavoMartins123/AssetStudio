@@ -494,6 +494,64 @@ public sealed class ParticleUvModule
     public ParticleMinMaxCurve StartFrame { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
 }
 
+public enum ParticleSubEmitterEventType
+{
+    Birth = 0,
+    Collision = 1,
+    Death = 2,
+    Trigger = 3,
+    Manual = 4
+}
+
+public sealed class ParticleTrailModule
+{
+    public bool Enabled { get; init; }
+    public int Mode { get; init; } // 0 = PerParticle, 1 = Ribbon
+    public float Ratio { get; init; } = 1f;
+    public ParticleMinMaxCurve Lifetime { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public float MinVertexDistance { get; init; } = 0.2f;
+    public int TextureMode { get; init; } // 0 = Stretch, 1 = Tile, 2 = DistributePerSegment, 3 = RepeatPerSegment
+    public Vector2 TextureScale { get; init; } = Vector2.One;
+    public int RibbonCount { get; init; } = 1;
+    public bool WorldSpace { get; init; } = true;
+    public bool DieWithParticles { get; init; } = true;
+    public bool SizeAffectsWidth { get; init; } = true;
+    public bool SizeAffectsLifetime { get; init; }
+    public bool InheritParticleColor { get; init; } = true;
+    public ParticleMinMaxGradient ColorOverLifetime { get; init; } = ParticleMinMaxGradient.FromColor(Vector4.One);
+    public ParticleMinMaxCurve WidthOverTrail { get; init; } = ParticleMinMaxCurve.FromConstant(1f);
+    public ParticleMinMaxGradient ColorOverTrail { get; init; } = ParticleMinMaxGradient.FromColor(Vector4.One);
+
+    // Optional trail material resolved from ParticleSystemRenderer.m_Materials[1]
+    public bool HasTrailMaterial { get; init; }
+    public string TrailMaterialName { get; init; } = string.Empty;
+    public string TrailShaderName { get; init; } = string.Empty;
+    public ParticleBlendMode TrailBlendMode { get; init; } = ParticleBlendMode.AlphaBlend;
+    public Vector4 TrailMaterialTint { get; init; } = Vector4.One;
+    public string? TrailTextureKey { get; init; }
+    public Vector2 TrailTextureScale { get; init; } = Vector2.One;
+    public Vector2 TrailTextureOffset { get; init; } = Vector2.Zero;
+}
+
+public sealed class ParticleSubEmitterSpec
+{
+    public int TargetEmitterIndex { get; init; } = -1;
+    public int TargetFileId { get; init; }
+    public long TargetParticleSystemPathId { get; init; }
+    public ParticleSubEmitterEventType EventType { get; init; } = ParticleSubEmitterEventType.Birth;
+    public bool InheritColor { get; init; }
+    public bool InheritSize { get; init; }
+    public bool InheritRotation { get; init; }
+    public bool InheritLifetime { get; init; }
+    public float EmitProbability { get; init; } = 1f;
+}
+
+public sealed class ParticleSubModule
+{
+    public bool Enabled { get; init; }
+    public IReadOnlyList<ParticleSubEmitterSpec> SubEmitters { get; init; } = Array.Empty<ParticleSubEmitterSpec>();
+}
+
 public sealed class ParticleMeshWireframe
 {
     public Vector3[] Vertices { get; init; } = Array.Empty<Vector3>();
@@ -573,6 +631,9 @@ public sealed class ParticleEmitterSpec
     public ParticleRotationModule RotationOverLifetime { get; init; } = new();
     public ParticleNoiseModule Noise { get; init; } = new();
     public ParticleUvModule TextureSheetAnimation { get; init; } = new();
+    public ParticleTrailModule Trails { get; init; } = new();
+    public ParticleSubModule SubEmitters { get; init; } = new();
+    public bool IsSubEmitterTarget { get; init; }
 
     // Renderer
     public ParticleRenderMode RenderMode { get; init; } = ParticleRenderMode.Billboard;
@@ -589,6 +650,7 @@ public sealed class ParticleEmitterSpec
     public string? TextureKey { get; init; }
     public Vector2 TextureScale { get; init; } = Vector2.One;
     public Vector2 TextureOffset { get; init; } = Vector2.Zero;
+    public bool IsDistortionOnly { get; init; }
     public ParticleMeshWireframe? MeshPreview { get; init; }
 
     public string ModuleSummary { get; init; } = string.Empty;
@@ -608,7 +670,9 @@ public sealed class ParticleEmitterSpec
         ParticleUvModule uvModule,
         ParticleRenderMode renderMode,
         ParticleBlendMode detectedBlend,
-        bool usedStrippedFallback)
+        bool usedStrippedFallback,
+        ParticleTrailModule? trailModule = null,
+        ParticleSubModule? subModule = null)
     {
         var parts = new List<string>(5);
         parts.Add(shapeEnabled ? shapeType.ToString() : "Point");
@@ -648,6 +712,14 @@ public sealed class ParticleEmitterSpec
         if (uvModule.Enabled && (uvModule.TilesX > 1 || uvModule.TilesY > 1))
         {
             mods.Add($"UV({uvModule.TilesX}x{uvModule.TilesY})");
+        }
+        if (trailModule is { Enabled: true })
+        {
+            mods.Add("Trails");
+        }
+        if (subModule is { Enabled: true, SubEmitters.Count: > 0 })
+        {
+            mods.Add("Sub");
         }
         if (mods.Count > 0)
         {

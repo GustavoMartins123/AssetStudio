@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -40,10 +42,327 @@ public static class ObjectExportService
         _ => ["raw", "dump"]
     };
 
-    public static void Export(AssetsManager manager, ExportObjectReference primary, string mode,
+    public static ExportReport Export(AssetsManager manager, ExportObjectReference primary, string mode,
         string destination, ObjectExportOptions options, CancellationToken token = default)
     {
-        var type = ClassIDTypeHelper.FromClassId(primary.File.ObjectInfoDic[primary.PathID].classID);
+        try
+        {
+            return ExportCore(manager, primary, mode, destination, options, allowPartialSingleAsset: false, token);
+        }
+        catch (ObjectExportFailureException ex)
+        {
+            throw new InvalidDataException(ex.Message, ex);
+        }
+    }
+
+    public static ExportReport ExportWithReport(AssetsManager manager, ExportObjectReference primary, string mode,
+        string destination, ObjectExportOptions options, CancellationToken token = default)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            return ExportCore(manager, primary, mode, destination, options, allowPartialSingleAsset: true, token);
+        }
+        catch (OperationCanceledException)
+        {
+            sw.Stop();
+            return BuildObjectExportCancelledReport(primary, mode, destination, sw.ElapsedMilliseconds);
+        }
+        catch (ObjectExportFailureException ex)
+        {
+            sw.Stop();
+            return BuildObjectExportFailureReport(primary, mode, destination, ex.Message, sw.ElapsedMilliseconds, ex.Diagnostics, ex.MissingDependencies);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return BuildObjectExportFailureReport(primary, mode, destination, ex.Message, sw.ElapsedMilliseconds);
+        }
+    }
+
+    public static ExportReport ExportBatchWithReport(
+        AssetsManager manager,
+        IReadOnlyList<ExportObjectReference> primaries,
+        string mode,
+        string destination,
+        ObjectExportOptions? options = null,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(manager);
+        var sw = Stopwatch.StartNew();
+        var effectiveOptions = options ?? new ObjectExportOptions();
+        var diagnostics = new List<ExportDiagnostic>();
+        var missingDependencies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (string.IsNullOrWhiteSpace(destination))
+        {
+            sw.Stop();
+            return BuildBatchReport(
+                mode,
+                string.Empty,
+                ExportOutcomeStatus.Failed,
+                sw.ElapsedMilliseconds,
+                exportedCount: 0,
+                skippedCount: 0,
+                partialCount: 0,
+                failedCount: 1,
+                cancelledCount: 0,
+                missingDependencies,
+                new List<ExportDiagnostic>
+                {
+                    new()
+                    {
+                        Severity = ExportDiagnosticSeverity.Error,
+                        Outcome = ExportItemOutcome.Failed,
+                        Code = "ObjectExportInvalidDestination",
+                        AssetType = "Batch",
+                        Message = "Destination directory must not be empty."
+                    }
+                });
+        }
+
+        if (primaries == null || primaries.Count == 0)
+        {
+            sw.Stop();
+            return BuildBatchReport(
+                mode,
+                destination,
+                ExportOutcomeStatus.Failed,
+                sw.ElapsedMilliseconds,
+                exportedCount: 0,
+                skippedCount: 0,
+                partialCount: 0,
+                failedCount: 1,
+                cancelledCount: 0,
+                missingDependencies,
+                new List<ExportDiagnostic>
+                {
+                    new()
+                    {
+                        Severity = ExportDiagnosticSeverity.Error,
+                        Outcome = ExportItemOutcome.Failed,
+                        Code = "ObjectExportEmptySelection",
+                        AssetType = "Batch",
+                        Message = "No objects were selected for export."
+                    }
+                });
+        }
+
+        string fullDestination;
+        try
+        {
+            fullDestination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
+            if (File.Exists(fullDestination))
+            {
+                throw new IOException($"Output is a file: {fullDestination}");
+            }
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return BuildBatchReport(
+                mode,
+                destination,
+                ExportOutcomeStatus.Failed,
+                sw.ElapsedMilliseconds,
+                exportedCount: 0,
+                skippedCount: 0,
+                partialCount: 0,
+                failedCount: 1,
+                cancelledCount: 0,
+                missingDependencies,
+                new List<ExportDiagnostic>
+                {
+                    new()
+                    {
+                        Severity = ExportDiagnosticSeverity.Error,
+                        Outcome = ExportItemOutcome.Failed,
+                        Code = "ObjectExportInvalidDestination",
+                        AssetType = "Batch",
+                        Message = ex.Message
+                    }
+                });
+        }
+
+        int exportedCount = 0;
+        int skippedCount = 0;
+        int partialCount = 0;
+        int failedCount = 0;
+        int cancelledCount = 0;
+        bool wasCancelled = false;
+
+        using var suspension = manager.LruCache.SuspendEviction();
+        for (int i = 0; i < primaries.Count; i++)
+        {
+            var item = primaries[i];
+            if (token.IsCancellationRequested)
+            {
+                wasCancelled = true;
+                cancelledCount += primaries.Count - i;
+                diagnostics.Add(new ExportDiagnostic
+                {
+                    Severity = ExportDiagnosticSeverity.Warning,
+                    Outcome = ExportItemOutcome.Cancelled,
+                    Code = "ExportCancelled",
+                    AssetType = ResolveAssetTypeLabel(item),
+                    SourceFile = item.File?.fileName ?? string.Empty,
+                    PathId = item.PathID,
+                    Message = $"Batch export cancelled before item {i + 1} of {primaries.Count}."
+                });
+                break;
+            }
+
+            var itemDirName = string.Create(CultureInfo.InvariantCulture, $"{i + 1:D4}_{AssetExportHelper.SanitizeExportFileName(item.File?.fileName ?? "file")}_{item.PathID}");
+            var itemDest = Path.Combine(fullDestination, itemDirName);
+            var itemReport = ExportWithReport(manager, item, mode, itemDest, effectiveOptions, token);
+
+            for (int d = 0; d < itemReport.Diagnostics.Count; d++)
+            {
+                diagnostics.Add(itemReport.Diagnostics[d]);
+            }
+            for (int m = 0; m < itemReport.MissingDependencies.Count; m++)
+            {
+                missingDependencies.Add(itemReport.MissingDependencies[m]);
+            }
+
+            skippedCount += itemReport.SkippedCount;
+            switch (itemReport.Status)
+            {
+                case ExportOutcomeStatus.Completed:
+                    exportedCount += Math.Max(1, itemReport.ExportedCount);
+                    break;
+                case ExportOutcomeStatus.Partial:
+                    exportedCount += itemReport.ExportedCount;
+                    partialCount += Math.Max(1, itemReport.PartialCount);
+                    failedCount += itemReport.FailedCount;
+                    break;
+                case ExportOutcomeStatus.Failed:
+                    failedCount += Math.Max(1, itemReport.FailedCount);
+                    break;
+                case ExportOutcomeStatus.Cancelled:
+                    wasCancelled = true;
+                    cancelledCount += Math.Max(1, itemReport.CancelledCount) + (primaries.Count - i - 1);
+                    break;
+            }
+
+            if (wasCancelled)
+            {
+                break;
+            }
+        }
+
+        sw.Stop();
+        var status = ExportReport.ComputeOutcomeStatus(
+            exportedCount: exportedCount,
+            skippedCount: skippedCount,
+            partialCount: partialCount,
+            failedCount: failedCount,
+            cancelledCount: cancelledCount,
+            wasCancelled: wasCancelled);
+
+        return BuildBatchReport(
+            mode,
+            fullDestination,
+            status,
+            sw.ElapsedMilliseconds,
+            exportedCount,
+            skippedCount,
+            partialCount,
+            failedCount,
+            cancelledCount,
+            missingDependencies,
+            diagnostics);
+    }
+
+    public static ExportReport ExtractBundle(string input, string destination, CancellationToken token = default)
+    {
+        var sw = Stopwatch.StartNew();
+        int extractedCount = 0;
+        WriteDirectory(destination, token, directory =>
+        {
+            extractedCount = BundleExtractor.ExtractSingleFile(input, directory, requireAllEntries: true, cancellationToken: token);
+            if (extractedCount == 0)
+                throw new InvalidDataException("No bundle entries were extracted.");
+        });
+        sw.Stop();
+        return BuildExtractBundleReport(input, destination, ExportOutcomeStatus.Completed, sw.ElapsedMilliseconds, extractedCount, failedCount: 0, cancelledCount: 0, diagnostics: new List<ExportDiagnostic>());
+    }
+
+    public static ExportReport ExtractBundleWithReport(string input, string destination, CancellationToken token = default)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            return ExtractBundle(input, destination, token);
+        }
+        catch (OperationCanceledException)
+        {
+            sw.Stop();
+            return BuildExtractBundleReport(
+                input,
+                destination,
+                ExportOutcomeStatus.Cancelled,
+                sw.ElapsedMilliseconds,
+                exportedCount: 0,
+                failedCount: 0,
+                cancelledCount: 1,
+                diagnostics: new List<ExportDiagnostic>
+                {
+                    new()
+                    {
+                        Severity = ExportDiagnosticSeverity.Warning,
+                        Outcome = ExportItemOutcome.Cancelled,
+                        Code = "ExportCancelled",
+                        AssetType = "Bundle",
+                        AssetName = string.IsNullOrWhiteSpace(input) ? string.Empty : Path.GetFileName(input),
+                        SourceFile = input ?? string.Empty,
+                        Message = "Bundle extraction cancelled."
+                    }
+                });
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return BuildExtractBundleReport(
+                input,
+                destination,
+                ExportOutcomeStatus.Failed,
+                sw.ElapsedMilliseconds,
+                exportedCount: 0,
+                failedCount: 1,
+                cancelledCount: 0,
+                diagnostics: new List<ExportDiagnostic>
+                {
+                    new()
+                    {
+                        Severity = ExportDiagnosticSeverity.Error,
+                        Outcome = ExportItemOutcome.Failed,
+                        Code = "BundleExtractionError",
+                        AssetType = "Bundle",
+                        AssetName = string.IsNullOrWhiteSpace(input) ? string.Empty : Path.GetFileName(input),
+                        SourceFile = input ?? string.Empty,
+                        Message = ex.Message
+                    }
+                });
+        }
+    }
+
+    private static ExportReport ExportCore(
+        AssetsManager manager,
+        ExportObjectReference primary,
+        string mode,
+        string destination,
+        ObjectExportOptions options,
+        bool allowPartialSingleAsset,
+        CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(manager);
+        ArgumentNullException.ThrowIfNull(options);
+        if (primary.File == null || !primary.File.ObjectInfoDic.TryGetValue(primary.PathID, out var primaryInfo))
+            throw new InvalidDataException($"Cannot find PathID {primary.PathID} in '{primary.File?.fileName ?? string.Empty}'.");
+
+        var sw = Stopwatch.StartNew();
+        var type = ClassIDTypeHelper.FromClassId(primaryInfo.classID);
         if (!ModesFor(type).Contains(mode))
             throw new InvalidDataException($"Cannot export {type} as {mode}.");
         if ((!IsModel(mode) && (options.Roots.Count + options.Clips.Count > 0))
@@ -56,25 +375,27 @@ public static class ObjectExportService
             throw new InvalidDataException("The selection contains a duplicate asset or dependency.");
 
         using var suspension = manager.LruCache.SuspendEviction();
-        WriteDirectory(destination, token, directory => ExportTo(manager, primary, mode, directory, options, token));
-    }
-
-    public static void ExtractBundle(string input, string destination, CancellationToken token = default) =>
+        ExportReport? innerReport = null;
+        string finalDestination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
         WriteDirectory(destination, token, directory =>
         {
-            if (BundleExtractor.ExtractSingleFile(input, directory, requireAllEntries: true, cancellationToken: token) == 0)
-                throw new InvalidDataException("No bundle entries were extracted.");
+            innerReport = ExportTo(manager, primary, mode, directory, finalDestination, options, allowPartialSingleAsset, token);
         });
+        sw.Stop();
+        return innerReport != null
+            ? RebaseReportElapsedAndDestination(innerReport, finalDestination, sw.ElapsedMilliseconds)
+            : BuildSingleObjectSuccessReport(primary, mode, finalDestination, sw.ElapsedMilliseconds, exportedCount: 1);
+    }
 
-    private static void ExportTo(AssetsManager manager, ExportObjectReference primary, string mode,
-        string directory, ObjectExportOptions options, CancellationToken token)
+    private static ExportReport ExportTo(AssetsManager manager, ExportObjectReference primary, string mode,
+        string directory, string finalDestination, ObjectExportOptions options, bool allowPartialSingleAsset, CancellationToken token)
     {
         if (mode == "raw")
         {
             var source = primary.File;
             using var stream = File.Create(Path.Combine(directory, "object.bin"));
             source.WriteRawObject(source.ObjectInfoDic[primary.PathID], stream, token);
-            return;
+            return BuildSingleObjectSuccessReport(primary, mode, finalDestination, 0, exportedCount: 1);
         }
         var asset = primary.Resolve(manager);
         token.ThrowIfCancellationRequested();
@@ -89,13 +410,48 @@ public static class ObjectExportService
                     loader.Load(options.Assemblies);
                 }
                 AssetExportHelper.WriteTextExport(Path.Combine(directory, "object.txt"), AssetExportHelper.DumpAsset(asset, loader));
-                break;
+                return BuildSingleObjectSuccessReport(primary, mode, finalDestination, 0, exportedCount: 1);
             case "mipmaps" when asset is Texture2D texture:
+            {
                 var chain = TextureMipmapService.ExportMipChain(texture, directory, ct: token);
                 int levels = texture.m_MipCount > 0 ? texture.m_MipCount : chain.TotalMipLevels;
-                if (chain.ExportedMipLevels == 0 || chain.ExportedMipLevels != levels)
-                    throw new InvalidDataException($"Exported {chain.ExportedMipLevels} of {levels} mip levels.");
-                break;
+                if (chain.ExportedMipLevels == 0)
+                    throw new InvalidDataException($"Exported 0 of {levels} mip levels.");
+                if (chain.ExportedMipLevels != levels)
+                {
+                    var message = $"Exported {chain.ExportedMipLevels} of {levels} mip levels.";
+                    if (!allowPartialSingleAsset)
+                        throw new InvalidDataException(message);
+                    var failedLevels = Math.Max(1, levels - chain.ExportedMipLevels);
+                    return BuildSingleObjectReport(
+                        primary,
+                        mode,
+                        finalDestination,
+                        ExportOutcomeStatus.Partial,
+                        elapsedMs: 0,
+                        exportedCount: chain.ExportedMipLevels,
+                        skippedCount: chain.SkippedMipLevels,
+                        partialCount: 1,
+                        failedCount: failedLevels,
+                        diagnostics: new List<ExportDiagnostic>
+                        {
+                            new()
+                            {
+                                Severity = ExportDiagnosticSeverity.Warning,
+                                Outcome = ExportItemOutcome.Partial,
+                                Code = "TextureMipChainIncomplete",
+                                AssetType = "Texture2D",
+                                AssetName = texture.m_Name ?? string.Empty,
+                                SourceFile = primary.File.fileName ?? string.Empty,
+                                PathId = primary.PathID,
+                                TotalCount = levels,
+                                OmittedCount = failedLevels,
+                                Message = message
+                            }
+                        });
+                }
+                return BuildSingleObjectSuccessReport(primary, mode, finalDestination, 0, exportedCount: chain.ExportedMipLevels);
+            }
             case "exr" or "tiff" when asset is Texture2D hdr:
                 if (!HdrTextureExporter.IsHdrFormat(hdr.m_TextureFormat))
                     throw new InvalidDataException($"Expected an HDR texture, found {hdr.m_TextureFormat}.");
@@ -105,23 +461,55 @@ public static class ObjectExportService
                 if (!result.Success) throw new InvalidDataException(result.ErrorMessage);
                 if (result.Metadata?.PreservedTrueFloatRange != true)
                     throw new InvalidDataException($"The decoder cannot preserve HDR values for {hdr.m_TextureFormat}.");
-                break;
+                return BuildSingleObjectSuccessReport(primary, mode, finalDestination, 0, exportedCount: 1);
             case "atlas" when asset is SpriteAtlas atlas:
+            {
                 var sprites = SpriteAtlasMetadataExporter.ExportSpriteAtlasBatch(atlas, directory, ct: token);
                 if (sprites.FailedImages != 0 || sprites.TotalSprites != sprites.Manifest.PackedSpriteCount)
-                    throw new InvalidDataException($"Exported {sprites.ExportedImages} of {sprites.Manifest.PackedSpriteCount} packed sprites.");
-                break;
+                {
+                    var message = $"Exported {sprites.ExportedImages} of {sprites.Manifest.PackedSpriteCount} packed sprites.";
+                    if (!allowPartialSingleAsset || sprites.ExportedImages == 0)
+                        throw new InvalidDataException(message);
+                    var failedSprites = Math.Max(sprites.FailedImages, Math.Max(0, sprites.Manifest.PackedSpriteCount - sprites.ExportedImages));
+                    return BuildSingleObjectReport(
+                        primary,
+                        mode,
+                        finalDestination,
+                        ExportOutcomeStatus.Partial,
+                        elapsedMs: 0,
+                        exportedCount: sprites.ExportedImages,
+                        skippedCount: 0,
+                        partialCount: 1,
+                        failedCount: failedSprites,
+                        diagnostics: new List<ExportDiagnostic>
+                        {
+                            new()
+                            {
+                                Severity = ExportDiagnosticSeverity.Warning,
+                                Outcome = ExportItemOutcome.Partial,
+                                Code = "SpriteAtlasIncompleteExport",
+                                AssetType = "SpriteAtlas",
+                                AssetName = atlas.m_Name ?? string.Empty,
+                                SourceFile = primary.File.fileName ?? string.Empty,
+                                PathId = primary.PathID,
+                                TotalCount = sprites.Manifest.PackedSpriteCount,
+                                OmittedCount = failedSprites,
+                                Message = message
+                            }
+                        });
+                }
+                return BuildSingleObjectSuccessReport(primary, mode, finalDestination, 0, exportedCount: Math.Max(1, sprites.ExportedImages));
+            }
             case "scene-glb" or "merge-glb" or "split-glb" or "prefab" or "unitypackage" when asset is GameObject root:
-                ExportHierarchy(manager, root, options, mode, directory, token);
-                break;
+                return ExportHierarchy(manager, primary, root, options, mode, directory, finalDestination, token);
             default:
                 throw new InvalidDataException($"Cannot export {asset.type} as {mode}.");
         }
     }
 
-    private static void ExportHierarchy(AssetsManager manager, GameObject primary,
+    private static ExportReport ExportHierarchy(AssetsManager manager, ExportObjectReference primaryRef, GameObject primary,
         ObjectExportOptions options,
-        string mode, string directory, CancellationToken token)
+        string mode, string directory, string finalDestination, CancellationToken token)
     {
         T[] Resolve<T>(IReadOnlyList<ExportObjectReference> references) where T : Object =>
             references.Select(r => r.Resolve(manager) as T ?? throw new InvalidDataException(
@@ -170,14 +558,19 @@ public static class ObjectExportService
                 SelectedMaterials = materials,
                 SelectedTextures = textures,
                 ResolvedDependencies = dependencies,
-                MissingDependencies = closure.MissingDependencies
+                MissingDependencies = closure.MissingDependencies,
+                ThrowOnCancellation = true
             },
                 textureResolver: lazyResolvers.ResolveTexture,
                 cancellationToken: token,
                 meshResolver: lazyResolvers.ResolveMesh,
                 materialResolver: lazyResolvers.ResolveMaterial);
-            if (!result.Success) throw new InvalidDataException(result.ErrorMessage);
-            return;
+            if (!result.Success)
+                throw new ObjectExportFailureException(
+                    result.ErrorMessage ?? "Scene GLB export failed.",
+                    result.Report?.Diagnostics,
+                    result.Report?.MissingDependencies);
+            return result.Report ?? BuildSingleObjectSuccessReport(primaryRef, mode, finalDestination, 0, exportedCount: roots.Count);
         }
         if (prefab)
         {
@@ -195,10 +588,15 @@ public static class ObjectExportService
                 MaterialResolver = lazyResolvers.ResolveMaterial,
                 TextureResolver = lazyResolvers.ResolveTexture,
                 AlsoBuildUnityPackage = mode == "unitypackage",
-                UnityPackageOutputPath = Path.Combine(directory, "prefab.unitypackage")
+                UnityPackageOutputPath = Path.Combine(directory, "prefab.unitypackage"),
+                ThrowOnCancellation = true
             }, cancellationToken: token);
-            if (!result.Success) throw new InvalidDataException(result.ErrorMessage);
-            return;
+            if (!result.Success)
+                throw new ObjectExportFailureException(
+                    result.ErrorMessage ?? "Prefab export failed.",
+                    result.Report?.Diagnostics,
+                    result.Report?.MissingDependencies);
+            return result.Report ?? BuildSingleObjectSuccessReport(primaryRef, mode, finalDestination, 0, exportedCount: 1);
         }
 
         void WriteGlb(string name, ModelConverter model)
@@ -209,14 +607,385 @@ public static class ObjectExportService
                 skins: true, animation: clips.Length > 0, blendShape: true, castToBone: false,
                 boneSize: 10f, scaleFactor: 1f, versionIndex: 3, isAscii: false);
         }
+
+        var hierarchyDiagnostics = new List<ExportDiagnostic>();
+        for (int i = 0; i < closure.MissingDependencies.Count; i++)
+        {
+            var dep = closure.MissingDependencies[i];
+            hierarchyDiagnostics.Add(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Warning,
+                Outcome = ExportItemOutcome.Partial,
+                Code = "MissingSceneDependency",
+                AssetType = "SerializedFile",
+                AssetName = dep,
+                SourceFile = dep,
+                Message = $"External dependency '{dep}' referenced by hierarchy '{primary.m_Name}' could not be loaded."
+            });
+        }
+
         if (mode == "merge-glb")
-            WriteGlb("merged.glb", new ModelConverter(primary.m_Name, roots, ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture));
+        {
+            using var model = new ModelConverter(primary.m_Name, roots, ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture);
+            WriteGlb("merged.glb", model);
+            int partialCount = hierarchyDiagnostics.Count;
+            var status = ExportReport.ComputeOutcomeStatus(roots.Count, 0, partialCount, 0);
+            return BuildSingleObjectReport(
+                primaryRef,
+                mode,
+                finalDestination,
+                status,
+                elapsedMs: 0,
+                exportedCount: roots.Count,
+                skippedCount: 0,
+                partialCount: partialCount,
+                failedCount: 0,
+                diagnostics: hierarchyDiagnostics,
+                missingDependencies: closure.MissingDependencies);
+        }
         else
+        {
+            int exportedRoots = 0;
+            int failedRoots = 0;
             for (int i = 0; i < roots.Count; i++)
             {
-                var name = AssetExportHelper.SanitizeExportFileName(roots[i].m_Name);
-                WriteGlb($"{i + 1}-{name}.glb", new ModelConverter(roots[i], ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture));
+                token.ThrowIfCancellationRequested();
+                var root = roots[i];
+                var name = AssetExportHelper.SanitizeExportFileName(root.m_Name);
+                try
+                {
+                    using var model = new ModelConverter(root, ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture);
+                    WriteGlb($"{i + 1}-{name}.glb", model);
+                    exportedRoots++;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    failedRoots++;
+                    hierarchyDiagnostics.Add(new ExportDiagnostic
+                    {
+                        Severity = ExportDiagnosticSeverity.Error,
+                        Outcome = ExportItemOutcome.Failed,
+                        Code = "SplitGlbExportError",
+                        AssetType = "GameObject",
+                        AssetName = root.m_Name ?? string.Empty,
+                        SourceFile = root.assetsFile?.fileName ?? string.Empty,
+                        PathId = root.m_PathID,
+                        Message = $"Failed to export root '{root.m_Name}' (PathID={root.m_PathID}) in split-glb mode: {ex.Message}"
+                    });
+                }
             }
+
+            if (exportedRoots == 0)
+            {
+                throw new ObjectExportFailureException(
+                    $"Failed to export all {roots.Count} root GameObject(s) in split-glb mode.",
+                    hierarchyDiagnostics,
+                    closure.MissingDependencies);
+            }
+
+            int partialCount = 0;
+            for (int i = 0; i < hierarchyDiagnostics.Count; i++)
+            {
+                if (hierarchyDiagnostics[i].Outcome == ExportItemOutcome.Partial)
+                {
+                    partialCount++;
+                }
+            }
+
+            var status = ExportReport.ComputeOutcomeStatus(
+                exportedCount: exportedRoots,
+                skippedCount: 0,
+                partialCount: partialCount,
+                failedCount: failedRoots);
+
+            return BuildSingleObjectReport(
+                primaryRef,
+                mode,
+                finalDestination,
+                status,
+                elapsedMs: 0,
+                exportedCount: exportedRoots,
+                skippedCount: 0,
+                partialCount: partialCount,
+                failedCount: failedRoots,
+                diagnostics: hierarchyDiagnostics,
+                missingDependencies: closure.MissingDependencies);
+        }
+    }
+
+    private sealed class ObjectExportFailureException : IOException
+    {
+        public List<ExportDiagnostic> Diagnostics { get; }
+        public List<string> MissingDependencies { get; }
+
+        public ObjectExportFailureException(
+            string message,
+            IReadOnlyList<ExportDiagnostic>? diagnostics = null,
+            IReadOnlyList<string>? missingDependencies = null)
+            : base(message)
+        {
+            Diagnostics = diagnostics != null ? new List<ExportDiagnostic>(diagnostics) : new List<ExportDiagnostic>();
+            MissingDependencies = missingDependencies != null ? new List<string>(missingDependencies) : new List<string>();
+        }
+    }
+
+    private static string ResolveAssetTypeLabel(ExportObjectReference reference)
+    {
+        if (reference.File != null
+            && reference.File.ObjectInfoDic != null
+            && reference.File.ObjectInfoDic.TryGetValue(reference.PathID, out var info)
+            && info != null)
+        {
+            return ClassIDTypeHelper.FromClassId(info.classID).ToString();
+        }
+
+        return "Object";
+    }
+
+    private static ExportReport RebaseReportElapsedAndDestination(ExportReport report, string finalDestination, long elapsedMs)
+    {
+        return new ExportReport
+        {
+            SchemaVersion = report.SchemaVersion,
+            Operation = report.Operation,
+            Status = report.Status,
+            ExporterVersion = report.ExporterVersion,
+            CommitHash = report.CommitHash,
+            BuildChannel = report.BuildChannel,
+            TimestampUtc = report.TimestampUtc,
+            ElapsedMs = elapsedMs > 0 ? elapsedMs : report.ElapsedMs,
+            InputPath = report.InputPath,
+            OutputDirectory = finalDestination,
+            DryRun = report.DryRun,
+            Options = new SortedDictionary<string, string>(report.Options, StringComparer.Ordinal),
+            ExportedCount = report.ExportedCount,
+            SkippedCount = report.SkippedCount,
+            PartialCount = report.PartialCount,
+            FailedCount = report.FailedCount,
+            CancelledCount = report.CancelledCount,
+            MissingDependencies = new List<string>(report.MissingDependencies),
+            Diagnostics = new List<ExportDiagnostic>(report.Diagnostics)
+        };
+    }
+
+    private static ExportReport BuildSingleObjectSuccessReport(
+        ExportObjectReference primary,
+        string mode,
+        string destination,
+        long elapsedMs,
+        int exportedCount)
+    {
+        return BuildSingleObjectReport(
+            primary,
+            mode,
+            destination,
+            ExportOutcomeStatus.Completed,
+            elapsedMs,
+            exportedCount,
+            skippedCount: 0,
+            partialCount: 0,
+            failedCount: 0,
+            diagnostics: new List<ExportDiagnostic>());
+    }
+
+    private static ExportReport BuildSingleObjectReport(
+        ExportObjectReference primary,
+        string mode,
+        string destination,
+        ExportOutcomeStatus status,
+        long elapsedMs,
+        int exportedCount,
+        int skippedCount,
+        int partialCount,
+        int failedCount,
+        List<ExportDiagnostic> diagnostics,
+        IReadOnlyList<string>? missingDependencies = null,
+        int cancelledCount = 0)
+    {
+        var identity = ExportBuildIdentity.Resolve(typeof(ObjectExportService).Assembly);
+        return new ExportReport
+        {
+            Operation = $"ObjectExport:{mode}",
+            Status = status,
+            ExporterVersion = identity.DisplayVersion,
+            CommitHash = identity.CommitHash,
+            BuildChannel = identity.BuildChannel,
+            ElapsedMs = elapsedMs,
+            InputPath = primary.File?.originalPath ?? primary.File?.fileName ?? string.Empty,
+            OutputDirectory = destination ?? string.Empty,
+            Options = new SortedDictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["mode"] = mode ?? string.Empty,
+                ["pathId"] = primary.PathID.ToString(CultureInfo.InvariantCulture),
+                ["sourceFile"] = primary.File?.fileName ?? string.Empty
+            },
+            ExportedCount = exportedCount,
+            SkippedCount = skippedCount,
+            PartialCount = partialCount,
+            FailedCount = failedCount,
+            CancelledCount = cancelledCount,
+            MissingDependencies = missingDependencies != null ? new List<string>(missingDependencies) : new List<string>(),
+            Diagnostics = new List<ExportDiagnostic>(diagnostics)
+        };
+    }
+
+    private static ExportReport BuildObjectExportFailureReport(
+        ExportObjectReference primary,
+        string mode,
+        string destination,
+        string errorMessage,
+        long elapsedMs,
+        IReadOnlyList<ExportDiagnostic>? existingDiagnostics = null,
+        IReadOnlyList<string>? missingDependencies = null)
+    {
+        var diagnostics = existingDiagnostics != null
+            ? new List<ExportDiagnostic>(existingDiagnostics)
+            : new List<ExportDiagnostic>();
+        bool hasFailure = false;
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            if (diagnostics[i].Outcome == ExportItemOutcome.Failed)
+            {
+                hasFailure = true;
+                break;
+            }
+        }
+        if (!hasFailure)
+        {
+            diagnostics.Add(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Error,
+                Outcome = ExportItemOutcome.Failed,
+                Code = "ObjectExportError",
+                AssetType = ResolveAssetTypeLabel(primary),
+                SourceFile = primary.File?.fileName ?? string.Empty,
+                PathId = primary.PathID,
+                FieldOrResource = mode ?? string.Empty,
+                Message = errorMessage
+            });
+        }
+
+        int failedCount = 0;
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            if (diagnostics[i].Outcome == ExportItemOutcome.Failed)
+            {
+                failedCount++;
+            }
+        }
+
+        return BuildSingleObjectReport(
+            primary,
+            mode ?? string.Empty,
+            destination,
+            ExportOutcomeStatus.Failed,
+            elapsedMs,
+            exportedCount: 0,
+            skippedCount: 0,
+            partialCount: 0,
+            failedCount: Math.Max(1, failedCount),
+            diagnostics: diagnostics,
+            missingDependencies: missingDependencies);
+    }
+
+    private static ExportReport BuildObjectExportCancelledReport(
+        ExportObjectReference primary,
+        string mode,
+        string destination,
+        long elapsedMs)
+    {
+        return BuildSingleObjectReport(
+            primary,
+            mode,
+            destination,
+            ExportOutcomeStatus.Cancelled,
+            elapsedMs,
+            exportedCount: 0,
+            skippedCount: 0,
+            partialCount: 0,
+            failedCount: 0,
+            diagnostics: new List<ExportDiagnostic>
+            {
+                new()
+                {
+                    Severity = ExportDiagnosticSeverity.Warning,
+                    Outcome = ExportItemOutcome.Cancelled,
+                    Code = "ExportCancelled",
+                    AssetType = ResolveAssetTypeLabel(primary),
+                    SourceFile = primary.File?.fileName ?? string.Empty,
+                    PathId = primary.PathID,
+                    FieldOrResource = mode ?? string.Empty,
+                    Message = $"Object export ({mode}) cancelled."
+                }
+            },
+            cancelledCount: 1);
+    }
+
+    private static ExportReport BuildBatchReport(
+        string mode,
+        string destination,
+        ExportOutcomeStatus status,
+        long elapsedMs,
+        int exportedCount,
+        int skippedCount,
+        int partialCount,
+        int failedCount,
+        int cancelledCount,
+        HashSet<string> missingDependencies,
+        List<ExportDiagnostic> diagnostics)
+    {
+        var identity = ExportBuildIdentity.Resolve(typeof(ObjectExportService).Assembly);
+        return new ExportReport
+        {
+            Operation = $"ObjectBatchExport:{mode}",
+            Status = status,
+            ExporterVersion = identity.DisplayVersion,
+            CommitHash = identity.CommitHash,
+            BuildChannel = identity.BuildChannel,
+            ElapsedMs = elapsedMs,
+            OutputDirectory = destination ?? string.Empty,
+            Options = new SortedDictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["mode"] = mode ?? string.Empty
+            },
+            ExportedCount = exportedCount,
+            SkippedCount = skippedCount,
+            PartialCount = partialCount,
+            FailedCount = failedCount,
+            CancelledCount = cancelledCount,
+            MissingDependencies = missingDependencies.OrderBy(static d => d, StringComparer.Ordinal).ToList(),
+            Diagnostics = diagnostics
+        };
+    }
+
+    private static ExportReport BuildExtractBundleReport(
+        string input,
+        string destination,
+        ExportOutcomeStatus status,
+        long elapsedMs,
+        int exportedCount,
+        int failedCount,
+        int cancelledCount,
+        List<ExportDiagnostic> diagnostics)
+    {
+        var identity = ExportBuildIdentity.Resolve(typeof(ObjectExportService).Assembly);
+        return new ExportReport
+        {
+            Operation = "BundleExtraction",
+            Status = status,
+            ExporterVersion = identity.DisplayVersion,
+            CommitHash = identity.CommitHash,
+            BuildChannel = identity.BuildChannel,
+            ElapsedMs = elapsedMs,
+            InputPath = input ?? string.Empty,
+            OutputDirectory = destination ?? string.Empty,
+            ExportedCount = exportedCount,
+            SkippedCount = 0,
+            PartialCount = 0,
+            FailedCount = failedCount,
+            CancelledCount = cancelledCount,
+            Diagnostics = diagnostics
+        };
     }
 
     private static string? ResolveSourcePathFromProjectIndex(AssetsManager manager, string serializedFileName)

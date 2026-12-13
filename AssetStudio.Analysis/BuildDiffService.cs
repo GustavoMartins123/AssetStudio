@@ -113,7 +113,7 @@ namespace AssetStudio.Analysis
             "Content not verified: assets were matched by name, type, size and container only, and files by size, timestamp and a sampled hash. Turn on \"Verify content\" to compare the real bytes.";
 
         internal const string FullContentScopeNote =
-            "Content verified: files with the same size were compared byte by byte. For assets, whole source files were compared first and only files that differ were opened; each asset's own bytes plus the texture, audio, mesh and video data it streams from .resS/.resource files were compared. A changed dependency (for example a texture used by a material) is reported on that dependency, not on the assets that reference it.";
+            "Content verified: files with the same size were compared byte by byte. For assets, whole source files and sibling .resS/.resource files were compared first and only containers that differ were opened; every serialized Unity asset class (including MonoBehaviour, Material, Shader, Sprite, AnimationClip, Font, TextAsset, Texture2D, AudioClip, Mesh, and VideoClip) was verified by SHA-256 over its full serialized bytes plus any .resS/.resource streamed ranges. A changed dependency (for example a texture used by a material) is reported on that dependency, not on the assets that reference it.";
 
         public static BuildDiffReport CompareFolders(
             string baselineFolder,
@@ -726,7 +726,11 @@ namespace AssetStudio.Analysis
                 if (verifyContent && baseInfo.Size == targetInfo.Size && baseInfo.Kind == targetInfo.Kind)
                 {
                     var timestampOnly = baseInfo.LastWriteTimeUtcTicks != targetInfo.LastWriteTimeUtcTicks;
-                    if (BuildDiffContentVerifier.FilesHaveIdenticalBytes(baseInfo.Path, targetInfo.Path, ct))
+                    if (!BuildDiffContentVerifier.TryFilesHaveIdenticalBytes(baseInfo.Path, targetInfo.Path, ct, out var identicalBytes))
+                    {
+                        unchangedDetail = "Metadata unchanged (file content not verified: source file is no longer on disk)";
+                    }
+                    else if (identicalBytes)
                     {
                         diffs.Clear();
                         unchangedDetail = timestampOnly ? "Identical bytes (timestamp changed)" : "Identical bytes";

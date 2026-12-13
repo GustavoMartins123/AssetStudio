@@ -46,7 +46,27 @@ public sealed class UiLayoutResult
         = new Dictionary<UiPreviewComputedRect, IReadOnlyList<UiMaskClipEntry>>();
 }
 
-internal readonly record struct UiMaskClipEntry(SKMatrix WorldMatrix, SKRect LocalClipRect);
+internal readonly record struct UiMaskClipEntry(
+    SKMatrix WorldMatrix,
+    SKRect LocalClipRect,
+    bool IsRectMask2D,
+    Vector2 Softness,
+    UiPreviewNode? MaskNode,
+    bool RequiresAlphaMaskPass);
+
+public readonly record struct UiRichTextSpan(
+    string Text,
+    SKColor? ColorOverride,
+    byte? AlphaOverride,
+    SKColor? MarkColor,
+    float? AbsSize,
+    float SizeMultiplier,
+    float SizeDelta,
+    bool Bold,
+    bool Italic,
+    bool Underline,
+    bool Strikethrough,
+    bool IsLineBreak);
 
 public sealed class UiRenderLayoutCache
 {
@@ -59,13 +79,113 @@ public sealed class UiRenderLayoutCache
 }
 
 /// <summary>
+/// Reusable per-viewport render state holding pooled Skia paints, paths, color filter cache,
+/// and cached layout results so interactive GPU zoom/pan runs with near-zero per-frame allocations.
+/// </summary>
+public sealed class UiCanvasRenderSession : IDisposable
+{
+    internal readonly SKPaint BackdropPaint = new() { Style = SKPaintStyle.Fill, IsAntialias = false, BlendMode = SKBlendMode.Src };
+    internal readonly SKPaint FillPaint = new() { Style = SKPaintStyle.Fill, IsAntialias = true };
+    internal readonly SKPaint StrokePaint = new() { Style = SKPaintStyle.Stroke, IsAntialias = true };
+    internal readonly SKPaint ImagePaint = new() { IsAntialias = true };
+    internal readonly SKPaint MaskImagePaint = new() { IsAntialias = true, BlendMode = SKBlendMode.DstIn };
+    internal readonly SKPaint ClearPaint = new() { Style = SKPaintStyle.Fill, IsAntialias = false, BlendMode = SKBlendMode.Clear };
+    internal readonly SKPaint TextPaint = new() { IsAntialias = true };
+    internal readonly SKPaint TextOutlinePaint = new() { Style = SKPaintStyle.Stroke, StrokeJoin = SKStrokeJoin.Round, StrokeCap = SKStrokeCap.Round, IsAntialias = true };
+    internal readonly SKPaint DecoPaint = new() { Style = SKPaintStyle.Stroke, IsAntialias = true };
+    internal readonly SKPath ScratchPath = new();
+    internal readonly SKPathEffect DashEffect = SKPathEffect.CreateDash(new[] { 4f, 4f }, 0f);
+
+    private SKColor _cachedFilterColor;
+    private SKColorFilter? _cachedFilter;
+
+    private UiPreviewDocument? _cachedLayoutDoc;
+    private int _cachedScreenWidth;
+    private int _cachedScreenHeight;
+    private bool _cachedShowInactive;
+    private UiLayoutResult? _cachedLayout;
+    private bool _disposed;
+
+    internal SKColorFilter? GetModulateFilter(SKColor tint)
+    {
+        if (tint == SKColors.White)
+        {
+            return null;
+        }
+
+        if (_cachedFilter != null && _cachedFilterColor == tint)
+        {
+            return _cachedFilter;
+        }
+
+        _cachedFilter?.Dispose();
+        _cachedFilterColor = tint;
+        _cachedFilter = SKColorFilter.CreateBlendMode(tint, SKBlendMode.Modulate);
+        return _cachedFilter;
+    }
+
+    internal UiLayoutResult GetOrComputeLayout(UiPreviewDocument doc, int screenWidth, int screenHeight, bool showInactive)
+    {
+        if (_cachedLayout != null
+            && ReferenceEquals(_cachedLayoutDoc, doc)
+            && _cachedScreenWidth == screenWidth
+            && _cachedScreenHeight == screenHeight
+            && _cachedShowInactive == showInactive)
+        {
+            return _cachedLayout;
+        }
+
+        var layout = UiCanvasPreviewRenderer.ComputeLayout(doc, screenWidth, screenHeight, showInactive);
+        _cachedLayoutDoc = doc;
+        _cachedScreenWidth = screenWidth;
+        _cachedScreenHeight = screenHeight;
+        _cachedShowInactive = showInactive;
+        _cachedLayout = layout;
+        return layout;
+    }
+
+    public void InvalidateLayout()
+    {
+        _cachedLayoutDoc = null;
+        _cachedLayout = null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+
+        _cachedLayoutDoc = null;
+        _cachedLayout = null;
+        _cachedFilter?.Dispose();
+        _cachedFilter = null;
+        BackdropPaint.Dispose();
+        FillPaint.Dispose();
+        StrokePaint.Dispose();
+        ImagePaint.Dispose();
+        MaskImagePaint.Dispose();
+        ClearPaint.Dispose();
+        TextPaint.Dispose();
+        TextOutlinePaint.Dispose();
+        DecoPaint.Dispose();
+        ScratchPath.Dispose();
+        DashEffect.Dispose();
+    }
+}
+
+/// <summary>
 /// Pure-C# Unity UI layout engine (CanvasScaler, RectTransform, Horizontal/Vertical/Grid LayoutGroups,
 /// CanvasGroup alpha inheritance, Mask/RectMask2D clipping) and SkiaSharp 3.x frame renderer with hit-testing.
 /// </summary>
 public static class UiCanvasPreviewRenderer
 {
     private static readonly SKSamplingOptions LinearSampling = new(SKFilterMode.Linear, SKMipmapMode.Linear);
+    private static readonly SKSamplingOptions NearestSampling = new(SKFilterMode.Nearest, SKMipmapMode.None);
     private static readonly ConcurrentDictionary<string, SKTypeface?> SystemTypefaceCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Lazy<SKShader> CheckerBackdropShader = new(CreateCheckerBackdropShader);
 
     private static readonly Dictionary<string, SKColor> NamedRichTextColors = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -96,11 +216,29 @@ public static class UiCanvasPreviewRenderer
 
     private static readonly HashSet<string> KnownStrippedTmpTags = new(StringComparer.OrdinalIgnoreCase)
     {
-        "alpha", "align", "allcaps", "br", "cspace", "font", "font-weight", "gradient",
-        "indent", "line-height", "line-indent", "link", "lowercase", "margin", "mark",
-        "material", "mspace", "nobr", "page", "pos", "rotate", "smallcaps", "space",
-        "sprite", "strikethrough", "style", "sub", "sup", "uppercase", "voffset", "width"
+        "align", "cspace", "font", "font-weight", "gradient",
+        "indent", "line-height", "line-indent", "link", "margin",
+        "material", "mspace", "nobr", "page", "pos", "rotate",
+        "space", "sprite", "style", "sub", "sup", "voffset", "width"
     };
+
+    private static SKShader CreateCheckerBackdropShader()
+    {
+        const int cell = 16;
+        using var tileBmp = new SKBitmap(new SKImageInfo(cell * 2, cell * 2, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var c = new SKCanvas(tileBmp))
+        {
+            using var p = new SKPaint { Style = SKPaintStyle.Fill, IsAntialias = false, BlendMode = SKBlendMode.Src };
+            p.Color = new SKColor(0x24, 0x28, 0x31, 0xFF);
+            c.DrawRect(0, 0, cell * 2, cell * 2, p);
+            p.Color = new SKColor(0x32, 0x37, 0x42, 0xFF);
+            c.DrawRect(0, 0, cell, cell, p);
+            c.DrawRect(cell, cell, cell, cell, p);
+        }
+
+        using var tileImg = SKImage.FromBitmap(tileBmp);
+        return tileImg.ToShader(SKShaderTileMode.Repeat, SKShaderTileMode.Repeat);
+    }
 
     public static (float CanvasWidth, float CanvasHeight, float ScaleFactor) ComputeCanvasMetrics(
         UiPreviewScalerSettings? scaler,
@@ -245,147 +383,12 @@ public static class UiCanvasPreviewRenderer
         int vpW = Math.Clamp(viewportWidth, 16, 8192);
         int vpH = Math.Clamp(viewportHeight, 16, 8192);
 
-        var layout = ComputeLayout(doc, options.ScreenWidth, options.ScreenHeight, options.ShowInactive);
-
-        // Compute Canvas -> Viewport matrix (fit with comfortable padding when DrawCanvasFrame is true, or 1:1 exact fit when exporting).
-        float marginFraction = options.DrawCanvasFrame ? 0.90f : 1.0f;
-        float safeZoom = Math.Clamp(options.Zoom, 0.05f, 16f);
-        float fitScale = MathF.Min(
-            (vpW * marginFraction) / MathF.Max(1f, layout.CanvasWidth),
-            (vpH * marginFraction) / MathF.Max(1f, layout.CanvasHeight));
-        float totalScale = fitScale * safeZoom;
-
-        float canvasCenterScreenX = vpW * 0.5f + options.PanX;
-        float canvasCenterScreenY = vpH * 0.5f + options.PanY;
-        float originX = canvasCenterScreenX - layout.CanvasWidth * 0.5f * totalScale;
-        float originY = canvasCenterScreenY - layout.CanvasHeight * 0.5f * totalScale;
-
-        var canvasToViewport = SKMatrix.Concat(
-            SKMatrix.CreateTranslation(originX, originY),
-            SKMatrix.CreateScale(totalScale, totalScale));
-
-        if (!canvasToViewport.TryInvert(out var viewportToCanvas))
-        {
-            viewportToCanvas = SKMatrix.Identity;
-        }
-
-        var canvasRectInCanvasSpace = new SKRect(0f, 0f, layout.CanvasWidth, layout.CanvasHeight);
-        var canvasViewportRect = canvasToViewport.MapRect(canvasRectInCanvasSpace);
-
-        layoutCache = new UiRenderLayoutCache
-        {
-            Layout = layout,
-            CanvasToViewportMatrix = canvasToViewport,
-            ViewportToCanvasMatrix = viewportToCanvas,
-            CanvasViewportRect = canvasViewportRect,
-            ViewportWidth = vpW,
-            ViewportHeight = vpH
-        };
-
         var imageInfo = new SKImageInfo(vpW, vpH, SKColorType.Bgra8888, SKAlphaType.Premul);
         var bitmap = new SKBitmap(imageInfo);
-        var imageCache = new Dictionary<SKBitmap, SKImage>();
-
         try
         {
             using var canvas = new SKCanvas(bitmap);
-
-            // 1. Backdrop
-            DrawBackdrop(canvas, vpW, vpH, options.Backdrop);
-
-            // 2. Canvas frame drop shadow & backdrop plate
-            if (options.DrawCanvasFrame)
-            {
-                DrawCanvasFrameUnderlay(canvas, canvasViewportRect, options.Backdrop);
-            }
-
-            // 3. Render UI elements in sorted painter's order (clipped optionally to canvas frame or free)
-            float refPpu = doc.Scaler.ReferencePixelsPerUnit > 0f ? doc.Scaler.ReferencePixelsPerUnit : 100f;
-            for (int i = 0; i < layout.ComputedRects.Count; i++)
-            {
-                var computed = layout.ComputedRects[i];
-                if (!computed.IsVisible || computed.EffectiveAlpha <= 0.001f)
-                {
-                    continue;
-                }
-
-                var node = computed.Node;
-                if (!node.HasVisualComponent)
-                {
-                    continue;
-                }
-
-                // Honor Mask.ShowMaskGraphic == false (suppresses mask graphic on the mask node itself while keeping children clipped)
-                bool suppressMaskGraphic = node.Mask != null && !node.Mask.IsRectMask2D && !node.Mask.ShowMaskGraphic;
-
-                canvas.Save();
-                try
-                {
-                    // Apply ancestor Mask / RectMask2D clips in exact oriented mask space
-                    if (layout.MaskClipsByRect.TryGetValue(computed, out var clips))
-                    {
-                        for (int c = 0; c < clips.Count; c++)
-                        {
-                            var clip = clips[c];
-                            canvas.SetMatrix(SKMatrix.Concat(canvasToViewport, clip.WorldMatrix));
-                            canvas.ClipRect(clip.LocalClipRect, SKClipOperation.Intersect, antialias: true);
-                        }
-                    }
-
-                    // Set matrix to node's local Skia space (origin at pivot, Y-down)
-                    canvas.SetMatrix(SKMatrix.Concat(canvasToViewport, computed.WorldMatrix));
-
-                    if (!suppressMaskGraphic)
-                    {
-                        if (node.Image != null)
-                        {
-                            DrawImageNode(canvas, computed.LocalRect, node.Image, computed.EffectiveAlpha, refPpu, doc.Resources, imageCache);
-                        }
-                        if (node.RawImage != null)
-                        {
-                            DrawRawImageNode(canvas, computed.LocalRect, node.RawImage, computed.EffectiveAlpha, doc.Resources, imageCache);
-                        }
-                    }
-
-                    if (node.LegacyText != null)
-                    {
-                        DrawLegacyTextNode(canvas, computed.LocalRect, node.LegacyText, computed.EffectiveAlpha, doc.Resources);
-                    }
-
-                    if (node.TmpText != null)
-                    {
-                        DrawTmpTextNode(canvas, computed.LocalRect, node.TmpText, computed.EffectiveAlpha, doc.Resources, imageCache);
-                    }
-                }
-                finally
-                {
-                    canvas.Restore();
-                }
-            }
-
-            // 4. Canvas outer hairline border & resolution badge
-            if (options.DrawCanvasFrame)
-            {
-                DrawCanvasFrameBorder(canvas, canvasViewportRect);
-            }
-
-            if (options.DrawResolutionBadge && options.DrawCanvasFrame)
-            {
-                DrawResolutionBadge(canvas, canvasViewportRect, layout, vpW, vpH);
-            }
-
-            // 5. Bounds wireframe overlay
-            if (options.ShowBounds)
-            {
-                DrawBoundsOverlay(canvas, layout, canvasToViewport, options.SelectedPathId);
-            }
-
-            // 6. Selected element highlight + anchor gizmos
-            if (options.SelectedPathId != 0 && layout.ByPathId.TryGetValue(options.SelectedPathId, out var selectedRect))
-            {
-                DrawSelectionOverlay(canvas, selectedRect, canvasToViewport, options.ShowAnchors);
-            }
-
+            RenderToCanvas(canvas, doc, options, vpW, vpH, out layoutCache, isGpuCanvas: false, session: null);
             canvas.Flush();
             return bitmap;
         }
@@ -394,13 +397,520 @@ public static class UiCanvasPreviewRenderer
             bitmap.Dispose();
             throw;
         }
-        finally
+    }
+
+    public static void RenderToCanvas(
+        SKCanvas canvas,
+        UiPreviewDocument doc,
+        UiRenderOptions options,
+        int viewportWidth,
+        int viewportHeight,
+        out UiRenderLayoutCache layoutCache,
+        bool isGpuCanvas = false,
+        UiCanvasRenderSession? session = null)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(options);
+
+        int vpW = Math.Clamp(viewportWidth, 16, 8192);
+        int vpH = Math.Clamp(viewportHeight, 16, 8192);
+
+        UiCanvasRenderSession? ownedSession = session == null ? new UiCanvasRenderSession() : null;
+        var activeSession = session ?? ownedSession!;
+
+        try
         {
-            foreach (var img in imageCache.Values)
+            var layout = session != null
+                ? session.GetOrComputeLayout(doc, options.ScreenWidth, options.ScreenHeight, options.ShowInactive)
+                : ComputeLayout(doc, options.ScreenWidth, options.ScreenHeight, options.ShowInactive);
+
+            // Compute Canvas -> Viewport matrix (fit with comfortable padding when DrawCanvasFrame is true, or 1:1 exact fit when exporting).
+            float marginFraction = options.DrawCanvasFrame ? 0.90f : 1.0f;
+            float safeZoom = Math.Clamp(options.Zoom, 0.05f, 16f);
+            float fitScale = MathF.Min(
+                (vpW * marginFraction) / MathF.Max(1f, layout.CanvasWidth),
+                (vpH * marginFraction) / MathF.Max(1f, layout.CanvasHeight));
+            float totalScale = fitScale * safeZoom;
+
+            float canvasCenterScreenX = vpW * 0.5f + options.PanX;
+            float canvasCenterScreenY = vpH * 0.5f + options.PanY;
+            float originX = canvasCenterScreenX - layout.CanvasWidth * 0.5f * totalScale;
+            float originY = canvasCenterScreenY - layout.CanvasHeight * 0.5f * totalScale;
+
+            var canvasToViewport = SKMatrix.Concat(
+                SKMatrix.CreateTranslation(originX, originY),
+                SKMatrix.CreateScale(totalScale, totalScale));
+
+            if (!canvasToViewport.TryInvert(out var viewportToCanvas))
             {
-                img.Dispose();
+                viewportToCanvas = SKMatrix.Identity;
+            }
+
+            var canvasRectInCanvasSpace = new SKRect(0f, 0f, layout.CanvasWidth, layout.CanvasHeight);
+            var canvasViewportRect = canvasToViewport.MapRect(canvasRectInCanvasSpace);
+
+            layoutCache = new UiRenderLayoutCache
+            {
+                Layout = layout,
+                CanvasToViewportMatrix = canvasToViewport,
+                ViewportToCanvasMatrix = viewportToCanvas,
+                CanvasViewportRect = canvasViewportRect,
+                ViewportWidth = vpW,
+                ViewportHeight = vpH
+            };
+
+            // Preserve Avalonia's active compositor matrix (control offset + DPI scale) while rendering into viewport space.
+            var baseMatrix = canvas.TotalMatrix;
+            var baseCanvasToSurface = SKMatrix.Concat(baseMatrix, canvasToViewport);
+
+            // 1. Backdrop (DrawRect with SKBlendMode.Src respects viewport clip rect on Avalonia's shared compositor canvas)
+            DrawBackdrop(canvas, vpW, vpH, options.Backdrop, activeSession);
+
+            // 2. Canvas frame drop shadow & backdrop plate
+            if (options.DrawCanvasFrame)
+            {
+                DrawCanvasFrameUnderlay(canvas, canvasViewportRect, options.Backdrop, activeSession);
+            }
+
+            // 3. Render UI elements in sorted painter's order with hierarchical Mask / RectMask2D clipping
+            float refPpu = doc.Scaler.ReferencePixelsPerUnit > 0f ? doc.Scaler.ReferencePixelsPerUnit : 100f;
+            var rects = layout.ComputedRects;
+            int count = rects.Count;
+
+            for (int i = 0; i < count; i++)
+            {
+                var computed = rects[i];
+                if (!IsRenderableVisualNode(computed))
+                {
+                    continue;
+                }
+
+                layout.MaskClipsByRect.TryGetValue(computed, out var clips);
+                if (clips != null && HasAnyAlphaMaskPass(clips))
+                {
+                    // Batch contiguous visible nodes sharing the exact same mask stack into one SaveLayer + DstIn pass
+                    int batchEnd = i;
+                    for (int j = i + 1; j < count; j++)
+                    {
+                        var candidate = rects[j];
+                        if (!IsRenderableVisualNode(candidate))
+                        {
+                            batchEnd = j;
+                            continue;
+                        }
+
+                        layout.MaskClipsByRect.TryGetValue(candidate, out var candClips);
+                        if (!MaskClipStacksEqual(clips, candClips))
+                        {
+                            break;
+                        }
+                        batchEnd = j;
+                    }
+
+                    RenderAlphaMaskedBatch(
+                        canvas,
+                        baseMatrix,
+                        baseCanvasToSurface,
+                        rects,
+                        i,
+                        batchEnd,
+                        clips,
+                        refPpu,
+                        doc.Resources,
+                        activeSession);
+
+                    i = batchEnd;
+                    continue;
+                }
+
+                bool suppressMaskGraphic = computed.Node.Mask != null && !computed.Node.Mask.IsRectMask2D && !computed.Node.Mask.ShowMaskGraphic;
+
+                canvas.Save();
+                try
+                {
+                    // Apply ancestor RectMask2D / rectangular Mask clips in exact oriented mask space
+                    if (clips != null && clips.Count > 0)
+                    {
+                        bool emptyClip = false;
+                        for (int c = 0; c < clips.Count; c++)
+                        {
+                            var clip = clips[c];
+                            if (clip.LocalClipRect.Width <= 0.01f || clip.LocalClipRect.Height <= 0.01f)
+                            {
+                                emptyClip = true;
+                                break;
+                            }
+                            canvas.SetMatrix(SKMatrix.Concat(baseCanvasToSurface, clip.WorldMatrix));
+                            canvas.ClipRect(clip.LocalClipRect, SKClipOperation.Intersect, antialias: true);
+                        }
+
+                        if (emptyClip)
+                        {
+                            continue;
+                        }
+                    }
+
+                    // Set matrix to node's local Skia space (origin at pivot, Y-down), preserving base compositor transform
+                    canvas.SetMatrix(SKMatrix.Concat(baseCanvasToSurface, computed.WorldMatrix));
+                    DrawNodeVisuals(canvas, computed, suppressMaskGraphic, refPpu, doc.Resources, activeSession);
+                }
+                finally
+                {
+                    canvas.Restore();
+                }
+            }
+
+            // Ensure base matrix is active for viewport-space overlays
+            canvas.SetMatrix(baseMatrix);
+
+            // 4. Canvas outer hairline border & resolution badge
+            if (options.DrawCanvasFrame)
+            {
+                DrawCanvasFrameBorder(canvas, canvasViewportRect, activeSession);
+            }
+
+            if (options.DrawResolutionBadge && options.DrawCanvasFrame)
+            {
+                DrawResolutionBadge(canvas, canvasViewportRect, layout, vpW, vpH, activeSession);
+            }
+
+            // 5. Bounds wireframe overlay
+            if (options.ShowBounds)
+            {
+                DrawBoundsOverlay(canvas, layout, canvasToViewport, options.SelectedPathId, activeSession);
+            }
+
+            // 6. Selected element highlight + anchor gizmos
+            if (options.SelectedPathId != 0 && layout.ByPathId.TryGetValue(options.SelectedPathId, out var selectedRect))
+            {
+                DrawSelectionOverlay(canvas, selectedRect, canvasToViewport, options.ShowAnchors, activeSession);
             }
         }
+        finally
+        {
+            ownedSession?.Dispose();
+        }
+    }
+
+    private static bool IsRenderableVisualNode(UiPreviewComputedRect computed)
+    {
+        if (!computed.IsVisible || computed.EffectiveAlpha <= 0.001f)
+        {
+            return false;
+        }
+        var node = computed.Node;
+        if (!node.HasVisualComponent)
+        {
+            return false;
+        }
+        bool suppressMaskGraphic = node.Mask != null && !node.Mask.IsRectMask2D && !node.Mask.ShowMaskGraphic;
+        if (suppressMaskGraphic && node.LegacyText == null && node.TmpText == null)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private static bool HasAnyAlphaMaskPass(IReadOnlyList<UiMaskClipEntry> clips)
+    {
+        for (int i = 0; i < clips.Count; i++)
+        {
+            if (clips[i].RequiresAlphaMaskPass)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool MaskClipStacksEqual(IReadOnlyList<UiMaskClipEntry>? a, IReadOnlyList<UiMaskClipEntry>? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || b == null || a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            var ca = a[i];
+            var cb = b[i];
+            if (ca.IsRectMask2D != cb.IsRectMask2D
+                || ca.RequiresAlphaMaskPass != cb.RequiresAlphaMaskPass
+                || !ReferenceEquals(ca.MaskNode, cb.MaskNode)
+                || ca.LocalClipRect != cb.LocalClipRect
+                || ca.Softness != cb.Softness
+                || ca.WorldMatrix != cb.WorldMatrix)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void RenderAlphaMaskedBatch(
+        SKCanvas canvas,
+        SKMatrix baseMatrix,
+        SKMatrix baseCanvasToSurface,
+        IReadOnlyList<UiPreviewComputedRect> rects,
+        int startIndex,
+        int endIndex,
+        IReadOnlyList<UiMaskClipEntry> clips,
+        float refPpu,
+        UiPreviewResourceBank resources,
+        UiCanvasRenderSession session)
+    {
+        canvas.Save();
+        try
+        {
+            // 1. Apply all oriented rectangular / aspect / fill clips first to tightly bound the GPU SaveLayer
+            for (int c = 0; c < clips.Count; c++)
+            {
+                var clip = clips[c];
+                if (clip.LocalClipRect.Width <= 0.01f || clip.LocalClipRect.Height <= 0.01f)
+                {
+                    return;
+                }
+
+                canvas.SetMatrix(SKMatrix.Concat(baseCanvasToSurface, clip.WorldMatrix));
+                canvas.ClipRect(clip.LocalClipRect, SKClipOperation.Intersect, antialias: true);
+
+                if (!clip.IsRectMask2D && clip.MaskNode != null)
+                {
+                    var maskImg = clip.MaskNode.Image;
+                    var maskRaw = clip.MaskNode.RawImage;
+                    if (maskImg != null)
+                    {
+                        if (maskImg.Color.A <= 0.001f)
+                        {
+                            return;
+                        }
+
+                        var maskRect = clip.LocalClipRect;
+                        if (maskImg.PreserveAspect && (maskImg.ImageType == 0 || maskImg.ImageType == 3)
+                            && resources.TryGetBitmap(maskImg.ResourceKey, out var maskBmp) && maskBmp != null && maskBmp.Width > 0 && maskBmp.Height > 0)
+                        {
+                            maskRect = FitPreserveAspect(clip.LocalClipRect, maskBmp.Width, maskBmp.Height);
+                            canvas.ClipRect(maskRect, SKClipOperation.Intersect, antialias: true);
+                        }
+
+                        if (maskImg.ImageType == 3)
+                        {
+                            if (Math.Clamp(maskImg.FillAmount, 0f, 1f) <= 0.0001f)
+                            {
+                                return;
+                            }
+                            ApplyFillClipToCanvas(canvas, maskRect, maskImg, session);
+                        }
+                    }
+                    else if (maskRaw != null && maskRaw.Color.A <= 0.001f)
+                    {
+                        return;
+                    }
+                }
+            }
+
+            // 2. Open tightly-clipped transparent GPU layer for child batch
+            canvas.SetMatrix(baseMatrix);
+            canvas.SaveLayer(null);
+            try
+            {
+                // 3. Draw all contiguous masked children into the layer
+                for (int idx = startIndex; idx <= endIndex; idx++)
+                {
+                    var item = rects[idx];
+                    if (!IsRenderableVisualNode(item))
+                    {
+                        continue;
+                    }
+
+                    bool suppressGraphic = item.Node.Mask != null && !item.Node.Mask.IsRectMask2D && !item.Node.Mask.ShowMaskGraphic;
+                    canvas.SetMatrix(SKMatrix.Concat(baseCanvasToSurface, item.WorldMatrix));
+                    DrawNodeVisuals(canvas, item, suppressGraphic, refPpu, resources, session);
+                }
+
+                // 4. Multiply layer by each ancestor alpha mask using SKBlendMode.DstIn
+                for (int c = 0; c < clips.Count; c++)
+                {
+                    var clip = clips[c];
+                    if (!clip.RequiresAlphaMaskPass)
+                    {
+                        continue;
+                    }
+
+                    canvas.SetMatrix(SKMatrix.Concat(baseCanvasToSurface, clip.WorldMatrix));
+                    if (clip.IsRectMask2D)
+                    {
+                        ApplyRectMaskSoftnessDstIn(canvas, clip.LocalClipRect, clip.Softness, session);
+                    }
+                    else if (clip.MaskNode != null)
+                    {
+                        ApplySpriteMaskDstIn(canvas, clip.LocalClipRect, clip.MaskNode, refPpu, resources, session);
+                    }
+                }
+            }
+            finally
+            {
+                canvas.Restore(); // Composite masked layer back onto canvas
+            }
+        }
+        finally
+        {
+            canvas.Restore(); // Pop ClipRects & restore baseMatrix
+        }
+    }
+
+    private static void DrawNodeVisuals(
+        SKCanvas canvas,
+        UiPreviewComputedRect computed,
+        bool suppressMaskGraphic,
+        float refPpu,
+        UiPreviewResourceBank resources,
+        UiCanvasRenderSession session)
+    {
+        var node = computed.Node;
+        if (!suppressMaskGraphic)
+        {
+            if (node.Image != null)
+            {
+                DrawImageNode(canvas, computed.LocalRect, node.Image, computed.EffectiveAlpha, refPpu, resources, session);
+            }
+            if (node.RawImage != null)
+            {
+                DrawRawImageNode(canvas, computed.LocalRect, node.RawImage, computed.EffectiveAlpha, resources, session);
+            }
+        }
+
+        if (node.LegacyText != null)
+        {
+            DrawLegacyTextNode(canvas, computed.LocalRect, node.LegacyText, node.OutlineEffect, node.ShadowEffect, computed.EffectiveAlpha, resources, session);
+        }
+
+        if (node.TmpText != null)
+        {
+            DrawTmpTextNode(canvas, computed.LocalRect, node.TmpText, node.OutlineEffect, node.ShadowEffect, computed.EffectiveAlpha, resources, session);
+        }
+    }
+
+    private static void ApplyRectMaskSoftnessDstIn(SKCanvas canvas, SKRect clipRect, Vector2 softness, UiCanvasRenderSession session)
+    {
+        float w = clipRect.Width;
+        float h = clipRect.Height;
+        if (w <= 0.5f || h <= 0.5f)
+        {
+            return;
+        }
+
+        var paint = session.MaskImagePaint;
+        paint.ColorFilter = null;
+        paint.Color = SKColors.White;
+
+        float sx = MathF.Min(MathF.Max(0f, softness.X), w * 0.5f);
+        if (sx > 0.5f)
+        {
+            float p1 = Math.Clamp(sx / w, 0.0001f, 0.4999f);
+            float p2 = 1f - p1;
+            using var shaderX = SKShader.CreateLinearGradient(
+                new SKPoint(clipRect.Left, clipRect.MidY),
+                new SKPoint(clipRect.Right, clipRect.MidY),
+                new[] { SKColors.Transparent, SKColors.White, SKColors.White, SKColors.Transparent },
+                new[] { 0f, p1, p2, 1f },
+                SKShaderTileMode.Clamp);
+            paint.Shader = shaderX;
+            canvas.DrawRect(clipRect, paint);
+            paint.Shader = null;
+        }
+
+        float sy = MathF.Min(MathF.Max(0f, softness.Y), h * 0.5f);
+        if (sy > 0.5f)
+        {
+            float p1 = Math.Clamp(sy / h, 0.0001f, 0.4999f);
+            float p2 = 1f - p1;
+            using var shaderY = SKShader.CreateLinearGradient(
+                new SKPoint(clipRect.MidX, clipRect.Top),
+                new SKPoint(clipRect.MidX, clipRect.Bottom),
+                new[] { SKColors.Transparent, SKColors.White, SKColors.White, SKColors.Transparent },
+                new[] { 0f, p1, p2, 1f },
+                SKShaderTileMode.Clamp);
+            paint.Shader = shaderY;
+            canvas.DrawRect(clipRect, paint);
+            paint.Shader = null;
+        }
+    }
+
+    private static void ApplySpriteMaskDstIn(
+        SKCanvas canvas,
+        SKRect maskRect,
+        UiPreviewNode maskNode,
+        float refPpu,
+        UiPreviewResourceBank resources,
+        UiCanvasRenderSession session)
+    {
+        if (maskNode.Image != null)
+        {
+            var img = maskNode.Image;
+            if (!resources.TryGetBitmap(img.ResourceKey, out var bmp) || bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
+            {
+                return; // Solid rect mask already handled by ClipRect / FillClip
+            }
+
+            var skImg = resources.GetOrCreateImage(bmp);
+            var paint = session.MaskImagePaint;
+            paint.ColorFilter = null;
+            paint.Shader = null;
+            paint.Color = SKColors.White;
+
+            float ppuScale = ComputeImagePpuScale(refPpu, img);
+            switch (img.ImageType)
+            {
+                case 1: // Sliced
+                    DrawSlicedImage(canvas, skImg, bmp.Width, bmp.Height, maskRect, img.SpriteBorder, ppuScale, img.FillCenter, paint, session, clearUnfilledCenterForMask: true);
+                    break;
+
+                case 2: // Tiled
+                    DrawTiledImage(canvas, skImg, bmp.Width, bmp.Height, maskRect, img.SpriteBorder, ppuScale, img.FillCenter, paint, session, clearUnfilledCenterForMask: true);
+                    break;
+
+                case 3: // Filled (wedge already clipped before SaveLayer)
+                case 0: // Simple
+                default:
+                {
+                    var fitDst = img.PreserveAspect ? FitPreserveAspect(maskRect, bmp.Width, bmp.Height) : maskRect;
+                    canvas.DrawImage(skImg, new SKRect(0f, 0f, bmp.Width, bmp.Height), fitDst, LinearSampling, paint);
+                    break;
+                }
+            }
+            return;
+        }
+
+        if (maskNode.RawImage != null)
+        {
+            var raw = maskNode.RawImage;
+            if (!resources.TryGetBitmap(raw.ResourceKey, out var bmp) || bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
+            {
+                return;
+            }
+
+            var skImg = resources.GetOrCreateImage(bmp);
+            var paint = session.MaskImagePaint;
+            paint.ColorFilter = null;
+            paint.Shader = null;
+            paint.Color = SKColors.White;
+            DrawRawImageCore(canvas, skImg, bmp.Width, bmp.Height, maskRect, raw.UvRect, paint);
+        }
+    }
+
+    private static bool MaskRequiresAlphaPass(UiPreviewNode node)
+    {
+        if (node.Image != null)
+        {
+            if (!string.IsNullOrEmpty(node.Image.ResourceKey)) return true;
+            if (node.Image.ImageType == 3) return true; // Filled shape mask
+            if (node.Image.Color.A <= 0.001f) return true;
+        }
+        if (node.RawImage != null)
+        {
+            if (!string.IsNullOrEmpty(node.RawImage.ResourceKey)) return true;
+            if (node.RawImage.Color.A <= 0.001f) return true;
+        }
+        return false;
     }
 
     public static UiPreviewNode? HitTest(UiRenderLayoutCache? cache, float viewportX, float viewportY)
@@ -646,7 +1156,7 @@ public static class UiCanvasPreviewRenderer
         // Push Mask / RectMask2D clip for children (skip degenerate 0x0 runtime-sized ScrollRect viewports so child content stays inspectable)
         bool pushedMask = false;
         SKRect? childClipBounds = parentClipBounds;
-        if (node.Mask != null)
+        if (node.Mask != null && localRect.Width > 0.5f && localRect.Height > 0.5f)
         {
             var pad = node.Mask.Padding; // X=left, Y=bottom, Z=right, W=top
             var maskLocalClip = new SKRect(
@@ -657,16 +1167,23 @@ public static class UiCanvasPreviewRenderer
             if (maskLocalClip.Right < maskLocalClip.Left) maskLocalClip.Right = maskLocalClip.Left;
             if (maskLocalClip.Bottom < maskLocalClip.Top) maskLocalClip.Bottom = maskLocalClip.Top;
 
-            if (maskLocalClip.Width > 0.5f && maskLocalClip.Height > 0.5f)
-            {
-                maskStack.Add(new UiMaskClipEntry(worldMatrix, maskLocalClip));
-                pushedMask = true;
+            bool requiresAlphaPass = node.Mask.IsRectMask2D
+                ? (node.Mask.Softness.X > 0.5f || node.Mask.Softness.Y > 0.5f)
+                : MaskRequiresAlphaPass(node);
 
-                var maskWorldAabb = ComputeTransformedBounds(worldMatrix, maskLocalClip);
-                childClipBounds = parentClipBounds.HasValue
-                    ? SKRect.Intersect(parentClipBounds.Value, maskWorldAabb)
-                    : maskWorldAabb;
-            }
+            maskStack.Add(new UiMaskClipEntry(
+                worldMatrix,
+                maskLocalClip,
+                node.Mask.IsRectMask2D,
+                node.Mask.Softness,
+                node.Mask.IsRectMask2D ? null : node,
+                requiresAlphaPass));
+            pushedMask = true;
+
+            var maskWorldAabb = ComputeTransformedBounds(worldMatrix, maskLocalClip);
+            childClipBounds = parentClipBounds.HasValue
+                ? SKRect.Intersect(parentClipBounds.Value, maskWorldAabb)
+                : maskWorldAabb;
         }
 
         try
@@ -998,45 +1515,46 @@ public static class UiCanvasPreviewRenderer
     // Backdrop & Canvas Frame Rendering
     // -------------------------------------------------------------------------
 
-    private static void DrawBackdrop(SKCanvas canvas, int width, int height, UiBackdropMode mode)
+    private static void DrawBackdrop(SKCanvas canvas, int width, int height, UiBackdropMode mode, UiCanvasRenderSession session)
     {
+        var paint = session.BackdropPaint;
+        paint.Shader = null;
+        paint.ColorFilter = null;
+
         switch (mode)
         {
             case UiBackdropMode.Light:
-                canvas.Clear(new SKColor(0xE6, 0xE9, 0xEF, 0xFF));
+                paint.Color = new SKColor(0xE6, 0xE9, 0xEF, 0xFF);
+                canvas.DrawRect(0f, 0f, width, height, paint);
                 break;
 
             case UiBackdropMode.Slate:
-                canvas.Clear(new SKColor(0x26, 0x2B, 0x35, 0xFF));
+                paint.Color = new SKColor(0x26, 0x2B, 0x35, 0xFF);
+                canvas.DrawRect(0f, 0f, width, height, paint);
                 break;
 
             case UiBackdropMode.Checker:
-            {
-                var light = new SKColor(0x32, 0x37, 0x42, 0xFF);
-                var dark = new SKColor(0x24, 0x28, 0x31, 0xFF);
-                canvas.Clear(dark);
-                using var paint = new SKPaint { Color = light, Style = SKPaintStyle.Fill, IsAntialias = false };
-                const int cell = 16;
-                for (int y = 0; y < height; y += cell)
-                {
-                    int rowOffset = ((y / cell) & 1) * cell;
-                    for (int x = rowOffset; x < width; x += cell * 2)
-                    {
-                        canvas.DrawRect(x, y, cell, cell, paint);
-                    }
-                }
+                paint.Color = SKColors.White;
+                paint.Shader = CheckerBackdropShader.Value;
+                canvas.DrawRect(0f, 0f, width, height, paint);
+                paint.Shader = null;
                 break;
-            }
 
             case UiBackdropMode.Dark:
             default:
-                canvas.Clear(new SKColor(0x18, 0x1B, 0x22, 0xFF));
+                paint.Color = new SKColor(0x18, 0x1B, 0x22, 0xFF);
+                canvas.DrawRect(0f, 0f, width, height, paint);
                 break;
         }
     }
 
-    private static void DrawCanvasFrameUnderlay(SKCanvas canvas, SKRect canvasViewportRect, UiBackdropMode backdrop)
+    private static void DrawCanvasFrameUnderlay(SKCanvas canvas, SKRect canvasViewportRect, UiBackdropMode backdrop, UiCanvasRenderSession session)
     {
+        var fillPaint = session.FillPaint;
+        fillPaint.Shader = null;
+        fillPaint.ColorFilter = null;
+        fillPaint.IsAntialias = true;
+
         // Soft layered drop shadow behind the Canvas surface
         for (int s = 3; s >= 1; s--)
         {
@@ -1046,40 +1564,35 @@ public static class UiCanvasPreviewRenderer
                 canvasViewportRect.Top + s * 1.5f,
                 canvasViewportRect.Right + inflate * 0.5f,
                 canvasViewportRect.Bottom + inflate);
-            using var shadowPaint = new SKPaint
-            {
-                Color = new SKColor(0, 0, 0, (byte)(28 - s * 5)),
-                Style = SKPaintStyle.Fill,
-                IsAntialias = true
-            };
-            canvas.DrawRoundRect(shadowRect, 4f, 4f, shadowPaint);
+            fillPaint.Color = new SKColor(0, 0, 0, (byte)(28 - s * 5));
+            canvas.DrawRoundRect(shadowRect, 4f, 4f, fillPaint);
         }
 
         // Subtle inner canvas backdrop so transparent overlays remain readable
-        var plateColor = backdrop switch
+        fillPaint.Color = backdrop switch
         {
             UiBackdropMode.Light => new SKColor(0xF5, 0xF7, 0xFA, 0xFF),
             UiBackdropMode.Checker => new SKColor(0x1E, 0x22, 0x2B, 0xD8),
             UiBackdropMode.Slate => new SKColor(0x1D, 0x21, 0x2A, 0xFF),
             _ => new SKColor(0x12, 0x15, 0x1B, 0xFF)
         };
-        using var platePaint = new SKPaint { Color = plateColor, Style = SKPaintStyle.Fill, IsAntialias = false };
-        canvas.DrawRect(canvasViewportRect, platePaint);
+        fillPaint.IsAntialias = false;
+        canvas.DrawRect(canvasViewportRect, fillPaint);
+        fillPaint.IsAntialias = true;
     }
 
-    private static void DrawCanvasFrameBorder(SKCanvas canvas, SKRect canvasViewportRect)
+    private static void DrawCanvasFrameBorder(SKCanvas canvas, SKRect canvasViewportRect, UiCanvasRenderSession session)
     {
-        using var borderPaint = new SKPaint
-        {
-            Color = new SKColor(0x5A, 0x67, 0x7D, 0xC8),
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = 1f,
-            IsAntialias = false
-        };
+        var borderPaint = session.StrokePaint;
+        borderPaint.PathEffect = null;
+        borderPaint.Color = new SKColor(0x5A, 0x67, 0x7D, 0xC8);
+        borderPaint.StrokeWidth = 1f;
+        borderPaint.IsAntialias = false;
         canvas.DrawRect(canvasViewportRect, borderPaint);
+        borderPaint.IsAntialias = true;
     }
 
-    private static void DrawResolutionBadge(SKCanvas canvas, SKRect canvasViewportRect, UiLayoutResult layout, int vpW, int vpH)
+    private static void DrawResolutionBadge(SKCanvas canvas, SKRect canvasViewportRect, UiLayoutResult layout, int vpW, int vpH, UiCanvasRenderSession session)
     {
         string label = string.Create(
             CultureInfo.InvariantCulture,
@@ -1087,7 +1600,10 @@ public static class UiCanvasPreviewRenderer
 
         var typeface = ResolveSystemTypeface(null, bold: false, italic: false);
         using var font = new SKFont(typeface, 11.5f) { Edging = SKFontEdging.Antialias, Subpixel = true };
-        using var textPaint = new SKPaint { Color = new SKColor(0xD8, 0xE0, 0xEE, 0xFF), IsAntialias = true };
+        var textPaint = session.TextPaint;
+        textPaint.Shader = null;
+        textPaint.ColorFilter = null;
+        textPaint.Color = new SKColor(0xD8, 0xE0, 0xEE, 0xFF);
         float textW = font.MeasureText(label, textPaint);
 
         float padX = 8f;
@@ -1098,10 +1614,19 @@ public static class UiCanvasPreviewRenderer
         if (y < 6f) y = Math.Min(vpH - badgeH - 6f, canvasViewportRect.Top + 6f);
 
         var badgeRect = SKRect.Create(x, y, badgeW, badgeH);
-        using var bgPaint = new SKPaint { Color = new SKColor(0x12, 0x15, 0x1C, 0xCC), Style = SKPaintStyle.Fill, IsAntialias = true };
-        using var rimPaint = new SKPaint { Color = new SKColor(0x46, 0x52, 0x66, 0xB0), Style = SKPaintStyle.Stroke, StrokeWidth = 1f, IsAntialias = true };
-        canvas.DrawRoundRect(badgeRect, 4f, 4f, bgPaint);
-        canvas.DrawRoundRect(badgeRect, 4f, 4f, rimPaint);
+        var fillPaint = session.FillPaint;
+        fillPaint.Shader = null;
+        fillPaint.ColorFilter = null;
+        fillPaint.Color = new SKColor(0x12, 0x15, 0x1C, 0xCC);
+        fillPaint.IsAntialias = true;
+        canvas.DrawRoundRect(badgeRect, 4f, 4f, fillPaint);
+
+        var strokePaint = session.StrokePaint;
+        strokePaint.PathEffect = null;
+        strokePaint.Color = new SKColor(0x46, 0x52, 0x66, 0xB0);
+        strokePaint.StrokeWidth = 1f;
+        strokePaint.IsAntialias = true;
+        canvas.DrawRoundRect(badgeRect, 4f, 4f, strokePaint);
 
         float baselineY = badgeRect.Top + (badgeH - font.Metrics.Ascent - font.Metrics.Descent) * 0.5f;
         canvas.DrawText(label, badgeRect.Left + padX, baselineY, SKTextAlign.Left, font, textPaint);
@@ -1111,6 +1636,17 @@ public static class UiCanvasPreviewRenderer
     // Image & RawImage Rendering
     // -------------------------------------------------------------------------
 
+    private static float ComputeImagePpuScale(float referencePpu, UiPreviewImageData image)
+    {
+        float mult = image.PixelsPerUnitMultiplier > 0.0001f && float.IsFinite(image.PixelsPerUnitMultiplier)
+            ? image.PixelsPerUnitMultiplier
+            : 1f;
+        float scale = (referencePpu > 0f && image.SpritePixelsPerUnit > 0f)
+            ? (referencePpu / (image.SpritePixelsPerUnit * mult))
+            : (1f / mult);
+        return float.IsFinite(scale) && scale > 0.0001f ? Math.Clamp(scale, 0.01f, 64f) : 1f;
+    }
+
     private static void DrawImageNode(
         SKCanvas canvas,
         SKRect dstRect,
@@ -1118,7 +1654,7 @@ public static class UiCanvasPreviewRenderer
         float effectiveAlpha,
         float referencePpu,
         UiPreviewResourceBank resources,
-        Dictionary<SKBitmap, SKImage> imageCache)
+        UiCanvasRenderSession session)
     {
         if (dstRect.Width <= 0.01f || dstRect.Height <= 0.01f)
         {
@@ -1134,10 +1670,14 @@ public static class UiCanvasPreviewRenderer
         if (!resources.TryGetBitmap(image.ResourceKey, out var bmp) || bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
         {
             // Solid-color fallback (very common for Unity UI panels/backgrounds with Sprite == null)
-            using var solidPaint = new SKPaint { Color = tint, Style = SKPaintStyle.Fill, IsAntialias = true };
+            var solidPaint = session.FillPaint;
+            solidPaint.Shader = null;
+            solidPaint.ColorFilter = null;
+            solidPaint.Color = tint;
+            solidPaint.IsAntialias = true;
             if (image.ImageType == 3) // Filled solid rect
             {
-                DrawWithFillClip(canvas, dstRect, image, () => canvas.DrawRect(dstRect, solidPaint));
+                DrawWithFillClip(canvas, dstRect, image, session, () => canvas.DrawRect(dstRect, solidPaint));
             }
             else
             {
@@ -1146,33 +1686,29 @@ public static class UiCanvasPreviewRenderer
             return;
         }
 
-        var skImg = GetOrCreateImage(bmp, imageCache);
-        using var colorFilter = SKColorFilter.CreateBlendMode(tint, SKBlendMode.Modulate);
-        using var paint = new SKPaint
-        {
-            IsAntialias = true,
-            ColorFilter = colorFilter
-        };
+        var skImg = resources.GetOrCreateImage(bmp);
+        var paint = session.ImagePaint;
+        paint.Shader = null;
+        paint.Color = SKColors.White;
+        paint.ColorFilter = session.GetModulateFilter(tint);
 
-        float ppuMult = (referencePpu > 0f && image.SpritePixelsPerUnit > 0f)
-            ? (referencePpu / image.SpritePixelsPerUnit)
-            : 1f;
+        float ppuScale = ComputeImagePpuScale(referencePpu, image);
 
         switch (image.ImageType)
         {
             case 1: // Sliced (9-slice)
-                DrawSlicedImage(canvas, skImg, bmp.Width, bmp.Height, dstRect, image.SpriteBorder, ppuMult, image.FillCenter, paint);
+                DrawSlicedImage(canvas, skImg, bmp.Width, bmp.Height, dstRect, image.SpriteBorder, ppuScale, image.FillCenter, paint, session);
                 break;
 
-            case 2: // Tiled
-                DrawTiledImage(canvas, skImg, dstRect, ppuMult, paint);
+            case 2: // Tiled (supports 9-slice tiled borders + optional center)
+                DrawTiledImage(canvas, skImg, bmp.Width, bmp.Height, dstRect, image.SpriteBorder, ppuScale, image.FillCenter, paint, session);
                 break;
 
             case 3: // Filled
             {
                 var fitDst = image.PreserveAspect ? FitPreserveAspect(dstRect, bmp.Width, bmp.Height) : dstRect;
                 var fullSrc = new SKRect(0f, 0f, bmp.Width, bmp.Height);
-                DrawWithFillClip(canvas, fitDst, image, () => canvas.DrawImage(skImg, fullSrc, fitDst, LinearSampling, paint));
+                DrawWithFillClip(canvas, fitDst, image, session, () => canvas.DrawImage(skImg, fullSrc, fitDst, LinearSampling, paint));
                 break;
             }
 
@@ -1194,9 +1730,11 @@ public static class UiCanvasPreviewRenderer
         int bmpH,
         SKRect dst,
         Vector4 border,
-        float ppuMult,
+        float ppuScale,
         bool fillCenter,
-        SKPaint paint)
+        SKPaint paint,
+        UiCanvasRenderSession session,
+        bool clearUnfilledCenterForMask = false)
     {
         // Unity Sprite.m_Border: X = left, Y = bottom, Z = right, W = top
         float sL = Math.Clamp(border.X, 0f, bmpW);
@@ -1210,10 +1748,54 @@ public static class UiCanvasPreviewRenderer
             return;
         }
 
-        float dL = sL * ppuMult;
-        float dR = sR * ppuMult;
-        float dT = sT * ppuMult;
-        float dB = sB * ppuMult;
+        // Single-draw zero-bleed GPU lattice fast path for standard integer 9-slice sprites with filled center
+        int iL = (int)MathF.Round(sL);
+        int iR = (int)MathF.Round(sR);
+        int iT = (int)MathF.Round(sT);
+        int iB = (int)MathF.Round(sB);
+        bool isExactInteger9Patch =
+            fillCenter &&
+            MathF.Abs(sL - iL) < 0.01f && MathF.Abs(sR - iR) < 0.01f &&
+            MathF.Abs(sT - iT) < 0.01f && MathF.Abs(sB - iB) < 0.01f &&
+            iL >= 1 && iR >= 1 && iL < bmpW - iR &&
+            iT >= 1 && iB >= 1 && iT < bmpH - iB &&
+            ppuScale > 0.001f;
+
+        if (isExactInteger9Patch)
+        {
+            var lattice = new SKLattice
+            {
+                XDivs = new[] { iL, bmpW - iR },
+                YDivs = new[] { iT, bmpH - iB },
+                Bounds = new SKRectI(0, 0, bmpW, bmpH)
+            };
+
+            if (MathF.Abs(ppuScale - 1f) < 0.0001f)
+            {
+                canvas.DrawImageLattice(skImg, lattice, dst, SKFilterMode.Linear, paint);
+            }
+            else
+            {
+                canvas.Save();
+                try
+                {
+                    canvas.Translate(dst.Left, dst.Top);
+                    canvas.Scale(ppuScale, ppuScale);
+                    var scaledDst = new SKRect(0f, 0f, dst.Width / ppuScale, dst.Height / ppuScale);
+                    canvas.DrawImageLattice(skImg, lattice, scaledDst, SKFilterMode.Linear, paint);
+                }
+                finally
+                {
+                    canvas.Restore();
+                }
+            }
+            return;
+        }
+
+        float dL = sL * ppuScale;
+        float dR = sR * ppuScale;
+        float dT = sT * ppuScale;
+        float dB = sB * ppuScale;
 
         if (dL + dR > dst.Width && (dL + dR) > 0.001f)
         {
@@ -1239,41 +1821,164 @@ public static class UiCanvasPreviewRenderer
             float sy1 = srcY[row + 1];
             float dy0 = dstY[row];
             float dy1 = dstY[row + 1];
-            if (sy1 - sy0 <= 0.001f || dy1 - dy0 <= 0.001f) continue;
+            if (dy1 - dy0 <= 0.001f) continue;
 
             for (int col = 0; col < 3; col++)
             {
-                if (row == 1 && col == 1 && !fillCenter) continue;
-
                 float sx0 = srcX[col];
                 float sx1 = srcX[col + 1];
                 float dx0 = dstX[col];
                 float dx1 = dstX[col + 1];
-                if (sx1 - sx0 <= 0.001f || dx1 - dx0 <= 0.001f) continue;
+                if (dx1 - dx0 <= 0.001f) continue;
 
-                canvas.DrawImage(skImg, new SKRect(sx0, sy0, sx1, sy1), new SKRect(dx0, dy0, dx1, dy1), LinearSampling, paint);
+                if (row == 1 && col == 1 && !fillCenter)
+                {
+                    if (clearUnfilledCenterForMask)
+                    {
+                        canvas.DrawRect(new SKRect(dx0, dy0, dx1, dy1), session.ClearPaint);
+                    }
+                    continue;
+                }
+
+                if (sy1 - sy0 <= 0.001f || sx1 - sx0 <= 0.001f) continue;
+
+                var sampling = (sx1 - sx0 <= 1.5f || sy1 - sy0 <= 1.5f) ? NearestSampling : LinearSampling;
+                canvas.DrawImage(skImg, new SKRect(sx0, sy0, sx1, sy1), new SKRect(dx0, dy0, dx1, dy1), sampling, paint);
             }
         }
     }
 
-    private static void DrawTiledImage(SKCanvas canvas, SKImage skImg, SKRect dst, float ppuMult, SKPaint paint)
+    private static void DrawTiledImage(
+        SKCanvas canvas,
+        SKImage skImg,
+        int bmpW,
+        int bmpH,
+        SKRect dst,
+        Vector4 border,
+        float ppuScale,
+        bool fillCenter,
+        SKPaint paint,
+        UiCanvasRenderSession session,
+        bool clearUnfilledCenterForMask = false)
     {
-        float safeScale = Math.Clamp(ppuMult, 0.01f, 64f);
-        var localMatrix = SKMatrix.Concat(
-            SKMatrix.CreateTranslation(dst.Left, dst.Top),
-            SKMatrix.CreateScale(safeScale, safeScale));
+        float sL = Math.Clamp(border.X, 0f, bmpW);
+        float sB = Math.Clamp(border.Y, 0f, bmpH);
+        float sR = Math.Clamp(border.Z, 0f, bmpW - sL);
+        float sT = Math.Clamp(border.W, 0f, bmpH - sB);
 
-        using var shader = skImg.ToShader(SKShaderTileMode.Repeat, SKShaderTileMode.Repeat, LinearSampling, localMatrix);
-        using var tiledPaint = new SKPaint
+        bool hasBorder = sL > 0.001f || sR > 0.001f || sT > 0.001f || sB > 0.001f;
+        if (!hasBorder)
         {
-            IsAntialias = true,
-            Shader = shader,
-            ColorFilter = paint.ColorFilter
-        };
-        canvas.DrawRect(dst, tiledPaint);
+            float safeScale = Math.Clamp(ppuScale, 0.01f, 64f);
+            var localMatrix = SKMatrix.Concat(
+                SKMatrix.CreateTranslation(dst.Left, dst.Top),
+                SKMatrix.CreateScale(safeScale, safeScale));
+
+            using var shader = skImg.ToShader(SKShaderTileMode.Repeat, SKShaderTileMode.Repeat, LinearSampling, localMatrix);
+            paint.Shader = shader;
+            canvas.DrawRect(dst, paint);
+            paint.Shader = null;
+            return;
+        }
+
+        float dL = sL * ppuScale;
+        float dR = sR * ppuScale;
+        float dT = sT * ppuScale;
+        float dB = sB * ppuScale;
+
+        if (dL + dR > dst.Width && (dL + dR) > 0.001f)
+        {
+            float k = dst.Width / (dL + dR);
+            dL *= k;
+            dR *= k;
+        }
+        if (dT + dB > dst.Height && (dT + dB) > 0.001f)
+        {
+            float k = dst.Height / (dT + dB);
+            dT *= k;
+            dB *= k;
+        }
+
+        ReadOnlySpan<float> srcX = stackalloc float[] { 0f, sL, bmpW - sR, bmpW };
+        ReadOnlySpan<float> srcY = stackalloc float[] { 0f, sT, bmpH - sB, bmpH };
+        ReadOnlySpan<float> dstX = stackalloc float[] { dst.Left, dst.Left + dL, dst.Right - dR, dst.Right };
+        ReadOnlySpan<float> dstY = stackalloc float[] { dst.Top, dst.Top + dT, dst.Bottom - dB, dst.Bottom };
+
+        for (int row = 0; row < 3; row++)
+        {
+            float sy0 = srcY[row];
+            float sy1 = srcY[row + 1];
+            float dy0 = dstY[row];
+            float dy1 = dstY[row + 1];
+            if (dy1 - dy0 <= 0.001f) continue;
+
+            for (int col = 0; col < 3; col++)
+            {
+                float sx0 = srcX[col];
+                float sx1 = srcX[col + 1];
+                float dx0 = dstX[col];
+                float dx1 = dstX[col + 1];
+                if (dx1 - dx0 <= 0.001f) continue;
+
+                var cellDst = new SKRect(dx0, dy0, dx1, dy1);
+                if (row == 1 && col == 1 && !fillCenter)
+                {
+                    if (clearUnfilledCenterForMask)
+                    {
+                        canvas.DrawRect(cellDst, session.ClearPaint);
+                    }
+                    continue;
+                }
+
+                if (sy1 - sy0 <= 0.001f || sx1 - sx0 <= 0.001f) continue;
+
+                var cellSrc = new SKRect(sx0, sy0, sx1, sy1);
+                bool tileX = col == 1;
+                bool tileY = row == 1;
+
+                if (!tileX && !tileY)
+                {
+                    // Unstretched corner
+                    canvas.DrawImage(skImg, cellSrc, cellDst, LinearSampling, paint);
+                    continue;
+                }
+
+                float tileW = tileX ? MathF.Max(1f, (sx1 - sx0) * ppuScale) : cellDst.Width;
+                float tileH = tileY ? MathF.Max(1f, (sy1 - sy0) * ppuScale) : cellDst.Height;
+
+                int colsCount = tileX ? (int)MathF.Ceiling(cellDst.Width / tileW) : 1;
+                int rowsCount = tileY ? (int)MathF.Ceiling(cellDst.Height / tileH) : 1;
+
+                if ((long)colsCount * rowsCount > 1024)
+                {
+                    // Safety cap for degenerate sub-pixel tile sizes
+                    canvas.DrawImage(skImg, cellSrc, cellDst, LinearSampling, paint);
+                    continue;
+                }
+
+                canvas.Save();
+                try
+                {
+                    canvas.ClipRect(cellDst, SKClipOperation.Intersect, antialias: false);
+                    for (int ty = 0; ty < rowsCount; ty++)
+                    {
+                        float y0 = cellDst.Top + ty * tileH;
+                        for (int tx = 0; tx < colsCount; tx++)
+                        {
+                            float x0 = cellDst.Left + tx * tileW;
+                            canvas.DrawImage(skImg, cellSrc, SKRect.Create(x0, y0, tileW, tileH), LinearSampling, paint);
+                        }
+                    }
+                }
+                finally
+                {
+                    canvas.Restore();
+                }
+            }
+        }
     }
 
-    private static void DrawWithFillClip(SKCanvas canvas, SKRect dst, UiPreviewImageData image, Action drawAction)
+    private static void DrawWithFillClip(SKCanvas canvas, SKRect dst, UiPreviewImageData image, UiCanvasRenderSession session, Action drawAction)
     {
         float amount = Math.Clamp(image.FillAmount, 0f, 1f);
         if (amount <= 0.0001f)
@@ -1289,78 +1994,7 @@ public static class UiCanvasPreviewRenderer
         canvas.Save();
         try
         {
-            switch (image.FillMethod)
-            {
-                case 0: // Horizontal (0=Left, 1=Right)
-                {
-                    float w = dst.Width * amount;
-                    var clip = image.FillOrigin == 1
-                        ? new SKRect(dst.Right - w, dst.Top, dst.Right, dst.Bottom)
-                        : new SKRect(dst.Left, dst.Top, dst.Left + w, dst.Bottom);
-                    canvas.ClipRect(clip, SKClipOperation.Intersect, antialias: true);
-                    break;
-                }
-
-                case 1: // Vertical (0=Bottom, 1=Top)
-                {
-                    float h = dst.Height * amount;
-                    var clip = image.FillOrigin == 1
-                        ? new SKRect(dst.Left, dst.Top, dst.Right, dst.Top + h)
-                        : new SKRect(dst.Left, dst.Bottom - h, dst.Right, dst.Bottom);
-                    canvas.ClipRect(clip, SKClipOperation.Intersect, antialias: true);
-                    break;
-                }
-
-                case 2: // Radial90 (0=BL, 1=TL, 2=TR, 3=BR)
-                {
-                    float radius = MathF.Sqrt(dst.Width * dst.Width + dst.Height * dst.Height) * 1.15f;
-                    var (pivot, cwStart, ccwStart) = image.FillOrigin switch
-                    {
-                        1 => (new SKPoint(dst.Left, dst.Top), 0f, 90f),
-                        2 => (new SKPoint(dst.Right, dst.Top), 90f, 180f),
-                        3 => (new SKPoint(dst.Right, dst.Bottom), 180f, 270f),
-                        _ => (new SKPoint(dst.Left, dst.Bottom), -90f, 0f)
-                    };
-                    float startDeg = image.FillClockwise ? cwStart : ccwStart;
-                    float sweepDeg = (image.FillClockwise ? 90f : -90f) * amount;
-                    ClipRadialWedge(canvas, dst, pivot, radius, startDeg, sweepDeg);
-                    break;
-                }
-
-                case 3: // Radial180 (0=Bottom, 1=Left, 2=Top, 3=Right)
-                {
-                    float radius = MathF.Sqrt(dst.Width * dst.Width + dst.Height * dst.Height) * 1.15f;
-                    var (pivot, cwStart, ccwStart) = image.FillOrigin switch
-                    {
-                        1 => (new SKPoint(dst.Left, dst.MidY), -90f, 90f),
-                        2 => (new SKPoint(dst.MidX, dst.Top), 0f, 180f),
-                        3 => (new SKPoint(dst.Right, dst.MidY), 90f, 270f),
-                        _ => (new SKPoint(dst.MidX, dst.Bottom), -180f, 0f)
-                    };
-                    float startDeg = image.FillClockwise ? cwStart : ccwStart;
-                    float sweepDeg = (image.FillClockwise ? 180f : -180f) * amount;
-                    ClipRadialWedge(canvas, dst, pivot, radius, startDeg, sweepDeg);
-                    break;
-                }
-
-                case 4: // Radial360 (0=Bottom, 1=Right, 2=Top, 3=Left)
-                default:
-                {
-                    float radius = MathF.Sqrt(dst.Width * dst.Width + dst.Height * dst.Height) * 0.75f;
-                    var pivot = new SKPoint(dst.MidX, dst.MidY);
-                    float startDeg = image.FillOrigin switch
-                    {
-                        1 => 0f,
-                        2 => -90f,
-                        3 => 180f,
-                        _ => 90f
-                    };
-                    float sweepDeg = (image.FillClockwise ? 360f : -360f) * amount;
-                    ClipRadialWedge(canvas, dst, pivot, radius, startDeg, sweepDeg);
-                    break;
-                }
-            }
-
+            ApplyFillClipToCanvas(canvas, dst, image, session);
             drawAction();
         }
         finally
@@ -1369,7 +2003,88 @@ public static class UiCanvasPreviewRenderer
         }
     }
 
-    private static void ClipRadialWedge(SKCanvas canvas, SKRect dst, SKPoint pivot, float radius, float startDeg, float sweepDeg)
+    private static void ApplyFillClipToCanvas(SKCanvas canvas, SKRect dst, UiPreviewImageData image, UiCanvasRenderSession session)
+    {
+        float amount = Math.Clamp(image.FillAmount, 0f, 1f);
+        if (amount >= 0.9999f)
+        {
+            return;
+        }
+
+        switch (image.FillMethod)
+        {
+            case 0: // Horizontal (0=Left, 1=Right)
+            {
+                float w = dst.Width * amount;
+                var clip = image.FillOrigin == 1
+                    ? new SKRect(dst.Right - w, dst.Top, dst.Right, dst.Bottom)
+                    : new SKRect(dst.Left, dst.Top, dst.Left + w, dst.Bottom);
+                canvas.ClipRect(clip, SKClipOperation.Intersect, antialias: true);
+                break;
+            }
+
+            case 1: // Vertical (0=Bottom, 1=Top)
+            {
+                float h = dst.Height * amount;
+                var clip = image.FillOrigin == 1
+                    ? new SKRect(dst.Left, dst.Top, dst.Right, dst.Top + h)
+                    : new SKRect(dst.Left, dst.Bottom - h, dst.Right, dst.Bottom);
+                canvas.ClipRect(clip, SKClipOperation.Intersect, antialias: true);
+                break;
+            }
+
+            case 2: // Radial90 (0=BL, 1=TL, 2=TR, 3=BR)
+            {
+                float radius = MathF.Sqrt(dst.Width * dst.Width + dst.Height * dst.Height) * 1.15f;
+                var (pivot, cwStart, ccwStart) = image.FillOrigin switch
+                {
+                    1 => (new SKPoint(dst.Left, dst.Top), 0f, 90f),
+                    2 => (new SKPoint(dst.Right, dst.Top), 90f, 180f),
+                    3 => (new SKPoint(dst.Right, dst.Bottom), 180f, 270f),
+                    _ => (new SKPoint(dst.Left, dst.Bottom), -90f, 0f)
+                };
+                float startDeg = image.FillClockwise ? cwStart : ccwStart;
+                float sweepDeg = (image.FillClockwise ? 90f : -90f) * amount;
+                ClipRadialWedge(canvas, dst, pivot, radius, startDeg, sweepDeg, session);
+                break;
+            }
+
+            case 3: // Radial180 (0=Bottom, 1=Left, 2=Top, 3=Right)
+            {
+                float radius = MathF.Sqrt(dst.Width * dst.Width + dst.Height * dst.Height) * 1.15f;
+                var (pivot, cwStart, ccwStart) = image.FillOrigin switch
+                {
+                    1 => (new SKPoint(dst.Left, dst.MidY), -90f, 90f),
+                    2 => (new SKPoint(dst.MidX, dst.Top), 0f, 180f),
+                    3 => (new SKPoint(dst.Right, dst.MidY), 90f, 270f),
+                    _ => (new SKPoint(dst.MidX, dst.Bottom), -180f, 0f)
+                };
+                float startDeg = image.FillClockwise ? cwStart : ccwStart;
+                float sweepDeg = (image.FillClockwise ? 180f : -180f) * amount;
+                ClipRadialWedge(canvas, dst, pivot, radius, startDeg, sweepDeg, session);
+                break;
+            }
+
+            case 4: // Radial360 (0=Bottom, 1=Right, 2=Top, 3=Left)
+            default:
+            {
+                float radius = MathF.Sqrt(dst.Width * dst.Width + dst.Height * dst.Height) * 0.75f;
+                var pivot = new SKPoint(dst.MidX, dst.MidY);
+                float startDeg = image.FillOrigin switch
+                {
+                    1 => 0f,
+                    2 => -90f,
+                    3 => 180f,
+                    _ => 90f
+                };
+                float sweepDeg = (image.FillClockwise ? 360f : -360f) * amount;
+                ClipRadialWedge(canvas, dst, pivot, radius, startDeg, sweepDeg, session);
+                break;
+            }
+        }
+    }
+
+    private static void ClipRadialWedge(SKCanvas canvas, SKRect dst, SKPoint pivot, float radius, float startDeg, float sweepDeg, UiCanvasRenderSession session)
     {
         canvas.ClipRect(dst, SKClipOperation.Intersect, antialias: true);
         if (MathF.Abs(sweepDeg) >= 359.99f)
@@ -1377,7 +2092,8 @@ public static class UiCanvasPreviewRenderer
             return;
         }
 
-        using var path = new SKPath();
+        var path = session.ScratchPath;
+        path.Rewind();
         var oval = new SKRect(pivot.X - radius, pivot.Y - radius, pivot.X + radius, pivot.Y + radius);
         path.MoveTo(pivot);
         path.ArcTo(oval, startDeg, sweepDeg, forceMoveTo: false);
@@ -1391,7 +2107,7 @@ public static class UiCanvasPreviewRenderer
         UiPreviewRawImageData rawImage,
         float effectiveAlpha,
         UiPreviewResourceBank resources,
-        Dictionary<SKBitmap, SKImage> imageCache)
+        UiCanvasRenderSession session)
     {
         if (dstRect.Width <= 0.01f || dstRect.Height <= 0.01f)
         {
@@ -1406,15 +2122,33 @@ public static class UiCanvasPreviewRenderer
 
         if (!resources.TryGetBitmap(rawImage.ResourceKey, out var bmp) || bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
         {
-            using var solidPaint = new SKPaint { Color = tint, Style = SKPaintStyle.Fill, IsAntialias = true };
+            var solidPaint = session.FillPaint;
+            solidPaint.Shader = null;
+            solidPaint.ColorFilter = null;
+            solidPaint.Color = tint;
+            solidPaint.IsAntialias = true;
             canvas.DrawRect(dstRect, solidPaint);
             return;
         }
 
-        var skImg = GetOrCreateImage(bmp, imageCache);
-        using var colorFilter = SKColorFilter.CreateBlendMode(tint, SKBlendMode.Modulate);
+        var skImg = resources.GetOrCreateImage(bmp);
+        var paint = session.ImagePaint;
+        paint.Shader = null;
+        paint.Color = SKColors.White;
+        paint.ColorFilter = session.GetModulateFilter(tint);
+        DrawRawImageCore(canvas, skImg, bmp.Width, bmp.Height, dstRect, rawImage.UvRect, paint);
+    }
 
-        var uv = rawImage.UvRect; // X=x, Y=y, Z=w, W=h (Unity bottom-left origin)
+    private static void DrawRawImageCore(
+        SKCanvas canvas,
+        SKImage skImg,
+        int bmpW,
+        int bmpH,
+        SKRect dstRect,
+        Vector4 uv,
+        SKPaint paint)
+    {
+        // uv: X=x, Y=y, Z=w, W=h (Unity bottom-left origin)
         float uvW = MathF.Abs(uv.Z) > 0.0001f ? uv.Z : 1f;
         float uvH = MathF.Abs(uv.W) > 0.0001f ? uv.W : 1f;
 
@@ -1424,29 +2158,29 @@ public static class UiCanvasPreviewRenderer
 
         if (simpleSubRect)
         {
-            float sx0 = Math.Clamp(uv.X, 0f, 1f) * bmp.Width;
-            float sx1 = Math.Clamp(uv.X + uvW, 0f, 1f) * bmp.Width;
-            float sy0 = Math.Clamp(1f - (uv.Y + uvH), 0f, 1f) * bmp.Height;
-            float sy1 = Math.Clamp(1f - uv.Y, 0f, 1f) * bmp.Height;
+            float sx0 = Math.Clamp(uv.X, 0f, 1f) * bmpW;
+            float sx1 = Math.Clamp(uv.X + uvW, 0f, 1f) * bmpW;
+            float sy0 = Math.Clamp(1f - (uv.Y + uvH), 0f, 1f) * bmpH;
+            float sy1 = Math.Clamp(1f - uv.Y, 0f, 1f) * bmpH;
 
-            using var paint = new SKPaint { IsAntialias = true, ColorFilter = colorFilter };
             canvas.DrawImage(skImg, new SKRect(sx0, sy0, sx1, sy1), dstRect, LinearSampling, paint);
         }
         else
         {
             // Wrapped / tiled UV rect via Repeat shader
-            float scaleX = dstRect.Width / (uvW * bmp.Width);
-            float scaleY = dstRect.Height / (uvH * bmp.Height);
-            float offsetX = dstRect.Left - uv.X * bmp.Width * scaleX;
-            float offsetY = dstRect.Top - (1f - (uv.Y + uvH)) * bmp.Height * scaleY;
+            float scaleX = dstRect.Width / (uvW * bmpW);
+            float scaleY = dstRect.Height / (uvH * bmpH);
+            float offsetX = dstRect.Left - uv.X * bmpW * scaleX;
+            float offsetY = dstRect.Top - (1f - (uv.Y + uvH)) * bmpH * scaleY;
 
             var localMat = SKMatrix.Concat(
                 SKMatrix.CreateTranslation(offsetX, offsetY),
                 SKMatrix.CreateScale(scaleX, scaleY));
 
             using var shader = skImg.ToShader(SKShaderTileMode.Repeat, SKShaderTileMode.Repeat, LinearSampling, localMat);
-            using var paint = new SKPaint { IsAntialias = true, Shader = shader, ColorFilter = colorFilter };
+            paint.Shader = shader;
             canvas.DrawRect(dstRect, paint);
+            paint.Shader = null;
         }
     }
 
@@ -1477,20 +2211,11 @@ public static class UiCanvasPreviewRenderer
     // Legacy Text & TextMeshProUGUI Rendering (Rich Text + SDF Atlas + Fallback)
     // -------------------------------------------------------------------------
 
-    private readonly record struct RichSpan(
-        string Text,
-        SKColor? ColorOverride,
-        float? AbsSize,
-        float SizeMultiplier,
-        bool Bold,
-        bool Italic,
-        bool Underline,
-        bool Strikethrough,
-        bool IsLineBreak);
-
     private readonly record struct LaidOutSegment(
         string Text,
         SKColor? ColorOverride,
+        byte? AlphaOverride,
+        SKColor? MarkColor,
         float FontSize,
         bool Bold,
         bool Italic,
@@ -1498,6 +2223,16 @@ public static class UiCanvasPreviewRenderer
         bool Strikethrough,
         float Width,
         bool UseTmpAtlas);
+
+    private readonly record struct ResolvedTextEffects(
+        SKColor? ShadowColor,
+        float ShadowOffsetX,
+        float ShadowOffsetY,
+        SKColor? OutlineColor,
+        float OutlineWidthPx,
+        float OutlineOffsetX,
+        float OutlineOffsetY,
+        bool UseOffsetOutline);
 
     private sealed class LaidOutLine
     {
@@ -1511,8 +2246,11 @@ public static class UiCanvasPreviewRenderer
         SKCanvas canvas,
         SKRect localRect,
         UiPreviewTextData textData,
+        UiPreviewGraphicEffectData? outlineEffect,
+        UiPreviewGraphicEffectData? shadowEffect,
         float effectiveAlpha,
-        UiPreviewResourceBank resources)
+        UiPreviewResourceBank resources,
+        UiCanvasRenderSession session)
     {
         if (string.IsNullOrEmpty(textData.Text) || effectiveAlpha <= 0.001f)
         {
@@ -1527,7 +2265,7 @@ public static class UiCanvasPreviewRenderer
         bool clipOverflow = textData.VerticalOverflow == 0;
 
         resources.TryGetTypeface(textData.FontResourceKey, out var embeddedTypeface);
-        var spans = ParseRichText(textData.Text, textData.RichText, baseBold, baseItalic, baseUnderline: false, baseStrike: false);
+        var spans = ParseRichTextSpans(textData.Text, textData.RichText, baseBold, baseItalic, baseUnderline: false, baseStrike: false);
 
         float chosenSize = MathF.Max(1f, textData.FontSize);
         if (textData.BestFit && localRect.Width > 1f && localRect.Height > 1f)
@@ -1540,8 +2278,8 @@ public static class UiCanvasPreviewRenderer
                 contentH: localRect.Height,
                 wrap: wrap,
                 lineSpacingMult: MathF.Max(0.2f, textData.LineSpacing),
-                extraLineSpacingPx: 0f,
-                charSpacingPx: 0f,
+                extraLineSpacingPercent: 0f,
+                charSpacingPercent: 0f,
                 embeddedTypeface: embeddedTypeface,
                 preferredFamily: textData.FontName,
                 tmpFont: null);
@@ -1556,7 +2294,8 @@ public static class UiCanvasPreviewRenderer
             charSpacingPx: 0f,
             embeddedTypeface: embeddedTypeface,
             preferredFamily: textData.FontName,
-            tmpFont: null);
+            tmpFont: null,
+            out _);
 
         if (lines.Count == 0)
         {
@@ -1564,6 +2303,8 @@ public static class UiCanvasPreviewRenderer
         }
 
         var baseColor = ToSkColor(textData.Color, effectiveAlpha);
+        var effects = ResolveTextEffects(textData.Color.A, effectiveAlpha, outlineEffect, shadowEffect, tmpData: null);
+
         if (clipOverflow)
         {
             canvas.Save();
@@ -1585,7 +2326,9 @@ public static class UiCanvasPreviewRenderer
                 preferredFamily: textData.FontName,
                 tmpFont: null,
                 tmpGradient: null,
-                imageCache: null);
+                effects: effects,
+                resources: resources,
+                session: session);
         }
         finally
         {
@@ -1600,9 +2343,11 @@ public static class UiCanvasPreviewRenderer
         SKCanvas canvas,
         SKRect localRect,
         UiPreviewTmpTextData tmpData,
+        UiPreviewGraphicEffectData? outlineEffect,
+        UiPreviewGraphicEffectData? shadowEffect,
         float effectiveAlpha,
         UiPreviewResourceBank resources,
-        Dictionary<SKBitmap, SKImage> imageCache)
+        UiCanvasRenderSession session)
     {
         if (string.IsNullOrEmpty(tmpData.Text) || effectiveAlpha <= 0.001f)
         {
@@ -1640,7 +2385,7 @@ public static class UiCanvasPreviewRenderer
         SKTypeface? fallbackEmbedded = tmpFont?.FallbackTypeface;
         string preferredFamily = !string.IsNullOrWhiteSpace(tmpFont?.FamilyName) ? tmpFont!.FamilyName : tmpData.FontName;
 
-        var spans = ParseRichText(text, tmpData.RichText, baseBold, baseItalic, baseUnderline, baseStrike);
+        var spans = ParseRichTextSpans(text, tmpData.RichText, baseBold, baseItalic, baseUnderline, baseStrike);
 
         float chosenSize = MathF.Max(1f, tmpData.FontSize);
         if (tmpData.EnableAutoSizing && contentRect.Width > 1f && contentRect.Height > 1f)
@@ -1653,8 +2398,8 @@ public static class UiCanvasPreviewRenderer
                 contentH: contentRect.Height,
                 wrap: tmpData.WordWrapping,
                 lineSpacingMult: 1f,
-                extraLineSpacingPx: tmpData.LineSpacing * 0.01f * chosenSize,
-                charSpacingPx: tmpData.CharacterSpacing * 0.01f * chosenSize,
+                extraLineSpacingPercent: tmpData.LineSpacing,
+                charSpacingPercent: tmpData.CharacterSpacing,
                 embeddedTypeface: fallbackEmbedded,
                 preferredFamily: preferredFamily,
                 tmpFont: tmpFont);
@@ -1672,7 +2417,8 @@ public static class UiCanvasPreviewRenderer
             charSpacingPx: charSpacingPx,
             embeddedTypeface: fallbackEmbedded,
             preferredFamily: preferredFamily,
-            tmpFont: tmpFont);
+            tmpFont: tmpFont,
+            out _);
 
         if (lines.Count == 0)
         {
@@ -1687,35 +2433,105 @@ public static class UiCanvasPreviewRenderer
                 MultiplyColor(tmpData.BottomLeft, tmpData.Color, effectiveAlpha),
                 MultiplyColor(tmpData.BottomRight, tmpData.Color, effectiveAlpha))
             : null;
+        var effects = ResolveTextEffects(tmpData.Color.A, effectiveAlpha, outlineEffect, shadowEffect, tmpData);
 
-        DrawLaidOutLines(
-            canvas,
-            contentRect: contentRect,
-            lines: lines,
-            baseColor: baseColor,
-            effectiveAlpha: effectiveAlpha,
-            hAlign: hAlign,
-            vAlign: vAlign,
-            charSpacingPx: charSpacingPx,
-            embeddedTypeface: fallbackEmbedded,
-            preferredFamily: preferredFamily,
-            tmpFont: tmpFont,
-            tmpGradient: gradient,
-            imageCache: imageCache);
+        bool clipOverflow = tmpData.OverflowMode is 1 or 2 or 3 or 5;
+        if (clipOverflow)
+        {
+            canvas.Save();
+            canvas.ClipRect(contentRect, SKClipOperation.Intersect, antialias: true);
+        }
+
+        try
+        {
+            DrawLaidOutLines(
+                canvas,
+                contentRect: contentRect,
+                lines: lines,
+                baseColor: baseColor,
+                effectiveAlpha: effectiveAlpha,
+                hAlign: hAlign,
+                vAlign: vAlign,
+                charSpacingPx: charSpacingPx,
+                embeddedTypeface: fallbackEmbedded,
+                preferredFamily: preferredFamily,
+                tmpFont: tmpFont,
+                tmpGradient: gradient,
+                effects: effects,
+                resources: resources,
+                session: session);
+        }
+        finally
+        {
+            if (clipOverflow)
+            {
+                canvas.Restore();
+            }
+        }
+    }
+
+    private static ResolvedTextEffects ResolveTextEffects(
+        float graphicAlpha,
+        float effectiveAlpha,
+        UiPreviewGraphicEffectData? outlineEffect,
+        UiPreviewGraphicEffectData? shadowEffect,
+        UiPreviewTmpTextData? tmpData)
+    {
+        SKColor? shadowColor = null;
+        float shadowOx = 0f;
+        float shadowOy = 0f;
+
+        if (tmpData != null && tmpData.ShadowColor.A > 0.001f
+            && (MathF.Abs(tmpData.ShadowOffset.X) > 0.01f || MathF.Abs(tmpData.ShadowOffset.Y) > 0.01f))
+        {
+            shadowColor = ToSkColor(tmpData.ShadowColor, effectiveAlpha);
+            shadowOx = tmpData.ShadowOffset.X;
+            shadowOy = tmpData.ShadowOffset.Y;
+        }
+        else if (shadowEffect != null && shadowEffect.EffectColor.A > 0.001f)
+        {
+            float alphaMul = shadowEffect.UseGraphicAlpha ? effectiveAlpha * graphicAlpha : effectiveAlpha;
+            shadowColor = ToSkColor(shadowEffect.EffectColor, alphaMul);
+            shadowOx = shadowEffect.EffectDistance.X;
+            shadowOy = -shadowEffect.EffectDistance.Y; // Unity Y-up -> Skia Y-down
+        }
+
+        SKColor? outlineColor = null;
+        float outlineWidthPx = 0f;
+        float outlineOx = 0f;
+        float outlineOy = 0f;
+        bool useOffsetOutline = false;
+
+        if (tmpData != null && tmpData.OutlineWidth > 0.01f && tmpData.OutlineColor.A > 0.001f)
+        {
+            outlineColor = ToSkColor(tmpData.OutlineColor, effectiveAlpha);
+            outlineWidthPx = Math.Clamp(tmpData.OutlineWidth, 0.25f, 16f);
+        }
+        else if (outlineEffect != null && outlineEffect.EffectColor.A > 0.001f)
+        {
+            float alphaMul = outlineEffect.UseGraphicAlpha ? effectiveAlpha * graphicAlpha : effectiveAlpha;
+            outlineColor = ToSkColor(outlineEffect.EffectColor, alphaMul);
+            outlineOx = MathF.Abs(outlineEffect.EffectDistance.X);
+            outlineOy = MathF.Abs(outlineEffect.EffectDistance.Y);
+            outlineWidthPx = MathF.Max(outlineOx, outlineOy);
+            useOffsetOutline = true;
+        }
+
+        return new ResolvedTextEffects(shadowColor, shadowOx, shadowOy, outlineColor, outlineWidthPx, outlineOx, outlineOy, useOffsetOutline);
     }
 
     private readonly record struct TmpVertexGradient(SKColor TopLeft, SKColor TopRight, SKColor BottomLeft, SKColor BottomRight);
 
     private static float SolveAutoFontSize(
-        List<RichSpan> spans,
+        IReadOnlyList<UiRichTextSpan> spans,
         float minSize,
         float maxSize,
         float contentW,
         float contentH,
         bool wrap,
         float lineSpacingMult,
-        float extraLineSpacingPx,
-        float charSpacingPx,
+        float extraLineSpacingPercent,
+        float charSpacingPercent,
         SKTypeface? embeddedTypeface,
         string? preferredFamily,
         UiPreviewTmpFontCacheEntry? tmpFont)
@@ -1724,19 +2540,23 @@ public static class UiCanvasPreviewRenderer
         float hi = MathF.Max(minSize, maxSize);
         float best = lo;
 
-        for (int iter = 0; iter < 7; iter++)
+        for (int iter = 0; iter < 10; iter++)
         {
             float mid = (lo + hi) * 0.5f;
+            float extraLinePx = extraLineSpacingPercent * 0.01f * mid;
+            float charSpacingPx = charSpacingPercent * 0.01f * mid;
+
             var lines = LayoutRichTextLines(
                 spans,
                 baseFontSize: mid,
                 maxWidth: wrap ? contentW : float.PositiveInfinity,
                 lineSpacingMult: lineSpacingMult,
-                extraLineSpacingPx: extraLineSpacingPx,
+                extraLineSpacingPx: extraLinePx,
                 charSpacingPx: charSpacingPx,
                 embeddedTypeface: embeddedTypeface,
                 preferredFamily: preferredFamily,
-                tmpFont: tmpFont);
+                tmpFont: tmpFont,
+                out bool hadForcedWordBreak);
 
             float totalH = 0f;
             float maxLineW = 0f;
@@ -1746,7 +2566,7 @@ public static class UiCanvasPreviewRenderer
                 if (lines[i].Width > maxLineW) maxLineW = lines[i].Width;
             }
 
-            bool fits = totalH <= contentH + 0.5f && maxLineW <= contentW + 0.5f;
+            bool fits = !hadForcedWordBreak && totalH <= contentH + 0.5f && maxLineW <= contentW + 0.5f;
             if (fits)
             {
                 best = mid;
@@ -1762,7 +2582,7 @@ public static class UiCanvasPreviewRenderer
     }
 
     private static List<LaidOutLine> LayoutRichTextLines(
-        List<RichSpan> spans,
+        IReadOnlyList<UiRichTextSpan> spans,
         float baseFontSize,
         float maxWidth,
         float lineSpacingMult,
@@ -1770,8 +2590,10 @@ public static class UiCanvasPreviewRenderer
         float charSpacingPx,
         SKTypeface? embeddedTypeface,
         string? preferredFamily,
-        UiPreviewTmpFontCacheEntry? tmpFont)
+        UiPreviewTmpFontCacheEntry? tmpFont,
+        out bool hadForcedWordBreak)
     {
+        hadForcedWordBreak = false;
         var lines = new List<LaidOutLine>();
         var currentLine = new LaidOutLine();
         bool hasWrapLimit = float.IsFinite(maxWidth) && maxWidth > 1f;
@@ -1787,7 +2609,7 @@ public static class UiCanvasPreviewRenderer
             currentLine = new LaidOutLine();
         }
 
-        void UpdateLineMetrics(float segSize, bool useTmpAtlas, SKTypeface tf)
+        void UpdateLineMetrics(float segSize, bool useTmpAtlas, SKTypeface tf, bool bold, bool italic)
         {
             float ascent;
             float lineH;
@@ -1799,7 +2621,7 @@ public static class UiCanvasPreviewRenderer
             }
             else
             {
-                using var f = new SKFont(tf, segSize) { Edging = SKFontEdging.Antialias, Subpixel = true };
+                using var f = CreateStyledSkFont(tf, segSize, bold, italic);
                 var metrics = f.Metrics;
                 ascent = -metrics.Ascent > 0f ? -metrics.Ascent : segSize * 0.82f;
                 lineH = f.Spacing > 0f ? f.Spacing : (ascent + MathF.Max(0f, metrics.Descent) + MathF.Max(0f, metrics.Leading));
@@ -1825,16 +2647,17 @@ public static class UiCanvasPreviewRenderer
                 continue;
             }
 
-            float spanSize = MathF.Max(1f, span.AbsSize ?? (baseFontSize * span.SizeMultiplier));
+            float spanSize = MathF.Max(1f, span.AbsSize ?? (baseFontSize * span.SizeMultiplier + span.SizeDelta));
             bool canUseTmpAtlas = tmpFont is { HasRenderableAtlas: true } && CanRenderAllWithTmpAtlas(tmpFont, span.Text);
             var tf = ResolveTextTypeface(embeddedTypeface, preferredFamily, span.Bold, span.Italic);
 
             if (!hasWrapLimit)
             {
-                float w = MeasureRunWidth(span.Text, spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf);
-                UpdateLineMetrics(spanSize, canUseTmpAtlas, tf);
+                float w = MeasureRunWidth(span.Text, spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf, span.Bold, span.Italic);
+                UpdateLineMetrics(spanSize, canUseTmpAtlas, tf, span.Bold, span.Italic);
                 currentLine.Segments.Add(new LaidOutSegment(
-                    span.Text, span.ColorOverride, spanSize, span.Bold, span.Italic, span.Underline, span.Strikethrough, w, canUseTmpAtlas));
+                    span.Text, span.ColorOverride, span.AlphaOverride, span.MarkColor, spanSize,
+                    span.Bold, span.Italic, span.Underline, span.Strikethrough, w, canUseTmpAtlas));
                 currentLine.Width += w;
                 continue;
             }
@@ -1844,7 +2667,7 @@ public static class UiCanvasPreviewRenderer
             for (int t = 0; t < tokens.Count; t++)
             {
                 string tok = tokens[t];
-                float tokW = MeasureRunWidth(tok, spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf);
+                float tokW = MeasureRunWidth(tok, spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf, span.Bold, span.Italic);
 
                 if (currentLine.Segments.Count > 0 && currentLine.Width + tokW > maxWidth + 0.5f)
                 {
@@ -1858,24 +2681,26 @@ public static class UiCanvasPreviewRenderer
                 // If a single word is wider than maxWidth, break it by characters so it fits cleanly
                 if (tokW > maxWidth + 0.5f && tok.Length > 1 && currentLine.Segments.Count == 0)
                 {
+                    hadForcedWordBreak = true;
                     int pos = 0;
                     while (pos < tok.Length)
                     {
                         int len = 1;
-                        float chunkW = MeasureRunWidth(tok.Substring(pos, 1), spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf);
+                        float chunkW = MeasureRunWidth(tok.Substring(pos, 1), spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf, span.Bold, span.Italic);
                         while (pos + len < tok.Length)
                         {
                             string candidate = tok.Substring(pos, len + 1);
-                            float cw = MeasureRunWidth(candidate, spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf);
+                            float cw = MeasureRunWidth(candidate, spanSize, charSpacingPx, canUseTmpAtlas, tmpFont, tf, span.Bold, span.Italic);
                             if (cw > maxWidth + 0.5f) break;
                             chunkW = cw;
                             len++;
                         }
 
                         string piece = tok.Substring(pos, len);
-                        UpdateLineMetrics(spanSize, canUseTmpAtlas, tf);
+                        UpdateLineMetrics(spanSize, canUseTmpAtlas, tf, span.Bold, span.Italic);
                         currentLine.Segments.Add(new LaidOutSegment(
-                            piece, span.ColorOverride, spanSize, span.Bold, span.Italic, span.Underline, span.Strikethrough, chunkW, canUseTmpAtlas));
+                            piece, span.ColorOverride, span.AlphaOverride, span.MarkColor, spanSize,
+                            span.Bold, span.Italic, span.Underline, span.Strikethrough, chunkW, canUseTmpAtlas));
                         currentLine.Width += chunkW;
                         pos += len;
 
@@ -1887,9 +2712,10 @@ public static class UiCanvasPreviewRenderer
                 }
                 else
                 {
-                    UpdateLineMetrics(spanSize, canUseTmpAtlas, tf);
+                    UpdateLineMetrics(spanSize, canUseTmpAtlas, tf, span.Bold, span.Italic);
                     currentLine.Segments.Add(new LaidOutSegment(
-                        tok, span.ColorOverride, spanSize, span.Bold, span.Italic, span.Underline, span.Strikethrough, tokW, canUseTmpAtlas));
+                        tok, span.ColorOverride, span.AlphaOverride, span.MarkColor, spanSize,
+                        span.Bold, span.Italic, span.Underline, span.Strikethrough, tokW, canUseTmpAtlas));
                     currentLine.Width += tokW;
                 }
             }
@@ -1901,6 +2727,17 @@ public static class UiCanvasPreviewRenderer
         }
 
         return lines;
+    }
+
+    private static SKFont CreateStyledSkFont(SKTypeface tf, float fontSize, bool bold, bool italic)
+    {
+        return new SKFont(tf, fontSize)
+        {
+            Edging = SKFontEdging.Antialias,
+            Subpixel = true,
+            Embolden = bold && !tf.IsBold,
+            SkewX = (italic && !tf.IsItalic) ? -0.22f : 0f
+        };
     }
 
     private static void DrawLaidOutLines(
@@ -1916,7 +2753,9 @@ public static class UiCanvasPreviewRenderer
         string? preferredFamily,
         UiPreviewTmpFontCacheEntry? tmpFont,
         TmpVertexGradient? tmpGradient,
-        Dictionary<SKBitmap, SKImage>? imageCache)
+        ResolvedTextEffects effects,
+        UiPreviewResourceBank resources,
+        UiCanvasRenderSession session)
     {
         float totalHeight = 0f;
         for (int i = 0; i < lines.Count; i++)
@@ -1963,62 +2802,108 @@ public static class UiCanvasPreviewRenderer
                     SKColor segColor = seg.ColorOverride.HasValue
                         ? ScaleAlpha(seg.ColorOverride.Value, effectiveAlpha)
                         : baseColor;
-                    bool useGradient = tmpGradient.HasValue && !seg.ColorOverride.HasValue;
-
-                    if (seg.UseTmpAtlas && tmpFont?.AlphaAtlasBitmap != null && imageCache != null)
+                    if (seg.AlphaOverride.HasValue)
                     {
+                        byte forcedA = (byte)Math.Clamp((int)MathF.Round(seg.AlphaOverride.Value * effectiveAlpha), 0, 255);
+                        segColor = new SKColor(segColor.Red, segColor.Green, segColor.Blue, forcedA);
+                    }
+
+                    bool useGradient = tmpGradient.HasValue && !seg.ColorOverride.HasValue && !seg.AlphaOverride.HasValue;
+
+                    // 1. Optional TMP <mark=#RRGGBB[AA]> background highlight behind text
+                    if (seg.MarkColor.HasValue && seg.Width > 0.01f)
+                    {
+                        var markPaint = session.FillPaint;
+                        markPaint.Shader = null;
+                        markPaint.ColorFilter = null;
+                        markPaint.Color = ScaleAlpha(seg.MarkColor.Value, effectiveAlpha);
+                        canvas.DrawRect(SKRect.Create(penX, curY, seg.Width, line.Height), markPaint);
+                    }
+
+                    if (seg.UseTmpAtlas && tmpFont?.AlphaAtlasBitmap != null)
+                    {
+                        // 2. Shadow pass for TMP atlas
+                        if (effects.ShadowColor.HasValue && effects.ShadowColor.Value.Alpha > 0)
+                        {
+                            DrawTmpAtlasRun(
+                                canvas, tmpFont, seg.Text,
+                                penX + effects.ShadowOffsetX, baselineY + effects.ShadowOffsetY,
+                                seg.FontSize, charSpacingPx, seg.Bold, seg.Italic,
+                                effects.ShadowColor.Value, gradient: null, contentRect, resources, session);
+                        }
+
+                        // 3. Outline pass for TMP atlas
+                        if (effects.OutlineColor.HasValue && effects.OutlineColor.Value.Alpha > 0 && effects.OutlineWidthPx > 0.05f)
+                        {
+                            DrawTmpAtlasOutline(
+                                canvas, tmpFont, seg.Text, penX, baselineY,
+                                seg.FontSize, charSpacingPx, seg.Bold, seg.Italic,
+                                effects, contentRect, resources, session);
+                        }
+
+                        // 4. Main TMP atlas pass
                         DrawTmpAtlasRun(
-                            canvas,
-                            tmpFont,
-                            seg.Text,
-                            penX,
-                            baselineY,
-                            seg.FontSize,
-                            charSpacingPx,
-                            segColor,
-                            useGradient ? tmpGradient : null,
-                            contentRect,
-                            imageCache);
+                            canvas, tmpFont, seg.Text, penX, baselineY,
+                            seg.FontSize, charSpacingPx, seg.Bold, seg.Italic,
+                            segColor, useGradient ? tmpGradient : null, contentRect, resources, session);
                     }
                     else
                     {
                         var tf = ResolveTextTypeface(embeddedTypeface, preferredFamily, seg.Bold, seg.Italic);
-                        using var font = new SKFont(tf, seg.FontSize)
-                        {
-                            Edging = SKFontEdging.Antialias,
-                            Subpixel = true
-                        };
-                        using var paint = new SKPaint
-                        {
-                            IsAntialias = true,
-                            Color = segColor,
-                            Shader = useGradient ? gradientShader : null
-                        };
+                        using var font = CreateStyledSkFont(tf, seg.FontSize, seg.Bold, seg.Italic);
 
-                        if (MathF.Abs(charSpacingPx) < 0.05f)
+                        // 2. Shadow pass for vector font
+                        if (effects.ShadowColor.HasValue && effects.ShadowColor.Value.Alpha > 0)
                         {
-                            canvas.DrawText(seg.Text, penX, baselineY, SKTextAlign.Left, font, paint);
+                            var shadowPaint = session.TextPaint;
+                            shadowPaint.Shader = null;
+                            shadowPaint.ColorFilter = null;
+                            shadowPaint.Color = effects.ShadowColor.Value;
+                            DrawSkFontTextRun(canvas, seg.Text, penX + effects.ShadowOffsetX, baselineY + effects.ShadowOffsetY, charSpacingPx, font, shadowPaint);
                         }
-                        else
+
+                        // 3. Outline pass for vector font
+                        if (effects.OutlineColor.HasValue && effects.OutlineColor.Value.Alpha > 0 && effects.OutlineWidthPx > 0.05f)
                         {
-                            float cx = penX;
-                            for (int ci = 0; ci < seg.Text.Length; ci++)
+                            if (effects.UseOffsetOutline)
                             {
-                                string ch = seg.Text.Substring(ci, 1);
-                                canvas.DrawText(ch, cx, baselineY, SKTextAlign.Left, font, paint);
-                                cx += font.MeasureText(ch, paint) + charSpacingPx;
+                                var olPaint = session.TextPaint;
+                                olPaint.Shader = null;
+                                olPaint.ColorFilter = null;
+                                olPaint.Color = effects.OutlineColor.Value;
+                                float ox = effects.OutlineOffsetX;
+                                float oy = effects.OutlineOffsetY;
+                                DrawSkFontTextRun(canvas, seg.Text, penX + ox, baselineY + oy, charSpacingPx, font, olPaint);
+                                DrawSkFontTextRun(canvas, seg.Text, penX + ox, baselineY - oy, charSpacingPx, font, olPaint);
+                                DrawSkFontTextRun(canvas, seg.Text, penX - ox, baselineY + oy, charSpacingPx, font, olPaint);
+                                DrawSkFontTextRun(canvas, seg.Text, penX - ox, baselineY - oy, charSpacingPx, font, olPaint);
+                            }
+                            else
+                            {
+                                var olStroke = session.TextOutlinePaint;
+                                olStroke.Shader = null;
+                                olStroke.ColorFilter = null;
+                                olStroke.Color = effects.OutlineColor.Value;
+                                olStroke.StrokeWidth = effects.OutlineWidthPx * 2f;
+                                DrawSkFontTextRun(canvas, seg.Text, penX, baselineY, charSpacingPx, font, olStroke);
                             }
                         }
+
+                        // 4. Main vector font pass
+                        var paint = session.TextPaint;
+                        paint.ColorFilter = null;
+                        paint.Color = segColor;
+                        paint.Shader = useGradient ? gradientShader : null;
+                        DrawSkFontTextRun(canvas, seg.Text, penX, baselineY, charSpacingPx, font, paint);
+                        paint.Shader = null;
                     }
 
+                    // 5. Underline & Strikethrough decorations
                     if (seg.Underline || seg.Strikethrough)
                     {
-                        using var decoPaint = new SKPaint
-                        {
-                            Color = segColor,
-                            StrokeWidth = MathF.Max(1f, seg.FontSize * 0.06f),
-                            IsAntialias = true
-                        };
+                        var decoPaint = session.DecoPaint;
+                        decoPaint.Color = segColor;
+                        decoPaint.StrokeWidth = MathF.Max(1f, seg.FontSize * 0.06f);
                         if (seg.Underline)
                         {
                             float uy = baselineY + seg.FontSize * 0.14f;
@@ -2043,6 +2928,61 @@ public static class UiCanvasPreviewRenderer
         }
     }
 
+    private static void DrawSkFontTextRun(SKCanvas canvas, string text, float penX, float baselineY, float charSpacingPx, SKFont font, SKPaint paint)
+    {
+        if (MathF.Abs(charSpacingPx) < 0.05f)
+        {
+            canvas.DrawText(text, penX, baselineY, SKTextAlign.Left, font, paint);
+        }
+        else
+        {
+            float cx = penX;
+            for (int ci = 0; ci < text.Length; ci++)
+            {
+                string ch = text.Substring(ci, 1);
+                canvas.DrawText(ch, cx, baselineY, SKTextAlign.Left, font, paint);
+                cx += font.MeasureText(ch, paint) + charSpacingPx;
+            }
+        }
+    }
+
+    private static void DrawTmpAtlasOutline(
+        SKCanvas canvas,
+        UiPreviewTmpFontCacheEntry tmpFont,
+        string text,
+        float startX,
+        float baselineY,
+        float fontSize,
+        float charSpacingPx,
+        bool bold,
+        bool italic,
+        ResolvedTextEffects effects,
+        SKRect contentRect,
+        UiPreviewResourceBank resources,
+        UiCanvasRenderSession session)
+    {
+        var col = effects.OutlineColor!.Value;
+        if (effects.UseOffsetOutline)
+        {
+            float ox = effects.OutlineOffsetX;
+            float oy = effects.OutlineOffsetY;
+            DrawTmpAtlasRun(canvas, tmpFont, text, startX + ox, baselineY + oy, fontSize, charSpacingPx, bold, italic, col, null, contentRect, resources, session);
+            DrawTmpAtlasRun(canvas, tmpFont, text, startX + ox, baselineY - oy, fontSize, charSpacingPx, bold, italic, col, null, contentRect, resources, session);
+            DrawTmpAtlasRun(canvas, tmpFont, text, startX - ox, baselineY + oy, fontSize, charSpacingPx, bold, italic, col, null, contentRect, resources, session);
+            DrawTmpAtlasRun(canvas, tmpFont, text, startX - ox, baselineY - oy, fontSize, charSpacingPx, bold, italic, col, null, contentRect, resources, session);
+            return;
+        }
+
+        float r = effects.OutlineWidthPx;
+        float diag = r * 0.70710678f;
+        ReadOnlySpan<float> dx = stackalloc float[] { r, -r, 0f, 0f, diag, diag, -diag, -diag };
+        ReadOnlySpan<float> dy = stackalloc float[] { 0f, 0f, r, -r, diag, -diag, diag, -diag };
+        for (int k = 0; k < 8; k++)
+        {
+            DrawTmpAtlasRun(canvas, tmpFont, text, startX + dx[k], baselineY + dy[k], fontSize, charSpacingPx, bold, italic, col, null, contentRect, resources, session);
+        }
+    }
+
     private static void DrawTmpAtlasRun(
         SKCanvas canvas,
         UiPreviewTmpFontCacheEntry tmpFont,
@@ -2051,10 +2991,13 @@ public static class UiCanvasPreviewRenderer
         float baselineY,
         float fontSize,
         float charSpacingPx,
+        bool bold,
+        bool italic,
         SKColor color,
         TmpVertexGradient? gradient,
         SKRect contentRect,
-        Dictionary<SKBitmap, SKImage> imageCache)
+        UiPreviewResourceBank resources,
+        UiCanvasRenderSession session)
     {
         var atlasBmp = tmpFont.AlphaAtlasBitmap;
         if (atlasBmp == null || tmpFont.PointSize <= 0f)
@@ -2062,21 +3005,28 @@ public static class UiCanvasPreviewRenderer
             return;
         }
 
-        var atlasImg = GetOrCreateImage(atlasBmp, imageCache);
+        var atlasImg = resources.GetOrCreateImage(atlasBmp);
         float baseScale = fontSize / tmpFont.PointSize;
         int atlasW = atlasBmp.Width;
         int atlasH = atlasBmp.Height;
         float bleed = MathF.Min(tmpFont.AtlasPadding, 1.5f);
 
-        SKColorFilter? solidFilter = gradient.HasValue ? null : SKColorFilter.CreateBlendMode(color, SKBlendMode.Modulate);
-        using var paint = new SKPaint
+        var paint = session.ImagePaint;
+        paint.Shader = null;
+        paint.Color = SKColors.White;
+        paint.ColorFilter = gradient.HasValue ? null : session.GetModulateFilter(color);
+
+        if (italic)
         {
-            IsAntialias = true,
-            ColorFilter = solidFilter
-        };
+            canvas.Save();
+            canvas.Translate(0f, baselineY);
+            canvas.Skew(-0.22f, 0f);
+            canvas.Translate(0f, -baselineY);
+        }
 
         try
         {
+            float boldShift = bold ? MathF.Max(0.6f, fontSize * 0.04f) : 0f;
             float penX = startX;
             for (int i = 0; i < text.Length; i++)
             {
@@ -2125,14 +3075,14 @@ public static class UiCanvasPreviewRenderer
                         float u = contentRect.Width > 0.01f ? Math.Clamp((dstRect.MidX - contentRect.Left) / contentRect.Width, 0f, 1f) : 0.5f;
                         float v = contentRect.Height > 0.01f ? Math.Clamp((dstRect.MidY - contentRect.Top) / contentRect.Height, 0f, 1f) : 0.5f;
                         var gCol = SampleVertexGradient(gradient.Value, u, v);
-                        using var glyphFilter = SKColorFilter.CreateBlendMode(gCol, SKBlendMode.Modulate);
-                        paint.ColorFilter = glyphFilter;
-                        canvas.DrawImage(atlasImg, srcRect, dstRect, LinearSampling, paint);
-                        paint.ColorFilter = null;
+                        paint.ColorFilter = session.GetModulateFilter(gCol);
                     }
-                    else
+
+                    canvas.DrawImage(atlasImg, srcRect, dstRect, LinearSampling, paint);
+                    if (boldShift > 0f)
                     {
-                        canvas.DrawImage(atlasImg, srcRect, dstRect, LinearSampling, paint);
+                        var boldDst = SKRect.Create(dstL + boldShift, dstT, dstW, dstH);
+                        canvas.DrawImage(atlasImg, srcRect, boldDst, LinearSampling, paint);
                     }
                 }
 
@@ -2141,7 +3091,10 @@ public static class UiCanvasPreviewRenderer
         }
         finally
         {
-            solidFilter?.Dispose();
+            if (italic)
+            {
+                canvas.Restore();
+            }
         }
     }
 
@@ -2184,7 +3137,9 @@ public static class UiCanvasPreviewRenderer
         float charSpacingPx,
         bool useTmpAtlas,
         UiPreviewTmpFontCacheEntry? tmpFont,
-        SKTypeface typeface)
+        SKTypeface typeface,
+        bool bold,
+        bool italic)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -2217,7 +3172,7 @@ public static class UiCanvasPreviewRenderer
             return width;
         }
 
-        using var font = new SKFont(typeface, fontSize) { Edging = SKFontEdging.Antialias, Subpixel = true };
+        using var font = CreateStyledSkFont(typeface, fontSize, bold, italic);
         float measured = font.MeasureText(text, null);
         if (MathF.Abs(charSpacingPx) > 0.05f)
         {
@@ -2273,15 +3228,15 @@ public static class UiCanvasPreviewRenderer
     // Rich Text Parser (uGUI & TextMeshPro tags)
     // -------------------------------------------------------------------------
 
-    private static List<RichSpan> ParseRichText(
+    public static IReadOnlyList<UiRichTextSpan> ParseRichTextSpans(
         string text,
-        bool richText,
-        bool baseBold,
-        bool baseItalic,
-        bool baseUnderline,
-        bool baseStrike)
+        bool richText = true,
+        bool baseBold = false,
+        bool baseItalic = false,
+        bool baseUnderline = false,
+        bool baseStrike = false)
     {
-        var result = new List<RichSpan>();
+        var result = new List<UiRichTextSpan>();
         if (string.IsNullOrEmpty(text))
         {
             return result;
@@ -2290,24 +3245,39 @@ public static class UiCanvasPreviewRenderer
         string normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
         var colorStack = new Stack<SKColor>();
+        var alphaStack = new Stack<byte>();
+        var markStack = new Stack<SKColor>();
         var absSizeStack = new Stack<float?>();
         var multSizeStack = new Stack<float>();
+        var deltaSizeStack = new Stack<float>();
         int boldDepth = baseBold ? 1 : 0;
         int italicDepth = baseItalic ? 1 : 0;
         int underlineDepth = baseUnderline ? 1 : 0;
         int strikeDepth = baseStrike ? 1 : 0;
+        int upperDepth = 0;
+        int lowerDepth = 0;
         bool noParse = false;
 
         var buf = new StringBuilder();
 
+        string ApplyCaseTransform(string raw, int uDepth, int lDepth)
+        {
+            if (uDepth > 0) return raw.ToUpperInvariant();
+            if (lDepth > 0) return raw.ToLowerInvariant();
+            return raw;
+        }
+
         void FlushBuffer()
         {
             if (buf.Length == 0) return;
-            result.Add(new RichSpan(
-                Text: buf.ToString(),
+            result.Add(new UiRichTextSpan(
+                Text: ApplyCaseTransform(buf.ToString(), upperDepth, lowerDepth),
                 ColorOverride: colorStack.Count > 0 ? colorStack.Peek() : null,
+                AlphaOverride: alphaStack.Count > 0 ? alphaStack.Peek() : null,
+                MarkColor: markStack.Count > 0 ? markStack.Peek() : null,
                 AbsSize: absSizeStack.Count > 0 ? absSizeStack.Peek() : null,
                 SizeMultiplier: multSizeStack.Count > 0 ? multSizeStack.Peek() : 1f,
+                SizeDelta: deltaSizeStack.Count > 0 ? deltaSizeStack.Peek() : 0f,
                 Bold: boldDepth > 0,
                 Italic: italicDepth > 0,
                 Underline: underlineDepth > 0,
@@ -2323,7 +3293,7 @@ public static class UiCanvasPreviewRenderer
             if (ch == '\n')
             {
                 FlushBuffer();
-                result.Add(new RichSpan(string.Empty, null, null, 1f, false, false, false, false, IsLineBreak: true));
+                result.Add(new UiRichTextSpan(string.Empty, null, null, null, null, 1f, 0f, false, false, false, false, IsLineBreak: true));
                 i++;
                 continue;
             }
@@ -2331,7 +3301,7 @@ public static class UiCanvasPreviewRenderer
             if (richText && ch == '<')
             {
                 int closeIdx = normalized.IndexOf('>', i + 1);
-                if (closeIdx > i + 1 && closeIdx - i <= 64)
+                if (closeIdx > i + 1 && closeIdx - i <= 256)
                 {
                     string tagBody = normalized.Substring(i + 1, closeIdx - i - 1).Trim();
 
@@ -2350,32 +3320,45 @@ public static class UiCanvasPreviewRenderer
 
                     // Snapshot current style before TryHandleRichTag mutates stacks so pending text keeps its style!
                     SKColor? prevColor = colorStack.Count > 0 ? colorStack.Peek() : null;
+                    byte? prevAlpha = alphaStack.Count > 0 ? alphaStack.Peek() : null;
+                    SKColor? prevMark = markStack.Count > 0 ? markStack.Peek() : null;
                     float? prevAbsSize = absSizeStack.Count > 0 ? absSizeStack.Peek() : null;
                     float prevMultSize = multSizeStack.Count > 0 ? multSizeStack.Peek() : 1f;
+                    float prevDeltaSize = deltaSizeStack.Count > 0 ? deltaSizeStack.Peek() : 0f;
                     bool prevBold = boldDepth > 0;
                     bool prevItalic = italicDepth > 0;
                     bool prevUnderline = underlineDepth > 0;
                     bool prevStrike = strikeDepth > 0;
+                    int prevUpper = upperDepth;
+                    int prevLower = lowerDepth;
 
                     if (TryHandleRichTag(
                         tagBody,
                         colorStack,
+                        alphaStack,
+                        markStack,
                         absSizeStack,
                         multSizeStack,
+                        deltaSizeStack,
                         ref boldDepth,
                         ref italicDepth,
                         ref underlineDepth,
                         ref strikeDepth,
+                        ref upperDepth,
+                        ref lowerDepth,
                         ref noParse,
                         out bool emitLineBreak))
                     {
                         if (buf.Length > 0)
                         {
-                            result.Add(new RichSpan(
-                                Text: buf.ToString(),
+                            result.Add(new UiRichTextSpan(
+                                Text: ApplyCaseTransform(buf.ToString(), prevUpper, prevLower),
                                 ColorOverride: prevColor,
+                                AlphaOverride: prevAlpha,
+                                MarkColor: prevMark,
                                 AbsSize: prevAbsSize,
                                 SizeMultiplier: prevMultSize,
+                                SizeDelta: prevDeltaSize,
                                 Bold: prevBold,
                                 Italic: prevItalic,
                                 Underline: prevUnderline,
@@ -2385,7 +3368,7 @@ public static class UiCanvasPreviewRenderer
                         }
                         if (emitLineBreak)
                         {
-                            result.Add(new RichSpan(string.Empty, null, null, 1f, false, false, false, false, IsLineBreak: true));
+                            result.Add(new UiRichTextSpan(string.Empty, null, null, null, null, 1f, 0f, false, false, false, false, IsLineBreak: true));
                         }
                         i = closeIdx + 1;
                         continue;
@@ -2404,12 +3387,17 @@ public static class UiCanvasPreviewRenderer
     private static bool TryHandleRichTag(
         string tagBody,
         Stack<SKColor> colorStack,
+        Stack<byte> alphaStack,
+        Stack<SKColor> markStack,
         Stack<float?> absSizeStack,
         Stack<float> multSizeStack,
+        Stack<float> deltaSizeStack,
         ref int boldDepth,
         ref int italicDepth,
         ref int underlineDepth,
         ref int strikeDepth,
+        ref int upperDepth,
+        ref int lowerDepth,
         ref bool noParse,
         out bool emitLineBreak)
     {
@@ -2433,10 +3421,28 @@ public static class UiCanvasPreviewRenderer
         bool isClosing = tagBody[0] == '/';
         string clean = isClosing ? tagBody.Substring(1).Trim() : tagBody;
         if (clean.EndsWith('/')) clean = clean.TrimEnd('/').Trim();
+        if (clean.Length == 0)
+        {
+            return false;
+        }
 
-        int eqIdx = clean.IndexOf('=');
-        string tagName = eqIdx >= 0 ? clean.Substring(0, eqIdx).Trim() : clean;
-        string tagArg = eqIdx >= 0 ? clean.Substring(eqIdx + 1).Trim().Trim('"', '\'') : string.Empty;
+        // Extract tagName up to first '=', space, or tab so multi-attribute TMP tags like
+        // <sprite name="coin" index=0> or <font="Roboto" material="Outline"> match cleanly.
+        int sepIdx = clean.IndexOfAny(new[] { '=', ' ', '\t' });
+        string tagName = sepIdx >= 0 ? clean.Substring(0, sepIdx).Trim() : clean;
+        string tagArg = string.Empty;
+        if (sepIdx >= 0)
+        {
+            string rest = clean.Substring(sepIdx).TrimStart();
+            if (rest.StartsWith('='))
+            {
+                tagArg = rest.Substring(1).Trim().Trim('"', '\'');
+            }
+            else
+            {
+                tagArg = rest.Trim('"', '\'');
+            }
+        }
 
         if (tagName.Equals("br", StringComparison.OrdinalIgnoreCase))
         {
@@ -2468,9 +3474,24 @@ public static class UiCanvasPreviewRenderer
             return true;
         }
 
-        if (tagName.Equals("s", StringComparison.OrdinalIgnoreCase))
+        if (tagName.Equals("s", StringComparison.OrdinalIgnoreCase)
+            || tagName.Equals("strikethrough", StringComparison.OrdinalIgnoreCase))
         {
             strikeDepth = isClosing ? Math.Max(0, strikeDepth - 1) : strikeDepth + 1;
+            return true;
+        }
+
+        if (tagName.Equals("uppercase", StringComparison.OrdinalIgnoreCase)
+            || tagName.Equals("allcaps", StringComparison.OrdinalIgnoreCase)
+            || tagName.Equals("smallcaps", StringComparison.OrdinalIgnoreCase))
+        {
+            upperDepth = isClosing ? Math.Max(0, upperDepth - 1) : upperDepth + 1;
+            return true;
+        }
+
+        if (tagName.Equals("lowercase", StringComparison.OrdinalIgnoreCase))
+        {
+            lowerDepth = isClosing ? Math.Max(0, lowerDepth - 1) : lowerDepth + 1;
             return true;
         }
 
@@ -2489,12 +3510,43 @@ public static class UiCanvasPreviewRenderer
             return false;
         }
 
+        if (tagName.Equals("alpha", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isClosing)
+            {
+                if (alphaStack.Count > 0) alphaStack.Pop();
+                return true;
+            }
+            if (TryParseRichAlpha(tagArg, out byte parsedAlpha))
+            {
+                alphaStack.Push(parsedAlpha);
+                return true;
+            }
+            return false;
+        }
+
+        if (tagName.Equals("mark", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isClosing)
+            {
+                if (markStack.Count > 0) markStack.Pop();
+                return true;
+            }
+            if (TryParseRichColor(tagArg, out var markColor))
+            {
+                markStack.Push(markColor);
+                return true;
+            }
+            return false;
+        }
+
         if (tagName.Equals("size", StringComparison.OrdinalIgnoreCase))
         {
             if (isClosing)
             {
                 if (absSizeStack.Count > 0) absSizeStack.Pop();
                 if (multSizeStack.Count > 0) multSizeStack.Pop();
+                if (deltaSizeStack.Count > 0) deltaSizeStack.Pop();
                 return true;
             }
             if (!string.IsNullOrEmpty(tagArg))
@@ -2505,15 +3557,35 @@ public static class UiCanvasPreviewRenderer
                 {
                     absSizeStack.Push(null);
                     multSizeStack.Push(Math.Clamp(pct / 100f, 0.1f, 8f));
+                    deltaSizeStack.Push(0f);
                     return true;
                 }
+                if (tagArg.EndsWith("em", StringComparison.OrdinalIgnoreCase) &&
+                    float.TryParse(tagArg.AsSpan(0, tagArg.Length - 2), NumberStyles.Float, CultureInfo.InvariantCulture, out float em) &&
+                    em > 0f)
+                {
+                    absSizeStack.Push(null);
+                    multSizeStack.Push(Math.Clamp(em, 0.1f, 8f));
+                    deltaSizeStack.Push(0f);
+                    return true;
+                }
+
                 string numericPart = tagArg.EndsWith("px", StringComparison.OrdinalIgnoreCase)
                     ? tagArg.Substring(0, tagArg.Length - 2)
                     : tagArg;
+                if ((numericPart.StartsWith('+') || numericPart.StartsWith('-')) &&
+                    float.TryParse(numericPart, NumberStyles.Float, CultureInfo.InvariantCulture, out float delta))
+                {
+                    absSizeStack.Push(null);
+                    multSizeStack.Push(1f);
+                    deltaSizeStack.Push(Math.Clamp(delta, -256f, 256f));
+                    return true;
+                }
                 if (float.TryParse(numericPart, NumberStyles.Float, CultureInfo.InvariantCulture, out float px) && px > 0f)
                 {
                     absSizeStack.Push(Math.Clamp(px, 1f, 512f));
                     multSizeStack.Push(1f);
+                    deltaSizeStack.Push(0f);
                     return true;
                 }
             }
@@ -2526,6 +3598,32 @@ public static class UiCanvasPreviewRenderer
             return true;
         }
 
+        return false;
+    }
+
+    private static bool TryParseRichAlpha(string arg, out byte alpha)
+    {
+        alpha = 255;
+        if (string.IsNullOrWhiteSpace(arg))
+        {
+            return false;
+        }
+
+        string trimmed = arg.Trim();
+        if (trimmed[0] == '#')
+        {
+            string hex = trimmed.Substring(1);
+            if (hex.Length == 1 && int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int a1))
+            {
+                alpha = (byte)(a1 * 17);
+                return true;
+            }
+            if (hex.Length == 2 && int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int a2))
+            {
+                alpha = (byte)Math.Clamp(a2, 0, 255);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -2609,15 +3707,14 @@ public static class UiCanvasPreviewRenderer
         SKCanvas canvas,
         UiLayoutResult layout,
         SKMatrix canvasToViewport,
-        long selectedPathId)
+        long selectedPathId,
+        UiCanvasRenderSession session)
     {
-        using var wirePaint = new SKPaint
-        {
-            Color = new SKColor(0x4F, 0xC3, 0xF7, 0x90),
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = 1f,
-            IsAntialias = true
-        };
+        var wirePaint = session.StrokePaint;
+        wirePaint.PathEffect = null;
+        wirePaint.Color = new SKColor(0x4F, 0xC3, 0xF7, 0x90);
+        wirePaint.StrokeWidth = 1f;
+        wirePaint.IsAntialias = true;
 
         for (int i = 0; i < layout.ComputedRects.Count; i++)
         {
@@ -2626,7 +3723,7 @@ public static class UiCanvasPreviewRenderer
             if (rect.LocalRect.Width <= 0.01f && rect.LocalRect.Height <= 0.01f) continue;
 
             var m = SKMatrix.Concat(canvasToViewport, rect.WorldMatrix);
-            DrawTransformedQuad(canvas, m, rect.LocalRect, wirePaint);
+            DrawTransformedQuad(canvas, m, rect.LocalRect, wirePaint, session.ScratchPath);
         }
     }
 
@@ -2634,39 +3731,41 @@ public static class UiCanvasPreviewRenderer
         SKCanvas canvas,
         UiPreviewComputedRect selected,
         SKMatrix canvasToViewport,
-        bool showAnchors)
+        bool showAnchors,
+        UiCanvasRenderSession session)
     {
         var worldToViewport = SKMatrix.Concat(canvasToViewport, selected.WorldMatrix);
+        var path = session.ScratchPath;
+        var strokePaint = session.StrokePaint;
+        var fillPaint = session.FillPaint;
+        fillPaint.Shader = null;
+        fillPaint.ColorFilter = null;
+        fillPaint.IsAntialias = true;
 
         // 1. Selected RectTransform bright amber/gold border + corner handles
-        using var shadowPaint = new SKPaint
-        {
-            Color = new SKColor(0x00, 0x00, 0x00, 0xB0),
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = 4f,
-            IsAntialias = true
-        };
-        using var selPaint = new SKPaint
-        {
-            Color = new SKColor(0xFF, 0xB8, 0x33, 0xFF),
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = 2f,
-            IsAntialias = true
-        };
+        strokePaint.PathEffect = null;
+        strokePaint.IsAntialias = true;
+        strokePaint.Color = new SKColor(0x00, 0x00, 0x00, 0xB0);
+        strokePaint.StrokeWidth = 4f;
+        DrawTransformedQuad(canvas, worldToViewport, selected.LocalRect, strokePaint, path);
 
-        DrawTransformedQuad(canvas, worldToViewport, selected.LocalRect, shadowPaint);
-        DrawTransformedQuad(canvas, worldToViewport, selected.LocalRect, selPaint);
+        strokePaint.Color = new SKColor(0xFF, 0xB8, 0x33, 0xFF);
+        strokePaint.StrokeWidth = 2f;
+        DrawTransformedQuad(canvas, worldToViewport, selected.LocalRect, strokePaint, path);
 
         // Corner handle squares
-        var corners = GetTransformedCorners(worldToViewport, selected.LocalRect);
-        using var handleFill = new SKPaint { Color = new SKColor(0xFF, 0xB8, 0x33, 0xFF), Style = SKPaintStyle.Fill, IsAntialias = true };
-        using var handleStroke = new SKPaint { Color = new SKColor(0x18, 0x1B, 0x22, 0xFF), Style = SKPaintStyle.Stroke, StrokeWidth = 1f, IsAntialias = true };
-        for (int i = 0; i < 4; i++)
-        {
-            var hr = SKRect.Create(corners[i].X - 3.5f, corners[i].Y - 3.5f, 7f, 7f);
-            canvas.DrawRect(hr, handleFill);
-            canvas.DrawRect(hr, handleStroke);
-        }
+        var c0 = worldToViewport.MapPoint(selected.LocalRect.Left, selected.LocalRect.Top);
+        var c1 = worldToViewport.MapPoint(selected.LocalRect.Right, selected.LocalRect.Top);
+        var c2 = worldToViewport.MapPoint(selected.LocalRect.Right, selected.LocalRect.Bottom);
+        var c3 = worldToViewport.MapPoint(selected.LocalRect.Left, selected.LocalRect.Bottom);
+
+        fillPaint.Color = new SKColor(0xFF, 0xB8, 0x33, 0xFF);
+        strokePaint.Color = new SKColor(0x18, 0x1B, 0x22, 0xFF);
+        strokePaint.StrokeWidth = 1f;
+        DrawCornerHandle(canvas, c0, fillPaint, strokePaint);
+        DrawCornerHandle(canvas, c1, fillPaint, strokePaint);
+        DrawCornerHandle(canvas, c2, fillPaint, strokePaint);
+        DrawCornerHandle(canvas, c3, fillPaint, strokePaint);
 
         if (!showAnchors)
         {
@@ -2687,51 +3786,58 @@ public static class UiCanvasPreviewRenderer
             bool isStretched = (aRect.Width > 1f || aRect.Height > 1f);
             if (isStretched)
             {
-                using var dashEffect = SKPathEffect.CreateDash(new[] { 4f, 4f }, 0f);
-                using var anchorLinePaint = new SKPaint
-                {
-                    Color = new SKColor(0xFF, 0xD5, 0x4F, 0xC8),
-                    Style = SKPaintStyle.Stroke,
-                    StrokeWidth = 1f,
-                    IsAntialias = true,
-                    PathEffect = dashEffect
-                };
-                using var dashPath = new SKPath();
-                dashPath.MoveTo(tl);
-                dashPath.LineTo(tr);
-                dashPath.LineTo(br);
-                dashPath.LineTo(bl);
-                dashPath.Close();
-                canvas.DrawPath(dashPath, anchorLinePaint);
+                strokePaint.Color = new SKColor(0xFF, 0xD5, 0x4F, 0xC8);
+                strokePaint.StrokeWidth = 1f;
+                strokePaint.PathEffect = session.DashEffect;
+                path.Rewind();
+                path.MoveTo(tl);
+                path.LineTo(tr);
+                path.LineTo(br);
+                path.LineTo(bl);
+                path.Close();
+                canvas.DrawPath(path, strokePaint);
+                strokePaint.PathEffect = null;
             }
 
             // 4 yellow Unity-style anchor triangles pointing inward at anchor corners
-            using var triFill = new SKPaint { Color = new SKColor(0xFF, 0xD5, 0x4F, 0xF0), Style = SKPaintStyle.Fill, IsAntialias = true };
-            using var triStroke = new SKPaint { Color = new SKColor(0x18, 0x1B, 0x22, 0xE0), Style = SKPaintStyle.Stroke, StrokeWidth = 1f, IsAntialias = true };
+            fillPaint.Color = new SKColor(0xFF, 0xD5, 0x4F, 0xF0);
+            strokePaint.Color = new SKColor(0x18, 0x1B, 0x22, 0xE0);
+            strokePaint.StrokeWidth = 1f;
 
             const float sz = 7f;
-            DrawAnchorTriangle(canvas, tl, -sz, -sz, triFill, triStroke);
-            DrawAnchorTriangle(canvas, tr, +sz, -sz, triFill, triStroke);
-            DrawAnchorTriangle(canvas, br, +sz, +sz, triFill, triStroke);
-            DrawAnchorTriangle(canvas, bl, -sz, +sz, triFill, triStroke);
+            DrawAnchorTriangle(canvas, tl, -sz, -sz, fillPaint, strokePaint, path);
+            DrawAnchorTriangle(canvas, tr, +sz, -sz, fillPaint, strokePaint, path);
+            DrawAnchorTriangle(canvas, br, +sz, +sz, fillPaint, strokePaint, path);
+            DrawAnchorTriangle(canvas, bl, -sz, +sz, fillPaint, strokePaint, path);
         }
 
         // 3. Pivot crosshair at selected node's world origin (0, 0 in local space)
         var pivotPt = worldToViewport.MapPoint(0f, 0f);
-        using var pivotShadow = new SKPaint { Color = new SKColor(0x00, 0x00, 0x00, 0xC0), Style = SKPaintStyle.Stroke, StrokeWidth = 3f, IsAntialias = true };
-        using var pivotPaint = new SKPaint { Color = new SKColor(0x29, 0xB6, 0xF6, 0xFF), Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true };
         const float arm = 7f;
-        canvas.DrawLine(pivotPt.X - arm, pivotPt.Y, pivotPt.X + arm, pivotPt.Y, pivotShadow);
-        canvas.DrawLine(pivotPt.X, pivotPt.Y - arm, pivotPt.X, pivotPt.Y + arm, pivotShadow);
-        canvas.DrawCircle(pivotPt.X, pivotPt.Y, 4f, pivotShadow);
-        canvas.DrawLine(pivotPt.X - arm, pivotPt.Y, pivotPt.X + arm, pivotPt.Y, pivotPaint);
-        canvas.DrawLine(pivotPt.X, pivotPt.Y - arm, pivotPt.X, pivotPt.Y + arm, pivotPaint);
-        canvas.DrawCircle(pivotPt.X, pivotPt.Y, 4f, pivotPaint);
+        strokePaint.PathEffect = null;
+        strokePaint.Color = new SKColor(0x00, 0x00, 0x00, 0xC0);
+        strokePaint.StrokeWidth = 3f;
+        canvas.DrawLine(pivotPt.X - arm, pivotPt.Y, pivotPt.X + arm, pivotPt.Y, strokePaint);
+        canvas.DrawLine(pivotPt.X, pivotPt.Y - arm, pivotPt.X, pivotPt.Y + arm, strokePaint);
+        canvas.DrawCircle(pivotPt.X, pivotPt.Y, 4f, strokePaint);
+
+        strokePaint.Color = new SKColor(0x29, 0xB6, 0xF6, 0xFF);
+        strokePaint.StrokeWidth = 1.5f;
+        canvas.DrawLine(pivotPt.X - arm, pivotPt.Y, pivotPt.X + arm, pivotPt.Y, strokePaint);
+        canvas.DrawLine(pivotPt.X, pivotPt.Y - arm, pivotPt.X, pivotPt.Y + arm, strokePaint);
+        canvas.DrawCircle(pivotPt.X, pivotPt.Y, 4f, strokePaint);
     }
 
-    private static void DrawAnchorTriangle(SKCanvas canvas, SKPoint tip, float dx, float dy, SKPaint fill, SKPaint stroke)
+    private static void DrawCornerHandle(SKCanvas canvas, SKPoint pt, SKPaint fill, SKPaint stroke)
     {
-        using var path = new SKPath();
+        var hr = SKRect.Create(pt.X - 3.5f, pt.Y - 3.5f, 7f, 7f);
+        canvas.DrawRect(hr, fill);
+        canvas.DrawRect(hr, stroke);
+    }
+
+    private static void DrawAnchorTriangle(SKCanvas canvas, SKPoint tip, float dx, float dy, SKPaint fill, SKPaint stroke, SKPath path)
+    {
+        path.Rewind();
         path.MoveTo(tip);
         path.LineTo(tip.X + dx, tip.Y + dy * 0.35f);
         path.LineTo(tip.X + dx * 0.35f, tip.Y + dy);
@@ -2740,27 +3846,19 @@ public static class UiCanvasPreviewRenderer
         canvas.DrawPath(path, stroke);
     }
 
-    private static void DrawTransformedQuad(SKCanvas canvas, SKMatrix matrix, SKRect localRect, SKPaint paint)
+    private static void DrawTransformedQuad(SKCanvas canvas, SKMatrix matrix, SKRect localRect, SKPaint paint, SKPath path)
     {
-        var pts = GetTransformedCorners(matrix, localRect);
-        using var path = new SKPath();
-        path.MoveTo(pts[0]);
-        path.LineTo(pts[1]);
-        path.LineTo(pts[2]);
-        path.LineTo(pts[3]);
+        var p0 = matrix.MapPoint(localRect.Left, localRect.Top);
+        var p1 = matrix.MapPoint(localRect.Right, localRect.Top);
+        var p2 = matrix.MapPoint(localRect.Right, localRect.Bottom);
+        var p3 = matrix.MapPoint(localRect.Left, localRect.Bottom);
+        path.Rewind();
+        path.MoveTo(p0);
+        path.LineTo(p1);
+        path.LineTo(p2);
+        path.LineTo(p3);
         path.Close();
         canvas.DrawPath(path, paint);
-    }
-
-    private static SKPoint[] GetTransformedCorners(SKMatrix matrix, SKRect rect)
-    {
-        return new[]
-        {
-            matrix.MapPoint(rect.Left, rect.Top),
-            matrix.MapPoint(rect.Right, rect.Top),
-            matrix.MapPoint(rect.Right, rect.Bottom),
-            matrix.MapPoint(rect.Left, rect.Bottom)
-        };
     }
 
     // -------------------------------------------------------------------------
@@ -2779,16 +3877,6 @@ public static class UiCanvasPreviewRenderer
         float minY = MathF.Min(MathF.Min(p0.Y, p1.Y), MathF.Min(p2.Y, p3.Y));
         float maxY = MathF.Max(MathF.Max(p0.Y, p1.Y), MathF.Max(p2.Y, p3.Y));
         return new SKRect(minX, minY, maxX, maxY);
-    }
-
-    private static SKImage GetOrCreateImage(SKBitmap bitmap, Dictionary<SKBitmap, SKImage> cache)
-    {
-        if (!cache.TryGetValue(bitmap, out var img))
-        {
-            img = SKImage.FromBitmap(bitmap);
-            cache[bitmap] = img;
-        }
-        return img;
     }
 
     private static SKTypeface ResolveTextTypeface(SKTypeface? embedded, string? preferredFamily, bool bold, bool italic)

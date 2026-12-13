@@ -30,16 +30,115 @@ public struct SimulatedParticle
     public bool Alive;
 }
 
+public readonly struct SimulatedTrailVertex
+{
+    public readonly Vector3 Position;
+    public readonly float Age;
+    public readonly float Lifetime;
+
+    public SimulatedTrailVertex(Vector3 position, float age, float lifetime)
+    {
+        Position = position;
+        Age = age;
+        Lifetime = lifetime;
+    }
+}
+
+public readonly struct SimulatedTrailMetadata
+{
+    public readonly Vector4 ParticleColor;
+    public readonly float ParticleSize;
+    public readonly float ParticleLifeT;
+    public readonly float TrailRand;
+    public readonly bool HasLiveHead;
+    public readonly Vector3 LiveHeadPosition;
+
+    public SimulatedTrailMetadata(
+        Vector4 particleColor,
+        float particleSize,
+        float particleLifeT,
+        float trailRand,
+        bool hasLiveHead,
+        Vector3 liveHeadPosition)
+    {
+        ParticleColor = particleColor;
+        ParticleSize = particleSize;
+        ParticleLifeT = particleLifeT;
+        TrailRand = trailRand;
+        HasLiveHead = hasLiveHead;
+        LiveHeadPosition = liveHeadPosition;
+    }
+}
+
 public sealed class ParticleSystemSimulator
 {
     private const int MaxParticlesPerEmitterCap = 4096;
+    private const int MaxTrailTracksPerEmitter = 512;
+    private const int MaxTrailPointsPerTrack = 48;
+    private const int MaxSubEmitterDepth = 4;
+    private const int MaxSubSpawnsPerStep = 256;
     private const float MaxSubStepSeconds = 1f / 30f;
     private const int MaxSeekSteps = 600;
     private const int MaxPrewarmSteps = 300;
     private const float Deg2Rad = MathF.PI / 180f;
 
+    private struct TrailTrack
+    {
+        public SimulatedTrailVertex[] Points;
+        public int Head;
+        public int Count;
+        public int OwnerParticleSlot;
+        public Vector4 LastParticleColor;
+        public float LastParticleSize;
+        public float LastParticleLifeT;
+        public float TrailRand;
+        public float ResolvedLifetime;
+        public bool Active;
+
+        public void Reset()
+        {
+            Head = 0;
+            Count = 0;
+            OwnerParticleSlot = -1;
+            LastParticleColor = Vector4.One;
+            LastParticleSize = 1f;
+            LastParticleLifeT = 0f;
+            TrailRand = 0f;
+            ResolvedLifetime = 1f;
+            Active = false;
+        }
+
+        public void PushPoint(Vector3 pos, float lifetime)
+        {
+            if (Points == null)
+            {
+                return;
+            }
+            int cap = Points.Length;
+            if (Count == cap)
+            {
+                // Ring-buffer full: overwrite oldest slot and advance head
+                Points[Head] = new SimulatedTrailVertex(pos, 0f, lifetime);
+                Head = (Head + 1) % cap;
+            }
+            else
+            {
+                int tail = (Head + Count) % cap;
+                Points[tail] = new SimulatedTrailVertex(pos, 0f, lifetime);
+                Count++;
+            }
+        }
+
+        public readonly SimulatedTrailVertex GetNewest()
+        {
+            int idx = (Head + Count - 1) % Points.Length;
+            return Points[idx];
+        }
+    }
+
     private sealed class EmitterRuntimeState
     {
+        public readonly int EmitterIndex;
         public readonly ParticleEmitterSpec Spec;
         public readonly SimulatedParticle[] Particles;
         public readonly int[] BurstCyclesFired;
@@ -50,6 +149,9 @@ public sealed class ParticleSystemSimulator
         public readonly Vector3 EmitterWorldOrigin;
         public readonly float EmitterWorldScale;
         public readonly float ParticleScale;
+        // Trail storage is allocated ONLY when Spec.Trails.Enabled == true (zero overhead otherwise)
+        public readonly TrailTrack[]? TrailTracks;
+        public readonly int[]? ParticleToTrailSlot;
 
         public uint RngState;
         public int ActiveCount;
@@ -61,11 +163,27 @@ public sealed class ParticleSystemSimulator
 
         public EmitterRuntimeState(ParticleEmitterSpec spec, int emitterIndex)
         {
+            EmitterIndex = emitterIndex;
             Spec = spec;
             int capacity = Math.Clamp(spec.MaxParticles, 1, MaxParticlesPerEmitterCap);
             Particles = new SimulatedParticle[capacity];
             BurstCyclesFired = new int[spec.Bursts.Count];
             InitialSeed = ComputeDeterministicSeed(spec, emitterIndex);
+
+            if (spec.Trails.Enabled && spec.Trails.Mode == 0)
+            {
+                int trackCap = spec.Trails.DieWithParticles
+                    ? Math.Clamp(capacity, 1, MaxTrailTracksPerEmitter)
+                    : Math.Clamp(capacity * 2, 16, MaxTrailTracksPerEmitter);
+                TrailTracks = new TrailTrack[trackCap];
+                for (int t = 0; t < trackCap; t++)
+                {
+                    TrailTracks[t].Points = new SimulatedTrailVertex[MaxTrailPointsPerTrack];
+                    TrailTracks[t].OwnerParticleSlot = -1;
+                }
+                ParticleToTrailSlot = new int[capacity];
+                Array.Fill(ParticleToTrailSlot, -1);
+            }
 
             EmitterWorldOrigin = Vector3.Transform(Vector3.Zero, spec.WorldMatrix);
             if (!Matrix4x4.Decompose(spec.WorldMatrix, out var wScale, out var wRot, out _))
@@ -140,6 +258,7 @@ public sealed class ParticleSystemSimulator
 
     private readonly EmitterRuntimeState[] _emitters;
     private readonly bool[] _enabledMask;
+    private int _subSpawnsThisStep;
 
     public ParticleSystemSimulator(ParticleEffectDocument document)
     {
@@ -218,6 +337,191 @@ public sealed class ParticleSystemSimulator
         return _emitters[emitterIndex].Particles;
     }
 
+    public int GetEmitterTrailCapacity(int emitterIndex)
+    {
+        if ((uint)emitterIndex >= (uint)_emitters.Length)
+        {
+            return 0;
+        }
+        var state = _emitters[emitterIndex];
+        if (!state.Spec.Trails.Enabled)
+        {
+            return 0;
+        }
+        if (state.Spec.Trails.Mode == 1)
+        {
+            return state.ActiveCount >= 2 ? Math.Clamp(state.Spec.Trails.RibbonCount, 1, 64) : 0;
+        }
+        return state.TrailTracks?.Length ?? 0;
+    }
+
+    public int CopyTrailVertices(
+        int emitterIndex,
+        int trailIndex,
+        Span<SimulatedTrailVertex> destination,
+        out SimulatedTrailMetadata metadata)
+    {
+        metadata = default;
+        if ((uint)emitterIndex >= (uint)_emitters.Length || destination.Length < 2)
+        {
+            return 0;
+        }
+
+        var state = _emitters[emitterIndex];
+        var trails = state.Spec.Trails;
+        if (!trails.Enabled)
+        {
+            return 0;
+        }
+
+        // Mode 1: Ribbon mode (connect alive particles in spawn/age order into RibbonCount continuous strips)
+        if (trails.Mode == 1)
+        {
+            int ribbonCount = Math.Clamp(trails.RibbonCount, 1, 64);
+            if ((uint)trailIndex >= (uint)ribbonCount || state.ActiveCount < 2)
+            {
+                return 0;
+            }
+
+            var particles = state.Particles;
+            int maxOut = Math.Min(destination.Length, 64);
+            Span<int> indices = stackalloc int[maxOut];
+            int found = 0;
+            for (int p = 0; p < particles.Length && found < maxOut; p++)
+            {
+                if (particles[p].Alive && (p % ribbonCount) == trailIndex)
+                {
+                    indices[found++] = p;
+                }
+            }
+            if (found < 2)
+            {
+                return 0;
+            }
+
+            // Insertion sort oldest -> newest (Age descending) so ribbon runs from tail to head
+            for (int a = 1; a < found; a++)
+            {
+                int key = indices[a];
+                float keyAge = particles[key].Age;
+                int b = a - 1;
+                while (b >= 0 && particles[indices[b]].Age < keyAge)
+                {
+                    indices[b + 1] = indices[b];
+                    b--;
+                }
+                indices[b + 1] = key;
+            }
+
+            for (int k = 0; k < found; k++)
+            {
+                ref readonly var part = ref particles[indices[k]];
+                destination[k] = new SimulatedTrailVertex(part.Position, part.Age, MathF.Max(0.05f, part.Lifetime));
+            }
+
+            ref readonly var newestPart = ref particles[indices[found - 1]];
+            float avgSize = (MathF.Abs(newestPart.Size.X) + MathF.Abs(newestPart.Size.Y)) * 0.5f;
+            float lifeT = newestPart.Lifetime > 1e-4f ? Math.Clamp(newestPart.Age / newestPart.Lifetime, 0f, 1f) : 0f;
+            metadata = new SimulatedTrailMetadata(
+                newestPart.CurrentColor,
+                avgSize,
+                lifeT,
+                newestPart.ColorRand,
+                hasLiveHead: false,
+                liveHeadPosition: newestPart.Position);
+            return found;
+        }
+
+        // Mode 0: Per-particle position history ring-buffer
+        var tracks = state.TrailTracks;
+        if (tracks == null || (uint)trailIndex >= (uint)tracks.Length)
+        {
+            return 0;
+        }
+
+        ref readonly var track = ref tracks[trailIndex];
+        if (!track.Active || track.Count == 0 || track.Points == null)
+        {
+            return 0;
+        }
+
+        bool hasLiveHead = false;
+        Vector3 liveHeadPos = Vector3.Zero;
+        if (track.OwnerParticleSlot >= 0 && track.OwnerParticleSlot < state.Particles.Length)
+        {
+            ref readonly var owner = ref state.Particles[track.OwnerParticleSlot];
+            if (owner.Alive)
+            {
+                var newest = track.GetNewest();
+                if ((owner.Position - newest.Position).LengthSquared() > 1e-6f)
+                {
+                    hasLiveHead = true;
+                    liveHeadPos = owner.Position;
+                }
+            }
+        }
+
+        int totalOut = track.Count + (hasLiveHead ? 1 : 0);
+        if (totalOut < 2)
+        {
+            return 0;
+        }
+
+        int cap = track.Points.Length;
+        int copyCount = Math.Min(track.Count, destination.Length - (hasLiveHead ? 1 : 0));
+        int startOffset = track.Count - copyCount;
+        for (int i = 0; i < copyCount; i++)
+        {
+            int srcIdx = (track.Head + startOffset + i) % cap;
+            destination[i] = track.Points[srcIdx];
+        }
+
+        int outCount = copyCount;
+        if (hasLiveHead && outCount < destination.Length)
+        {
+            destination[outCount++] = new SimulatedTrailVertex(liveHeadPos, 0f, track.ResolvedLifetime);
+        }
+
+        metadata = new SimulatedTrailMetadata(
+            track.LastParticleColor,
+            track.LastParticleSize,
+            track.LastParticleLifeT,
+            track.TrailRand,
+            hasLiveHead,
+            liveHeadPos);
+        return outCount;
+    }
+
+    public int GetActiveTrailCount(int emitterIndex)
+    {
+        if ((uint)emitterIndex >= (uint)_emitters.Length)
+        {
+            return 0;
+        }
+        var state = _emitters[emitterIndex];
+        if (!state.Spec.Trails.Enabled)
+        {
+            return 0;
+        }
+        if (state.Spec.Trails.Mode == 1)
+        {
+            return state.ActiveCount >= 2 ? Math.Clamp(state.Spec.Trails.RibbonCount, 1, 64) : 0;
+        }
+        if (state.TrailTracks == null)
+        {
+            return 0;
+        }
+        int count = 0;
+        for (int i = 0; i < state.TrailTracks.Length; i++)
+        {
+            if (state.TrailTracks[i].Active && state.TrailTracks[i].Count > 0)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
     public void Reset()
     {
         SimulationTime = 0f;
@@ -228,6 +532,17 @@ public sealed class ParticleSystemSimulator
             var state = _emitters[i];
             Array.Clear(state.Particles);
             Array.Clear(state.BurstCyclesFired);
+            if (state.TrailTracks != null)
+            {
+                for (int t = 0; t < state.TrailTracks.Length; t++)
+                {
+                    state.TrailTracks[t].Reset();
+                }
+            }
+            if (state.ParticleToTrailSlot != null)
+            {
+                Array.Fill(state.ParticleToTrailSlot, -1);
+            }
             state.RngState = state.InitialSeed;
             state.ActiveCount = 0;
             state.EmitterElapsed = 0f;
@@ -235,8 +550,12 @@ public sealed class ParticleSystemSimulator
             state.EmitAccumulator = 0f;
             state.HasCompletedNonLooping = false;
             state.StartDelayResolved = Math.Max(0f, state.Spec.StartDelay.Evaluate(0f, state.NextFloat()));
+        }
 
-            if (state.Spec.Prewarm && (state.Spec.Looping || IsLooping) && state.Spec.Duration > 0.01f)
+        for (int i = 0; i < _emitters.Length; i++)
+        {
+            var state = _emitters[i];
+            if (state.Spec.Prewarm && (state.Spec.Looping || IsLooping) && state.Spec.Duration > 0.01f && !IsAutonomousEmissionSuppressed(i))
             {
                 PrewarmEmitter(state);
             }
@@ -293,7 +612,8 @@ public sealed class ParticleSystemSimulator
         float stepDt = duration / steps;
         for (int s = 0; s < steps; s++)
         {
-            StepEmitter(state, stepDt, forceLoop: true);
+            _subSpawnsThisStep = 0;
+            StepEmitter(state, stepDt, forceLoop: true, suppressAutonomousEmission: false);
         }
 
         state.StartDelayResolved = savedDelay;
@@ -305,20 +625,51 @@ public sealed class ParticleSystemSimulator
     private void StepSingle(float dt)
     {
         SimulationTime += dt;
-        int totalActive = 0;
+        _subSpawnsThisStep = 0;
         for (int i = 0; i < _emitters.Length; i++)
         {
             if (!_enabledMask[i])
             {
                 continue;
             }
-            StepEmitter(_emitters[i], dt, forceLoop: false);
-            totalActive += _emitters[i].ActiveCount;
+            bool suppressAuto = IsAutonomousEmissionSuppressed(i);
+            StepEmitter(_emitters[i], dt, forceLoop: false, suppressAutonomousEmission: suppressAuto);
         }
-        ActiveParticleCount = totalActive;
+        RecountActiveParticles();
     }
 
-    private void StepEmitter(EmitterRuntimeState state, float dt, bool forceLoop)
+    private bool IsAutonomousEmissionSuppressed(int emitterIndex)
+    {
+        if ((uint)emitterIndex >= (uint)_emitters.Length || !_emitters[emitterIndex].Spec.IsSubEmitterTarget)
+        {
+            return false;
+        }
+        // Suppress autonomous time-based emission only while at least one enabled parent actively triggers Birth/Death on this target.
+        for (int i = 0; i < _emitters.Length; i++)
+        {
+            if (i == emitterIndex || !_enabledMask[i])
+            {
+                continue;
+            }
+            var subs = _emitters[i].Spec.SubEmitters;
+            if (!subs.Enabled || subs.SubEmitters.Count == 0)
+            {
+                continue;
+            }
+            for (int s = 0; s < subs.SubEmitters.Count; s++)
+            {
+                var entry = subs.SubEmitters[s];
+                if (entry.TargetEmitterIndex == emitterIndex
+                    && (entry.EventType == ParticleSubEmitterEventType.Birth || entry.EventType == ParticleSubEmitterEventType.Death))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void StepEmitter(EmitterRuntimeState state, float dt, bool forceLoop, bool suppressAutonomousEmission)
     {
         var spec = state.Spec;
         float edt = dt * Math.Clamp(spec.SimulationSpeed, 0.01f, 50f);
@@ -327,8 +678,14 @@ public sealed class ParticleSystemSimulator
             return;
         }
 
-        // 1. Update existing alive particles
+        // 1. Update existing alive particles (and trails + Death sub-emitters)
         UpdateEmitterParticles(state, edt);
+
+        if (suppressAutonomousEmission)
+        {
+            state.EmitterElapsed += edt;
+            return;
+        }
 
         // 2. Advance emitter clock and spawn new particles
         state.EmitterElapsed += edt;
@@ -451,7 +808,14 @@ public sealed class ParticleSystemSimulator
         }
     }
 
-    private void SpawnParticle(EmitterRuntimeState state, float emitterNormTime)
+    private void SpawnParticle(
+        EmitterRuntimeState state,
+        float emitterNormTime,
+        Vector3? parentWorldPos = null,
+        ParticleSubEmitterSpec? subSpec = null,
+        in SimulatedParticle parentParticle = default,
+        int subDepth = 0,
+        ulong visitedEmitterMask = 0UL)
     {
         var particles = state.Particles;
         if (state.ActiveCount >= particles.Length)
@@ -475,6 +839,11 @@ public sealed class ParticleSystemSimulator
 
         var spec = state.Spec;
         SampleShape(state, out var worldPos, out var worldDir);
+        if (parentWorldPos.HasValue)
+        {
+            // Shift sampled shape offset to originate at the parent particle's world position
+            worldPos = parentWorldPos.Value + (worldPos - state.EmitterWorldOrigin);
+        }
 
         float lifetime = Math.Clamp(spec.StartLifetime.Evaluate(emitterNormTime, state.NextFloat()), 0.05f, 120f);
         float startSpeed = spec.StartSpeed.Evaluate(emitterNormTime, state.NextFloat());
@@ -498,6 +867,31 @@ public sealed class ParticleSystemSimulator
         float rotY = spec.Rotation3D ? spec.StartRotationY.Evaluate(emitterNormTime, state.NextFloat()) : 0f;
         float rotZ = spec.StartRotationZ.Evaluate(emitterNormTime, state.NextFloat());
         var startColor = spec.StartColor.Evaluate(emitterNormTime, state.NextFloat());
+
+        if (subSpec != null)
+        {
+            if (subSpec.InheritColor)
+            {
+                startColor *= parentParticle.CurrentColor;
+            }
+            if (subSpec.InheritSize)
+            {
+                baseSize = new Vector3(
+                    MathF.Max(0.005f, baseSize.X * MathF.Abs(parentParticle.Size.X)),
+                    MathF.Max(0.005f, baseSize.Y * MathF.Abs(parentParticle.Size.Y)),
+                    MathF.Max(0.005f, baseSize.Z * MathF.Abs(parentParticle.Size.Z)));
+            }
+            if (subSpec.InheritRotation)
+            {
+                rotX += parentParticle.RotationXRad;
+                rotY += parentParticle.RotationYRad;
+                rotZ += parentParticle.RotationZRad;
+            }
+            if (subSpec.InheritLifetime && parentParticle.Lifetime > 0.05f)
+            {
+                lifetime = Math.Clamp(parentParticle.Lifetime, 0.05f, 120f);
+            }
+        }
 
         float colorRand = state.NextFloat();
         float sizeRand = state.NextFloat();
@@ -531,7 +925,7 @@ public sealed class ParticleSystemSimulator
             initialEffectiveVel += linear0;
         }
 
-        particles[slot] = new SimulatedParticle
+        var spawned = new SimulatedParticle
         {
             Position = worldPos,
             Velocity = initialVelocity,
@@ -552,12 +946,205 @@ public sealed class ParticleSystemSimulator
             CurrentTileIndex = initialTile,
             Alive = true
         };
+        particles[slot] = spawned;
 
         state.ActiveCount++;
         TotalSpawnedCount++;
+
+        // Attach trail ring-buffer track when PerParticle TrailModule is enabled
+        if (state.TrailTracks != null && state.ParticleToTrailSlot != null)
+        {
+            AttachTrailToParticle(state, slot, in spawned, emitterNormTime);
+        }
+
+        // Fire Birth sub-emitters with cycle & depth guards
+        if (spec.SubEmitters.Enabled && spec.SubEmitters.SubEmitters.Count > 0)
+        {
+            ulong nextVisited = state.EmitterIndex < 64
+                ? (visitedEmitterMask | (1UL << state.EmitterIndex))
+                : visitedEmitterMask;
+            TriggerSubEmitters(state, in spawned, ParticleSubEmitterEventType.Birth, subDepth, nextVisited);
+        }
     }
 
-    private static void UpdateEmitterParticles(EmitterRuntimeState state, float edt)
+    private static void AttachTrailToParticle(
+        EmitterRuntimeState state,
+        int particleSlot,
+        in SimulatedParticle particle,
+        float emitterNormTime)
+    {
+        var tracks = state.TrailTracks!;
+        var map = state.ParticleToTrailSlot!;
+        var trails = state.Spec.Trails;
+
+        map[particleSlot] = -1;
+        if (trails.Ratio <= 0f)
+        {
+            return;
+        }
+        if (trails.Ratio < 0.999f && state.NextFloat() > trails.Ratio)
+        {
+            return;
+        }
+
+        int trackSlot = -1;
+        int oldestOrphanSlot = -1;
+        float oldestOrphanAge = -1f;
+        for (int t = 0; t < tracks.Length; t++)
+        {
+            if (!tracks[t].Active)
+            {
+                trackSlot = t;
+                break;
+            }
+            if (tracks[t].OwnerParticleSlot < 0 && tracks[t].Count > 0)
+            {
+                float age = tracks[t].Points[tracks[t].Head].Age;
+                if (age > oldestOrphanAge)
+                {
+                    oldestOrphanAge = age;
+                    oldestOrphanSlot = t;
+                }
+            }
+        }
+        if (trackSlot < 0)
+        {
+            trackSlot = oldestOrphanSlot;
+        }
+        if (trackSlot < 0)
+        {
+            return;
+        }
+
+        float trailRand = state.NextFloat();
+        float lifeMult = Math.Clamp(trails.Lifetime.Evaluate(emitterNormTime, trailRand), 0.01f, 100f);
+        float trailLifetime = particle.Lifetime * lifeMult;
+        if (trails.SizeAffectsLifetime)
+        {
+            float sizeScalar = (MathF.Abs(particle.BaseSize.X) + MathF.Abs(particle.BaseSize.Y)) * 0.5f;
+            trailLifetime *= MathF.Max(0.05f, sizeScalar);
+        }
+        trailLifetime = Math.Clamp(trailLifetime, 0.02f, 60f);
+
+        ref var track = ref tracks[trackSlot];
+        track.Reset();
+        track.OwnerParticleSlot = particleSlot;
+        track.LastParticleColor = particle.CurrentColor;
+        track.LastParticleSize = (MathF.Abs(particle.Size.X) + MathF.Abs(particle.Size.Y)) * 0.5f;
+        track.LastParticleLifeT = 0f;
+        track.TrailRand = trailRand;
+        track.ResolvedLifetime = trailLifetime;
+        track.Active = true;
+        track.PushPoint(particle.Position, trailLifetime);
+        map[particleSlot] = trackSlot;
+    }
+
+    private void TriggerSubEmitters(
+        EmitterRuntimeState parentState,
+        in SimulatedParticle parentParticle,
+        ParticleSubEmitterEventType eventType,
+        int currentDepth,
+        ulong visitedEmitterMask)
+    {
+        if (currentDepth >= MaxSubEmitterDepth || _subSpawnsThisStep >= MaxSubSpawnsPerStep)
+        {
+            return;
+        }
+
+        var subList = parentState.Spec.SubEmitters.SubEmitters;
+        for (int s = 0; s < subList.Count; s++)
+        {
+            if (_subSpawnsThisStep >= MaxSubSpawnsPerStep)
+            {
+                break;
+            }
+
+            var entry = subList[s];
+            if (entry.EventType != eventType)
+            {
+                continue;
+            }
+
+            int targetIdx = entry.TargetEmitterIndex;
+            if ((uint)targetIdx >= (uint)_emitters.Length || !_enabledMask[targetIdx])
+            {
+                continue;
+            }
+
+            // Cycle guard: prevent self-loops (A -> A) or mutual cycles (A -> B -> A)
+            if (targetIdx < 64 && (visitedEmitterMask & (1UL << targetIdx)) != 0UL)
+            {
+                continue;
+            }
+
+            if (entry.EmitProbability <= 0f)
+            {
+                continue;
+            }
+            if (entry.EmitProbability < 0.999f && parentState.NextFloat() > entry.EmitProbability)
+            {
+                continue;
+            }
+
+            EmitSubEmitterBurst(_emitters[targetIdx], in parentParticle, entry, currentDepth + 1, visitedEmitterMask);
+        }
+    }
+
+    private void EmitSubEmitterBurst(
+        EmitterRuntimeState targetState,
+        in SimulatedParticle parentParticle,
+        ParticleSubEmitterSpec subSpec,
+        int nextDepth,
+        ulong visitedEmitterMask)
+    {
+        var targetSpec = targetState.Spec;
+        int emitCount = 0;
+
+        // Evaluate t=0 bursts configured on the sub-emitter (standard Unity explosion/splash sub-emitter pattern)
+        var bursts = targetSpec.Bursts;
+        for (int b = 0; b < bursts.Count; b++)
+        {
+            var burst = bursts[b];
+            if (burst.Time <= 0.05f && (burst.Probability >= 0.999f || targetState.NextFloat() <= burst.Probability))
+            {
+                int c = (int)MathF.Round(burst.Count.Evaluate(0f, targetState.NextFloat()));
+                emitCount += Math.Clamp(c, 0, 64);
+            }
+        }
+
+        // If no t=0 burst fired, emit 1 particle at the parent position so rate-based sub-emitters still work cleanly
+        if (emitCount <= 0)
+        {
+            emitCount = 1;
+        }
+
+        int budget = MaxSubSpawnsPerStep - _subSpawnsThisStep;
+        int freeSlots = Math.Max(0, targetState.Particles.Length - targetState.ActiveCount);
+        int toSpawn = Math.Min(emitCount, Math.Min(budget, Math.Min(freeSlots, 64)));
+        if (toSpawn <= 0)
+        {
+            return;
+        }
+
+        ulong nextVisited = targetState.EmitterIndex < 64
+            ? (visitedEmitterMask | (1UL << targetState.EmitterIndex))
+            : visitedEmitterMask;
+
+        for (int k = 0; k < toSpawn; k++)
+        {
+            _subSpawnsThisStep++;
+            SpawnParticle(
+                targetState,
+                emitterNormTime: 0f,
+                parentWorldPos: parentParticle.Position,
+                subSpec: subSpec,
+                parentParticle: in parentParticle,
+                subDepth: nextDepth,
+                visitedEmitterMask: nextVisited);
+        }
+    }
+
+    private void UpdateEmitterParticles(EmitterRuntimeState state, float edt)
     {
         var spec = state.Spec;
         var particles = state.Particles;
@@ -571,6 +1158,19 @@ public sealed class ParticleSystemSimulator
         bool hasRot = spec.RotationOverLifetime.Enabled;
         bool hasNoise = spec.Noise.Enabled;
         bool hasUv = spec.TextureSheetAnimation.Enabled;
+        bool hasPerParticleTrails = state.TrailTracks != null && state.ParticleToTrailSlot != null;
+        bool hasDeathSubEmitters = spec.SubEmitters.Enabled && spec.SubEmitters.SubEmitters.Count > 0;
+
+        // 1. Age all active trail ring-buffer points and expire old vertices
+        if (hasPerParticleTrails)
+        {
+            AgeTrailTracks(state.TrailTracks!, edt);
+        }
+
+        float minTrailDist = hasPerParticleTrails
+            ? MathF.Max(0.005f, spec.Trails.MinVertexDistance * (spec.Trails.WorldSpace ? 1f : state.ParticleScale))
+            : 0.2f;
+        float minTrailDistSq = minTrailDist * minTrailDist;
 
         float noiseScroll = hasNoise ? state.EmitterElapsed * spec.Noise.ScrollSpeed : 0f;
         float noiseFreq = hasNoise ? spec.Noise.Frequency : 0.5f;
@@ -586,7 +1186,36 @@ public sealed class ParticleSystemSimulator
             p.Age += edt;
             if (p.Age >= p.Lifetime)
             {
+                var dyingParticle = p;
                 p.Alive = false;
+
+                // Handle trail detachment or destruction on particle death
+                if (hasPerParticleTrails)
+                {
+                    int tSlot = state.ParticleToTrailSlot![i];
+                    if (tSlot >= 0)
+                    {
+                        state.ParticleToTrailSlot[i] = -1;
+                        ref var track = ref state.TrailTracks![tSlot];
+                        if (spec.Trails.DieWithParticles)
+                        {
+                            track.Reset();
+                        }
+                        else
+                        {
+                            // Keep trail alive until its vertices naturally age out
+                            track.OwnerParticleSlot = -1;
+                        }
+                    }
+                }
+
+                // Trigger Death sub-emitters at the parent particle's final world position
+                if (hasDeathSubEmitters)
+                {
+                    ulong visitedMask = state.EmitterIndex < 64 ? (1UL << state.EmitterIndex) : 0UL;
+                    TriggerSubEmitters(state, in dyingParticle, ParticleSubEmitterEventType.Death, currentDepth: 0, visitedEmitterMask: visitedMask);
+                }
+
                 continue;
             }
 
@@ -729,9 +1358,69 @@ public sealed class ParticleSystemSimulator
             {
                 p.CurrentTileIndex = EvaluateUvTileIndex(spec, lifeT, p.UvRand);
             }
+
+            // Record trail vertex when particle has moved at least MinVertexDistance from newest sample
+            if (hasPerParticleTrails)
+            {
+                int tSlot = state.ParticleToTrailSlot![i];
+                if (tSlot >= 0)
+                {
+                    ref var track = ref state.TrailTracks![tSlot];
+                    if (track.Active)
+                    {
+                        track.LastParticleColor = p.CurrentColor;
+                        track.LastParticleSize = (MathF.Abs(p.Size.X) + MathF.Abs(p.Size.Y)) * 0.5f;
+                        track.LastParticleLifeT = lifeT;
+
+                        if (track.Count == 0)
+                        {
+                            track.PushPoint(p.Position, track.ResolvedLifetime);
+                        }
+                        else
+                        {
+                            var newest = track.GetNewest();
+                            if ((p.Position - newest.Position).LengthSquared() >= minTrailDistSq)
+                            {
+                                track.PushPoint(p.Position, track.ResolvedLifetime);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         state.ActiveCount = aliveCount;
+    }
+
+    private static void AgeTrailTracks(TrailTrack[] tracks, float edt)
+    {
+        for (int t = 0; t < tracks.Length; t++)
+        {
+            ref var track = ref tracks[t];
+            if (!track.Active || track.Points == null)
+            {
+                continue;
+            }
+
+            int cap = track.Points.Length;
+            for (int k = 0; k < track.Count; k++)
+            {
+                int idx = (track.Head + k) % cap;
+                var v = track.Points[idx];
+                track.Points[idx] = new SimulatedTrailVertex(v.Position, v.Age + edt, v.Lifetime);
+            }
+
+            while (track.Count > 0 && track.Points[track.Head].Age >= track.Points[track.Head].Lifetime)
+            {
+                track.Head = (track.Head + 1) % cap;
+                track.Count--;
+            }
+
+            if (track.OwnerParticleSlot < 0 && track.Count < 2)
+            {
+                track.Reset();
+            }
+        }
     }
 
     private static Vector3 EvaluateSizeOverLifetime(ParticleEmitterSpec spec, Vector3 baseSize, float lifeT, float sizeRand)

@@ -94,6 +94,12 @@ public sealed class UnityProjectExportOptions
     /// 0 (default) streams the entire byte array in chunks with zero truncation. Positive values cap output and record explicit truncation diagnostics.
     /// </summary>
     public int MaxYamlByteArrayLength { get; init; } = 0;
+
+    /// <summary>
+    /// When true, rethrows <see cref="OperationCanceledException"/> on cancellation instead of returning
+    /// a <see cref="UnityProjectExportResult"/> with <see cref="ExportOutcomeStatus.Cancelled"/>.
+    /// </summary>
+    public bool ThrowOnCancellation { get; init; } = false;
 }
 
 public sealed class UnityProjectTruncationDiagnostic
@@ -369,23 +375,24 @@ public sealed partial class UnityProjectExporterService
 
         if (string.IsNullOrWhiteSpace(options.OutputDirectory))
         {
-            return new UnityProjectExportResult
-            {
-                Success = false,
-                SceneName = options.SceneName,
-                ErrorMessage = "Output directory must not be empty."
-            };
+            return BuildFailureResult(
+                isPrefabExport: false,
+                options,
+                outputDir: string.Empty,
+                sceneName: options.SceneName,
+                errorMessage: "Output directory must not be empty.",
+                elapsedMs: 0);
         }
 
         if (rootGameObjects == null || rootGameObjects.Count == 0)
         {
-            return new UnityProjectExportResult
-            {
-                Success = false,
-                OutputDirectory = options.OutputDirectory,
-                SceneName = options.SceneName,
-                ErrorMessage = "No GameObjects were found in the selected scene."
-            };
+            return BuildFailureResult(
+                isPrefabExport: false,
+                options,
+                outputDir: options.OutputDirectory,
+                sceneName: options.SceneName,
+                errorMessage: "No GameObjects were found in the selected scene.",
+                elapsedMs: 0);
         }
 
         var safeSceneName = SanitizeFileName(options.SceneName, "Scene");
@@ -415,23 +422,24 @@ public sealed partial class UnityProjectExporterService
 
         if (string.IsNullOrWhiteSpace(options.OutputDirectory))
         {
-            return new UnityProjectExportResult
-            {
-                Success = false,
-                SceneName = safePrefabName,
-                ErrorMessage = "Output directory must not be empty."
-            };
+            return BuildFailureResult(
+                isPrefabExport: true,
+                options,
+                outputDir: string.Empty,
+                sceneName: safePrefabName,
+                errorMessage: "Output directory must not be empty.",
+                elapsedMs: 0);
         }
 
         if (prefabRoot == null)
         {
-            return new UnityProjectExportResult
-            {
-                Success = false,
-                OutputDirectory = options.OutputDirectory,
-                SceneName = safePrefabName,
-                ErrorMessage = "Prefab root GameObject must not be null."
-            };
+            return BuildFailureResult(
+                isPrefabExport: true,
+                options,
+                outputDir: options.OutputDirectory,
+                sceneName: safePrefabName,
+                errorMessage: "Prefab root GameObject must not be null.",
+                elapsedMs: 0);
         }
 
         return ExportUnityProjectCore(
@@ -456,6 +464,7 @@ public sealed partial class UnityProjectExporterService
         var sw = Stopwatch.StartNew();
         var rootDirFull = Path.GetFullPath(options.OutputDirectory);
         var rootDirWithSep = rootDirFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        ExportState? state = null;
 
         try
         {
@@ -470,7 +479,7 @@ public sealed partial class UnityProjectExporterService
             var meshesDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Meshes"));
             var texturesDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Textures"));
 
-            var state = new ExportState(
+            state = new ExportState(
                 rootDirWithSep,
                 options,
                 prefabRoot,
@@ -513,13 +522,15 @@ public sealed partial class UnityProjectExporterService
 
             if (state.SceneNodes.Count == 0)
             {
-                return new UnityProjectExportResult
-                {
-                    Success = false,
-                    OutputDirectory = rootDirFull,
-                    SceneName = safePrimaryName,
-                    ErrorMessage = $"No GameObjects remained after filtering '{safePrimaryName}'."
-                };
+                sw.Stop();
+                return BuildFailureResult(
+                    isPrefabExport,
+                    options,
+                    rootDirFull,
+                    safePrimaryName,
+                    $"No GameObjects remained after filtering '{safePrimaryName}'.",
+                    sw.ElapsedMilliseconds,
+                    state);
             }
 
             // Pass 2a: Write ProjectSettings, Packages/manifest.json (when UI/Particles used) & folder .meta files.
@@ -636,21 +647,51 @@ public sealed partial class UnityProjectExporterService
                         SourceProjectOrAssetsDirectory = rootDirFull,
                         OutputPackagePath = targetPackagePath,
                         IncludeScripts = true,
-                        OverwriteExisting = true
+                        OverwriteExisting = true,
+                        ThrowOnCancellation = options.ThrowOnCancellation
                     },
                     ct: cancellationToken);
 
+                if (pkgResult.Status == ExportOutcomeStatus.Cancelled)
+                {
+                    sw.Stop();
+                    if (options.ThrowOnCancellation)
+                    {
+                        throw new OperationCanceledException(cancellationToken);
+                    }
+
+                    return BuildCancelledResult(
+                        isPrefabExport,
+                        options,
+                        rootDirFull,
+                        safePrimaryName,
+                        sw.ElapsedMilliseconds,
+                        state,
+                        sceneFilePath,
+                        prefabFilePath);
+                }
+
+                if (pkgResult.Report?.Diagnostics != null)
+                {
+                    foreach (var pkgDiag in pkgResult.Report.Diagnostics)
+                    {
+                        state.RecordDiagnostic(pkgDiag);
+                    }
+                }
+
                 if (!pkgResult.Success)
                 {
-                    return new UnityProjectExportResult
-                    {
-                        Success = false,
-                        OutputDirectory = rootDirFull,
-                        SceneFilePath = sceneFilePath,
-                        PrefabFilePath = prefabFilePath,
-                        SceneName = safePrimaryName,
-                        ErrorMessage = $"Unity project exported, but .unitypackage packing failed: {pkgResult.ErrorMessage}"
-                    };
+                    sw.Stop();
+                    return BuildFailureResult(
+                        isPrefabExport,
+                        options,
+                        rootDirFull,
+                        safePrimaryName,
+                        $"Unity project exported, but .unitypackage packing failed: {pkgResult.ErrorMessage}",
+                        sw.ElapsedMilliseconds,
+                        state,
+                        sceneFilePath,
+                        prefabFilePath);
                 }
 
                 unityPackagePath = pkgResult.OutputPackagePath;
@@ -684,21 +725,27 @@ public sealed partial class UnityProjectExporterService
 
             progressCallback?.Invoke(100, 100, isPrefabExport ? "Unity prefab export complete." : "Unity project export complete.");
             var stats = manifest?.Statistics ?? BuildStatistics(state);
+            var unifiedDiagnostics = manifest?.Diagnostics ?? BuildUnifiedDiagnostics(state, options);
+            var (skippedCount, partialCount, failedCount) = ComputeDiagnosticOutcomeCounts(state, stats, unifiedDiagnostics);
             var exportKindLabel = isPrefabExport ? "Unity prefab" : "Unity project";
             var destinationLabel = !string.IsNullOrEmpty(unityPackagePath)
                 ? $"{rootDirFull} (package: {unityPackagePath})"
                 : rootDirFull;
-            var isPartial = state.TruncationDiagnostics.Count > 0;
             var outcomeStatus = ExportReport.ComputeOutcomeStatus(
                 exportedCount: Math.Max(1, stats.GameObjects),
-                skippedCount: stats.RenderersSkippedByLodFilter,
-                partialCount: state.TruncationDiagnostics.Count + state.MissingAssets.Count,
-                failedCount: 0);
-            var truncationNote = isPartial
+                skippedCount: skippedCount,
+                partialCount: partialCount,
+                failedCount: failedCount);
+            var isPartial = state.TruncationDiagnostics.Count > 0 || outcomeStatus == ExportOutcomeStatus.Partial;
+            var truncationNote = state.TruncationDiagnostics.Count > 0
                 ? string.Create(
                     CultureInfo.InvariantCulture,
                     $" [PARTIAL: {state.TruncationDiagnostics.Count:N0} truncated field(s), {state.TruncationDiagnostics.Sum(static t => t.OmittedCount):N0} omitted item(s)]")
-                : string.Empty;
+                : (isPartial
+                    ? string.Create(
+                        CultureInfo.InvariantCulture,
+                        $" [PARTIAL: {partialCount:N0} partial, {failedCount:N0} failed diagnostic(s)]")
+                    : string.Empty);
             var summary = string.Create(
                 CultureInfo.InvariantCulture,
                 $"Exported {exportKindLabel} '{safePrimaryName}' ({sw.ElapsedMilliseconds:N0} ms): {stats.GameObjects:N0} GameObjects ({stats.InactiveGameObjects:N0} inactive), {stats.UniqueMeshes:N0} meshes, {stats.UniqueMaterials:N0} materials, {stats.UniqueTextures:N0} textures, {stats.Terrains:N0} terrains, {stats.MonoBehaviours:N0} scripts{truncationNote} -> {destinationLabel}");
@@ -715,15 +762,15 @@ public sealed partial class UnityProjectExporterService
                 InputPath = options.ScenePath ?? string.Empty,
                 OutputDirectory = rootDirFull,
                 Options = BuildExportOptionsDictionary(options),
-                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.Terrains + stats.ColliderMeshesExported + 1,
-                SkippedCount = stats.RenderersSkippedByLodFilter,
-                PartialCount = state.TruncationDiagnostics.Count + state.MissingAssets.Count,
-                FailedCount = 0,
+                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.Terrains + stats.ColliderMeshesExported + 1,
+                SkippedCount = skippedCount,
+                PartialCount = partialCount,
+                FailedCount = failedCount,
                 CancelledCount = 0,
                 MissingDependencies = manifest?.MissingDependencies ?? (options.MissingDependencies != null
                     ? options.MissingDependencies.Where(static d => !string.IsNullOrWhiteSpace(d)).OrderBy(static d => d, StringComparer.Ordinal).ToList()
                     : new List<string>()),
-                Diagnostics = manifest?.Diagnostics ?? BuildUnifiedDiagnostics(state, options)
+                Diagnostics = unifiedDiagnostics
             };
 
             return new UnityProjectExportResult
@@ -745,19 +792,190 @@ public sealed partial class UnityProjectExporterService
         }
         catch (OperationCanceledException)
         {
-            throw;
+            sw.Stop();
+            if (options.ThrowOnCancellation)
+            {
+                throw;
+            }
+
+            return BuildCancelledResult(
+                isPrefabExport,
+                options,
+                rootDirFull,
+                safePrimaryName,
+                sw.ElapsedMilliseconds,
+                state);
         }
         catch (Exception ex)
         {
-            return new UnityProjectExportResult
-            {
-                Success = false,
-                Status = ExportOutcomeStatus.Failed,
-                OutputDirectory = rootDirFull,
-                SceneName = safePrimaryName,
-                ErrorMessage = ex.Message
-            };
+            sw.Stop();
+            return BuildFailureResult(
+                isPrefabExport,
+                options,
+                rootDirFull,
+                safePrimaryName,
+                ex.Message,
+                sw.ElapsedMilliseconds,
+                state);
         }
+    }
+
+    private static UnityProjectExportResult BuildFailureResult(
+        bool isPrefabExport,
+        UnityProjectExportOptions options,
+        string outputDir,
+        string sceneName,
+        string errorMessage,
+        long elapsedMs,
+        ExportState? state = null,
+        string sceneFilePath = "",
+        string? prefabFilePath = null)
+    {
+        var diagnostics = state != null ? BuildUnifiedDiagnostics(state, options) : new List<ExportDiagnostic>();
+        diagnostics.Add(new ExportDiagnostic
+        {
+            Severity = ExportDiagnosticSeverity.Error,
+            Outcome = ExportItemOutcome.Failed,
+            Code = "ExportError",
+            AssetName = sceneName ?? string.Empty,
+            AssetType = isPrefabExport ? "Prefab" : "Scene",
+            Message = errorMessage ?? "Unity project export failed."
+        });
+
+        var stats = state != null ? BuildStatistics(state) : new UnityProjectExportStatistics();
+        var (skippedCount, partialCount, failedCount) = ComputeDiagnosticOutcomeCounts(state, stats, diagnostics);
+        var identity = ExportBuildIdentity.Resolve(typeof(UnityProjectExporterService).Assembly);
+        var report = new ExportReport
+        {
+            Operation = isPrefabExport ? "UnityPrefabExport" : "UnityProjectExport",
+            Status = ExportOutcomeStatus.Failed,
+            ExporterVersion = identity.DisplayVersion,
+            CommitHash = identity.CommitHash,
+            BuildChannel = identity.BuildChannel,
+            ElapsedMs = elapsedMs,
+            InputPath = options.ScenePath ?? string.Empty,
+            OutputDirectory = outputDir ?? string.Empty,
+            Options = BuildExportOptionsDictionary(options),
+            ExportedCount = 0,
+            SkippedCount = skippedCount,
+            PartialCount = partialCount,
+            FailedCount = Math.Max(1, failedCount),
+            CancelledCount = 0,
+            MissingDependencies = options.MissingDependencies != null
+                ? options.MissingDependencies.Where(static d => !string.IsNullOrWhiteSpace(d)).OrderBy(static d => d, StringComparer.Ordinal).ToList()
+                : new List<string>(),
+            Diagnostics = diagnostics
+        };
+
+        return new UnityProjectExportResult
+        {
+            Success = false,
+            Status = ExportOutcomeStatus.Failed,
+            IsPartial = false,
+            OutputDirectory = outputDir ?? string.Empty,
+            SceneFilePath = sceneFilePath,
+            PrefabFilePath = prefabFilePath,
+            SceneName = sceneName ?? string.Empty,
+            Report = report,
+            TruncationDiagnostics = state != null ? new List<UnityProjectTruncationDiagnostic>(state.TruncationDiagnostics) : new List<UnityProjectTruncationDiagnostic>(),
+            SummaryMessage = report.FormatSummaryLine(),
+            ErrorMessage = errorMessage
+        };
+    }
+
+    private static UnityProjectExportResult BuildCancelledResult(
+        bool isPrefabExport,
+        UnityProjectExportOptions options,
+        string outputDir,
+        string sceneName,
+        long elapsedMs,
+        ExportState? state = null,
+        string sceneFilePath = "",
+        string? prefabFilePath = null)
+    {
+        var diagnostics = state != null ? BuildUnifiedDiagnostics(state, options) : new List<ExportDiagnostic>();
+        var cancelMsg = isPrefabExport ? "Unity prefab export cancelled." : "Unity project export cancelled.";
+        diagnostics.Add(new ExportDiagnostic
+        {
+            Severity = ExportDiagnosticSeverity.Warning,
+            Outcome = ExportItemOutcome.Cancelled,
+            Code = "ExportCancelled",
+            AssetName = sceneName ?? string.Empty,
+            AssetType = isPrefabExport ? "Prefab" : "Scene",
+            Message = cancelMsg
+        });
+
+        var stats = state != null ? BuildStatistics(state) : new UnityProjectExportStatistics();
+        var (skippedCount, partialCount, failedCount) = ComputeDiagnosticOutcomeCounts(state, stats, diagnostics);
+        var identity = ExportBuildIdentity.Resolve(typeof(UnityProjectExporterService).Assembly);
+        var exportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.Terrains + stats.ColliderMeshesExported;
+        var report = new ExportReport
+        {
+            Operation = isPrefabExport ? "UnityPrefabExport" : "UnityProjectExport",
+            Status = ExportOutcomeStatus.Cancelled,
+            ExporterVersion = identity.DisplayVersion,
+            CommitHash = identity.CommitHash,
+            BuildChannel = identity.BuildChannel,
+            ElapsedMs = elapsedMs,
+            InputPath = options.ScenePath ?? string.Empty,
+            OutputDirectory = outputDir ?? string.Empty,
+            Options = BuildExportOptionsDictionary(options),
+            ExportedCount = exportedCount,
+            SkippedCount = skippedCount,
+            PartialCount = partialCount,
+            FailedCount = failedCount,
+            CancelledCount = 1,
+            MissingDependencies = options.MissingDependencies != null
+                ? options.MissingDependencies.Where(static d => !string.IsNullOrWhiteSpace(d)).OrderBy(static d => d, StringComparer.Ordinal).ToList()
+                : new List<string>(),
+            Diagnostics = diagnostics
+        };
+
+        return new UnityProjectExportResult
+        {
+            Success = false,
+            Status = ExportOutcomeStatus.Cancelled,
+            IsPartial = false,
+            OutputDirectory = outputDir ?? string.Empty,
+            SceneFilePath = sceneFilePath,
+            PrefabFilePath = prefabFilePath,
+            SceneName = sceneName ?? string.Empty,
+            Report = report,
+            TruncationDiagnostics = state != null ? new List<UnityProjectTruncationDiagnostic>(state.TruncationDiagnostics) : new List<UnityProjectTruncationDiagnostic>(),
+            SummaryMessage = report.FormatSummaryLine(),
+            ErrorMessage = cancelMsg
+        };
+    }
+
+    private static (int SkippedCount, int PartialCount, int FailedCount) ComputeDiagnosticOutcomeCounts(
+        ExportState? state,
+        UnityProjectExportStatistics stats,
+        IReadOnlyList<ExportDiagnostic> diagnostics)
+    {
+        int diagSkipped = 0;
+        int diagPartial = 0;
+        int diagFailed = 0;
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            switch (diagnostics[i].Outcome)
+            {
+                case ExportItemOutcome.Skipped:
+                    diagSkipped++;
+                    break;
+                case ExportItemOutcome.Partial:
+                    diagPartial++;
+                    break;
+                case ExportItemOutcome.Failed:
+                    diagFailed++;
+                    break;
+            }
+        }
+
+        int skippedCount = stats.RenderersSkippedByLodFilter + diagSkipped;
+        int partialCount = state != null
+            ? Math.Max(diagPartial, state.TruncationDiagnostics.Count + state.MissingAssets.Count)
+            : diagPartial;
+        return (skippedCount, partialCount, diagFailed);
     }
 
     // =========================================================================
@@ -808,8 +1026,10 @@ public sealed partial class UnityProjectExporterService
         public required ExportedComponentKind Kind { get; init; }
         public required long FileId { get; init; }
         public required long OwnerGameObjectFileId { get; init; }
+        public string OwnerGameObjectName { get; init; } = string.Empty;
         public AssetStudio.Object? SourceObject { get; init; }
         public ExportedMeshAsset? ResolvedMesh { get; init; }
+        public ExportedMeshAsset?[]? ExtraResolvedMeshes { get; init; }
         public List<ExportedMaterialAsset?>? ResolvedMaterials { get; init; }
         public ExportedTerrainAsset? ResolvedTerrain { get; init; }
         public string? MonoScriptGuid { get; init; }
@@ -841,6 +1061,7 @@ public sealed partial class UnityProjectExporterService
         public required string Guid { get; init; }
         public required string SafeName { get; init; }
         public string OriginalShaderName { get; set; } = string.Empty;
+        public bool Exported { get; set; }
         public List<(string PropName, ExportedTextureAsset? Texture, Vector2 Scale, Vector2 Offset)> ResolvedTexEnvs { get; } = new();
     }
 
@@ -929,9 +1150,13 @@ public sealed partial class UnityProjectExporterService
         public SortedSet<string> UsedCustomTags { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, (int Count, bool IsCustom)> ShaderUsage { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, ScriptUsageCounter> ScriptUsage { get; } = new(StringComparer.Ordinal);
+        private readonly object _diagnosticsLock = new();
+        private readonly HashSet<(string Code, string SourceFile, long PathId, string FieldOrResource)> _recordedDiagnosticKeys = new();
+
         public HashSet<(string Type, long PathId, string SourceFile)> MissingAssetKeys { get; } = new();
         public List<SceneExportMissingAsset> MissingAssets { get; } = new();
         public List<UnityProjectTruncationDiagnostic> TruncationDiagnostics { get; } = new();
+        public List<ExportDiagnostic> Diagnostics { get; } = new();
 
         public int ActiveGameObjects;
         public int InactiveGameObjects;
@@ -989,15 +1214,117 @@ public sealed partial class UnityProjectExporterService
         public void RecordMissingAsset(string assetType, long pathId, string sourceFile, string ownerName)
         {
             var key = (assetType, pathId, sourceFile ?? string.Empty);
-            if (MissingAssetKeys.Add(key))
+            lock (_diagnosticsLock)
             {
-                MissingAssets.Add(new SceneExportMissingAsset
+                if (MissingAssetKeys.Add(key))
                 {
-                    AssetType = assetType,
-                    PathId = pathId,
-                    SourceFile = sourceFile ?? string.Empty,
-                    OwnerGameObject = ownerName ?? string.Empty
-                });
+                    MissingAssets.Add(new SceneExportMissingAsset
+                    {
+                        AssetType = assetType,
+                        PathId = pathId,
+                        SourceFile = sourceFile ?? string.Empty,
+                        OwnerGameObject = ownerName ?? string.Empty
+                    });
+                }
+            }
+        }
+
+        public void RecordDiagnostic(ExportDiagnostic diagnostic)
+        {
+            if (diagnostic == null)
+            {
+                return;
+            }
+
+            var key = (
+                diagnostic.Code ?? string.Empty,
+                diagnostic.SourceFile ?? string.Empty,
+                diagnostic.PathId,
+                diagnostic.FieldOrResource ?? string.Empty);
+
+            lock (_diagnosticsLock)
+            {
+                if (_recordedDiagnosticKeys.Add(key))
+                {
+                    Diagnostics.Add(diagnostic);
+                }
+            }
+        }
+
+        public void RecordAssetFailure(
+            string assetType,
+            string? assetName,
+            string? sourceFile,
+            long pathId,
+            string code,
+            string? fieldOrResource,
+            string message)
+        {
+            RecordDiagnostic(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Error,
+                Outcome = ExportItemOutcome.Failed,
+                Code = code,
+                AssetName = assetName ?? string.Empty,
+                AssetType = assetType ?? string.Empty,
+                SourceFile = sourceFile ?? string.Empty,
+                PathId = pathId,
+                FieldOrResource = fieldOrResource ?? string.Empty,
+                Message = message ?? string.Empty
+            });
+        }
+
+        public void RecordAssetPartial(
+            string assetType,
+            string? assetName,
+            string? sourceFile,
+            long pathId,
+            string code,
+            string? fieldOrResource,
+            string message)
+        {
+            RecordDiagnostic(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Warning,
+                Outcome = ExportItemOutcome.Partial,
+                Code = code,
+                AssetName = assetName ?? string.Empty,
+                AssetType = assetType ?? string.Empty,
+                SourceFile = sourceFile ?? string.Empty,
+                PathId = pathId,
+                FieldOrResource = fieldOrResource ?? string.Empty,
+                Message = message ?? string.Empty
+            });
+        }
+
+        public void RecordAssetSkipped(
+            string assetType,
+            string? assetName,
+            string? sourceFile,
+            long pathId,
+            string code,
+            string? fieldOrResource,
+            string message)
+        {
+            RecordDiagnostic(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Warning,
+                Outcome = ExportItemOutcome.Skipped,
+                Code = code,
+                AssetName = assetName ?? string.Empty,
+                AssetType = assetType ?? string.Empty,
+                SourceFile = sourceFile ?? string.Empty,
+                PathId = pathId,
+                FieldOrResource = fieldOrResource ?? string.Empty,
+                Message = message ?? string.Empty
+            });
+        }
+
+        public List<ExportDiagnostic> SnapshotDiagnostics()
+        {
+            lock (_diagnosticsLock)
+            {
+                return new List<ExportDiagnostic>(Diagnostics);
             }
         }
 
@@ -1592,6 +1919,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.MonoBehaviour,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerGameObjectName = go.m_Name ?? string.Empty,
                     SourceObject = mb,
                     MonoScriptGuid = scriptGuid
                 });
@@ -1655,6 +1983,7 @@ public sealed partial class UnityProjectExporterService
                         Kind = colliderKind.Value,
                         FileId = compId,
                         OwnerGameObjectFileId = node.GameObjectFileId,
+                        OwnerGameObjectName = go.m_Name ?? string.Empty,
                         SourceObject = compObj,
                         ResolvedMesh = colliderMesh
                     });
@@ -2009,11 +2338,11 @@ public sealed partial class UnityProjectExporterService
             {
                 if (batch.Count == 1)
                 {
-                    WriteDecodedTextureItem(batch[0]);
+                    WriteDecodedTextureItem(batch[0], state);
                 }
                 else
                 {
-                    Parallel.ForEach(batch, parallelOpts, WriteDecodedTextureItem);
+                    Parallel.ForEach(batch, parallelOpts, item => WriteDecodedTextureItem(item, state));
                 }
             }
             finally
@@ -2056,10 +2385,33 @@ public sealed partial class UnityProjectExporterService
                             FlushBatch();
                         }
                     }
+                    else
+                    {
+                        state.RecordAssetFailure(
+                            "Texture2D",
+                            asset.Texture.m_Name ?? asset.SafeName,
+                            asset.Texture.assetsFile?.fileName,
+                            asset.Texture.m_PathID,
+                            "TextureDecodeFailed",
+                            asset.SafeName + ".png",
+                            $"Texture '{asset.SafeName}' could not be decoded to an image.");
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
                     Logger.Warning($"UnityProjectExporter: failed to decode texture '{asset.SafeName}': {ex.Message}");
+                    state.RecordAssetFailure(
+                        "Texture2D",
+                        asset.Texture.m_Name ?? asset.SafeName,
+                        asset.Texture.assetsFile?.fileName,
+                        asset.Texture.m_PathID,
+                        "TextureDecodeError",
+                        asset.SafeName + ".png",
+                        $"Failed to decode texture '{asset.SafeName}': {ex.Message}");
                 }
             }
 
@@ -2076,7 +2428,7 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
-    private static void WriteDecodedTextureItem((ExportedTextureAsset Asset, string PngPath, string MetaPath, SkiaSharp.SKBitmap Bitmap) item)
+    private static void WriteDecodedTextureItem((ExportedTextureAsset Asset, string PngPath, string MetaPath, SkiaSharp.SKBitmap Bitmap) item, ExportState state)
     {
         using (item.Bitmap)
         {
@@ -2093,6 +2445,14 @@ public sealed partial class UnityProjectExporterService
             catch (Exception ex)
             {
                 Logger.Warning($"UnityProjectExporter: failed to write texture '{item.Asset.SafeName}': {ex.Message}");
+                state.RecordAssetFailure(
+                    "Texture2D",
+                    item.Asset.Texture.m_Name ?? item.Asset.SafeName,
+                    item.Asset.Texture.assetsFile?.fileName,
+                    item.Asset.Texture.m_PathID,
+                    "TextureWriteError",
+                    item.Asset.SafeName + ".png",
+                    $"Failed to write texture '{item.Asset.SafeName}': {ex.Message}");
             }
         }
     }
@@ -2203,6 +2563,14 @@ public sealed partial class UnityProjectExporterService
                 using var converted = ModelConverter.CreateForUnityMeshAsset(item.Asset.Mesh, item.MeshNodeName, includeBindPoses: includeSkin);
                 if (converted.MeshList.Count == 0)
                 {
+                    state.RecordAssetSkipped(
+                        "Mesh",
+                        item.Asset.Mesh.m_Name ?? item.Asset.SafeName,
+                        item.Asset.Mesh.assetsFile?.fileName,
+                        item.Asset.Mesh.m_PathID,
+                        "EmptyMeshGeometry",
+                        item.Asset.SafeName + ".fbx",
+                        $"Mesh '{item.Asset.SafeName}' produced no convertible geometry.");
                     return;
                 }
 
@@ -2225,6 +2593,14 @@ public sealed partial class UnityProjectExporterService
             catch (Exception ex)
             {
                 Logger.Warning($"UnityProjectExporter: failed to export mesh '{item.Asset.SafeName}': {ex.Message}");
+                state.RecordAssetFailure(
+                    "Mesh",
+                    item.Asset.Mesh.m_Name ?? item.Asset.SafeName,
+                    item.Asset.Mesh.assetsFile?.fileName,
+                    item.Asset.Mesh.m_PathID,
+                    "MeshExportError",
+                    item.Asset.SafeName + ".fbx",
+                    $"Failed to export mesh '{item.Asset.SafeName}': {ex.Message}");
             }
             finally
             {
@@ -2260,6 +2636,14 @@ public sealed partial class UnityProjectExporterService
                             {
                                 asset.Mesh.ReleaseProcessedData();
                             }
+                            state.RecordAssetSkipped(
+                                "Mesh",
+                                asset.Mesh.m_Name ?? asset.SafeName,
+                                asset.Mesh.assetsFile?.fileName,
+                                asset.Mesh.m_PathID,
+                                "EmptyMeshVertices",
+                                asset.SafeName + ".fbx",
+                                $"Mesh '{asset.SafeName}' has zero vertices and was skipped.");
                             continue;
                         }
 
@@ -2273,6 +2657,14 @@ public sealed partial class UnityProjectExporterService
                         var meshNodeName = SanitizeObjGroupName(asset.SafeName, "Mesh");
                         batch.Add((asset, fbxPath, metaPath, meshNodeName, wasProcessed));
                     }
+                    catch (OperationCanceledException)
+                    {
+                        if (!wasProcessed)
+                        {
+                            asset.Mesh.ReleaseProcessedData();
+                        }
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         if (!wasProcessed)
@@ -2280,6 +2672,14 @@ public sealed partial class UnityProjectExporterService
                             asset.Mesh.ReleaseProcessedData();
                         }
                         Logger.Warning($"UnityProjectExporter: failed to prepare mesh '{asset.SafeName}': {ex.Message}");
+                        state.RecordAssetFailure(
+                            "Mesh",
+                            asset.Mesh.m_Name ?? asset.SafeName,
+                            asset.Mesh.assetsFile?.fileName,
+                            asset.Mesh.m_PathID,
+                            "MeshPrepareError",
+                            asset.SafeName + ".fbx",
+                            $"Failed to prepare mesh '{asset.SafeName}': {ex.Message}");
                     }
                 }
 
@@ -2410,6 +2810,14 @@ public sealed partial class UnityProjectExporterService
             var meshData = TerrainMeshConverter.BuildTerrainMeshData(asset.TerrainData, terrainOpts);
             if (meshData == null || meshData.Positions.Length == 0 || meshData.Indices.Length < 3)
             {
+                state.RecordAssetSkipped(
+                    "TerrainData",
+                    asset.TerrainData.m_Name ?? asset.SafeName,
+                    asset.TerrainData.assetsFile?.fileName,
+                    asset.TerrainData.m_PathID,
+                    "EmptyTerrainMesh",
+                    asset.SafeName + ".fbx",
+                    $"Terrain '{asset.SafeName}' produced no valid terrain mesh geometry.");
                 continue;
             }
 
@@ -2518,8 +2926,28 @@ public sealed partial class UnityProjectExporterService
             var matPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(materialsDir, asset.SafeName + ".mat"));
             var metaPath = EnsureConfinedPath(state.RootDirWithSep, matPath + ".meta");
 
-            WriteMaterialFileStreaming(matPath, asset);
-            WriteMaterialMetaFile(metaPath, asset.Guid);
+            try
+            {
+                WriteMaterialFileStreaming(matPath, asset);
+                WriteMaterialMetaFile(metaPath, asset.Guid);
+                asset.Exported = true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"UnityProjectExporter: failed to export material '{asset.SafeName}': {ex.Message}");
+                state.RecordAssetFailure(
+                    "Material",
+                    asset.Material.m_Name ?? asset.SafeName,
+                    asset.Material.assetsFile?.fileName,
+                    asset.Material.m_PathID,
+                    "MaterialWriteError",
+                    asset.SafeName + ".mat",
+                    $"Failed to write material '{asset.SafeName}': {ex.Message}");
+            }
         }
     }
 
@@ -2586,6 +3014,14 @@ public sealed partial class UnityProjectExporterService
 
             if (geometry == null || geometry.VertexCount == 0 || geometry.TriangleCount == 0)
             {
+                state.RecordAssetSkipped(
+                    target.ColliderObject.type.ToString(),
+                    target.OwnerGameObjectName,
+                    target.ColliderObject.assetsFile?.fileName,
+                    target.ColliderObject.m_PathID,
+                    "EmptyColliderGeometry",
+                    "ColliderAuxiliaryMesh",
+                    $"Collider on '{target.OwnerGameObjectName}' produced no auxiliary mesh geometry.");
                 continue;
             }
 
@@ -2620,6 +3056,14 @@ public sealed partial class UnityProjectExporterService
             catch (Exception ex)
             {
                 Logger.Warning($"UnityProjectExporter: failed to export auxiliary collider mesh '{safeColliderFileName}': {ex.Message}");
+                state.RecordAssetFailure(
+                    target.ColliderObject.type.ToString(),
+                    target.OwnerGameObjectName,
+                    target.ColliderObject.assetsFile?.fileName,
+                    target.ColliderObject.m_PathID,
+                    "ColliderMeshWriteError",
+                    safeColliderFileName + ".obj",
+                    $"Failed to write auxiliary collider mesh '{safeColliderFileName}': {ex.Message}");
             }
         }
     }
@@ -2943,7 +3387,7 @@ public sealed partial class UnityProjectExporterService
             ParticleSystems = state.ParticleSystemCount,
             ParticleSystemRenderers = state.ParticleSystemRendererCount,
             UniqueMeshes = state.MeshesToExport.Count(static m => m.Exported) + state.TerrainAssets.Count(static t => t.HasExportedMesh),
-            UniqueMaterials = state.MaterialsToExport.Count + (state.Options.ExportMaterials ? state.TerrainAssets.Count(static t => t.HasExportedMesh) : 0),
+            UniqueMaterials = state.MaterialsToExport.Count(static m => m.Exported) + (state.Options.ExportMaterials ? state.TerrainAssets.Count(static t => t.HasExportedMesh) : 0),
             UniqueTextures = state.TexturesToExport.Count(static t => t.Exported) + state.TerrainAssets.Count(static t => t.HasBakedTexture),
             UniqueSprites = state.SpritesToExport.Count(static s => s.Exported),
             UniqueFonts = state.FontsToExport.Count(static f => f.Exported),
@@ -3006,11 +3450,12 @@ public sealed partial class UnityProjectExporterService
         var identity = ExportBuildIdentity.Resolve(typeof(UnityProjectExporterService).Assembly);
         var stats = BuildStatistics(state);
         var unifiedDiagnostics = BuildUnifiedDiagnostics(state, options);
+        var (skippedCount, partialCount, failedCount) = ComputeDiagnosticOutcomeCounts(state, stats, unifiedDiagnostics);
         var status = ExportReport.ComputeOutcomeStatus(
             exportedCount: Math.Max(1, stats.GameObjects),
-            skippedCount: stats.RenderersSkippedByLodFilter,
-            partialCount: state.TruncationDiagnostics.Count + missingAssetsSorted.Count,
-            failedCount: 0);
+            skippedCount: skippedCount,
+            partialCount: partialCount,
+            failedCount: failedCount);
 
         string ManifestPath(string path) => options.RelativeManifestPaths ? Path.GetRelativePath(outputDirFull, path) : path;
 
@@ -3044,7 +3489,7 @@ public sealed partial class UnityProjectExporterService
                 ? options.MissingDependencies.Where(static d => !string.IsNullOrWhiteSpace(d)).OrderBy(static d => d, StringComparer.Ordinal).ToList()
                 : new List<string>(),
             MissingAssets = missingAssetsSorted,
-            IsPartial = state.TruncationDiagnostics.Count > 0,
+            IsPartial = state.TruncationDiagnostics.Count > 0 || status == ExportOutcomeStatus.Partial,
             TruncationDiagnostics = new List<UnityProjectTruncationDiagnostic>(state.TruncationDiagnostics),
             Diagnostics = unifiedDiagnostics,
             ScriptExportSummary = scriptSummary
@@ -3122,6 +3567,15 @@ public sealed partial class UnityProjectExporterService
                     Message = $"External dependency could not be resolved: {dep}"
                 });
             }
+        }
+
+        foreach (var diag in state.SnapshotDiagnostics()
+            .OrderBy(static d => d.Code, StringComparer.Ordinal)
+            .ThenBy(static d => d.SourceFile, StringComparer.Ordinal)
+            .ThenBy(static d => d.PathId)
+            .ThenBy(static d => d.FieldOrResource, StringComparer.Ordinal))
+        {
+            list.Add(diag);
         }
 
         return list;
@@ -3462,8 +3916,59 @@ public sealed partial class UnityProjectExporterService
         return null;
     }
 
-    private static OrderedDictionary? ReadMonoBehaviourFields(MonoBehaviour mb, ExportState state)
+    private static string GetMonoBehaviourDiagnosticName(MonoBehaviour mb, string? ownerGameObjectName = null)
     {
+        if (!string.IsNullOrWhiteSpace(mb.m_Name))
+        {
+            return mb.m_Name;
+        }
+
+        if (mb.m_Script != null && mb.m_Script.TryGet(out var ms) && !string.IsNullOrWhiteSpace(ms?.m_ClassName))
+        {
+            return ms.m_ClassName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(ownerGameObjectName))
+        {
+            return $"{ownerGameObjectName}.MonoBehaviour_{mb.m_PathID}";
+        }
+
+        return $"MonoBehaviour_{mb.m_PathID}";
+    }
+
+    private static bool HasUnparsedMonoBehaviourPayload(MonoBehaviour mb)
+    {
+        if (mb.serializedType?.m_Type?.m_Nodes is { Count: > 0 })
+        {
+            return false;
+        }
+
+        if (mb.reader != null && mb.reader.byteSize > 0)
+        {
+            return true;
+        }
+
+        if (mb.assetsFile?.ObjectInfoDic != null
+            && mb.assetsFile.ObjectInfoDic.TryGetValue(mb.m_PathID, out var info)
+            && info != null
+            && info.byteSize > 0)
+        {
+            return true;
+        }
+
+        return mb.serializedType != null;
+    }
+
+    private static OrderedDictionary? ReadMonoBehaviourFields(
+        MonoBehaviour mb,
+        ExportState state,
+        bool recordDiagnostics = false,
+        string? ownerGameObjectName = null)
+    {
+        bool recordedError = false;
+        string diagName = recordDiagnostics ? GetMonoBehaviourDiagnosticName(mb, ownerGameObjectName) : string.Empty;
+        string sourceFile = mb.assetsFile?.fileName ?? string.Empty;
+
         if (state.Options.MonoBehaviourFieldProvider != null)
         {
             try
@@ -3474,8 +3979,20 @@ public sealed partial class UnityProjectExporterService
                     return custom;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (recordDiagnostics)
+                {
+                    recordedError = true;
+                    state.RecordAssetFailure(
+                        "MonoBehaviour",
+                        diagName,
+                        sourceFile,
+                        mb.m_PathID,
+                        "MonoBehaviourFieldProviderError",
+                        "serializedFields",
+                        $"Custom MonoBehaviour field provider failed for '{diagName}': {ex.Message}");
+                }
             }
         }
 
@@ -3485,8 +4002,20 @@ public sealed partial class UnityProjectExporterService
             {
                 return mb.ToType(mb.serializedType.m_Type);
             }
-            catch
+            catch (Exception ex)
             {
+                if (recordDiagnostics)
+                {
+                    recordedError = true;
+                    state.RecordAssetFailure(
+                        "MonoBehaviour",
+                        diagName,
+                        sourceFile,
+                        mb.m_PathID,
+                        "MonoBehaviourTypeTreeParseError",
+                        "serializedFields",
+                        $"Failed to parse MonoBehaviour TypeTree for '{diagName}': {ex.Message}");
+                }
             }
         }
 
@@ -3500,15 +4029,39 @@ public sealed partial class UnityProjectExporterService
                     return mb.ToType(typeTree);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (recordDiagnostics)
+                {
+                    recordedError = true;
+                    state.RecordAssetFailure(
+                        "MonoBehaviour",
+                        diagName,
+                        sourceFile,
+                        mb.m_PathID,
+                        "MonoBehaviourAssemblyTypeTreeError",
+                        "serializedFields",
+                        $"Failed to reconstruct MonoBehaviour fields from managed assembly for '{diagName}': {ex.Message}");
+                }
             }
+        }
+
+        if (recordDiagnostics && !recordedError && HasUnparsedMonoBehaviourPayload(mb))
+        {
+            state.RecordAssetPartial(
+                "MonoBehaviour",
+                diagName,
+                sourceFile,
+                mb.m_PathID,
+                "MonoBehaviourStrippedTypeTree",
+                "serializedFields",
+                $"MonoBehaviour '{diagName}' has a stripped TypeTree and no resolved field schema; serialized custom fields were omitted.");
         }
 
         return null;
     }
 
-    private static OrderedDictionary? ReadColliderFields(AssetStudio.Object colliderObj, ExportState state)
+    private static OrderedDictionary? ReadColliderFields(AssetStudio.Object colliderObj, ExportState state, bool recordDiagnostics = false, string? ownerGameObjectName = null)
     {
         if (state.Options.ColliderFieldProvider != null)
         {
@@ -3520,8 +4073,19 @@ public sealed partial class UnityProjectExporterService
                     return custom;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (recordDiagnostics)
+                {
+                    state.RecordAssetPartial(
+                        colliderObj.type.ToString(),
+                        string.IsNullOrWhiteSpace(ownerGameObjectName) ? $"{colliderObj.type}_{colliderObj.m_PathID}" : ownerGameObjectName,
+                        colliderObj.assetsFile?.fileName,
+                        colliderObj.m_PathID,
+                        "ColliderFieldProviderError",
+                        "colliderFields",
+                        $"Custom collider field provider failed: {ex.Message}");
+                }
             }
         }
 
@@ -3531,8 +4095,19 @@ public sealed partial class UnityProjectExporterService
             {
                 return colliderObj.ToType(colliderObj.serializedType.m_Type);
             }
-            catch
+            catch (Exception ex)
             {
+                if (recordDiagnostics)
+                {
+                    state.RecordAssetPartial(
+                        colliderObj.type.ToString(),
+                        string.IsNullOrWhiteSpace(ownerGameObjectName) ? $"{colliderObj.type}_{colliderObj.m_PathID}" : ownerGameObjectName,
+                        colliderObj.assetsFile?.fileName,
+                        colliderObj.m_PathID,
+                        "ColliderTypeTreeParseError",
+                        "colliderFields",
+                        $"Failed to parse {colliderObj.type} TypeTree: {ex.Message}");
+                }
             }
         }
 

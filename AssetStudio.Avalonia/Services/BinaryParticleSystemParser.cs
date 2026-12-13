@@ -92,6 +92,8 @@ public static class BinaryParticleSystemParser
         public ParticleForceModule Force { get; init; } = new();
         public ParticleClampVelocityModule ClampVelocity { get; init; } = new();
         public ParticleNoiseModule Noise { get; init; } = new();
+        public ParticleTrailModule Trails { get; init; } = new();
+        public ParticleSubModule SubEmitters { get; init; } = new();
     }
 
     private sealed class RendererBaseReader : AsRenderer
@@ -1048,6 +1050,302 @@ public static class BinaryParticleSystemParser
                     Strength = noiseStrength,
                     ScrollSpeed = ClampFinite(noiseScroll.Evaluate(0f, 0.5f), -50f, 50f, 0f)
                 };
+
+                // NoiseModule tail (remap, remapY, remapZ, remapEnabled, and 2017.1+ amount curves).
+                // Guard RemainingBytes so older minimal synthetic buffers truncated after scrollSpeed still parse.
+                if (reader.RemainingBytes >= 4)
+                {
+                    _ = ReadMinMaxCurve(reader, ver); // remap
+                    _ = ReadMinMaxCurve(reader, ver); // remapY
+                    _ = ReadMinMaxCurve(reader, ver); // remapZ
+                    _ = reader.ReadBoolean(); // remapEnabled
+                    if (VersionAtLeast(ver, 2017, 1))
+                    {
+                        reader.AlignStream();
+                        _ = ReadMinMaxCurve(reader, ver); // positionAmount
+                        _ = ReadMinMaxCurve(reader, ver); // rotationAmount
+                        _ = ReadMinMaxCurve(reader, ver); // sizeAmount
+                    }
+                    // Note: in Unity 5.5 - 5.6 remapEnabled has MetaFlag=0 (no align before SizeBySpeedModule.enabled).
+                }
+            }
+
+            // Modules 15 - 22: SizeBySpeed, RotationBySpeed, ColorBySpeed, Collision, Trigger (5.4+),
+            // SubModule (5.3+), LightsModule (5.5+), TrailModule (5.5+).
+            // Guard RemainingBytes so minimal buffers truncated at NoiseModule continue to succeed cleanly.
+            var subModule = new ParticleSubModule();
+            var trailModule = new ParticleTrailModule();
+
+            if (reader.RemainingBytes >= 4)
+            {
+                // 15. SizeBySpeedModule
+                _ = reader.ReadBoolean(); // enabled
+                reader.AlignStream();
+                _ = ReadMinMaxCurve(reader, ver); // curve
+                if (VersionAtLeast(ver, 5, 4))
+                {
+                    _ = ReadMinMaxCurve(reader, ver); // y
+                    _ = ReadMinMaxCurve(reader, ver); // z
+                }
+                _ = reader.ReadSingle(); // range.x
+                _ = reader.ReadSingle(); // range.y
+                if (VersionAtLeast(ver, 5, 4))
+                {
+                    _ = reader.ReadBoolean(); // separateAxes
+                    reader.AlignStream();
+                }
+
+                // 16. RotationBySpeedModule
+                _ = reader.ReadBoolean(); // enabled
+                reader.AlignStream();
+                _ = ReadMinMaxCurve(reader, ver); // x
+                _ = ReadMinMaxCurve(reader, ver); // y
+                _ = ReadMinMaxCurve(reader, ver); // curve
+                _ = reader.ReadBoolean(); // separateAxes
+                reader.AlignStream();
+                _ = reader.ReadSingle(); // range.x
+                _ = reader.ReadSingle(); // range.y
+
+                // 17. ColorBySpeedModule
+                _ = reader.ReadBoolean(); // enabled
+                reader.AlignStream();
+                _ = ReadMinMaxGradient(reader, ver); // gradient
+                _ = reader.ReadSingle(); // range.x
+                _ = reader.ReadSingle(); // range.y
+
+                // 18. CollisionModule
+                _ = reader.ReadBoolean(); // enabled
+                reader.AlignStream();
+                _ = reader.ReadInt32(); // type
+                _ = reader.ReadInt32(); // collisionMode
+                if (VersionAtLeast(ver, 2017, 1))
+                {
+                    _ = reader.ReadSingle(); // colliderForce
+                    _ = reader.ReadBoolean(); // multiplyColliderForceByParticleSize
+                    _ = reader.ReadBoolean(); // multiplyColliderForceByParticleSpeed
+                    _ = reader.ReadBoolean(); // multiplyColliderForceByCollisionAngle
+                    reader.AlignStream();
+                }
+                if (VersionAtLeast(ver, 2020, 2))
+                {
+                    int planeCount = reader.ReadInt32();
+                    if (planeCount < 0 || planeCount > 4096) return false;
+                    for (int i = 0; i < planeCount; i++) SkipPPtr(reader);
+                    reader.AlignStream();
+                }
+                else
+                {
+                    for (int i = 0; i < 6; i++) SkipPPtr(reader); // plane0..plane5
+                }
+                _ = ReadMinMaxCurve(reader, ver); // m_Dampen
+                _ = ReadMinMaxCurve(reader, ver); // m_Bounce
+                _ = ReadMinMaxCurve(reader, ver); // m_EnergyLossOnCollision
+                _ = reader.ReadSingle(); // minKillSpeed
+                if (VersionAtLeast(ver, 5, 4))
+                {
+                    _ = reader.ReadSingle(); // maxKillSpeed
+                }
+                _ = reader.ReadSingle(); // radiusScale
+                _ = reader.ReadUInt32(); // collidesWith (BitField)
+                _ = reader.ReadInt32(); // maxCollisionShapes
+                _ = reader.ReadInt32(); // quality
+                _ = reader.ReadSingle(); // voxelSize
+                _ = reader.ReadBoolean(); // collisionMessages
+                _ = reader.ReadBoolean(); // collidesWithDynamic
+                _ = reader.ReadBoolean(); // interiorCollisions
+                reader.AlignStream();
+
+                // 19. TriggerModule (5.4+; absent in 5.3)
+                if (VersionAtLeast(ver, 5, 4))
+                {
+                    _ = reader.ReadBoolean(); // enabled
+                    reader.AlignStream();
+                    if (VersionAtLeast(ver, 2020, 2))
+                    {
+                        _ = reader.ReadInt32(); // inside
+                        _ = reader.ReadInt32(); // outside
+                        _ = reader.ReadInt32(); // enter
+                        _ = reader.ReadInt32(); // exit
+                        _ = reader.ReadInt32(); // colliderQueryMode
+                        _ = reader.ReadSingle(); // radiusScale
+                        int primCount = reader.ReadInt32();
+                        if (primCount < 0 || primCount > 4096) return false;
+                        for (int i = 0; i < primCount; i++) SkipPPtr(reader);
+                        reader.AlignStream();
+                    }
+                    else
+                    {
+                        for (int i = 0; i < 6; i++) SkipPPtr(reader); // collisionShape0..5
+                        _ = reader.ReadInt32(); // inside
+                        _ = reader.ReadInt32(); // outside
+                        _ = reader.ReadInt32(); // enter
+                        _ = reader.ReadInt32(); // exit
+                        _ = reader.ReadSingle(); // radiusScale
+                    }
+                }
+
+                // 20. SubModule (5.3+)
+                if (reader.RemainingBytes >= 4)
+                {
+                    bool subEnabled = reader.ReadBoolean();
+                    reader.AlignStream();
+                    var subList = new List<ParticleSubEmitterSpec>();
+
+                    if (!VersionAtLeast(ver, 5, 5))
+                    {
+                        // Unity 5.3 - 5.4: 6 fixed PPtr slots (Birth x2, Collision x2, Death x2)
+                        var legacyTypes = new[]
+                        {
+                            ParticleSubEmitterEventType.Birth,
+                            ParticleSubEmitterEventType.Birth,
+                            ParticleSubEmitterEventType.Collision,
+                            ParticleSubEmitterEventType.Collision,
+                            ParticleSubEmitterEventType.Death,
+                            ParticleSubEmitterEventType.Death
+                        };
+                        for (int i = 0; i < 6; i++)
+                        {
+                            var subPtr = new PPtr<AssetStudio.Object>(reader);
+                            if (!subPtr.IsNull)
+                            {
+                                subList.Add(new ParticleSubEmitterSpec
+                                {
+                                    TargetEmitterIndex = -1,
+                                    TargetFileId = subPtr.m_FileID,
+                                    TargetParticleSystemPathId = subPtr.m_PathID,
+                                    EventType = legacyTypes[i],
+                                    EmitProbability = 1f
+                                });
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // Unity 5.5+: vector<SubEmitterData>
+                        int subCount = reader.ReadInt32();
+                        if (subCount < 0 || subCount > 256) return false;
+                        for (int i = 0; i < subCount; i++)
+                        {
+                            var subPtr = new PPtr<AssetStudio.Object>(reader);
+                            int subTypeRaw = reader.ReadInt32();
+                            int subProps = reader.ReadInt32();
+                            float emitProb = VersionAtLeast(ver, 2018, 3) ? reader.ReadSingle() : 1f;
+
+                            if (!subPtr.IsNull)
+                            {
+                                var evType = Enum.IsDefined(typeof(ParticleSubEmitterEventType), subTypeRaw)
+                                    ? (ParticleSubEmitterEventType)subTypeRaw
+                                    : ParticleSubEmitterEventType.Birth;
+                                subList.Add(new ParticleSubEmitterSpec
+                                {
+                                    TargetEmitterIndex = -1,
+                                    TargetFileId = subPtr.m_FileID,
+                                    TargetParticleSystemPathId = subPtr.m_PathID,
+                                    EventType = evType,
+                                    InheritColor = (subProps & 1) != 0,
+                                    InheritSize = (subProps & 2) != 0,
+                                    InheritRotation = (subProps & 4) != 0,
+                                    InheritLifetime = (subProps & 8) != 0,
+                                    EmitProbability = Math.Clamp(float.IsFinite(emitProb) ? emitProb : 1f, 0f, 1f)
+                                });
+                            }
+                        }
+                        if (VersionAtLeast(ver, 2017, 1))
+                        {
+                            reader.AlignStream();
+                        }
+                    }
+
+                    subModule = new ParticleSubModule
+                    {
+                        Enabled = subEnabled && subList.Count > 0,
+                        SubEmitters = subList
+                    };
+                }
+
+                // 21. LightsModule (5.5+)
+                if (VersionAtLeast(ver, 5, 5) && reader.RemainingBytes >= 4)
+                {
+                    _ = reader.ReadBoolean(); // enabled
+                    reader.AlignStream();
+                    _ = reader.ReadSingle(); // ratio
+                    SkipPPtr(reader); // light
+                    _ = reader.ReadBoolean(); // randomDistribution
+                    _ = reader.ReadBoolean(); // color
+                    _ = reader.ReadBoolean(); // range
+                    _ = reader.ReadBoolean(); // intensity
+                    _ = ReadMinMaxCurve(reader, ver); // rangeCurve
+                    _ = ReadMinMaxCurve(reader, ver); // intensityCurve
+                    _ = reader.ReadInt32(); // maxLights
+                }
+
+                // 22. TrailModule (5.5+)
+                if (VersionAtLeast(ver, 5, 5) && reader.RemainingBytes >= 4)
+                {
+                    bool trailEnabled = reader.ReadBoolean();
+                    reader.AlignStream();
+                    int trailMode = VersionAtLeast(ver, 2017, 3) ? reader.ReadInt32() : 0;
+                    float trailRatio = reader.ReadSingle();
+                    var trailLifetime = ReadMinMaxCurve(reader, ver);
+                    float minVertDist = reader.ReadSingle();
+                    int texMode = reader.ReadInt32();
+                    var trailTexScale = NumVec2.One;
+                    if (VersionAtLeast(ver, 2022, 1))
+                    {
+                        float tsx = reader.ReadSingle();
+                        float tsy = reader.ReadSingle();
+                        trailTexScale = new NumVec2(
+                            float.IsFinite(tsx) && MathF.Abs(tsx) > 1e-4f ? tsx : 1f,
+                            float.IsFinite(tsy) && MathF.Abs(tsy) > 1e-4f ? tsy : 1f);
+                    }
+                    int ribbonCount = VersionAtLeast(ver, 2017, 3) ? reader.ReadInt32() : 1;
+                    if (VersionAtLeast(ver, 2018, 3))
+                    {
+                        _ = reader.ReadSingle(); // shadowBias
+                    }
+                    bool worldSpace = reader.ReadBoolean();
+                    bool dieWithParticles = reader.ReadBoolean();
+                    bool sizeAffectsWidth = reader.ReadBoolean();
+                    bool sizeAffectsLifetime = reader.ReadBoolean();
+                    bool inheritParticleColor = reader.ReadBoolean();
+                    if (VersionAtLeast(ver, 2017, 1))
+                    {
+                        _ = reader.ReadBoolean(); // generateLightingData
+                    }
+                    if (VersionAtLeast(ver, 2017, 3))
+                    {
+                        _ = reader.ReadBoolean(); // splitSubEmitterRibbons
+                    }
+                    if (VersionAtLeast(ver, 2018, 3))
+                    {
+                        _ = reader.ReadBoolean(); // attachRibbonsToTransform
+                    }
+                    reader.AlignStream();
+
+                    var trailColorOverLife = ReadMinMaxGradient(reader, ver);
+                    var widthOverTrail = ReadMinMaxCurve(reader, ver);
+                    var trailColorOverTrail = ReadMinMaxGradient(reader, ver);
+
+                    trailModule = new ParticleTrailModule
+                    {
+                        Enabled = trailEnabled,
+                        Mode = Math.Clamp(trailMode, 0, 1),
+                        Ratio = Math.Clamp(float.IsFinite(trailRatio) ? trailRatio : 1f, 0f, 1f),
+                        Lifetime = trailLifetime,
+                        MinVertexDistance = ClampFinite(minVertDist, 0.005f, 100f, 0.2f),
+                        TextureMode = Math.Clamp(texMode, 0, 3),
+                        TextureScale = trailTexScale,
+                        RibbonCount = Math.Clamp(ribbonCount, 1, 64),
+                        WorldSpace = worldSpace,
+                        DieWithParticles = dieWithParticles,
+                        SizeAffectsWidth = sizeAffectsWidth,
+                        SizeAffectsLifetime = sizeAffectsLifetime,
+                        InheritParticleColor = inheritParticleColor,
+                        ColorOverLifetime = trailColorOverLife,
+                        WidthOverTrail = widthOverTrail,
+                        ColorOverTrail = trailColorOverTrail
+                    };
+                }
             }
 
             if (reader.RemainingBytes < 0)
@@ -1107,7 +1405,9 @@ public static class BinaryParticleSystemParser
                 Velocity = velocityModule,
                 Force = forceModule,
                 ClampVelocity = clampVelocityModule,
-                Noise = noiseModule
+                Noise = noiseModule,
+                Trails = trailModule,
+                SubEmitters = subModule
             };
             return true;
         }

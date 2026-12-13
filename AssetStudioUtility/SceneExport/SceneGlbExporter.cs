@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -70,6 +71,7 @@ public sealed class SceneGlbExportOptions
     public SceneScriptSpawnAnalysisResult? PreComputedScriptSpawnAnalysis { get; init; }
     public IReadOnlyList<SceneScriptSpawnAttachment>? PreResolvedScriptSpawnAttachments { get; init; }
     public Action? OnConversionCompleted { get; init; }
+    public bool ThrowOnCancellation { get; init; } = false;
 
     public static SceneGlbExportOptions FromSceneExportOptions(
         string outputPath,
@@ -114,6 +116,10 @@ public sealed class SceneGlbExportOptions
 
 public sealed class SceneExportManifest
 {
+    public ExportOutcomeStatus Status { get; init; } = ExportOutcomeStatus.Completed;
+    public string ExporterVersion { get; init; } = string.Empty;
+    public string CommitHash { get; init; } = string.Empty;
+    public string BuildChannel { get; init; } = string.Empty;
     public string SceneName { get; init; } = string.Empty;
     public string ScenePath { get; init; } = string.Empty;
     public int BuildIndex { get; init; } = -1;
@@ -127,6 +133,7 @@ public sealed class SceneExportManifest
     public List<SceneExportMissingAsset> MissingAssets { get; init; } = new();
     public SortedDictionary<string, int> UnsupportedComponents { get; init; } = new(StringComparer.Ordinal);
     public List<MaterialConversionDiagnostic> MaterialDiagnostics { get; init; } = new();
+    public List<ExportDiagnostic> Diagnostics { get; init; } = new();
     public SceneExportScriptSpawnsSection ScriptSpawns { get; init; } = new();
 }
 
@@ -216,6 +223,8 @@ public sealed class SceneDependencyClosureResult
 public sealed class SceneGlbExportResult
 {
     public bool Success { get; init; }
+    public ExportOutcomeStatus Status { get; init; } = ExportOutcomeStatus.Completed;
+    public bool IsPartial { get; init; }
     public string OutputPath { get; init; } = string.Empty;
     public string? ManifestPath { get; init; }
     public SceneExportManifest? Manifest { get; init; }
@@ -226,6 +235,7 @@ public sealed class SceneGlbExportResult
     public int AttachedScriptSpawnCount { get; init; }
     public int SkippedInactiveObjectCount { get; init; }
     public GltfExportStatistics Stats { get; init; } = new GltfExportStatistics();
+    public ExportReport? Report { get; init; }
     public string SummaryMessage { get; init; } = string.Empty;
     public string? ErrorMessage { get; init; }
 }
@@ -1312,28 +1322,62 @@ public class SceneGlbExporter
         Func<Renderer, Mesh, int, Material?>? materialResolver = null)
     {
         ArgumentNullException.ThrowIfNull(options);
+        var sw = Stopwatch.StartNew();
+        var runtimeDiagnostics = new List<ExportDiagnostic>();
+        var runtimeDiagnosticsLock = new object();
+
+        void RecordRuntimeDiagnostic(ExportDiagnostic diagnostic)
+        {
+            lock (runtimeDiagnosticsLock)
+            {
+                runtimeDiagnostics.Add(diagnostic);
+            }
+        }
+
         if (string.IsNullOrWhiteSpace(options.OutputPath))
         {
-            return new SceneGlbExportResult
-            {
-                Success = false,
-                SceneName = options.SceneName,
-                ErrorMessage = "Output file path must not be empty."
-            };
+            sw.Stop();
+            return BuildSceneFailureResult(
+                options,
+                string.Empty,
+                rootGameObjects?.Count ?? 0,
+                "Output file path must not be empty.",
+                "SceneExportInvalidOptions",
+                sw.ElapsedMilliseconds,
+                runtimeDiagnostics);
         }
 
         if (rootGameObjects == null || rootGameObjects.Count == 0)
         {
-            return new SceneGlbExportResult
-            {
-                Success = false,
-                OutputPath = options.OutputPath,
-                SceneName = options.SceneName,
-                ErrorMessage = "No GameObjects were found in the selected scene."
-            };
+            sw.Stop();
+            return BuildSceneFailureResult(
+                options,
+                options.OutputPath,
+                0,
+                "No GameObjects were found in the selected scene.",
+                "SceneExportNoGameObjects",
+                sw.ElapsedMilliseconds,
+                runtimeDiagnostics);
         }
 
-        var fullOutputPath = Path.GetFullPath(options.OutputPath);
+        string fullOutputPath;
+        try
+        {
+            fullOutputPath = Path.GetFullPath(options.OutputPath);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return BuildSceneFailureResult(
+                options,
+                options.OutputPath,
+                rootGameObjects.Count,
+                $"Invalid output path: {ex.Message}",
+                "SceneExportInvalidPath",
+                sw.ElapsedMilliseconds,
+                runtimeDiagnostics);
+        }
+
         string? writtenManifestPath = null;
         try
         {
@@ -1383,11 +1427,38 @@ public class SceneGlbExporter
                 ref skippedInactiveObjects,
                 cancellationToken);
 
-            // Wrap resolvers so missing meshes/materials/textures encountered during conversion are captured faithfully.
+            // Wrap resolvers so missing meshes/materials/textures and per-asset resolver exceptions
+            // are captured cleanly without silently aborting the scene export.
             Func<Renderer, Mesh?> trackedMeshResolver = renderer =>
             {
-                var resolved = meshResolver != null ? meshResolver(renderer) : null;
-                if (resolved == null)
+                Mesh? resolved = null;
+                if (meshResolver != null)
+                {
+                    try
+                    {
+                        resolved = meshResolver(renderer);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        string ownerName = string.Empty;
+                        if (renderer?.m_GameObject != null && renderer.m_GameObject.TryGet(out var ownerGo) && ownerGo != null)
+                        {
+                            ownerName = ownerGo.m_Name ?? string.Empty;
+                        }
+                        RecordRuntimeDiagnostic(new ExportDiagnostic
+                        {
+                            Severity = ExportDiagnosticSeverity.Error,
+                            Outcome = ExportItemOutcome.Failed,
+                            Code = "MeshResolverError",
+                            AssetType = "Mesh",
+                            AssetName = ownerName,
+                            SourceFile = renderer?.assetsFile?.fileName ?? string.Empty,
+                            PathId = renderer?.m_PathID ?? 0,
+                            Message = $"Mesh resolver failed for renderer on '{ownerName}': {ex.Message}"
+                        });
+                    }
+                }
+                if (resolved == null && renderer != null)
                 {
                     RecordMissingMeshIfNeeded(renderer, missingAssetsTracker);
                 }
@@ -1396,8 +1467,35 @@ public class SceneGlbExporter
 
             Func<Renderer, Mesh, int, Material?> trackedMaterialResolver = (renderer, mesh, slotIndex) =>
             {
-                var resolved = materialResolver != null ? materialResolver(renderer, mesh, slotIndex) : null;
-                if (resolved == null)
+                Material? resolved = null;
+                if (materialResolver != null)
+                {
+                    try
+                    {
+                        resolved = materialResolver(renderer, mesh, slotIndex);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        string ownerName = string.Empty;
+                        if (renderer?.m_GameObject != null && renderer.m_GameObject.TryGet(out var ownerGo) && ownerGo != null)
+                        {
+                            ownerName = ownerGo.m_Name ?? string.Empty;
+                        }
+                        RecordRuntimeDiagnostic(new ExportDiagnostic
+                        {
+                            Severity = ExportDiagnosticSeverity.Error,
+                            Outcome = ExportItemOutcome.Failed,
+                            Code = "MaterialResolverError",
+                            AssetType = "Material",
+                            AssetName = ownerName,
+                            SourceFile = renderer?.assetsFile?.fileName ?? string.Empty,
+                            PathId = renderer?.m_PathID ?? 0,
+                            FieldOrResource = string.Create(CultureInfo.InvariantCulture, $"m_Materials[{slotIndex}]"),
+                            Message = $"Material resolver failed for slot {slotIndex} on '{ownerName}': {ex.Message}"
+                        });
+                    }
+                }
+                if (resolved == null && renderer != null)
                 {
                     RecordMissingMaterialIfNeeded(renderer, slotIndex, missingAssetsTracker);
                 }
@@ -1406,7 +1504,29 @@ public class SceneGlbExporter
 
             Func<Material, string, PPtr<Texture>?, Texture2D?> trackedTextureResolver = (material, propName, texPtr) =>
             {
-                var resolved = textureResolver != null ? textureResolver(material, propName, texPtr) : null;
+                Texture2D? resolved = null;
+                if (textureResolver != null)
+                {
+                    try
+                    {
+                        resolved = textureResolver(material, propName, texPtr);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        RecordRuntimeDiagnostic(new ExportDiagnostic
+                        {
+                            Severity = ExportDiagnosticSeverity.Error,
+                            Outcome = ExportItemOutcome.Failed,
+                            Code = "TextureResolverError",
+                            AssetType = "Texture2D",
+                            AssetName = material?.m_Name ?? string.Empty,
+                            SourceFile = material?.assetsFile?.fileName ?? string.Empty,
+                            PathId = texPtr?.m_PathID ?? material?.m_PathID ?? 0,
+                            FieldOrResource = propName ?? string.Empty,
+                            Message = $"Texture resolver failed for '{material?.m_Name}'.'{propName}': {ex.Message}"
+                        });
+                    }
+                }
                 if (resolved == null && texPtr != null && !texPtr.IsNull && !texPtr.TryGet(out _))
                 {
                     var sourceFile = ResolvePPtrSourceFileName(material?.assetsFile, texPtr.m_FileID);
@@ -1475,27 +1595,41 @@ public class SceneGlbExporter
             var stats = gltfExporter.LastExportStats;
             converted.Dispose();
 
+            List<ExportDiagnostic> capturedRuntimeDiagnostics;
+            lock (runtimeDiagnosticsLock)
+            {
+                capturedRuntimeDiagnostics = new List<ExportDiagnostic>(runtimeDiagnostics);
+            }
+
+            var computedManifest = BuildSceneExportManifest(
+                options,
+                fullOutputPath,
+                rootGameObjects,
+                converted,
+                stats,
+                skippedInactiveObjects,
+                missingAssetsTracker,
+                unsupportedComponents,
+                spawnAnalysis,
+                capturedRuntimeDiagnostics,
+                out var outcomeStatus,
+                out var reportDiagnostics,
+                out var skippedCount,
+                out var partialCount,
+                out var failedCount);
+
             SceneExportManifest? manifest = null;
             if (options.WriteManifest)
             {
                 progressCallback?.Invoke(94, 100, "Writing scene reconstruction manifest (.manifest.json)...");
-                manifest = BuildSceneExportManifest(
-                    options,
-                    fullOutputPath,
-                    rootGameObjects,
-                    converted,
-                    stats,
-                    skippedInactiveObjects,
-                    missingAssetsTracker,
-                    unsupportedComponents,
-                    spawnAnalysis);
-
+                manifest = computedManifest;
                 var manifestPath = GetManifestPathForOutput(fullOutputPath);
                 var manifestJson = JsonSerializer.Serialize(manifest, ManifestJsonOptions);
                 File.WriteAllText(manifestPath, manifestJson);
                 writtenManifestPath = manifestPath;
             }
 
+            sw.Stop();
             progressCallback?.Invoke(100, 100, "Scene export complete.");
             var summary = BuildRichSummaryMessage(
                 Path.GetFileName(fullOutputPath),
@@ -1505,9 +1639,25 @@ public class SceneGlbExporter
                 converted.AttachedScriptSpawnCount,
                 writtenManifestPath);
 
+            var exportedCount = Math.Max(1, stats.TotalNodes > 0 ? stats.TotalNodes : rootGameObjects.Count);
+            var report = BuildSceneExportReport(
+                options,
+                fullOutputPath,
+                outcomeStatus,
+                sw.ElapsedMilliseconds,
+                exportedCount: exportedCount,
+                skippedCount: skippedCount,
+                partialCount: partialCount,
+                failedCount: failedCount,
+                cancelledCount: 0,
+                missingDependencies: computedManifest.MissingDependencies,
+                diagnostics: reportDiagnostics);
+
             return new SceneGlbExportResult
             {
                 Success = true,
+                Status = outcomeStatus,
+                IsPartial = outcomeStatus == ExportOutcomeStatus.Partial,
                 OutputPath = fullOutputPath,
                 ManifestPath = writtenManifestPath,
                 Manifest = manifest,
@@ -1518,33 +1668,57 @@ public class SceneGlbExporter
                 AttachedScriptSpawnCount = converted.AttachedScriptSpawnCount,
                 SkippedInactiveObjectCount = skippedInactiveObjects,
                 Stats = stats,
+                Report = report,
                 SummaryMessage = summary
             };
         }
         catch (OperationCanceledException)
         {
+            sw.Stop();
             TryDeletePartialFile(fullOutputPath);
             if (!string.IsNullOrEmpty(writtenManifestPath))
             {
                 TryDeletePartialFile(writtenManifestPath);
             }
-            throw;
+            if (options.ThrowOnCancellation)
+            {
+                throw;
+            }
+
+            List<ExportDiagnostic> capturedRuntimeDiagnostics;
+            lock (runtimeDiagnosticsLock)
+            {
+                capturedRuntimeDiagnostics = new List<ExportDiagnostic>(runtimeDiagnostics);
+            }
+            return BuildSceneCancelledResult(
+                options,
+                fullOutputPath,
+                rootGameObjects.Count,
+                sw.ElapsedMilliseconds,
+                capturedRuntimeDiagnostics);
         }
         catch (Exception ex)
         {
+            sw.Stop();
             TryDeletePartialFile(fullOutputPath);
             if (!string.IsNullOrEmpty(writtenManifestPath))
             {
                 TryDeletePartialFile(writtenManifestPath);
             }
-            return new SceneGlbExportResult
+
+            List<ExportDiagnostic> capturedRuntimeDiagnostics;
+            lock (runtimeDiagnosticsLock)
             {
-                Success = false,
-                OutputPath = fullOutputPath,
-                SceneName = options.SceneName,
-                RootGameObjectCount = rootGameObjects.Count,
-                ErrorMessage = ex.Message
-            };
+                capturedRuntimeDiagnostics = new List<ExportDiagnostic>(runtimeDiagnostics);
+            }
+            return BuildSceneFailureResult(
+                options,
+                fullOutputPath,
+                rootGameObjects.Count,
+                ex.Message,
+                "SceneExportError",
+                sw.ElapsedMilliseconds,
+                capturedRuntimeDiagnostics);
         }
     }
 
@@ -1557,7 +1731,13 @@ public class SceneGlbExporter
         int skippedInactiveObjects,
         MissingAssetTracker missingAssetsTracker,
         SortedDictionary<string, int> unsupportedComponents,
-        SceneScriptSpawnAnalysisResult? spawnAnalysis)
+        SceneScriptSpawnAnalysisResult? spawnAnalysis,
+        IReadOnlyList<ExportDiagnostic> runtimeDiagnostics,
+        out ExportOutcomeStatus outcomeStatus,
+        out List<ExportDiagnostic> unifiedDiagnostics,
+        out int skippedCount,
+        out int partialCount,
+        out int failedCount)
     {
         var resolvedDeps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var missingDeps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1728,8 +1908,116 @@ public class SceneGlbExporter
             });
         }
 
+        var orderedResolvedDeps = resolvedDeps.OrderBy(static s => s, StringComparer.Ordinal).ToList();
+        var orderedMissingDeps = missingDeps.OrderBy(static s => s, StringComparer.Ordinal).ToList();
+        var missingAssetsList = missingAssetsTracker.ToDeterministicList();
+        var materialDiagnosticsList = stats.MaterialDiagnostics.ToList();
+
+        unifiedDiagnostics = new List<ExportDiagnostic>(
+            runtimeDiagnostics.Count + missingAssetsList.Count + orderedMissingDeps.Count + unsupportedComponents.Count + materialDiagnosticsList.Count);
+        for (var i = 0; i < runtimeDiagnostics.Count; i++)
+        {
+            unifiedDiagnostics.Add(runtimeDiagnostics[i]);
+        }
+
+        for (var i = 0; i < missingAssetsList.Count; i++)
+        {
+            var missing = missingAssetsList[i];
+            unifiedDiagnostics.Add(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Warning,
+                Outcome = ExportItemOutcome.Partial,
+                Code = "MissingSceneAsset",
+                AssetType = missing.AssetType,
+                AssetName = missing.OwnerGameObject,
+                SourceFile = missing.SourceFile,
+                PathId = missing.PathId,
+                Message = $"Referenced {missing.AssetType} (PathID={missing.PathId}, source='{missing.SourceFile}') for '{missing.OwnerGameObject}' could not be resolved."
+            });
+        }
+
+        for (var i = 0; i < orderedMissingDeps.Count; i++)
+        {
+            var dep = orderedMissingDeps[i];
+            unifiedDiagnostics.Add(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Warning,
+                Outcome = ExportItemOutcome.Partial,
+                Code = "MissingSceneDependency",
+                AssetType = "SerializedFile",
+                AssetName = dep,
+                SourceFile = dep,
+                Message = $"External dependency '{dep}' referenced by scene '{options.SceneName}' could not be loaded."
+            });
+        }
+
+        for (var i = 0; i < materialDiagnosticsList.Count; i++)
+        {
+            var md = materialDiagnosticsList[i];
+            if (md.Mode == MaterialConversionMode.BasicFallback)
+            {
+                unifiedDiagnostics.Add(new ExportDiagnostic
+                {
+                    Severity = ExportDiagnosticSeverity.Warning,
+                    Outcome = ExportItemOutcome.Partial,
+                    Code = "MaterialBasicFallback",
+                    AssetType = "Material",
+                    AssetName = md.MaterialName,
+                    FieldOrResource = md.ShaderName,
+                    Message = $"Material '{md.MaterialName}' (shader '{md.ShaderName}') exported using basic fallback shading."
+                });
+            }
+        }
+
+        int unsupportedTotal = 0;
+        foreach (var kvp in unsupportedComponents)
+        {
+            unsupportedTotal += kvp.Value;
+            unifiedDiagnostics.Add(new ExportDiagnostic
+            {
+                Severity = ExportDiagnosticSeverity.Info,
+                Outcome = ExportItemOutcome.Skipped,
+                Code = "UnsupportedSceneComponent",
+                AssetType = kvp.Key,
+                TotalCount = kvp.Value,
+                Message = string.Create(CultureInfo.InvariantCulture, $"{kvp.Value} '{kvp.Key}' component(s) are not representable in glTF and were skipped.")
+            });
+        }
+
+        skippedCount = skippedInactiveObjects
+            + converted.SkippedLodRendererCount
+            + converted.HiddenAuxiliaryRendererCount
+            + unsupportedTotal;
+        partialCount = 0;
+        failedCount = 0;
+        for (var i = 0; i < unifiedDiagnostics.Count; i++)
+        {
+            switch (unifiedDiagnostics[i].Outcome)
+            {
+                case ExportItemOutcome.Partial:
+                    partialCount++;
+                    break;
+                case ExportItemOutcome.Failed:
+                    failedCount++;
+                    break;
+            }
+        }
+
+        var exportedCount = Math.Max(1, stats.TotalNodes > 0 ? stats.TotalNodes : rootGameObjects.Count);
+        outcomeStatus = ExportReport.ComputeOutcomeStatus(
+            exportedCount: exportedCount,
+            skippedCount: skippedCount,
+            partialCount: partialCount,
+            failedCount: failedCount);
+
+        var buildIdentity = ExportBuildIdentity.Resolve(typeof(SceneGlbExporter).Assembly);
+
         return new SceneExportManifest
         {
+            Status = outcomeStatus,
+            ExporterVersion = buildIdentity.DisplayVersion,
+            CommitHash = buildIdentity.CommitHash,
+            BuildChannel = buildIdentity.BuildChannel,
             SceneName = options.SceneName ?? string.Empty,
             ScenePath = options.ScenePath ?? string.Empty,
             BuildIndex = options.BuildIndex,
@@ -1770,12 +2058,185 @@ public class SceneGlbExporter
                 AttachedScriptSpawns = converted.AttachedScriptSpawnCount,
                 SkippedInactiveObjects = skippedInactiveObjects
             },
-            ResolvedDependencies = resolvedDeps.OrderBy(static s => s, StringComparer.Ordinal).ToList(),
-            MissingDependencies = missingDeps.OrderBy(static s => s, StringComparer.Ordinal).ToList(),
-            MissingAssets = missingAssetsTracker.ToDeterministicList(),
+            ResolvedDependencies = orderedResolvedDeps,
+            MissingDependencies = orderedMissingDeps,
+            MissingAssets = missingAssetsList,
             UnsupportedComponents = new SortedDictionary<string, int>(unsupportedComponents, StringComparer.Ordinal),
-            MaterialDiagnostics = stats.MaterialDiagnostics.ToList(),
+            MaterialDiagnostics = materialDiagnosticsList,
+            Diagnostics = unifiedDiagnostics,
             ScriptSpawns = scriptSpawnsSection
+        };
+    }
+
+    private static ExportReport BuildSceneExportReport(
+        SceneGlbExportOptions options,
+        string outputPath,
+        ExportOutcomeStatus status,
+        long elapsedMs,
+        int exportedCount,
+        int skippedCount,
+        int partialCount,
+        int failedCount,
+        int cancelledCount,
+        IReadOnlyList<string>? missingDependencies,
+        IReadOnlyList<ExportDiagnostic> diagnostics)
+    {
+        var identity = ExportBuildIdentity.Resolve(typeof(SceneGlbExporter).Assembly);
+        var outputDir = string.Empty;
+        if (!string.IsNullOrWhiteSpace(outputPath))
+        {
+            try
+            {
+                outputDir = Path.GetDirectoryName(outputPath) ?? string.Empty;
+            }
+            catch
+            {
+                outputDir = string.Empty;
+            }
+        }
+
+        return new ExportReport
+        {
+            Operation = options.Binary ? "SceneGlbExport" : "SceneGltfExport",
+            Status = status,
+            ExporterVersion = identity.DisplayVersion,
+            CommitHash = identity.CommitHash,
+            BuildChannel = identity.BuildChannel,
+            ElapsedMs = elapsedMs,
+            InputPath = options.ScenePath ?? string.Empty,
+            OutputDirectory = outputDir,
+            Options = new SortedDictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["binary"] = options.Binary.ToString(),
+                ["enableInstancing"] = options.EnableInstancing.ToString(),
+                ["exportCamerasAndLights"] = options.ExportCamerasAndLights.ToString(),
+                ["includeAnimations"] = options.IncludeAnimations.ToString(),
+                ["includeInactive"] = options.IncludeInactive.ToString(),
+                ["lodMode"] = options.LodMode.ToString(),
+                ["outputPath"] = outputPath ?? string.Empty,
+                ["sceneName"] = options.SceneName ?? string.Empty,
+                ["writeManifest"] = options.WriteManifest.ToString()
+            },
+            ExportedCount = exportedCount,
+            SkippedCount = skippedCount,
+            PartialCount = partialCount,
+            FailedCount = failedCount,
+            CancelledCount = cancelledCount,
+            MissingDependencies = missingDependencies != null ? new List<string>(missingDependencies) : new List<string>(),
+            Diagnostics = new List<ExportDiagnostic>(diagnostics)
+        };
+    }
+
+    private static SceneGlbExportResult BuildSceneFailureResult(
+        SceneGlbExportOptions options,
+        string outputPath,
+        int rootCount,
+        string errorMessage,
+        string code,
+        long elapsedMs,
+        IReadOnlyList<ExportDiagnostic> existingDiagnostics)
+    {
+        var diagnostics = new List<ExportDiagnostic>(existingDiagnostics.Count + 1);
+        diagnostics.AddRange(existingDiagnostics);
+        diagnostics.Add(new ExportDiagnostic
+        {
+            Severity = ExportDiagnosticSeverity.Error,
+            Outcome = ExportItemOutcome.Failed,
+            Code = code,
+            AssetType = "Scene",
+            AssetName = options.SceneName ?? string.Empty,
+            SourceFile = options.ScenePath ?? string.Empty,
+            Message = errorMessage
+        });
+
+        int failedCount = 0;
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            if (diagnostics[i].Outcome == ExportItemOutcome.Failed)
+            {
+                failedCount++;
+            }
+        }
+
+        var report = BuildSceneExportReport(
+            options,
+            outputPath,
+            ExportOutcomeStatus.Failed,
+            elapsedMs,
+            exportedCount: 0,
+            skippedCount: 0,
+            partialCount: 0,
+            failedCount: Math.Max(1, failedCount),
+            cancelledCount: 0,
+            missingDependencies: options.MissingDependencies,
+            diagnostics: diagnostics);
+
+        return new SceneGlbExportResult
+        {
+            Success = false,
+            Status = ExportOutcomeStatus.Failed,
+            IsPartial = false,
+            OutputPath = outputPath ?? string.Empty,
+            SceneName = options.SceneName ?? string.Empty,
+            RootGameObjectCount = rootCount,
+            Report = report,
+            ErrorMessage = errorMessage
+        };
+    }
+
+    private static SceneGlbExportResult BuildSceneCancelledResult(
+        SceneGlbExportOptions options,
+        string outputPath,
+        int rootCount,
+        long elapsedMs,
+        IReadOnlyList<ExportDiagnostic> existingDiagnostics)
+    {
+        const string message = "Scene export cancelled.";
+        var diagnostics = new List<ExportDiagnostic>(existingDiagnostics.Count + 1);
+        diagnostics.AddRange(existingDiagnostics);
+        diagnostics.Add(new ExportDiagnostic
+        {
+            Severity = ExportDiagnosticSeverity.Warning,
+            Outcome = ExportItemOutcome.Cancelled,
+            Code = "ExportCancelled",
+            AssetType = "Scene",
+            AssetName = options.SceneName ?? string.Empty,
+            SourceFile = options.ScenePath ?? string.Empty,
+            Message = message
+        });
+
+        int failedCount = 0;
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            if (diagnostics[i].Outcome == ExportItemOutcome.Failed)
+            {
+                failedCount++;
+            }
+        }
+
+        var report = BuildSceneExportReport(
+            options,
+            outputPath,
+            ExportOutcomeStatus.Cancelled,
+            elapsedMs,
+            exportedCount: 0,
+            skippedCount: 0,
+            partialCount: 0,
+            failedCount: failedCount,
+            cancelledCount: 1,
+            missingDependencies: options.MissingDependencies,
+            diagnostics: diagnostics);
+
+        return new SceneGlbExportResult
+        {
+            Success = false,
+            Status = ExportOutcomeStatus.Cancelled,
+            IsPartial = false,
+            OutputPath = outputPath ?? string.Empty,
+            SceneName = options.SceneName ?? string.Empty,
+            RootGameObjectCount = rootCount,
+            Report = report,
+            ErrorMessage = message
         };
     }
 

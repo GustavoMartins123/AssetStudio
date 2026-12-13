@@ -51,9 +51,12 @@ public sealed class UiHierarchyTreeRow
 public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
 {
     private readonly List<UiHierarchyTreeRow> _allRows = new();
+    private readonly UiCanvasRenderSession _renderSession = new();
+    private readonly object _renderSync = new();
     private UiPreviewDocument? _document;
     private UiRenderLayoutCache? _lastLayoutCache;
     private bool _isActive;
+    private bool _disposed;
     private UiResolutionPreset? _selectedResolutionPreset;
     private UiBackdropOption? _selectedBackdropOption;
     private string _searchText = string.Empty;
@@ -175,8 +178,15 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _selectedResolutionPreset;
         set
         {
-            if (SetProperty(ref _selectedResolutionPreset, value))
+            bool changed;
+            lock (_renderSync)
             {
+                changed = !EqualityComparer<UiResolutionPreset?>.Default.Equals(_selectedResolutionPreset, value);
+                if (changed) _selectedResolutionPreset = value;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(SelectedResolutionPreset));
                 OnPropertyChanged(nameof(EffectiveCanvasScreenWidth));
                 OnPropertyChanged(nameof(EffectiveCanvasScreenHeight));
                 UpdateStatusSummary();
@@ -190,8 +200,15 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _selectedBackdropOption;
         set
         {
-            if (SetProperty(ref _selectedBackdropOption, value))
+            bool changed;
+            lock (_renderSync)
             {
+                changed = !EqualityComparer<UiBackdropOption?>.Default.Equals(_selectedBackdropOption, value);
+                if (changed) _selectedBackdropOption = value;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(SelectedBackdropOption));
                 OnPropertyChanged(nameof(BackdropMode));
                 FrameInvalidated?.Invoke();
             }
@@ -233,7 +250,10 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             {
                 if (!_suppressSelectionNotification)
                 {
-                    _selectedPathId = value?.PathId ?? 0;
+                    lock (_renderSync)
+                    {
+                        _selectedPathId = value?.PathId ?? 0;
+                    }
                     OnPropertyChanged(nameof(SelectedPathId));
                     UpdateInspectorText(value?.Node);
                     FrameInvalidated?.Invoke();
@@ -255,8 +275,15 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _showBounds;
         set
         {
-            if (SetProperty(ref _showBounds, value))
+            bool changed;
+            lock (_renderSync)
             {
+                changed = _showBounds != value;
+                if (changed) _showBounds = value;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(ShowBounds));
                 FrameInvalidated?.Invoke();
             }
         }
@@ -267,8 +294,15 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _showAnchors;
         set
         {
-            if (SetProperty(ref _showAnchors, value))
+            bool changed;
+            lock (_renderSync)
             {
+                changed = _showAnchors != value;
+                if (changed) _showAnchors = value;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(ShowAnchors));
                 FrameInvalidated?.Invoke();
             }
         }
@@ -279,8 +313,15 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _showInactive;
         set
         {
-            if (SetProperty(ref _showInactive, value))
+            bool changed;
+            lock (_renderSync)
             {
+                changed = _showInactive != value;
+                if (changed) _showInactive = value;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(ShowInactive));
                 ApplyHierarchyFilter();
                 FrameInvalidated?.Invoke();
             }
@@ -292,9 +333,16 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _zoom;
         set
         {
-            double clamped = Math.Clamp(value, 0.1, 8.0);
-            if (SetProperty(ref _zoom, clamped))
+            double clamped = Math.Clamp(double.IsFinite(value) ? value : 1.0, 0.1, 8.0);
+            bool changed;
+            lock (_renderSync)
             {
+                changed = Math.Abs(_zoom - clamped) > 1e-9;
+                if (changed) _zoom = clamped;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(Zoom));
                 OnPropertyChanged(nameof(ZoomText));
                 FrameInvalidated?.Invoke();
             }
@@ -308,8 +356,16 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _panX;
         set
         {
-            if (SetProperty(ref _panX, float.IsFinite(value) ? value : 0f))
+            float safe = float.IsFinite(value) ? value : 0f;
+            bool changed;
+            lock (_renderSync)
             {
+                changed = MathF.Abs(_panX - safe) > 1e-6f;
+                if (changed) _panX = safe;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(PanX));
                 FrameInvalidated?.Invoke();
             }
         }
@@ -320,8 +376,16 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         get => _panY;
         set
         {
-            if (SetProperty(ref _panY, float.IsFinite(value) ? value : 0f))
+            float safe = float.IsFinite(value) ? value : 0f;
+            bool changed;
+            lock (_renderSync)
             {
+                changed = MathF.Abs(_panY - safe) > 1e-6f;
+                if (changed) _panY = safe;
+            }
+            if (changed)
+            {
+                OnPropertyChanged(nameof(PanY));
                 FrameInvalidated?.Invoke();
             }
         }
@@ -420,10 +484,20 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
     public void LoadDocument(UiPreviewDocument doc)
     {
         ArgumentNullException.ThrowIfNull(doc);
+        ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var previous = _document;
-        _document = doc;
-        _lastLayoutCache = null;
+        UiPreviewDocument? previous;
+        lock (_renderSync)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            previous = _document;
+            _document = doc;
+            _lastLayoutCache = null;
+            _renderSession.InvalidateLayout();
+            _panX = 0f;
+            _panY = 0f;
+            _zoom = 1.0;
+        }
 
         if (previous != null && !ReferenceEquals(previous, doc))
         {
@@ -434,9 +508,6 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(EffectiveCanvasScreenWidth));
         OnPropertyChanged(nameof(EffectiveCanvasScreenHeight));
 
-        _panX = 0f;
-        _panY = 0f;
-        _zoom = 1.0;
         _searchText = string.Empty;
         OnPropertyChanged(nameof(PanX));
         OnPropertyChanged(nameof(PanY));
@@ -467,15 +538,83 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         FrameInvalidated?.Invoke();
     }
 
+    public bool LastFrameUsedGpu { get; private set; }
+
+    public bool RenderToSkCanvas(SKCanvas canvas, int width, int height, bool isGpuCanvas)
+    {
+        if (_disposed || canvas == null || width <= 0 || height <= 0)
+        {
+            return false;
+        }
+
+        lock (_renderSync)
+        {
+            if (_disposed || _document == null)
+            {
+                return false;
+            }
+
+            var options = BuildCurrentRenderOptionsLocked();
+            LastFrameUsedGpu = isGpuCanvas;
+            UiCanvasPreviewRenderer.RenderToCanvas(
+                canvas,
+                _document,
+                options,
+                width,
+                height,
+                out var cache,
+                isGpuCanvas: isGpuCanvas,
+                session: _renderSession);
+            _lastLayoutCache = cache;
+            return true;
+        }
+    }
+
     public SKBitmap? RenderCurrentFrame(int width, int height)
     {
-        var doc = _document;
-        if (doc == null || width <= 0 || height <= 0)
+        if (_disposed || width <= 0 || height <= 0)
         {
             return null;
         }
 
-        var options = new UiRenderOptions
+        lock (_renderSync)
+        {
+            if (_disposed || _document == null)
+            {
+                return null;
+            }
+
+            var options = BuildCurrentRenderOptionsLocked();
+            int vpW = Math.Clamp(width, 16, 8192);
+            int vpH = Math.Clamp(height, 16, 8192);
+            var bmp = new SKBitmap(new SKImageInfo(vpW, vpH, SKColorType.Bgra8888, SKAlphaType.Premul));
+            try
+            {
+                using var canvas = new SKCanvas(bmp);
+                UiCanvasPreviewRenderer.RenderToCanvas(
+                    canvas,
+                    _document,
+                    options,
+                    vpW,
+                    vpH,
+                    out var cache,
+                    isGpuCanvas: false,
+                    session: _renderSession);
+                canvas.Flush();
+                _lastLayoutCache = cache;
+                return bmp;
+            }
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private UiRenderOptions BuildCurrentRenderOptionsLocked()
+    {
+        return new UiRenderOptions
         {
             ScreenWidth = EffectiveCanvasScreenWidth,
             ScreenHeight = EffectiveCanvasScreenHeight,
@@ -490,60 +629,79 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             DrawCanvasFrame = true,
             DrawResolutionBadge = true
         };
-
-        var bmp = UiCanvasPreviewRenderer.RenderFrame(doc, options, width, height, out var cache);
-        _lastLayoutCache = cache;
-        return bmp;
     }
 
     public UiPreviewNode? HitTestAtViewportPoint(float x, float y)
     {
-        return UiCanvasPreviewRenderer.HitTest(_lastLayoutCache, x, y);
+        UiRenderLayoutCache? cache;
+        lock (_renderSync)
+        {
+            cache = _lastLayoutCache;
+        }
+        return UiCanvasPreviewRenderer.HitTest(cache, x, y);
     }
 
     public UiPreviewNode? SelectAtViewportPoint(float x, float y)
     {
-        var hit = UiCanvasPreviewRenderer.HitTest(_lastLayoutCache, x, y);
+        UiRenderLayoutCache? cache;
+        lock (_renderSync)
+        {
+            cache = _lastLayoutCache;
+        }
+        var hit = UiCanvasPreviewRenderer.HitTest(cache, x, y);
         SelectNodeInternal(hit, invalidateFrame: true);
         return hit;
     }
 
     public byte[]? RenderCurrentCanvasToPngBytes()
     {
-        var doc = _document;
-        if (doc == null)
+        if (_disposed)
         {
             return null;
         }
 
-        int exportW = EffectiveCanvasScreenWidth;
-        int exportH = EffectiveCanvasScreenHeight;
-
-        var options = new UiRenderOptions
+        SKBitmap? bmp;
+        lock (_renderSync)
         {
-            ScreenWidth = exportW,
-            ScreenHeight = exportH,
-            Zoom = 1f,
-            PanX = 0f,
-            PanY = 0f,
-            ShowBounds = false,
-            ShowAnchors = false,
-            ShowInactive = _showInactive,
-            Backdrop = BackdropMode,
-            SelectedPathId = 0,
-            DrawCanvasFrame = false,
-            DrawResolutionBadge = false
-        };
+            var doc = _document;
+            if (_disposed || doc == null)
+            {
+                return null;
+            }
 
-        using var bmp = UiCanvasPreviewRenderer.RenderFrame(doc, options, exportW, exportH, out _);
-        using var pixmap = bmp.PeekPixels();
-        if (pixmap == null)
-        {
-            return null;
+            int exportW = EffectiveCanvasScreenWidth;
+            int exportH = EffectiveCanvasScreenHeight;
+
+            var options = new UiRenderOptions
+            {
+                ScreenWidth = exportW,
+                ScreenHeight = exportH,
+                Zoom = 1f,
+                PanX = 0f,
+                PanY = 0f,
+                ShowBounds = false,
+                ShowAnchors = false,
+                ShowInactive = _showInactive,
+                Backdrop = BackdropMode,
+                SelectedPathId = 0,
+                DrawCanvasFrame = false,
+                DrawResolutionBadge = false
+            };
+
+            bmp = UiCanvasPreviewRenderer.RenderFrame(doc, options, exportW, exportH, out _);
         }
 
-        using var encoded = pixmap.Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, zLibLevel: 1));
-        return encoded?.ToArray();
+        using (bmp)
+        {
+            using var pixmap = bmp.PeekPixels();
+            if (pixmap == null)
+            {
+                return null;
+            }
+
+            using var encoded = pixmap.Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, zLibLevel: 1));
+            return encoded?.ToArray();
+        }
     }
 
     public void ApplyPanDelta(float dx, float dy)
@@ -553,8 +711,11 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        _panX += dx;
-        _panY += dy;
+        lock (_renderSync)
+        {
+            _panX += dx;
+            _panY += dy;
+        }
         OnPropertyChanged(nameof(PanX));
         OnPropertyChanged(nameof(PanY));
         FrameInvalidated?.Invoke();
@@ -577,20 +738,23 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        double oldZoom = _zoom;
-        double newZoom = Math.Clamp(oldZoom * factor, 0.1, 8.0);
-        if (Math.Abs(newZoom - oldZoom) < 1e-6)
+        lock (_renderSync)
         {
-            return;
+            double oldZoom = _zoom;
+            double newZoom = Math.Clamp(oldZoom * factor, 0.1, 8.0);
+            if (Math.Abs(newZoom - oldZoom) < 1e-6)
+            {
+                return;
+            }
+
+            double ratio = newZoom / oldZoom;
+            float relX = viewportX - (viewportWidth * 0.5f + _panX);
+            float relY = viewportY - (viewportHeight * 0.5f + _panY);
+
+            _panX = (float)(viewportX - viewportWidth * 0.5f - relX * ratio);
+            _panY = (float)(viewportY - viewportHeight * 0.5f - relY * ratio);
+            _zoom = newZoom;
         }
-
-        double ratio = newZoom / oldZoom;
-        float relX = viewportX - (viewportWidth * 0.5f + _panX);
-        float relY = viewportY - (viewportHeight * 0.5f + _panY);
-
-        _panX = (float)(viewportX - viewportWidth * 0.5f - relX * ratio);
-        _panY = (float)(viewportY - viewportHeight * 0.5f - relY * ratio);
-        _zoom = newZoom;
 
         OnPropertyChanged(nameof(PanX));
         OnPropertyChanged(nameof(PanY));
@@ -601,9 +765,12 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
 
     public void ResetView()
     {
-        _panX = 0f;
-        _panY = 0f;
-        _zoom = 1.0;
+        lock (_renderSync)
+        {
+            _panX = 0f;
+            _panY = 0f;
+            _zoom = 1.0;
+        }
         OnPropertyChanged(nameof(PanX));
         OnPropertyChanged(nameof(PanY));
         OnPropertyChanged(nameof(Zoom));
@@ -613,9 +780,15 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
 
     public void Clear()
     {
-        var prev = _document;
-        _document = null;
-        _lastLayoutCache = null;
+        UiPreviewDocument? prev;
+        lock (_renderSync)
+        {
+            prev = _document;
+            _document = null;
+            _lastLayoutCache = null;
+            _renderSession.InvalidateLayout();
+            _selectedPathId = 0;
+        }
         prev?.Dispose();
 
         _allRows.Clear();
@@ -625,7 +798,6 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         try
         {
             _selectedNodeRow = null;
-            _selectedPathId = 0;
         }
         finally
         {
@@ -645,7 +817,24 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
 
     public void Dispose()
     {
-        Clear();
+        UiPreviewDocument? prev;
+        lock (_renderSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            prev = _document;
+            _document = null;
+            _lastLayoutCache = null;
+            _renderSession.Dispose();
+        }
+        prev?.Dispose();
+
+        _allRows.Clear();
+        HierarchyRows.Clear();
+        IsActive = false;
     }
 
     private void RebuildAllRows(UiPreviewDocument doc)
@@ -721,7 +910,10 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
     private void SelectNodeInternal(UiPreviewNode? node, bool invalidateFrame)
     {
         long targetPathId = node?.GameObjectPathId ?? 0;
-        _selectedPathId = targetPathId;
+        lock (_renderSync)
+        {
+            _selectedPathId = targetPathId;
+        }
         OnPropertyChanged(nameof(SelectedPathId));
 
         var matchingRow = targetPathId != 0
@@ -796,7 +988,7 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
         if (node.Mask != null)
         {
             sb.AppendLine(node.Mask.IsRectMask2D
-                ? string.Create(CultureInfo.InvariantCulture, $"RectMask2D: Pad=({node.Mask.Padding.X:0.#},{node.Mask.Padding.Y:0.#},{node.Mask.Padding.Z:0.#},{node.Mask.Padding.W:0.#})")
+                ? string.Create(CultureInfo.InvariantCulture, $"RectMask2D: Pad=({node.Mask.Padding.X:0.#},{node.Mask.Padding.Y:0.#},{node.Mask.Padding.Z:0.#},{node.Mask.Padding.W:0.#}) Soft=({node.Mask.Softness.X:0.#},{node.Mask.Softness.Y:0.#})")
                 : $"Mask: ShowGraphic={node.Mask.ShowMaskGraphic}");
         }
 

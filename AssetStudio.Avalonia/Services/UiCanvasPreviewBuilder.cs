@@ -560,6 +560,8 @@ public static class UiCanvasPreviewBuilder
         UiPreviewRawImageData? rawImageData = null;
         UiPreviewTextData? legacyTextData = null;
         UiPreviewTmpTextData? tmpTextData = null;
+        UiPreviewGraphicEffectData? outlineEffect = null;
+        UiPreviewGraphicEffectData? shadowEffect = null;
 
         if (go.m_Components != null)
         {
@@ -628,7 +630,9 @@ public static class UiCanvasPreviewBuilder
                         ref imageData,
                         ref rawImageData,
                         ref legacyTextData,
-                        ref tmpTextData);
+                        ref tmpTextData,
+                        ref outlineEffect,
+                        ref shadowEffect);
                 }
             }
         }
@@ -692,7 +696,9 @@ public static class UiCanvasPreviewBuilder
             Image = imageData,
             RawImage = rawImageData,
             LegacyText = legacyTextData,
-            TmpText = tmpTextData
+            TmpText = tmpTextData,
+            OutlineEffect = outlineEffect,
+            ShadowEffect = shadowEffect
         };
 
         ctx.TotalNodeCount++;
@@ -751,7 +757,9 @@ public static class UiCanvasPreviewBuilder
         ref UiPreviewImageData? imageData,
         ref UiPreviewRawImageData? rawImageData,
         ref UiPreviewTextData? legacyTextData,
-        ref UiPreviewTmpTextData? tmpTextData)
+        ref UiPreviewTmpTextData? tmpTextData,
+        ref UiPreviewGraphicEffectData? outlineEffect,
+        ref UiPreviewGraphicEffectData? shadowEffect)
     {
         string className = TryGetMonoScriptClassNameFast(mb, ctx.Resolver);
 
@@ -785,7 +793,8 @@ public static class UiCanvasPreviewBuilder
             {
                 IsRectMask2D = true,
                 ShowMaskGraphic = true,
-                Padding = ReadVector4(fields, "m_Padding", Vector4.Zero)
+                Padding = ReadVector4(fields, "m_Padding", Vector4.Zero),
+                Softness = ReadVector2(fields, "m_Softness", Vector2.Zero)
             };
             return;
         }
@@ -813,6 +822,19 @@ public static class UiCanvasPreviewBuilder
         if (IsLayoutElement(className, fields))
         {
             layoutElement = ExtractLayoutElementData(fields);
+            return;
+        }
+
+        // 4b. uGUI Outline & Shadow (check Outline before Shadow since Outline subclasses Shadow)
+        if (IsOutlineEffect(className))
+        {
+            outlineEffect = ExtractGraphicEffectData(fields, isOutline: true);
+            return;
+        }
+
+        if (IsShadowEffect(className, fields))
+        {
+            shadowEffect = ExtractGraphicEffectData(fields, isOutline: false);
             return;
         }
 
@@ -987,6 +1009,17 @@ public static class UiCanvasPreviewBuilder
         };
     }
 
+    private static UiPreviewGraphicEffectData ExtractGraphicEffectData(IDictionary fields, bool isOutline)
+    {
+        return new UiPreviewGraphicEffectData
+        {
+            IsOutline = isOutline,
+            EffectColor = ReadColor(fields, "m_EffectColor", new Color(0f, 0f, 0f, 0.5f)),
+            EffectDistance = ReadVector2(fields, "m_EffectDistance", new Vector2(1f, -1f)),
+            UseGraphicAlpha = ReadBool(fields, "m_UseGraphicAlpha", true)
+        };
+    }
+
     private static UiPreviewImageData ExtractImageData(MonoBehaviour mb, IDictionary fields, BuildContext ctx)
     {
         var color = ReadColor(fields, "m_Color", new Color(1f, 1f, 1f, 1f));
@@ -997,6 +1030,11 @@ public static class UiCanvasPreviewBuilder
         float fillAmount = Math.Clamp(ReadFloat(fields, "m_FillAmount", 1f), 0f, 1f);
         int fillOrigin = ReadInt(fields, "m_FillOrigin", 0);
         bool fillClockwise = ReadBool(fields, "m_FillClockwise", true);
+        float pixelsPerUnitMultiplier = ReadFloat(fields, "m_PixelsPerUnitMultiplier", 1f);
+        if (!float.IsFinite(pixelsPerUnitMultiplier) || pixelsPerUnitMultiplier <= 0.0001f)
+        {
+            pixelsPerUnitMultiplier = 1f;
+        }
 
         string? resourceKey = null;
         string spriteName = string.Empty;
@@ -1031,6 +1069,7 @@ public static class UiCanvasPreviewBuilder
             SpriteName = spriteName,
             SpriteBorder = spriteBorder,
             SpritePixelsPerUnit = spritePpu,
+            PixelsPerUnitMultiplier = pixelsPerUnitMultiplier,
             ImageType = imageType,
             FillCenter = fillCenter,
             PreserveAspect = preserveAspect,
@@ -1185,6 +1224,7 @@ public static class UiCanvasPreviewBuilder
         float lineSpacing = ReadFloat(fields, "m_lineSpacing", 0f);
         float charSpacing = ReadFloat(fields, "m_characterSpacing", 0f);
         var margin = ReadVector4(fields, "m_margin", Vector4.Zero);
+        int overflowMode = Math.Clamp(ReadInt(fields, "m_overflowMode", 0), 0, 6);
 
         string? tmpFontKey = null;
         string fontName = string.Empty;
@@ -1201,6 +1241,12 @@ public static class UiCanvasPreviewBuilder
                 ctx.UnresolvedFontCount++;
             }
         }
+
+        Color outlineColor = new(0f, 0f, 0f, 0f);
+        float outlineWidth = 0f;
+        Color shadowColor = new(0f, 0f, 0f, 0f);
+        Vector2 shadowOffset = Vector2.Zero;
+        ExtractTmpMaterialEffects(mb.assetsFile, fields, fontSize, ctx.Resolver, ref outlineColor, ref outlineWidth, ref shadowColor, ref shadowOffset);
 
         return new UiPreviewTmpTextData
         {
@@ -1224,9 +1270,123 @@ public static class UiCanvasPreviewBuilder
             LineSpacing = lineSpacing,
             CharacterSpacing = charSpacing,
             Margin = margin,
+            OverflowMode = overflowMode,
+            OutlineColor = outlineColor,
+            OutlineWidth = outlineWidth,
+            ShadowColor = shadowColor,
+            ShadowOffset = shadowOffset,
             TmpFontResourceKey = tmpFontKey,
             FontName = fontName
         };
+    }
+
+    private static void ExtractTmpMaterialEffects(
+        SerializedFile? sourceFile,
+        IDictionary fields,
+        float fontSize,
+        UiAssetResolver resolver,
+        ref Color outlineColor,
+        ref float outlineWidth,
+        ref Color shadowColor,
+        ref Vector2 shadowOffset)
+    {
+        Material? mat = null;
+        if (TryReadPPtr(fields, "m_sharedMaterial", out int f1, out long p1) && p1 != 0)
+        {
+            mat = ResolveObjectByPPtr(sourceFile, f1, p1, resolver) as Material;
+        }
+        if (mat == null && TryReadPPtr(fields, "m_Material", out int f2, out long p2) && p2 != 0)
+        {
+            mat = ResolveObjectByPPtr(sourceFile, f2, p2, resolver) as Material;
+        }
+        if (mat == null && TryReadPPtr(fields, "m_fontMaterial", out int f3, out long p3) && p3 != 0)
+        {
+            mat = ResolveObjectByPPtr(sourceFile, f3, p3, resolver) as Material;
+        }
+
+        if (mat?.m_SavedProperties == null)
+        {
+            return;
+        }
+
+        bool outlineEnabled = HasMaterialKeyword(mat, "OUTLINE_ON");
+        bool underlayEnabled = HasMaterialKeyword(mat, "UNDERLAY_ON") || HasMaterialKeyword(mat, "UNDERLAY_INNER");
+
+        float rawOutlineWidth = TryGetMaterialFloat(mat, "_OutlineWidth", 0f);
+        if ((outlineEnabled || rawOutlineWidth > 0.001f) && rawOutlineWidth > 0.001f)
+        {
+            var col = TryGetMaterialColor(mat, "_OutlineColor", new Color(0f, 0f, 0f, 1f));
+            if (col.A > 0.001f)
+            {
+                outlineColor = col;
+                outlineWidth = Math.Clamp(rawOutlineWidth * MathF.Max(8f, fontSize) * 0.12f, 0.5f, 12f);
+            }
+        }
+
+        if (underlayEnabled)
+        {
+            var uCol = TryGetMaterialColor(mat, "_UnderlayColor", new Color(0f, 0f, 0f, 0.5f));
+            if (uCol.A > 0.001f)
+            {
+                float offX = TryGetMaterialFloat(mat, "_UnderlayOffsetX", 0f);
+                float offY = TryGetMaterialFloat(mat, "_UnderlayOffsetY", -0.5f);
+                float pxScale = MathF.Max(8f, fontSize) * 0.10f;
+                shadowColor = uCol;
+                shadowOffset = new Vector2(
+                    Math.Clamp(offX * pxScale, -16f, 16f),
+                    Math.Clamp(-offY * pxScale, -16f, 16f));
+            }
+        }
+    }
+
+    private static bool HasMaterialKeyword(Material mat, string keyword)
+    {
+        if (mat.m_ValidKeywords == null)
+        {
+            return false;
+        }
+        for (int i = 0; i < mat.m_ValidKeywords.Length; i++)
+        {
+            if (string.Equals(mat.m_ValidKeywords[i], keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static float TryGetMaterialFloat(Material mat, string propName, float fallback)
+    {
+        var floats = mat.m_SavedProperties?.m_Floats;
+        if (floats == null) return fallback;
+        for (int i = 0; i < floats.Length; i++)
+        {
+            if (string.Equals(floats[i].Key, propName, StringComparison.OrdinalIgnoreCase))
+            {
+                float v = floats[i].Value;
+                return float.IsFinite(v) ? v : fallback;
+            }
+        }
+        return fallback;
+    }
+
+    private static Color TryGetMaterialColor(Material mat, string propName, Color fallback)
+    {
+        var colors = mat.m_SavedProperties?.m_Colors;
+        if (colors == null) return fallback;
+        for (int i = 0; i < colors.Length; i++)
+        {
+            if (string.Equals(colors[i].Key, propName, StringComparison.OrdinalIgnoreCase))
+            {
+                var c = colors[i].Value;
+                return new Color(
+                    float.IsFinite(c.R) ? Math.Clamp(c.R, 0f, 1f) : fallback.R,
+                    float.IsFinite(c.G) ? Math.Clamp(c.G, 0f, 1f) : fallback.G,
+                    float.IsFinite(c.B) ? Math.Clamp(c.B, 0f, 1f) : fallback.B,
+                    float.IsFinite(c.A) ? Math.Clamp(c.A, 0f, 1f) : fallback.A);
+            }
+        }
+        return fallback;
     }
 
     private static string? EnsureSpriteBitmapLoaded(Sprite sprite, BuildContext ctx)
@@ -1243,7 +1403,11 @@ public static class UiCanvasPreviewBuilder
 
         try
         {
-            var bmp = SpriteHelper.GetImage(sprite);
+            var bmp = SpriteHelper.GetImage(sprite, new SpriteExtractionOptions
+            {
+                PreserveOriginalRect = true,
+                ApplyAlphaMask = true
+            });
             if (bmp != null && bmp.Width > 0 && bmp.Height > 0)
             {
                 ctx.Resources.AddBitmap(key, bmp);
@@ -2229,6 +2393,22 @@ public static class UiCanvasPreviewBuilder
             return true;
         }
         return HasKeyExactOrInsensitive(fields, "m_IgnoreLayout") && HasKeyExactOrInsensitive(fields, "m_PreferredWidth");
+    }
+
+    private static bool IsOutlineEffect(string className)
+    {
+        string shortName = ShortClassName(className);
+        return shortName.Equals("Outline", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsShadowEffect(string className, IDictionary fields)
+    {
+        string shortName = ShortClassName(className);
+        if (shortName.Equals("Shadow", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return HasKeyExactOrInsensitive(fields, "m_EffectColor") && HasKeyExactOrInsensitive(fields, "m_EffectDistance");
     }
 
     private static bool IsTmpText(string className, IDictionary fields)
