@@ -1038,6 +1038,149 @@ public sealed class SceneExportLazyCacheParityTests
         }
     }
 
+    [Fact]
+    public void ModelConverter_AndGltfExporter_UnresolvedHdrpShader_DoesNotExportResidualWhiteEmission()
+    {
+        var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        SetField(sf, "objectCollectionLock", new object());
+        sf.fileName = "CAB-hdrp-lazy-emissive";
+        sf.version = [2022, 3, 39, 1];
+        sf.Objects = new List<AssetStudio.Object>();
+        sf.ObjectsDic = new Dictionary<long, AssetStudio.Object>();
+        sf.m_Externals = new List<FileIdentifier>();
+
+        // Unresolved/placeholder shader name ("Unnamed_Shader_...") mimicking Lazy Mode before shader bundle loads.
+        var placeholderShader = (Shader)RuntimeHelpers.GetUninitializedObject(typeof(Shader));
+        placeholderShader.assetsFile = sf;
+        placeholderShader.m_PathID = 50L;
+        placeholderShader.m_Name = "Unnamed_Shader_99912345";
+        sf.Objects.Add(placeholderShader);
+        sf.ObjectsDic[placeholderShader.m_PathID] = placeholderShader;
+
+        Material CreateHdrpMat(long id, string name, Color hdrpEmissive, float useIntensity, float intensity, bool enableEmissionKeyword = false)
+        {
+            var mat = (Material)RuntimeHelpers.GetUninitializedObject(typeof(Material));
+            mat.assetsFile = sf;
+            mat.m_PathID = id;
+            mat.m_Name = name;
+            mat.m_Shader = new PPtr<Shader>(0, placeholderShader.m_PathID, sf);
+            mat.m_ValidKeywords = enableEmissionKeyword
+                ? ["_DISABLE_SSR_TRANSPARENT", "_MASKMAP", "_NORMALMAP", "_EMISSIVE_COLOR_MAP"]
+                : ["_DISABLE_SSR_TRANSPARENT", "_MASKMAP", "_NORMALMAP"];
+            mat.m_LightmapFlags = 4;
+            mat.m_SavedProperties = new UnityPropertySheet
+            {
+                m_Colors =
+                [
+                    new("_BaseColor", new Color(1f, 1f, 1f, 1f)),
+                    new("_EmissionColor", new Color(1f, 1f, 1f, 1f)), // legacy residual white serialized by Unity HDRP!
+                    new("_EmissiveColor", hdrpEmissive)
+                ],
+                m_Floats =
+                [
+                    new("_SurfaceType", 0f),
+                    new("_EmissiveColorMode", 1f),
+                    new("_UseEmissiveIntensity", useIntensity),
+                    new("_EmissiveIntensity", intensity)
+                ]
+            };
+            sf.Objects.Add(mat);
+            sf.ObjectsDic[mat.m_PathID] = mat;
+            return mat;
+        }
+
+        var matOpaque = CreateHdrpMat(101L, "HdrpNonEmissive", new Color(0f, 0f, 0f, 1f), useIntensity: 0f, intensity: 1f);
+        var matZeroInt = CreateHdrpMat(102L, "HdrpZeroIntensity", new Color(1f, 0.5f, 0.2f, 1f), useIntensity: 1f, intensity: 0f, enableEmissionKeyword: true);
+        var matRealGlow = CreateHdrpMat(103L, "HdrpRealGlow", new Color(0.8f, 0.2f, 0.0f, 1f), useIntensity: 0f, intensity: 1f, enableEmissionKeyword: true);
+
+        var go = (GameObject)RuntimeHelpers.GetUninitializedObject(typeof(GameObject));
+        go.assetsFile = sf;
+        go.m_PathID = 200L;
+        go.m_Name = "TestProps";
+        go.m_IsActive = true;
+        go.m_Components = Array.Empty<PPtr<Component>>();
+
+        var tr = (Transform)RuntimeHelpers.GetUninitializedObject(typeof(Transform));
+        tr.assetsFile = sf;
+        tr.m_PathID = 201L;
+        tr.m_LocalPosition = Vector3.Zero;
+        tr.m_LocalRotation = new Quaternion(0, 0, 0, 1);
+        tr.m_LocalScale = Vector3.One;
+        tr.m_Children = Array.Empty<PPtr<Transform>>();
+        tr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+        tr.m_Father = new PPtr<Transform>(0, 0, sf);
+        go.m_Transform = tr;
+
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.assetsFile = sf;
+        mesh.m_PathID = 202L;
+        mesh.m_Name = "ThreeSubmesh";
+        mesh.m_VertexCount = 3;
+        mesh.m_Vertices = [0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f];
+        mesh.m_Indices = [0u, 1u, 2u, 0u, 1u, 2u, 0u, 1u, 2u];
+        mesh.m_SubMeshes =
+        [
+            new SubMesh { firstByte = 0, indexCount = 3, firstVertex = 0, vertexCount = 3 },
+            new SubMesh { firstByte = 12, indexCount = 3, firstVertex = 0, vertexCount = 3 },
+            new SubMesh { firstByte = 24, indexCount = 3, firstVertex = 0, vertexCount = 3 }
+        ];
+        SetField(mesh, "m_DataProcessed", true);
+
+        var mf = (MeshFilter)RuntimeHelpers.GetUninitializedObject(typeof(MeshFilter));
+        mf.assetsFile = sf;
+        mf.m_PathID = 203L;
+        mf.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+        mf.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, sf);
+        go.m_MeshFilter = mf;
+
+        var mr = (MeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(MeshRenderer));
+        mr.assetsFile = sf;
+        mr.m_PathID = 204L;
+        mr.m_Enabled = true;
+        mr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+        mr.m_Materials =
+        [
+            new PPtr<Material>(0, matOpaque.m_PathID, sf),
+            new PPtr<Material>(0, matZeroInt.m_PathID, sf),
+            new PPtr<Material>(0, matRealGlow.m_PathID, sf)
+        ];
+        go.m_MeshRenderer = mr;
+
+        sf.Objects.AddRange([go, tr, mesh, mf, mr]);
+        sf.ObjectsDic[go.m_PathID] = go;
+        sf.ObjectsDic[tr.m_PathID] = tr;
+        sf.ObjectsDic[mesh.m_PathID] = mesh;
+        sf.ObjectsDic[mf.m_PathID] = mf;
+        sf.ObjectsDic[mr.m_PathID] = mr;
+
+        var converted = new ModelConverter(go, ImageFormat.Png);
+        var cOpaque = Assert.Single(converted.MaterialList, static m => m.Name == "HdrpNonEmissive");
+        var cZeroInt = Assert.Single(converted.MaterialList, static m => m.Name == "HdrpZeroIntensity");
+        var cRealGlow = Assert.Single(converted.MaterialList, static m => m.Name == "HdrpRealGlow");
+
+        Assert.Equal(0f, cOpaque.Emissive.R);
+        Assert.Equal(0f, cZeroInt.Emissive.R);
+        Assert.True(cRealGlow.Emissive.R > 0.7f);
+
+        var tempRoot = CreateTempDirectory("hdrp_emissive_glb");
+        try
+        {
+            var glbPath = Path.Combine(tempRoot, "hdrp_emissive.glb");
+            new GltfExporter(binary: true).Export(converted, glbPath);
+            using var doc = ParseGlbJson(glbPath);
+            var mats = doc.RootElement.GetProperty("materials").EnumerateArray().ToDictionary(static m => m.GetProperty("name").GetString()!);
+
+            Assert.False(mats["HdrpNonEmissive"].TryGetProperty("emissiveFactor", out _));
+            Assert.False(mats["HdrpZeroIntensity"].TryGetProperty("emissiveFactor", out _));
+            Assert.True(mats["HdrpRealGlow"].TryGetProperty("emissiveFactor", out var glowFactor));
+            Assert.True(glowFactor[0].GetSingle() > 0.7f);
+        }
+        finally
+        {
+            TryDeleteDirectory(tempRoot);
+        }
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================

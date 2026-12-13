@@ -430,15 +430,46 @@ namespace AssetStudio
                 }
 
                 bool hasEmissiveTexture = iMat.Textures.Any(static t => t.Dest == 4);
+                bool isHdrpMaterial = IsHdrpLikeMaterial(
+                    shaderName,
+                    effectiveFloats,
+                    effectiveColors,
+                    effectiveTags,
+                    effectiveKeywords);
                 bool emissionEnabled = ShouldApplyMaterialEmission(
                     shaderName,
                     effectiveKeywords,
                     effectiveFloats,
                     effectiveTags,
                     hasEmissiveTexture);
-                Color? rawEmissiveColor = ShaderConversionClassifier.IsHdrpShader(shaderName)
+                Color? rawEmissiveColor = isHdrpMaterial
                     ? (rawHdrpEmissiveColor ?? rawEmissionColor)
                     : (rawEmissionColor ?? rawHdrpEmissiveColor);
+
+                // In HDRP (even when shaderName is unresolved / "Unnamed_Shader_..." in Lazy Mode),
+                // Unity serializes legacy _EmissionColor = (1,1,1,1) alongside the real HDRP _EmissiveColor = (0,0,0,1).
+                // When _EmissiveColor is explicitly black (or _UseEmissiveIntensity >= 0.5 and _EmissiveIntensity <= 0),
+                // never fall back to legacy _EmissionColor = (1,1,1,1).
+                if (emissionEnabled && isHdrpMaterial && rawHdrpEmissiveColor.HasValue)
+                {
+                    var hdrpEm = rawHdrpEmissiveColor.Value;
+                    bool hdrpIntensityZero = effectiveFloats.TryGetValue("_UseEmissiveIntensity", out var useEmInt)
+                        && useEmInt >= 0.5f
+                        && effectiveFloats.TryGetValue("_EmissiveIntensity", out var emInt)
+                        && emInt <= 1e-4f;
+                    bool hdrpEmNonZero = !hdrpIntensityZero
+                        && (hdrpEm.R > 1e-4f || hdrpEm.G > 1e-4f || hdrpEm.B > 1e-4f);
+                    if (!hdrpEmNonZero && !hasEmissiveTexture)
+                    {
+                        emissionEnabled = false;
+                        rawEmissiveColor = null;
+                    }
+                    else
+                    {
+                        rawEmissiveColor = hdrpEm;
+                    }
+                }
+
                 if (emissionEnabled && rawEmissiveColor.HasValue)
                 {
                     iMat.Emissive = rawEmissiveColor.Value;
@@ -1538,10 +1569,59 @@ namespace AssetStudio
             => !string.IsNullOrWhiteSpace(shaderName)
                 && shaderName.IndexOf("RealToon", StringComparison.OrdinalIgnoreCase) >= 0;
 
+        private static bool IsPlaceholderOrUnknownShaderName(string? shaderName)
+        {
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                return true;
+            }
+
+            return shaderName.StartsWith("Unnamed_Shader_", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Unknown", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsHdrpLikeMaterial(
+            string? shaderName,
+            Dictionary<string, float> floats,
+            Dictionary<string, Color> colors,
+            Dictionary<string, string> tags,
+            HashSet<string> keywords)
+        {
+            if (ShaderConversionClassifier.IsHdrpShader(shaderName))
+            {
+                return true;
+            }
+
+            if (tags.TryGetValue("RenderPipeline", out var pipeline)
+                && !string.IsNullOrWhiteSpace(pipeline)
+                && pipeline.IndexOf("HDRenderPipeline", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            if (colors.ContainsKey("_EmissiveColor")
+                || floats.ContainsKey("_SurfaceType")
+                || floats.ContainsKey("_EmissiveColorMode")
+                || floats.ContainsKey("_EmissiveExposureWeight")
+                || floats.ContainsKey("_UseEmissiveIntensity"))
+            {
+                return true;
+            }
+
+            if (keywords.Contains("_LAYEREDLIT_4_LAYERS")
+                || keywords.Contains("_DISABLE_SSR_TRANSPARENT"))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         private static bool UsesKeywordGatedEmissionShader(
             string? shaderName,
             Dictionary<string, float> floats,
-            Dictionary<string, string> tags)
+            Dictionary<string, string> tags,
+            HashSet<string> keywords)
         {
             if (ShaderConversionClassifier.IsStandardBuiltInPbrShader(shaderName)
                 || ShaderConversionClassifier.IsStandardSpecularShader(shaderName)
@@ -1552,7 +1632,7 @@ namespace AssetStudio
                 return true;
             }
 
-            if (string.IsNullOrWhiteSpace(shaderName))
+            if (IsPlaceholderOrUnknownShaderName(shaderName))
             {
                 if (tags.TryGetValue("RenderPipeline", out var pipeline)
                     && !string.IsNullOrWhiteSpace(pipeline)
@@ -1566,7 +1646,20 @@ namespace AssetStudio
                     || floats.ContainsKey("_SurfaceType")
                     || floats.ContainsKey("_WorkflowMode")
                     || floats.ContainsKey("_N_F_SL")
-                    || floats.ContainsKey("_Mode"))
+                    || floats.ContainsKey("_Mode")
+                    || floats.ContainsKey("_EmissiveColorMode")
+                    || floats.ContainsKey("_UseEmissiveIntensity")
+                    || floats.ContainsKey("_EmissiveExposureWeight"))
+                {
+                    return true;
+                }
+
+                if (keywords.Contains("_DISABLE_SSR_TRANSPARENT")
+                    || keywords.Contains("_LAYEREDLIT_4_LAYERS")
+                    || keywords.Contains("_MASKMAP")
+                    || keywords.Contains("_MASKMAP0")
+                    || keywords.Contains("N_F_SL_ON")
+                    || keywords.Contains("N_F_MaskMap_ON"))
                 {
                     return true;
                 }
@@ -1604,7 +1697,7 @@ namespace AssetStudio
                 return true;
             }
 
-            return !UsesKeywordGatedEmissionShader(shaderName, floats, tags);
+            return !UsesKeywordGatedEmissionShader(shaderName, floats, tags, keywords);
         }
 
         private static bool IsEmissionColorProperty(string propName)
@@ -1693,6 +1786,7 @@ namespace AssetStudio
         private static bool IsKeyUnityShaderFloatProperty(string propName)
         {
             return propName.Equals("_Surface", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_SurfaceType", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Blend", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Mode", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_SrcBlend", StringComparison.OrdinalIgnoreCase)
@@ -1702,6 +1796,7 @@ namespace AssetStudio
                 || propName.Equals("_ZWrite", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Cull", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_AlphaClip", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_AlphaCutoffEnable", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Cutoff", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_AlphaCutoff", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Metallic", StringComparison.OrdinalIgnoreCase)
@@ -1716,7 +1811,9 @@ namespace AssetStudio
                 || propName.Equals("_Opacity", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Alpha", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Transparency", StringComparison.OrdinalIgnoreCase)
-                || propName.Equals("_Fade", StringComparison.OrdinalIgnoreCase);
+                || propName.Equals("_Fade", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissiveIntensity", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_UseEmissiveIntensity", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsKeyUnityShaderColorProperty(string propName)
@@ -1733,6 +1830,7 @@ namespace AssetStudio
                 || propName.Equals("_SkyTint", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_SkyColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_EmissionColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissiveColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_SpecColor", StringComparison.OrdinalIgnoreCase);
         }
 

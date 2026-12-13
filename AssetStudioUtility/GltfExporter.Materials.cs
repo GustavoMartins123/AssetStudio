@@ -86,7 +86,11 @@ namespace AssetStudio
 
             var meta = mat.UnityShaderMetadata;
             var shaderName = meta?.ShaderName ?? string.Empty;
-            bool isHdrp = ShaderConversionClassifier.IsHdrpShader(shaderName);
+            bool isHdrp = ShaderConversionClassifier.IsHdrpShader(shaderName)
+                || (meta?.FloatProperties?.ContainsKey("_SurfaceType") == true)
+                || (meta?.Keywords?.Any(static k =>
+                    string.Equals(k, "_LAYEREDLIT_4_LAYERS", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, "_DISABLE_SSR_TRANSPARENT", StringComparison.OrdinalIgnoreCase)) == true);
             bool isUrp = ShaderConversionClassifier.IsUrpShader(shaderName);
             bool isUrpSpecularWorkflow = isUrp && TryGetMetadataFloat(meta, "_WorkflowMode", out var urpWorkflowMode) && urpWorkflowMode < 0.5f;
             bool isHdrpOrUrpUnlit = ShaderConversionClassifier.IsUrpUnlitShader(shaderName) || ShaderConversionClassifier.IsHdrpUnlitShader(shaderName);
@@ -387,18 +391,25 @@ namespace AssetStudio
                 Clamp01(SanitizeFloat(mat.Emissive.B, 0f))
             };
             bool hasEmissiveColor = emissive[0] > 1e-4f || emissive[1] > 1e-4f || emissive[2] > 1e-4f;
-            if (!hasEmissiveColor && TryGetMetadataColor(meta, out var metaEmissive, "_EmissiveColor", "_EmissiveColorLDR", "_EmissionColor"))
+            if (!hasEmissiveColor)
             {
-                float emScale = TryGetMetadataFloat(meta, "_EmissiveIntensity", out var hdrpEmInt) && hdrpEmInt > 0f
-                    ? Math.Clamp(hdrpEmInt, 0f, 10f)
-                    : 1f;
-                emissive = new[]
+                bool hasExplicitHdrpEmissive = TryGetMetadataColor(meta, out var metaEmissive, "_EmissiveColor");
+                bool hasFallbackMetaEmissive = hasExplicitHdrpEmissive
+                    || TryGetMetadataColor(meta, out metaEmissive, "_EmissiveColorLDR", "_EmissionColor");
+                if (hasFallbackMetaEmissive && metaEmissive != null)
                 {
-                    Clamp01(metaEmissive[0] * emScale),
-                    Clamp01(metaEmissive[1] * emScale),
-                    Clamp01(metaEmissive[2] * emScale)
-                };
-                hasEmissiveColor = emissive[0] > 1e-4f || emissive[1] > 1e-4f || emissive[2] > 1e-4f;
+                    bool useEmissiveIntensity = !TryGetMetadataFloat(meta, "_UseEmissiveIntensity", out var useEmIntFlag) || useEmIntFlag >= 0.5f;
+                    float emScale = useEmissiveIntensity && TryGetMetadataFloat(meta, "_EmissiveIntensity", out var hdrpEmInt)
+                        ? Math.Clamp(hdrpEmInt, 0f, 10f)
+                        : 1f;
+                    emissive = new[]
+                    {
+                        Clamp01(metaEmissive[0] * emScale),
+                        Clamp01(metaEmissive[1] * emScale),
+                        Clamp01(metaEmissive[2] * emScale)
+                    };
+                    hasEmissiveColor = emissive[0] > 1e-4f || emissive[1] > 1e-4f || emissive[2] > 1e-4f;
+                }
             }
             if (emissiveTex != null)
             {
