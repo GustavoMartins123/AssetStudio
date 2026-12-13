@@ -134,8 +134,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         {
             Bitmap = bitmap;
             Image = SKImage.FromBitmap(bitmap);
-            Shader = SKShader.CreateBitmap(bitmap, SKShaderTileMode.Clamp, SKShaderTileMode.Clamp);
-            RepeatShader = SKShader.CreateBitmap(bitmap, SKShaderTileMode.Repeat, SKShaderTileMode.Repeat);
+            Shader = Image.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, LinearSampling);
+            RepeatShader = Image.ToShader(SKShaderTileMode.Repeat, SKShaderTileMode.Repeat, LinearSampling);
         }
 
         public void Dispose()
@@ -150,6 +150,16 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
     private readonly TextureCacheEntry _fallbackGlowEntry;
     private readonly Dictionary<string, TextureCacheEntry> _textureCache = new(StringComparer.Ordinal);
     private readonly List<ProjectedParticle> _drawList = new(512);
+    // Reusable scratch buffers for batched GPU quad rendering and low-churn CPU blitting
+    private readonly List<SKPoint> _batchPositions = new(1024);
+    private readonly List<SKPoint> _batchTexCoords = new(1024);
+    private readonly List<SKColor> _batchColors = new(1024);
+    private readonly List<ushort> _batchIndices = new(1536);
+    private readonly SKPaint _sharedPaint = new() { IsAntialias = true };
+    private readonly SKPaint _spritePaint = new() { IsAntialias = false };
+    private readonly SKPaint _backdropPaint = new() { IsAntialias = false, Style = SKPaintStyle.Fill, BlendMode = SKBlendMode.Src };
+    private SKColor _cachedModulateColor;
+    private SKColorFilter? _cachedModulateFilter;
     private ParticleEffectDocument? _cachedDocument;
     private bool _disposed;
 
@@ -186,7 +196,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ParticleCameraState camera,
         ParticleRenderOptions options,
         int width,
-        int height)
+        int height,
+        bool isGpuCanvas = false)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(simulator);
@@ -289,7 +300,38 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             return b.ViewZ.CompareTo(a.ViewZ);
         });
 
-        using var paint = new SKPaint { IsAntialias = true };
+        TextureCacheEntry? activeBatchTex = null;
+        SKBlendMode activeBatchBlend = SKBlendMode.SrcOver;
+        _batchPositions.Clear();
+        _batchTexCoords.Clear();
+        _batchColors.Clear();
+        _batchIndices.Clear();
+
+        void FlushBatch()
+        {
+            if (_batchIndices.Count == 0 || activeBatchTex == null)
+            {
+                return;
+            }
+
+            using var verts = SKVertices.CreateCopy(
+                SKVertexMode.Triangles,
+                _batchPositions.ToArray(),
+                _batchTexCoords.ToArray(),
+                _batchColors.ToArray(),
+                _batchIndices.ToArray());
+            _spritePaint.ColorFilter = null;
+            _spritePaint.Shader = activeBatchTex.Shader;
+            _spritePaint.BlendMode = activeBatchBlend;
+            _spritePaint.Color = SKColors.White;
+            canvas.DrawVertices(verts, SKBlendMode.Modulate, _spritePaint);
+            _spritePaint.Shader = null;
+
+            _batchPositions.Clear();
+            _batchTexCoords.Clear();
+            _batchColors.Clear();
+            _batchIndices.Clear();
+        }
 
         for (int i = 0; i < _drawList.Count; i++)
         {
@@ -321,68 +363,114 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             bool isFallbackTexture = ReferenceEquals(texEntry, _fallbackGlowEntry);
             var srcRect = ComputeSourceRect(spec, part.CurrentTileIndex, texEntry.Bitmap.Width, texEntry.Bitmap.Height, isFallbackTexture);
 
+            if (isGpuCanvas)
+            {
+                // Hardware GPU path: batch contiguous Billboard/Stretch/Oriented quads sharing
+                // (Texture, BlendMode) into single GPU DrawVertices calls (zero Save/Restore, zero ColorFilter alloc).
+                bool isMesh = spec.RenderMode == ParticleRenderMode.Mesh && spec.MeshPreview is { TriangleIndices.Length: >= 3 };
+                if (isMesh)
+                {
+                    FlushBatch();
+                    DrawMeshParticle(canvas, _sharedPaint, spec, spec.MeshPreview!, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
+                    continue;
+                }
+
+                if (!ReferenceEquals(activeBatchTex, texEntry) || activeBatchBlend != skBlend || _batchPositions.Count >= 60000)
+                {
+                    FlushBatch();
+                    activeBatchTex = texEntry;
+                    activeBatchBlend = skBlend;
+                }
+
+                switch (spec.RenderMode)
+                {
+                    case ParticleRenderMode.Stretch:
+                        AppendStretchedQuadToBatch(spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, srcRect, combinedColor, effectiveBlend);
+                        break;
+
+                    case ParticleRenderMode.HorizontalBillboard:
+                        AppendOrientedQuadToBatch(spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, srcRect, combinedColor, horizontal: true);
+                        break;
+
+                    case ParticleRenderMode.VerticalBillboard:
+                        AppendOrientedQuadToBatch(spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, srcRect, combinedColor, horizontal: false);
+                        break;
+
+                    default:
+                        AppendBillboardQuadToBatch(spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, srcRect, combinedColor, effectiveBlend);
+                        break;
+                }
+                continue;
+            }
+
             switch (spec.RenderMode)
             {
                 case ParticleRenderMode.Billboard:
-                    DrawBillboardParticle(canvas, paint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
+                    DrawBillboardParticle(canvas, _spritePaint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
                     break;
 
                 case ParticleRenderMode.Stretch:
-                    DrawStretchedParticle(canvas, paint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
+                    DrawStretchedParticle(canvas, _spritePaint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, camPos, camRight, camUp, camForward, focal, halfW, halfH, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
                     break;
 
                 case ParticleRenderMode.HorizontalBillboard:
-                    DrawOrientedQuadParticle(canvas, paint, spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, horizontal: true);
+                    DrawOrientedQuadParticle(canvas, _spritePaint, spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, horizontal: true);
                     break;
 
                 case ParticleRenderMode.VerticalBillboard:
-                    DrawOrientedQuadParticle(canvas, paint, spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, horizontal: false);
+                    DrawOrientedQuadParticle(canvas, _spritePaint, spec, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, horizontal: false);
                     break;
 
                 case ParticleRenderMode.Mesh:
                     if (spec.MeshPreview is { TriangleIndices.Length: >= 3 })
                     {
-                        DrawMeshParticle(canvas, paint, spec, spec.MeshPreview, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
+                        DrawMeshParticle(canvas, _sharedPaint, spec, spec.MeshPreview, in part, camPos, camRight, camUp, camForward, focal, halfW, halfH, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
                     }
                     else
                     {
-                        DrawBillboardParticle(canvas, paint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
+                        DrawBillboardParticle(canvas, _spritePaint, spec, in part, item.ScreenX, item.ScreenY, item.ViewZ, focal, height, texEntry, srcRect, combinedColor, skBlend, effectiveBlend);
                     }
                     break;
             }
         }
+
+        FlushBatch();
     }
 
-    private static void DrawBackdrop(SKCanvas canvas, ParticleBackdropMode backdrop, int width, int height)
+    private void DrawBackdrop(SKCanvas canvas, ParticleBackdropMode backdrop, int width, int height)
     {
         switch (backdrop)
         {
             case ParticleBackdropMode.Midnight:
-                canvas.Clear(new SKColor(7, 9, 14, 255));
+                _backdropPaint.Color = new SKColor(7, 9, 14, 255);
+                canvas.DrawRect(0f, 0f, width, height, _backdropPaint);
                 break;
 
             case ParticleBackdropMode.Slate:
-                canvas.Clear(new SKColor(36, 41, 52, 255));
+                _backdropPaint.Color = new SKColor(36, 41, 52, 255);
+                canvas.DrawRect(0f, 0f, width, height, _backdropPaint);
                 break;
 
             case ParticleBackdropMode.Checker:
             {
-                canvas.Clear(new SKColor(28, 32, 40, 255));
-                using var lightPaint = new SKPaint { Color = new SKColor(38, 43, 54, 255), IsAntialias = false };
+                _backdropPaint.Color = new SKColor(28, 32, 40, 255);
+                canvas.DrawRect(0f, 0f, width, height, _backdropPaint);
+                _backdropPaint.Color = new SKColor(38, 43, 54, 255);
                 const int cell = 24;
                 for (int y = 0; y < height; y += cell)
                 {
                     int row = y / cell;
                     for (int x = (row & 1) * cell; x < width; x += cell * 2)
                     {
-                        canvas.DrawRect(x, y, cell, cell, lightPaint);
+                        canvas.DrawRect(x, y, cell, cell, _backdropPaint);
                     }
                 }
                 break;
             }
 
             default: // Dark
-                canvas.Clear(new SKColor(16, 19, 26, 255));
+                _backdropPaint.Color = new SKColor(16, 19, 26, 255);
+                canvas.DrawRect(0f, 0f, width, height, _backdropPaint);
                 break;
         }
     }
@@ -683,7 +771,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         canvas.DrawLine(sx0, sy0, sx1, sy1, paint);
     }
 
-    private static void DrawBillboardParticle(
+    private void DrawBillboardParticle(
         SKCanvas canvas,
         SKPaint paint,
         ParticleEmitterSpec spec,
@@ -708,7 +796,19 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
         float pivotX = -spec.Pivot.X * drawW;
         float pivotY = spec.Pivot.Y * drawH;
-        var dstRect = new SKRect(
+
+        if (MathF.Abs(part.RotationZRad) <= 1e-4f)
+        {
+            var dstRect = new SKRect(
+                sx - drawW * 0.5f + pivotX,
+                sy - drawH * 0.5f + pivotY,
+                sx + drawW * 0.5f + pivotX,
+                sy + drawH * 0.5f + pivotY);
+            DrawTintedSprite(canvas, paint, texEntry.Image, srcRect, dstRect, combinedColor, skBlend, effectiveBlend);
+            return;
+        }
+
+        var localRect = new SKRect(
             -drawW * 0.5f + pivotX,
             -drawH * 0.5f + pivotY,
             drawW * 0.5f + pivotX,
@@ -716,16 +816,12 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
         canvas.Save();
         canvas.Translate(sx, sy);
-        if (MathF.Abs(part.RotationZRad) > 1e-4f)
-        {
-            canvas.RotateRadians(-part.RotationZRad);
-        }
-
-        DrawTintedSprite(canvas, paint, texEntry.Image, srcRect, dstRect, combinedColor, skBlend, effectiveBlend);
+        canvas.RotateRadians(-part.RotationZRad);
+        DrawTintedSprite(canvas, paint, texEntry.Image, srcRect, localRect, combinedColor, skBlend, effectiveBlend);
         canvas.Restore();
     }
 
-    private static void DrawStretchedParticle(
+    private void DrawStretchedParticle(
         SKCanvas canvas,
         SKPaint paint,
         ParticleEmitterSpec spec,
@@ -1115,7 +1211,291 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         paint.Shader = null;
     }
 
-    private static void DrawTintedSprite(
+    private void AppendRotatedQuad(
+        float cx,
+        float cy,
+        float left,
+        float top,
+        float right,
+        float bottom,
+        float angleRad,
+        SKRect srcRect,
+        SKColor color)
+    {
+        int baseIdx = _batchPositions.Count;
+        if (baseIdx + 4 > ushort.MaxValue)
+        {
+            return;
+        }
+
+        if (MathF.Abs(angleRad) <= 1e-4f)
+        {
+            _batchPositions.Add(new SKPoint(cx + left, cy + top));
+            _batchPositions.Add(new SKPoint(cx + right, cy + top));
+            _batchPositions.Add(new SKPoint(cx + right, cy + bottom));
+            _batchPositions.Add(new SKPoint(cx + left, cy + bottom));
+        }
+        else
+        {
+            float c = MathF.Cos(angleRad);
+            float s = MathF.Sin(angleRad);
+            _batchPositions.Add(new SKPoint(cx + (left * c - top * s), cy + (left * s + top * c)));
+            _batchPositions.Add(new SKPoint(cx + (right * c - top * s), cy + (right * s + top * c)));
+            _batchPositions.Add(new SKPoint(cx + (right * c - bottom * s), cy + (right * s + bottom * c)));
+            _batchPositions.Add(new SKPoint(cx + (left * c - bottom * s), cy + (left * s + bottom * c)));
+        }
+
+        _batchTexCoords.Add(new SKPoint(srcRect.Left, srcRect.Top));
+        _batchTexCoords.Add(new SKPoint(srcRect.Right, srcRect.Top));
+        _batchTexCoords.Add(new SKPoint(srcRect.Right, srcRect.Bottom));
+        _batchTexCoords.Add(new SKPoint(srcRect.Left, srcRect.Bottom));
+
+        _batchColors.Add(color);
+        _batchColors.Add(color);
+        _batchColors.Add(color);
+        _batchColors.Add(color);
+
+        _batchIndices.Add((ushort)(baseIdx + 0));
+        _batchIndices.Add((ushort)(baseIdx + 1));
+        _batchIndices.Add((ushort)(baseIdx + 2));
+        _batchIndices.Add((ushort)(baseIdx + 0));
+        _batchIndices.Add((ushort)(baseIdx + 2));
+        _batchIndices.Add((ushort)(baseIdx + 3));
+    }
+
+    private void AppendBillboardQuadToBatch(
+        ParticleEmitterSpec spec,
+        in SimulatedParticle part,
+        float sx,
+        float sy,
+        float viewZ,
+        float focal,
+        int viewportHeight,
+        SKRect srcRect,
+        Vector4 combinedColor,
+        ParticleBlendMode effectiveBlend)
+    {
+        float pxPerUnit = focal / viewZ;
+        float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
+        float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.90f, spec.MaxParticleSize * viewportHeight));
+
+        float drawW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
+        float drawH = Math.Clamp(MathF.Abs(part.Size.Y) * pxPerUnit, minPx, maxPx);
+
+        float pivotX = -spec.Pivot.X * drawW;
+        float pivotY = spec.Pivot.Y * drawH;
+        float left = -drawW * 0.5f + pivotX;
+        float top = -drawH * 0.5f + pivotY;
+        float right = drawW * 0.5f + pivotX;
+        float bottom = drawH * 0.5f + pivotY;
+
+        var baseColor = ToSkColor(new Vector4(
+            Math.Clamp(combinedColor.X, 0f, 1f),
+            Math.Clamp(combinedColor.Y, 0f, 1f),
+            Math.Clamp(combinedColor.Z, 0f, 1f),
+            Math.Clamp(combinedColor.W, 0f, 1f)));
+        AppendRotatedQuad(sx, sy, left, top, right, bottom, -part.RotationZRad, srcRect, baseColor);
+
+        if (effectiveBlend == ParticleBlendMode.Additive && TryComputeHdrOverbrightColor(combinedColor, out var overColor))
+        {
+            AppendRotatedQuad(sx, sy, left, top, right, bottom, -part.RotationZRad, srcRect, overColor);
+        }
+    }
+
+    private void AppendStretchedQuadToBatch(
+        ParticleEmitterSpec spec,
+        in SimulatedParticle part,
+        float sx,
+        float sy,
+        float viewZ,
+        Vector3 camPos,
+        Vector3 camRight,
+        Vector3 camUp,
+        Vector3 camForward,
+        float focal,
+        float halfW,
+        float halfH,
+        int viewportHeight,
+        SKRect srcRect,
+        Vector4 combinedColor,
+        ParticleBlendMode effectiveBlend)
+    {
+        float pxPerUnit = focal / viewZ;
+        float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
+        float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.85f, spec.MaxParticleSize * viewportHeight));
+        float baseW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
+        float baseH = Math.Clamp(MathF.Abs(part.Size.Y) * pxPerUnit, minPx, maxPx);
+
+        float angleRad = 0f;
+        float screenSpeedPx = 0f;
+        var stretchVel = part.EffectiveVelocity.LengthSquared() > 1e-10f
+            ? part.EffectiveVelocity
+            : part.Velocity;
+
+        if (stretchVel.LengthSquared() > 1e-10f)
+        {
+            float speed = stretchVel.Length();
+            var dir = stretchVel / speed;
+            float probeDist = MathF.Max(0.25f, viewZ * 0.05f);
+            var tipWorld = part.Position + dir * probeDist;
+            var tipRel = tipWorld - camPos;
+            float tipZ = MathF.Max(NearClip, Vector3.Dot(tipRel, camForward));
+            float tipSx = halfW + (Vector3.Dot(tipRel, camRight) / tipZ) * focal;
+            float tipSy = halfH - (Vector3.Dot(tipRel, camUp) / tipZ) * focal;
+            float dx = tipSx - sx;
+            float dy = tipSy - sy;
+            float dist = MathF.Sqrt(dx * dx + dy * dy);
+            if (dist > 0.01f)
+            {
+                angleRad = MathF.Atan2(dy, dx) - MathF.PI * 0.5f;
+                if (spec.LengthScale < 0f)
+                {
+                    angleRad += MathF.PI;
+                }
+                screenSpeedPx = (dist / probeDist) * speed;
+            }
+        }
+
+        float stretchLen = baseH * MathF.Abs(spec.LengthScale) + screenSpeedPx * MathF.Abs(spec.VelocityScale) * 0.12f;
+        stretchLen = Math.Clamp(stretchLen, baseH * 0.45f, viewportHeight * 0.90f);
+
+        float pivotX = -spec.Pivot.X * baseW;
+        float pivotY = spec.Pivot.Y * stretchLen;
+        float left = -baseW * 0.5f + pivotX;
+        float top = -stretchLen * 0.5f + pivotY;
+        float right = baseW * 0.5f + pivotX;
+        float bottom = stretchLen * 0.5f + pivotY;
+
+        var baseColor = ToSkColor(new Vector4(
+            Math.Clamp(combinedColor.X, 0f, 1f),
+            Math.Clamp(combinedColor.Y, 0f, 1f),
+            Math.Clamp(combinedColor.Z, 0f, 1f),
+            Math.Clamp(combinedColor.W, 0f, 1f)));
+        AppendRotatedQuad(sx, sy, left, top, right, bottom, angleRad, srcRect, baseColor);
+
+        if (effectiveBlend == ParticleBlendMode.Additive && TryComputeHdrOverbrightColor(combinedColor, out var overColor))
+        {
+            AppendRotatedQuad(sx, sy, left, top, right, bottom, angleRad, srcRect, overColor);
+        }
+    }
+
+    private void AppendOrientedQuadToBatch(
+        ParticleEmitterSpec spec,
+        in SimulatedParticle part,
+        Vector3 camPos,
+        Vector3 camRight,
+        Vector3 camUp,
+        Vector3 camForward,
+        float focal,
+        float halfW,
+        float halfH,
+        SKRect srcRect,
+        Vector4 combinedColor,
+        bool horizontal)
+    {
+        int baseIdx = _batchPositions.Count;
+        if (baseIdx + 4 > ushort.MaxValue)
+        {
+            return;
+        }
+
+        Vector3 basisRight;
+        Vector3 basisUp;
+        if (horizontal)
+        {
+            float c = MathF.Cos(part.RotationZRad);
+            float s = MathF.Sin(part.RotationZRad);
+            basisRight = new Vector3(c, 0f, -s);
+            basisUp = new Vector3(s, 0f, c);
+        }
+        else
+        {
+            var flatForward = new Vector3(camForward.X, 0f, camForward.Z);
+            if (flatForward.LengthSquared() < 1e-6f) flatForward = Vector3.UnitZ;
+            flatForward = Vector3.Normalize(flatForward);
+            basisRight = Vector3.Normalize(Vector3.Cross(Vector3.UnitY, flatForward));
+            basisUp = Vector3.UnitY;
+        }
+
+        float hw = MathF.Abs(part.Size.X) * 0.5f;
+        float hh = MathF.Abs(part.Size.Y) * 0.5f;
+        var center = part.Position
+            - basisRight * (spec.Pivot.X * part.Size.X)
+            - basisUp * (spec.Pivot.Y * part.Size.Y);
+
+        Span<Vector3> corners = stackalloc Vector3[4];
+        corners[0] = center - basisRight * hw + basisUp * hh;
+        corners[1] = center + basisRight * hw + basisUp * hh;
+        corners[2] = center + basisRight * hw - basisUp * hh;
+        corners[3] = center - basisRight * hw - basisUp * hh;
+
+        Span<SKPoint> screenPts = stackalloc SKPoint[4];
+        for (int k = 0; k < 4; k++)
+        {
+            var rel = corners[k] - camPos;
+            float vz = Vector3.Dot(rel, camForward);
+            if (vz <= NearClip)
+            {
+                return;
+            }
+            screenPts[k] = new SKPoint(
+                halfW + (Vector3.Dot(rel, camRight) / vz) * focal,
+                halfH - (Vector3.Dot(rel, camUp) / vz) * focal);
+        }
+
+        var tint = ToSkColor(combinedColor);
+        for (int k = 0; k < 4; k++)
+        {
+            _batchPositions.Add(screenPts[k]);
+            _batchColors.Add(tint);
+        }
+        _batchTexCoords.Add(new SKPoint(srcRect.Left, srcRect.Top));
+        _batchTexCoords.Add(new SKPoint(srcRect.Right, srcRect.Top));
+        _batchTexCoords.Add(new SKPoint(srcRect.Right, srcRect.Bottom));
+        _batchTexCoords.Add(new SKPoint(srcRect.Left, srcRect.Bottom));
+
+        _batchIndices.Add((ushort)(baseIdx + 0));
+        _batchIndices.Add((ushort)(baseIdx + 1));
+        _batchIndices.Add((ushort)(baseIdx + 2));
+        _batchIndices.Add((ushort)(baseIdx + 0));
+        _batchIndices.Add((ushort)(baseIdx + 2));
+        _batchIndices.Add((ushort)(baseIdx + 3));
+    }
+
+    private static bool TryComputeHdrOverbrightColor(Vector4 combinedColor, out SKColor overColor)
+    {
+        float overR = MathF.Max(0f, combinedColor.X - 1f);
+        float overG = MathF.Max(0f, combinedColor.Y - 1f);
+        float overB = MathF.Max(0f, combinedColor.Z - 1f);
+        float overPeak = MathF.Max(overR, MathF.Max(overG, overB));
+        if (overPeak <= 0.05f)
+        {
+            overColor = SKColors.Transparent;
+            return false;
+        }
+
+        float hotDesat = Math.Clamp(overPeak * 0.22f, 0f, 0.28f);
+        float or = Math.Clamp(overR * 0.65f + hotDesat, 0f, 1f);
+        float og = Math.Clamp(overG * 0.65f + hotDesat * 0.90f, 0f, 1f);
+        float ob = Math.Clamp(overB * 0.65f + hotDesat * 0.65f, 0f, 1f);
+        float oa = Math.Clamp(Math.Clamp(combinedColor.W, 0f, 1f) * 0.45f, 0f, 1f);
+        overColor = ToSkColor(new Vector4(or, og, ob, oa));
+        return true;
+    }
+
+    private SKColorFilter GetOrCreateModulateFilter(SKColor tintColor)
+    {
+        if (_cachedModulateFilter != null && _cachedModulateColor == tintColor)
+        {
+            return _cachedModulateFilter;
+        }
+        _cachedModulateFilter?.Dispose();
+        _cachedModulateColor = tintColor;
+        _cachedModulateFilter = SKColorFilter.CreateBlendMode(tintColor, SKBlendMode.Modulate);
+        return _cachedModulateFilter;
+    }
+
+    private void DrawTintedSprite(
         SKCanvas canvas,
         SKPaint paint,
         SKImage image,
@@ -1125,53 +1505,34 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         SKBlendMode skBlend,
         ParticleBlendMode effectiveBlend)
     {
-        float r = Math.Clamp(combinedColor.X, 0f, 1f);
-        float g = Math.Clamp(combinedColor.Y, 0f, 1f);
-        float b = Math.Clamp(combinedColor.Z, 0f, 1f);
-        float a = Math.Clamp(combinedColor.W, 0f, 1f);
+        var tint = ToSkColor(new Vector4(
+            Math.Clamp(combinedColor.X, 0f, 1f),
+            Math.Clamp(combinedColor.Y, 0f, 1f),
+            Math.Clamp(combinedColor.Z, 0f, 1f),
+            Math.Clamp(combinedColor.W, 0f, 1f)));
 
-        // Use ColorMatrix instead of CreateBlendMode(Modulate) so Skia scales RGB and Alpha independently
-        // without premultiplying tint.RGB by tint.Alpha a second time (which previously caused double-alpha darkening).
-        float[] matrix =
-        {
-            r, 0f, 0f, 0f, 0f,
-            0f, g, 0f, 0f, 0f,
-            0f, 0f, b, 0f, 0f,
-            0f, 0f, 0f, a, 0f
-        };
-        using var cf = SKColorFilter.CreateColorMatrix(matrix);
         paint.Shader = null;
-        paint.Color = SKColors.White;
         paint.BlendMode = skBlend;
-        paint.ColorFilter = cf;
+        if (tint.Red == 255 && tint.Green == 255 && tint.Blue == 255)
+        {
+            // Fast alpha-only blitter path (no ColorFilter required when tint RGB is white)
+            paint.ColorFilter = null;
+            paint.Color = new SKColor(255, 255, 255, tint.Alpha);
+        }
+        else
+        {
+            // BlendMode.Modulate on Premul texture with paint.Color=White scales RGB and Alpha cleanly
+            // without allocating float[20] ColorMatrix filters per particle.
+            paint.Color = SKColors.White;
+            paint.ColorFilter = GetOrCreateModulateFilter(tint);
+        }
         canvas.DrawImage(image, srcRect, dstRect, LinearSampling, paint);
 
-        // Preserve HDR emissive overbright punch on additive particles with subtle filmlike
-        // incandescent highlight desaturation (warm white core rather than flat single-channel clipping).
-        if (effectiveBlend == ParticleBlendMode.Additive)
+        if (effectiveBlend == ParticleBlendMode.Additive && TryComputeHdrOverbrightColor(combinedColor, out var overColor))
         {
-            float overR = MathF.Max(0f, combinedColor.X - 1f);
-            float overG = MathF.Max(0f, combinedColor.Y - 1f);
-            float overB = MathF.Max(0f, combinedColor.Z - 1f);
-            float overPeak = MathF.Max(overR, MathF.Max(overG, overB));
-            if (overPeak > 0.05f)
-            {
-                float hotDesat = Math.Clamp(overPeak * 0.22f, 0f, 0.28f);
-                float or = Math.Clamp(overR * 0.65f + hotDesat, 0f, 1f);
-                float og = Math.Clamp(overG * 0.65f + hotDesat * 0.90f, 0f, 1f);
-                float ob = Math.Clamp(overB * 0.65f + hotDesat * 0.65f, 0f, 1f);
-                float oa = Math.Clamp(a * 0.45f, 0f, 1f);
-                float[] overMatrix =
-                {
-                    or, 0f, 0f, 0f, 0f,
-                    0f, og, 0f, 0f, 0f,
-                    0f, 0f, ob, 0f, 0f,
-                    0f, 0f, 0f, oa, 0f
-                };
-                using var cfOver = SKColorFilter.CreateColorMatrix(overMatrix);
-                paint.ColorFilter = cfOver;
-                canvas.DrawImage(image, srcRect, dstRect, LinearSampling, paint);
-            }
+            paint.Color = SKColors.White;
+            paint.ColorFilter = GetOrCreateModulateFilter(overColor);
+            canvas.DrawImage(image, srcRect, dstRect, LinearSampling, paint);
         }
 
         paint.ColorFilter = null;
@@ -1330,6 +1691,11 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             return;
         }
         _disposed = true;
+        _cachedModulateFilter?.Dispose();
+        _cachedModulateFilter = null;
+        _sharedPaint.Dispose();
+        _spritePaint.Dispose();
+        _backdropPaint.Dispose();
         ClearTextureCache();
         _fallbackGlowEntry.Dispose();
         _fallbackGlowBitmap.Dispose();

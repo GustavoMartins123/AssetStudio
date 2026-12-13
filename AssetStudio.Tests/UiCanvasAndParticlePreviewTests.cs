@@ -1364,6 +1364,104 @@ public sealed class UiCanvasAndParticlePreviewTests
         Assert.True(countLitClose > 50, $"Expected visible near-plane-clipped 3D mesh particle pixels at close camera distance, got {countLitClose}");
     }
 
+    [Fact]
+    public void ParticleRenderer_GpuBatchedAndCpuFastPaths_RenderEquivalentFramesAndCapOversizedTextures()
+    {
+        // 1. Oversized 2048x1024 particle texture must downscale cleanly to <= 1024px preserving aspect ratio
+        using var oversized = new SKBitmap(new SKImageInfo(2048, 1024, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using (var c = new SKCanvas(oversized))
+        {
+            c.Clear(new SKColor(0, 0, 0, 255));
+            using var p = new SKPaint { Color = new SKColor(255, 255, 255, 255) };
+            c.DrawCircle(1024f, 512f, 300f, p);
+        }
+        using var downscaled = ParticleSystemPreviewBuilder.NormalizeParticleTexture(oversized);
+        Assert.Equal(1024, downscaled.Width);
+        Assert.Equal(512, downscaled.Height);
+        Assert.Equal((byte)0, downscaled.GetPixel(0, 0).Alpha);
+        Assert.True(downscaled.GetPixel(512, 256).Alpha >= 200);
+
+        // 2. Compare GPU-batched (isGpuCanvas=true) vs CPU-fast (isGpuCanvas=false) rendering via ViewModel.RenderToSkCanvas
+        var spriteTex = new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var c = new SKCanvas(spriteTex))
+        {
+            c.Clear(SKColors.Transparent);
+            using var p = new SKPaint { Color = new SKColor(180, 240, 210, 200), IsAntialias = true };
+            c.DrawOval(new SKRect(8, 4, 56, 60), p);
+        }
+
+        var spec = new ParticleEmitterSpec
+        {
+            Name = "AdditiveBeams",
+            Duration = 5f,
+            Looping = true,
+            Prewarm = true,
+            StartLifetime = ParticleMinMaxCurve.FromConstant(3f),
+            StartSpeed = ParticleMinMaxCurve.FromConstant(0.5f),
+            Size3D = true,
+            StartSizeX = ParticleMinMaxCurve.FromConstant(0.8f),
+            StartSizeY = ParticleMinMaxCurve.FromConstant(3.2f),
+            StartSizeZ = ParticleMinMaxCurve.FromConstant(0.8f),
+            StartRotationZ = ParticleMinMaxCurve.FromTwoConstants(-0.4f, 0.4f),
+            StartColor = ParticleMinMaxGradient.FromColor(new NumVec4(0.5f, 0.9f, 0.7f, 0.35f)),
+            RateOverTime = ParticleMinMaxCurve.FromConstant(30f),
+            MaxParticles = 120,
+            ShapeEnabled = true,
+            ShapeType = ParticleShapeType.Box,
+            ShapeScale = new NumVec3(2f, 1f, 2f),
+            RenderMode = ParticleRenderMode.Billboard,
+            DetectedBlendMode = ParticleBlendMode.Additive,
+            TextureKey = "beam_tex"
+        };
+
+        using var doc = new ParticleEffectDocument
+        {
+            Title = "BatchedBeamsTest",
+            Emitters = new[] { spec },
+            Textures = new Dictionary<string, SKBitmap> { ["beam_tex"] = spriteTex },
+            SuggestedDuration = 5f,
+            BoundsCenter = NumVec3.Zero,
+            BoundsRadius = 4f
+        };
+
+        using var vm = new ParticleSystemPreviewViewModel();
+        vm.LoadDocument(doc);
+        vm.CurrentTimeSeconds = 1.2;
+
+        var info = new SKImageInfo(320, 240, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using var bmpCpu = new SKBitmap(info);
+        using var bmpGpu = new SKBitmap(info);
+        using (var canvasCpu = new SKCanvas(bmpCpu))
+        {
+            Assert.True(vm.RenderToSkCanvas(canvasCpu, 320, 240, isGpuCanvas: false));
+            Assert.False(vm.LastFrameUsedGpu);
+        }
+        using (var canvasGpu = new SKCanvas(bmpGpu))
+        {
+            Assert.True(vm.RenderToSkCanvas(canvasGpu, 320, 240, isGpuCanvas: true));
+            Assert.True(vm.LastFrameUsedGpu);
+        }
+
+        int litCpu = 0, litGpu = 0;
+        long totalDiff = 0;
+        for (int y = 0; y < 240; y += 2)
+        {
+            for (int x = 0; x < 320; x += 2)
+            {
+                var a = bmpCpu.GetPixel(x, y);
+                var b = bmpGpu.GetPixel(x, y);
+                if (a.Green > 45) litCpu++;
+                if (b.Green > 45) litGpu++;
+                totalDiff += Math.Abs(a.Red - b.Red) + Math.Abs(a.Green - b.Green) + Math.Abs(a.Blue - b.Blue);
+            }
+        }
+
+        double meanAbsDiff = totalDiff / (double)(160 * 120 * 3);
+        Assert.True(litCpu > 100, $"Expected visible CPU particles, got {litCpu}");
+        Assert.True(litGpu > 100, $"Expected visible GPU-batched particles, got {litGpu}");
+        Assert.True(meanAbsDiff < 6.0, $"Expected GPU-batched and CPU-fast frames to match closely, got mean RGB diff {meanAbsDiff:F2}");
+    }
+
     private static byte[] BuildSyntheticParticleSystemBytes(int[] ver, float duration, int maxParticles, int tilesX, int tilesY, int shapeType)
     {
         bool AtLeast(int maj, int min = 0) => ver[0] != maj ? ver[0] > maj : ver[1] >= min;

@@ -1738,6 +1738,33 @@ public static class ParticleSystemPreviewBuilder
         return new ParticleBitmapStats(minA, maxA, avgLuma, opaqueRatio);
     }
 
+    private const int MaxParticlePreviewTextureDim = 1024;
+
+    private static SKBitmap DownscaleIfOversized(SKBitmap source, int maxDim = MaxParticlePreviewTextureDim)
+    {
+        if (source.Width <= maxDim && source.Height <= maxDim)
+        {
+            return source;
+        }
+
+        float scale = MathF.Min(maxDim / (float)source.Width, maxDim / (float)source.Height);
+        int newW = Math.Max(1, (int)MathF.Round(source.Width * scale));
+        int newH = Math.Max(1, (int)MathF.Round(source.Height * scale));
+        var resized = new SKBitmap(new SKImageInfo(newW, newH, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var canvas = new SKCanvas(resized))
+        {
+            canvas.Clear(SKColors.Transparent);
+            using var img = SKImage.FromBitmap(source);
+            canvas.DrawImage(
+                img,
+                new SKRect(0, 0, source.Width, source.Height),
+                new SKRect(0, 0, newW, newH),
+                new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+        }
+        source.Dispose();
+        return resized;
+    }
+
     /// <summary>
     /// Normalizes a decoded particle texture into <see cref="SKColorType.Bgra8888"/> / <see cref="SKAlphaType.Premul"/>,
     /// synthesizing smooth luminance alpha for opaque-alpha black-background RGB/DXT1 particle sheets
@@ -1750,6 +1777,26 @@ public static class ParticleSystemPreviewBuilder
     {
         ArgumentNullException.ThrowIfNull(source);
 
+        SKBitmap? scaledSource = null;
+        if (source.Width > MaxParticlePreviewTextureDim || source.Height > MaxParticlePreviewTextureDim)
+        {
+            float scale = MathF.Min(MaxParticlePreviewTextureDim / (float)source.Width, MaxParticlePreviewTextureDim / (float)source.Height);
+            int newW = Math.Max(1, (int)MathF.Round(source.Width * scale));
+            int newH = Math.Max(1, (int)MathF.Round(source.Height * scale));
+            scaledSource = new SKBitmap(new SKImageInfo(newW, newH, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+            using var scCanvas = new SKCanvas(scaledSource);
+            scCanvas.Clear(SKColors.Transparent);
+            using var scImg = SKImage.FromBitmap(source);
+            scCanvas.DrawImage(
+                scImg,
+                new SKRect(0, 0, source.Width, source.Height),
+                new SKRect(0, 0, newW, newH),
+                new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+            source = scaledSource;
+        }
+
+        try
+        {
         int w = source.Width;
         int h = source.Height;
         var outInfo = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -1895,11 +1942,15 @@ public static class ParticleSystemPreviewBuilder
         }
 
         return result;
+        }
+        finally
+        {
+            scaledSource?.Dispose();
+        }
     }
 
     /// <summary>
     /// Composes a tiling RGB detail texture (<c>_Main</c>) with a silhouette alpha mask texture (<c>_Alpha</c> / <c>_Mask</c>)
-    /// at the alpha mask's resolution so flipbook cells remain crisp while retaining internal noise detail.
     /// </summary>
     public static SKBitmap ComposeParticleTextureWithAlphaMask(
         SKBitmap mainBitmap,
@@ -2054,7 +2105,7 @@ public static class ParticleSystemPreviewBuilder
             }
         }
 
-        return result;
+        return DownscaleIfOversized(result);
     }
 
     public static ParticleBlendMode DetectBlendMode(Material? material, string shaderName, Shader? shader = null)

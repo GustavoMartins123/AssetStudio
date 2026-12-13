@@ -2178,7 +2178,10 @@
                                         CornerRadius="4"
                                         ClipToBounds="True"
                                         ToolTip.Tip="Left-drag: 3D Orbit • Right/Middle-drag: Pan • Mouse wheel: Zoom">
-                                    <Image x:Name="ParticlePreviewImage" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                                    <controls:ParticlePreviewCanvasControl x:Name="ParticlePreviewCanvas"
+                                                                           ViewModel="{Binding ParticleSystemPreview}"
+                                                                           HorizontalAlignment="Stretch"
+                                                                           VerticalAlignment="Stretch" />
                                 </Border>
                                 <Border Grid.Row="2" Grid.Column="1" Classes="inspector-card" Margin="0,0,6,4" Padding="6">
                                     <Grid RowDefinitions="Auto,*" RowSpacing="4">

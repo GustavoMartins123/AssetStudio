@@ -26,8 +26,9 @@ public partial class MainWindow
     private bool _uiCanvasIsPanning;
 
     private DispatcherTimer? _particlePreviewTimer;
+    private TimeSpan _particleLastFrameTimestamp;
+    private bool _particleAnimationLoopActive;
     private DateTime _particleLastTickUtc;
-    private WriteableBitmap? _particleDisplayBitmap;
     private Point _particleLastPointerPoint;
     private bool _particleIsOrbiting;
     private bool _particleIsPanning;
@@ -80,8 +81,7 @@ public partial class MainWindow
         ViewModel.ParticleSystemPreview.FrameInvalidated += RenderParticlePreviewFrame;
         ViewModel.ParticleSystemPreview.CloseRequested += () =>
         {
-            _particlePreviewTimer?.Stop();
-            DisposeParticleDisplayBitmap();
+            StopParticleAnimationLoop();
             _activeParticleRootGameObject = null;
             _activeParticleTargets.Clear();
             ViewModel.ParticleSystemPreview.Clear();
@@ -109,13 +109,13 @@ public partial class MainWindow
 
         _particlePreviewTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(33) // ~30 FPS
+            Interval = TimeSpan.FromMilliseconds(16) // Fallback ~60 FPS timer if TopLevel VSync is unavailable
         };
         _particlePreviewTimer.Tick += (_, _) =>
         {
             if (IsWindowClosingOrClosed || !ViewModel.ParticleSystemPreview.IsActive)
             {
-                _particlePreviewTimer.Stop();
+                StopParticleAnimationLoop();
                 return;
             }
 
@@ -129,9 +129,69 @@ public partial class MainWindow
         };
     }
 
+    private void StartParticleAnimationLoop()
+    {
+        if (IsWindowClosingOrClosed || !ViewModel.ParticleSystemPreview.IsActive)
+        {
+            return;
+        }
+
+        _particleLastTickUtc = DateTime.UtcNow;
+        var topLevel = global::Avalonia.Controls.TopLevel.GetTopLevel(this);
+        if (topLevel != null)
+        {
+            _particlePreviewTimer?.Stop();
+            if (!_particleAnimationLoopActive)
+            {
+                _particleAnimationLoopActive = true;
+                _particleLastFrameTimestamp = TimeSpan.Zero;
+                topLevel.RequestAnimationFrame(OnParticleAnimationFrame);
+            }
+            return;
+        }
+
+        _particlePreviewTimer?.Start();
+    }
+
+    private void StopParticleAnimationLoop()
+    {
+        _particleAnimationLoopActive = false;
+        _particleLastFrameTimestamp = TimeSpan.Zero;
+        _particlePreviewTimer?.Stop();
+    }
+
+    private void OnParticleAnimationFrame(TimeSpan frameTimestamp)
+    {
+        if (!_particleAnimationLoopActive || IsWindowClosingOrClosed || !ViewModel.ParticleSystemPreview.IsActive)
+        {
+            _particleAnimationLoopActive = false;
+            return;
+        }
+
+        if (_particleLastFrameTimestamp != TimeSpan.Zero && ViewModel.ParticleSystemPreview.IsPlaying)
+        {
+            double dt = Math.Clamp((frameTimestamp - _particleLastFrameTimestamp).TotalSeconds, 0.0, 0.1);
+            if (dt > 0.0)
+            {
+                ViewModel.ParticleSystemPreview.StepFrame(dt);
+            }
+        }
+        _particleLastFrameTimestamp = frameTimestamp;
+
+        var topLevel = global::Avalonia.Controls.TopLevel.GetTopLevel(this);
+        if (topLevel != null && _particleAnimationLoopActive)
+        {
+            topLevel.RequestAnimationFrame(OnParticleAnimationFrame);
+        }
+        else
+        {
+            _particleAnimationLoopActive = false;
+        }
+    }
+
     internal void ClearUiAndParticlePreviewState()
     {
-        _particlePreviewTimer?.Stop();
+        StopParticleAnimationLoop();
         _particleWasPlayingBeforeTabSwitch = false;
         _uiCanvasIsPanning = false;
         _particleIsOrbiting = false;
@@ -152,7 +212,7 @@ public partial class MainWindow
         {
             ViewModel.ParticleSystemPreview.Clear();
         }
-        DisposeParticleDisplayBitmap();
+        ParticlePreviewCanvas?.InvalidateVisual();
     }
 
     private void SuspendUiAndParticlePreviewForHiddenTab()
@@ -160,7 +220,7 @@ public partial class MainWindow
         if (ViewModel.ParticleSystemPreview.IsActive)
         {
             _particleWasPlayingBeforeTabSwitch = ViewModel.ParticleSystemPreview.IsPlaying;
-            _particlePreviewTimer?.Stop();
+            StopParticleAnimationLoop();
         }
     }
 
@@ -176,8 +236,7 @@ public partial class MainWindow
             HideStandardPreviewSurfacesForInteractivePanel();
             if (_particleWasPlayingBeforeTabSwitch && ViewModel.ParticleSystemPreview.IsPlaying)
             {
-                _particleLastTickUtc = DateTime.UtcNow;
-                _particlePreviewTimer?.Start();
+                StartParticleAnimationLoop();
             }
             RenderParticlePreviewFrame();
         }
@@ -209,16 +268,6 @@ public partial class MainWindow
         }
         _uiCanvasDisplayBitmap?.Dispose();
         _uiCanvasDisplayBitmap = null;
-    }
-
-    private void DisposeParticleDisplayBitmap()
-    {
-        if (ParticlePreviewImage != null)
-        {
-            ParticlePreviewImage.Source = null;
-        }
-        _particleDisplayBitmap?.Dispose();
-        _particleDisplayBitmap = null;
     }
 
     private static void BlitSkBitmapToWriteableBitmap(
@@ -283,21 +332,13 @@ public partial class MainWindow
 
     private void RenderParticlePreviewFrame()
     {
-        if (IsWindowClosingOrClosed || !ViewModel.ParticleSystemPreview.IsActive || ParticlePreviewImage == null)
+        if (IsWindowClosingOrClosed || !ViewModel.ParticleSystemPreview.IsActive)
         {
             return;
         }
 
-        int width = Math.Clamp((int)Math.Ceiling(ParticlePreviewViewport?.Bounds.Width ?? 900), 256, 1600);
-        int height = Math.Clamp((int)Math.Ceiling(ParticlePreviewViewport?.Bounds.Height ?? 600), 256, 1600);
-
-        using var skBitmap = ViewModel.ParticleSystemPreview.RenderCurrentFrame(width, height);
-        if (skBitmap == null)
-        {
-            return;
-        }
-
-        BlitSkBitmapToWriteableBitmap(skBitmap, ref _particleDisplayBitmap, ParticlePreviewImage);
+        // Direct GPU-accelerated Skia canvas invalidation (compositor-coalesced, zero CPU bitmap copy)
+        ParticlePreviewCanvas?.InvalidateVisual();
     }
 
     // -------------------------------------------------------------------------
@@ -1071,8 +1112,7 @@ public partial class MainWindow
                     _activeParticleTargets.Clear();
                     ViewModel.ParticleSystemPreview.SetTargetOptions(Array.Empty<ParticlePreviewTargetOption>());
                     ViewModel.ParticleSystemPreview.LoadDocument(doc);
-                    _particleLastTickUtc = DateTime.UtcNow;
-                    _particlePreviewTimer?.Start();
+                    StartParticleAnimationLoop();
                     StatusStripUpdate($"ParticleSystem Preview: {doc.Title} ({ViewModel.ParticleSystemPreview.StatusSummary})");
                 });
             }
@@ -1323,8 +1363,7 @@ public partial class MainWindow
                 .ToList();
             ViewModel.ParticleSystemPreview.SetTargetOptions(fxOptions, buildResult.SelectedIndex);
             ViewModel.ParticleSystemPreview.LoadDocument(buildResult.Document);
-            _particleLastTickUtc = DateTime.UtcNow;
-            _particlePreviewTimer?.Start();
+            StartParticleAnimationLoop();
             StatusStripUpdate($"ParticleSystem Preview: {buildResult.Document.Title} ({ViewModel.ParticleSystemPreview.StatusSummary})");
         }
         catch (OperationCanceledException)
@@ -1450,8 +1489,7 @@ public partial class MainWindow
                 _activeParticleRootGameObject = result.RootGo;
                 _activeParticleExportName = !string.IsNullOrWhiteSpace(result.RootGo?.m_Name) ? result.RootGo.m_Name : option.Label;
                 ViewModel.ParticleSystemPreview.LoadDocument(result.Document);
-                _particleLastTickUtc = DateTime.UtcNow;
-                _particlePreviewTimer?.Start();
+                StartParticleAnimationLoop();
                 StatusStripUpdate($"ParticleSystem Preview: {result.Document.Title} ({ViewModel.ParticleSystemPreview.StatusSummary})");
             }
             else
@@ -1668,8 +1706,7 @@ public partial class MainWindow
                     _activeParticleTargets.Clear();
                     ViewModel.ParticleSystemPreview.SetTargetOptions(Array.Empty<ParticlePreviewTargetOption>());
                     ViewModel.ParticleSystemPreview.LoadDocument(particleDoc);
-                    _particleLastTickUtc = DateTime.UtcNow;
-                    _particlePreviewTimer?.Start();
+                    StartParticleAnimationLoop();
                     StatusStripUpdate($"ParticleSystem Preview: {particleDoc.Title} ({ViewModel.ParticleSystemPreview.StatusSummary})");
                 });
                 return true;

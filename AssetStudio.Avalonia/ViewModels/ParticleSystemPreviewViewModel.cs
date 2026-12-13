@@ -74,6 +74,8 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
     private readonly ParticleCameraState _camera = new();
     private readonly ParticleRenderOptions _renderOptions = new();
     private readonly ParticleSystemPreviewRenderer _renderer = new();
+    private readonly object _renderSync = new();
+    private double _uiStatsThrottleAccum;
 
     private ParticleEffectDocument? _document;
     private ParticleSystemSimulator? _simulator;
@@ -229,9 +231,15 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         get => _isLooping;
         set
         {
-            if (SetProperty(ref _isLooping, value) && _simulator != null)
+            if (SetProperty(ref _isLooping, value))
             {
-                _simulator.IsLooping = value;
+                lock (_renderSync)
+                {
+                    if (_simulator != null)
+                    {
+                        _simulator.IsLooping = value;
+                    }
+                }
             }
         }
     }
@@ -287,9 +295,15 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
             }
 
             _currentTimeSeconds = clamped;
+            lock (_renderSync)
+            {
+                if (_simulator != null)
+                {
+                    _simulator.SeekTo((float)clamped);
+                }
+            }
             if (_simulator != null)
             {
-                _simulator.SeekTo((float)clamped);
                 SyncEmitterStats();
             }
 
@@ -321,9 +335,14 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         get => _renderOptions.ShowGrid;
         set
         {
-            if (_renderOptions.ShowGrid != value)
+            bool changed;
+            lock (_renderSync)
             {
-                _renderOptions.ShowGrid = value;
+                changed = _renderOptions.ShowGrid != value;
+                if (changed) _renderOptions.ShowGrid = value;
+            }
+            if (changed)
+            {
                 OnPropertyChanged(nameof(ShowGrid));
                 FrameInvalidated?.Invoke();
             }
@@ -335,9 +354,14 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         get => _renderOptions.ShowEmitterShapes;
         set
         {
-            if (_renderOptions.ShowEmitterShapes != value)
+            bool changed;
+            lock (_renderSync)
             {
-                _renderOptions.ShowEmitterShapes = value;
+                changed = _renderOptions.ShowEmitterShapes != value;
+                if (changed) _renderOptions.ShowEmitterShapes = value;
+            }
+            if (changed)
+            {
                 OnPropertyChanged(nameof(ShowEmitterShapes));
                 FrameInvalidated?.Invoke();
             }
@@ -349,9 +373,14 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         get => _renderOptions.BlendOverride;
         set
         {
-            if (_renderOptions.BlendOverride != value)
+            bool changed;
+            lock (_renderSync)
             {
-                _renderOptions.BlendOverride = value;
+                changed = _renderOptions.BlendOverride != value;
+                if (changed) _renderOptions.BlendOverride = value;
+            }
+            if (changed)
+            {
                 OnPropertyChanged(nameof(BlendOverride));
                 for (int i = 0; i < BlendOverrideOptions.Count; i++)
                 {
@@ -385,9 +414,14 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         get => _renderOptions.Backdrop;
         set
         {
-            if (_renderOptions.Backdrop != value)
+            bool changed;
+            lock (_renderSync)
             {
-                _renderOptions.Backdrop = value;
+                changed = _renderOptions.Backdrop != value;
+                if (changed) _renderOptions.Backdrop = value;
+            }
+            if (changed)
+            {
                 OnPropertyChanged(nameof(Backdrop));
                 for (int i = 0; i < BackdropOptions.Count; i++)
                 {
@@ -453,18 +487,24 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         ArgumentNullException.ThrowIfNull(doc);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var previous = _document;
-        _document = doc;
+        ParticleEffectDocument? previous;
+        ParticleSystemSimulator simulator;
+        lock (_renderSync)
+        {
+            previous = _document;
+            _document = doc;
+            simulator = new ParticleSystemSimulator(doc)
+            {
+                IsLooping = _isLooping
+            };
+            _simulator = simulator;
+            _camera.FrameBounds(doc.BoundsCenter, doc.BoundsRadius);
+        }
         if (previous != null && !ReferenceEquals(previous, doc))
         {
             previous.Dispose();
         }
         OnPropertyChanged(nameof(Document));
-
-        _simulator = new ParticleSystemSimulator(doc)
-        {
-            IsLooping = _isLooping
-        };
 
         var items = new List<ParticleEmitterToggleItem>(doc.Emitters.Count);
         for (int i = 0; i < doc.Emitters.Count; i++)
@@ -475,14 +515,14 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
                 e.Name,
                 e.ModuleSummary,
                 FormatBlendLabel(e.DetectedBlendMode),
-                _simulator.IsEmitterEnabled(i),
+                simulator.IsEmitterEnabled(i),
                 OnEmitterToggled));
         }
         Emitters.ReplaceAll(items);
 
-        _camera.FrameBounds(doc.BoundsCenter, doc.BoundsRadius);
         DurationSeconds = doc.SuggestedDuration;
         _currentTimeSeconds = 0.0;
+        _uiStatsThrottleAccum = 0.0;
         OnPropertyChanged(nameof(CurrentTimeSeconds));
         OnPropertyChanged(nameof(TimeDisplayText));
 
@@ -497,7 +537,7 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
 
     public void StepFrame(double dt)
     {
-        if (!_isActive || !_isPlaying || _simulator == null || !double.IsFinite(dt) || dt <= 0.0)
+        if (!_isActive || !_isPlaying || !double.IsFinite(dt) || dt <= 0.0)
         {
             return;
         }
@@ -508,8 +548,18 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        _simulator.Step((float)scaledDt);
+        int activeCount;
+        lock (_renderSync)
+        {
+            if (_simulator == null)
+            {
+                return;
+            }
+            _simulator.Step((float)scaledDt);
+            activeCount = _simulator.ActiveParticleCount;
+        }
 
+        bool stoppedAtEnd = false;
         double nextTime = _currentTimeSeconds + scaledDt;
         if (_durationSeconds > 0.0 && nextTime >= _durationSeconds)
         {
@@ -520,25 +570,65 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
             else
             {
                 nextTime = _durationSeconds;
+                stoppedAtEnd = true;
                 IsPlaying = false;
             }
         }
 
         _currentTimeSeconds = nextTime;
-        OnPropertyChanged(nameof(CurrentTimeSeconds));
-        OnPropertyChanged(nameof(TimeDisplayText));
+        ActiveParticleCount = activeCount;
 
-        SyncEmitterStats();
+        // Throttle text/slider layout notifications to ~15 Hz during smooth 60-144 FPS playback
+        // while keeping the 3D particle canvas rendering at full compositor refresh rate.
+        _uiStatsThrottleAccum += dt;
+        if (_uiStatsThrottleAccum >= 0.066 || stoppedAtEnd)
+        {
+            _uiStatsThrottleAccum = 0.0;
+            OnPropertyChanged(nameof(CurrentTimeSeconds));
+            OnPropertyChanged(nameof(TimeDisplayText));
+            SyncEmitterStats();
+        }
+
         FrameInvalidated?.Invoke();
+    }
+
+    public bool LastFrameUsedGpu { get; private set; }
+
+    public bool RenderToSkCanvas(SKCanvas canvas, int width, int height, bool isGpuCanvas)
+    {
+        if (_disposed || canvas == null)
+        {
+            return false;
+        }
+
+        lock (_renderSync)
+        {
+            if (_disposed || _simulator == null)
+            {
+                return false;
+            }
+
+            LastFrameUsedGpu = isGpuCanvas;
+            _renderer.RenderToCanvas(canvas, _simulator, _camera, _renderOptions, width, height, isGpuCanvas);
+            return true;
+        }
     }
 
     public SKBitmap? RenderCurrentFrame(int width, int height)
     {
-        if (_disposed || _simulator == null)
+        if (_disposed)
         {
             return null;
         }
-        return _renderer.RenderFrame(_simulator, _camera, _renderOptions, width, height);
+
+        lock (_renderSync)
+        {
+            if (_disposed || _simulator == null)
+            {
+                return null;
+            }
+            return _renderer.RenderFrame(_simulator, _camera, _renderOptions, width, height);
+        }
     }
 
     public byte[]? RenderCurrentFrameToPngBytes(int width = 960, int height = 640)
@@ -556,33 +646,45 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
     public void OrbitDelta(double dx, double dy)
     {
         if (!double.IsFinite(dx) || !double.IsFinite(dy)) return;
-        _camera.OrbitDelta((float)dx, (float)dy);
+        lock (_renderSync)
+        {
+            _camera.OrbitDelta((float)dx, (float)dy);
+        }
         FrameInvalidated?.Invoke();
     }
 
     public void PanDelta(double dx, double dy)
     {
         if (!double.IsFinite(dx) || !double.IsFinite(dy)) return;
-        _camera.PanDelta((float)dx, (float)dy);
+        lock (_renderSync)
+        {
+            _camera.PanDelta((float)dx, (float)dy);
+        }
         FrameInvalidated?.Invoke();
     }
 
     public void ZoomDelta(double wheelDelta)
     {
         if (!double.IsFinite(wheelDelta)) return;
-        _camera.ZoomDelta((float)wheelDelta);
+        lock (_renderSync)
+        {
+            _camera.ZoomDelta((float)wheelDelta);
+        }
         FrameInvalidated?.Invoke();
     }
 
     public void ResetCamera()
     {
-        if (_document != null)
+        lock (_renderSync)
         {
-            _camera.FrameBounds(_document.BoundsCenter, _document.BoundsRadius);
-        }
-        else
-        {
-            _camera.FrameBounds(System.Numerics.Vector3.Zero, 3f);
+            if (_document != null)
+            {
+                _camera.FrameBounds(_document.BoundsCenter, _document.BoundsRadius);
+            }
+            else
+            {
+                _camera.FrameBounds(System.Numerics.Vector3.Zero, 3f);
+            }
         }
         FrameInvalidated?.Invoke();
     }
@@ -596,13 +698,25 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
             return;
         }
         IsPlaying = !IsPlaying;
+        if (!IsPlaying)
+        {
+            // Flush latest exact timestamp & stats when paused
+            _uiStatsThrottleAccum = 0.0;
+            OnPropertyChanged(nameof(CurrentTimeSeconds));
+            OnPropertyChanged(nameof(TimeDisplayText));
+            SyncEmitterStats();
+        }
     }
 
     public void Restart()
     {
-        if (_simulator == null) return;
-        _simulator.Reset();
+        lock (_renderSync)
+        {
+            if (_simulator == null) return;
+            _simulator.Reset();
+        }
         _currentTimeSeconds = 0.0;
+        _uiStatsThrottleAccum = 0.0;
         OnPropertyChanged(nameof(CurrentTimeSeconds));
         OnPropertyChanged(nameof(TimeDisplayText));
         SyncEmitterStats();
@@ -615,15 +729,20 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         IsPlaying = false;
         IsActive = false;
 
-        _simulator = null;
-        var prev = _document;
-        _document = null;
+        ParticleEffectDocument? prev;
+        lock (_renderSync)
+        {
+            _simulator = null;
+            prev = _document;
+            _document = null;
+        }
         OnPropertyChanged(nameof(Document));
         prev?.Dispose();
 
         Emitters.Clear();
         DurationSeconds = 0.0;
         _currentTimeSeconds = 0.0;
+        _uiStatsThrottleAccum = 0.0;
         OnPropertyChanged(nameof(CurrentTimeSeconds));
         OnPropertyChanged(nameof(TimeDisplayText));
         ActiveParticleCount = 0;
@@ -634,34 +753,44 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
 
     private void OnEmitterToggled(int index, bool enabled)
     {
-        if (_simulator == null) return;
-        _simulator.SetEmitterEnabled(index, enabled);
+        lock (_renderSync)
+        {
+            if (_simulator == null) return;
+            _simulator.SetEmitterEnabled(index, enabled);
+        }
         SyncEmitterStats();
         FrameInvalidated?.Invoke();
     }
 
     private void SyncEmitterStats()
     {
-        if (_simulator == null || _document == null)
+        ParticleSystemSimulator? sim;
+        ParticleEffectDocument? doc;
+        lock (_renderSync)
         {
-            ActiveParticleCount = 0;
-            StatusSummary = string.Empty;
-            return;
-        }
+            sim = _simulator;
+            doc = _document;
+            if (sim == null || doc == null)
+            {
+                ActiveParticleCount = 0;
+                StatusSummary = string.Empty;
+                return;
+            }
 
-        int enabledCount = 0;
-        for (int i = 0; i < Emitters.Count; i++)
-        {
-            bool isEnabled = _simulator.IsEmitterEnabled(i);
-            if (isEnabled) enabledCount++;
-            Emitters[i].UpdateActiveCount(_simulator.GetActiveParticleCount(i));
-        }
+            int enabledCount = 0;
+            for (int i = 0; i < Emitters.Count; i++)
+            {
+                bool isEnabled = sim.IsEmitterEnabled(i);
+                if (isEnabled) enabledCount++;
+                Emitters[i].UpdateActiveCount(sim.GetActiveParticleCount(i));
+            }
 
-        ActiveParticleCount = _simulator.ActiveParticleCount;
-        int texCount = _document.Textures.Count;
-        StatusSummary = string.Create(
-            CultureInfo.InvariantCulture,
-            $"{enabledCount}/{_document.Emitters.Count} emitter{(_document.Emitters.Count == 1 ? string.Empty : "s")} \u2022 {ActiveParticleCount} particles \u2022 {texCount} tex");
+            ActiveParticleCount = sim.ActiveParticleCount;
+            int texCount = doc.Textures.Count;
+            StatusSummary = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{enabledCount}/{doc.Emitters.Count} emitter{(doc.Emitters.Count == 1 ? string.Empty : "s")} \u2022 {ActiveParticleCount} particles \u2022 {texCount} tex");
+        }
     }
 
     private static string FormatBlendLabel(ParticleBlendMode blend) => blend switch
@@ -678,8 +807,12 @@ public sealed class ParticleSystemPreviewViewModel : ViewModelBase, IDisposable
         {
             return;
         }
-        _disposed = true;
+        lock (_renderSync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _renderer.Dispose();
+        }
         Clear();
-        _renderer.Dispose();
     }
 }
