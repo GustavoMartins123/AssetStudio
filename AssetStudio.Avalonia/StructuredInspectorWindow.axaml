@@ -53,6 +53,19 @@
                                        Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
                                        VerticalAlignment="Center" />
                         </Border>
+                        <Border Classes="badge-chip"
+                                Margin="0,0,6,2"
+                                IsVisible="{Binding HasPayloadSha256}"
+                                ToolTip.Tip="SHA-256 do payload bruto do objeto">
+                            <TextBlock FontFamily="{StaticResource AppMonoFontFamily}"
+                                       FontSize="10"
+                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center">
+                                <Run Text="SHA-256: " FontWeight="SemiBold" />
+                                <Run Text="{Binding PayloadSha256}" />
+                            </TextBlock>
+                        </Border>
                     </WrapPanel>
 
                     <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -84,6 +97,15 @@
                             <Run Text="Container: " FontWeight="SemiBold" />
                             <Run Text="{Binding Container}" />
                         </TextBlock>
+                        <TextBlock FontSize="11.5"
+                                   Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center"
+                                   IsVisible="{Binding HasSourceFilePath}"
+                                   ToolTip.Tip="{Binding SourceFilePath}">
+                            <Run Text="Source: " FontWeight="SemiBold" />
+                            <Run Text="{Binding SourceFileName}" />
+                        </TextBlock>
                     </WrapPanel>
 
                     <TextBlock Text="{Binding TruncationNotice}"
@@ -108,6 +130,11 @@
                             Content="Copy Identity"
                             Command="{Binding CopyIdentityCommand}"
                             ToolTip.Tip="Copy SerializedFile#PathID identity to clipboard" />
+                    <Button Classes="toolbar-btn"
+                            Content="Open Workbench"
+                            Command="{Binding OpenWorkbenchCommand}"
+                            IsVisible="{Binding HasSourceFilePath}"
+                            ToolTip.Tip="Open this asset in the structured edit workbench" />
                     <Button Classes="toolbar-btn"
                             Content="Export JSON..."
                             Command="{Binding ExportJsonCommand}"

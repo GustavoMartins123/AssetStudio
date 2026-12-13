@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -34,9 +35,11 @@ public sealed class StructuredInspectorMetadata
     public int ClassId { get; init; }
     public ClassIDType ClassType { get; init; } = ClassIDType.UnknownType;
     public string SerializedFileName { get; init; } = string.Empty;
+    public string SourceFilePath { get; init; } = string.Empty;
     public long PathId { get; init; }
     public string AssetIdentity { get; init; } = string.Empty;
     public string UniqueId { get; init; } = string.Empty;
+    public string PayloadSha256 { get; init; } = string.Empty;
     public long ByteSize { get; init; }
     public string Container { get; init; } = string.Empty;
     public string UnityVersion { get; init; } = string.Empty;
@@ -160,9 +163,13 @@ public sealed class StructuredInspectorDocument
     public int ClassId { get; init; }
     public ClassIDType ClassType { get; init; } = ClassIDType.UnknownType;
     public string SerializedFileName { get; init; } = string.Empty;
+    public string SourceFilePath { get; init; } = string.Empty;
+    public bool HasSourceFilePath => !string.IsNullOrWhiteSpace(SourceFilePath);
     public long PathId { get; init; }
     public string AssetIdentity { get; init; } = string.Empty;
     public string UniqueId { get; init; } = string.Empty;
+    public string PayloadSha256 { get; init; } = string.Empty;
+    public bool HasPayloadSha256 => !string.IsNullOrWhiteSpace(PayloadSha256);
     public long ByteSize { get; init; }
     public string Container { get; init; } = string.Empty;
     public string UnityVersion { get; init; } = string.Empty;
@@ -211,11 +218,13 @@ public static class StructuredInspectorService
         var sourceFile = target.assetsFile;
         var className = AssetItem.GetCachedTypeString(target.type);
         var sfName = sourceFile?.fileName ?? string.Empty;
+        var sourceFilePath = ResolveSourceFilePath(sourceFile);
         var pathId = target.m_PathID;
         var assetIdentity = BuildAssetIdentity(sfName, pathId);
         var uniqueId = sourceFile != null
             ? AssetHandle.BuildUniqueID(sourceFile, pathId)
             : assetIdentity;
+        var payloadSha256 = ComputePayloadSha256(target);
         var unityVersion = ResolveUnityVersion(target, sourceFile);
         var objectName = ResolveObjectDisplayName(target, displayNameOverride, sourceFile, pptrResolver, projectIndex);
 
@@ -265,9 +274,11 @@ public static class StructuredInspectorService
             ClassId = (int)target.type,
             ClassType = target.type,
             SerializedFileName = sfName,
+            SourceFilePath = sourceFilePath,
             PathId = pathId,
             AssetIdentity = assetIdentity,
             UniqueId = uniqueId,
+            PayloadSha256 = payloadSha256,
             ByteSize = target.byteSize,
             Container = container ?? string.Empty,
             UnityVersion = unityVersion,
@@ -334,9 +345,11 @@ public static class StructuredInspectorService
             ClassId = meta.ClassId != 0 ? meta.ClassId : (int)meta.ClassType,
             ClassType = meta.ClassType,
             SerializedFileName = sfName,
+            SourceFilePath = meta.SourceFilePath,
             PathId = meta.PathId,
             AssetIdentity = assetIdentity,
             UniqueId = uniqueId,
+            PayloadSha256 = meta.PayloadSha256,
             ByteSize = meta.ByteSize,
             Container = meta.Container,
             UnityVersion = meta.UnityVersion,
@@ -516,9 +529,11 @@ public static class StructuredInspectorService
             writer.WriteString("className", doc.ClassName);
             writer.WriteNumber("classId", doc.ClassId);
             writer.WriteString("serializedFileName", doc.SerializedFileName);
+            writer.WriteString("sourceFilePath", doc.SourceFilePath);
             writer.WriteNumber("pathId", doc.PathId);
             writer.WriteString("assetIdentity", doc.AssetIdentity);
             writer.WriteString("uniqueId", doc.UniqueId);
+            writer.WriteString("payloadSha256", doc.PayloadSha256);
             writer.WriteNumber("byteSize", doc.ByteSize);
             writer.WriteString("container", doc.Container);
             writer.WriteString("unityVersion", doc.UnityVersion);
@@ -2497,6 +2512,46 @@ public static class StructuredInspectorService
         }
 
         return string.Empty;
+    }
+
+    private static string ComputePayloadSha256(AssetStudio.Object target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+
+        // Synthetic metadata-only objects used by callers may not have a raw
+        // reader. Keep the provenance field explicitly unavailable in that
+        // case instead of inventing a digest.
+        if (target.assetsFile == null || target.reader == null)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return Convert.ToHexString(SHA256.HashData(target.GetRawData()))
+                .ToLowerInvariant();
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException(
+                $"Could not compute the payload SHA-256 for {target.type} PathID {target.m_PathID}.",
+                ex);
+        }
+    }
+
+    private static string ResolveSourceFilePath(SerializedFile? sourceFile)
+    {
+        if (sourceFile == null)
+        {
+            return string.Empty;
+        }
+
+        if (!string.IsNullOrWhiteSpace(sourceFile.originalPath))
+        {
+            return sourceFile.originalPath.Trim();
+        }
+
+        return sourceFile.fullName?.Trim() ?? string.Empty;
     }
 
     private static string BuildAssetIdentity(string serializedFileName, long pathId)

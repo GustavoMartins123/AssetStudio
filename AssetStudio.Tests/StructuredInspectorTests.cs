@@ -5,6 +5,7 @@ using System.Collections.Specialized;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Tasks;
 using AssetStudio;
@@ -171,6 +172,11 @@ public sealed class StructuredInspectorTests
         Assert.Equal(42, doc.PathId);
         Assert.Equal("unit_bundle.assets#42", doc.AssetIdentity);
         Assert.Equal("2022.3.20f1", doc.UnityVersion);
+        Assert.Equal(Path.GetFullPath("unit_bundle.assets"), doc.SourceFilePath);
+        var expectedPayloadSha256 =
+            Convert.ToHexString(SHA256.HashData(textAsset.GetRawData())).ToLowerInvariant();
+        Assert.Equal(expectedPayloadSha256, doc.PayloadSha256);
+        Assert.True(doc.HasPayloadSha256);
 
         var nameNode = FindNodeByPath(doc.Roots, "m_Name");
         Assert.NotNull(nameNode);
@@ -416,6 +422,8 @@ public sealed class StructuredInspectorTests
         var root = parsed.RootElement;
         Assert.Equal("QuestItem", root.GetProperty("objectName").GetString());
         Assert.Equal("sharedassets1.assets#555", root.GetProperty("assetIdentity").GetString());
+        Assert.Equal(string.Empty, root.GetProperty("sourceFilePath").GetString());
+        Assert.Equal(string.Empty, root.GetProperty("payloadSha256").GetString());
         var fieldsEl = root.GetProperty("fields");
         Assert.True(fieldsEl.GetProperty("m_Enabled").GetBoolean());
         Assert.Equal(12.5, fieldsEl.GetProperty("m_Weight").GetDouble(), precision: 4);

@@ -41,6 +41,7 @@ public sealed partial class StructuredInspectorWindow : Window
         ViewModel.PickSaveFileAsync = null;
         ViewModel.ShowErrorAsync = null;
         ViewModel.NavigateToPPtrAsync = null;
+        ViewModel.OpenWorkbenchAsync = null;
         ViewModel.Dispose();
         base.OnClosed(e);
     }

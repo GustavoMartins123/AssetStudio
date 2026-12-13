@@ -149,7 +149,8 @@ public partial class MainWindow
 
             var viewModel = new StructuredInspectorViewModel(
                 document: document,
-                navigateToPPtrAsync: NavigateFromStructuredInspectorPPtrAsync);
+                navigateToPPtrAsync: NavigateFromStructuredInspectorPPtrAsync,
+                openWorkbenchAsync: () => OpenStructuredEditWorkbenchForInspectorAsync(document));
             var window = new StructuredInspectorWindow(viewModel);
 
             if (IsVisible)
@@ -332,5 +333,35 @@ public partial class MainWindow
         }
 
         return Dispatcher.UIThread.InvokeAsync(() => NavigateToReferencedAssetCoreAsync(referenceItem, recordHistory: true));
+    }
+
+    private async Task OpenStructuredEditWorkbenchForInspectorAsync(StructuredInspectorDocument document)
+    {
+        if (document == null || !document.HasSourceFilePath)
+        {
+            StatusStripUpdate("The selected inspector document has no source file path for editing.");
+            return;
+        }
+
+        var viewModel = new StructuredEditWorkbenchViewModel(
+            initialContainerFilePath: document.SourceFilePath,
+            initialTargetPathId: document.PathId,
+            initialSerializedFileName: document.SerializedFileName);
+
+        if (!viewModel.ProbeContainer())
+        {
+            StatusStripUpdate("Structured edit workbench could not probe the inspector source file.");
+            return;
+        }
+
+        var window = new StructuredEditWorkbenchWindow(viewModel);
+        if (IsVisible)
+        {
+            await window.ShowDialog(this);
+        }
+        else
+        {
+            window.Show();
+        }
     }
 }

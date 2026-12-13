@@ -128,15 +128,20 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         StructuredInspectorDocument? document = null,
         Func<StructuredInspectorNode, Task>? navigateToPPtrAsync = null,
         Func<string, Task<bool>>? copyTextAsync = null,
-        Func<string, string, string, string, Task<string?>>? pickSaveFileAsync = null)
+        Func<string, string, string, string, Task<string?>>? pickSaveFileAsync = null,
+        Func<Task>? openWorkbenchAsync = null)
     {
         NavigateToPPtrAsync = navigateToPPtrAsync;
         CopyTextAsync = copyTextAsync;
         PickSaveFileAsync = pickSaveFileAsync;
+        OpenWorkbenchAsync = openWorkbenchAsync;
 
         CopyIdentityCommand = new AsyncRelayCommand(CopyIdentityAsync, () => !string.IsNullOrEmpty(StructuredInspectorService.FormatCopyIdentity(_document)));
         ExportJsonCommand = new AsyncRelayCommand(ExportJsonAsync, () => _document != null);
         ExportCsvCommand = new AsyncRelayCommand(ExportCsvAsync, () => _document != null);
+        OpenWorkbenchCommand = new AsyncRelayCommand(
+            OpenWorkbenchForDocumentAsync,
+            () => OpenWorkbenchAsync != null && _document.HasSourceFilePath);
         ExpandAllCommand = new RelayCommand(() => SetAllExpanded(true), () => _visibleRoots.Count > 0);
         CollapseAllCommand = new RelayCommand(() => SetAllExpanded(false), () => _visibleRoots.Count > 0);
         ClearFilterCommand = new RelayCommand(ClearFilter, () => !string.IsNullOrEmpty(_searchQuery) || _onlyPPtrs);
@@ -161,10 +166,12 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public Func<string, Task<bool>>? CopyTextAsync { get; set; }
     public Func<string, string, string, string, Task<string?>>? PickSaveFileAsync { get; set; }
     public Func<string, string, Task>? ShowErrorAsync { get; set; }
+    public Func<Task>? OpenWorkbenchAsync { get; set; }
 
     public AsyncRelayCommand CopyIdentityCommand { get; }
     public AsyncRelayCommand ExportJsonCommand { get; }
     public AsyncRelayCommand ExportCsvCommand { get; }
+    public AsyncRelayCommand OpenWorkbenchCommand { get; }
     public RelayCommand ExpandAllCommand { get; }
     public RelayCommand CollapseAllCommand { get; }
     public RelayCommand ClearFilterCommand { get; }
@@ -194,6 +201,11 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
 
     public string AssetIdentity => _document.AssetIdentity;
     public bool HasAssetIdentity => !string.IsNullOrWhiteSpace(_document.AssetIdentity);
+    public string SourceFilePath => _document.SourceFilePath;
+    public bool HasSourceFilePath => _document.HasSourceFilePath;
+    public string SourceFileName => HasSourceFilePath ? Path.GetFileName(SourceFilePath) : string.Empty;
+    public string PayloadSha256 => _document.PayloadSha256;
+    public bool HasPayloadSha256 => _document.HasPayloadSha256;
     public string ByteSizeText => FormatByteSize(_document.ByteSize);
     public string Container => _document.Container;
     public bool HasContainer => !string.IsNullOrWhiteSpace(_document.Container);
@@ -354,6 +366,11 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(ClassName));
         OnPropertyChanged(nameof(AssetIdentity));
         OnPropertyChanged(nameof(HasAssetIdentity));
+        OnPropertyChanged(nameof(SourceFilePath));
+        OnPropertyChanged(nameof(HasSourceFilePath));
+        OnPropertyChanged(nameof(SourceFileName));
+        OnPropertyChanged(nameof(PayloadSha256));
+        OnPropertyChanged(nameof(HasPayloadSha256));
         OnPropertyChanged(nameof(ByteSizeText));
         OnPropertyChanged(nameof(Container));
         OnPropertyChanged(nameof(HasContainer));
@@ -373,6 +390,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         CopyIdentityCommand.NotifyCanExecuteChanged();
         ExportJsonCommand.NotifyCanExecuteChanged();
         ExportCsvCommand.NotifyCanExecuteChanged();
+        OpenWorkbenchCommand.NotifyCanExecuteChanged();
 
         ApplyFilter();
 
@@ -475,6 +493,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         CopyIdentityCommand.Cancel();
         ExportJsonCommand.Cancel();
         ExportCsvCommand.Cancel();
+        OpenWorkbenchCommand.Cancel();
         CopyFieldPathCommand.Cancel();
         CopyFieldValueCommand.Cancel();
         CopyPathAndValueCommand.Cancel();
@@ -586,6 +605,17 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     {
         var text = StructuredInspectorService.FormatCopyIdentity(_document);
         await CopyPayloadAsync(text, "asset identity");
+    }
+
+    private async Task OpenWorkbenchForDocumentAsync()
+    {
+        if (OpenWorkbenchAsync == null || !_document.HasSourceFilePath)
+        {
+            StatusMessage = "The source file for this inspector document is unavailable.";
+            return;
+        }
+
+        await OpenWorkbenchAsync();
     }
 
     private async Task CopyNodePathAsync(StructuredInspectorNodeViewModel? node)
