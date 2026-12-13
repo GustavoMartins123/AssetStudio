@@ -7,6 +7,19 @@ using System.Linq;
 
 namespace AssetStudio
 {
+    /// <summary>
+    /// One 52-byte BVH slot from Tuanjie's native 416-byte <c>VGPackedHierarchyNode</c> (8 slots per node:
+    /// <c>LODBounds</c> 16B, <c>AABBCenter</c> 12B, <c>minLodError_maxParentLodError</c> 4B,
+    /// <c>AABBExtent</c> 12B, <c>childStartIndex</c> 4B, <c>pageIndex_pageCount_pageBlockCount</c> 4B).
+    /// </summary>
+    public readonly record struct TuanjieVgPackedHierarchySlot(
+        Vector4 LodBounds,
+        Vector3 AabbCenter,
+        uint MinLodErrorMaxParentLodErrorPacked,
+        Vector3 AabbExtent,
+        uint ChildStartIndex,
+        uint PageIndexPageCountPageBlockCount);
+
     public sealed class TuanjieVgHierarchyNode
     {
         public Vector3 BoxBoundsCenter { get; init; }
@@ -72,6 +85,8 @@ namespace AssetStudio
     {
         public const uint ClusterPageMagic = 0x50475654u; // "TVGP"
         public const int HierarchyNodeByteSize = 416;
+        public const int PackedHierarchySlotCount = 8;
+        public const int PackedHierarchySlotByteSize = 52;
         public const int PageStreamingInfoByteSize = 24;
 
         public const byte PositionEncodingFloat32 = 0;
@@ -87,6 +102,36 @@ namespace AssetStudio
 
         public const byte IndexEncodingUInt8 = 0;
         public const byte IndexEncodingUInt16 = 1;
+
+        /// <summary>
+        /// Parses all 8 packed 52-byte BVH slots of a real Tuanjie <c>VGPackedHierarchyNode</c> (416 bytes)
+        /// matching the verified Tuanjie 1.x <c>SharedClusterData.hierarchyNodes</c> TypeTree layout.
+        /// </summary>
+        public static TuanjieVgPackedHierarchySlot[] ParsePackedHierarchySlots(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.Length < HierarchyNodeByteSize)
+            {
+                throw new InvalidDataException($"Hierarchy node requires {HierarchyNodeByteSize} bytes, got {bytes.Length}.");
+            }
+
+            var slots = new TuanjieVgPackedHierarchySlot[PackedHierarchySlotCount];
+            for (int i = 0; i < PackedHierarchySlotCount; i++)
+            {
+                int o = i * PackedHierarchySlotByteSize;
+                var lodBounds = new Vector4(
+                    BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice(o + 0, 4)),
+                    BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice(o + 4, 4)),
+                    BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice(o + 8, 4)),
+                    BinaryPrimitives.ReadSingleLittleEndian(bytes.Slice(o + 12, 4)));
+                var aabbCenter = ReadVec3(bytes, o + 16);
+                uint lodErrorPacked = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(o + 28, 4));
+                var aabbExtent = ReadVec3(bytes, o + 32);
+                uint childStartIndex = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(o + 44, 4));
+                uint pagePacked = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(o + 48, 4));
+                slots[i] = new TuanjieVgPackedHierarchySlot(lodBounds, aabbCenter, lodErrorPacked, aabbExtent, childStartIndex, pagePacked);
+            }
+            return slots;
+        }
 
         public static TuanjieVgHierarchyNode ParseHierarchyNode(ReadOnlySpan<byte> bytes)
         {
@@ -223,6 +268,8 @@ namespace AssetStudio
                 uint firstIndex = (uint)allIndices.Count;
                 Vector3 subMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
                 Vector3 subMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+                bool hasFinitePosition = false;
+                int skippedOutOfRangeTriangles = 0;
 
                 foreach (var cluster in matGroup)
                 {
@@ -237,12 +284,16 @@ namespace AssetStudio
                         allVertices.Add(py);
                         allVertices.Add(pz);
 
-                        if (px < subMin.X) subMin.X = px;
-                        if (py < subMin.Y) subMin.Y = py;
-                        if (pz < subMin.Z) subMin.Z = pz;
-                        if (px > subMax.X) subMax.X = px;
-                        if (py > subMax.Y) subMax.Y = py;
-                        if (pz > subMax.Z) subMax.Z = pz;
+                        if (float.IsFinite(px) && float.IsFinite(py) && float.IsFinite(pz))
+                        {
+                            hasFinitePosition = true;
+                            if (px < subMin.X) subMin.X = px;
+                            if (py < subMin.Y) subMin.Y = py;
+                            if (pz < subMin.Z) subMin.Z = pz;
+                            if (px > subMax.X) subMax.X = px;
+                            if (py > subMax.Y) subMax.Y = py;
+                            if (pz > subMax.Z) subMax.Z = pz;
+                        }
 
                         if (anyNormals)
                         {
@@ -275,19 +326,34 @@ namespace AssetStudio
                         }
                     }
 
-                    foreach (uint localIdx in cluster.Indices)
+                    // Validate indices per triangle so one corrupt index never shifts subsequent triangle triplets.
+                    for (int t = 0; t + 2 < cluster.Indices.Length; t += 3)
                     {
-                        if (localIdx < (uint)vCount)
+                        uint i0 = cluster.Indices[t];
+                        uint i1 = cluster.Indices[t + 1];
+                        uint i2 = cluster.Indices[t + 2];
+                        if (i0 < (uint)vCount && i1 < (uint)vCount && i2 < (uint)vCount)
                         {
-                            allIndices.Add(vertexBase + localIdx);
+                            allIndices.Add(vertexBase + i0);
+                            allIndices.Add(vertexBase + i1);
+                            allIndices.Add(vertexBase + i2);
+                        }
+                        else
+                        {
+                            skippedOutOfRangeTriangles++;
                         }
                     }
                 }
 
+                if (skippedOutOfRangeTriangles > 0)
+                {
+                    diagnostics.Add($"Material {matGroup.Key}: skipped {skippedOutOfRangeTriangles} triangle(s) with out-of-range vertex indices.");
+                }
+
                 uint subVertexCount = (uint)(allVertices.Count / 3) - firstVertex;
                 uint subIndexCount = (uint)allIndices.Count - firstIndex;
-                var center = subVertexCount > 0 ? (subMin + subMax) * 0.5f : Vector3.Zero;
-                var extent = subVertexCount > 0 ? (subMax - subMin) * 0.5f : Vector3.Zero;
+                var center = hasFinitePosition ? (subMin + subMax) * 0.5f : Vector3.Zero;
+                var extent = hasFinitePosition ? (subMax - subMin) * 0.5f : Vector3.Zero;
 
                 subMeshes.Add(new SubMesh
                 {
@@ -373,8 +439,8 @@ namespace AssetStudio
                     return false;
                 }
 
-                int vertexCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(page.Slice(cursor + 0, 4)));
-                int triangleCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(page.Slice(cursor + 4, 4)));
+                uint vertexCountU = BinaryPrimitives.ReadUInt32LittleEndian(page.Slice(cursor + 0, 4));
+                uint triangleCountU = BinaryPrimitives.ReadUInt32LittleEndian(page.Slice(cursor + 4, 4));
                 int materialIndex = BinaryPrimitives.ReadUInt16LittleEndian(page.Slice(cursor + 8, 2));
                 int lodLevel = BinaryPrimitives.ReadUInt16LittleEndian(page.Slice(cursor + 10, 2));
                 byte posEncoding = page[cursor + 12];
@@ -385,11 +451,13 @@ namespace AssetStudio
                 Vector3 scale = ReadVec3(page, cursor + 28);
                 cursor += 44;
 
-                if (vertexCount <= 0 || vertexCount > 65_536 || triangleCount <= 0 || triangleCount > 131_072)
+                if (vertexCountU == 0 || vertexCountU > 65_536 || triangleCountU == 0 || triangleCountU > 131_072)
                 {
-                    error = $"Cluster {c} has invalid counts (vertices={vertexCount}, triangles={triangleCount}).";
+                    error = $"Cluster {c} has invalid counts (vertices={vertexCountU}, triangles={triangleCountU}).";
                     return false;
                 }
+                int vertexCount = (int)vertexCountU;
+                int triangleCount = (int)triangleCountU;
 
                 // Positions
                 var positions = new float[checked(vertexCount * 3)];
@@ -418,6 +486,11 @@ namespace AssetStudio
                     }
                     cursor += needed;
                     cursor = Align4(cursor);
+                    if (cursor > page.Length)
+                    {
+                        error = "Truncated quantized16 position alignment padding.";
+                        return false;
+                    }
                 }
                 else
                 {
@@ -513,6 +586,11 @@ namespace AssetStudio
                     }
                     cursor += needed;
                     cursor = Align4(cursor);
+                    if (cursor > page.Length)
+                    {
+                        error = "Truncated quantized16 position alignment padding.";
+                        return false;
+                    }
                 }
                 else
                 {

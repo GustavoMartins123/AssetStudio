@@ -30,6 +30,11 @@ namespace AssetStudio
         public string unityVersion = "2.5.0f5";
         public EngineVariant EngineVariant { get; private set; } = EngineVariant.Unknown;
         public bool IsTuanjie => EngineVariant == EngineVariant.Tuanjie;
+        /// <summary>
+        /// Effective Unity binary layout version components (maps Tuanjie 1.x product strings such as
+        /// "Tuanjie 1.11.2" to their underlying Unity 2022.3 LTS layout version; standard Unity versions unchanged).
+        /// </summary>
+        public int[] EffectiveVersion => IsTuanjie ? TuanjieDetector.MapToUnityBaseVersion(unityVersion, version) : version;
         public BuildTarget m_TargetPlatform = BuildTarget.UnknownPlatform;
         private bool m_EnableTypeTree = true;
         public List<SerializedType> m_Types;
@@ -43,6 +48,16 @@ namespace AssetStudio
         public int ExternalTypeTreeCount;
         /// <summary>Number of stripped/empty types attached from externally loaded TypeTree schemas (.tpk / .json).</summary>
         public int ExternalSchemaAttachedCount { get; private set; }
+        /// <summary>Number of file-local shared TypeTree definitions loaded in format 28 (SharedTypeTrees) files.</summary>
+        public int SharedTypeTreeDefinitionCount { get; private set; }
+        /// <summary>End byte offset of the declared metadata region.</summary>
+        public long MetadataEndPosition { get; private set; }
+        /// <summary>Number of unread bytes remaining inside the declared metadata region after header/table parsing.</summary>
+        public long UnreadMetadataByteCount { get; private set; }
+        /// <summary>True when unread trailing metadata bytes contain non-zero data (indicating unrecognized trailer fields).</summary>
+        public bool HasNonZeroUnreadMetadataTrailer { get; private set; }
+        /// <summary>True when header reserved/unknown bytes are non-zero.</summary>
+        public bool HasUnrecognizedHeaderReservedFlags => header?.HasNonZeroReservedFields ?? false;
 
         // Loose Unity player files resolve named siblings inside their own data directory.
         // A bundle entry has a different physical filename and uses its serialized dependencies.
@@ -95,12 +110,22 @@ namespace AssetStudio
             if (rawVersion is 2 or 3 or (>= 5 and <= 23) or 28)
             {
                 classification = AssetReadClassification.Supported;
-                diagnosticReason = $"Supported Unity serialized file format {rawVersion}.";
+                diagnosticReason = rawVersion switch
+                {
+                    23 => "Supported Unity 6000.5+ ExtractableTypeTree serialized file format 23.",
+                    28 => "Supported Unity 7000.0 alpha SharedTypeTrees serialized file format 28.",
+                    _ => $"Supported Unity serialized file format {rawVersion}."
+                };
                 return true;
             }
 
             classification = AssetReadClassification.VersionIncompatible;
-            diagnosticReason = $"Unrecognized or unsupported Unity serialized file format {rawVersion} (supported formats: 2-3, 5-23, 28).";
+            diagnosticReason = rawVersion switch
+            {
+                > 28 => $"Unsupported future Unity serialized file format {rawVersion} (exceeds SharedTypeTrees format 28; supported formats: 2-3, 5-23, 28).",
+                >= 24 and <= 27 => $"Unrecognized transitional Unity serialized file format {rawVersion} between ExtractableTypeTree (23) and SharedTypeTrees (28) (supported formats: 2-3, 5-23, 28).",
+                _ => $"Unrecognized or unsupported Unity serialized file format {rawVersion} (supported formats: 2-3, 5-23, 28)."
+            };
             return false;
         }
 
@@ -154,21 +179,26 @@ namespace AssetStudio
                 m_FileEndianess = reader.ReadByte();
             }
 
+            if (m_FileEndianess > 1)
+            {
+                throw new InvalidDataException($"Invalid SerializedFile endianness flag 0x{m_FileEndianess:X2} in {fileName} (expected 0=LittleEndian or 1=BigEndian).");
+            }
+
             if (header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport)
             {
                 header.m_MetadataSize = reader.ReadUInt32();
                 header.m_FileSize = reader.ReadInt64();
                 header.m_DataOffset = reader.ReadInt64();
-                reader.ReadInt64(); // unknown
+                header.m_Unknown = reader.ReadInt64();
             }
 
             if (header.m_DataOffset < 0 || (reader.BaseStream.CanSeek && header.m_DataOffset > reader.BaseStream.Length))
             {
                 throw new InvalidDataException($"SerializedFile dataOffset {header.m_DataOffset} is outside the stream bounds ({reader.BaseStream.Length} bytes).");
             }
-            if (header.m_Version == SerializedFileFormatVersion.SharedTypeTrees &&
+            if (header.m_Version is SerializedFileFormatVersion.ExtractableTypeTree or SerializedFileFormatVersion.SharedTypeTrees &&
                 48L + header.m_MetadataSize > header.m_DataOffset)
-                throw new InvalidDataException($"Unity format 28 metadata overlaps the object data in {fileName}.");
+                throw new InvalidDataException($"Unity format {(uint)header.m_Version} metadata overlaps the object data in {fileName}.");
 
             // Old files end with metadata. From format 9 onward its size excludes the header and data alignment.
             long metadataEnd = header.m_Version < SerializedFileFormatVersion.Unknown_9
@@ -385,7 +415,56 @@ namespace AssetStudio
                 userInformation = reader.ReadStringToNull();
             }
 
+            MetadataEndPosition = metadataEnd;
+            UnreadMetadataByteCount = Math.Max(0L, metadataEnd - reader.Position);
+            if (UnreadMetadataByteCount > 0 && reader.BaseStream.CanSeek)
+            {
+                long savedMetaPos = reader.Position;
+                long available = Math.Min(UnreadMetadataByteCount, Math.Max(0L, reader.BaseStream.Length - savedMetaPos));
+                int toInspect = (int)Math.Min(available, 4096L);
+                if (toInspect > 0)
+                {
+                    byte[] trailerBuf = ArrayPool<byte>.Shared.Rent(toInspect);
+                    try
+                    {
+                        var span = trailerBuf.AsSpan(0, toInspect);
+                        reader.ReadExactly(span);
+                        for (int b = 0; b < span.Length; b++)
+                        {
+                            if (span[b] != 0)
+                            {
+                                HasNonZeroUnreadMetadataTrailer = true;
+                                break;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(trailerBuf);
+                        reader.Position = savedMetaPos;
+                    }
+                }
+            }
+
             //reader.AlignStream(16);
+        }
+
+        /// <summary>
+        /// Produces a structured compatibility and capability assessment for this serialized file,
+        /// covering engine variant, format version, partial/experimental feature status, and header anomalies.
+        /// </summary>
+        public EngineCapabilityReport GetCapabilityReport()
+        {
+            bool hasEmbeddedTrees = m_Types != null && m_Types.Any(t => t.HasEmbeddedTypeTree);
+            return TuanjieDetector.AssessVersionAndFormat(
+                versionString: unityVersion,
+                rawFormatVersion: (uint)header.m_Version,
+                headerReserved: header.m_Reserved,
+                headerUnknown: header.m_Unknown,
+                hasEmbeddedTypeTrees: hasEmbeddedTrees,
+                unresolvedExternalTypeTreeCount: ExternalTypeTreeCount,
+                unreadMetadataByteCount: UnreadMetadataByteCount,
+                hasNonZeroUnreadMetadataTrailer: HasNonZeroUnreadMetadataTrailer);
         }
 
         private readonly record struct ParsedUnityVersionInfo(
@@ -908,6 +987,8 @@ namespace AssetStudio
                 return ExternalTypeTreeCount;
             }
 
+            var lookupVersion = EffectiveVersion;
+
             if (ExternalTypeTreeCount > 0 && (store.Count > 0 || store.ExternalSchemaEntryCount > 0))
             {
                 int missing = 0;
@@ -925,7 +1006,7 @@ namespace AssetStudio
                         }
                         if (store.TryGet(type.m_TypeTreeHash, out var tree) ||
                             (store.ExternalSchemaEntryCount > 0 &&
-                             store.TryGetForType(type.classID, version, buildType, type.m_TypeTreeHash, type.m_ScriptID, out tree)))
+                             store.TryGetForType(type.classID, lookupVersion, buildType, type.m_TypeTreeHash, type.m_ScriptID, out tree)))
                         {
                             type.m_Type = tree;
                         }
@@ -947,7 +1028,7 @@ namespace AssetStudio
                     {
                         continue;
                     }
-                    if (store.TryGetForType(type.classID, version, buildType, type.m_OldTypeHash, type.m_ScriptID, out var resolved))
+                    if (store.TryGetForType(type.classID, lookupVersion, buildType, type.m_OldTypeHash, type.m_ScriptID, out var resolved))
                     {
                         type.m_Type = resolved;
                         attached++;

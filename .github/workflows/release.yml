@@ -201,39 +201,12 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          dotnet restore AssetStudio.CLI/AssetStudio.CLI.csproj -p:RuntimeIdentifier=win-x64 --locked-mode
-          $cliDir = "dist-cli/AssetStudio.CLI-win-x64"
-          dotnet publish AssetStudio.CLI/AssetStudio.CLI.csproj -c Release -p:RuntimeIdentifier=win-x64 -p:ReleaseVersion="$($env:RELEASE_VERSION)" --self-contained true --no-restore -o $cliDir
-          if ($LASTEXITCODE -ne 0) { throw "dotnet publish AssetStudio.CLI failed with exit code $LASTEXITCODE." }
-          New-Item -ItemType Directory -Force -Path "$cliDir/x64" | Out-Null
-          Copy-Item -LiteralPath "Texture2DDecoderNative/bin/x64/Release/Texture2DDecoderNative.dll" -Destination "$cliDir/x64/"
-          Get-ChildItem -LiteralPath $cliDir -Filter *.pdb -Recurse | Remove-Item -Force
-
-          $zipPath = "dist/AssetStudio.CLI-win-x64-$($env:RELEASE_VERSION).zip"
-          Compress-Archive -Path "$cliDir/*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
-
-          $unpackDir = Join-Path ([System.IO.Path]::GetTempPath()) ("AssetStudio_CliPkg_" + [Guid]::NewGuid().ToString("N"))
-          try {
-            Expand-Archive -LiteralPath $zipPath -DestinationPath $unpackDir -Force
-            if (-not (Test-Path -LiteralPath (Join-Path $unpackDir "x64/Texture2DDecoderNative.dll"))) {
-              throw "Packaged CLI archive is missing x64/Texture2DDecoderNative.dll."
-            }
-            pwsh -File scripts/smoke-test-cli.ps1 -CliExecutable (Join-Path $unpackDir "AssetStudio.CLI.exe") -ExpectedVersion "$($env:RELEASE_VERSION)"
-          }
-          finally {
-            if (Test-Path -LiteralPath $unpackDir) {
-              Remove-Item -LiteralPath $unpackDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-          $checksumLines = Get-ChildItem -LiteralPath "dist" -Filter "*.zip" | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
-          }
-          $checksumPath = "dist/SHA256SUMS-win-x64.txt"
-          [System.IO.File]::WriteAllLines($checksumPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
-          Get-Content -LiteralPath $checksumPath
-          Get-Item -LiteralPath $zipPath | Select-Object Name, Length
+          pwsh -File scripts/publish-cli-windows.ps1 `
+            -Configuration Release `
+            -Runtime win-x64 `
+            -Version "$($env:RELEASE_VERSION)" `
+            -SkipNative `
+            -FixturePath "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
@@ -395,7 +368,7 @@ jobs:
         run: dotnet restore AssetStudio.Avalonia/AssetStudio.Avalonia.csproj -p:RuntimeIdentifier=linux-x64 --locked-mode
 
       - name: Validate Linux packaging scripts
-        run: bash -n scripts/publish-linux.sh scripts/package-linux.sh scripts/smoke-test-cli.sh
+        run: bash -n scripts/publish-linux.sh scripts/package-linux.sh scripts/publish-cli-linux.sh scripts/smoke-test-cli.sh
 
       # scripts/package-linux.sh invokes scripts/publish-linux.sh internally (downloading
       # SHA-256-verified FFmpeg 8.1.3 LGPL shared libs and publishing self-contained linux-x64),
@@ -453,32 +426,12 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          dotnet restore AssetStudio.CLI/AssetStudio.CLI.csproj -p:RuntimeIdentifier=linux-x64 --locked-mode
-          cli_dir="dist-cli/AssetStudio.CLI-linux-x64"
-          dotnet publish AssetStudio.CLI/AssetStudio.CLI.csproj -c Release -p:RuntimeIdentifier=linux-x64 -p:ReleaseVersion="${RELEASE_VERSION}" --self-contained true --no-restore -o "$cli_dir"
-          mkdir -p "$cli_dir/x64"
-          cp Texture2DDecoderNative/build/libTexture2DDecoderNative.so "$cli_dir/x64/"
-          find "$cli_dir" -name '*.pdb' -delete
-
-          cli_tarball="dist/AssetStudio.CLI-linux-x64-${RELEASE_VERSION}.tar.gz"
-          tar -czf "$cli_tarball" -C dist-cli AssetStudio.CLI-linux-x64
-
-          unpack_dir="$(mktemp -d)"
-          trap 'rm -rf "$unpack_dir"' EXIT
-          tar -xzf "$cli_tarball" -C "$unpack_dir"
-          if [[ ! -f "$unpack_dir/AssetStudio.CLI-linux-x64/x64/libTexture2DDecoderNative.so" ]]; then
-            echo "Packaged CLI archive is missing x64/libTexture2DDecoderNative.so." >&2
-            exit 1
-          fi
-          bash scripts/smoke-test-cli.sh "$unpack_dir/AssetStudio.CLI-linux-x64/AssetStudio.CLI" "${RELEASE_VERSION}"
-
-          (
-            cd dist
-            rm -f SHA256SUMS-linux-x64.txt
-            LC_ALL=C sha256sum -- *.AppImage *.deb AssetStudio-linux-x64-*.tar.gz AssetStudio.CLI-linux-x64-*.tar.gz > SHA256SUMS-linux-x64.txt
-            sha256sum -c SHA256SUMS-linux-x64.txt
-            cat SHA256SUMS-linux-x64.txt
-          )
+          bash scripts/publish-cli-linux.sh \
+            --configuration Release \
+            --runtime linux-x64 \
+            --version "${RELEASE_VERSION}" \
+            --skip-native \
+            --fixture "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
           ls -lh dist/
 
       - name: Upload Linux release artifacts

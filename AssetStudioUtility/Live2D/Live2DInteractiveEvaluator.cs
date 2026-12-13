@@ -1,11 +1,53 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using SkiaSharp;
 
 namespace AssetStudio.Live2D;
+
+public readonly record struct CubismColorRgba(float R, float G, float B, float A)
+{
+    public static readonly CubismColorRgba White = new(1f, 1f, 1f, 1f);
+    public static readonly CubismColorRgba TransparentBlack = new(0f, 0f, 0f, 0f);
+
+    public bool IsDefaultMultiply =>
+        MathF.Abs(R - 1f) < 1e-4f
+        && MathF.Abs(G - 1f) < 1e-4f
+        && MathF.Abs(B - 1f) < 1e-4f
+        && MathF.Abs(A - 1f) < 1e-4f;
+
+    public bool IsDefaultScreen =>
+        MathF.Abs(R) < 1e-4f
+        && MathF.Abs(G) < 1e-4f
+        && MathF.Abs(B) < 1e-4f;
+}
+
+public sealed record CubismDrawableColorOverride(
+    CubismColorRgba MultiplyColor,
+    CubismColorRgba ScreenColor);
+
+public sealed record CubismMoc3Capabilities(
+    byte FormatVersion,
+    string CubismGeneration,
+    bool IsVerifiedVersion,
+    bool SupportsInvertedMasks,
+    bool SupportsMultiplyScreenColor,
+    bool SupportsBlendShapes,
+    bool HasSectionTable,
+    bool HasDecodedGeometry,
+    int ParameterCount,
+    int PartCount,
+    int DrawableCount,
+    int MaxReferencedTextureIndex,
+    int BlendShapeParameterBindingCount,
+    int BlendShapeKeyformBindingCount,
+    int BlendShapeDrawableCount,
+    int MultiplyColorEntryCount,
+    int ScreenColorEntryCount,
+    IReadOnlyList<string> Diagnostics);
 
 public sealed record Live2DExpressionParam(string Id, float Value, string Blend);
 
@@ -22,6 +64,8 @@ public sealed class Live2DMotionCurveData
     public string Target { get; init; } = "Parameter";
     public string Id { get; init; } = string.Empty;
     public double[] Segments { get; init; } = Array.Empty<double>();
+    public double? FadeInTime { get; init; }
+    public double? FadeOutTime { get; init; }
 }
 
 public sealed class Live2DMotionData
@@ -30,23 +74,230 @@ public sealed class Live2DMotionData
     public double Duration { get; init; }
     public double Fps { get; init; } = 30.0;
     public bool Loop { get; init; } = true;
+    public bool AreBeziersRestricted { get; init; } = true;
+    public double? FadeInTime { get; init; }
+    public double? FadeOutTime { get; init; }
     public IReadOnlyList<Live2DMotionCurveData> Curves { get; init; } = Array.Empty<Live2DMotionCurveData>();
+    public IReadOnlyList<CubismMotionUserData> UserData { get; init; } = Array.Empty<CubismMotionUserData>();
 }
 
 public sealed class Live2DEvaluatedPose
 {
     public IReadOnlyDictionary<string, float> ParameterValues { get; init; } = new Dictionary<string, float>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, float> PartOpacities { get; init; } = new Dictionary<string, float>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, float> BlendShapeWeights { get; init; } = new Dictionary<string, float>(StringComparer.Ordinal);
+    public float ModelOpacity { get; init; } = 1f;
 }
 
 /// <summary>
-/// Pure-C# interactive Live2D Cubism evaluator and SkiaSharp 2D mesh renderer (zero native Cubism SDK DLLs,
+/// Pure-C# interactive Live2D Cubism 3/4/5.x evaluator and SkiaSharp 2D mesh renderer (zero native Cubism SDK DLLs,
 /// cross-platform across Windows/Linux/macOS). Evaluates .motion3.json curves (Linear, Cubic Bezier, Stepped,
-/// InverseStepped), .exp3.json expressions (Add/Multiply/Overwrite), interactive pointer gaze, and parameter overrides,
-/// then composites sorted ArtMesh drawables via SkiaSharp textured triangle meshes.
+/// InverseStepped), .exp3.json expressions (Add/Multiply/Overwrite), Cubism 4.2/5.x Multiply/Screen colors and
+/// BlendShape weights, interactive pointer gaze, and parameter overrides, then composites sorted ArtMesh drawables
+/// via SkiaSharp textured triangle meshes.
 /// </summary>
 public static class Live2DInteractiveEvaluator
 {
+    private const int SectionTableOffset = 64;
+
+    public static bool TryInspectMoc3Capabilities(
+        ReadOnlySpan<byte> data,
+        out CubismMoc3Capabilities? capabilities,
+        out string? error)
+    {
+        capabilities = null;
+        if (!CubismMoc3Parser.TryParse(data, out var header, out error) || header == null)
+        {
+            return false;
+        }
+
+        var diagnostics = new List<string>();
+        if (!string.IsNullOrWhiteSpace(header.Warning))
+        {
+            diagnostics.Add(header.Warning!);
+        }
+
+        string generation = header.FormatVersion switch
+        {
+            1 or 2 => "Cubism 3",
+            3 or 4 => "Cubism 4",
+            5 => "Cubism 5",
+            _ => "Unverified"
+        };
+
+        bool supportsInvertedMasks = header.FormatVersion >= 3;
+        bool supportsMultiplyScreenColor = header.FormatVersion >= 4;
+        bool supportsBlendShapes = header.FormatVersion >= 5;
+        bool hasSectionTable = data.Length >= SectionTableOffset + 21 * 4;
+
+        CubismMoc3ModelReader.TryReadModel(data, out var model, out _);
+        if (model != null)
+        {
+            foreach (var d in model.Diagnostics)
+            {
+                if (!diagnostics.Contains(d, StringComparer.Ordinal))
+                {
+                    diagnostics.Add(d);
+                }
+            }
+        }
+
+        int paramCount = model?.Parameters.Count ?? 0;
+        int partCount = model?.Parts.Count ?? 0;
+        int drawableCount = model?.Drawables.Count ?? 0;
+        int maxTexIndex = drawableCount > 0 ? model!.Drawables.Max(static d => d.TextureIndex) : -1;
+
+        int blendShapeKeyformBindingCount = 0;
+        int blendShapeParamBindingCount = 0;
+        int blendShapeDrawableCount = 0;
+        int multiplyColorEntryCount = 0;
+        int screenColorEntryCount = 0;
+
+        if (hasSectionTable && header.IsVerifiedVersion)
+        {
+            bool be = header.IsBigEndian;
+            uint countInfoOff = ReadUInt32(data, SectionTableOffset + 0 * 4, be);
+            if (TryGetSectionLayout(data, be, countInfoOff, out int sectionSlotCount, out int countInfoSlots))
+            {
+                int artMeshKeyformCount = countInfoSlots >= 10
+                    ? ClampCount(ReadUInt32(data, (int)countInfoOff + 9 * 4, be), 262144)
+                    : 0;
+
+                if (supportsMultiplyScreenColor && sectionSlotCount >= 27 && artMeshKeyformCount > 0)
+                {
+                    uint mulSecOff = ReadUInt32(data, SectionTableOffset + 25 * 4, be);
+                    if (HasValidRgbColorSection(data, mulSecOff, artMeshKeyformCount, be))
+                    {
+                        multiplyColorEntryCount = artMeshKeyformCount;
+                    }
+
+                    uint scrSecOff = ReadUInt32(data, SectionTableOffset + 26 * 4, be);
+                    if (HasValidRgbColorSection(data, scrSecOff, artMeshKeyformCount, be))
+                    {
+                        screenColorEntryCount = artMeshKeyformCount;
+                    }
+                }
+
+                if (supportsBlendShapes && countInfoSlots >= 27)
+                {
+                    blendShapeKeyformBindingCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 23 * 4, be), 262144);
+                    blendShapeParamBindingCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 24 * 4, be), 65536);
+                    int bsWarp = ClampCount(ReadUInt32(data, (int)countInfoOff + 25 * 4, be), 65536);
+                    int bsArtMesh = ClampCount(ReadUInt32(data, (int)countInfoOff + 26 * 4, be), 65536);
+                    int bsParts = countInfoSlots >= 31
+                        ? ClampCount(ReadUInt32(data, (int)countInfoOff + 30 * 4, be), 65536)
+                        : 0;
+                    blendShapeDrawableCount = bsWarp + bsArtMesh + bsParts;
+                }
+            }
+        }
+
+        capabilities = new CubismMoc3Capabilities(
+            FormatVersion: header.FormatVersion,
+            CubismGeneration: generation,
+            IsVerifiedVersion: header.IsVerifiedVersion,
+            SupportsInvertedMasks: supportsInvertedMasks,
+            SupportsMultiplyScreenColor: supportsMultiplyScreenColor,
+            SupportsBlendShapes: supportsBlendShapes,
+            HasSectionTable: hasSectionTable,
+            HasDecodedGeometry: model?.HasDecodedGeometry ?? false,
+            ParameterCount: paramCount,
+            PartCount: partCount,
+            DrawableCount: drawableCount,
+            MaxReferencedTextureIndex: maxTexIndex,
+            BlendShapeParameterBindingCount: blendShapeParamBindingCount,
+            BlendShapeKeyformBindingCount: blendShapeKeyformBindingCount,
+            BlendShapeDrawableCount: blendShapeDrawableCount,
+            MultiplyColorEntryCount: multiplyColorEntryCount,
+            ScreenColorEntryCount: screenColorEntryCount,
+            Diagnostics: diagnostics);
+        return true;
+    }
+
+    public static bool TryExtractDrawableColors(
+        ReadOnlySpan<byte> data,
+        CubismMoc3ModelData model,
+        out IReadOnlyDictionary<string, CubismDrawableColorOverride> overrides)
+    {
+        var result = new Dictionary<string, CubismDrawableColorOverride>(StringComparer.Ordinal);
+        overrides = result;
+
+        if (model == null || !model.Header.IsVerifiedVersion || model.Header.FormatVersion < 4 || !model.HasDecodedGeometry)
+        {
+            return false;
+        }
+
+        if (data.Length < SectionTableOffset + 27 * 4)
+        {
+            return false;
+        }
+
+        bool be = model.Header.IsBigEndian;
+        uint countInfoOff = ReadUInt32(data, SectionTableOffset + 0 * 4, be);
+        if (!TryGetSectionLayout(data, be, countInfoOff, out int sectionSlotCount, out int countInfoSlots)
+            || sectionSlotCount < 27
+            || countInfoSlots < 10)
+        {
+            return false;
+        }
+
+        int artMeshCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 4 * 4, be), 8192);
+        int artMeshKeyformCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 9 * 4, be), 262144);
+        if (artMeshCount <= 0 || artMeshKeyformCount <= 0)
+        {
+            return false;
+        }
+
+        uint artMeshesOff = ReadUInt32(data, SectionTableOffset + 8 * 4, be);
+        uint mulSecOff = ReadUInt32(data, SectionTableOffset + 25 * 4, be);
+        uint scrSecOff = ReadUInt32(data, SectionTableOffset + 26 * 4, be);
+
+        bool hasMul = TryReadRgbColorSection(data, mulSecOff, artMeshKeyformCount, be, out var mulR, out var mulG, out var mulB);
+        bool hasScr = TryReadRgbColorSection(data, scrSecOff, artMeshKeyformCount, be, out var scrR, out var scrG, out var scrB);
+        if (!hasMul && !hasScr)
+        {
+            return false;
+        }
+
+        uint kfBeginOff = artMeshesOff > 0 && artMeshesOff <= (uint)data.Length - 4 * 4
+            ? ReadUInt32(data, (int)artMeshesOff + 3 * 4, be)
+            : 0;
+        bool hasKfBegins = IsRangeValid(data, kfBeginOff, (long)artMeshCount * 4);
+
+        int limit = Math.Min(model.Drawables.Count, artMeshCount);
+        for (int i = 0; i < limit; i++)
+        {
+            int kfIdx = hasKfBegins ? ReadInt32(data, (int)kfBeginOff + i * 4, be) : i;
+            if ((uint)kfIdx >= (uint)artMeshKeyformCount)
+            {
+                continue;
+            }
+
+            var mul = hasMul
+                ? new CubismColorRgba(
+                    ClampFinite(mulR[kfIdx], 0f, 4f, 1f),
+                    ClampFinite(mulG[kfIdx], 0f, 4f, 1f),
+                    ClampFinite(mulB[kfIdx], 0f, 4f, 1f),
+                    1f)
+                : CubismColorRgba.White;
+
+            var scr = hasScr
+                ? new CubismColorRgba(
+                    ClampFinite(scrR[kfIdx], 0f, 1f, 0f),
+                    ClampFinite(scrG[kfIdx], 0f, 1f, 0f),
+                    ClampFinite(scrB[kfIdx], 0f, 1f, 0f),
+                    1f)
+                : CubismColorRgba.TransparentBlack;
+
+            if (!mul.IsDefaultMultiply || !scr.IsDefaultScreen)
+            {
+                result[model.Drawables[i].Id] = new CubismDrawableColorOverride(mul, scr);
+            }
+        }
+
+        return result.Count > 0;
+    }
+
     public static bool TryParseExpressionJson(string name, string json, out Live2DExpressionData? expression)
     {
         expression = null;
@@ -96,11 +347,17 @@ public static class Live2DInteractiveEvaluator
             double duration = 0.0;
             double fps = 30.0;
             bool loop = true;
+            bool areBeziersRestricted = true;
+            double? metaFadeIn = null;
+            double? metaFadeOut = null;
             if (root.TryGetProperty("Meta", out var meta) && meta.ValueKind == JsonValueKind.Object)
             {
                 if (meta.TryGetProperty("Duration", out var d) && d.ValueKind == JsonValueKind.Number) duration = d.GetDouble();
                 if (meta.TryGetProperty("Fps", out var f) && f.ValueKind == JsonValueKind.Number) fps = f.GetDouble();
                 if (meta.TryGetProperty("Loop", out var l) && (l.ValueKind == JsonValueKind.True || l.ValueKind == JsonValueKind.False)) loop = l.GetBoolean();
+                if (meta.TryGetProperty("AreBeziersRestricted", out var abr) && (abr.ValueKind == JsonValueKind.True || abr.ValueKind == JsonValueKind.False)) areBeziersRestricted = abr.GetBoolean();
+                if (meta.TryGetProperty("FadeInTime", out var fi) && fi.ValueKind == JsonValueKind.Number) metaFadeIn = fi.GetDouble();
+                if (meta.TryGetProperty("FadeOutTime", out var fo) && fo.ValueKind == JsonValueKind.Number) metaFadeOut = fo.GetDouble();
             }
 
             var curves = new List<Live2DMotionCurveData>();
@@ -112,6 +369,8 @@ public static class Live2DInteractiveEvaluator
                     string id = c.TryGetProperty("Id", out var idEl) && idEl.ValueKind == JsonValueKind.String ? (idEl.GetString() ?? string.Empty) : string.Empty;
                     if (string.IsNullOrWhiteSpace(id)) continue;
                     if (!c.TryGetProperty("Segments", out var sEl) || sEl.ValueKind != JsonValueKind.Array) continue;
+                    double? curveFadeIn = c.TryGetProperty("FadeInTime", out var cfi) && cfi.ValueKind == JsonValueKind.Number ? cfi.GetDouble() : null;
+                    double? curveFadeOut = c.TryGetProperty("FadeOutTime", out var cfo) && cfo.ValueKind == JsonValueKind.Number ? cfo.GetDouble() : null;
                     var segs = new List<double>();
                     foreach (var n in sEl.EnumerateArray())
                     {
@@ -119,7 +378,29 @@ public static class Live2DInteractiveEvaluator
                     }
                     if (segs.Count >= 2)
                     {
-                        curves.Add(new Live2DMotionCurveData { Target = target, Id = id, Segments = segs.ToArray() });
+                        curves.Add(new Live2DMotionCurveData
+                        {
+                            Target = target,
+                            Id = id,
+                            Segments = segs.ToArray(),
+                            FadeInTime = curveFadeIn,
+                            FadeOutTime = curveFadeOut
+                        });
+                    }
+                }
+            }
+
+            var userData = new List<CubismMotionUserData>();
+            if (root.TryGetProperty("UserData", out var udArr) && udArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var u in udArr.EnumerateArray())
+                {
+                    if (u.ValueKind != JsonValueKind.Object) continue;
+                    double t = u.TryGetProperty("Time", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetDouble() : 0.0;
+                    string val = u.TryGetProperty("Value", out var vEl) && vEl.ValueKind == JsonValueKind.String ? (vEl.GetString() ?? string.Empty) : string.Empty;
+                    if (!string.IsNullOrEmpty(val))
+                    {
+                        userData.Add(new CubismMotionUserData(t, val));
                     }
                 }
             }
@@ -130,7 +411,11 @@ public static class Live2DInteractiveEvaluator
                 Duration = Math.Max(0.0, duration),
                 Fps = fps > 0.0 ? fps : 30.0,
                 Loop = loop,
-                Curves = curves
+                AreBeziersRestricted = areBeziersRestricted,
+                FadeInTime = metaFadeIn,
+                FadeOutTime = metaFadeOut,
+                Curves = curves,
+                UserData = userData
             };
             return true;
         }
@@ -238,12 +523,22 @@ public static class Live2DInteractiveEvaluator
             partOpacities[part.Id] = part.DefaultOpacity;
         }
 
+        float modelOpacity = 1f;
+        float? modelEyeBlink = null;
+        float? modelLipSync = null;
+
         // 1. Evaluate active motion curves
         if (motion != null)
         {
-            double sampleTime = motion.Duration > 0.0 && motion.Loop
-                ? timeSeconds % motion.Duration
-                : Math.Clamp(timeSeconds, 0.0, motion.Duration);
+            double sampleTime;
+            if (motion.Duration > 0.0 && motion.Loop)
+            {
+                sampleTime = ((timeSeconds % motion.Duration) + motion.Duration) % motion.Duration;
+            }
+            else
+            {
+                sampleTime = Math.Clamp(timeSeconds, 0.0, motion.Duration);
+            }
 
             foreach (var curve in motion.Curves)
             {
@@ -252,11 +547,41 @@ public static class Live2DInteractiveEvaluator
                 {
                     partOpacities[curve.Id] = Math.Clamp(val, 0f, 1f);
                 }
+                else if (string.Equals(curve.Target, "Model", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(curve.Id, "Opacity", StringComparison.OrdinalIgnoreCase))
+                    {
+                        modelOpacity = Math.Clamp(val, 0f, 1f);
+                    }
+                    else if (string.Equals(curve.Id, "EyeBlink", StringComparison.OrdinalIgnoreCase))
+                    {
+                        modelEyeBlink = val;
+                    }
+                    else if (string.Equals(curve.Id, "LipSync", StringComparison.OrdinalIgnoreCase))
+                    {
+                        modelLipSync = val;
+                    }
+                    else
+                    {
+                        paramVals[curve.Id] = val;
+                    }
+                }
                 else
                 {
                     paramVals[curve.Id] = val;
                 }
             }
+        }
+
+        if (modelEyeBlink.HasValue)
+        {
+            MultiplyIfPresent(paramVals, "ParamEyeLOpen", modelEyeBlink.Value);
+            MultiplyIfPresent(paramVals, "ParamEyeROpen", modelEyeBlink.Value);
+        }
+
+        if (modelLipSync.HasValue)
+        {
+            AddIfPresent(paramVals, "ParamMouthOpenY", modelLipSync.Value);
         }
 
         // 2. Blend active expression (.exp3.json)
@@ -265,10 +590,10 @@ public static class Live2DInteractiveEvaluator
             foreach (var ep in expression.Parameters)
             {
                 float cur = paramVals.GetValueOrDefault(ep.Id, 0f);
-                paramVals[ep.Id] = ep.Blend switch
+                paramVals[ep.Id] = ep.Blend.Trim().ToLowerInvariant() switch
                 {
-                    "Multiply" => cur * ep.Value,
-                    "Overwrite" => ep.Value,
+                    "multiply" => cur * ep.Value,
+                    "overwrite" => ep.Value,
                     _ => cur + ep.Value // Add
                 };
             }
@@ -295,19 +620,35 @@ public static class Live2DInteractiveEvaluator
             }
         }
 
-        // 5. Clamp to declared parameter ranges
+        // 5. Clamp to declared parameter ranges & capture Cubism 5.x blendshape weights
+        var blendShapeWeights = new Dictionary<string, float>(StringComparer.Ordinal);
         foreach (var kv in paramSpecs)
         {
             if (paramVals.TryGetValue(kv.Key, out float v))
             {
-                paramVals[kv.Key] = Math.Clamp(v, kv.Value.MinValue, kv.Value.MaxValue);
+                float clamped = Math.Clamp(v, kv.Value.MinValue, kv.Value.MaxValue);
+                paramVals[kv.Key] = clamped;
+                if (IsBlendShapeParameterId(kv.Key))
+                {
+                    blendShapeWeights[kv.Key] = clamped;
+                }
+            }
+        }
+
+        foreach (var kv in paramVals)
+        {
+            if (!blendShapeWeights.ContainsKey(kv.Key) && IsBlendShapeParameterId(kv.Key))
+            {
+                blendShapeWeights[kv.Key] = Math.Clamp(kv.Value, 0f, 1f);
             }
         }
 
         return new Live2DEvaluatedPose
         {
             ParameterValues = paramVals,
-            PartOpacities = partOpacities
+            PartOpacities = partOpacities,
+            BlendShapeWeights = blendShapeWeights,
+            ModelOpacity = modelOpacity
         };
     }
 
@@ -320,6 +661,18 @@ public static class Live2DInteractiveEvaluator
         float zoom = 1f,
         float panX = 0f,
         float panY = 0f)
+        => RenderFrame(model, textures, pose, width, height, zoom, panX, panY, drawableColorOverrides: null);
+
+    public static SKBitmap RenderFrame(
+        CubismMoc3ModelData model,
+        IReadOnlyList<SKBitmap> textures,
+        Live2DEvaluatedPose pose,
+        int width,
+        int height,
+        float zoom,
+        float panX,
+        float panY,
+        IReadOnlyDictionary<string, CubismDrawableColorOverride>? drawableColorOverrides)
     {
         width = Math.Clamp(width, 64, 4096);
         height = Math.Clamp(height, 64, 4096);
@@ -374,13 +727,13 @@ public static class Live2DInteractiveEvaluator
 
                 foreach (var drawable in ordered)
                 {
-                    float opacity = drawable.DefaultOpacity;
+                    float opacity = drawable.DefaultOpacity * Math.Clamp(pose.ModelOpacity, 0f, 1f);
                     if (drawable.ParentPartIndex >= 0 && drawable.ParentPartIndex < model.Parts.Count)
                     {
                         var partId = model.Parts[drawable.ParentPartIndex].Id;
                         opacity *= pose.PartOpacities.GetValueOrDefault(partId, 1f);
                     }
-                    if (opacity <= 0.002f || drawable.VertexCount < 3 || drawable.Indices.Length < 3)
+                    if (opacity <= 0.002f || drawable.VertexCount < 3 || drawable.Indices.Length < 3 || !AreIndicesInRange(drawable.Indices, drawable.VertexCount))
                     {
                         continue;
                     }
@@ -404,11 +757,21 @@ public static class Live2DInteractiveEvaluator
                             (1f - drawable.Uvs[v * 2 + 1]) * texBmp.Height);
                     }
 
-                    using var vertices = SKVertices.CreateCopy(SKVertexMode.Triangles, screenPts, texPts, null, drawable.Indices);
-                    using var paint = new SKPaint
+                    SKColorFilter? colorFilter = null;
+                    if (drawableColorOverrides != null
+                        && drawableColorOverrides.TryGetValue(drawable.Id, out var colorOverride)
+                        && (!colorOverride.MultiplyColor.IsDefaultMultiply || !colorOverride.ScreenColor.IsDefaultScreen))
+                    {
+                        colorFilter = CreateCubismMultiplyScreenColorFilter(colorOverride.MultiplyColor, colorOverride.ScreenColor);
+                    }
+
+                    using (colorFilter)
+                    using (var vertices = SKVertices.CreateCopy(SKVertexMode.Triangles, screenPts, texPts, null, drawable.Indices))
+                    using (var paint = new SKPaint
                     {
                         IsAntialias = true,
                         Shader = shader,
+                        ColorFilter = colorFilter,
                         Color = new SKColor(255, 255, 255, (byte)Math.Clamp((int)MathF.Round(opacity * 255f), 0, 255)),
                         BlendMode = drawable.BlendMode switch
                         {
@@ -416,8 +779,10 @@ public static class Live2DInteractiveEvaluator
                             CubismBlendMode.Multiply => SKBlendMode.Multiply,
                             _ => SKBlendMode.SrcOver
                         }
-                    };
-                    canvas.DrawVertices(vertices, SKBlendMode.Modulate, paint);
+                    })
+                    {
+                        canvas.DrawVertices(vertices, SKBlendMode.Modulate, paint);
+                    }
                 }
             }
             finally
@@ -444,6 +809,43 @@ public static class Live2DInteractiveEvaluator
         return bitmap;
     }
 
+    private static SKColorFilter CreateCubismMultiplyScreenColorFilter(CubismColorRgba mul, CubismColorRgba scr)
+    {
+        float sr = Math.Clamp(scr.R, 0f, 1f);
+        float sg = Math.Clamp(scr.G, 0f, 1f);
+        float sb = Math.Clamp(scr.B, 0f, 1f);
+        float mr = Math.Clamp(mul.R, 0f, 4f);
+        float mg = Math.Clamp(mul.G, 0f, 4f);
+        float mb = Math.Clamp(mul.B, 0f, 4f);
+        float ma = Math.Clamp(mul.A, 0f, 1f);
+
+        // Cubism 4.2/5.x shader formula: out = src * mul + scr - src * mul * scr = src * (mul * (1 - scr)) + scr
+        float[] matrix =
+        {
+            mr * (1f - sr), 0f,             0f,             0f, sr,
+            0f,             mg * (1f - sg), 0f,             0f, sg,
+            0f,             0f,             mb * (1f - sb), 0f, sb,
+            0f,             0f,             0f,             ma, 0f
+        };
+        return SKColorFilter.CreateColorMatrix(matrix);
+    }
+
+    private static bool AreIndicesInRange(ushort[] indices, int vertexCount)
+    {
+        for (int i = 0; i < indices.Length; i++)
+        {
+            if (indices[i] >= vertexCount)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsBlendShapeParameterId(string id)
+        => id.StartsWith("ParamBlendShape", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("BlendShape", StringComparison.OrdinalIgnoreCase);
+
     private static void DrawSubtleGrid(SKCanvas canvas, int width, int height)
     {
         using var paint = new SKPaint { Color = new SKColor(45, 50, 62, 255), StrokeWidth = 1f, IsAntialias = false };
@@ -460,6 +862,14 @@ public static class Live2DInteractiveEvaluator
         }
     }
 
+    private static void MultiplyIfPresent(Dictionary<string, float> dict, string key, float factor)
+    {
+        if (dict.TryGetValue(key, out float cur))
+        {
+            dict[key] = cur * factor;
+        }
+    }
+
     private static double EvalCubicBezier(double p0, double p1, double p2, double p3, double u)
     {
         double inv = 1.0 - u;
@@ -473,16 +883,133 @@ public static class Live2DInteractiveEvaluator
     {
         if (t1 <= t0) return 1.0;
         double u = Math.Clamp((targetTime - t0) / (t1 - t0), 0.0, 1.0);
-        // 6 Newton-Raphson iterations suffice to < 1e-7 accuracy on monotonic Cubism time curves
-        for (int iter = 0; iter < 6; iter++)
+        // 8 Newton-Raphson iterations suffice to < 1e-7 accuracy on monotonic Cubism time curves
+        for (int iter = 0; iter < 8; iter++)
         {
             double x = EvalCubicBezier(t0, c1t, c2t, t1, u) - targetTime;
-            if (Math.Abs(x) < 1e-7) break;
+            if (Math.Abs(x) < 1e-7) return u;
             double inv = 1.0 - u;
             double dx = 3.0 * inv * inv * (c1t - t0) + 6.0 * inv * u * (c2t - c1t) + 3.0 * u * u * (t1 - c2t);
             if (Math.Abs(dx) < 1e-9) break;
             u = Math.Clamp(u - x / dx, 0.0, 1.0);
         }
-        return u;
+
+        // Bisection fallback for flat-tangent ease curves
+        double lo = 0.0, hi = 1.0;
+        for (int iter = 0; iter < 24; iter++)
+        {
+            double mid = 0.5 * (lo + hi);
+            double x = EvalCubicBezier(t0, c1t, c2t, t1, mid);
+            if (Math.Abs(x - targetTime) < 1e-7) return mid;
+            if (x < targetTime) lo = mid;
+            else hi = mid;
+        }
+        return 0.5 * (lo + hi);
     }
+
+    private static bool TryGetSectionLayout(
+        ReadOnlySpan<byte> data,
+        bool be,
+        uint countInfoOff,
+        out int sectionSlotCount,
+        out int countInfoSlots)
+    {
+        sectionSlotCount = 0;
+        countInfoSlots = 0;
+        if (countInfoOff < SectionTableOffset + 21 * 4 || countInfoOff > (uint)data.Length - 21 * 4)
+        {
+            return false;
+        }
+
+        uint minSectionOff = countInfoOff;
+        for (int s = 0; s < 21; s++)
+        {
+            uint off = ReadUInt32(data, SectionTableOffset + s * 4, be);
+            if (off >= SectionTableOffset + 21 * 4 && off < minSectionOff)
+            {
+                minSectionOff = off;
+            }
+        }
+
+        sectionSlotCount = (int)((minSectionOff - SectionTableOffset) / 4);
+        int inspectSlots = Math.Min(sectionSlotCount, 48);
+
+        uint nextSectionOff = (uint)data.Length;
+        for (int s = 0; s < inspectSlots; s++)
+        {
+            uint off = ReadUInt32(data, SectionTableOffset + s * 4, be);
+            if (off > countInfoOff && off < nextSectionOff)
+            {
+                nextSectionOff = off;
+            }
+        }
+
+        countInfoSlots = (int)((nextSectionOff - countInfoOff) / 4);
+        return countInfoSlots >= 21;
+    }
+
+    private static bool HasValidRgbColorSection(ReadOnlySpan<byte> data, uint sectionOff, int count, bool be)
+    {
+        if (sectionOff == 0 || count <= 0 || sectionOff > (uint)data.Length - 12)
+        {
+            return false;
+        }
+
+        uint rOff = ReadUInt32(data, (int)sectionOff + 0 * 4, be);
+        uint gOff = ReadUInt32(data, (int)sectionOff + 1 * 4, be);
+        uint bOff = ReadUInt32(data, (int)sectionOff + 2 * 4, be);
+        long bytesNeeded = (long)count * 4;
+        return IsRangeValid(data, rOff, bytesNeeded)
+            && IsRangeValid(data, gOff, bytesNeeded)
+            && IsRangeValid(data, bOff, bytesNeeded);
+    }
+
+    private static bool TryReadRgbColorSection(
+        ReadOnlySpan<byte> data,
+        uint sectionOff,
+        int count,
+        bool be,
+        out float[] r,
+        out float[] g,
+        out float[] b)
+    {
+        r = Array.Empty<float>();
+        g = Array.Empty<float>();
+        b = Array.Empty<float>();
+        if (!HasValidRgbColorSection(data, sectionOff, count, be))
+        {
+            return false;
+        }
+
+        uint rOff = ReadUInt32(data, (int)sectionOff + 0 * 4, be);
+        uint gOff = ReadUInt32(data, (int)sectionOff + 1 * 4, be);
+        uint bOff = ReadUInt32(data, (int)sectionOff + 2 * 4, be);
+        r = new float[count];
+        g = new float[count];
+        b = new float[count];
+        for (int i = 0; i < count; i++)
+        {
+            r[i] = ReadFloat(data, (int)rOff + i * 4, be);
+            g[i] = ReadFloat(data, (int)gOff + i * 4, be);
+            b[i] = ReadFloat(data, (int)bOff + i * 4, be);
+        }
+        return true;
+    }
+
+    private static float ClampFinite(float v, float min, float max, float fallback)
+        => float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
+
+    private static bool IsRangeValid(ReadOnlySpan<byte> data, uint offset, long length)
+        => offset > 0 && length >= 0 && (long)offset + length <= data.Length;
+
+    private static int ClampCount(uint raw, int max) => raw <= (uint)max ? (int)raw : 0;
+
+    private static uint ReadUInt32(ReadOnlySpan<byte> data, int offset, bool be)
+        => be ? BinaryPrimitives.ReadUInt32BigEndian(data.Slice(offset, 4)) : BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4));
+
+    private static int ReadInt32(ReadOnlySpan<byte> data, int offset, bool be)
+        => be ? BinaryPrimitives.ReadInt32BigEndian(data.Slice(offset, 4)) : BinaryPrimitives.ReadInt32LittleEndian(data.Slice(offset, 4));
+
+    private static float ReadFloat(ReadOnlySpan<byte> data, int offset, bool be)
+        => be ? BinaryPrimitives.ReadSingleBigEndian(data.Slice(offset, 4)) : BinaryPrimitives.ReadSingleLittleEndian(data.Slice(offset, 4));
 }

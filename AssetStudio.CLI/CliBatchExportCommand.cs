@@ -104,7 +104,7 @@ namespace AssetStudio.CLI
     internal static class CliBatchExportCommand
     {
         public const string Usage =
-            "batch-export <path> --output <dir> [--preset <json>] [--save-preset <json>] [--layout flat|by-type|by-container|by-source-file|template] [--template <pattern>] [--collision suffix|path-id-suffix|skip|overwrite|fail] [--type <types>|all] [--exclude-type <types>] [--name <substr>] [--name-glob <glob>] [--name-regex <regex>] [--container <substr>] [--container-glob <glob>] [--prop <path><op><value>] [--deps forward|reverse|both] [--deps-direct] [--deps-depth <n>] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--audio-mode decode|preserve|wav] [--assemblies <dir>] [--resume|--no-resume] [--overwrite skip-valid|overwrite-all|skip-existing|fail-on-existing] [--manifest <json>] [--dry-run] [--format text|json]";
+            "batch-export <path> --output <dir> [--preset <json>] [--save-preset <json>] [--layout flat|by-type|by-container|by-source-file|template] [--template <pattern>] [--collision suffix|path-id-suffix|skip|overwrite|fail] [--type <types>|all] [--exclude-type <types>] [--name <substr>] [--name-glob <glob>] [--name-regex <regex>] [--container <substr>] [--container-glob <glob>] [--prop <path><op><value>] [--deps forward|reverse|both] [--deps-direct] [--deps-depth <n>] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--audio-mode decode|preserve|wav] [--assemblies <dir>] [--resume|--no-resume] [--overwrite skip-valid|overwrite-all|skip-existing|fail-on-existing] [--manifest <json>] [--report <json>] [--dry-run] [--format text|json] [--json]";
 
         public static void PrintHelp(TextWriter stdout)
         {
@@ -137,8 +137,10 @@ namespace AssetStudio.CLI
             stdout.WriteLine("  --resume / --no-resume        Enable or disable manifest-backed checksum resume (default: enabled)");
             stdout.WriteLine("  --overwrite <policy>          skip-valid | overwrite-all | skip-existing | fail-on-existing");
             stdout.WriteLine("  --manifest <file.json>        Custom manifest file path (default: <output>/batch-export-manifest.json)");
+            stdout.WriteLine("  --report <file.json>          Write standardized ExportReport JSON file");
             stdout.WriteLine("  --dry-run                     Plan deterministic outputs without writing files");
-            stdout.WriteLine("  --format text|json            Output summary format (default: text)");
+            stdout.WriteLine("  --format text|json | --json   Output pure structured JSON to stdout (logs routed to stderr)");
+            stdout.WriteLine("Exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 3=partial failure, 130=cancelled.");
         }
 
         public static int Run(
@@ -153,6 +155,7 @@ namespace AssetStudio.CLI
             string? presetPath = null;
             string? savePresetPath = null;
             string? manifestPath = null;
+            string? reportPath = null;
             bool outputJson = false;
 
             // First pass: check if --preset was provided so CLI flags override preset values cleanly.
@@ -415,9 +418,20 @@ namespace AssetStudio.CLI
                     }
                     preset.Execution.OverwritePolicy = policy;
                 }
+                else if (string.Equals(arg, "--report", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out reportPath) || string.IsNullOrWhiteSpace(reportPath))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                }
                 else if (string.Equals(arg, "--dry-run", StringComparison.Ordinal))
                 {
                     preset.Execution.DryRun = true;
+                }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    outputJson = true;
                 }
                 else if (string.Equals(arg, "--format", StringComparison.Ordinal))
                 {
@@ -480,9 +494,26 @@ namespace AssetStudio.CLI
                 }
             }
 
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
             if (!Directory.Exists(targetPath) && !File.Exists(targetPath))
             {
-                stderr.WriteLine($"Error: path does not exist: {targetPath}");
+                sw.Stop();
+                string msg = $"path does not exist: {targetPath}";
+                var missingReport = CliExportAutomation.BuildFailureReport(
+                    "CliBatchExport",
+                    targetPath,
+                    outputDir,
+                    "InputNotFound",
+                    msg,
+                    sw.ElapsedMilliseconds,
+                    dryRun: preset.Execution.DryRun);
+                WriteOptionalReport(reportPath, missingReport, stderr);
+                stderr.WriteLine($"Error: {msg}");
+                if (outputJson)
+                {
+                    stdout.WriteLine(JsonSerializer.Serialize(BuildErrorJsonPayload(preset, missingReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions));
+                }
                 return CliRunner.ExitRuntimeError;
             }
 
@@ -532,17 +563,29 @@ namespace AssetStudio.CLI
                     CancellationToken = cancellationToken
                 });
 
+                var exportReport = BuildStandardExportReport(result, targetPath, outputDir);
+                WriteOptionalReport(reportPath, exportReport, stderr);
+
                 if (outputJson)
                 {
                     var payload = new
                     {
                         schemaVersion = result.Manifest.SchemaVersion,
+                        operation = exportReport.Operation,
+                        status = exportReport.Status.ToString(),
+                        outcomeStatus = exportReport.Status.ToString(),
                         presetName = result.Manifest.PresetName,
                         optionsFingerprint = result.Manifest.OptionsFingerprint,
-                        outcomeStatus = result.OutcomeStatus.ToString(),
                         elapsedMs = result.ElapsedMs,
                         dryRun = result.Manifest.DryRun,
                         manifestFilePath = result.ManifestFilePath,
+                        exportedCount = exportReport.ExportedCount,
+                        skippedCount = exportReport.SkippedCount,
+                        partialCount = exportReport.PartialCount,
+                        failedCount = exportReport.FailedCount,
+                        cancelledCount = exportReport.CancelledCount,
+                        missingDependencies = exportReport.MissingDependencies,
+                        diagnostics = exportReport.Diagnostics,
                         summary = result.Manifest.Summary,
                         entries = result.Manifest.Entries
                     };
@@ -553,33 +596,203 @@ namespace AssetStudio.CLI
                     var s = result.Manifest.Summary;
                     stdout.WriteLine(
                         result.Manifest.DryRun
-                            ? $"Batch dry-run {result.OutcomeStatus.ToString().ToLowerInvariant()}: {s.PlannedCount} planned, {s.ResumedSkippedCount} resumed-skipped, {s.SkippedCount} skipped, {s.FailedCount} failed."
-                            : $"Batch export {result.OutcomeStatus.ToString().ToLowerInvariant()}: {s.ExportedCount} exported, {s.ResumedSkippedCount} resumed-skipped, {s.SkippedCount} skipped, {s.FailedCount} failed.");
+                            ? $"Batch dry-run {exportReport.Status.ToString().ToLowerInvariant()}: {s.PlannedCount} planned, {s.ResumedSkippedCount} resumed-skipped, {s.SkippedCount} skipped, {s.FailedCount} failed."
+                            : $"Batch export {exportReport.Status.ToString().ToLowerInvariant()}: {s.ExportedCount} exported, {s.ResumedSkippedCount} resumed-skipped, {s.SkippedCount} skipped, {s.FailedCount} failed.");
                     if (!string.IsNullOrEmpty(result.ManifestFilePath))
                     {
                         stdout.WriteLine($"Manifest: {result.ManifestFilePath}");
                     }
                 }
 
-                return result.OutcomeStatus switch
-                {
-                    ExportOutcomeStatus.Completed => CliRunner.ExitSuccess,
-                    ExportOutcomeStatus.Partial => CliRunner.ExitPartialFailure,
-                    ExportOutcomeStatus.Cancelled => CliRunner.ExitCancelled,
-                    _ => CliRunner.ExitRuntimeError
-                };
+                return CliExportAutomation.MapExportOutcomeToExitCode(exportReport.Status);
             }
             catch (OperationCanceledException)
             {
+                sw.Stop();
+                var cancelledReport = CliExportAutomation.BuildCancelledReport(
+                    "CliBatchExport",
+                    targetPath,
+                    outputDir,
+                    "Batch export cancelled.",
+                    sw.ElapsedMilliseconds,
+                    dryRun: preset.Execution.DryRun);
+                WriteOptionalReport(reportPath, cancelledReport, stderr);
                 stderr.WriteLine("Batch export cancelled.");
+                if (outputJson)
+                {
+                    stdout.WriteLine(JsonSerializer.Serialize(BuildErrorJsonPayload(preset, cancelledReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions));
+                }
                 return CliRunner.ExitCancelled;
             }
             catch (Exception ex)
             {
+                sw.Stop();
+                var failReport = CliExportAutomation.BuildFailureReport(
+                    "CliBatchExport",
+                    targetPath,
+                    outputDir,
+                    "BatchExportError",
+                    ex.Message,
+                    sw.ElapsedMilliseconds,
+                    dryRun: preset.Execution.DryRun);
+                WriteOptionalReport(reportPath, failReport, stderr);
                 stderr.WriteLine($"Error running batch-export on '{targetPath}': {ex.Message}");
+                if (outputJson)
+                {
+                    stdout.WriteLine(JsonSerializer.Serialize(BuildErrorJsonPayload(preset, failReport, sw.ElapsedMilliseconds), BatchExportManifest.JsonOptions));
+                }
                 return CliRunner.ExitRuntimeError;
             }
         }
+
+        private static void WriteOptionalReport(string? reportPath, ExportReport report, TextWriter stderr)
+        {
+            if (string.IsNullOrWhiteSpace(reportPath))
+            {
+                return;
+            }
+
+            try
+            {
+                report.WriteJson(reportPath);
+            }
+            catch (Exception ex)
+            {
+                stderr.WriteLine($"Error: failed to write export report '{reportPath}': {ex.Message}");
+            }
+        }
+
+        private static ExportReport BuildStandardExportReport(BatchExportResult result, string targetPath, string outputDir)
+        {
+            var s = result.Manifest.Summary;
+            var diagnostics = new List<ExportDiagnostic>();
+            var missingDependencies = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var entry in result.Manifest.Entries)
+            {
+                if (entry.Status == BatchEntryStatus.Failed)
+                {
+                    diagnostics.Add(new ExportDiagnostic
+                    {
+                        Severity = ExportDiagnosticSeverity.Error,
+                        Outcome = ExportItemOutcome.Failed,
+                        Code = string.IsNullOrWhiteSpace(entry.FailureCode) ? "ExportError" : entry.FailureCode!,
+                        AssetName = entry.AssetName,
+                        AssetType = entry.AssetType,
+                        SourceFile = entry.SerializedFileName,
+                        PathId = entry.PathId,
+                        Message = entry.FailureMessage ?? "Batch export failed."
+                    });
+                }
+                else if (entry.Status == BatchEntryStatus.Skipped && !string.IsNullOrWhiteSpace(entry.FailureCode))
+                {
+                    if (string.Equals(entry.FailureCode, "MissingStreamedResource", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(entry.FailureCode, "MissingAssembly", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.IsNullOrWhiteSpace(entry.FailureMessage))
+                        {
+                            missingDependencies.Add(entry.FailureMessage);
+                        }
+                    }
+
+                    diagnostics.Add(new ExportDiagnostic
+                    {
+                        Severity = ExportDiagnosticSeverity.Warning,
+                        Outcome = ExportItemOutcome.Skipped,
+                        Code = entry.FailureCode!,
+                        AssetName = entry.AssetName,
+                        AssetType = entry.AssetType,
+                        SourceFile = entry.SerializedFileName,
+                        PathId = entry.PathId,
+                        Message = entry.FailureMessage ?? "Skipped."
+                    });
+                }
+
+                if (entry.FormatLosses != null)
+                {
+                    foreach (var loss in entry.FormatLosses)
+                    {
+                        diagnostics.Add(new ExportDiagnostic
+                        {
+                            Severity = loss.Severity,
+                            Outcome = ExportItemOutcome.Exported,
+                            Code = loss.Code,
+                            AssetName = entry.AssetName,
+                            AssetType = entry.AssetType,
+                            SourceFile = entry.SerializedFileName,
+                            PathId = entry.PathId,
+                            Message = loss.Message
+                        });
+                    }
+                }
+            }
+
+            int effectiveExported = s.ExportedCount + s.ResumedSkippedCount + s.PlannedCount;
+            int cancelledCount = result.WasCancelled ? Math.Max(1, s.TotalMatched - result.Manifest.Entries.Count) : 0;
+            var status = ExportReport.ComputeOutcomeStatus(
+                exportedCount: effectiveExported,
+                skippedCount: s.SkippedCount,
+                partialCount: 0,
+                failedCount: s.FailedCount,
+                cancelledCount: cancelledCount,
+                wasCancelled: result.WasCancelled);
+
+            var identity = ExportBuildIdentity.Resolve(typeof(CliRunner).Assembly);
+            return CliExportAutomation.NormalizeReport(new ExportReport
+            {
+                SchemaVersion = CliExportAutomation.CurrentExportReportSchemaVersion,
+                Operation = "CliBatchExport",
+                Status = status,
+                ExporterVersion = string.IsNullOrWhiteSpace(result.Manifest.ExporterVersion) ? identity.DisplayVersion : result.Manifest.ExporterVersion,
+                CommitHash = string.IsNullOrWhiteSpace(result.Manifest.CommitHash) ? identity.CommitHash : result.Manifest.CommitHash,
+                BuildChannel = string.IsNullOrWhiteSpace(result.Manifest.BuildChannel) ? identity.BuildChannel : result.Manifest.BuildChannel,
+                ElapsedMs = result.ElapsedMs,
+                InputPath = CliExportAutomation.SafeFullPath(targetPath),
+                OutputDirectory = CliExportAutomation.SafeFullPath(outputDir),
+                DryRun = result.Manifest.DryRun,
+                Options = new SortedDictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["presetName"] = result.Manifest.PresetName ?? string.Empty,
+                    ["optionsFingerprint"] = result.Manifest.OptionsFingerprint ?? string.Empty,
+                    ["dryRun"] = result.Manifest.DryRun.ToString(CultureInfo.InvariantCulture)
+                },
+                ExportedCount = effectiveExported,
+                SkippedCount = s.SkippedCount,
+                PartialCount = 0,
+                FailedCount = s.FailedCount,
+                CancelledCount = cancelledCount,
+                MissingDependencies = missingDependencies.OrderBy(static d => d, StringComparer.Ordinal).ToList(),
+                Diagnostics = diagnostics
+            });
+        }
+
+        private static object BuildErrorJsonPayload(ExportPreset preset, ExportReport report, long elapsedMs) => new
+        {
+            schemaVersion = report.SchemaVersion,
+            operation = report.Operation,
+            status = report.Status.ToString(),
+            outcomeStatus = report.Status.ToString(),
+            presetName = preset.Name,
+            optionsFingerprint = preset.ComputeOptionsFingerprint(),
+            elapsedMs,
+            dryRun = preset.Execution.DryRun,
+            manifestFilePath = (string?)null,
+            exportedCount = report.ExportedCount,
+            skippedCount = report.SkippedCount,
+            partialCount = report.PartialCount,
+            failedCount = report.FailedCount,
+            cancelledCount = report.CancelledCount,
+            missingDependencies = report.MissingDependencies,
+            diagnostics = report.Diagnostics,
+            summary = new BatchExportManifestSummary
+            {
+                TotalMatched = 0,
+                ExportedCount = report.ExportedCount,
+                SkippedCount = report.SkippedCount,
+                FailedCount = report.FailedCount
+            },
+            entries = Array.Empty<BatchExportManifestEntry>()
+        };
 
         private static bool TryParseLayout(string raw, out ExportDirectoryLayout layout)
         {

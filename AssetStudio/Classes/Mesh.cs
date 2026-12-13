@@ -552,6 +552,15 @@ namespace AssetStudio
         public VertexData? m_VertexData;
         public CompressedMesh? m_CompressedMesh;
         public StreamingInfo? m_StreamData;
+        public int m_MeshUsageFlags;
+        public int m_CookingOptions;
+        public bool m_PreBakeConvexCollisionMesh;
+        public bool m_PreBakeTriangleCollisionMesh;
+        public float m_MeshLodSlope;
+        public float m_MeshLodBias;
+        public int m_MeshLodNumLevels;
+        public bool m_GenerateGeometryBuffer;
+        public bool m_HasVirtualGeometryMesh;
         public TuanjieVirtualGeometryData? TuanjieVirtualGeometry { get; set; }
         public TuanjieVirtualGeometryDecodedMesh? DecodedVirtualGeometry { get; private set; }
         private bool m_DataProcessed;
@@ -628,10 +637,10 @@ namespace AssetStudio
                 SkipBytesChecked(reader, 44); // 3x uint brickMappingSize + 6x float scale/bias + 2x float SDFDecodeScale/Bias
                 int brickIdsCount = reader.ReadInt32();
                 reader.CheckArrayLength(brickIdsCount, 4);
-                reader.Position += (long)brickIdsCount * 4;
+                SkipBytesChecked(reader, (long)brickIdsCount * 4);
                 int brickDataCount = reader.ReadInt32();
                 reader.CheckArrayLength(brickDataCount);
-                reader.Position += brickDataCount;
+                SkipBytesChecked(reader, brickDataCount);
                 reader.AlignStream();
             }
             reader.AlignStream();
@@ -818,10 +827,7 @@ namespace AssetStudio
                     m_DeferredIndexBufferOffset = reader.Position;
                     m_DeferredIndexBufferByteSize = m_IndexBuffer_size;
                     reader.Position += m_IndexBuffer_size;
-                    if (m_Use16BitIndices)
-                    {
-                        reader.AlignStream();
-                    }
+                    reader.AlignStream();
                     m_IndexBuffer = Array.Empty<uint>();
                 }
                 else if (m_Use16BitIndices)
@@ -844,6 +850,7 @@ namespace AssetStudio
                     if ((m_IndexBuffer_size & 3) != 0)
                     {
                         SkipBytesChecked(reader, m_IndexBuffer_size & 3);
+                        reader.AlignStream();
                     }
                 }
             }
@@ -945,16 +952,16 @@ namespace AssetStudio
                 int m_CollisionVertexCount = reader.ReadInt32();
             }
 
-            if (reader.m_Version != SerializedFileFormatVersion.SharedTypeTrees)
-                reader.ReadInt32(); // m_MeshUsageFlags
+            if (reader.m_Version < SerializedFileFormatVersion.SharedTypeTrees)
+                m_MeshUsageFlags = reader.ReadInt32();
 
             if (version[0] > 2022 || (version[0] == 2022 && version[1] >= 1)) //2022.1 and up
             {
-                int m_CookingOptions = reader.ReadInt32();
-                if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                m_CookingOptions = reader.ReadInt32();
+                if (reader.m_Version >= SerializedFileFormatVersion.SharedTypeTrees)
                 {
-                    reader.ReadBoolean(); // m_PreBakeConvexCollisionMesh
-                    reader.ReadBoolean(); // m_PreBakeTriangleCollisionMesh
+                    m_PreBakeConvexCollisionMesh = reader.ReadBoolean();
+                    m_PreBakeTriangleCollisionMesh = reader.ReadBoolean();
                     reader.AlignStream();
                 }
             }
@@ -980,12 +987,19 @@ namespace AssetStudio
                 m_StreamData = new StreamingInfo(reader);
             }
 
+            if (reader.IsTuanjie && reader.RemainingBytes >= 2)
+            {
+                m_GenerateGeometryBuffer = reader.ReadBoolean();
+                m_HasVirtualGeometryMesh = reader.ReadBoolean();
+                reader.AlignStream();
+            }
+
             if (version[0] > 6000 || (version[0] == 6000 && version[1] >= 2)) //6000.2 and up (m_MeshLodInfo)
             {
-                var m_LodSlope = reader.ReadSingle();
-                var m_LodBias = reader.ReadSingle();
+                m_MeshLodSlope = reader.ReadSingle();
+                m_MeshLodBias = reader.ReadSingle();
                 reader.AlignStream();
-                var m_NumLevels = reader.ReadInt32();
+                m_MeshLodNumLevels = reader.ReadInt32();
                 reader.AlignStream();
                 var m_LodSubMeshesSize = reader.ReadInt32();
                 reader.CheckArrayLength(m_LodSubMeshesSize, 4);

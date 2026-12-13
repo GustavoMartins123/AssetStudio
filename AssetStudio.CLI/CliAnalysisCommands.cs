@@ -133,6 +133,10 @@ namespace AssetStudio.CLI
                         return (int)CliExitCode.InvalidArguments;
                     }
                 }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = StructuredFormat.Json;
+                }
                 else if (string.Equals(arg, "--output", StringComparison.Ordinal) || string.Equals(arg, "-o", StringComparison.Ordinal))
                 {
                     if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out outputPath) || string.IsNullOrWhiteSpace(outputPath))
@@ -588,6 +592,10 @@ namespace AssetStudio.CLI
                         return (int)CliExitCode.InvalidArguments;
                     }
                 }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = StructuredFormat.Json;
+                }
                 else if (string.Equals(arg, "--output", StringComparison.Ordinal) || string.Equals(arg, "-o", StringComparison.Ordinal))
                 {
                     if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out outputPath) || string.IsNullOrWhiteSpace(outputPath))
@@ -883,6 +891,10 @@ namespace AssetStudio.CLI
                     {
                         return (int)CliExitCode.InvalidArguments;
                     }
+                }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = StructuredFormat.Json;
                 }
                 else if (string.Equals(arg, "--allow-overwrite", StringComparison.Ordinal) || string.Equals(arg, "--force", StringComparison.Ordinal))
                 {
@@ -1206,6 +1218,10 @@ namespace AssetStudio.CLI
                         return (int)CliExitCode.InvalidArguments;
                     }
                 }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = StructuredFormat.Json;
+                }
                 else if (string.Equals(arg, "--output", StringComparison.Ordinal) || string.Equals(arg, "-o", StringComparison.Ordinal))
                 {
                     if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out outputPath) || string.IsNullOrWhiteSpace(outputPath))
@@ -1464,6 +1480,10 @@ namespace AssetStudio.CLI
                     {
                         return (int)CliExitCode.InvalidArguments;
                     }
+                }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = StructuredFormat.Json;
                 }
                 else if (string.Equals(arg, "--only-changes", StringComparison.Ordinal))
                 {

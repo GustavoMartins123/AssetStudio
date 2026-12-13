@@ -96,6 +96,18 @@ namespace AssetStudio.CLI
                 {
                     CliBatchExportCommand.PrintHelp(stdout);
                 }
+                else if (string.Equals(command, CliSceneExport.CommandName, StringComparison.OrdinalIgnoreCase))
+                {
+                    CliSceneExport.PrintHelp(stdout);
+                }
+                else if (string.Equals(command, "export-object", StringComparison.OrdinalIgnoreCase))
+                {
+                    PrintObjectExportHelp(stdout);
+                }
+                else if (string.Equals(command, "extract-bundle", StringComparison.OrdinalIgnoreCase))
+                {
+                    PrintExtractBundleHelp(stdout);
+                }
                 else if (CliExternalMiddlewareCommands.TryPrintCommandHelp(command, stdout)
                     || CliPluginCommands.TryPrintCommandHelp(command, stdout)
                     || CliTransactionalEditCommands.TryPrintCommandHelp(command, stdout)
@@ -207,6 +219,7 @@ namespace AssetStudio.CLI
                     "inspect" => RunInspect(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "export" => RunExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "batch-export" => CliBatchExportCommand.Run(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
+                    "export-scene" => CliSceneExport.Run(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "export-object" => RunObjectExport(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
                     "extract-bundle" => RunExtractBundle(subArgs, stdout, stderr, cancellationToken),
                     "deps" => CliAnalysisCommands.RunDeps(subArgs, stdout, stderr, useDecompressionCache, cancellationToken),
@@ -237,6 +250,10 @@ namespace AssetStudio.CLI
                     {
                         return ExitInvalidArguments;
                     }
+                }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = OutputFormat.Json;
                 }
                 else if (arg.StartsWith('-'))
                 {
@@ -301,6 +318,7 @@ namespace AssetStudio.CLI
                     case OutputFormat.Json:
                         var payload = new
                         {
+                            schemaVersion = CliStructuredJson.CurrentSchemaVersion,
                             rootPath = scanResult.RootPath,
                             totalFiles = scanResult.TotalFiles,
                             totalBytes = scanResult.TotalBytes,
@@ -469,6 +487,10 @@ namespace AssetStudio.CLI
                         return ExitInvalidArguments;
                     }
                 }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = OutputFormat.Json;
+                }
                 else if (arg.StartsWith('-'))
                 {
                     return InvalidArg(stderr, $"Unknown option '{arg}' for 'list'.");
@@ -533,7 +555,7 @@ namespace AssetStudio.CLI
                         }
                         break;
                     case OutputFormat.Json:
-                        stdout.WriteLine(JsonSerializer.Serialize(new { count = rows.Count, assets = rows }, JsonIndentedOptions));
+                        stdout.WriteLine(JsonSerializer.Serialize(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, count = rows.Count, assets = rows }, JsonIndentedOptions));
                         break;
                     case OutputFormat.Jsonl:
                         foreach (var row in rows)
@@ -614,6 +636,10 @@ namespace AssetStudio.CLI
                         return ExitInvalidArguments;
                     }
                 }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    format = OutputFormat.Json;
+                }
                 else if (arg.StartsWith('-'))
                 {
                     return InvalidArg(stderr, $"Unknown option '{arg}' for 'inspect'.");
@@ -677,6 +703,7 @@ namespace AssetStudio.CLI
                 {
                     var payload = new
                     {
+                        schemaVersion = CliStructuredJson.CurrentSchemaVersion,
                         pathId = handle.PathID,
                         name = item.Name,
                         type = item.TypeString,
@@ -864,6 +891,10 @@ namespace AssetStudio.CLI
                         return ExitInvalidArguments;
                     }
                 }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    outputFormat = OutputFormat.Json;
+                }
                 else if (string.Equals(arg, "--dry-run", StringComparison.Ordinal))
                 {
                     dryRun = true;
@@ -901,15 +932,35 @@ namespace AssetStudio.CLI
                 requestedTypes.UnionWith(CliAssetExporter.AllTypes);
             }
 
+            bool structuredJsonStdout = outputFormat == OutputFormat.Json;
             if (!Directory.Exists(targetPath) && !File.Exists(targetPath))
             {
-                stderr.WriteLine($"Error: path does not exist: {targetPath}");
+                string missingMsg = $"path does not exist: {targetPath}";
+                stderr.WriteLine($"Error: {missingMsg}");
+                if (!string.IsNullOrWhiteSpace(reportPath) || structuredJsonStdout)
+                {
+                    var missingReport = CliExportAutomation.BuildFailureReport(
+                        "CliExport",
+                        targetPath,
+                        outputDir,
+                        "InputNotFound",
+                        missingMsg,
+                        elapsedMs: 0,
+                        dryRun: dryRun);
+                    if (!string.IsNullOrWhiteSpace(reportPath))
+                    {
+                        missingReport.WriteJson(reportPath);
+                    }
+                    if (structuredJsonStdout)
+                    {
+                        stdout.WriteLine(missingReport.ToJson());
+                    }
+                }
                 return ExitRuntimeError;
             }
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             string fullOutputRoot = string.Empty;
-            bool structuredJsonStdout = outputFormat == OutputFormat.Json;
             var diagnostics = new List<ExportDiagnostic>();
             var missingDependencies = new HashSet<string>(StringComparer.Ordinal);
             int exportedCount = 0;
@@ -1044,7 +1095,32 @@ namespace AssetStudio.CLI
             }
             catch (Exception ex)
             {
+                sw.Stop();
                 stderr.WriteLine($"Error exporting '{targetPath}': {ex.Message}");
+                if (!string.IsNullOrWhiteSpace(reportPath) || structuredJsonStdout)
+                {
+                    var failReport = CliExportAutomation.BuildFailureReport(
+                        "CliExport",
+                        targetPath,
+                        string.IsNullOrWhiteSpace(fullOutputRoot) ? outputDir : fullOutputRoot,
+                        "ExportFatalError",
+                        ex.Message,
+                        sw.ElapsedMilliseconds,
+                        dryRun: dryRun,
+                        exportedCount: exportedCount,
+                        skippedCount: skippedCount,
+                        partialCount: partialCount,
+                        existingDiagnostics: diagnostics,
+                        missingDependencies: missingDependencies.OrderBy(s => s, StringComparer.Ordinal).ToList());
+                    if (!string.IsNullOrWhiteSpace(reportPath))
+                    {
+                        try { failReport.WriteJson(reportPath); } catch (Exception reportEx) { stderr.WriteLine($"Error writing report '{reportPath}': {reportEx.Message}"); }
+                    }
+                    if (structuredJsonStdout)
+                    {
+                        stdout.WriteLine(failReport.ToJson());
+                    }
+                }
                 return ExitRuntimeError;
             }
 
@@ -1397,12 +1473,13 @@ namespace AssetStudio.CLI
             CliTransactionalEditCommands.WriteUsageSummary(writer);
             CliDiagnosticReportCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
+            writer.WriteLine($"  AssetStudio.CLI {CliSceneExport.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {ObjectExportUsage}");
-            writer.WriteLine("  AssetStudio.CLI extract-bundle <input file> --output <directory>");
-            writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv]");
-            writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <text>] [--file <name or source path>] [--path-id <id>] [--exportable] [--format text|json|jsonl|csv]");
-            writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name or source path>] [--format text|json]");
-            writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--filter <substring>] [--file <serialized file name> --path-id <id>] [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--audio-mode wav|preserve] [--assemblies <Managed folder>] [--format text|json] [--report <json file>] [--dry-run]");
+            writer.WriteLine($"  AssetStudio.CLI {ExtractBundleUsage}");
+            writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv] [--json]");
+            writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <text>] [--file <name or source path>] [--path-id <id>] [--exportable] [--format text|json|jsonl|csv] [--json]");
+            writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name or source path>] [--format text|json] [--json]");
+            writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--filter <substring>] [--file <serialized file name> --path-id <id>] [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--audio-mode wav|preserve] [--assemblies <Managed folder>] [--format text|json] [--json] [--report <json file>] [--dry-run]");
             writer.WriteLine($"  AssetStudio.CLI {CliBatchExportCommand.Usage}");
             writer.WriteLine($"      export types: {CliAssetExporter.SupportedTypeList}");
             writer.WriteLine("      without --type: all supported types");

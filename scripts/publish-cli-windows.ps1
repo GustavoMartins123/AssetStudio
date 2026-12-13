@@ -1,0 +1,150 @@
+<#
+.SYNOPSIS
+    Publishes, bundles native decoders, archives, smoke-tests, and checksums AssetStudio.CLI for Windows x64.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet("Debug", "Release")]
+    [string]$Configuration = "Release",
+
+    [string]$Runtime = "win-x64",
+
+    [string]$Version = "",
+
+    [string]$OutputDir = "dist-cli/AssetStudio.CLI-win-x64",
+
+    [string]$DistDir = "dist",
+
+    [string]$FixturePath = "",
+
+    [switch]$SkipNative,
+
+    [switch]$SkipSmokeTest,
+
+    [switch]$NoRestore
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$CliProject = Join-Path $RepoRoot "AssetStudio.CLI\AssetStudio.CLI.csproj"
+$NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\$Configuration\Texture2DDecoderNative.dll"
+if (-not (Test-Path -LiteralPath $NativeDll)) {
+    $NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll"
+}
+
+$ResolvedOutputDir = if ([System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $RepoRoot $OutputDir }
+$ResolvedDistDir = if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $RepoRoot $DistDir }
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_VERSION)) { $env:RELEASE_VERSION.Trim() } else { "dev" }
+}
+$Version = ($Version.Trim() -replace '^[vV]+(?=[0-9])', '')
+
+if (-not $SkipNative) {
+    $msbuildCmd = Get-Command "msbuild" -ErrorAction SilentlyContinue
+    if (-not $msbuildCmd) {
+        throw "msbuild was not found in PATH. Build Texture2DDecoderNative first or rerun with -SkipNative."
+    }
+    & $msbuildCmd.Source (Join-Path $RepoRoot "Texture2DDecoderNative\Texture2DDecoderNative.vcxproj") "/p:Configuration=$Configuration" "/p:Platform=x64" "/m" "/nr:false" "/verbosity:minimal"
+    if ($LASTEXITCODE -ne 0) { throw "MSBuild Texture2DDecoderNative failed with exit code $LASTEXITCODE." }
+}
+
+if (-not (Test-Path -LiteralPath $NativeDll)) {
+    throw "Required native decoder not found: '$NativeDll'."
+}
+
+if (Test-Path -LiteralPath $ResolvedOutputDir) {
+    Remove-Item -LiteralPath $ResolvedOutputDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $ResolvedOutputDir | Out-Null
+New-Item -ItemType Directory -Force -Path $ResolvedDistDir | Out-Null
+
+if (-not $NoRestore) {
+    & dotnet restore $CliProject "-p:RuntimeIdentifier=$Runtime" --locked-mode
+    if ($LASTEXITCODE -ne 0) { throw "dotnet restore AssetStudio.CLI failed with exit code $LASTEXITCODE." }
+}
+
+$publishArgs = @(
+    "publish", $CliProject,
+    "-c", $Configuration,
+    "-p:RuntimeIdentifier=$Runtime",
+    "--self-contained", "true",
+    "--no-restore",
+    "--disable-build-servers",
+    "-o", $ResolvedOutputDir
+)
+if ($Version -ne "dev") {
+    $publishArgs += "-p:ReleaseVersion=$Version"
+}
+
+& dotnet @publishArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish AssetStudio.CLI failed with exit code $LASTEXITCODE." }
+
+$nativeTargetDir = Join-Path $ResolvedOutputDir "x64"
+New-Item -ItemType Directory -Force -Path $nativeTargetDir | Out-Null
+Copy-Item -LiteralPath $NativeDll -Destination (Join-Path $nativeTargetDir "Texture2DDecoderNative.dll") -Force
+
+Get-ChildItem -LiteralPath $ResolvedOutputDir -Filter *.pdb -Recurse | Remove-Item -Force
+
+$zipName = "AssetStudio.CLI-$Runtime-$Version.zip"
+$zipPath = Join-Path $ResolvedDistDir $zipName
+if (Test-Path -LiteralPath $zipPath) {
+    Remove-Item -LiteralPath $zipPath -Force
+}
+Compress-Archive -Path (Join-Path $ResolvedOutputDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+if (-not $SkipSmokeTest) {
+    $unpackDir = Join-Path ([System.IO.Path]::GetTempPath()) ("AssetStudio_CliPkg_" + [Guid]::NewGuid().ToString("N"))
+    try {
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $unpackDir -Force
+        $smokeScript = Join-Path $PSScriptRoot "smoke-test-cli.ps1"
+        $smokeArgs = @{
+            CliExecutable        = (Join-Path $unpackDir "AssetStudio.CLI.exe")
+            RequireNativeDecoder = $true
+        }
+        if ($Version -ne "dev") {
+            $smokeArgs["ExpectedVersion"] = $Version
+        }
+        if (-not [string]::IsNullOrWhiteSpace($FixturePath)) {
+            $resolvedFixture = if ([System.IO.Path]::IsPathRooted($FixturePath)) { $FixturePath } else { Join-Path $RepoRoot $FixturePath }
+            $smokeArgs["FixturePath"] = $resolvedFixture
+        }
+        & $smokeScript @smokeArgs
+    }
+    finally {
+        if (Test-Path -LiteralPath $unpackDir) {
+            Remove-Item -LiteralPath $unpackDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$zipFiles = @(Get-ChildItem -LiteralPath $ResolvedDistDir -Filter "*.zip" | Sort-Object Name)
+if ($zipFiles.Count -eq 0) {
+    throw "No .zip archives found in '$ResolvedDistDir'."
+}
+
+$checksumLines = foreach ($file in $zipFiles) {
+    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $($file.Name)"
+}
+$checksumPath = Join-Path $ResolvedDistDir "SHA256SUMS-$Runtime.txt"
+[System.IO.File]::WriteAllLines($checksumPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+
+# Self-verify every recorded SHA-256 entry against disk
+foreach ($line in [System.IO.File]::ReadAllLines($checksumPath)) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $parts = $line -split '\s{2,}', 2
+    if ($parts.Count -ne 2) { throw "Malformed SHA-256 line: '$line'" }
+    $expectedHash = $parts[0].Trim().ToLowerInvariant()
+    $targetFile = Join-Path $ResolvedDistDir $parts[1].Trim()
+    if (-not (Test-Path -LiteralPath $targetFile)) { throw "Checksummed artifact missing: '$targetFile'" }
+    $actualHash = (Get-FileHash -LiteralPath $targetFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA-256 mismatch for '$($parts[1])': expected $expectedHash, got $actualHash."
+    }
+}
+
+Write-Host "[package] Verified checksums in $checksumPath:"
+Get-Content -LiteralPath $checksumPath
+Get-Item -LiteralPath $zipPath | Select-Object Name, Length

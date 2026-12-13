@@ -812,4 +812,357 @@ namespace AssetStudio.CLI
             return segments.ToArray();
         }
     }
+
+    /// <summary>
+    /// Shared CLI export automation contract ensuring every export command emits a schema-versioned
+    /// <see cref="ExportReport"/> to <c>--report</c> and/or pure structured JSON to <c>stdout</c>
+    /// (<c>--json</c> / <c>--format json</c>), routes all human logs/warnings/errors strictly to
+    /// <c>stderr</c>, never downgrades partial runs to completed, and returns deterministic exit codes.
+    /// </summary>
+    internal static class CliExportAutomation
+    {
+        public const int CurrentExportReportSchemaVersion = 1;
+
+        public static int MapExportOutcomeToExitCode(ExportOutcomeStatus status) => status switch
+        {
+            ExportOutcomeStatus.Completed => CliRunner.ExitSuccess,
+            ExportOutcomeStatus.Partial => CliRunner.ExitPartialFailure,
+            ExportOutcomeStatus.Cancelled => CliRunner.ExitCancelled,
+            _ => CliRunner.ExitRuntimeError
+        };
+
+        public static ExportReport NormalizeReport(
+            ExportReport report,
+            string? fallbackOperation = null,
+            string? fallbackInputPath = null,
+            string? fallbackOutputDir = null,
+            IReadOnlyDictionary<string, string>? extraOptions = null)
+        {
+            ArgumentNullException.ThrowIfNull(report);
+
+            var identity = ExportBuildIdentity.Resolve(typeof(CliRunner).Assembly);
+            var options = new SortedDictionary<string, string>(report.Options ?? new SortedDictionary<string, string>(StringComparer.Ordinal), StringComparer.Ordinal);
+            if (extraOptions != null)
+            {
+                foreach (var kvp in extraOptions)
+                {
+                    if (!string.IsNullOrWhiteSpace(kvp.Key) && !options.ContainsKey(kvp.Key))
+                    {
+                        options[kvp.Key] = kvp.Value ?? string.Empty;
+                    }
+                }
+            }
+
+            var missingDependencies = (report.MissingDependencies ?? new List<string>())
+                .Where(static d => !string.IsNullOrWhiteSpace(d))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(static d => d, StringComparer.Ordinal)
+                .ToList();
+
+            var diagnostics = report.Diagnostics != null
+                ? new List<ExportDiagnostic>(report.Diagnostics)
+                : new List<ExportDiagnostic>();
+
+            int partialCount = report.PartialCount;
+            int failedCount = report.FailedCount;
+            int cancelledCount = report.CancelledCount;
+            int exportedCount = report.ExportedCount;
+            int skippedCount = report.SkippedCount;
+
+            if (missingDependencies.Count > 0 && partialCount == 0 && report.Status != ExportOutcomeStatus.Failed && report.Status != ExportOutcomeStatus.Cancelled)
+            {
+                partialCount = missingDependencies.Count;
+            }
+
+            ExportOutcomeStatus status = report.Status;
+            if (status == ExportOutcomeStatus.Completed)
+            {
+                if (cancelledCount > 0)
+                {
+                    status = ExportOutcomeStatus.Cancelled;
+                }
+                else if (failedCount > 0 && exportedCount == 0 && partialCount == 0)
+                {
+                    status = ExportOutcomeStatus.Failed;
+                }
+                else if (failedCount > 0 || partialCount > 0 || missingDependencies.Count > 0)
+                {
+                    status = ExportOutcomeStatus.Partial;
+                }
+            }
+
+            string inputPath = !string.IsNullOrWhiteSpace(report.InputPath)
+                ? report.InputPath
+                : (fallbackInputPath ?? string.Empty);
+            string outputDirectory = !string.IsNullOrWhiteSpace(report.OutputDirectory)
+                ? report.OutputDirectory
+                : (fallbackOutputDir ?? string.Empty);
+
+            return new ExportReport
+            {
+                SchemaVersion = report.SchemaVersion >= 1 ? report.SchemaVersion : CurrentExportReportSchemaVersion,
+                Operation = !string.IsNullOrWhiteSpace(report.Operation) ? report.Operation : (fallbackOperation ?? "CliExport"),
+                Status = status,
+                ExporterVersion = !string.IsNullOrWhiteSpace(report.ExporterVersion) ? report.ExporterVersion : identity.DisplayVersion,
+                CommitHash = !string.IsNullOrWhiteSpace(report.CommitHash) ? report.CommitHash : identity.CommitHash,
+                BuildChannel = !string.IsNullOrWhiteSpace(report.BuildChannel) ? report.BuildChannel : identity.BuildChannel,
+                TimestampUtc = !string.IsNullOrWhiteSpace(report.TimestampUtc)
+                    ? report.TimestampUtc
+                    : DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                ElapsedMs = report.ElapsedMs,
+                InputPath = inputPath,
+                OutputDirectory = outputDirectory,
+                DryRun = report.DryRun,
+                Options = options,
+                ExportedCount = exportedCount,
+                SkippedCount = skippedCount,
+                PartialCount = partialCount,
+                FailedCount = failedCount,
+                CancelledCount = cancelledCount,
+                MissingDependencies = missingDependencies,
+                Diagnostics = diagnostics
+            };
+        }
+
+        public static ExportReport BuildFailureReport(
+            string operation,
+            string inputPath,
+            string outputDirectory,
+            string code,
+            string message,
+            long elapsedMs = 0,
+            IReadOnlyDictionary<string, string>? options = null,
+            bool dryRun = false,
+            int exportedCount = 0,
+            int skippedCount = 0,
+            int partialCount = 0,
+            IReadOnlyList<ExportDiagnostic>? existingDiagnostics = null,
+            IReadOnlyList<string>? missingDependencies = null)
+        {
+            var identity = ExportBuildIdentity.Resolve(typeof(CliRunner).Assembly);
+            var diagnostics = existingDiagnostics != null
+                ? new List<ExportDiagnostic>(existingDiagnostics)
+                : new List<ExportDiagnostic>();
+
+            bool hasFailureDiag = diagnostics.Any(static d => d.Outcome == ExportItemOutcome.Failed);
+            if (!hasFailureDiag)
+            {
+                diagnostics.Add(new ExportDiagnostic
+                {
+                    Severity = ExportDiagnosticSeverity.Error,
+                    Outcome = ExportItemOutcome.Failed,
+                    Code = string.IsNullOrWhiteSpace(code) ? "ExportError" : code,
+                    AssetType = "Command",
+                    SourceFile = inputPath ?? string.Empty,
+                    Message = message ?? "Export failed."
+                });
+            }
+
+            int failedCount = Math.Max(1, diagnostics.Count(static d => d.Outcome == ExportItemOutcome.Failed));
+            var sortedOptions = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            if (options != null)
+            {
+                foreach (var kvp in options)
+                {
+                    sortedOptions[kvp.Key] = kvp.Value ?? string.Empty;
+                }
+            }
+
+            return new ExportReport
+            {
+                SchemaVersion = CurrentExportReportSchemaVersion,
+                Operation = operation,
+                Status = ExportOutcomeStatus.Failed,
+                ExporterVersion = identity.DisplayVersion,
+                CommitHash = identity.CommitHash,
+                BuildChannel = identity.BuildChannel,
+                ElapsedMs = elapsedMs,
+                InputPath = SafeFullPath(inputPath),
+                OutputDirectory = SafeFullPath(outputDirectory),
+                DryRun = dryRun,
+                Options = sortedOptions,
+                ExportedCount = exportedCount,
+                SkippedCount = skippedCount,
+                PartialCount = partialCount,
+                FailedCount = failedCount,
+                CancelledCount = 0,
+                MissingDependencies = missingDependencies != null
+                    ? missingDependencies.Where(static d => !string.IsNullOrWhiteSpace(d)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(static d => d, StringComparer.Ordinal).ToList()
+                    : new List<string>(),
+                Diagnostics = diagnostics
+            };
+        }
+
+        public static ExportReport BuildCancelledReport(
+            string operation,
+            string inputPath,
+            string outputDirectory,
+            string message,
+            long elapsedMs = 0,
+            int exportedCount = 0,
+            int skippedCount = 0,
+            int partialCount = 0,
+            int failedCount = 0,
+            int cancelledCount = 1,
+            IReadOnlyDictionary<string, string>? options = null,
+            bool dryRun = false,
+            IReadOnlyList<ExportDiagnostic>? existingDiagnostics = null,
+            IReadOnlyList<string>? missingDependencies = null)
+        {
+            var identity = ExportBuildIdentity.Resolve(typeof(CliRunner).Assembly);
+            var diagnostics = existingDiagnostics != null
+                ? new List<ExportDiagnostic>(existingDiagnostics)
+                : new List<ExportDiagnostic>();
+
+            if (!diagnostics.Any(static d => d.Outcome == ExportItemOutcome.Cancelled))
+            {
+                diagnostics.Add(new ExportDiagnostic
+                {
+                    Severity = ExportDiagnosticSeverity.Warning,
+                    Outcome = ExportItemOutcome.Cancelled,
+                    Code = "ExportCancelled",
+                    AssetType = "Command",
+                    SourceFile = inputPath ?? string.Empty,
+                    Message = string.IsNullOrWhiteSpace(message) ? "Export cancelled." : message
+                });
+            }
+
+            var sortedOptions = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            if (options != null)
+            {
+                foreach (var kvp in options)
+                {
+                    sortedOptions[kvp.Key] = kvp.Value ?? string.Empty;
+                }
+            }
+
+            return new ExportReport
+            {
+                SchemaVersion = CurrentExportReportSchemaVersion,
+                Operation = operation,
+                Status = ExportOutcomeStatus.Cancelled,
+                ExporterVersion = identity.DisplayVersion,
+                CommitHash = identity.CommitHash,
+                BuildChannel = identity.BuildChannel,
+                ElapsedMs = elapsedMs,
+                InputPath = SafeFullPath(inputPath),
+                OutputDirectory = SafeFullPath(outputDirectory),
+                DryRun = dryRun,
+                Options = sortedOptions,
+                ExportedCount = exportedCount,
+                SkippedCount = skippedCount,
+                PartialCount = partialCount,
+                FailedCount = failedCount,
+                CancelledCount = Math.Max(1, cancelledCount),
+                MissingDependencies = missingDependencies != null
+                    ? missingDependencies.Where(static d => !string.IsNullOrWhiteSpace(d)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(static d => d, StringComparer.Ordinal).ToList()
+                    : new List<string>(),
+                Diagnostics = diagnostics
+            };
+        }
+
+        public static int EmitExportReportAndExit(
+            ExportReport report,
+            string? reportPath,
+            bool jsonStdout,
+            TextWriter stdout,
+            TextWriter stderr,
+            string? textSuccessLine = null,
+            bool emitDiagnosticSummaryToStderr = true)
+        {
+            var normalized = NormalizeReport(report);
+
+            if (!string.IsNullOrWhiteSpace(reportPath))
+            {
+                try
+                {
+                    normalized.WriteJson(reportPath);
+                }
+                catch (Exception ex)
+                {
+                    stderr.WriteLine($"Error: failed to write export report '{reportPath}': {ex.Message}");
+                }
+            }
+
+            if (emitDiagnosticSummaryToStderr)
+            {
+                EmitDiagnosticMessagesToStderr(normalized, stderr);
+            }
+
+            if (jsonStdout)
+            {
+                stdout.WriteLine(normalized.ToJson());
+            }
+            else
+            {
+                switch (normalized.Status)
+                {
+                    case ExportOutcomeStatus.Completed:
+                        stdout.WriteLine(string.IsNullOrWhiteSpace(textSuccessLine) ? normalized.FormatSummaryLine() : textSuccessLine);
+                        break;
+                    case ExportOutcomeStatus.Partial:
+                        stdout.WriteLine(normalized.FormatSummaryLine());
+                        break;
+                    case ExportOutcomeStatus.Cancelled:
+                        stderr.WriteLine(normalized.FormatSummaryLine());
+                        break;
+                    default:
+                        if (!emitDiagnosticSummaryToStderr)
+                        {
+                            var firstError = normalized.Diagnostics.FirstOrDefault(static d => d.Severity == ExportDiagnosticSeverity.Error || d.Outcome == ExportItemOutcome.Failed);
+                            stderr.WriteLine(firstError != null ? $"Export failed: {firstError.Message}" : normalized.FormatSummaryLine());
+                        }
+                        break;
+                }
+            }
+
+            return MapExportOutcomeToExitCode(normalized.Status);
+        }
+
+        public static void EmitDiagnosticMessagesToStderr(ExportReport report, TextWriter stderr)
+        {
+            if (report.MissingDependencies.Count > 0)
+            {
+                stderr.WriteLine($"Warning: {report.MissingDependencies.Count} missing dependency(ies): {string.Join(", ", report.MissingDependencies)}");
+            }
+
+            bool wroteError = false;
+            foreach (var diag in report.Diagnostics)
+            {
+                if (diag.Severity == ExportDiagnosticSeverity.Error || diag.Outcome == ExportItemOutcome.Failed)
+                {
+                    wroteError = true;
+                    string label = string.IsNullOrWhiteSpace(diag.AssetName) ? diag.AssetType : $"{diag.AssetType} '{diag.AssetName}'";
+                    stderr.WriteLine($"Error [{diag.Code}] {label}: {diag.Message}");
+                }
+                else if (diag.Outcome == ExportItemOutcome.Partial)
+                {
+                    string label = string.IsNullOrWhiteSpace(diag.AssetName) ? diag.AssetType : $"{diag.AssetType} '{diag.AssetName}'";
+                    stderr.WriteLine($"Warning [{diag.Code}] {label}: {diag.Message}");
+                }
+            }
+
+            if (report.Status == ExportOutcomeStatus.Failed && !wroteError)
+            {
+                stderr.WriteLine($"Export failed: {report.FormatSummaryLine()}");
+            }
+        }
+
+        internal static string SafeFullPath(string? rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                return Path.GetFullPath(rawPath);
+            }
+            catch
+            {
+                return rawPath;
+            }
+        }
+    }
 }

@@ -80,6 +80,10 @@ public sealed class TuanjieAssetAdapter : IAssetFormatAdapter
         }
 
         uint formatVersion = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(8, 4));
+        if (SerializedFile.ClassifyFormatVersion(formatVersion) != AssetReadClassification.Supported)
+        {
+            return false;
+        }
         int versionOffset = formatVersion >= (uint)SerializedFileFormatVersion.LargeFilesSupport ? 48 : 20;
         if (versionOffset >= header.Length)
         {
@@ -140,7 +144,10 @@ public sealed class TuanjieAssetAdapter : IAssetFormatAdapter
                     }
                 }
 
-                files.Add(file.fileName, file);
+                if (!files.TryAdd(file.fileName, file))
+                {
+                    throw new InvalidDataException($"Duplicate serialized file entry '{file.fileName}' in Tuanjie archive.");
+                }
             }
         }
 

@@ -41,6 +41,10 @@ namespace AssetStudio
         public byte m_RayTracingAccelStructBuildFlagsOverride;
         public byte m_RayTracingAccelStructBuildFlags;
         public byte m_SmallMeshCulling;
+        public byte m_VirtualGeometry;
+        public byte m_ShadingRate;
+        public byte m_ForceDisableGRD;
+        public byte m_ForceDisableSmallMeshCull;
         public short m_ForceMeshLod;
         public float m_MeshLodSelectionBias;
         public ushort m_GlobalIlluminationMeshLod;
@@ -117,11 +121,11 @@ namespace AssetStudio
                     }
                     if (reader.IsTuanjie)
                     {
-                        _ = reader.ReadByte(); // m_virtualGeometry
+                        m_VirtualGeometry = reader.ReadByte();
                         reader.AlignStream();
-                        _ = reader.ReadByte(); // m_ShadingRate
-                        _ = reader.ReadByte(); // m_ForceDisableGRD
-                        _ = reader.ReadByte(); // m_ForceDisableSmallMeshCull
+                        m_ShadingRate = reader.ReadByte();
+                        m_ForceDisableGRD = reader.ReadByte();
+                        m_ForceDisableSmallMeshCull = reader.ReadByte();
                         reader.AlignStream();
                     }
                     if (version[0] > 2023 || (version[0] == 2023 && version[1] >= 2)) //2023.2 and up
@@ -205,7 +209,7 @@ namespace AssetStudio
             {
                 m_ProbeAnchor = new PPtr<Transform>(reader);
                 var m_LightProbeVolumeOverride = new PPtr<GameObject>(reader);
-                if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                if (reader.m_Version >= SerializedFileFormatVersion.SharedTypeTrees)
                 {
                     m_GlobalIlluminationMeshLod = reader.ReadUInt16();
                     reader.AlignStream();

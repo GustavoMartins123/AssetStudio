@@ -78,6 +78,31 @@ namespace AssetStudio.CLI
             }
         }
 
+        private static readonly HashSet<string> KnownSwitchOptions = new(StringComparer.Ordinal)
+        {
+            "--dry-run",
+            "--json",
+            "--exportable",
+            "--resume",
+            "--no-resume",
+            "--deps-direct",
+            "--include-inactive",
+            "--active-only",
+            "--no-ui",
+            "--no-particles",
+            "--no-cameras-lights",
+            "--no-manifest",
+            "--ascii",
+            "--combine-meshes",
+            "--continue-on-error",
+            "--allow-overwrite",
+            "--force",
+            "--include-heuristics",
+            "--stdout",
+            "--include-local-paths",
+            "--also-package"
+        };
+
         private static string? FindProjectRoot(string[] args)
         {
             bool expectsValue = false;
@@ -85,7 +110,7 @@ namespace AssetStudio.CLI
             {
                 if (arg.StartsWith('-'))
                 {
-                    expectsValue = arg != "--dry-run";
+                    expectsValue = !KnownSwitchOptions.Contains(arg);
                     continue;
                 }
 

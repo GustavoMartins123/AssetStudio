@@ -80,6 +80,9 @@ namespace AssetStudio
         public const byte VectorFormatFull96 = 0;
         public const byte VectorFormatVariable = 1;
 
+        public const int MaxCurveCount = 262_144;
+        public const long MaxDecodedFloatSamples = 64L * 1024L * 1024L;
+
         public static bool IsSupportedAclHeader(ReadOnlySpan<byte> data)
         {
             if (data.Length < 32)
@@ -109,8 +112,13 @@ namespace AssetStudio
             }
 
             byte[] payload = acl.Tracks;
-            if (payload.Length == 0 && acl.StreamingInfo != null && acl.StreamingInfo.size > 0 && !string.IsNullOrEmpty(acl.StreamingInfo.path) && sourceFile != null)
+            if (payload.Length == 0 && acl.StreamingInfo != null && acl.StreamingInfo.size > 0 && !string.IsNullOrEmpty(acl.StreamingInfo.path))
             {
+                if (sourceFile == null)
+                {
+                    diagnostic = $"Tuanjie ACL tracks are streamed from '{acl.StreamingInfo.path}' ({acl.StreamingInfo.size} bytes) and require a source SerializedFile to resolve.";
+                    return false;
+                }
                 try
                 {
                     var rr = new ResourceReader(acl.StreamingInfo.path, sourceFile, acl.StreamingInfo.offset, acl.StreamingInfo.size);
@@ -170,7 +178,9 @@ namespace AssetStudio
                 return false;
             }
 
-            float effectiveRate = sampleRate > 0f ? sampleRate : (acl.SampleRate > 0f ? acl.SampleRate : 30f);
+            float effectiveRate = float.IsFinite(sampleRate) && sampleRate > 0f
+                ? sampleRate
+                : (float.IsFinite(acl.SampleRate) && acl.SampleRate > 0f ? acl.SampleRate : 30f);
             var warnings = new List<string>();
 
             try
@@ -217,7 +227,7 @@ namespace AssetStudio
                 diagnostic = $"Unsupported ACL track_type {trackType}.";
                 return false;
             }
-            catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or IndexOutOfRangeException)
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or IndexOutOfRangeException or OverflowException)
             {
                 diagnostic = $"ACL decode failed: {ex.Message}";
                 return false;
@@ -283,6 +293,11 @@ namespace AssetStudio
             }
 
             uint numSegments = BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(32, 4));
+            if (numSegments > 1)
+            {
+                diagnostic = $"Multi-segment ACL QVVF clips (num_segments={numSegments}) are not yet supported; only single-segment ACL tracks can be decoded.";
+                return false;
+            }
             byte rotFormat = buf[36];
             byte transFormat = buf[37];
             byte scaleFormat = buf[38];
@@ -293,13 +308,20 @@ namespace AssetStudio
             int rangeDataOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(52, 4)));
             int animatedDataOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(56, 4)));
 
-            if (numSegments == 0)
-            {
-                numSegments = 1;
-            }
             if (rotFormat > RotationFormatQuatDropWVariable || transFormat > VectorFormatVariable || scaleFormat > VectorFormatVariable)
             {
                 diagnostic = $"Unsupported ACL QVVF channel formats (rot={rotFormat}, trans={transFormat}, scale={scaleFormat}).";
+                return false;
+            }
+
+            int floatsPerTrack = hasScale ? 10 : 7;
+            int rawCurveCount = checked(numTracks * floatsPerTrack);
+            int targetCurveCount = acl.CurveCount > 0 ? checked((int)acl.CurveCount) : rawCurveCount;
+            if (targetCurveCount <= 0 || targetCurveCount > MaxCurveCount
+                || (long)numSamples * targetCurveCount > MaxDecodedFloatSamples
+                || (long)numSamples * numTracks > MaxDecodedFloatSamples)
+            {
+                diagnostic = $"ACL decoded sample footprint exceeds supported safety cap (samples={numSamples}, tracks={numTracks}, curves={targetCurveCount}).";
                 return false;
             }
 
@@ -318,6 +340,7 @@ namespace AssetStudio
             var constantTrans = new Vector3[numTracks];
             var constantScales = new Vector3[numTracks];
             var isSubTrackAnimated = new bool[totalSubTracks];
+            bool anyAnimatedSubTrack = false;
 
             int constCursor = constantDataOffset;
             for (int t = 0; t < numTracks; t++)
@@ -332,11 +355,13 @@ namespace AssetStudio
                 {
                     if (GetBit(constantBits, rIdx))
                     {
+                        EnsureSectionOffset(constCursor, 60, "constant_data");
                         constantRots[t] = ReadFullQuaternion(buf, ref constCursor, dropW: rotFormat != RotationFormatQuatFull128);
                     }
                     else
                     {
                         isSubTrackAnimated[rIdx] = true;
+                        anyAnimatedSubTrack = true;
                     }
                 }
 
@@ -346,11 +371,13 @@ namespace AssetStudio
                 {
                     if (GetBit(constantBits, pIdx))
                     {
+                        EnsureSectionOffset(constCursor, 60, "constant_data");
                         constantTrans[t] = ReadVector3Float(buf, ref constCursor);
                     }
                     else
                     {
                         isSubTrackAnimated[pIdx] = true;
+                        anyAnimatedSubTrack = true;
                     }
                 }
 
@@ -362,11 +389,13 @@ namespace AssetStudio
                     {
                         if (GetBit(constantBits, sIdx))
                         {
+                            EnsureSectionOffset(constCursor, 60, "constant_data");
                             constantScales[t] = ReadVector3Float(buf, ref constCursor);
                         }
                         else
                         {
                             isSubTrackAnimated[sIdx] = true;
+                            anyAnimatedSubTrack = true;
                         }
                     }
                 }
@@ -385,16 +414,22 @@ namespace AssetStudio
                     || (kind == 2 && scaleFormat == VectorFormatVariable);
                 if (needsRange)
                 {
+                    EnsureSectionOffset(rangeCursor, 60, "range_data");
                     rangeMin[st] = ReadVector3Float(buf, ref rangeCursor);
                     rangeExtent[st] = ReadVector3Float(buf, ref rangeCursor);
                 }
+            }
+
+            if (anyAnimatedSubTrack)
+            {
+                EnsureSectionOffset(animatedDataOffset, 60, "animated_data");
             }
 
             int effectiveBits = bitWidth is >= 1 and <= 24 ? bitWidth : 16;
             float maxQuant = (1u << effectiveBits) - 1u;
 
             var frames = new AclTransformSample[numSamples][];
-            var bitReader = new BitCursor(buf, animatedDataOffset);
+            var bitReader = new BitCursor(buf, anyAnimatedSubTrack ? animatedDataOffset : buf.Length);
 
             for (int f = 0; f < numSamples; f++)
             {
@@ -444,9 +479,6 @@ namespace AssetStudio
 
             // Flatten into Unity DenseClip curve array: per track = 10 floats (tx,ty,tz, rx,ry,rz,rw, sx,sy,sz) or 7 without scale,
             // then remap via m_ACLDecoderMap when supplied.
-            int floatsPerTrack = hasScale ? 10 : 7;
-            int rawCurveCount = checked(numTracks * floatsPerTrack);
-            int targetCurveCount = acl.CurveCount > 0 ? checked((int)acl.CurveCount) : rawCurveCount;
             var denseSamples = new float[checked(numSamples * targetCurveCount)];
 
             for (int f = 0; f < numSamples; f++)
@@ -540,6 +572,12 @@ namespace AssetStudio
                 return false;
             }
 
+            uint numSegments = BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(32, 4));
+            if (numSegments > 1)
+            {
+                diagnostic = $"Multi-segment ACL scalar clips (num_segments={numSegments}) are not yet supported; only single-segment ACL tracks can be decoded.";
+                return false;
+            }
             byte scalarFormat = buf[36];
             byte bitWidth = buf[37];
             int constantBitsetOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(40, 4)));
@@ -553,6 +591,15 @@ namespace AssetStudio
                 return false;
             }
 
+            int rawCurveCount = checked(numTracks * components);
+            int targetCurveCount = acl.CurveCount > 0 ? checked((int)acl.CurveCount) : rawCurveCount;
+            if (targetCurveCount <= 0 || targetCurveCount > MaxCurveCount
+                || (long)numSamples * targetCurveCount > MaxDecodedFloatSamples)
+            {
+                diagnostic = $"ACL scalar decoded sample footprint exceeds supported safety cap (samples={numSamples}, tracks={numTracks}, curves={targetCurveCount}).";
+                return false;
+            }
+
             int bitsetByteLen = (numTracks + 7) / 8;
             ReadOnlySpan<byte> constantBits = constantBitsetOffset > 0
                 ? SliceChecked(buf, constantBitsetOffset, bitsetByteLen, "constant_bitset")
@@ -560,11 +607,13 @@ namespace AssetStudio
 
             var constantVals = new float[checked(numTracks * components)];
             var isAnimated = new bool[numTracks];
+            bool anyAnimated = false;
             int constCursor = constantDataOffset;
             for (int t = 0; t < numTracks; t++)
             {
                 if (GetBit(constantBits, t))
                 {
+                    EnsureSectionOffset(constCursor, 56, "constant_data");
                     for (int c = 0; c < components; c++)
                     {
                         constantVals[t * components + c] = ReadFloatLE(buf, ref constCursor);
@@ -573,6 +622,7 @@ namespace AssetStudio
                 else
                 {
                     isAnimated[t] = true;
+                    anyAnimated = true;
                 }
             }
 
@@ -584,6 +634,7 @@ namespace AssetStudio
                 for (int t = 0; t < numTracks; t++)
                 {
                     if (!isAnimated[t]) continue;
+                    EnsureSectionOffset(rangeCursor, 56, "range_data");
                     for (int c = 0; c < components; c++)
                     {
                         rangeMin[t * components + c] = ReadFloatLE(buf, ref rangeCursor);
@@ -595,13 +646,16 @@ namespace AssetStudio
                 }
             }
 
+            if (anyAnimated)
+            {
+                EnsureSectionOffset(animatedDataOffset, 56, "animated_data");
+            }
+
             int effectiveBits = bitWidth is >= 1 and <= 24 ? bitWidth : 16;
             float maxQuant = (1u << effectiveBits) - 1u;
 
-            int rawCurveCount = checked(numTracks * components);
-            int targetCurveCount = acl.CurveCount > 0 ? checked((int)acl.CurveCount) : rawCurveCount;
             var denseSamples = new float[checked(numSamples * targetCurveCount)];
-            var bitReader = new BitCursor(buf, animatedDataOffset);
+            var bitReader = new BitCursor(buf, anyAnimated ? animatedDataOffset : buf.Length);
 
             for (int f = 0; f < numSamples; f++)
             {
@@ -667,6 +721,14 @@ namespace AssetStudio
                 Warnings = warnings
             };
             return true;
+        }
+
+        private static void EnsureSectionOffset(int offset, int minOffset, string name)
+        {
+            if (offset < minOffset)
+            {
+                throw new InvalidDataException($"ACL section '{name}' offset {offset} overlaps header (minimum {minOffset}).");
+            }
         }
 
         private static ReadOnlySpan<byte> SliceChecked(ReadOnlySpan<byte> buf, int offset, int length, string name)

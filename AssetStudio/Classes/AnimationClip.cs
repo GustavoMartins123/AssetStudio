@@ -669,7 +669,7 @@ namespace AssetStudio
             if (reader.IsTuanjie)
             {
                 curveCount = reader.ReadUInt16();
-                _ = reader.ReadUInt16(); // discreteCurveCount
+                discreteCurveCount = reader.ReadUInt16();
             }
             else
             {
@@ -900,7 +900,7 @@ namespace AssetStudio
                 bool aclFastMode = reader.ReadBoolean();
                 reader.AlignStream();
 
-                if (aclTracks.Length > 0 || aclFrameCount > 0 || aclBoneCount > 0)
+                if (aclTracks.Length > 0 || aclFrameCount > 0 || aclBoneCount > 0 || aclCurveCount > 0 || aclDecoderMap.Length > 0)
                 {
                     m_ACLClip = new TuanjieAclClipData
                     {
@@ -1043,6 +1043,7 @@ namespace AssetStudio
         public ValueDelta[] m_ValueArrayDelta;
         public float[] m_ValueArrayReferencePose = Array.Empty<float>();
         public bool m_Mirror;
+        public bool m_LockToRoot;
         public bool m_LoopTime;
         public bool m_LoopBlend;
         public bool m_LoopBlendOrientation;
@@ -1053,6 +1054,8 @@ namespace AssetStudio
         public bool m_KeepOriginalPositionY;
         public bool m_KeepOriginalPositionXZ;
         public bool m_HeightFromFeet;
+        public int m_AdditiveType;
+        public int m_BasePoseType;
 
         public ClipMuscleConstant(ObjectReader reader)
         {
@@ -1099,7 +1102,7 @@ namespace AssetStudio
             m_Mirror = reader.ReadBoolean();
             if (reader.IsTuanjie)
             {
-                _ = reader.ReadBoolean(); // m_LockToRoot
+                m_LockToRoot = reader.ReadBoolean();
             }
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
             {
@@ -1119,8 +1122,8 @@ namespace AssetStudio
             m_HeightFromFeet = reader.ReadBoolean();
             if (reader.IsTuanjie)
             {
-                _ = reader.ReadInt32(); // m_AdditiveType
-                _ = reader.ReadInt32(); // m_BasePoseType
+                m_AdditiveType = reader.ReadInt32();
+                m_BasePoseType = reader.ReadInt32();
             }
             reader.AlignStream();
         }
@@ -1297,6 +1300,54 @@ namespace AssetStudio
         }
     }
 
+    public sealed class TuanjieAnimationInterval
+    {
+        public string name;
+        public float startTime;
+        public float endTime;
+        public int motionWarpModifierType;
+        public Vector3 positionOffset;
+        public Vector3 rotationOffset;
+        public float scale;
+        public float maxWarpPositionSpeedRatio;
+        public float softStopRadius;
+        public float maxWarpRotationSpeed;
+        public int rotationType;
+        public int rotationStepType;
+        public bool warpPosition;
+        public bool warpPositionXAxis;
+        public bool warpPositionYAxis;
+        public bool warpPositionZAxis;
+        public bool warpRotation;
+        public bool warpRotationXAxis;
+        public bool warpRotationYAxis;
+        public bool warpRotationZAxis;
+
+        public TuanjieAnimationInterval(ObjectReader reader)
+        {
+            name = reader.ReadAlignedString();
+            startTime = reader.ReadSingle();
+            endTime = reader.ReadSingle();
+            motionWarpModifierType = reader.ReadInt32();
+            positionOffset = reader.ReadVector3();
+            rotationOffset = reader.ReadVector3();
+            scale = reader.ReadSingle();
+            maxWarpPositionSpeedRatio = reader.ReadSingle();
+            softStopRadius = reader.ReadSingle();
+            maxWarpRotationSpeed = reader.ReadSingle();
+            rotationType = reader.ReadInt32();
+            rotationStepType = reader.ReadInt32();
+            warpPosition = reader.ReadBoolean();
+            warpPositionXAxis = reader.ReadBoolean();
+            warpPositionYAxis = reader.ReadBoolean();
+            warpPositionZAxis = reader.ReadBoolean();
+            warpRotation = reader.ReadBoolean();
+            warpRotationXAxis = reader.ReadBoolean();
+            warpRotationYAxis = reader.ReadBoolean();
+            warpRotationZAxis = reader.ReadBoolean();
+        }
+    }
+
     public enum AnimationType
     {
         Legacy = 1,
@@ -1327,6 +1378,8 @@ namespace AssetStudio
         public bool m_HasGenericRootTransform;
         public bool m_HasMotionFloatCurves;
         public AnimationEvent[] m_Events;
+        public StreamingInfo? m_StreamingInfo;
+        public TuanjieAnimationInterval[] m_Intervals = Array.Empty<TuanjieAnimationInterval>();
 
 
         public AnimationClip(ObjectReader reader) : base(reader)
@@ -1484,19 +1537,19 @@ namespace AssetStudio
             }
             if (reader.IsTuanjie)
             {
-                var streamingInfo = new StreamingInfo(reader); // m_StreamingInfo
+                m_StreamingInfo = new StreamingInfo(reader);
                 if (m_MuscleClip?.m_Clip != null)
                 {
                     if (m_MuscleClip.m_Clip.m_ACLClip != null)
                     {
-                        m_MuscleClip.m_Clip.m_ACLClip.StreamingInfo = streamingInfo;
+                        m_MuscleClip.m_Clip.m_ACLClip.StreamingInfo = m_StreamingInfo;
                     }
-                    else if (!string.IsNullOrEmpty(streamingInfo.path) && streamingInfo.size > 0)
+                    else if (!string.IsNullOrEmpty(m_StreamingInfo.path) && m_StreamingInfo.size > 0)
                     {
                         m_MuscleClip.m_Clip.m_ACLClip = new TuanjieAclClipData
                         {
                             SampleRate = m_SampleRate,
-                            StreamingInfo = streamingInfo
+                            StreamingInfo = m_StreamingInfo
                         };
                     }
                     m_MuscleClip.m_Clip.TryEnsureAclDecoded(assetsFile);
@@ -1521,6 +1574,17 @@ namespace AssetStudio
             }
             if (version[0] >= 2017) //2017 and up
             {
+                reader.AlignStream();
+            }
+            if (reader.IsTuanjie && reader.RemainingBytes >= 4)
+            {
+                int numIntervals = reader.ReadInt32();
+                reader.CheckArrayLength(numIntervals, 72);
+                m_Intervals = new TuanjieAnimationInterval[numIntervals];
+                for (int i = 0; i < numIntervals; i++)
+                {
+                    m_Intervals[i] = new TuanjieAnimationInterval(reader);
+                }
                 reader.AlignStream();
             }
             ReconstructPPtrCurves();

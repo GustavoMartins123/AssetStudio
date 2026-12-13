@@ -92,6 +92,9 @@ namespace AssetStudio
         public ResourceReader image_data;
         public StreamingInfo? m_StreamData;
         public byte[]? m_PlatformBlob;
+        public int m_OriginalWidth;
+        public int m_OriginalHeight;
+        public byte[]? m_OriginalAssetGuid;
 
         public Texture2D(ObjectReader reader) : base(reader)
         {
@@ -119,7 +122,12 @@ namespace AssetStudio
                 reader.Position += 32;
                 int formatCount = reader.ReadInt32();
                 reader.CheckArrayLength(formatCount, 4);
-                reader.Position += (long)formatCount * 4;
+                long formatBytes = (long)formatCount * 4;
+                if (reader.RemainingBytes < formatBytes || (reader.BaseStream.CanSeek && reader.BaseStream.Length - reader.Position < formatBytes))
+                {
+                    throw new EndOfStreamException($"Texture2D '{m_Name}' (PathID {m_PathID}): truncated Tuanjie StreamingResourceEntry formats array ({formatCount} entries).");
+                }
+                reader.Position += formatBytes;
             }
             m_TextureFormat = (TextureFormat)reader.ReadInt32();
             if (version[0] < 5 || (version[0] == 5 && version[1] < 2)) //5.2 down
@@ -249,6 +257,13 @@ namespace AssetStudio
                 resourceReader = new ResourceReader(reader, reader.BaseStream.Position, 0);
             }
             image_data = resourceReader;
+
+            if (reader.IsTuanjie && reader.RemainingBytes >= 24)
+            {
+                m_OriginalWidth = reader.ReadInt32();
+                m_OriginalHeight = reader.ReadInt32();
+                m_OriginalAssetGuid = reader.ReadBytes(16);
+            }
         }
 
         private static bool HasStreamData(int[] version)
@@ -293,6 +308,9 @@ namespace AssetStudio
                 long imageDataUnderscoreOffset = 0;
                 int imageDataUnderscoreSize = 0;
                 byte[]? platformBlob = null;
+                int originalWidth = 0;
+                int originalHeight = 0;
+                byte[]? originalAssetGuid = null;
 
                 for (int i = 1; i < nodes.Count; i++)
                 {
@@ -379,6 +397,27 @@ namespace AssetStudio
                         case "image_data":
                             TypeTreeHelper.TrySkipBlob(nodes, nextSibling, reader, ref i, out imageDataUnderscoreOffset, out imageDataUnderscoreSize);
                             break;
+                        case "m_OriginalWidth":
+                            if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref i, out originalWidth))
+                                return false;
+                            break;
+                        case "m_OriginalHeight":
+                            if (!TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref i, out originalHeight))
+                                return false;
+                            break;
+                        case "m_OriginalAssetGuid":
+                            {
+                                long guidStart = reader.Position;
+                                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                                long guidEnd = reader.Position;
+                                if (guidEnd - guidStart == 16 && reader.BaseStream.CanSeek)
+                                {
+                                    reader.Position = guidStart;
+                                    originalAssetGuid = reader.ReadBytes(16);
+                                    reader.Position = guidEnd;
+                                }
+                            }
+                            break;
                         default:
                             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                             break;
@@ -430,6 +469,9 @@ namespace AssetStudio
                 m_TextureSettings = textureSettings ?? new GLTextureSettings();
                 m_StreamData = streamData;
                 m_PlatformBlob = platformBlob;
+                m_OriginalWidth = originalWidth;
+                m_OriginalHeight = originalHeight;
+                m_OriginalAssetGuid = originalAssetGuid;
                 image_data = resourceReader;
                 return true;
             }
