@@ -101,6 +101,7 @@ namespace AssetStudio
 
         public void Clear()
         {
+            MonoBehaviourConverter.ClearCache(this);
             foreach (var pair in moduleDic)
             {
                 pair.Value.Dispose();

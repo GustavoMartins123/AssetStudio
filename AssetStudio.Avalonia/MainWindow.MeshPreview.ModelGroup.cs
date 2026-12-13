@@ -322,9 +322,30 @@ public partial class MainWindow
                 continue;
             }
 
+            // Never bind or materialize handles belonging to a different file on disk that merely shares fileName
+            // (e.g., level1 / sharedassets0.assets present in both base game and DLC/mod subdirectories).
+            if (!string.IsNullOrEmpty(handle.OriginalPath)
+                && !string.IsNullOrEmpty(sourceFile.originalPath)
+                && !string.Equals(handle.OriginalPath, sourceFile.originalPath, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!sourceFile.ObjectInfoDic.TryGetValue(handle.PathID, out var localInfo)
+                || localInfo.classID != (int)handle.Type
+                || localInfo.byteStart != handle.ByteStart
+                || localInfo.byteSize != (uint)handle.ByteSize)
+            {
+                continue;
+            }
+
             if (handle.SourceFile?.reader == null)
             {
                 handle.SourceFile = sourceFile;
+            }
+            else if (!ReferenceEquals(handle.SourceFile, sourceFile))
+            {
+                continue;
             }
 
             try

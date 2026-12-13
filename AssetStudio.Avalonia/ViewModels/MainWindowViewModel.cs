@@ -335,6 +335,8 @@ namespace AssetStudio.Avalonia.ViewModels
             MeshPreview = meshPreview ?? new MeshPreviewViewModel(effectiveDispatch);
             Scene3DPreview = new Scene3DPreviewViewModel();
             Live2DPreview = new Live2DPreviewViewModel();
+            UiCanvasPreview = new UiCanvasPreviewViewModel();
+            ParticleSystemPreview = new ParticleSystemPreviewViewModel();
             Export = export ?? new ExportViewModel(effectiveDispatch);
             SceneHierarchy = sceneHierarchy ?? new SceneHierarchyViewModel(effectiveDispatch);
             ProjectSession = projectSession ?? new ProjectSessionViewModel(effectiveDispatch);
@@ -596,6 +598,10 @@ namespace AssetStudio.Avalonia.ViewModels
         public EditHistoryViewModel EditHistory { get; } = new();
 
         public Live2DPreviewViewModel Live2DPreview { get; }
+
+        public UiCanvasPreviewViewModel UiCanvasPreview { get; }
+
+        public ParticleSystemPreviewViewModel ParticleSystemPreview { get; }
 
         public ExportViewModel Export { get; }
 
@@ -2586,6 +2592,8 @@ namespace AssetStudio.Avalonia.ViewModels
             MeshPreview.Reset();
             Scene3DPreview.ClearScene(clearProjectCameras: true);
             Live2DPreview.IsActive = false;
+            UiCanvasPreview.Clear();
+            ParticleSystemPreview.Clear();
             Export.Reset();
             SceneHierarchy.Reset();
             ProjectSession.ResetSession(keepSavedProjects);
@@ -2623,6 +2631,8 @@ namespace AssetStudio.Avalonia.ViewModels
             MeshPreview.Reset();
             Scene3DPreview.ClearScene(clearProjectCameras: true);
             Live2DPreview.Dispose();
+            UiCanvasPreview.Dispose();
+            ParticleSystemPreview.Dispose();
             SceneHierarchy.Reset();
             ProjectSession.ResetSession();
             MediaPlayback.Reset();

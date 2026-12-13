@@ -54,7 +54,9 @@ namespace AssetStudio.Modding
                 or ClassIDType.Avatar
                 or ClassIDType.AnimatorController
                 or ClassIDType.AnimatorOverrideController
-                or ClassIDType.RuntimeAnimatorController;
+                or ClassIDType.RuntimeAnimatorController
+                or ClassIDType.Canvas
+                or ClassIDType.ParticleSystem;
         }
 
         public static IEnumerable<(AssetHandle Handle, int Ordinal)> EnumerateAssetHandles(
@@ -545,12 +547,54 @@ namespace AssetStudio.Modding
                     assetItem.Name = m_MonoBehaviour.GetDisplayName();
                     exportable = true;
                     break;
+                case AssetStudio.Object uiOrParticle when uiOrParticle.type is ClassIDType.Canvas or ClassIDType.ParticleSystem:
+                    assetItem.Name = TryReadComponentOwnerGameObjectName(uiOrParticle, file, readUnloadedReferences)
+                        ?? uiOrParticle.type.ToString();
+                    exportable = true;
+                    break;
                 case NamedObject m_NamedObject:
                     assetItem.Name = m_NamedObject.m_Name;
                     break;
             }
 
             return exportable;
+        }
+
+        private static string? TryReadComponentOwnerGameObjectName(
+            AssetStudio.Object componentObj,
+            SerializedFile file,
+            bool readUnloadedReferences)
+        {
+            if (componentObj == null || file == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (file.ObjectInfoDic.TryGetValue(componentObj.m_PathID, out var info))
+                {
+                    using var cloned = file.reader.Clone();
+                    var reader = new ObjectReader(cloned, file, info);
+                    reader.Reset();
+                    if (reader.platform == BuildTarget.NoTarget)
+                    {
+                        reader.ReadUInt32(); // m_ObjectHideFlags
+                    }
+                    var goPtr = new PPtr<GameObject>(reader);
+                    if (TryResolveLocalObject(file, goPtr, out GameObject? ownerGo, readUnloadedReferences)
+                        && ownerGo != null
+                        && !string.IsNullOrWhiteSpace(ownerGo.m_Name))
+                    {
+                        return ownerGo.m_Name;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
         }
 
         public static List<(PPtr<AssetStudio.Object>, string)> CollectAssetBundleContainers(AssetBundle assetBundle)

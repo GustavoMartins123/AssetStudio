@@ -30,7 +30,7 @@ namespace AssetStudio.Tests
             Assert.Equal(PreviewSessionViewModel.DefaultPlaceholderTitle, vm.PreviewTitle);
 
             var allKinds = Enum.GetValues<PreviewSurfaceKind>();
-            Assert.Equal(16, allKinds.Length);
+            Assert.Equal(18, allKinds.Length);
 
             foreach (var kind in allKinds)
             {

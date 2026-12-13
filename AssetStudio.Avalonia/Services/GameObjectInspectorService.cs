@@ -100,6 +100,10 @@ namespace AssetStudio.Avalonia.Services
         public int ChildCount { get; init; }
         public string HeaderMetadataLine { get; init; } = string.Empty;
         public string LazyNoticeText { get; init; } = string.Empty;
+        public bool HasUiComponents { get; init; }
+        public bool HasParticleComponents { get; init; }
+        public bool ShowUiPreviewAction => HasUiComponents || !HasGameObjectData;
+        public bool ShowParticlePreviewAction => HasParticleComponents || !HasGameObjectData;
         public GameObjectTransformSnapshot Transform { get; init; } = GameObjectTransformSnapshot.None;
         public IReadOnlyList<GameObjectComponentInfo> Components { get; init; } = Array.Empty<GameObjectComponentInfo>();
 
@@ -248,6 +252,21 @@ namespace AssetStudio.Avalonia.Services
                 ? $"{unresolvedComponentCount.ToString(CultureInfo.InvariantCulture)} component(s) not materialized in memory (Lazy Mode) — click any link to inspect on demand."
                 : string.Empty;
 
+            var hasUiComponents = transformSnapshot.IsRectTransform;
+            var hasParticleComponents = false;
+            for (var c = 0; c < components.Count; c++)
+            {
+                var ct = components[c].ComponentType;
+                if (ct is ClassIDType.Canvas or ClassIDType.RectTransform or ClassIDType.CanvasGroup or ClassIDType.CanvasRenderer)
+                {
+                    hasUiComponents = true;
+                }
+                else if (ct is ClassIDType.ParticleSystem or ClassIDType.ParticleSystemRenderer)
+                {
+                    hasParticleComponents = true;
+                }
+            }
+
             return new GameObjectInspectorSnapshot
             {
                 Name = goName,
@@ -258,6 +277,8 @@ namespace AssetStudio.Avalonia.Services
                 HierarchyPath = !string.IsNullOrWhiteSpace(hierarchyPath) ? hierarchyPath! : goName,
                 SourceFileName = sourceFileName,
                 PathId = gameObject.m_PathID,
+                HasUiComponents = hasUiComponents,
+                HasParticleComponents = hasParticleComponents,
                 AssetUniqueId = uniqueId,
                 GameObjectTarget = goTarget,
                 ChildCount = effectiveChildCount,

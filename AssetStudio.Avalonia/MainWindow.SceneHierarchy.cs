@@ -91,6 +91,8 @@ public partial class MainWindow
         SceneHierarchy.ExportSelectedSceneUnityProjectHandlerAsync = ExportSelectedSceneUnityProjectFromHierarchyAsync;
         SceneHierarchy.ExportSelectedSceneUnityPackageHandlerAsync = ExportSelectedSceneUnityPackageFromHierarchyAsync;
         SceneHierarchy.PreviewSelectedScene3DHandlerAsync = PreviewSceneHierarchyNodeIn3DAsync;
+        SceneHierarchy.PreviewSelectedUiHandlerAsync = PreviewSceneHierarchyNodeUiAsync;
+        SceneHierarchy.PreviewSelectedParticlesHandlerAsync = PreviewSceneHierarchyNodeParticlesAsync;
         SceneHierarchy.ShowContainerAssetInListHandlerAsync = ShowContainerLeafInAssetListAsync;
         SceneHierarchy.CopyContainerPathHandlerAsync = CopyContainerNodePathAsync;
         SceneHierarchy.ExportContainerAssetHandlerAsync = ExportContainerLeafAssetAsync;

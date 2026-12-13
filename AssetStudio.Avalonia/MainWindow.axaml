@@ -686,6 +686,24 @@
                                         Command="{Binding SceneHierarchy.PreviewSelectedScene3DCommand}"
                                         IsVisible="{Binding SceneHierarchy.IsScenesMode}"
                                         ToolTip.Tip="Preview the selected scene in 3D Free Camera (loads on demand in Lazy Mode)" />
+                                <Button x:Name="SceneHierarchyPreviewUiButton"
+                                        Classes="toolbar-btn"
+                                        Height="24"
+                                        Padding="7,1"
+                                        FontSize="11"
+                                        Content="UI"
+                                        Command="{Binding SceneHierarchy.PreviewSelectedUiCommand}"
+                                        IsVisible="{Binding SceneHierarchy.IsScenesMode}"
+                                        ToolTip.Tip="Preview UI Canvas / RectTransform / TextMeshPro in the selected scene or node" />
+                                <Button x:Name="SceneHierarchyPreviewFxButton"
+                                        Classes="toolbar-btn"
+                                        Height="24"
+                                        Padding="7,1"
+                                        FontSize="11"
+                                        Content="FX"
+                                        Command="{Binding SceneHierarchy.PreviewSelectedParticlesCommand}"
+                                        IsVisible="{Binding SceneHierarchy.IsScenesMode}"
+                                        ToolTip.Tip="Preview ParticleSystem VFX in the selected scene or node" />
                                 <Button x:Name="SceneHierarchyRefreshButton"
                                         Classes="toolbar-btn"
                                         Height="24"
@@ -725,6 +743,10 @@
                                                   Command="{Binding SceneHierarchy.PreviewSelectedScene3DCommand}" />
                                         <MenuItem Header="Preview Selected Subtree in 3D"
                                                   Command="{Binding SceneHierarchy.PreviewSelectedSubtree3DCommand}" />
+                                        <MenuItem Header="Preview UI (Canvas / RectTransform)"
+                                                  Command="{Binding SceneHierarchy.PreviewSelectedUiCommand}" />
+                                        <MenuItem Header="Preview Particles (VFX)"
+                                                  Command="{Binding SceneHierarchy.PreviewSelectedParticlesCommand}" />
                                         <MenuItem Header="Load Scene Hierarchy"
                                                   Command="{Binding SceneHierarchy.LoadSelectedSceneCommand}"
                                                   IsVisible="{Binding SceneHierarchy.CanLoadSelectedScene}" />
@@ -1318,6 +1340,16 @@
                                                         Content="Preview 3D"
                                                         ToolTip.Tip="Preview this Scene or GameObject subtree in 3D Free Camera (loads on demand in Lazy Mode)"
                                                         Command="{Binding SceneHierarchy.PreviewSelectedSubtree3DCommand}" />
+                                                <Button Classes="toolbar-btn"
+                                                        Content="Preview UI"
+                                                        IsVisible="{Binding PreviewSession.InspectedGameObject.ShowUiPreviewAction}"
+                                                        ToolTip.Tip="Render this UI Canvas / RectTransform hierarchy visually (auto-loads scene in Lazy Mode)"
+                                                        Command="{Binding SceneHierarchy.PreviewSelectedUiCommand}" />
+                                                <Button Classes="toolbar-btn"
+                                                        Content="Preview Particles"
+                                                        IsVisible="{Binding PreviewSession.InspectedGameObject.ShowParticlePreviewAction}"
+                                                        ToolTip.Tip="Simulate and render ParticleSystem VFX visually (auto-loads scene in Lazy Mode)"
+                                                        Command="{Binding SceneHierarchy.PreviewSelectedParticlesCommand}" />
                                                 <Button Classes="toolbar-btn"
                                                         Content="Preview Full Scene"
                                                         ToolTip.Tip="Preview the entire parent Scene in 3D Free Camera"
@@ -1953,6 +1985,207 @@
                                     <Slider Grid.Column="0" Minimum="0" Maximum="{Binding Live2DPreview.DurationSeconds}" Value="{Binding Live2DPreview.CurrentTimeSeconds, Mode=TwoWay}" IsEnabled="{Binding Live2DPreview.HasActiveMotionDuration}" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="1" Text="{Binding Live2DPreview.TimeDisplayText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="2" Text="{Binding Live2DPreview.StatusSummary}" FontSize="11" Opacity="0.8" VerticalAlignment="Center" />
+                                </Grid>
+                            </Grid>
+                        </Border>
+                        <!-- Interactive Unity UI Canvas / RectTransform / TextMeshPro Preview Panel -->
+                        <Border x:Name="UiCanvasPreviewPanel"
+                                Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                IsVisible="{Binding UiCanvasPreview.IsActive}">
+                            <Grid RowDefinitions="Auto,Auto,*,Auto" ColumnDefinitions="*,270">
+                                <Border Grid.Row="0" Grid.ColumnSpan="2" Classes="inspector-card" Margin="6,6,6,4" Padding="8,5">
+                                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="UI Canvas:" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                        <ComboBox Width="190"
+                                                  IsVisible="{Binding UiCanvasPreview.HasMultipleTargets}"
+                                                  ItemsSource="{Binding UiCanvasPreview.TargetOptions}"
+                                                  SelectedItem="{Binding UiCanvasPreview.SelectedTargetOption, Mode=TwoWay}"
+                                                  Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:UiPreviewTargetOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding Label, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock Text="{Binding UiCanvasPreview.Title}" IsVisible="{Binding !UiCanvasPreview.HasMultipleTargets}" FontSize="12" MaxWidth="200" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                        <TextBlock Text="Res:" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ComboBox Width="155" ItemsSource="{Binding UiCanvasPreview.ResolutionPresets}" SelectedItem="{Binding UiCanvasPreview.SelectedResolutionPreset, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:UiResolutionPreset" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding Label, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock Text="BG:" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ComboBox Width="92" ItemsSource="{Binding UiCanvasPreview.BackdropOptions}" SelectedItem="{Binding UiCanvasPreview.SelectedBackdropOption, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:UiBackdropOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding Label, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <CheckBox Content="Bounds" IsChecked="{Binding UiCanvasPreview.ShowBounds, Mode=TwoWay}" FontSize="11" Margin="0,0,6,0" />
+                                        <CheckBox Content="Anchors" IsChecked="{Binding UiCanvasPreview.ShowAnchors, Mode=TwoWay}" FontSize="11" Margin="0,0,6,0" />
+                                        <CheckBox Content="Inactive" IsChecked="{Binding UiCanvasPreview.ShowInactive, Mode=TwoWay}" FontSize="11" Margin="0,0,8,0" />
+                                        <TextBlock Text="{Binding UiCanvasPreview.ZoomText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                        <Button Content="Fit / Reset" Height="24" Padding="7,1" FontSize="11" Command="{Binding UiCanvasPreview.ResetViewCommand}" Margin="0,0,4,0" />
+                                        <Button Content="Export PNG" Height="24" Padding="7,1" FontSize="11" Command="{Binding UiCanvasPreview.ExportPngCommand}" Margin="0,0,4,0" />
+                                        <Button Content="Export Unity..." Height="24" Padding="7,1" FontSize="11" Command="{Binding UiCanvasPreview.ExportUnityCommand}" Margin="0,0,4,0" ToolTip.Tip="Export this UI Canvas hierarchy + Sprites/Fonts as a Unity Project / Prefab" />
+                                        <Button Content="Close" Height="24" Padding="7,1" FontSize="11" Command="{Binding UiCanvasPreview.CloseCommand}" />
+                                    </WrapPanel>
+                                </Border>
+                                <Border Grid.Row="1" Grid.ColumnSpan="2" Margin="6,0,6,4" Padding="8,4" CornerRadius="4"
+                                        Background="#2C2514" BorderBrush="#7A5A1A" BorderThickness="1"
+                                        IsVisible="{Binding UiCanvasPreview.HasDiagnosticNotice}">
+                                    <TextBlock Text="{Binding UiCanvasPreview.DiagnosticNotice}" FontSize="11" Foreground="#F6D27E" TextWrapping="Wrap" />
+                                </Border>
+                                <Border x:Name="UiCanvasPreviewViewport"
+                                        Grid.Row="2"
+                                        Grid.Column="0"
+                                        Margin="6,0,4,4"
+                                        Background="#181B22"
+                                        CornerRadius="4"
+                                        ClipToBounds="True"
+                                        ToolTip.Tip="Left-click: Select UI element • Right/Middle-drag: Pan • Mouse wheel: Zoom">
+                                    <Image x:Name="UiCanvasPreviewImage" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                                </Border>
+                                <Border Grid.Row="2" Grid.Column="1" Classes="inspector-card" Margin="0,0,6,4" Padding="6">
+                                    <Grid RowDefinitions="Auto,Auto,*,Auto,145" RowSpacing="4">
+                                        <TextBlock Grid.Row="0" Text="UI Hierarchy" FontWeight="SemiBold" FontSize="12" />
+                                        <TextBox Grid.Row="1" PlaceholderText="Filter UI elements..." Text="{Binding UiCanvasPreview.SearchText, Mode=TwoWay}" FontSize="11" />
+                                        <ListBox Grid.Row="2"
+                                                 ItemsSource="{Binding UiCanvasPreview.HierarchyRows}"
+                                                 SelectedItem="{Binding UiCanvasPreview.SelectedNodeRow, Mode=TwoWay}"
+                                                 Background="Transparent"
+                                                 BorderThickness="0">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:UiHierarchyTreeRow" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding DisplayText, Mode=OneTime}" FontSize="11" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding HierarchyPath, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+                                        <TextBlock Grid.Row="3" Text="Selected Element" FontWeight="SemiBold" FontSize="11" Margin="0,2,0,0" />
+                                        <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Auto">
+                                            <TextBlock Text="{Binding UiCanvasPreview.SelectedNodeInspectorText}"
+                                                       FontFamily="{StaticResource AppMonoFontFamily}"
+                                                       FontSize="10"
+                                                       TextWrapping="Wrap"
+                                                       Opacity="0.9" />
+                                        </ScrollViewer>
+                                    </Grid>
+                                </Border>
+                                <Grid Grid.Row="3" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto" Margin="8,2,8,6" ColumnSpacing="8">
+                                    <TextBlock Grid.Column="0" Text="{Binding UiCanvasPreview.StatusSummary}" FontSize="11" Opacity="0.85" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Column="1" Text="LMB: Select • RMB/MMB: Pan • Wheel: Zoom" FontSize="10" Opacity="0.65" VerticalAlignment="Center" />
+                                </Grid>
+                            </Grid>
+                        </Border>
+                        <!-- Interactive Unity ParticleSystem VFX Preview Panel -->
+                        <Border x:Name="ParticleSystemPreviewPanel"
+                                Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                IsVisible="{Binding ParticleSystemPreview.IsActive}">
+                            <Grid RowDefinitions="Auto,Auto,*,Auto" ColumnDefinitions="*,260">
+                                <Border Grid.Row="0" Grid.ColumnSpan="2" Classes="inspector-card" Margin="6,6,6,4" Padding="8,5">
+                                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="Particles:" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                        <ComboBox Width="190"
+                                                  IsVisible="{Binding ParticleSystemPreview.HasMultipleTargets}"
+                                                  ItemsSource="{Binding ParticleSystemPreview.TargetOptions}"
+                                                  SelectedItem="{Binding ParticleSystemPreview.SelectedTargetOption, Mode=TwoWay}"
+                                                  Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ParticlePreviewTargetOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding Label, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock Text="{Binding ParticleSystemPreview.Title}" IsVisible="{Binding !ParticleSystemPreview.HasMultipleTargets}" FontSize="12" MaxWidth="180" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                        <Button Content="{Binding ParticleSystemPreview.PlayPauseButtonText}" Height="24" Padding="8,1" Command="{Binding ParticleSystemPreview.TogglePlayPauseCommand}" Margin="0,0,4,0" />
+                                        <Button Content="Restart" Height="24" Padding="7,1" FontSize="11" Command="{Binding ParticleSystemPreview.RestartCommand}" Margin="0,0,6,0" />
+                                        <CheckBox Content="Loop" IsChecked="{Binding ParticleSystemPreview.IsLooping, Mode=TwoWay}" FontSize="11" Margin="0,0,6,0" />
+                                        <TextBlock Text="Speed:" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ComboBox Width="74" ItemsSource="{Binding ParticleSystemPreview.SpeedOptions}" SelectedItem="{Binding ParticleSystemPreview.SelectedSpeedOption, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ParticleSpeedOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock Text="Blend:" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ComboBox Width="92" ItemsSource="{Binding ParticleSystemPreview.BlendOverrideOptions}" SelectedItem="{Binding ParticleSystemPreview.SelectedBlendOverrideOption, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ParticleBlendOverrideOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock Text="BG:" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ComboBox Width="90" ItemsSource="{Binding ParticleSystemPreview.BackdropOptions}" SelectedItem="{Binding ParticleSystemPreview.SelectedBackdropOption, Mode=TwoWay}" Margin="0,0,8,0">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ParticleBackdropOption" x:CompileBindings="True">
+                                                    <TextBlock Text="{Binding DisplayName, Mode=OneTime}" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <CheckBox Content="Grid" IsChecked="{Binding ParticleSystemPreview.ShowGrid, Mode=TwoWay}" FontSize="11" Margin="0,0,6,0" />
+                                        <CheckBox Content="Emitter Shape" IsChecked="{Binding ParticleSystemPreview.ShowEmitterShapes, Mode=TwoWay}" FontSize="11" Margin="0,0,8,0" />
+                                        <Button Content="Reset Cam" Height="24" Padding="7,1" FontSize="11" Command="{Binding ParticleSystemPreview.ResetCameraCommand}" Margin="0,0,4,0" />
+                                        <Button Content="Export PNG" Height="24" Padding="7,1" FontSize="11" Command="{Binding ParticleSystemPreview.ExportPngCommand}" Margin="0,0,4,0" />
+                                        <Button Content="Export Unity..." Height="24" Padding="7,1" FontSize="11" Command="{Binding ParticleSystemPreview.ExportUnityCommand}" Margin="0,0,4,0" ToolTip.Tip="Export this ParticleSystem VFX + Materials/Textures as a Unity Project / Prefab" />
+                                        <Button Content="Close" Height="24" Padding="7,1" FontSize="11" Command="{Binding ParticleSystemPreview.CloseCommand}" />
+                                    </WrapPanel>
+                                </Border>
+                                <Border Grid.Row="1" Grid.ColumnSpan="2" Margin="6,0,6,4" Padding="8,4" CornerRadius="4"
+                                        Background="#2C2514" BorderBrush="#7A5A1A" BorderThickness="1"
+                                        IsVisible="{Binding ParticleSystemPreview.HasDiagnosticNotice}">
+                                    <TextBlock Text="{Binding ParticleSystemPreview.DiagnosticNotice}" FontSize="11" Foreground="#F6D27E" TextWrapping="Wrap" />
+                                </Border>
+                                <Border x:Name="ParticlePreviewViewport"
+                                        Grid.Row="2"
+                                        Grid.Column="0"
+                                        Margin="6,0,4,4"
+                                        Background="#10131A"
+                                        CornerRadius="4"
+                                        ClipToBounds="True"
+                                        ToolTip.Tip="Left-drag: 3D Orbit • Right/Middle-drag: Pan • Mouse wheel: Zoom">
+                                    <Image x:Name="ParticlePreviewImage" Stretch="Fill" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                                </Border>
+                                <Border Grid.Row="2" Grid.Column="1" Classes="inspector-card" Margin="0,0,6,4" Padding="6">
+                                    <Grid RowDefinitions="Auto,*" RowSpacing="4">
+                                        <TextBlock Grid.Row="0" Text="Emitters" FontWeight="SemiBold" FontSize="12" />
+                                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                                            <ItemsControl ItemsSource="{Binding ParticleSystemPreview.Emitters}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:ParticleEmitterToggleItem" x:CompileBindings="True">
+                                                        <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                                BorderThickness="1"
+                                                                CornerRadius="4"
+                                                                Padding="6,4"
+                                                                Margin="0,0,0,5">
+                                                            <StackPanel Spacing="2">
+                                                                <Grid ColumnDefinitions="*,Auto">
+                                                                    <CheckBox Grid.Column="0" Content="{Binding Name, Mode=OneTime}" IsChecked="{Binding IsEnabled, Mode=TwoWay}" FontSize="11" FontWeight="SemiBold" />
+                                                                    <TextBlock Grid.Column="1" Text="{Binding ActiveCount}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Opacity="0.8" VerticalAlignment="Center" />
+                                                                </Grid>
+                                                                <TextBlock Text="{Binding ModuleSummary, Mode=OneTime}" FontSize="10" Opacity="0.78" TextWrapping="Wrap" />
+                                                                <TextBlock Text="{Binding BlendLabel, Mode=OneTime}" FontSize="9" Opacity="0.65" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </Grid>
+                                </Border>
+                                <Grid Grid.Row="3" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" Margin="8,2,8,6" ColumnSpacing="8">
+                                    <Slider Grid.Column="0" Minimum="0" Maximum="{Binding ParticleSystemPreview.DurationSeconds}" Value="{Binding ParticleSystemPreview.CurrentTimeSeconds, Mode=TwoWay}" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding ParticleSystemPreview.TimeDisplayText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="11" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2" Text="{Binding ParticleSystemPreview.StatusSummary}" FontSize="11" Opacity="0.82" VerticalAlignment="Center" />
                                 </Grid>
                             </Grid>
                         </Border>

@@ -139,7 +139,8 @@ public partial class MainWindow : Window
             CancelPendingPreview();
             if (!ViewModel.Scene3DPreview.IsSceneModeActive
                 && !ViewModel.Scene3DPreview.IsLoading
-                && !ViewModel.Live2DPreview.IsActive)
+                && !ViewModel.Live2DPreview.IsActive
+                && !IsUiOrParticlePreviewActive)
             {
                 ClearPreview("Preview Panel");
             }
@@ -166,6 +167,7 @@ public partial class MainWindow : Window
                 }
                 CancelPendingPreview();
                 GLPreviewControl?.SuspendForHiddenTab();
+                SuspendUiAndParticlePreviewForHiddenTab();
                 await UpdateDumpForSelectedAsset();
             }
             else if (RightTabControl.SelectedIndex == 2)
@@ -179,6 +181,7 @@ public partial class MainWindow : Window
                 }
                 CancelPendingPreview();
                 GLPreviewControl?.SuspendForHiddenTab();
+                SuspendUiAndParticlePreviewForHiddenTab();
                 await UpdateReferencesForActiveSelectionAsync();
             }
             else if (RightTabControl.SelectedIndex == 3)
@@ -192,6 +195,7 @@ public partial class MainWindow : Window
                 }
                 CancelPendingPreview();
                 GLPreviewControl?.SuspendForHiddenTab();
+                SuspendUiAndParticlePreviewForHiddenTab();
                 await UpdateScriptForActiveSelectionAsync();
             }
             else if (RightTabControl.SelectedIndex == 0)
@@ -245,6 +249,12 @@ public partial class MainWindow : Window
                     return;
                 }
 
+                if (IsUiOrParticlePreviewActive)
+                {
+                    ResumeUiAndParticlePreviewAfterHiddenTab();
+                    return;
+                }
+
                 if (!string.IsNullOrEmpty(_currentlySelectedUniqueID)
                     && string.Equals(_lastPreviewedAssetUniqueId, _currentlySelectedUniqueID, StringComparison.Ordinal))
                 {
@@ -274,7 +284,8 @@ public partial class MainWindow : Window
         {
             if (ViewModel.Scene3DPreview.IsSceneModeActive
                 || ViewModel.Scene3DPreview.IsLoading
-                || ViewModel.Live2DPreview.IsActive)
+                || ViewModel.Live2DPreview.IsActive
+                || IsUiOrParticlePreviewActive)
             {
                 return;
             }
@@ -1123,6 +1134,11 @@ public partial class MainWindow : Window
                         loadedReady.Dispose();
                         return;
                     }
+                    if (rawParts.Count == 0
+                        && TryOpenUiOrParticlePreviewForNonMeshGameObjectBackground(assetItem, rootGo, requestId, previewVersion, token))
+                    {
+                        return;
+                    }
                 }
 
                 // Fallback to structured text summary when Prefab / GameObject has 0 renderable meshes
@@ -1432,6 +1448,15 @@ public partial class MainWindow : Window
                     break;
                 case AnimationClip m_AnimationClip:
                     PreviewAnimationClip(m_AnimationClip);
+                    break;
+                case RectTransform m_RectTransform:
+                    PreviewUiObjectAsync(assetItem, m_RectTransform);
+                    break;
+                case Object obj when obj.type is ClassIDType.Canvas or ClassIDType.CanvasGroup or ClassIDType.CanvasRenderer:
+                    PreviewUiObjectAsync(assetItem, obj);
+                    break;
+                case Object obj when obj.type is ClassIDType.ParticleSystem or ClassIDType.ParticleSystemRenderer:
+                    PreviewParticleObjectAsync(assetItem, obj);
                     break;
                 default:
                     PreviewDefaultDumpAsync(assetItem, asset, fbxHeader);

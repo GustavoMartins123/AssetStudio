@@ -244,6 +244,21 @@ public sealed partial class UnityProjectExporterService
             case ExportedComponentKind.TerrainMeshRenderer:
                 WriteTerrainMeshRendererYaml(sw, comp);
                 break;
+            case ExportedComponentKind.Canvas:
+                WriteCanvasYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.CanvasGroup:
+                WriteCanvasGroupYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.CanvasRenderer:
+                WriteCanvasRendererYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.ParticleSystem:
+                WriteParticleSystemYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.ParticleSystemRenderer:
+                WriteParticleSystemRendererYaml(sw, comp, state);
+                break;
         }
     }
 
@@ -1847,6 +1862,65 @@ public sealed partial class UnityProjectExporterService
             sw.Write(texAsset.Guid);
             sw.Write(", type: 3}");
             return;
+        }
+
+        if (state.SpritesByKey.TryGetValue(key, out var spriteAsset) && spriteAsset.Exported)
+        {
+            sw.Write("{fileID: 21300000, guid: ");
+            sw.Write(spriteAsset.Guid);
+            sw.Write(", type: 3}");
+            return;
+        }
+
+        if (state.FontsByKey.TryGetValue(key, out var fontAsset) && fontAsset.Exported)
+        {
+            sw.Write("{fileID: 12800000, guid: ");
+            sw.Write(fontAsset.Guid);
+            sw.Write(", type: 3}");
+            return;
+        }
+
+        if (ownerFile != null)
+        {
+            var resolved = ResolveExternalOrLocalObject(ownerFile, fileId, pathId, state);
+            if (resolved != null)
+            {
+                if (resolved is Sprite sp && state.SpritesByRef.TryGetValue(sp, out var spByRef) && spByRef.Exported)
+                {
+                    sw.Write("{fileID: 21300000, guid: ");
+                    sw.Write(spByRef.Guid);
+                    sw.Write(", type: 3}");
+                    return;
+                }
+                if (resolved is Texture2D t2d && state.TexturesByRef.TryGetValue(t2d, out var texByRef) && texByRef.Exported)
+                {
+                    sw.Write("{fileID: 2800000, guid: ");
+                    sw.Write(texByRef.Guid);
+                    sw.Write(", type: 3}");
+                    return;
+                }
+                if (resolved is Font fnt && state.FontsByRef.TryGetValue(fnt, out var fntByRef) && fntByRef.Exported)
+                {
+                    sw.Write("{fileID: 12800000, guid: ");
+                    sw.Write(fntByRef.Guid);
+                    sw.Write(", type: 3}");
+                    return;
+                }
+                if (resolved is Material m && state.MaterialsByRef.TryGetValue(m, out var matByRef))
+                {
+                    sw.Write("{fileID: 2100000, guid: ");
+                    sw.Write(matByRef.Guid);
+                    sw.Write(", type: 2}");
+                    return;
+                }
+                if (resolved is Mesh msh && state.MeshesByRef.TryGetValue(msh, out var mshByRef) && mshByRef.Exported)
+                {
+                    sw.Write("{fileID: 4300000, guid: ");
+                    sw.Write(mshByRef.Guid);
+                    sw.Write(", type: 3}");
+                    return;
+                }
+            }
         }
 
         sw.Write("{fileID: 0}");

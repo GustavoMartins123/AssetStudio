@@ -38,6 +38,7 @@ public partial class MainWindow
         InitializeScene3DSessionEditHooks();
         InitializeScene3DAnimationHooks();
         InitializeScene3DShaderViewHooks();
+        InitializeUiAndParticlePreviewHooks();
         ViewModel.Scene3DPreview.FiltersChanged += () =>
         {
             GLPreviewControl.SyncScene3DSettingsFromViewModel();
@@ -143,6 +144,7 @@ public partial class MainWindow
             ViewModel.Live2DPreview.IsActive = false;
             _live2DPreviewTimer?.Stop();
         }
+        ClearUiAndParticlePreviewState();
     }
 
     internal Task OpenFullScene3DPreviewCommandHandlerAsync()
@@ -225,6 +227,7 @@ public partial class MainWindow
         PreviewSession.ShaderPreview.Clear();
         ViewModel.Live2DPreview.IsActive = false;
         _live2DPreviewTimer?.Stop();
+        ClearUiAndParticlePreviewState();
         Stop2DAnimation();
         HideAnimationPlayback();
         GLPreviewControl.StopAnimation();

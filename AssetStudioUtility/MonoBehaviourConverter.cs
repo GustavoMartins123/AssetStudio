@@ -1,15 +1,73 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Mono.Cecil;
 
 namespace AssetStudio
 {
     public static class MonoBehaviourConverter
     {
+        private readonly record struct TypeTreeCacheKey(
+            string AssemblyName,
+            string FullTypeName,
+            int V0,
+            int V1,
+            int V2,
+            int V3);
+
+        private static readonly ConditionalWeakTable<AssemblyLoader, ConcurrentDictionary<TypeTreeCacheKey, TypeTree>> s_typeTreeCache = new();
+
+        public static void ClearCache(AssemblyLoader? assemblyLoader)
+        {
+            if (assemblyLoader != null && s_typeTreeCache.TryGetValue(assemblyLoader, out var dict))
+            {
+                dict.Clear();
+            }
+        }
+
         public static TypeTree ConvertToTypeTree(this MonoBehaviour m_MonoBehaviour, AssemblyLoader assemblyLoader)
         {
             m_MonoBehaviour.m_Script.TryGet(out var script);
-            return m_MonoBehaviour.ConvertToTypeTree(script, assemblyLoader.GetTypeDefinition);
+            return m_MonoBehaviour.ConvertToTypeTree(script, assemblyLoader);
+        }
+
+        public static TypeTree ConvertToTypeTree(this MonoBehaviour m_MonoBehaviour, MonoScript? script, AssemblyLoader assemblyLoader)
+        {
+            if (script == null || assemblyLoader == null || !assemblyLoader.Loaded)
+            {
+                return m_MonoBehaviour.ConvertToTypeTree(script, assemblyLoader != null ? assemblyLoader.GetTypeDefinition : static (_, _) => null);
+            }
+
+            var ver = m_MonoBehaviour.version;
+            int v0 = ver is { Length: > 0 } ? ver[0] : 0;
+            int v1 = ver is { Length: > 1 } ? ver[1] : 0;
+            int v2 = ver is { Length: > 2 } ? ver[2] : 0;
+            int v3 = ver is { Length: > 3 } ? ver[3] : 0;
+            string asmName = script.m_AssemblyName ?? string.Empty;
+            string fullType = string.IsNullOrEmpty(script.m_Namespace)
+                ? (script.m_ClassName ?? string.Empty)
+                : $"{script.m_Namespace}.{script.m_ClassName}";
+
+            var key = new TypeTreeCacheKey(asmName, fullType, v0, v1, v2, v3);
+            var cache = s_typeTreeCache.GetOrCreateValue(assemblyLoader);
+            if (cache.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
+            TypeTree built;
+            lock (assemblyLoader)
+            {
+                if (cache.TryGetValue(key, out cached))
+                {
+                    return cached;
+                }
+
+                built = m_MonoBehaviour.ConvertToTypeTree(script, assemblyLoader.GetTypeDefinition);
+                cache[key] = built;
+            }
+            return built;
         }
 
         public static TypeTree ConvertToTypeTree(this MonoBehaviour m_MonoBehaviour, MonoScript? script,
@@ -29,7 +87,7 @@ namespace AssetStudio
                 }
             }
             var version = m_MonoBehaviour.version;
-            var referencedTrees = new System.Collections.Concurrent.ConcurrentDictionary<(string, string, string), TypeTree?>();
+            var referencedTrees = new ConcurrentDictionary<(string, string, string), TypeTree?>();
             m_Type.ReferencedTypeResolver = (className, nsName, asmName) => referencedTrees.GetOrAdd(
                 (className, nsName, asmName),
                 key => ConvertReferencedTypeToTypeTree(resolveType, version, key.Item1, key.Item2, key.Item3));

@@ -43,6 +43,8 @@ public sealed class UnityProjectExportOptions
     public bool ExportTerrains { get; init; } = true;
     public bool ExportColliders { get; init; } = true;
     public bool ExportColliderAuxiliaryMeshes { get; init; } = false;
+    public bool ExportUiComponents { get; init; } = true;
+    public bool ExportParticleSystems { get; init; } = true;
     public int? TargetLodLevel { get; init; } = null;
     public bool AlsoBuildUnityPackage { get; init; } = false;
     public string? UnityPackageOutputPath { get; init; } = null;
@@ -66,6 +68,8 @@ public sealed class UnityProjectExportOptions
     public AssemblyLoader? AssemblyLoader { get; init; }
     public Func<MonoBehaviour, OrderedDictionary?>? MonoBehaviourFieldProvider { get; init; }
     public Func<AssetStudio.Object, OrderedDictionary?>? ColliderFieldProvider { get; init; }
+    public Func<AssetStudio.Object, OrderedDictionary?>? NativeObjectFieldProvider { get; init; }
+    public Func<SerializedFile, int, long, AssetStudio.Object?>? ObjectResolver { get; init; }
 
     public IReadOnlyList<string>? AdditionalSceneNames { get; init; }
     public IReadOnlyList<string>? ResolvedDependencies { get; init; }
@@ -137,9 +141,16 @@ public sealed class UnityProjectExportStatistics
     public int Colliders { get; init; }
     public int Terrains { get; init; }
     public int MonoBehaviours { get; init; }
+    public int Canvases { get; init; }
+    public int CanvasGroups { get; init; }
+    public int CanvasRenderers { get; init; }
+    public int ParticleSystems { get; init; }
+    public int ParticleSystemRenderers { get; init; }
     public int UniqueMeshes { get; init; }
     public int UniqueMaterials { get; init; }
     public int UniqueTextures { get; init; }
+    public int UniqueSprites { get; init; }
+    public int UniqueFonts { get; init; }
     public int ColliderMeshesExported { get; init; }
     public int LodGroupsFiltered { get; init; }
     public int RenderersSkippedByLodFilter { get; init; }
@@ -254,6 +265,16 @@ public sealed partial class UnityProjectExporterService
         ["Unlit/Transparent"] = 10752,
         ["Sprites/Default"] = 10753,
         ["UI/Default"] = 10770,
+        ["Particles/Standard Unlit"] = 10753,
+        ["Particles/Standard Surface"] = 46,
+        ["Universal Render Pipeline/Particles/Unlit"] = 10753,
+        ["Universal Render Pipeline/Particles/Lit"] = 46,
+        ["Legacy Shaders/Particles/Additive"] = 10753,
+        ["Legacy Shaders/Particles/Alpha Blended"] = 10753,
+        ["Particles/Additive"] = 10753,
+        ["Particles/Alpha Blended"] = 10753,
+        ["Mobile/Particles/Additive"] = 10753,
+        ["Mobile/Particles/Alpha Blended"] = 10753,
         ["Legacy Shaders/Diffuse"] = 7,
         ["Diffuse"] = 7
     };
@@ -501,16 +522,21 @@ public sealed partial class UnityProjectExporterService
                 };
             }
 
-            // Pass 2a: Write ProjectSettings & folder .meta files.
+            // Pass 2a: Write ProjectSettings, Packages/manifest.json (when UI/Particles used) & folder .meta files.
             progressCallback?.Invoke(15, 100, "Writing ProjectSettings and folder metadata...");
             WriteProjectVersionTxt(rootDirWithSep, Path.Combine(projectSettingsDir, "ProjectVersion.txt"), unityVersion);
             WriteTagManagerAsset(rootDirWithSep, Path.Combine(projectSettingsDir, "TagManager.asset"), state);
+            if (state.RequiresUguiPackage || state.RequiresTextMeshProPackage || state.RequiresParticleSystemModule)
+            {
+                var packagesDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(rootDirFull, "Packages"));
+                WritePackagesManifestJson(rootDirWithSep, packagesDir, state);
+            }
             WriteFolderMeta(rootDirWithSep, Path.Combine(assetsDir, primaryContainerFolderName + ".meta"), primaryContainerFolderName);
             WriteFolderMeta(rootDirWithSep, Path.Combine(assetsDir, "Materials.meta"), "Materials");
             WriteFolderMeta(rootDirWithSep, Path.Combine(assetsDir, "Meshes.meta"), "Meshes");
             WriteFolderMeta(rootDirWithSep, Path.Combine(assetsDir, "Textures.meta"), "Textures");
 
-            // Pass 2b: Export unique Textures (.png + .png.meta).
+            // Pass 2b: Export unique Textures (.png + .png.meta), Sprites (.png + Sprite .meta), and Fonts (.ttf/.otf).
             if (options.ExportTextures && (state.TexturesToExport.Count > 0 || state.TerrainAssets.Count > 0))
             {
                 progressCallback?.Invoke(25, 100, $"Exporting {state.TexturesToExport.Count:N0} texture(s)...");
@@ -518,6 +544,16 @@ public sealed partial class UnityProjectExporterService
                 foreach (var texture in options.SelectedTextures)
                     if (!state.TexturesByRef[texture].Exported)
                         throw new InvalidDataException($"Cannot write selected texture '{texture.m_Name}' ({texture.m_PathID}).");
+            }
+            if (options.ExportTextures && state.SpritesToExport.Count > 0)
+            {
+                progressCallback?.Invoke(35, 100, $"Exporting {state.SpritesToExport.Count:N0} sprite(s)...");
+                ExportSprites(state, assetsDir, cancellationToken);
+            }
+            if (options.ExportUiComponents && state.FontsToExport.Count > 0)
+            {
+                progressCallback?.Invoke(40, 100, $"Exporting {state.FontsToExport.Count:N0} font(s)...");
+                ExportFonts(state, assetsDir, cancellationToken);
             }
 
             // Pass 2c: Export unique Meshes (.obj + .obj.meta).
@@ -759,7 +795,12 @@ public sealed partial class UnityProjectExporterService
         MeshCollider,
         MonoBehaviour,
         TerrainMeshFilter,
-        TerrainMeshRenderer
+        TerrainMeshRenderer,
+        Canvas,
+        CanvasGroup,
+        CanvasRenderer,
+        ParticleSystem,
+        ParticleSystemRenderer
     }
 
     private sealed class ExportedComponentRecord
@@ -860,6 +901,14 @@ public sealed partial class UnityProjectExporterService
         public Dictionary<Texture2D, ExportedTextureAsset> TexturesByRef { get; } = new(ReferenceEqualityComparer.Instance);
         public List<ExportedTextureAsset> TexturesToExport { get; } = new();
 
+        public Dictionary<(string FileName, long PathId), ExportedSpriteAsset> SpritesByKey { get; } = new();
+        public Dictionary<Sprite, ExportedSpriteAsset> SpritesByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedSpriteAsset> SpritesToExport { get; } = new();
+
+        public Dictionary<(string FileName, long PathId), ExportedFontAsset> FontsByKey { get; } = new();
+        public Dictionary<Font, ExportedFontAsset> FontsByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedFontAsset> FontsToExport { get; } = new();
+
         public Dictionary<(string FileName, long PathId), ExportedMaterialAsset> MaterialsByKey { get; } = new();
         public Dictionary<Material, ExportedMaterialAsset> MaterialsByRef { get; } = new(ReferenceEqualityComparer.Instance);
         public List<ExportedMaterialAsset> MaterialsToExport { get; } = new();
@@ -872,6 +921,8 @@ public sealed partial class UnityProjectExporterService
         public HashSet<string> UsedMeshFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedMaterialFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedTextureFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedSpriteFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedFontFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedColliderFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public SortedSet<int> UsedLayers { get; } = new();
@@ -895,6 +946,14 @@ public sealed partial class UnityProjectExporterService
         public int ColliderCount;
         public int TerrainCount;
         public int MonoBehaviourCount;
+        public int CanvasCount;
+        public int CanvasGroupCount;
+        public int CanvasRendererCount;
+        public int ParticleSystemCount;
+        public int ParticleSystemRendererCount;
+        public bool RequiresUguiPackage;
+        public bool RequiresTextMeshProPackage;
+        public bool RequiresParticleSystemModule;
         public int ColliderMeshesExported;
         public int LodGroupsFiltered;
         public int RenderersSkippedByLodFilter;
@@ -1095,7 +1154,7 @@ public sealed partial class UnityProjectExporterService
                     {
                         var compPtr = go.m_Components[c];
                         if (compPtr == null || compPtr.IsNull) continue;
-                        var compObj = ResolveComponentObject(go, compPtr);
+                        var compObj = ResolveComponentObject(go, compPtr, state);
                         if (compObj == null || ReferenceEquals(compObj, tr)) continue;
                         RegisterComponentForNode(go, nodeRecord, compObj, state);
                     }
@@ -1229,7 +1288,7 @@ public sealed partial class UnityProjectExporterService
                         continue;
                     }
 
-                    var compObj = ResolveComponentObject(go, compPtr);
+                    var compObj = ResolveComponentObject(go, compPtr, state);
                     if (compObj == null || ReferenceEquals(compObj, tr))
                     {
                         continue;
@@ -1491,10 +1550,23 @@ public sealed partial class UnityProjectExporterService
                 state.MonoBehaviourCount++;
 
                 string? scriptGuid = null;
-                var monoScript = ResolveMonoScript(mb);
+                var monoScript = ResolveMonoScript(mb, state);
                 if (monoScript != null)
                 {
-                    scriptGuid = ComputeMonoScriptGuid(monoScript.m_AssemblyName, monoScript.m_Namespace, monoScript.m_ClassName);
+                    if (TryResolveOfficialUnityPackageScriptGuid(monoScript, out var officialGuid, out var isTmp))
+                    {
+                        scriptGuid = officialGuid;
+                        state.RequiresUguiPackage = true;
+                        if (isTmp)
+                        {
+                            state.RequiresTextMeshProPackage = true;
+                        }
+                    }
+                    else
+                    {
+                        scriptGuid = ComputeMonoScriptGuid(monoScript.m_AssemblyName, monoScript.m_Namespace, monoScript.m_ClassName);
+                    }
+
                     if (!state.ScriptUsage.TryGetValue(scriptGuid, out var counter))
                     {
                         counter = new ScriptUsageCounter
@@ -1513,6 +1585,8 @@ public sealed partial class UnityProjectExporterService
                     state.RecordMissingAsset("MonoScript", mb.m_Script.m_PathID, ResolvePPtrFileName(mb.assetsFile, mb.m_Script.m_FileID), go.m_Name ?? string.Empty);
                 }
 
+                IndexMonoBehaviourReferencedAssets(mb, state);
+
                 node.Components.Add(new ExportedComponentRecord
                 {
                     Kind = ExportedComponentKind.MonoBehaviour,
@@ -1526,6 +1600,11 @@ public sealed partial class UnityProjectExporterService
 
             default:
             {
+                if (TryRegisterUiOrParticleComponent(go, node, compObj, state))
+                {
+                    return;
+                }
+
                 if (!state.Options.ExportColliders)
                 {
                     return;
@@ -2858,9 +2937,16 @@ public sealed partial class UnityProjectExporterService
             Colliders = state.ColliderCount,
             Terrains = state.TerrainCount,
             MonoBehaviours = state.MonoBehaviourCount,
+            Canvases = state.CanvasCount,
+            CanvasGroups = state.CanvasGroupCount,
+            CanvasRenderers = state.CanvasRendererCount,
+            ParticleSystems = state.ParticleSystemCount,
+            ParticleSystemRenderers = state.ParticleSystemRendererCount,
             UniqueMeshes = state.MeshesToExport.Count(static m => m.Exported) + state.TerrainAssets.Count(static t => t.HasExportedMesh),
             UniqueMaterials = state.MaterialsToExport.Count + (state.Options.ExportMaterials ? state.TerrainAssets.Count(static t => t.HasExportedMesh) : 0),
             UniqueTextures = state.TexturesToExport.Count(static t => t.Exported) + state.TerrainAssets.Count(static t => t.HasBakedTexture),
+            UniqueSprites = state.SpritesToExport.Count(static s => s.Exported),
+            UniqueFonts = state.FontsToExport.Count(static f => f.Exported),
             ColliderMeshesExported = state.ColliderMeshesExported,
             LodGroupsFiltered = state.LodGroupsFiltered,
             RenderersSkippedByLodFilter = state.RenderersSkippedByLodFilter
@@ -3096,16 +3182,31 @@ public sealed partial class UnityProjectExporterService
         return usedLayers.Contains(layerIndex) ? $"Layer_{layerIndex.ToString(CultureInfo.InvariantCulture)}" : string.Empty;
     }
 
-    private static AssetStudio.Object? ResolveComponentObject(GameObject owner, PPtr<Component> compPtr)
+    private static AssetStudio.Object? ResolveComponentObject(GameObject owner, PPtr<Component> compPtr, ExportState? state = null)
     {
-        if (compPtr.TryGet<AssetStudio.Object>(out var comp) && comp != null)
-        {
-            return comp;
-        }
-
         if (compPtr.m_FileID == 0 && owner.assetsFile != null && owner.assetsFile.TryGetObject(compPtr.m_PathID, out var localObj))
         {
             return localObj;
+        }
+
+        if (state?.Options.ObjectResolver != null && owner.assetsFile != null)
+        {
+            try
+            {
+                var custom = state.Options.ObjectResolver(owner.assetsFile, compPtr.m_FileID, compPtr.m_PathID);
+                if (custom != null)
+                {
+                    return custom;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        if (compPtr.TryGet<AssetStudio.Object>(out var comp) && comp != null)
+        {
+            return comp;
         }
 
         foreach (var sf in SnapshotAssetsFiles(owner.assetsFile?.assetsManager))
@@ -3324,11 +3425,25 @@ public sealed partial class UnityProjectExporterService
         return null;
     }
 
-    private static MonoScript? ResolveMonoScript(MonoBehaviour mb)
+    private static MonoScript? ResolveMonoScript(MonoBehaviour mb, ExportState? state = null)
     {
         if (mb.m_Script == null || mb.m_Script.IsNull)
         {
             return null;
+        }
+
+        if (state?.Options.ObjectResolver != null && mb.assetsFile != null)
+        {
+            try
+            {
+                if (state.Options.ObjectResolver(mb.assetsFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID) is MonoScript customScript)
+                {
+                    return customScript;
+                }
+            }
+            catch
+            {
+            }
         }
 
         if (mb.m_Script.TryGet(out var script) && script != null)

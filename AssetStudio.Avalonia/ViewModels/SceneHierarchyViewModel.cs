@@ -64,6 +64,8 @@ namespace AssetStudio.Avalonia.ViewModels
             LoadSelectedSceneCommand = new AsyncRelayCommand(ExecuteLoadSelectedSceneAsync, canExecute: () => CanLoadSelectedScene);
             PreviewSelectedScene3DCommand = new AsyncRelayCommand(ExecutePreviewSelectedScene3DAsync);
             PreviewSelectedSubtree3DCommand = new AsyncRelayCommand(ExecutePreviewSelectedSubtree3DAsync);
+            PreviewSelectedUiCommand = new AsyncRelayCommand(ExecutePreviewSelectedUiAsync);
+            PreviewSelectedParticlesCommand = new AsyncRelayCommand(ExecutePreviewSelectedParticlesAsync);
             ExportSelectedSceneGlbCommand = new AsyncRelayCommand(ExecuteExportSelectedSceneAsync);
             ExportSelectedSceneUnityProjectCommand = new AsyncRelayCommand(ExecuteExportSelectedSceneUnityProjectAsync);
             ExportSelectedSceneUnityPackageCommand = new AsyncRelayCommand(ExecuteExportSelectedSceneUnityPackageAsync);
@@ -110,6 +112,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<GameObjectNode?, Task>? ExportSelectedSceneUnityProjectHandlerAsync { get; set; }
         public Func<GameObjectNode?, Task>? ExportSelectedSceneUnityPackageHandlerAsync { get; set; }
         public Func<GameObjectNode?, bool, Task>? PreviewSelectedScene3DHandlerAsync { get; set; }
+        public Func<GameObjectNode?, Task>? PreviewSelectedUiHandlerAsync { get; set; }
+        public Func<GameObjectNode?, Task>? PreviewSelectedParticlesHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? ShowContainerAssetInListHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? CopyContainerPathHandlerAsync { get; set; }
         public Func<ContainerTreeNode?, Task>? ExportContainerAssetHandlerAsync { get; set; }
@@ -120,6 +124,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand LoadSelectedSceneCommand { get; }
         public AsyncRelayCommand PreviewSelectedScene3DCommand { get; }
         public AsyncRelayCommand PreviewSelectedSubtree3DCommand { get; }
+        public AsyncRelayCommand PreviewSelectedUiCommand { get; }
+        public AsyncRelayCommand PreviewSelectedParticlesCommand { get; }
         public AsyncRelayCommand ExportSelectedSceneGlbCommand { get; }
         public AsyncRelayCommand ExportSelectedSceneUnityProjectCommand { get; }
         public AsyncRelayCommand ExportSelectedSceneUnityPackageCommand { get; }
@@ -1200,6 +1206,20 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             return PreviewSelectedScene3DHandlerAsync != null
                 ? PreviewSelectedScene3DHandlerAsync(_selectedNode, false)
+                : Task.CompletedTask;
+        }
+
+        private Task ExecutePreviewSelectedUiAsync()
+        {
+            return PreviewSelectedUiHandlerAsync != null
+                ? PreviewSelectedUiHandlerAsync(_selectedNode)
+                : Task.CompletedTask;
+        }
+
+        private Task ExecutePreviewSelectedParticlesAsync()
+        {
+            return PreviewSelectedParticlesHandlerAsync != null
+                ? PreviewSelectedParticlesHandlerAsync(_selectedNode)
                 : Task.CompletedTask;
         }
 

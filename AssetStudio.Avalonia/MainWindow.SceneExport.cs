@@ -464,6 +464,16 @@ public partial class MainWindow
         if (includeUnityProjectExtras)
         {
             required.Add(ClassIDType.Texture2D);
+            required.Add(ClassIDType.Sprite);
+            required.Add(ClassIDType.Font);
+            required.Add(ClassIDType.RectTransform);
+            required.Add(ClassIDType.Canvas);
+            required.Add(ClassIDType.CanvasGroup);
+            required.Add(ClassIDType.CanvasRenderer);
+            required.Add(ClassIDType.ParticleSystem);
+            required.Add(ClassIDType.ParticleSystemRenderer);
+            required.Add(ClassIDType.MonoBehaviour);
+            required.Add(ClassIDType.MonoScript);
             required.Add(ClassIDType.BoxCollider);
             required.Add(ClassIDType.SphereCollider);
             required.Add(ClassIDType.CapsuleCollider);
@@ -715,6 +725,9 @@ public partial class MainWindow
                     MeshResolver = renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
                     MaterialResolver = (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext),
                     TextureResolver = ResolveTextureForModelConverter,
+                    ObjectResolver = ResolvePPtrObjectForUiOrParticles,
+                    MonoBehaviourFieldProvider = ReadMonoBehaviourFieldsSync,
+                    NativeObjectFieldProvider = ReadNativeObjectFieldsWithFallback,
                     AssemblyLoader = assemblyLoader,
                     AdditionalSceneNames = selectedBindings.Skip(1).Select(static b => b.Candidate.Name).ToList(),
                     ResolvedDependencies = prepared.DependencyClosure?.ResolvedDependencies,
@@ -914,6 +927,9 @@ public partial class MainWindow
                     MeshResolver = renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
                     MaterialResolver = (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext),
                     TextureResolver = ResolveTextureForModelConverter,
+                    ObjectResolver = ResolvePPtrObjectForUiOrParticles,
+                    MonoBehaviourFieldProvider = ReadMonoBehaviourFieldsSync,
+                    NativeObjectFieldProvider = ReadNativeObjectFieldsWithFallback,
                     AssemblyLoader = assemblyLoader,
                     ResolvedDependencies = depClosure?.ResolvedDependencies,
                     MissingDependencies = depClosure?.MissingDependencies

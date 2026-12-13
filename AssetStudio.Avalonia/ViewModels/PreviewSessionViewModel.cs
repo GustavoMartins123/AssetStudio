@@ -35,6 +35,8 @@ namespace AssetStudio.Avalonia.ViewModels
         MonoBehaviour = 13,
         AnimatorGraph = 14,
         Prefab = 15,
+        UiCanvas = 16,
+        ParticleSystem = 17,
     }
 
     public enum TextAssetDisplayMode

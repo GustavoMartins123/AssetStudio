@@ -4902,16 +4902,32 @@ namespace AssetStudio
                         return null;
                     }
 
+                    // Guard against duplicate filenames across directories (e.g., base game vs DLC/mod folder)
+                    // so a handle is never materialized against a different SerializedFile with mismatched offsets.
+                    if (!string.IsNullOrEmpty(handle.OriginalPath)
+                        && !string.IsNullOrEmpty(assetsFile.originalPath)
+                        && !string.Equals(handle.OriginalPath, assetsFile.originalPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return null;
+                    }
+
+                    assetsFile.ObjectInfoDic.TryGetValue(handle.PathID, out var existingObjectInfo);
+                    if (existingObjectInfo != null
+                        && (existingObjectInfo.classID != (int)handle.Type
+                            || (handle.ByteSize > 0 && (existingObjectInfo.byteStart != handle.ByteStart || existingObjectInfo.byteSize != (uint)handle.ByteSize))))
+                    {
+                        return null;
+                    }
+
                     using (var localReader = assetsFile.reader.Clone())
                     {
-                        assetsFile.ObjectInfoDic.TryGetValue(handle.PathID, out var existingObjectInfo);
-                        var objectInfo = new ObjectInfo
+                        var objectInfo = existingObjectInfo ?? new ObjectInfo
                         {
                             m_PathID = handle.PathID,
                             byteStart = handle.ByteStart,
                             byteSize = (uint)handle.ByteSize,
                             classID = (int)handle.Type,
-                            serializedType = existingObjectInfo?.serializedType
+                            serializedType = null
                         };
 
                         var objectReader = new ObjectReader(localReader, assetsFile, objectInfo);

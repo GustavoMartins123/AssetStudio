@@ -34,6 +34,11 @@ public partial class MainWindow
 
     private void PreviewMonoBehaviour(AssetItem assetItem, MonoBehaviour m_MonoBehaviour, string fbxHeader)
     {
+        if (TryStartUiMonoBehaviourPreview(assetItem, m_MonoBehaviour))
+        {
+            return;
+        }
+
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         PreviewSession.ClearMonoBehaviourTree();
         PreviewSession.ActivateSurface(
