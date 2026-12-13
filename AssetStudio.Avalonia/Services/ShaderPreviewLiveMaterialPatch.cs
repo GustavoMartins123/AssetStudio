@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
@@ -34,30 +35,14 @@ internal static class ShaderPreviewLiveMaterialPatch
         var textures = new Dictionary<string, ShaderPreviewTexture>(source.Textures, StringComparer.OrdinalIgnoreCase);
         foreach (var (name, payload) in liveOverride.ShaderTextureOverrides)
         {
-            if (payload == null)
+            ApplyTextureOverride(textures, name, payload);
+            foreach (var operation in source.Operations.OfType<ShaderPreviewProgramOperation>())
             {
-                textures.Remove(name);
-                continue;
+                if (operation.TextureSources?.TryGetValue(name, out var sourceName) == true)
+                {
+                    ApplyTextureOverride(textures, sourceName, payload);
+                }
             }
-
-            if (payload.Width <= 0 || payload.Height <= 0 || payload.RgbaBytes.Length != checked(payload.Width * payload.Height * 4))
-            {
-                throw new InvalidOperationException($"Live shader texture '{name}' has invalid RGBA dimensions.");
-            }
-
-            var texture = new ShaderPreviewTexture(
-                payload.Width,
-                payload.Height,
-                1,
-                PreviewTextureFormat.Rgba8Unorm,
-                4,
-                false,
-                payload.RgbaBytes,
-                1,
-                1,
-                1,
-                0f);
-            textures[name] = texture;
         }
 
         var operations = new List<ShaderPreviewOperation>(source.Operations.Count);
@@ -74,6 +59,36 @@ internal static class ShaderPreviewLiveMaterialPatch
             Textures = textures,
             Operations = operations
         };
+    }
+
+    private static void ApplyTextureOverride(
+        Dictionary<string, ShaderPreviewTexture> textures,
+        string name,
+        MaterialLiveTexturePayload? payload)
+    {
+        if (payload == null)
+        {
+            textures.Remove(name);
+            return;
+        }
+
+        if (payload.Width <= 0 || payload.Height <= 0 || payload.RgbaBytes.Length != checked(payload.Width * payload.Height * 4))
+        {
+            throw new InvalidOperationException($"Live shader texture '{name}' has invalid RGBA dimensions.");
+        }
+
+        textures[name] = new ShaderPreviewTexture(
+            payload.Width,
+            payload.Height,
+            1,
+            PreviewTextureFormat.Rgba8Unorm,
+            4,
+            false,
+            payload.RgbaBytes,
+            1,
+            1,
+            1,
+            0f);
     }
 
     private static IReadOnlyDictionary<string, NumericsVector4>? MergeValues(
