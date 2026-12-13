@@ -478,18 +478,18 @@ public partial class MainWindow : Window
         WireSceneHierarchyViewModelHandlers();
 
         handlers.ExportAllAssetsAsync = () => ExportAllAssetsAsync(ExportMode.Convert);
-        handlers.ExportSelectedAssetsAsync = () => ExportAssets(GetSelectedAssets(), ExportMode.Convert);
+        handlers.ExportSelectedAssetsAsync = ExportSelectedAssetsCommandHandlerAsync;
         handlers.ExportFilteredAssetsAsync = () => ExportFilteredAssetsAsync(ExportMode.Convert);
         handlers.ExportModelGroupFbxAsync = ExportSelectedModelGroupFbxAsync;
         handlers.ExportAnimatorWithSelectedAnimationClipAsync = () => ExportAnimatorWithSelectedAnimationClips(GetSelectedAssets());
         handlers.ExportAllAssetsRawAsync = () => ExportAllAssetsAsync(ExportMode.Raw);
-        handlers.ExportSelectedAssetsRawAsync = () => ExportAssets(GetSelectedAssets(), ExportMode.Raw);
+        handlers.ExportSelectedAssetsRawAsync = ExportSelectedAssetsRawCommandHandlerAsync;
         handlers.ExportFilteredAssetsRawAsync = () => ExportFilteredAssetsAsync(ExportMode.Raw);
         handlers.ExportAllAssetsDumpAsync = () => ExportAllAssetsAsync(ExportMode.Dump);
-        handlers.ExportSelectedAssetsDumpAsync = () => ExportAssets(GetSelectedAssets(), ExportMode.Dump);
+        handlers.ExportSelectedAssetsDumpAsync = ExportSelectedAssetsDumpCommandHandlerAsync;
         handlers.ExportFilteredAssetsDumpAsync = () => ExportFilteredAssetsAsync(ExportMode.Dump);
         handlers.ExportAllAssetsXmlAsync = ExportAllAssetsListAsync;
-        handlers.ExportSelectedAssetsXmlAsync = () => ExportAssetsList(GetSelectedAssets());
+        handlers.ExportSelectedAssetsXmlAsync = ExportSelectedAssetsXmlCommandHandlerAsync;
         handlers.ExportFilteredAssetsXmlAsync = ExportFilteredAssetsListAsync;
         handlers.ExportErrorLogAsync = ExportErrorLogCommandHandlerAsync;
 

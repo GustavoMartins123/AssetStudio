@@ -761,6 +761,283 @@ public sealed class SceneExportLazyCacheParityTests
         }
     }
 
+    [Fact]
+    public void BuildSplitObjectModelConverter_AndExportSplitObjects_ResolvesLazyUnmaterializedMeshesAndMaterials()
+    {
+        var tempRoot = CreateTempDirectory("split_export_lazy_resolvers");
+        try
+        {
+            var fixtureSource = UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture");
+            var projectDir = Path.Combine(tempRoot, "Project");
+            var outputDir = Path.Combine(tempRoot, "Output");
+            Directory.CreateDirectory(projectDir);
+
+            var bundlePath = Path.Combine(projectDir, "fixture_bundle");
+            File.Copy(fixtureSource, bundlePath);
+
+            using var manager = new AssetsManager { LazyLoading = true, ProjectRoot = projectDir };
+            manager.LoadFiles(bundlePath);
+            var sf = Assert.Single(manager.assetsFileList);
+
+            // Materialize ONLY hierarchy objects (GameObject, Transform, MeshFilter, MeshRenderer, SkinnedMeshRenderer),
+            // leaving Mesh and Material unmaterialized in Lazy mode (the exact state when a scene is opened in Lazy mode!).
+            var hierarchyTypes = SceneHierarchyBuilderService.GetFastSceneHierarchyObjectTypes();
+            SceneHierarchyBuilderService.MaterializeSceneHierarchyObjectsFast(manager, sf, hierarchyTypes, CancellationToken.None);
+
+            var renderableGos = sf.Objects
+                .OfType<GameObject>()
+                .Select(go =>
+                {
+                    SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+                    return go;
+                })
+                .Where(static go => go.m_MeshFilter != null || go.m_SkinnedMeshRenderer != null)
+                .ToList();
+            Assert.NotEmpty(renderableGos);
+
+            // Prove cross-bundle lazy resolution: when a renderer's PPtr points to an unloaded external bundle (fileId=1),
+            // raw ModelConverter(GameObject) yields 0 meshes while passing meshResolver recovers the mesh cleanly.
+            var firstGo = renderableGos[0];
+            var firstMesh = firstGo.m_SkinnedMeshRenderer != null
+                ? (firstGo.m_SkinnedMeshRenderer.m_Mesh.TryGet(out var sm) ? sm : null)
+                : (firstGo.m_MeshFilter != null && firstGo.m_MeshFilter.m_Mesh.TryGet(out var mf) ? mf : null);
+            Assert.NotNull(firstMesh);
+
+            var originalMeshPtr = firstGo.m_SkinnedMeshRenderer != null
+                ? firstGo.m_SkinnedMeshRenderer.m_Mesh
+                : firstGo.m_MeshFilter!.m_Mesh;
+            var unloadedExternalPtr = new PPtr<Mesh>(1, 99999999L, sf);
+            try
+            {
+                if (firstGo.m_SkinnedMeshRenderer != null)
+                {
+                    firstGo.m_SkinnedMeshRenderer.m_Mesh = unloadedExternalPtr;
+                }
+                else
+                {
+                    firstGo.m_MeshFilter!.m_Mesh = unloadedExternalPtr;
+                }
+
+                var rawUnresolved = new ModelConverter(firstGo, ImageFormat.Png);
+                Assert.Empty(rawUnresolved.MeshList);
+
+                int meshResolverCalls = 0;
+                var resolvedViaHook = new ModelConverter(
+                    firstGo,
+                    ImageFormat.Png,
+                    meshResolver: _ =>
+                    {
+                        meshResolverCalls++;
+                        return firstMesh;
+                    });
+                Assert.True(meshResolverCalls > 0);
+                Assert.NotEmpty(resolvedViaHook.MeshList);
+            }
+            finally
+            {
+                if (firstGo.m_SkinnedMeshRenderer != null)
+                {
+                    firstGo.m_SkinnedMeshRenderer.m_Mesh = originalMeshPtr;
+                }
+                else
+                {
+                    firstGo.m_MeshFilter!.m_Mesh = originalMeshPtr;
+                }
+            }
+
+            using var vm = new MainWindowViewModel();
+            using var cache = new SQLiteProjectIndexCache(Path.Combine(tempRoot, "Cache"));
+            var window = CreateHeadlessMainWindow(manager, vm, cache, scanResult: null);
+
+            var exportNodes = renderableGos
+                .Take(2)
+                .Select(static go => new GameObjectNode { Name = go.m_Name ?? string.Empty, GameObject = go })
+                .ToList();
+
+            var resolverContext = new MainWindow.SceneExportResolverContext();
+            var resolverLock = new object();
+            var exportService = new AssetExportService();
+            var options = new ExportOptionsState { ModelFormat = ModelExportFormat.Glb };
+
+            var summary = exportService.ExportSplitObjects(
+                outputDir,
+                exportNodes,
+                clips: null,
+                createObjectFolders: false,
+                options,
+                modelConverterFactory: (go, clips, _) =>
+                    window.BuildSplitObjectModelConverter(go, clips, resolverContext, resolverLock));
+
+            Assert.Equal(exportNodes.Count, summary.Exported);
+            Assert.Equal(0, summary.Failed);
+
+            var glbFiles = Directory.GetFiles(outputDir, "*.glb");
+            Assert.Equal(exportNodes.Count, glbFiles.Length);
+            foreach (var glbPath in glbFiles)
+            {
+                Assert.True(CountVisibleGlbPrimitives(glbPath) > 0, $"Exported split GLB '{Path.GetFileName(glbPath)}' must contain geometry primitives.");
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            TryDeleteDirectory(tempRoot);
+        }
+    }
+
+    [Fact]
+    public void ModelConverter_EnsureBoneTransformsInHierarchy_StopsAtLowestCommonAncestorWithoutUnrelatedSiblings()
+    {
+        var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        SetField(sf, "objectCollectionLock", new object());
+        sf.fileName = "CAB-lca-rig";
+        sf.version = [2022, 3, 39, 1];
+        sf.Objects = new List<AssetStudio.Object>();
+        sf.ObjectsDic = new Dictionary<long, AssetStudio.Object>();
+        sf.m_Externals = new List<FileIdentifier>();
+
+        long nextId = 100;
+        (GameObject Go, Transform Tr) MakeNode(string name, Transform? parent, Vector3 pos)
+        {
+            var go = (GameObject)RuntimeHelpers.GetUninitializedObject(typeof(GameObject));
+            go.assetsFile = sf;
+            go.m_PathID = nextId++;
+            go.m_Name = name;
+            go.m_IsActive = true;
+            go.m_Components = Array.Empty<PPtr<Component>>();
+
+            var tr = (Transform)RuntimeHelpers.GetUninitializedObject(typeof(Transform));
+            tr.assetsFile = sf;
+            tr.m_PathID = nextId++;
+            tr.m_LocalPosition = pos;
+            tr.m_LocalRotation = new Quaternion(0, 0, 0, 1);
+            tr.m_LocalScale = Vector3.One;
+            tr.m_Children = Array.Empty<PPtr<Transform>>();
+            tr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+            tr.m_Father = parent != null
+                ? new PPtr<Transform>(0, parent.m_PathID, sf)
+                : new PPtr<Transform>(0, 0, sf);
+
+            go.m_Transform = tr;
+            sf.Objects.Add(go);
+            sf.Objects.Add(tr);
+            sf.ObjectsDic[go.m_PathID] = go;
+            sf.ObjectsDic[tr.m_PathID] = tr;
+
+            if (parent != null)
+            {
+                var list = parent.m_Children.ToList();
+                list.Add(new PPtr<Transform>(0, tr.m_PathID, sf));
+                parent.m_Children = list.ToArray();
+            }
+
+            return (go, tr);
+        }
+
+        Mesh MakeSkinnedTriangleMesh(string name)
+        {
+            var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+            mesh.assetsFile = sf;
+            mesh.m_PathID = nextId++;
+            mesh.m_Name = name;
+            mesh.m_VertexCount = 3;
+            mesh.m_Vertices = [0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f];
+            mesh.m_Indices = [0u, 1u, 2u];
+            mesh.m_SubMeshes = [new SubMesh { firstByte = 0, indexCount = 3, firstVertex = 0, vertexCount = 3 }];
+            mesh.m_BindPose = [new Matrix4x4([1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f])];
+            mesh.m_Skin =
+            [
+                new BoneWeights4 { boneIndex = [0, 0, 0, 0], weight = [1f, 0f, 0f, 0f] },
+                new BoneWeights4 { boneIndex = [0, 0, 0, 0], weight = [1f, 0f, 0f, 0f] },
+                new BoneWeights4 { boneIndex = [0, 0, 0, 0], weight = [1f, 0f, 0f, 0f] }
+            ];
+            SetField(mesh, "m_DataProcessed", true);
+            sf.Objects.Add(mesh);
+            sf.ObjectsDic[mesh.m_PathID] = mesh;
+            return mesh;
+        }
+
+        SkinnedMeshRenderer AttachSmr(GameObject go, Mesh mesh, Transform boneTr)
+        {
+            var smr = (SkinnedMeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SkinnedMeshRenderer));
+            smr.assetsFile = sf;
+            smr.m_PathID = nextId++;
+            smr.m_Enabled = true;
+            smr.m_GameObject = new PPtr<GameObject>(0, go.m_PathID, sf);
+            smr.m_Mesh = new PPtr<Mesh>(0, mesh.m_PathID, sf);
+            smr.m_Materials = Array.Empty<PPtr<Material>>();
+            smr.m_Bones = [new PPtr<Transform>(0, boneTr.m_PathID, sf)];
+            go.m_SkinnedMeshRenderer = smr;
+            sf.Objects.Add(smr);
+            sf.ObjectsDic[smr.m_PathID] = smr;
+            return smr;
+        }
+
+        var (_, folderTr) = MakeNode("CutSceneFolder", null, Vector3.Zero);
+        MakeNode("UnrelatedSibling", folderTr, new Vector3(10f, 0f, 0f));
+        var (_, charTr) = MakeNode("CharacterRoot", folderTr, Vector3.Zero);
+        var (_, bipTr) = MakeNode("Bip001", charTr, Vector3.Zero);
+        var (_, spineTr) = MakeNode("Spine", bipTr, new Vector3(0f, 1f, 0f));
+        var (_, equipTr) = MakeNode("Equipments", charTr, new Vector3(0f, 0.5f, 0f));
+        var (bodyGo, _) = MakeNode("BodyMesh", equipTr, Vector3.Zero);
+        var (weaponGo, _) = MakeNode("WeaponMesh", equipTr, Vector3.Zero);
+
+        AttachSmr(bodyGo, MakeSkinnedTriangleMesh("Body"), spineTr);
+        AttachSmr(weaponGo, MakeSkinnedTriangleMesh("Weapon"), spineTr);
+
+        var converted = new ModelConverter("MergedRig", new List<GameObject> { bodyGo, weaponGo }, ImageFormat.Png);
+        Assert.Equal(2, converted.MeshList.Count);
+        Assert.All(converted.MeshList, m =>
+        {
+            Assert.NotNull(m.BoneList);
+            Assert.Single(m.BoneList!);
+        });
+
+        // Must pull in Bip001 + minimal Equipments spine (with both BodyMesh & WeaponMesh under Equipments)
+        // and MUST NOT walk above CharacterRoot to pull in CutSceneFolder or UnrelatedSibling.
+        Assert.Null(converted.RootFrame.FindChild("CutSceneFolder", recursive: true));
+        Assert.Null(converted.RootFrame.FindChild("UnrelatedSibling", recursive: true));
+        var bipFrame = converted.RootFrame.FindChild("Bip001", recursive: false);
+        Assert.NotNull(bipFrame);
+        var equipFrame = converted.RootFrame.FindChild("Equipments", recursive: false);
+        Assert.NotNull(equipFrame);
+        Assert.NotNull(equipFrame!.FindChild("BodyMesh", recursive: false));
+        Assert.NotNull(equipFrame.FindChild("WeaponMesh", recursive: false));
+
+        // Also verify FBX export of a single nested skinned GameObject (whose Armature parent sits beneath
+        // non-identity ancestor transforms) emits TransformAssociateModel so Blender does not double-apply
+        // parent transforms onto the skinned mesh.
+        var tempRoot = CreateTempDirectory("fbx_nonroot_armature_assoc");
+        try
+        {
+            var singleConverted = new ModelConverter(bodyGo, ImageFormat.Png);
+            Assert.Single(singleConverted.MeshList);
+
+            var fbxPath = Path.Combine(tempRoot, "nested_skinned_ascii.fbx");
+            var fbxExporter = new FbxSharpieExporter(
+                fbxPath,
+                scaleFactor: 1f,
+                versionIndex: 3,
+                isAscii: true,
+                is60Fps: false,
+                exportSkins: true,
+                exportAnimations: false,
+                exportBlendShape: false,
+                castToBone: false,
+                boneSize: 10f,
+                exportMeshes: true,
+                writeExportReport: false);
+            fbxExporter.Export(singleConverted, fbxPath);
+
+            var fbxText = File.ReadAllText(fbxPath);
+            Assert.Contains("TransformAssociateModel:", fbxText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDeleteDirectory(tempRoot);
+        }
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================

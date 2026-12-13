@@ -845,19 +845,34 @@ public partial class MainWindow
             return;
         }
 
-        var selectedNode = SceneTreeView?.SelectedItem as GameObjectNode ?? SceneHierarchy.SelectedNode;
+        // Prefer checked checkboxes in Scene Hierarchy so selecting multiple models (e.g. character + weapon)
+        // exports ALL checked objects together; fall back to the highlighted tree item if none are checked.
+        var checkedNodes = GetSelectedParentNodes();
+        if (checkedNodes.Count > 1)
+        {
+            StatusStripUpdate($"Hydrating {checkedNodes.Count} selected objects for .glb export...");
+            var hydratedCheckedRoots = await Task.Run(() => HydrateSelectedGameObjectNodesForExport(checkedNodes));
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+
+            if (hydratedCheckedRoots.Count == 0)
+            {
+                StatusStripUpdate("Selected nodes contain no GameObjects to export.");
+                return;
+            }
+
+            await ExportSelectedSubtreeGlbCommandHandlerAsync(hydratedCheckedRoots, checkedNodes[0]);
+            return;
+        }
+
+        GameObjectNode? selectedNode = checkedNodes.Count == 1
+            ? checkedNodes[0]
+            : (SceneTreeView?.SelectedItem as GameObjectNode ?? SceneHierarchy.SelectedNode);
         while (selectedNode != null && selectedNode.IsPlaceholder)
         {
             selectedNode = selectedNode.Parent;
-        }
-
-        if (selectedNode == null)
-        {
-            var checkedNodes = GetSelectedParentNodes();
-            if (checkedNodes.Count > 0)
-            {
-                selectedNode = checkedNodes[0];
-            }
         }
 
         // Full lazy scene root: route directly to unified scene export without expanding 49k+ UI nodes.

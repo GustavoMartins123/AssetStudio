@@ -250,10 +250,18 @@ namespace AssetStudio
             this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
         }
 
-        public ModelConverter(GameObject m_GameObject, ImageFormat imageFormat, AnimationClip[]? animationList = null, Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null)
+        public ModelConverter(
+            GameObject m_GameObject,
+            ImageFormat imageFormat,
+            AnimationClip[]? animationList = null,
+            Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null,
+            Func<Renderer, Mesh?>? meshResolver = null,
+            Func<Renderer, Mesh, int, Material?>? materialResolver = null)
         {
             this.imageFormat = imageFormat;
             this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
+            this.meshResolver = meshResolver;
+            this.materialResolver = materialResolver;
             HydrateGameObjectHierarchy(m_GameObject);
             if (m_GameObject.m_Animator != null)
             {
@@ -282,10 +290,19 @@ namespace AssetStudio
             FlushPendingTextures();
         }
 
-        public ModelConverter(string rootName, List<GameObject> m_GameObjects, ImageFormat imageFormat, AnimationClip[]? animationList = null, Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null)
+        public ModelConverter(
+            string rootName,
+            List<GameObject> m_GameObjects,
+            ImageFormat imageFormat,
+            AnimationClip[]? animationList = null,
+            Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null,
+            Func<Renderer, Mesh?>? meshResolver = null,
+            Func<Renderer, Mesh, int, Material?>? materialResolver = null)
         {
             this.imageFormat = imageFormat;
             this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
+            this.meshResolver = meshResolver;
+            this.materialResolver = materialResolver;
             SetRootFrame(CreateFrame(rootName, Vector3.Zero, new Quaternion(0, 0, 0, 1), Vector3.One));
             foreach (var m_GameObject in m_GameObjects)
             {
@@ -2919,6 +2936,10 @@ namespace AssetStudio
             if (meshR is SkinnedMeshRenderer sMesh)
             {
                 EnsureBoneTransformsInHierarchy(sMesh);
+                if (resolvedTargetFrame != null)
+                {
+                    iMesh.Path = resolvedTargetFrame.Path;
+                }
                 //Bone
                 /*
                  * 0 - None
@@ -4694,11 +4715,122 @@ namespace AssetStudio
             return null;
         }
 
+        private static Transform? TryResolveFatherTransform(Transform child, AssetsManager? manager)
+        {
+            if (child.m_Father == null || child.m_Father.IsNull)
+            {
+                return null;
+            }
+
+            if (child.m_Father.TryGet(out var father) && father != null)
+            {
+                return father;
+            }
+
+            if (manager != null)
+            {
+                var files = SnapshotAssetsFiles(manager);
+                for (int f = 0; f < files.Length; f++)
+                {
+                    if (files[f].ObjectsDic.TryGetValue(child.m_Father.m_PathID, out var obj) && obj is Transform foundFather)
+                    {
+                        return foundFather;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private void EnsureIntermediateSpineForSkinnedTarget(
+            Transform smrTrans,
+            Transform lcaTrans,
+            List<Transform> smrAncestors)
+        {
+            if (RootFrame == null || !transformDictionary.TryGetValue(smrTrans, out var smrFrame))
+            {
+                return;
+            }
+
+            // Only build the minimal single-path spine from LCA down to smrTrans when smrFrame is currently
+            // attached directly under RootFrame and has intermediate transforms (e.g. Equipments) between LCA and smrTrans.
+            if (!ReferenceEquals(smrFrame.Parent, RootFrame))
+            {
+                return;
+            }
+
+            int lcaIdx = smrAncestors.IndexOf(lcaTrans);
+            if (lcaIdx <= 0)
+            {
+                return;
+            }
+
+            // smrAncestors[0] is immediate parent of smrTrans; smrAncestors[lcaIdx - 1] is direct child of LCA.
+            ImportedFrame currentParent = RootFrame;
+            for (int idx = lcaIdx - 1; idx >= 0; idx--)
+            {
+                var ancestorTrans = smrAncestors[idx];
+                if (transformDictionary.TryGetValue(ancestorTrans, out var existingFrame))
+                {
+                    currentParent = existingFrame;
+                    continue;
+                }
+
+                string frameName = TryResolveTransformGameObject(ancestorTrans, out var ancGo) && !string.IsNullOrEmpty(ancGo?.m_Name)
+                    ? ancGo.m_Name
+                    : $"Transform_{ancestorTrans.m_PathID}";
+                var spineFrame = CreateFrame(frameName, ancestorTrans.m_LocalPosition, ancestorTrans.m_LocalRotation, ancestorTrans.m_LocalScale);
+                currentParent.AddChild(spineFrame);
+                transformDictionary[ancestorTrans] = spineFrame;
+                currentParent = spineFrame;
+            }
+
+            if (!ReferenceEquals(currentParent, RootFrame))
+            {
+                currentParent.AddChild(smrFrame);
+            }
+        }
+
         private void EnsureBoneTransformsInHierarchy(SkinnedMeshRenderer smr)
         {
             if (smr.m_Bones == null || RootFrame == null)
             {
                 return;
+            }
+
+            var manager = smr.assetsFile?.assetsManager;
+
+            // Collect strict ancestors of the SkinnedMeshRenderer's own Transform so bone chain traversal
+            // stops at the Lowest Common Ancestor (e.g. character root above Bip001 and Equipments)
+            // instead of walking up to a huge scene folder and pulling in unrelated sibling objects.
+            Transform? smrTrans = null;
+            List<Transform>? smrAncestors = null;
+            HashSet<Transform>? smrAncestorSet = null;
+            if (smr.m_GameObject != null && !smr.m_GameObject.IsNull && smr.m_GameObject.TryGet(out var smrGo) && smrGo != null)
+            {
+                if (smrGo.m_Transform == null)
+                {
+                    HydrateGameObjectComponents(smrGo);
+                }
+                smrTrans = smrGo.m_Transform;
+                if (smrTrans != null)
+                {
+                    smrAncestors = new List<Transform>(8);
+                    smrAncestorSet = new HashSet<Transform>();
+                    var cur = smrTrans;
+                    var guard = new HashSet<Transform> { cur };
+                    while (true)
+                    {
+                        var parent = TryResolveFatherTransform(cur, manager);
+                        if (parent == null || !guard.Add(parent))
+                        {
+                            break;
+                        }
+                        smrAncestors.Add(parent);
+                        smrAncestorSet.Add(parent);
+                        cur = parent;
+                    }
+                }
             }
 
             var rootBoneTransforms = new HashSet<Transform>();
@@ -4711,28 +4843,27 @@ namespace AssetStudio
 
                 if (transformDictionary.ContainsKey(boneTrans))
                 {
+                    // Even when the bone frame was already added by an earlier sibling SkinnedMeshRenderer,
+                    // if smrTrans still sits directly under RootFrame while its parent spine (e.g. Equipments)
+                    // already exists in transformDictionary, attach smrTrans under its matching parent frame so
+                    // sibling skinned parts preserve identical relative transforms.
+                    if (smrTrans != null && smrAncestors is { Count: > 0 }
+                        && transformDictionary.TryGetValue(smrTrans, out var existingSmrFrame)
+                        && ReferenceEquals(existingSmrFrame.Parent, RootFrame)
+                        && transformDictionary.TryGetValue(smrAncestors[0], out var existingParentFrame))
+                    {
+                        existingParentFrame.AddChild(existingSmrFrame);
+                    }
                     continue;
                 }
 
-                // Walk up to the highest ancestor transform not yet in transformDictionary
+                // Walk up to the highest ancestor transform not yet in transformDictionary,
+                // stopping cleanly at the Lowest Common Ancestor with smrTrans if reached first.
                 var top = boneTrans;
                 var visitedAncestors = new HashSet<Transform> { top };
                 while (top.m_Father != null && !top.m_Father.IsNull)
                 {
-                    Transform? father = null;
-                    if (!top.m_Father.TryGet(out father) && smr.assetsFile?.assetsManager != null)
-                    {
-                        var files = smr.assetsFile.assetsManager.assetsFileList;
-                        for (int f = 0; f < files.Count; f++)
-                        {
-                            if (files[f].ObjectsDic.TryGetValue(top.m_Father.m_PathID, out var obj) && obj is Transform foundFather)
-                            {
-                                father = foundFather;
-                                break;
-                            }
-                        }
-                    }
-
+                    var father = TryResolveFatherTransform(top, manager);
                     if (father == null || !visitedAncestors.Add(father))
                     {
                         break;
@@ -4743,6 +4874,15 @@ namespace AssetStudio
                         ConvertTransforms(top, transformDictionary[father]);
                         CreateBonePathHash(top);
                         top = null;
+                        break;
+                    }
+
+                    if (smrAncestorSet != null && smrAncestorSet.Contains(father))
+                    {
+                        if (smrTrans != null && smrAncestors != null)
+                        {
+                            EnsureIntermediateSpineForSkinnedTarget(smrTrans, father, smrAncestors);
+                        }
                         break;
                     }
 

@@ -421,21 +421,30 @@ public partial class MainWindow
                 ExportState.ReportStageProgress(30, $"Converting '{item.Name}' to {Path.GetExtension(exportFile).ToUpperInvariant()}...");
                 await Task.Run(() =>
                 {
+                    using var exportMemoryScope = BeginSceneExportMemoryScope();
                     using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                     using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
                     using var compositeBakerScope = PushCompositeAlbedoBakerScope();
 
                     if (resolvedGo != null)
                     {
+                        var seedFiles = resolvedGo.assetsFile != null
+                            ? new List<SerializedFile> { resolvedGo.assetsFile }
+                            : new List<SerializedFile>();
                         EnsureLocalHierarchyObjectsLoadedForFile(resolvedGo.assetsFile);
                         SceneGlbExportService.EnsureGameObjectComponentsLinked(resolvedGo);
-                        var converter = CreateModelConverter(resolvedGo, clips: null);
+                        var resolverContext = new SceneExportResolverContext();
+                        var converter = BuildSplitObjectModelConverter(resolvedGo, clips: null, resolverContext);
                         if (converter.MeshList.Count > 0)
                         {
                             ExportFbx(converter, exportFile);
+                            resolverContext.Clear();
+                            exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
                             success = true;
                             return;
                         }
+                        resolverContext.Clear();
+                        exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
                     }
 
                     if (fallbackMesh == null && item.MeshPathId != 0 && !string.IsNullOrWhiteSpace(item.MeshSourceFileName))

@@ -11,15 +11,16 @@ public partial class MainWindow
 {
     private async Task ExportObjectAsync()
     {
-        var selected = GetSelectedAssets();
+        var selected = await ResolveSelectedAssetsForBulkExportAsync();
         if (selected.Count == 0)
         {
-            await ViewModel.DialogService.ShowMessageAsync("Export selected object", "Select one or more assets in the asset list.");
+            await ViewModel.DialogService.ShowMessageAsync("Export selected object", "Select one or more objects in Scene Hierarchy or Asset List.");
             return;
         }
 
         var items = selected.Select(item => new ObjectExportItem(item.Name, item.Type,
             new ExportObjectReference(item.SourceFile
+                ?? item.Asset?.assetsFile
                 ?? throw new InvalidDataException($"Missing serialized file for {item.Name}."), item.PathID))).ToArray();
         var manager = assetsManager;
         var dialog = new ObjectExportDialog(items, manager.assetsFileList);

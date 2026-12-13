@@ -729,14 +729,21 @@
                                                   Command="{Binding SceneHierarchy.LoadSelectedSceneCommand}"
                                                   IsVisible="{Binding SceneHierarchy.CanLoadSelectedScene}" />
                                         <Separator />
+                                        <MenuItem Header="Export Selected Objects (split)..."
+                                                  Command="{Binding ExportSelectedObjectsSplitCommand}" />
+                                        <MenuItem Header="Export Selected Objects (merge)..."
+                                                  Command="{Binding ExportSelectedObjectsMergeCommand}" />
+                                        <MenuItem Header="Export Selected Assets..."
+                                                  Command="{Binding ExportSelectedAssetsCommand}" />
+                                        <MenuItem Header="Export Selected Subtree to .glb (Instanced)..."
+                                                  Command="{Binding ExportSelectedSubtreeGlbCommand}" />
+                                        <Separator />
                                         <MenuItem Header="Export Selected Scene to .glb (Instanced)..."
                                                   Command="{Binding SceneHierarchy.ExportSelectedSceneGlbCommand}" />
                                         <MenuItem Header="Export Selected Scene to Unity Project (.unity)..."
                                                   Command="{Binding SceneHierarchy.ExportSelectedSceneUnityProjectCommand}" />
                                         <MenuItem Header="Export Selected Scene to .unitypackage..."
                                                   Command="{Binding SceneHierarchy.ExportSelectedSceneUnityPackageCommand}" />
-                                        <MenuItem Header="Export Selected Subtree to .glb (Instanced)..."
-                                                  Command="{Binding ExportSelectedSubtreeGlbCommand}" />
                                         <MenuItem Header="Export Selected as Unity Prefab (.prefab)..."
                                                   Command="{Binding ExportSelectedPrefabToUnityProjectCommand}" />
                                         <MenuItem Header="Export Selected Prefab as .unitypackage..."

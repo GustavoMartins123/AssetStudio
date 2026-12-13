@@ -2355,7 +2355,8 @@ namespace AssetStudio.Modding
             Action<int>? uiProgressCallback = null,
             Action<string>? statusUpdate = null,
             int maxDegreeOfParallelism = 0,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            Func<GameObject, AnimationClip[]?, CancellationToken, IImported>? modelConverterFactory = null)
         {
             ArgumentNullException.ThrowIfNull(exportNodes);
             ArgumentNullException.ThrowIfNull(exportOptions);
@@ -2409,9 +2410,11 @@ namespace AssetStudio.Modding
                     bool forceFlushCurrent = false;
                     try
                     {
-                        var convert = clips == null
-                            ? new ModelConverter(gameObject, exportOptions.ConvertTextureFormat)
-                            : new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, clips);
+                        IImported convert = modelConverterFactory != null
+                            ? modelConverterFactory(gameObject, clips, cancellationToken)
+                            : (clips == null
+                                ? new ModelConverter(gameObject, exportOptions.ConvertTextureFormat)
+                                : new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, clips));
                         ExportModel(convert, exportFile, exportOptions, reservedPaths);
                         Interlocked.Increment(ref exported);
                     }

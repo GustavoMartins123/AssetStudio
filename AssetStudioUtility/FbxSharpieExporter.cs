@@ -1913,6 +1913,12 @@ namespace AssetStudio
                     FillFbxMatrix(linkMatrix, mat16);
                     w.WriteDoubleArrayNode("TransformLink", mat16);
 
+                    if (TryGetArmatureAssociateGlobalMatrix(bone.Path, out var associateMatrix))
+                    {
+                        FillFbxMatrix(associateMatrix, mat16);
+                        w.WriteDoubleArrayNode("TransformAssociateModel", mat16);
+                    }
+
                     w.EndNode(); // Cluster Deformer
                     Connect(clusterId, skinId);
 
@@ -2478,6 +2484,42 @@ namespace AssetStudio
             var rootMatch = FindFrameFast(normalizedPath);
             if (rootMatch != null && _frameIdMap.TryGetValue(NormalizeFramePath(rootMatch.Path), out modelId))
                 return true;
+
+            return false;
+        }
+
+        private bool TryGetArmatureAssociateGlobalMatrix(string? bonePath, out System.Numerics.Matrix4x4 associateMatrix)
+        {
+            associateMatrix = System.Numerics.Matrix4x4.Identity;
+            var normalizedBonePath = NormalizeFramePath(bonePath);
+            if (string.IsNullOrEmpty(normalizedBonePath))
+            {
+                return false;
+            }
+
+            // Walk up past all bone (LimbNode) ancestors to find the first non-bone container
+            // that DCC importers (notably Blender's io_scene_fbx) convert into the Armature object.
+            // When that Armature container sits beneath non-root parent transforms, writing its exact
+            // global bind matrix in TransformAssociateModel prevents importers from confusing its
+            // parent-relative local bind_matrix with a global matrix (which otherwise double-applies
+            // ancestor transforms and explodes skinned meshes).
+            var cur = FindFrameFast(normalizedBonePath);
+            while (cur != null && IsBonePath(NormalizeFramePath(cur.Path)))
+            {
+                cur = cur.Parent;
+            }
+
+            if (cur == null || cur.Parent == null)
+            {
+                return false;
+            }
+
+            var armaturePath = NormalizeFramePath(cur.Path);
+            if (!string.IsNullOrEmpty(armaturePath) && _frameGlobalMatrixMap.TryGetValue(armaturePath, out var globalMat))
+            {
+                associateMatrix = globalMat;
+                return true;
+            }
 
             return false;
         }

@@ -283,6 +283,83 @@ public partial class MainWindow
         return selected;
     }
 
+    private Task ExportSelectedAssetsCommandHandlerAsync()
+    {
+        bool sceneHierarchyActive = LeftTabControl?.SelectedIndex == 0;
+        if (sceneHierarchyActive && ResolveSelectedSceneHierarchyNodes().Count > 0)
+        {
+            return ExportSelectedObjectsSplit(includeAnimations: false);
+        }
+
+        var selectedAssets = GetSelectedAssets();
+        if (selectedAssets.Count == 0)
+        {
+            if (ResolveSelectedSceneHierarchyNodes().Count > 0)
+            {
+                return ExportSelectedObjectsSplit(includeAnimations: false);
+            }
+
+            if (ViewModel.Scene3DPreview.IsSceneModeActive && ViewModel.Scene3DPreview.SelectedItem != null)
+            {
+                return ExportScene3DSelectedItemAsync(ViewModel.Scene3DPreview.SelectedItem);
+            }
+        }
+
+        return ExportAssets(selectedAssets, ExportMode.Convert);
+    }
+
+    private async Task<List<AssetItem>> ResolveSelectedAssetsForBulkExportAsync()
+    {
+        bool sceneHierarchyActive = LeftTabControl?.SelectedIndex == 0;
+        var selectedAssets = GetSelectedAssets();
+        if (!sceneHierarchyActive && selectedAssets.Count > 0)
+        {
+            return selectedAssets;
+        }
+
+        var selectedNodes = ResolveSelectedSceneHierarchyNodes();
+        if (selectedNodes.Count > 0)
+        {
+            var gameObjects = await Task.Run(() => HydrateSelectedGameObjectNodesForExport(selectedNodes));
+            if (gameObjects.Count > 0)
+            {
+                var items = new List<AssetItem>(gameObjects.Count);
+                for (int i = 0; i < gameObjects.Count; i++)
+                {
+                    var go = gameObjects[i];
+                    if (go != null)
+                    {
+                        items.Add(new AssetItem(go));
+                    }
+                }
+                if (items.Count > 0)
+                {
+                    return items;
+                }
+            }
+        }
+
+        return selectedAssets;
+    }
+
+    private async Task ExportSelectedAssetsRawCommandHandlerAsync()
+    {
+        var items = await ResolveSelectedAssetsForBulkExportAsync();
+        await ExportAssets(items, ExportMode.Raw);
+    }
+
+    private async Task ExportSelectedAssetsDumpCommandHandlerAsync()
+    {
+        var items = await ResolveSelectedAssetsForBulkExportAsync();
+        await ExportAssets(items, ExportMode.Dump);
+    }
+
+    private async Task ExportSelectedAssetsXmlCommandHandlerAsync()
+    {
+        var items = await ResolveSelectedAssetsForBulkExportAsync();
+        await ExportAssetsList(items);
+    }
+
     private async Task ExportAssets(List<AssetItem> toExport, ExportMode mode)
     {
         toExport = AssetExportService.FilterAndOrderAssetsForExport(toExport, mode);
@@ -1062,18 +1139,67 @@ public partial class MainWindow
             return;
         }
 
+        var candidateNodes = sceneTreeNodes
+            .SelectMany(static x => x.Children.Count > 0 ? (IEnumerable<GameObjectNode>)x.Children : [x])
+            .Where(static n => n != null && !n.IsPlaceholder)
+            .ToList();
+
+        if (candidateNodes.Any(static n => n.GameObject == null || NodeSubtreeHasUnhydratedCachedNodes(n)))
+        {
+            StatusStripUpdate("Loading scene objects for export...");
+            candidateNodes = await Task.Run(() => HydrateSelectedNodesForSplitExport(candidateNodes));
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+        }
+
+        if (candidateNodes.Count == 0)
+        {
+            StatusStripUpdate("No Objects available for export");
+            return;
+        }
+
         var savePath = await PickExportFolderDialogAsync("Select the save folder");
         if (string.IsNullOrWhiteSpace(savePath)) return;
 
         SaveExportFolder(savePath);
-        await ExportSplitObjects(savePath, sceneTreeNodes.SelectMany(x => x.Children).ToList(), null, createObjectFolders: true);
+        await ExportSplitObjects(savePath, candidateNodes, null, createObjectFolders: true);
+    }
+
+    internal List<GameObjectNode> ResolveSelectedSceneHierarchyNodes()
+    {
+        var checkedNodes = GetSelectedParentNodes();
+        if (checkedNodes.Count > 0)
+        {
+            return checkedNodes;
+        }
+
+        var selectedNode = SceneTreeView?.SelectedItem as GameObjectNode ?? SceneHierarchy.SelectedNode;
+        while (selectedNode != null && selectedNode.IsPlaceholder)
+        {
+            selectedNode = selectedNode.Parent;
+        }
+
+        if (selectedNode != null)
+        {
+            return new List<GameObjectNode> { selectedNode };
+        }
+
+        return new List<GameObjectNode>();
     }
 
     private async Task ExportSelectedObjectsSplit(bool includeAnimations)
     {
-        var selectedNodes = GetSelectedParentNodes();
+        var selectedNodes = ResolveSelectedSceneHierarchyNodes();
         if (selectedNodes.Count == 0)
         {
+            if (ViewModel.Scene3DPreview.IsSceneModeActive && ViewModel.Scene3DPreview.SelectedItem != null)
+            {
+                await ExportScene3DSelectedItemAsync(ViewModel.Scene3DPreview.SelectedItem);
+                return;
+            }
+
             StatusStripUpdate("No Object selected for export.");
             return;
         }
@@ -1105,9 +1231,15 @@ public partial class MainWindow
 
     private async Task ExportSelectedObjectsMerge(bool includeAnimations)
     {
-        var selectedNodes = GetSelectedParentNodes();
+        var selectedNodes = ResolveSelectedSceneHierarchyNodes();
         if (selectedNodes.Count == 0)
         {
+            if (ViewModel.Scene3DPreview.IsSceneModeActive && ViewModel.Scene3DPreview.SelectedItem != null)
+            {
+                await ExportScene3DSelectedItemAsync(ViewModel.Scene3DPreview.SelectedItem);
+                return;
+            }
+
             StatusStripUpdate("No Object selected for export.");
             return;
         }
@@ -1153,9 +1285,10 @@ public partial class MainWindow
         {
             try
             {
+                using var exportMemoryScope = BeginSceneExportMemoryScope();
                 using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                 using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
-                using var compositeBakerScope = PushCompositeAlbedoBakerScope();
+                using var compositeBakerScope = PushCompositeAlbedoBakerScope(ctsToken);
 
                 if (!string.IsNullOrEmpty(exportFolder))
                 {
@@ -1168,25 +1301,46 @@ public partial class MainWindow
                         Encoding.UTF8);
                 }
 
-                var requiredObjectTypes = SceneGlbExportService.GetRequiredSceneObjectTypes(
-                    includeAnimations: includeAnimations || exportOptions.ExportAnimations,
-                    exportCamerasAndLights: _lastSceneExportOptions.ExportCamerasAndLights,
-                    resolveStaticScriptSpawns: false);
-                PrepareDependenciesAndMaterializeForGameObjects(
-                    gameObjects,
-                    requiredObjectTypes,
-                    ctsToken,
-                    displayLabel: Path.GetFileNameWithoutExtension(exportFile));
+                // Only materialize local scene files & link components for the selected GameObjects;
+                // cross-bundle meshes, materials, and textures are resolved strictly on demand via
+                // ResolveSceneMeshForRenderer / ResolveSceneMaterialForSubmesh / ResolveTextureForModelConverter
+                // instead of opening every external bundle of the entire scene.
+                var seedFiles = new List<SerializedFile>();
+                var seenSeedFiles = new HashSet<SerializedFile>();
+                for (var i = 0; i < gameObjects.Count; i++)
+                {
+                    var go = gameObjects[i];
+                    if (go == null) continue;
+                    if (go.assetsFile != null && seenSeedFiles.Add(go.assetsFile))
+                    {
+                        EnsureLocalHierarchyObjectsLoadedForFile(go.assetsFile);
+                        seedFiles.Add(go.assetsFile);
+                    }
+                    SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+                }
 
+                var resolverContext = new SceneExportResolverContext();
                 IImported convert = clips != null
                     ? (gameObjects.Count == 1
-                        ? CreateModelConverter(gameObjects[0], clips)
-                        : CreateModelConverter(Path.GetFileNameWithoutExtension(exportFile), gameObjects, clips))
+                        ? CreateModelConverter(
+                            gameObjects[0],
+                            clips,
+                            meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
+                            materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext))
+                        : CreateModelConverter(
+                            Path.GetFileNameWithoutExtension(exportFile),
+                            gameObjects,
+                            clips,
+                            meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
+                            materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext)))
                     : BuildMergedObjectsSceneModelConverter(
                         Path.GetFileNameWithoutExtension(exportFile),
                         gameObjects,
-                        ctsToken);
+                        ctsToken,
+                        resolverContext);
                 ExportFbx(convert, exportFile);
+                resolverContext.Clear();
+                exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
                 success = true;
             }
             catch (Exception ex)
@@ -1303,11 +1457,14 @@ public partial class MainWindow
     internal ModelConverter BuildMergedObjectsSceneModelConverter(
         string rootName,
         IReadOnlyList<GameObject> gameObjects,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        SceneExportResolverContext? resolverContext = null)
     {
         var hasActiveRoot = gameObjects.Any(static go => go != null && go.m_IsActive);
-        var effectiveIncludeInactive = _lastSceneExportOptions.IncludeInactive || !hasActiveRoot;
-        var resolverContext = new SceneExportResolverContext();
+        var scenePreviewShowsInactive = ViewModel?.Scene3DPreview?.IsSceneModeActive == true
+            && ViewModel.Scene3DPreview.ShowInactiveObjects;
+        var effectiveIncludeInactive = _lastSceneExportOptions.IncludeInactive || scenePreviewShowsInactive || !hasActiveRoot;
+        resolverContext ??= new SceneExportResolverContext();
         var sceneOptions = new SceneConversionOptions
         {
             LodExportMode = _lastSceneExportOptions.LodMode,
@@ -1335,6 +1492,59 @@ public partial class MainWindow
             sceneOptions: sceneOptions);
     }
 
+    internal ModelConverter BuildSplitObjectModelConverter(
+        GameObject gameObject,
+        AnimationClip[]? clips,
+        SceneExportResolverContext resolverContext,
+        object? resolverLock = null)
+    {
+        ArgumentNullException.ThrowIfNull(gameObject);
+        SceneGlbExportService.EnsureGameObjectComponentsLinked(gameObject);
+
+        Mesh? ResolveMesh(Renderer r)
+        {
+            if (resolverLock != null)
+            {
+                lock (resolverLock)
+                {
+                    return ResolveSceneMeshForRenderer(r, resolverContext);
+                }
+            }
+            return ResolveSceneMeshForRenderer(r, resolverContext);
+        }
+
+        Material? ResolveMaterial(Renderer r, Mesh m, int slot)
+        {
+            if (resolverLock != null)
+            {
+                lock (resolverLock)
+                {
+                    return ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext);
+                }
+            }
+            return ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext);
+        }
+
+        Texture2D? ResolveTexture(Material mat, string prop, PPtr<Texture>? texRef)
+        {
+            if (resolverLock != null)
+            {
+                lock (resolverLock)
+                {
+                    return ResolveTextureForModelConverter(mat, prop, texRef);
+                }
+            }
+            return ResolveTextureForModelConverter(mat, prop, texRef);
+        }
+
+        return CreateModelConverter(
+            gameObject,
+            clips,
+            meshResolver: ResolveMesh,
+            materialResolver: ResolveMaterial,
+            textureResolver: ResolveTexture);
+    }
+
     private async Task ExportSplitObjects(string exportRoot, List<GameObjectNode> nodes, AnimationClip[]? clips, bool createObjectFolders)
     {
         var exportNodes = nodes
@@ -1358,16 +1568,48 @@ public partial class MainWindow
         SplitObjectsExportSummary summary = default;
         try
         {
-            summary = await Task.Run(() => _exportService.ExportSplitObjects(
-                exportRoot,
-                exportNodes,
-                clips,
-                createObjectFolders,
-                exportOptions,
-                viewModel: ExportState,
-                uiProgressCallback: progress => global::Avalonia.Threading.Dispatcher.UIThread.Post(() => progressBar.Value = progress),
-                statusUpdate: StatusStripUpdate,
-                cancellationToken: cancellationToken));
+            summary = await Task.Run(() =>
+            {
+                using var exportMemoryScope = BeginSceneExportMemoryScope();
+                using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
+                using var textureResolverScope = ModelConverter.PushTextureResolver(ResolveTextureForModelConverter);
+                using var compositeBakerScope = PushCompositeAlbedoBakerScope(cancellationToken);
+
+                var seedFiles = new List<SerializedFile>();
+                var seenSeedFiles = new HashSet<SerializedFile>();
+                for (int i = 0; i < exportNodes.Count; i++)
+                {
+                    var go = exportNodes[i].GameObject;
+                    if (go?.assetsFile != null && seenSeedFiles.Add(go.assetsFile))
+                    {
+                        EnsureLocalHierarchyObjectsLoadedForFile(go.assetsFile);
+                        seedFiles.Add(go.assetsFile);
+                    }
+                }
+
+                var sharedResolverContext = new SceneExportResolverContext();
+                var resolverLock = new object();
+                try
+                {
+                    return _exportService.ExportSplitObjects(
+                        exportRoot,
+                        exportNodes,
+                        clips,
+                        createObjectFolders,
+                        exportOptions,
+                        viewModel: ExportState,
+                        uiProgressCallback: progress => global::Avalonia.Threading.Dispatcher.UIThread.Post(() => progressBar.Value = progress),
+                        statusUpdate: StatusStripUpdate,
+                        cancellationToken: cancellationToken,
+                        modelConverterFactory: (go, animClips, _) =>
+                            BuildSplitObjectModelConverter(go, animClips, sharedResolverContext, resolverLock));
+                }
+                finally
+                {
+                    sharedResolverContext.Clear();
+                    exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
+                }
+            }, cancellationToken);
         }
         catch (Exception ex)
         {
@@ -1422,18 +1664,31 @@ public partial class MainWindow
         return clips.Length == 0 ? null : clips;
     }
 
-    private ModelConverter CreateModelConverter(string rootName, List<GameObject> gameObjects, AnimationClip[]? clips)
+    private ModelConverter CreateModelConverter(
+        string rootName,
+        List<GameObject> gameObjects,
+        AnimationClip[]? clips,
+        Func<Renderer, Mesh?>? meshResolver = null,
+        Func<Renderer, Mesh, int, Material?>? materialResolver = null,
+        Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null)
     {
+        var effectiveTexResolver = textureResolver ?? ResolveTextureForModelConverter;
         return clips == null
-            ? new ModelConverter(rootName, gameObjects, exportOptions.ConvertTextureFormat, textureResolver: ResolveTextureForModelConverter)
-            : new ModelConverter(rootName, gameObjects, exportOptions.ConvertTextureFormat, clips, textureResolver: ResolveTextureForModelConverter);
+            ? new ModelConverter(rootName, gameObjects, exportOptions.ConvertTextureFormat, textureResolver: effectiveTexResolver, meshResolver: meshResolver, materialResolver: materialResolver)
+            : new ModelConverter(rootName, gameObjects, exportOptions.ConvertTextureFormat, clips, textureResolver: effectiveTexResolver, meshResolver: meshResolver, materialResolver: materialResolver);
     }
 
-    private ModelConverter CreateModelConverter(GameObject gameObject, AnimationClip[]? clips)
+    private ModelConverter CreateModelConverter(
+        GameObject gameObject,
+        AnimationClip[]? clips,
+        Func<Renderer, Mesh?>? meshResolver = null,
+        Func<Renderer, Mesh, int, Material?>? materialResolver = null,
+        Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null)
     {
+        var effectiveTexResolver = textureResolver ?? ResolveTextureForModelConverter;
         return clips == null
-            ? new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, textureResolver: ResolveTextureForModelConverter)
-            : new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, clips, textureResolver: ResolveTextureForModelConverter);
+            ? new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, textureResolver: effectiveTexResolver, meshResolver: meshResolver, materialResolver: materialResolver)
+            : new ModelConverter(gameObject, exportOptions.ConvertTextureFormat, clips, textureResolver: effectiveTexResolver, meshResolver: meshResolver, materialResolver: materialResolver);
     }
 
     internal List<GameObjectNode> GetSelectedParentNodes()
@@ -1496,20 +1751,64 @@ public partial class MainWindow
     private static bool HasModelContent(GameObjectNode node)
     {
         var gameObjects = new List<GameObject>();
-        CollectGameObjects(node, gameObjects);
-        return gameObjects.Any(x => x.m_SkinnedMeshRenderer != null || x.m_MeshFilter != null);
+        var seen = new HashSet<GameObject>();
+        CollectGameObjects(node, gameObjects, seen);
+        for (int i = 0; i < gameObjects.Count; i++)
+        {
+            var go = gameObjects[i];
+            if (go.m_SkinnedMeshRenderer != null || go.m_MeshFilter != null || go.m_MeshRenderer != null)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private static void CollectGameObjects(GameObjectNode node, List<GameObject> gameObjects)
+    private static void CollectGameObjects(GameObjectNode node, List<GameObject> gameObjects, HashSet<GameObject> seen)
     {
         if (node.GameObject != null)
         {
-            gameObjects.Add(node.GameObject);
+            CollectUnitySubtreeGameObjects(node.GameObject, gameObjects, seen);
         }
 
         foreach (var child in node.Children)
         {
-            CollectGameObjects(child, gameObjects);
+            if (child != null && !child.IsPlaceholder)
+            {
+                CollectGameObjects(child, gameObjects, seen);
+            }
+        }
+    }
+
+    private static void CollectUnitySubtreeGameObjects(GameObject go, List<GameObject> gameObjects, HashSet<GameObject> seen)
+    {
+        if (go == null || !seen.Add(go))
+        {
+            return;
+        }
+
+        if (go.m_Transform == null || (go.m_SkinnedMeshRenderer == null && go.m_MeshFilter == null && go.m_MeshRenderer == null))
+        {
+            SceneGlbExportService.EnsureGameObjectComponentsLinked(go);
+        }
+
+        gameObjects.Add(go);
+
+        var children = go.m_Transform?.m_Children;
+        if (children == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < children.Length; i++)
+        {
+            var childPtr = children[i];
+            if (childPtr != null && !childPtr.IsNull && childPtr.TryGet(out var childTrans) && childTrans != null
+                && childTrans.m_GameObject != null && !childTrans.m_GameObject.IsNull
+                && childTrans.m_GameObject.TryGet(out var childGo) && childGo != null)
+            {
+                CollectUnitySubtreeGameObjects(childGo, gameObjects, seen);
+            }
         }
     }
 
@@ -2596,8 +2895,11 @@ public partial class MainWindow
 
                             if (resolvedMat != null && resolvedTex != null)
                             {
-                                materialMainTextureCache ??= new Dictionary<Material, Texture2D?>();
-                                materialMainTextureCache[resolvedMat] = resolvedTex;
+                                lock (previewCacheLock)
+                                {
+                                    materialMainTextureCache ??= new Dictionary<Material, Texture2D?>();
+                                    materialMainTextureCache[resolvedMat] = resolvedTex;
+                                }
                             }
                         }
                         materials.Add(resolvedMat);
@@ -3353,11 +3655,22 @@ public partial class MainWindow
 
     internal async Task ExportSelectedModelGroupFbxAsync()
     {
+        bool sceneHierarchyActive = LeftTabControl?.SelectedIndex == 0;
         var selectedAssets = GetSelectedAssets();
         var primaryAsset = selectedAssets.FirstOrDefault(x => x.Type is ClassIDType.Mesh or ClassIDType.Animator or ClassIDType.Avatar);
+        if ((sceneHierarchyActive || primaryAsset == null) && ResolveSelectedSceneHierarchyNodes().Count > 0)
+        {
+            await ExportSelectedObjectsMerge(includeAnimations: false);
+            return;
+        }
         if (primaryAsset == null)
         {
-            StatusStripUpdate("Select a Mesh, Animator, or Avatar to export its Model Group as FBX.");
+            if (ViewModel.Scene3DPreview.IsSceneModeActive && ViewModel.Scene3DPreview.SelectedItem != null)
+            {
+                await ExportScene3DSelectedItemAsync(ViewModel.Scene3DPreview.SelectedItem);
+                return;
+            }
+            StatusStripUpdate("Select a Mesh, Animator, Avatar, or Scene Hierarchy object to export.");
             return;
         }
 

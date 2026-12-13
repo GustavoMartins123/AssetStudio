@@ -29,7 +29,7 @@ public partial class MainWindow
         public bool UsedInactiveFallback { get; init; }
     }
 
-    private sealed class SceneExportResolverContext
+    internal sealed class SceneExportResolverContext
     {
         public HashSet<Material> VisitedMaterials { get; } = new();
         public HashSet<string> VisitedTextures { get; } = new(StringComparer.Ordinal);
@@ -1012,15 +1012,8 @@ public partial class MainWindow
 
         GameObject? TryFromSceneHierarchy()
         {
-            GameObjectNode? targetNode = SceneTreeView?.SelectedItem as GameObjectNode;
-            if (targetNode == null)
-            {
-                var checkedNodes = GetSelectedParentNodes();
-                if (checkedNodes.Count > 0)
-                {
-                    targetNode = checkedNodes[0];
-                }
-            }
+            var resolvedNodes = ResolveSelectedSceneHierarchyNodes();
+            GameObjectNode? targetNode = resolvedNodes.Count > 0 ? resolvedNodes[0] : null;
 
             if (targetNode == null)
             {
@@ -1717,19 +1710,18 @@ public partial class MainWindow
             return;
         }
 
-        GameObjectNode? targetNode = explicitTargetNode ?? SceneTreeView?.SelectedItem as GameObjectNode;
+        GameObjectNode? targetNode = explicitTargetNode;
+        if (targetNode == null)
+        {
+            var resolved = ResolveSelectedSceneHierarchyNodes();
+            if (resolved.Count > 0)
+            {
+                targetNode = resolved[0];
+            }
+        }
         while (targetNode != null && targetNode.IsPlaceholder)
         {
             targetNode = targetNode.Parent;
-        }
-
-        if (targetNode == null)
-        {
-            var checkedNodes = GetSelectedParentNodes();
-            if (checkedNodes.Count > 0)
-            {
-                targetNode = checkedNodes[0];
-            }
         }
 
         if (targetNode == null)
@@ -1741,7 +1733,7 @@ public partial class MainWindow
         var roots = preResolvedRoots is { Count: > 0 }
             ? preResolvedRoots
             : SceneGlbExportService.CollectRootGameObjectsFromSceneNode(targetNode);
-        if (roots.Count == 0 || NodeSubtreeHasUnhydratedCachedNodes(targetNode))
+        if (preResolvedRoots is not { Count: > 0 } && (roots.Count == 0 || NodeSubtreeHasUnhydratedCachedNodes(targetNode)))
         {
             roots = await Task.Run(() => HydrateSceneNodeForExport(targetNode));
             if (IsWindowClosingOrClosed)
@@ -1757,8 +1749,12 @@ public partial class MainWindow
         }
 
         var sceneRoot = SceneGlbExportService.FindSceneRootNode(targetNode);
-        var lazyScene = targetNode.GameObject == null ? sceneRoot.LazyScene : null;
-        var sceneName = string.IsNullOrWhiteSpace(targetNode.Name) ? "Subtree" : targetNode.Name;
+        var lazyScene = targetNode.GameObject == null && roots.Count > 1 && preResolvedRoots == null
+            ? sceneRoot.LazyScene
+            : (targetNode.GameObject == null && targetNode.IsLazySceneRoot ? sceneRoot.LazyScene : null);
+        var sceneName = roots.Count > 1 && preResolvedRoots != null
+            ? (string.IsNullOrWhiteSpace(targetNode.Name) ? "SelectedObjects" : $"{targetNode.Name}_and_{roots.Count - 1}_more")
+            : (string.IsNullOrWhiteSpace(targetNode.Name) ? "Subtree" : targetNode.Name);
         await RunSceneGlbExportAsync(sceneName, roots, lazyScene);
     }
 
@@ -1791,7 +1787,9 @@ public partial class MainWindow
         try
         {
             var hasActiveRoot = rootGameObjects.Any(static go => go != null && go.m_IsActive);
-            var effectiveIncludeInactive = _lastSceneExportOptions.IncludeInactive || !hasActiveRoot;
+            var scenePreviewShowsInactive = ViewModel?.Scene3DPreview?.IsSceneModeActive == true
+                && ViewModel.Scene3DPreview.ShowInactiveObjects;
+            var effectiveIncludeInactive = _lastSceneExportOptions.IncludeInactive || scenePreviewShowsInactive || !hasActiveRoot;
             await Task.Run(() =>
             {
                 using var exportMemoryScope = BeginSceneExportMemoryScope();
@@ -1800,24 +1798,46 @@ public partial class MainWindow
                 using var compositeBakerScope = PushCompositeAlbedoBakerScope(ctsToken);
 
                 ctsToken.ThrowIfCancellationRequested();
-                var requiredObjectTypes = SceneGlbExportService.GetRequiredSceneObjectTypes(
-                    includeAnimations: exportOptions.ExportAnimations,
-                    exportCamerasAndLights: _lastSceneExportOptions.ExportCamerasAndLights,
-                    resolveStaticScriptSpawns: false);
-
-                var dependencyClosure = PrepareDependenciesAndMaterializeForGameObjects(
-                    rootGameObjects,
-                    requiredObjectTypes,
-                    ctsToken,
-                    ReportSceneExportProgress,
-                    sceneName);
-
                 var seedFiles = rootGameObjects
                     .Select(static go => go?.assetsFile)
                     .Where(static sf => sf != null)
                     .Cast<SerializedFile>()
                     .Distinct()
                     .ToList();
+
+                SceneDependencyClosureResult? dependencyClosure = null;
+                if (lazyScene != null)
+                {
+                    var requiredObjectTypes = SceneGlbExportService.GetRequiredSceneObjectTypes(
+                        includeAnimations: exportOptions.ExportAnimations,
+                        exportCamerasAndLights: _lastSceneExportOptions.ExportCamerasAndLights,
+                        resolveStaticScriptSpawns: false);
+
+                    dependencyClosure = PrepareDependenciesAndMaterializeForGameObjects(
+                        rootGameObjects,
+                        requiredObjectTypes,
+                        ctsToken,
+                        ReportSceneExportProgress,
+                        sceneName);
+                }
+                else
+                {
+                    // Subtree export: only link local hierarchy components; cross-bundle meshes, materials,
+                    // and textures are resolved strictly on demand by ResolveSceneMeshForRenderer /
+                    // ResolveSceneMaterialForSubmesh / ResolveTextureForModelConverter instead of opening
+                    // every external bundle of the entire scene.
+                    for (int i = 0; i < seedFiles.Count; i++)
+                    {
+                        EnsureLocalHierarchyObjectsLoadedForFile(seedFiles[i]);
+                    }
+                    for (int i = 0; i < rootGameObjects.Count; i++)
+                    {
+                        if (rootGameObjects[i] != null)
+                        {
+                            SceneGlbExportService.EnsureGameObjectComponentsLinked(rootGameObjects[i]);
+                        }
+                    }
+                }
 
                 var resolverContext = new SceneExportResolverContext();
                 var options = BuildSceneGlbExportOptions(
