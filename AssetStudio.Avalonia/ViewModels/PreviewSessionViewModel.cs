@@ -58,9 +58,24 @@ namespace AssetStudio.Avalonia.ViewModels
         All = Red | Green | Blue | Alpha,
     }
 
+    public sealed class AssemblyExplorerFilterOption
+    {
+        public string? AssemblyShortName { get; }
+        public string DisplayLabel { get; }
+        public bool IsAllOption => AssemblyShortName == null;
+
+        public AssemblyExplorerFilterOption(string? assemblyShortName, string displayLabel)
+        {
+            AssemblyShortName = assemblyShortName;
+            DisplayLabel = displayLabel;
+        }
+
+        public override string ToString() => DisplayLabel;
+    }
+
     public sealed class VisualLinkedTextureCardViewModel : ViewModelBase, IDisposable
     {
-        private global::Avalonia.Media.Imaging.Bitmap? _thumbnail;
+        private byte[]? _thumbnailPngBytes;
         private string _resolutionText;
 
         public VisualLinkedTextureCardViewModel(VisualLinkedTextureItem item)
@@ -95,9 +110,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 ? $"{TextureName}\nSlot: {SlotLabel}\nMaterial: {OwnerMaterialName}" + (!string.IsNullOrWhiteSpace(_resolutionText) ? $"\nSize: {_resolutionText}" : string.Empty)
                 : $"{TextureName}\nSlot: {SlotLabel}" + (!string.IsNullOrWhiteSpace(_resolutionText) ? $"\nSize: {_resolutionText}" : string.Empty);
 
-        public global::Avalonia.Media.Imaging.Bitmap? Thumbnail => _thumbnail;
+        public byte[]? ThumbnailPngBytes => _thumbnailPngBytes;
 
-        public bool HasThumbnail => _thumbnail != null;
+        public bool HasThumbnail => _thumbnailPngBytes is { Length: > 0 };
 
         public void SetThumbnail(byte[]? pngBytes, string? resolutionText)
         {
@@ -110,51 +125,37 @@ namespace AssetStudio.Avalonia.ViewModels
                 OnPropertyChanged(nameof(TooltipText));
             }
 
-            if (pngBytes == null || pngBytes.Length == 0)
+            if (pngBytes is not { Length: > 0 })
             {
                 return;
             }
 
-            global::Avalonia.Media.Imaging.Bitmap? next = null;
-            try
+            if (ReferenceEquals(_thumbnailPngBytes, pngBytes))
             {
-                using var ms = new System.IO.MemoryStream(pngBytes, writable: false);
-                next = new global::Avalonia.Media.Imaging.Bitmap(ms);
-            }
-            catch
-            {
-                next?.Dispose();
                 return;
             }
 
-            var previous = _thumbnail;
-            _thumbnail = next;
-            OnPropertyChanged(nameof(Thumbnail));
+            _thumbnailPngBytes = pngBytes;
+            OnPropertyChanged(nameof(ThumbnailPngBytes));
             OnPropertyChanged(nameof(HasThumbnail));
-            previous?.Dispose();
+        }
+
+        public void ClearThumbnail()
+        {
+            if (_thumbnailPngBytes == null)
+            {
+                return;
+            }
+
+            _thumbnailPngBytes = null;
+            OnPropertyChanged(nameof(ThumbnailPngBytes));
+            OnPropertyChanged(nameof(HasThumbnail));
         }
 
         public void Dispose()
         {
-            var previous = _thumbnail;
-            _thumbnail = null;
-            previous?.Dispose();
+            _thumbnailPngBytes = null;
         }
-    }
-
-    public sealed class AssemblyExplorerFilterOption
-    {
-        public string? AssemblyShortName { get; }
-        public string DisplayLabel { get; }
-        public bool IsAllOption => AssemblyShortName == null;
-
-        public AssemblyExplorerFilterOption(string? assemblyShortName, string displayLabel)
-        {
-            AssemblyShortName = assemblyShortName;
-            DisplayLabel = displayLabel;
-        }
-
-        public override string ToString() => DisplayLabel;
     }
 
     public sealed class PreviewSessionViewModel : ViewModelBase, IDisposable

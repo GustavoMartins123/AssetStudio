@@ -132,6 +132,7 @@ namespace AssetStudio.Avalonia.Services
                     {
                         var objectReader = new ObjectReader(localReader, sourceFile, objectInfo);
                         var obj = AssetsManager.CreateObjectFromReader(objectReader);
+                        obj.DetachTemporaryReader();
                         sourceFile.AddObject(obj);
                         if (obj is GameObject go)
                         {
@@ -161,11 +162,7 @@ namespace AssetStudio.Avalonia.Services
                 }
                 else if (sourceFile.Objects != null)
                 {
-                    AssetStudio.Object[] objs;
-                    lock (sourceFile)
-                    {
-                        objs = sourceFile.Objects.ToArray();
-                    }
+                    var objs = sourceFile.SnapshotObjects();
                     for (var i = 0; i < objs.Length; i++)
                     {
                         if (objs[i] is GameObject go)
@@ -281,23 +278,12 @@ namespace AssetStudio.Avalonia.Services
                 return existingGo;
             }
 
-            if (targetSf.reader == null || targetSf.m_Objects == null)
+            if (targetSf.reader == null || targetSf.ObjectInfoDic == null)
             {
                 return null;
             }
 
-            ObjectInfo? goInfo = null;
-            for (var i = 0; i < targetSf.m_Objects.Count; i++)
-            {
-                var candidate = targetSf.m_Objects[i];
-                if (candidate != null && candidate.m_PathID == node.CachedGameObjectPathId)
-                {
-                    goInfo = candidate;
-                    break;
-                }
-            }
-
-            if (goInfo == null)
+            if (!targetSf.ObjectInfoDic.TryGetValue(node.CachedGameObjectPathId, out var goInfo) || goInfo == null)
             {
                 return null;
             }
@@ -309,12 +295,12 @@ namespace AssetStudio.Avalonia.Services
                 return null;
             }
 
+            materializedGo.DetachTemporaryReader();
             targetSf.AddObject(materializedGo);
 
             // Hydrate immediate same-file components (Transform, Renderers, Colliders, etc.) so Inspector is complete.
             if (materializedGo.m_Components is { Length: > 0 })
             {
-                Dictionary<long, ObjectInfo>? infoByPathId = null;
                 for (var c = 0; c < materializedGo.m_Components.Length; c++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -329,25 +315,13 @@ namespace AssetStudio.Avalonia.Services
                         continue;
                     }
 
-                    if (infoByPathId == null)
-                    {
-                        infoByPathId = new Dictionary<long, ObjectInfo>(targetSf.m_Objects.Count);
-                        for (var k = 0; k < targetSf.m_Objects.Count; k++)
-                        {
-                            var oi = targetSf.m_Objects[k];
-                            if (oi != null)
-                            {
-                                infoByPathId.TryAdd(oi.m_PathID, oi);
-                            }
-                        }
-                    }
-
-                    if (infoByPathId.TryGetValue(compPtr.m_PathID, out var compInfo))
+                    if (targetSf.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo) && compInfo != null)
                     {
                         try
                         {
                             var compReader = new ObjectReader(localReader, targetSf, compInfo);
                             var compObj = AssetsManager.CreateObjectFromReader(compReader);
+                            compObj.DetachTemporaryReader();
                             targetSf.AddObject(compObj);
                         }
                         catch
@@ -756,14 +730,9 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 Dictionary<Transform, List<GameObject>>? map = null;
-                if (sf.Objects != null && sf.Objects.Count > 0)
+                var objs = sf.SnapshotObjects();
+                if (objs.Length > 0)
                 {
-                    AssetStudio.Object[] objs;
-                    lock (sf)
-                    {
-                        objs = sf.Objects.ToArray();
-                    }
-
                     for (var i = 0; i < objs.Length; i++)
                     {
                         if (objs[i] is not GameObject candidate)
@@ -1146,11 +1115,7 @@ namespace AssetStudio.Avalonia.Services
                     }
 
                     SceneGlbExportService.MaterializeSceneObjectsForFile(assetsManager, bsf, abTypeSet);
-                    AssetStudio.Object[] objs;
-                    lock (bsf)
-                    {
-                        objs = bsf.Objects != null ? bsf.Objects.ToArray() : Array.Empty<AssetStudio.Object>();
-                    }
+                    var objs = bsf.SnapshotObjects();
 
                     for (var o = 0; o < objs.Length; o++)
                     {
@@ -1337,7 +1302,16 @@ namespace AssetStudio.Avalonia.Services
                 }
             }
 
-            return sf.Objects != null && sf.Objects.Any(static o => o is GameObject);
+            var objs = sf.SnapshotObjects();
+            for (var i = 0; i < objs.Length; i++)
+            {
+                if (objs[i] is GameObject)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static bool SerializedFileContainsRenderSettings(SerializedFile? sf)

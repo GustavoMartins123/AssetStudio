@@ -4,14 +4,97 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace AssetStudio
 {
+    /// <summary>
+    /// Classifies how a Unity material's shader was resolved during model/scene export conversion.
+    /// </summary>
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public enum MaterialShaderResolutionKind
+    {
+        StandardPbr = 0,
+        KnownCustomMapping = 1,
+        GenericPropertyFallback = 2,
+        UnresolvedShaderFallback = 3
+    }
+
+    /// <summary>
+    /// Structured per-material shader resolution record produced by <see cref="ModelConverter"/>
+    /// and surfaced in scene export manifests and reports whenever a shader is approximated or falls back.
+    /// </summary>
+    public sealed class MaterialShaderResolutionRecord
+    {
+        public string MaterialName { get; init; } = string.Empty;
+        public string ShaderName { get; init; } = string.Empty;
+        public MaterialShaderResolutionKind ResolutionKind { get; init; } = MaterialShaderResolutionKind.StandardPbr;
+        public string Classification { get; init; } = string.Empty;
+        public string Reason { get; init; } = string.Empty;
+        public bool UsedFallbackDiffusePromotion { get; init; }
+        public List<string> MappedSlots { get; init; } = new();
+        public List<string> UnmappedTextureSlots { get; init; } = new();
+
+        [JsonIgnore]
+        public bool RequiresFallbackDiagnostic =>
+            ResolutionKind != MaterialShaderResolutionKind.StandardPbr
+            || UsedFallbackDiffusePromotion;
+
+        public ExportDiagnostic? ToExportDiagnostic(string sourceFile = "", long pathId = 0)
+        {
+            if (!RequiresFallbackDiagnostic)
+            {
+                return null;
+            }
+
+            bool isUnresolved = ResolutionKind == MaterialShaderResolutionKind.UnresolvedShaderFallback;
+            var code = isUnresolved ? "UnresolvedShaderFallback" : "ShaderFallbackApproximation";
+            var severity = (isUnresolved
+                || ResolutionKind == MaterialShaderResolutionKind.GenericPropertyFallback
+                || UsedFallbackDiffusePromotion
+                || UnmappedTextureSlots.Count > 0)
+                ? ExportDiagnosticSeverity.Warning
+                : ExportDiagnosticSeverity.Info;
+
+            var shaderLabel = string.IsNullOrWhiteSpace(ShaderName) ? "<unresolved>" : ShaderName;
+            var details = new List<string>(4);
+            if (!string.IsNullOrWhiteSpace(Reason))
+            {
+                details.Add(Reason);
+            }
+            if (MappedSlots.Count > 0)
+            {
+                details.Add($"mapped: {string.Join(", ", MappedSlots)}");
+            }
+            if (UnmappedTextureSlots.Count > 0)
+            {
+                details.Add($"unmapped texture slots: {string.Join(", ", UnmappedTextureSlots)}");
+            }
+
+            var detailText = details.Count > 0 ? $" ({string.Join(" | ", details)})" : string.Empty;
+            return new ExportDiagnostic
+            {
+                Severity = severity,
+                Outcome = ExportItemOutcome.Exported,
+                Code = code,
+                AssetType = "Material",
+                AssetName = MaterialName,
+                SourceFile = sourceFile ?? string.Empty,
+                PathId = pathId,
+                FieldOrResource = shaderLabel,
+                Message = $"Material '{MaterialName}' (shader '{shaderLabel}', resolution={ResolutionKind}){detailText}."
+            };
+        }
+    }
+
     public partial class ModelConverter
     {
         private readonly Dictionary<Material, ImportedMaterial> convertedMaterials = new();
+        private readonly List<MaterialShaderResolutionRecord> _materialShaderResolutions = new();
+
+        public IReadOnlyList<MaterialShaderResolutionRecord> MaterialShaderResolutions => _materialShaderResolutions;
 
         internal void IncludeSelectedAssets(IReadOnlyList<Material> materials, IReadOnlyList<Texture2D> textures,
             CancellationToken token)
@@ -86,6 +169,9 @@ namespace AssetStudio
                 bool alphaClipEnabled = false;
                 Color? rawEmissionColor = null;
                 Color? rawHdrpEmissiveColor = null;
+                Color? rawHdrpEmissiveColorLdr = null;
+                Color? rawCustomEmissiveColor = null;
+                Color? rawGlowColor = null;
                 float? standardMode = null;
                 float? urpSurface = null;
                 float? hdrpSurfaceType = null;
@@ -95,27 +181,65 @@ namespace AssetStudio
                 float? zWrite = null;
                 float? explicitIor = null;
                 float? explicitOpacity = null;
+                float? alphaClipFloat = null;
+                float? useAlphaClipFloat = null;
+                float? alphaClippingFloat = null;
+                float? explicitCutoffPrimary = null;
+                float? explicitCutoffAlias = null;
+                float? explicitMetallicPrimary = null;
+                float? explicitMetallicAlias = null;
+                float? explicitRoughnessPrimary = null;
+                float? explicitRoughnessAlias = null;
+                float? explicitSmoothnessPrimary = null;
+                float? explicitSmoothnessAlias = null;
+                float? explicitNormalScalePrimary = null;
+                float? explicitNormalScaleAlias = null;
+                float? explicitEmissionToggle = null;
+                float? explicitEmissionIntensity = null;
+                float? cullFloat = null;
+                float? cullModeFloat = null;
+                float? cullUnderscoreModeFloat = null;
+                float? cullingModeFloat = null;
+                float? cullModeForwardFloat = null;
+                float? renderFaceFloat = null;
+                float? doubleSidedEnableFloat = null;
 
                 foreach (var col in effectiveColors)
                 {
-                    switch (col.Key)
+                    if (col.Key.Equals("_SColor", StringComparison.OrdinalIgnoreCase))
                     {
-                        case "_SColor":
-                            iMat.Ambient = col.Value;
-                            break;
-                        case "_EmissionColor":
-                            rawEmissionColor = col.Value;
-                            break;
-                        case "_EmissiveColor":
-                            rawHdrpEmissiveColor = col.Value;
-                            break;
-                        case "_SpecularColor":
-                        case "_SpecColor":
-                            iMat.Specular = col.Value;
-                            break;
-                        case "_ReflectColor":
-                            iMat.Reflection = col.Value;
-                            break;
+                        iMat.Ambient = col.Value;
+                    }
+                    else if (col.Key.Equals("_EmissionColor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rawEmissionColor = col.Value;
+                    }
+                    else if (col.Key.Equals("_EmissiveColor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rawHdrpEmissiveColor = col.Value;
+                    }
+                    else if (col.Key.Equals("_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rawHdrpEmissiveColorLdr = col.Value;
+                    }
+                    else if (col.Key.Equals("_EmissionCol", StringComparison.OrdinalIgnoreCase)
+                        || col.Key.Equals("_EmisColor", StringComparison.OrdinalIgnoreCase)
+                        || col.Key.Equals("_EmmisiveColor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rawCustomEmissiveColor ??= col.Value;
+                    }
+                    else if (col.Key.Equals("_GlowColor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rawGlowColor = col.Value;
+                    }
+                    else if (col.Key.Equals("_SpecularColor", StringComparison.OrdinalIgnoreCase)
+                        || col.Key.Equals("_SpecColor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        iMat.Specular = col.Value;
+                    }
+                    else if (col.Key.Equals("_ReflectColor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        iMat.Reflection = col.Value;
                     }
                 }
 
@@ -167,87 +291,252 @@ namespace AssetStudio
                         iMat.Diffuse = col;
                         hasExplicitBaseColor = true;
                     }
+                    else if (TryGetFirstEffectiveColor(effectiveColors, out var customBaseCol,
+                        "_AlbedoColor", "_UnlitColor", "_DiffuseColor", "_Diffuse_Color",
+                        "_MainDiffuse", "_MainCol", "_Base_Custom_Color", "_MainTextureColor",
+                        "_ColorMainTexture", "_AlbedoTint"))
+                    {
+                        iMat.Diffuse = customBaseCol;
+                        hasExplicitBaseColor = true;
+                    }
                 }
 
                 foreach (var flt in effectiveFloats)
                 {
-                    switch (flt.Key)
+                    if (flt.Key.Equals("_Shininess", StringComparison.OrdinalIgnoreCase))
                     {
-                        case "_Shininess":
-                            iMat.Shininess = flt.Value;
-                            break;
-                        case "_Transparency":
-                            iMat.Transparency = flt.Value;
-                            break;
-                        case "_Metallic":
-                            iMat.Metallic = flt.Value;
-                            break;
-                        case "_Glossiness":
-                        case "_Smoothness":
-                        case "_GlossMapScale":
-                            iMat.Smoothness = flt.Value;
-                            break;
-                        case "_Roughness":
-                            iMat.Roughness = flt.Value;
-                            break;
-                        case "_Cutoff":
-                        case "_AlphaCutoff":
-                        case "_ClipThreshold":
-                            iMat.AlphaCutoff = flt.Value;
-                            break;
-                        case "_Mode":
-                            standardMode = flt.Value;
-                            break;
-                        case "_Surface":
-                            urpSurface = flt.Value;
-                            break;
-                        case "_SurfaceType":
-                            hdrpSurfaceType = flt.Value;
-                            break;
-                        case "_Blend":
-                            urpBlend = flt.Value;
-                            break;
-                        case "_SrcBlend":
-                            srcBlend = flt.Value;
-                            break;
-                        case "_DstBlend":
-                            dstBlend = flt.Value;
-                            break;
-                        case "_ZWrite":
-                            zWrite = flt.Value;
-                            break;
-                        case "_AlphaClip":
-                        case "_AlphaCutoffEnable":
-                            if (flt.Value >= 0.5f)
-                            {
-                                alphaClipEnabled = true;
-                            }
-                            break;
-                        case "_Cull":
-                            if (flt.Value <= 0.5f)
-                            {
-                                iMat.DoubleSided = true;
-                            }
-                            break;
-                        case "_BumpScale":
-                        case "_NormalScale":
-                            iMat.BumpScale = flt.Value;
-                            break;
-                        case "_OcclusionStrength":
-                            iMat.OcclusionStrength = flt.Value;
-                            break;
-                        case "_IOR":
-                        case "_IndexOfRefraction":
-                        case "_RefractionIndex":
-                            explicitIor = flt.Value;
-                            break;
-                        case "_Opacity":
-                        case "_Alpha":
-                        case "_AlphaScale":
-                        case "_Fade":
-                            explicitOpacity = flt.Value;
-                            break;
+                        iMat.Shininess = flt.Value;
                     }
+                    else if (flt.Key.Equals("_Transparency", StringComparison.OrdinalIgnoreCase))
+                    {
+                        iMat.Transparency = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Metallic", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitMetallicPrimary = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Metalness", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Metallicness", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Base_Metalic", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitMetallicAlias ??= flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Glossiness", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Smoothness", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_GlossMapScale", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitSmoothnessPrimary = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Smooth", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitSmoothnessAlias ??= flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Roughness", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitRoughnessPrimary = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_GlossRoughness", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Base_Roughness", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitRoughnessAlias ??= flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Cutoff", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_AlphaCutoff", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitCutoffPrimary = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_ClipThreshold", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_AlphaClipThreshold", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Clipping_Level", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_MaskClipValue", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_AlphaCutoffThreshold", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitCutoffAlias ??= flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Mode", StringComparison.OrdinalIgnoreCase))
+                    {
+                        standardMode = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Surface", StringComparison.OrdinalIgnoreCase))
+                    {
+                        urpSurface = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_SurfaceType", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hdrpSurfaceType = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Blend", StringComparison.OrdinalIgnoreCase))
+                    {
+                        urpBlend = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_SrcBlend", StringComparison.OrdinalIgnoreCase))
+                    {
+                        srcBlend = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_DstBlend", StringComparison.OrdinalIgnoreCase))
+                    {
+                        dstBlend = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_ZWrite", StringComparison.OrdinalIgnoreCase))
+                    {
+                        zWrite = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_AlphaClip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        alphaClipFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_UseAlphaClip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        useAlphaClipFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_AlphaClipping", StringComparison.OrdinalIgnoreCase))
+                    {
+                        alphaClippingFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_AlphaCutoffEnable", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_AlphaTest", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_UseClip", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Cutout_toggle", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_AClip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (flt.Value >= 0.5f)
+                        {
+                            alphaClipEnabled = true;
+                        }
+                    }
+                    else if (flt.Key.Equals("_Cull", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cullFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_CullMode", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cullModeFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_CULL_MODE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cullUnderscoreModeFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_CULLINGMODE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cullingModeFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_CullModeForward", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cullModeForwardFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_RenderFace", StringComparison.OrdinalIgnoreCase))
+                    {
+                        renderFaceFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_DoubleSidedEnable", StringComparison.OrdinalIgnoreCase))
+                    {
+                        doubleSidedEnableFloat = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_BumpScale", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_NormalScale", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitNormalScalePrimary = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_NormalStrength", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_NormalIntensity", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_NormalMapIntensity", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_NormalMapScale", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Normal_Power", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Base_NormalStrength", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitNormalScaleAlias ??= flt.Value;
+                    }
+                    else if (flt.Key.Equals("_OcclusionStrength", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_AOStrength", StringComparison.OrdinalIgnoreCase))
+                    {
+                        iMat.OcclusionStrength = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_IOR", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_IndexOfRefraction", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_RefractionIndex", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitIor = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_Opacity", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Alpha", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_AlphaScale", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Fade", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitOpacity = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_UseEmission", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_EnableEmission", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_EmissionEnabled", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_Emission_toggle", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitEmissionToggle = flt.Value;
+                    }
+                    else if (flt.Key.Equals("_EmissionIntensity", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_EmissionStrength", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_EmisIntensity", StringComparison.OrdinalIgnoreCase)
+                        || flt.Key.Equals("_EmissionPower", StringComparison.OrdinalIgnoreCase))
+                    {
+                        explicitEmissionIntensity = flt.Value;
+                    }
+                }
+
+                if (explicitMetallicPrimary.HasValue || explicitMetallicAlias.HasValue)
+                {
+                    iMat.Metallic = explicitMetallicPrimary ?? explicitMetallicAlias;
+                }
+                if (explicitSmoothnessPrimary.HasValue || explicitSmoothnessAlias.HasValue)
+                {
+                    iMat.Smoothness = explicitSmoothnessPrimary ?? explicitSmoothnessAlias;
+                }
+                if (explicitRoughnessPrimary.HasValue || explicitRoughnessAlias.HasValue)
+                {
+                    iMat.Roughness = explicitRoughnessPrimary ?? explicitRoughnessAlias;
+                }
+                if (explicitCutoffPrimary.HasValue || explicitCutoffAlias.HasValue)
+                {
+                    iMat.AlphaCutoff = explicitCutoffPrimary ?? explicitCutoffAlias;
+                }
+                if (explicitNormalScalePrimary.HasValue || explicitNormalScaleAlias.HasValue)
+                {
+                    iMat.BumpScale = explicitNormalScalePrimary ?? explicitNormalScaleAlias;
+                }
+
+                // Resolve AlphaClip toggles safely: some FX shaders serialize _AlphaClip=0.50 as a threshold
+                // alongside _UseAlphaClip=0.00 as the enable toggle.
+                if (useAlphaClipFloat.HasValue)
+                {
+                    if (useAlphaClipFloat.Value >= 0.5f)
+                    {
+                        alphaClipEnabled = true;
+                        if (!iMat.AlphaCutoff.HasValue && alphaClipFloat.HasValue && alphaClipFloat.Value > 0f && alphaClipFloat.Value < 1f)
+                        {
+                            iMat.AlphaCutoff = alphaClipFloat.Value;
+                        }
+                    }
+                }
+                else if (alphaClipFloat.HasValue && alphaClipFloat.Value >= 0.5f)
+                {
+                    alphaClipEnabled = true;
+                }
+
+                if (alphaClippingFloat.HasValue && alphaClippingFloat.Value >= 0.5f && !alphaClipFloat.HasValue)
+                {
+                    alphaClipEnabled = true;
+                }
+
+                // Resolve DoubleSided from standard & custom cull / double-sided properties.
+                bool resolvedDoubleSidedFromFloats = ResolveDoubleSidedFromFloats(
+                    shaderMeta,
+                    cullFloat,
+                    cullModeFloat,
+                    cullUnderscoreModeFloat,
+                    cullingModeFloat,
+                    cullModeForwardFloat,
+                    renderFaceFloat,
+                    doubleSidedEnableFloat);
+                if (resolvedDoubleSidedFromFloats || effectiveKeywords.Contains("_DOUBLESIDED_ON"))
+                {
+                    iMat.DoubleSided = true;
                 }
 
                 //textures (inherit from m_Parent Material Variant chain when child slots are empty/unset)
@@ -256,12 +545,17 @@ namespace AssetStudio
                 var effectiveTexEnvs = CollectEffectiveMaterialTexEnvs(mat);
                 ImportedMaterialTexture? fallbackDiffuseCandidate = null;
                 bool fallbackDiffuseIsDeclared = false;
+                ImportedMaterialTexture? toonShadeFallbackCandidate = null;
                 var diffusePriorities = new Dictionary<ImportedMaterialTexture, int>();
                 var seenNonDiffuseTextures = new HashSet<Texture2D>();
                 var seenNonDiffuseTextureNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var recordedTextureProperties = new Dictionary<string, string>(StringComparer.Ordinal);
+                var texturePropertyBySlot = new Dictionary<ImportedMaterialTexture, string>();
+                var unmappedNonInternalTexSlots = new List<string>();
                 bool hasNormalMapSlot = false;
                 bool hasMultipleNormalMapSlots = false;
+                bool hasFoliageLeafSlot = false;
+                bool usedFallbackDiffusePromotion = false;
                 int normalMapSlotCount = 0;
 
                 foreach (var (ownerMat, texEnv) in effectiveTexEnvs)
@@ -339,12 +633,13 @@ namespace AssetStudio
                         };
                     }
 
-                    // Generic non-auxiliary custom slots (e.g. _tx) carrying an explicitly named Albedo/BaseColor/Diffuse
-                    // texture asset (e.g. T_Character_Mask_Albedo) map directly to Diffuse (Dest = 0).
-                    if (dest < 0
-                        && !isNonModifiableInternal
-                        && !IsLikelyAuxiliaryTextureProperty(texEnv.Key)
-                        && ShaderPropertyMetadata.HasExplicitDiffuseTextureAssetSuffix(m_Texture2D.m_Name))
+                    // Generic non-auxiliary custom slots (e.g. _tx) or packed compound color+spec/mask slots
+                    // (e.g. _Tex_ColorA_HairSpecMap) carrying an explicitly named Albedo/BaseColor/Diffuse
+                    // texture asset (e.g. T_Character_Hair_Diffuse, T_Character_Mask_Albedo) map directly to Diffuse (Dest = 0).
+                    if (!isNonModifiableInternal
+                        && ShaderPropertyMetadata.HasExplicitDiffuseTextureAssetSuffix(m_Texture2D.m_Name)
+                        && ((dest < 0 && !IsLikelyAuxiliaryTextureProperty(texEnv.Key))
+                            || ((dest == 2 || dest == 7) && !IsStrictStandardNonDiffuseSlot(texEnv.Key))))
                     {
                         dest = 0;
                     }
@@ -365,6 +660,12 @@ namespace AssetStudio
                     texture.Offset = texEnv.Value.m_Offset;
                     texture.Scale = texEnv.Value.m_Scale;
                     recordedTextureProperties[texEnv.Key] = texture.Name;
+                    texturePropertyBySlot[texture] = texEnv.Key;
+
+                    if (IsFoliageLeafTextureSlot(texEnv.Key))
+                    {
+                        hasFoliageLeafSlot = true;
+                    }
 
                     if (texture.Dest == 0)
                     {
@@ -389,16 +690,30 @@ namespace AssetStudio
                                 hasMultipleNormalMapSlots = true;
                             }
                         }
-                        else if (texture.Dest < 0
-                            && !isNonModifiableInternal
-                            && !IsLikelyAuxiliaryTextureProperty(texEnv.Key)
-                            && !IsLikelyNonDiffuseTextureAssetName(m_Texture2D.m_Name))
+                        else if (texture.Dest < 0 && !isNonModifiableInternal)
                         {
-                            bool isDeclared = shaderMeta == null || !shaderMeta.HasDeclaredProperties || shaderMeta.ContainsDeclaredProperty(texEnv.Key);
-                            if (fallbackDiffuseCandidate == null || (isDeclared && !fallbackDiffuseIsDeclared))
+                            if (!IsLikelyAuxiliaryTextureProperty(texEnv.Key)
+                                && !IsLikelyNonDiffuseTextureAssetName(m_Texture2D.m_Name))
                             {
-                                fallbackDiffuseCandidate = texture;
-                                fallbackDiffuseIsDeclared = isDeclared;
+                                bool isDeclared = shaderMeta == null || !shaderMeta.HasDeclaredProperties || shaderMeta.ContainsDeclaredProperty(texEnv.Key);
+                                if (fallbackDiffuseCandidate == null || (isDeclared && !fallbackDiffuseIsDeclared))
+                                {
+                                    fallbackDiffuseCandidate = texture;
+                                    fallbackDiffuseIsDeclared = isDeclared;
+                                }
+                            }
+                            else if (IsToonShadeFallbackTextureSlot(texEnv.Key)
+                                && !IsLikelyNonDiffuseTextureAssetName(m_Texture2D.m_Name))
+                            {
+                                toonShadeFallbackCandidate ??= texture;
+                            }
+                        }
+
+                        if (!isNonModifiableInternal && texture.Dest < 0)
+                        {
+                            if (!unmappedNonInternalTexSlots.Contains(texEnv.Key, StringComparer.OrdinalIgnoreCase))
+                            {
+                                unmappedNonInternalTexSlots.Add(texEnv.Key);
                             }
                         }
                     }
@@ -436,15 +751,20 @@ namespace AssetStudio
                     effectiveColors,
                     effectiveTags,
                     effectiveKeywords);
+                bool isTextMeshProShader = !string.IsNullOrWhiteSpace(shaderName)
+                    && shaderName.StartsWith("TextMeshPro/", StringComparison.OrdinalIgnoreCase);
                 bool emissionEnabled = ShouldApplyMaterialEmission(
                     shaderName,
                     effectiveKeywords,
                     effectiveFloats,
                     effectiveTags,
-                    hasEmissiveTexture);
+                    hasEmissiveTexture,
+                    explicitEmissionToggle);
+                bool allowGlowColor = !isTextMeshProShader || effectiveKeywords.Contains("GLOW_ON");
+                Color? effectiveGlowColor = allowGlowColor ? rawGlowColor : null;
                 Color? rawEmissiveColor = isHdrpMaterial
-                    ? (rawHdrpEmissiveColor ?? rawEmissionColor)
-                    : (rawEmissionColor ?? rawHdrpEmissiveColor);
+                    ? (rawHdrpEmissiveColor ?? rawHdrpEmissiveColorLdr ?? rawEmissionColor ?? rawCustomEmissiveColor ?? effectiveGlowColor)
+                    : (rawEmissionColor ?? rawHdrpEmissiveColor ?? rawCustomEmissiveColor ?? effectiveGlowColor ?? rawHdrpEmissiveColorLdr);
 
                 // In HDRP (even when shaderName is unresolved / "Unnamed_Shader_..." in Lazy Mode),
                 // Unity serializes legacy _EmissionColor = (1,1,1,1) alongside the real HDRP _EmissiveColor = (0,0,0,1).
@@ -472,7 +792,23 @@ namespace AssetStudio
 
                 if (emissionEnabled && rawEmissiveColor.HasValue)
                 {
-                    iMat.Emissive = rawEmissiveColor.Value;
+                    var emCol = rawEmissiveColor.Value;
+                    if (explicitEmissionIntensity.HasValue && float.IsFinite(explicitEmissionIntensity.Value) && explicitEmissionIntensity.Value > 0f)
+                    {
+                        float scale = Math.Clamp(explicitEmissionIntensity.Value, 0f, 10f);
+                        emCol = new Color(emCol.R * scale, emCol.G * scale, emCol.B * scale, emCol.A);
+                    }
+                    else if (isHdrpMaterial
+                        && !rawHdrpEmissiveColor.HasValue
+                        && rawHdrpEmissiveColorLdr.HasValue
+                        && effectiveFloats.TryGetValue("_EmissiveIntensity", out var ldrInt)
+                        && float.IsFinite(ldrInt)
+                        && ldrInt > 0f)
+                    {
+                        float scale = Math.Clamp(ldrInt, 0f, 10f);
+                        emCol = new Color(emCol.R * scale, emCol.G * scale, emCol.B * scale, emCol.A);
+                    }
+                    iMat.Emissive = emCol;
                 }
 
                 bool hasExplicitDiffuseTexture = iMat.Textures.Any(static t => t.Dest == 0);
@@ -480,13 +816,15 @@ namespace AssetStudio
                 bool hasRefractionSpecificProperties = HasRefractionSpecificMaterialProperties(effectiveFloats, effectiveColors);
 
                 bool isInvisibleShader = shaderInspection.WritesNoColor || IsInvisibleShaderName(shaderName);
-                bool isWaterShader = !isInvisibleShader && (
+                bool isSkyShader = !isInvisibleShader && IsSkyShaderName(shaderName);
+                bool isWaterShader = !isInvisibleShader && !isSkyShader && (
                     IsWaterShaderName(shaderName)
                     || (!hasExplicitDiffuseTexture && (hasWaterSpecificProperties || (hasMultipleNormalMapSlots && !iMat.Textures.Any(static t => t.Dest == 3 || t.Dest == 2)))));
-                bool isRefractiveShader = !isInvisibleShader && !isWaterShader && (
+                bool isRefractiveShader = !isInvisibleShader && !isSkyShader && !isWaterShader && (
                     IsRefractiveOrGlassShaderName(shaderName)
                     || (!hasExplicitDiffuseTexture && hasRefractionSpecificProperties && hasNormalMapSlot));
-                bool isSkyShader = !isInvisibleShader && !isWaterShader && IsSkyShaderName(shaderName);
+                bool isToonShader = !isInvisibleShader && !isSkyShader && !isWaterShader && !isRefractiveShader
+                    && IsToonOrStylizedShader(shaderName, effectiveColors, effectiveTexEnvs);
 
                 // Custom/ShaderGraph shaders often name their primary color map generically (e.g. _Texture, _tx).
                 // If no standard diffuse slot was matched, promote the first non-auxiliary texture to diffuse (Dest = 0),
@@ -501,6 +839,21 @@ namespace AssetStudio
                     {
                         fallbackDiffuseCandidate.Dest = 0;
                         hasExplicitDiffuseTexture = true;
+                        usedFallbackDiffusePromotion = true;
+                        if (texturePropertyBySlot.TryGetValue(fallbackDiffuseCandidate, out var promotedSlot))
+                        {
+                            unmappedNonInternalTexSlots.RemoveAll(s => string.Equals(s, promotedSlot, StringComparison.OrdinalIgnoreCase));
+                        }
+                    }
+                    else if (isToonShader && toonShadeFallbackCandidate != null)
+                    {
+                        toonShadeFallbackCandidate.Dest = 0;
+                        hasExplicitDiffuseTexture = true;
+                        usedFallbackDiffusePromotion = true;
+                        if (texturePropertyBySlot.TryGetValue(toonShadeFallbackCandidate, out var promotedShadeSlot))
+                        {
+                            unmappedNonInternalTexSlots.RemoveAll(s => string.Equals(s, promotedShadeSlot, StringComparison.OrdinalIgnoreCase));
+                        }
                     }
                     else if (activeResolver != null)
                     {
@@ -523,8 +876,10 @@ namespace AssetStudio
                                 };
                                 iMat.Textures.Insert(0, fallbackTexEntry);
                                 recordedTextureProperties.TryAdd("_MainTex", allocatedName);
+                                texturePropertyBySlot[fallbackTexEntry] = "_MainTex";
                                 ConvertTexture2D(fallbackMainTex, fallbackTexEntry.Name, mat.m_Name, "_MainTex", forceNormalMapUnpack: false);
                                 hasExplicitDiffuseTexture = true;
+                                usedFallbackDiffusePromotion = true;
                             }
                         }
                     }
@@ -633,14 +988,28 @@ namespace AssetStudio
                 bool isExplicitCutout =
                     alphaClipEnabled
                     || effectiveKeywords.Contains("_ALPHATEST_ON")
+                    || effectiveKeywords.Contains("_ALPHA_CLIP")
+                    || effectiveKeywords.Contains("_MK_ALPHA_CLIPPING")
+                    || effectiveKeywords.Contains("_CUTOUT_TOGGLE_ON")
+                    || effectiveKeywords.Contains("_IS_CLIPPING_MODE")
+                    || effectiveKeywords.Contains("_IS_CLIPPING_TRANSMODE")
+                    || effectiveKeywords.Contains("UNITY_UI_ALPHACLIP")
                     || IsTransparentCutoutRenderType(renderTypeTag)
                     || ContainsShaderToken(shaderName, "cutout")
-                    || ContainsShaderToken(shaderName, "alphatest");
+                    || ContainsShaderToken(shaderName, "alphatest")
+                    || (hasFoliageLeafSlot && !(alphaClippingFloat.HasValue && alphaClippingFloat.Value < 0.5f));
+
+                // When a URP or Shader Graph material serializes both URP _Surface=0 and a stale HDRP _SurfaceType=1,
+                // honor URP _Surface rather than misclassifying opaque/cutout vegetation as transparent.
+                bool effectiveHdrpTransparent =
+                    hdrpSurfaceType.HasValue
+                    && hdrpSurfaceType.Value >= 0.5f
+                    && !(urpSurface.HasValue && urpSurface.Value < 0.5f && !ShaderConversionClassifier.IsHdrpShader(shaderName));
 
                 bool hasModernTransparentOrCutoutIndicator =
                     isExplicitCutout
                     || (urpSurface.HasValue && urpSurface.Value >= 0.5f)
-                    || (hdrpSurfaceType.HasValue && hdrpSurfaceType.Value >= 0.5f)
+                    || effectiveHdrpTransparent
                     || effectiveKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")
                     || effectiveKeywords.Contains("_ALPHABLEND_ON")
                     || effectiveKeywords.Contains("_ALPHAPREMULTIPLY_ON")
@@ -670,7 +1039,7 @@ namespace AssetStudio
                 {
                     bool isTransparentSurface =
                         (urpSurface.HasValue && urpSurface.Value >= 0.5f)
-                        || (hdrpSurfaceType.HasValue && hdrpSurfaceType.Value >= 0.5f)
+                        || effectiveHdrpTransparent
                         || effectiveKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")
                         || effectiveKeywords.Contains("_ALPHABLEND_ON")
                         || effectiveKeywords.Contains("_ALPHAPREMULTIPLY_ON")
@@ -704,6 +1073,11 @@ namespace AssetStudio
                     {
                         iMat.SurfaceMode = 0f;
                     }
+                }
+
+                if (hasFoliageLeafSlot)
+                {
+                    iMat.DoubleSided = true;
                 }
 
                 // Apply shader-faithful PBR / extension translation per detected shader class.
@@ -832,7 +1206,8 @@ namespace AssetStudio
                 else
                 {
                     if (!hasExplicitBaseColor
-                        && TryGetFirstEffectiveColor(effectiveColors, out var fallbackColor, "_MainColor", "_TintColor", "_Tint"))
+                        && TryGetFirstEffectiveColor(effectiveColors, out var fallbackColor,
+                            "_MainColor", "_TintColor", "_Tint", "_1st_ShadeColor", "_ShadeColor"))
                     {
                         iMat.Diffuse = fallbackColor;
                     }
@@ -846,7 +1221,7 @@ namespace AssetStudio
                         ? "Cutout"
                         : ((iMat.SurfaceMode.HasValue && iMat.SurfaceMode.Value >= 2f) || iMat.Transparency > 1e-3f || iMat.Diffuse.A < 0.999f
                             ? "Transparent"
-                            : "Standard");
+                            : (isToonShader ? "Toon" : "Standard"));
                 }
 
                 iMat.UnityShaderMetadata = BuildUnityShaderMetadata(
@@ -860,6 +1235,18 @@ namespace AssetStudio
                     recordedTextureProperties,
                     effectiveTags,
                     emissionEnabled);
+
+                _materialShaderResolutions.Add(BuildShaderResolutionRecord(
+                    materialName: iMat.Name,
+                    shaderName: shaderName,
+                    hasResolvedShaderAsset: resolvedShader != null,
+                    classification: classification,
+                    importedMaterial: iMat,
+                    texturePropertyBySlot: texturePropertyBySlot,
+                    unmappedTextureSlots: unmappedNonInternalTexSlots,
+                    usedFallbackDiffusePromotion: usedFallbackDiffusePromotion,
+                    isToonShader: isToonShader,
+                    isFoliageShader: hasFoliageLeafSlot || IsFoliageShaderName(shaderName)));
 
                 MaterialList.Add(iMat);
             }
@@ -1472,7 +1859,9 @@ namespace AssetStudio
             => ContainsAnyShaderToken(shaderName, "sky", "skybox", "skydome", "atmosphere", "starfield", "celestial");
 
         private static bool IsUnlitShaderName(string? shaderName)
-            => ContainsAnyShaderToken(shaderName, "unlit", "sprites", "sprite", "ui", "gui", "textmeshpro", "tmp", "font");
+            => !string.IsNullOrWhiteSpace(shaderName)
+                && (ContainsAnyShaderToken(shaderName, "unlit", "sprites", "sprite", "ui", "gui", "tmp", "font")
+                    || shaderName.StartsWith("TextMeshPro/", StringComparison.OrdinalIgnoreCase));
 
         private static bool IsExplicitlyLitShaderName(string? shaderName)
             => ContainsAnyShaderToken(shaderName, "lit", "pbr", "standard", "principled", "metallic", "specular");
@@ -1481,7 +1870,10 @@ namespace AssetStudio
             => ContainsAnyShaderToken(shaderName, "particles", "particle", "vfx", "fx", "effect", "effects", "fog", "cloud", "clouds", "flare", "halo", "beam", "laser", "trail", "glow", "decal", "decals", "billboard", "mist", "smoke", "fire", "aura", "additive", "multiply");
 
         private static bool IsTransparentShaderName(string? shaderName)
-            => ContainsAnyShaderToken(shaderName, "transparent", "fade", "alphablend", "translucent", "blended");
+            => !string.IsNullOrWhiteSpace(shaderName)
+                && (ContainsAnyShaderToken(shaderName, "transparent", "fade", "translucent", "blended")
+                    || shaderName.IndexOf("AlphaBlend", StringComparison.OrdinalIgnoreCase) >= 0
+                    || shaderName.IndexOf("Alpha Blend", StringComparison.OrdinalIgnoreCase) >= 0);
 
         private static bool IsInvisibleShaderName(string? shaderName)
         {
@@ -1676,6 +2068,13 @@ namespace AssetStudio
                     || kw.Equals("EMISSION", StringComparison.OrdinalIgnoreCase)
                     || kw.Equals("_EMISSION_ON", StringComparison.OrdinalIgnoreCase)
                     || kw.Equals("EMISSION_ON", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("_EMISSION_TOGGLE_ON", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("_EMISSIVE_ON", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("_USE_EMISSION", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("_MK_EMISSION", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("_MK_EMISSION_MAP", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("GLOW_ON", StringComparison.OrdinalIgnoreCase)
+                    || kw.Equals("GLOW11_GLOW_GLOWTEX", StringComparison.OrdinalIgnoreCase)
                     || kw.Equals("_EMISSIVE_COLOR_MAP", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
@@ -1690,8 +2089,22 @@ namespace AssetStudio
             HashSet<string> keywords,
             Dictionary<string, float> floats,
             Dictionary<string, string> tags,
-            bool hasEmissiveTexture)
+            bool hasEmissiveTexture,
+            float? explicitEmissionToggle = null)
         {
+            if (explicitEmissionToggle.HasValue)
+            {
+                if (explicitEmissionToggle.Value >= 0.5f)
+                {
+                    return true;
+                }
+
+                if (!hasEmissiveTexture && !HasEmissionEnableKeyword(keywords))
+                {
+                    return false;
+                }
+            }
+
             if (hasEmissiveTexture || HasEmissionEnableKeyword(keywords))
             {
                 return true;
@@ -1704,7 +2117,345 @@ namespace AssetStudio
         {
             return propName.Equals("_EmissionColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_EmissiveColor", StringComparison.OrdinalIgnoreCase)
-                || propName.Equals("_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase);
+                || propName.Equals("_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissionCol", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmisColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmmisiveColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_GlowColor", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ResolveDoubleSidedFromFloats(
+            ShaderPropertyMetadata? shaderMeta,
+            float? cullFloat,
+            float? cullModeFloat,
+            float? cullUnderscoreModeFloat,
+            float? cullingModeFloat,
+            float? cullModeForwardFloat,
+            float? renderFaceFloat,
+            float? doubleSidedEnableFloat)
+        {
+            if (doubleSidedEnableFloat.HasValue && doubleSidedEnableFloat.Value >= 0.5f)
+            {
+                return true;
+            }
+
+            if (shaderMeta != null && shaderMeta.HasDeclaredProperties)
+            {
+                if (shaderMeta.ContainsDeclaredProperty("_Cull") && cullFloat.HasValue)
+                {
+                    return cullFloat.Value <= 0.5f;
+                }
+                if (shaderMeta.ContainsDeclaredProperty("_CullMode") && cullModeFloat.HasValue)
+                {
+                    return cullModeFloat.Value <= 0.5f;
+                }
+                if (shaderMeta.ContainsDeclaredProperty("_CULL_MODE") && cullUnderscoreModeFloat.HasValue)
+                {
+                    return cullUnderscoreModeFloat.Value <= 0.5f;
+                }
+                if (shaderMeta.ContainsDeclaredProperty("_CULLINGMODE") && cullingModeFloat.HasValue)
+                {
+                    return cullingModeFloat.Value <= 0.5f;
+                }
+                if (shaderMeta.ContainsDeclaredProperty("_CullModeForward") && cullModeForwardFloat.HasValue)
+                {
+                    return cullModeForwardFloat.Value <= 0.5f;
+                }
+                if (shaderMeta.ContainsDeclaredProperty("_RenderFace") && renderFaceFloat.HasValue)
+                {
+                    return renderFaceFloat.Value <= 0.5f;
+                }
+            }
+
+            return (cullFloat.HasValue && cullFloat.Value <= 0.5f)
+                || (cullModeFloat.HasValue && cullModeFloat.Value <= 0.5f)
+                || (cullUnderscoreModeFloat.HasValue && cullUnderscoreModeFloat.Value <= 0.5f)
+                || (cullingModeFloat.HasValue && cullingModeFloat.Value <= 0.5f)
+                || (cullModeForwardFloat.HasValue && cullModeForwardFloat.Value <= 0.5f)
+                || (renderFaceFloat.HasValue && renderFaceFloat.Value <= 0.5f);
+        }
+
+        private static bool IsStrictStandardNonDiffuseSlot(string propertyName)
+        {
+            return propertyName.Equals("_SpecGlossMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_SpecularMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_MaskMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_MaskMap0", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_DetailAlbedoMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_DetailMask", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_DetailMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_MetallicGlossMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_EmissionMask", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_PaletteMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_SectionMap", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsFoliageLeafTextureSlot(string propertyName)
+        {
+            return propertyName.Equals("_LeafTex", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_LeavesMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_LeavesTex", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_FoliageMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_FoliageTex", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsFoliageShaderName(string? shaderName)
+        {
+            return ContainsAnyShaderToken(shaderName, "foliage", "leaf", "leaves", "vegetation", "speedtree", "grass", "tree", "bark");
+        }
+
+        private static bool IsToonShadeFallbackTextureSlot(string propertyName)
+        {
+            return propertyName.Equals("_1st_ShadeMap", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_ShadeTexture", StringComparison.OrdinalIgnoreCase)
+                || propertyName.Equals("_ShadeMap", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsToonOrStylizedShader(
+            string? shaderName,
+            Dictionary<string, Color> colors,
+            List<(Material Owner, KeyValuePair<string, UnityTexEnv> Entry)> texEnvs)
+        {
+            if (ContainsAnyShaderToken(shaderName, "toon", "cel", "npr", "uts", "uts2", "poiyomi", "anime")
+                || (!string.IsNullOrWhiteSpace(shaderName)
+                    && shaderName.IndexOf("FlatLit", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return true;
+            }
+
+            if (colors.ContainsKey("_1st_ShadeColor")
+                || colors.ContainsKey("_2nd_ShadeColor")
+                || colors.ContainsKey("_ShadeColor")
+                || colors.ContainsKey("_ShadowColor") && colors.ContainsKey("_RimColor"))
+            {
+                return true;
+            }
+
+            for (int i = 0; i < texEnvs.Count; i++)
+            {
+                var key = texEnvs[i].Entry.Key;
+                if (key.Equals("_1st_ShadeMap", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("_ShadeTexture", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("_ToonRamp", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("_RampTex", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("_ShadowRampTex", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsStandardOfficialPbrOrUnlitShader(string? shaderName)
+        {
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                return false;
+            }
+
+            if (ShaderConversionClassifier.IsStandardBuiltInPbrShader(shaderName)
+                || ShaderConversionClassifier.IsBuiltInUnlitShader(shaderName))
+            {
+                return true;
+            }
+
+            return string.Equals(shaderName, "Universal Render Pipeline/Lit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Universal Render Pipeline/Simple Lit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Universal Render Pipeline/Complex Lit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Universal Render Pipeline/Unlit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Lightweight Render Pipeline/Lit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Lightweight Render Pipeline/Simple Lit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "Lightweight Render Pipeline/Unlit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "HDRP/Lit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(shaderName, "HDRP/Unlit", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsKnownCustomShaderFamily(
+            string? shaderName,
+            string? classification,
+            bool isToonShader,
+            bool isFoliageShader)
+        {
+            if (string.IsNullOrWhiteSpace(shaderName))
+            {
+                return false;
+            }
+
+            if (ShaderConversionClassifier.IsStandardSpecularShader(shaderName)
+                || ShaderConversionClassifier.IsUrpShader(shaderName)
+                || ShaderConversionClassifier.IsHdrpShader(shaderName)
+                || ShaderConversionClassifier.IsShaderGraphShader(shaderName)
+                || shaderName.StartsWith("Legacy Shaders/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Mobile/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Nature/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Skybox/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("TextMeshPro/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("GUI/", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Font", StringComparison.OrdinalIgnoreCase)
+                || shaderName.StartsWith("Amplify", StringComparison.OrdinalIgnoreCase)
+                || shaderName.IndexOf("ASE", StringComparison.Ordinal) >= 0)
+            {
+                return true;
+            }
+
+            if (isToonShader
+                || isFoliageShader
+                || IsWaterShaderName(shaderName)
+                || IsRefractiveOrGlassShaderName(shaderName)
+                || IsSkyShaderName(shaderName)
+                || IsEffectShaderName(shaderName))
+            {
+                return true;
+            }
+
+            return string.Equals(classification, "Water", StringComparison.Ordinal)
+                || string.Equals(classification, "Refractive", StringComparison.Ordinal)
+                || string.Equals(classification, "Sky", StringComparison.Ordinal)
+                || string.Equals(classification, "Effect", StringComparison.Ordinal)
+                || string.Equals(classification, "Additive", StringComparison.Ordinal)
+                || string.Equals(classification, "Toon", StringComparison.Ordinal);
+        }
+
+        public static MaterialShaderResolutionKind ClassifyShaderResolution(
+            string? shaderName,
+            bool hasResolvedShaderAsset,
+            string? classification,
+            bool usedFallbackDiffusePromotion,
+            bool isToonShader = false,
+            bool isFoliageShader = false)
+        {
+            if (IsPlaceholderOrUnknownShaderName(shaderName)
+                || (!hasResolvedShaderAsset && string.IsNullOrWhiteSpace(shaderName)))
+            {
+                return MaterialShaderResolutionKind.UnresolvedShaderFallback;
+            }
+
+            if (string.Equals(classification, "Invisible", StringComparison.Ordinal))
+            {
+                return MaterialShaderResolutionKind.KnownCustomMapping;
+            }
+
+            if (IsStandardOfficialPbrOrUnlitShader(shaderName) && !usedFallbackDiffusePromotion)
+            {
+                return MaterialShaderResolutionKind.StandardPbr;
+            }
+
+            if (IsKnownCustomShaderFamily(shaderName, classification, isToonShader, isFoliageShader))
+            {
+                return MaterialShaderResolutionKind.KnownCustomMapping;
+            }
+
+            return MaterialShaderResolutionKind.GenericPropertyFallback;
+        }
+
+        private static MaterialShaderResolutionRecord BuildShaderResolutionRecord(
+            string materialName,
+            string shaderName,
+            bool hasResolvedShaderAsset,
+            string classification,
+            ImportedMaterial importedMaterial,
+            Dictionary<ImportedMaterialTexture, string> texturePropertyBySlot,
+            List<string> unmappedTextureSlots,
+            bool usedFallbackDiffusePromotion,
+            bool isToonShader,
+            bool isFoliageShader)
+        {
+            var resolutionKind = ClassifyShaderResolution(
+                shaderName,
+                hasResolvedShaderAsset,
+                classification,
+                usedFallbackDiffusePromotion,
+                isToonShader,
+                isFoliageShader);
+
+            var mappedSlots = new List<string>();
+            for (int i = 0; i < importedMaterial.Textures.Count; i++)
+            {
+                var tex = importedMaterial.Textures[i];
+                if (tex.Dest < 0)
+                {
+                    continue;
+                }
+
+                string slotLabel = tex.Dest switch
+                {
+                    0 => "diffuse",
+                    1 => "normal",
+                    2 => "specular",
+                    3 => "metallic",
+                    4 => "emission",
+                    5 => "occlusion",
+                    6 => "height",
+                    7 => "mask",
+                    8 => "roughness",
+                    9 => "alphaMask",
+                    _ => $"slot{tex.Dest}"
+                };
+
+                string entry = texturePropertyBySlot.TryGetValue(tex, out var propName) && !string.IsNullOrWhiteSpace(propName)
+                    ? $"{slotLabel}:{propName}"
+                    : slotLabel;
+
+                if (!mappedSlots.Contains(entry, StringComparer.OrdinalIgnoreCase))
+                {
+                    mappedSlots.Add(entry);
+                }
+            }
+
+            if (importedMaterial.Emissive.R > 1e-4f || importedMaterial.Emissive.G > 1e-4f || importedMaterial.Emissive.B > 1e-4f)
+            {
+                mappedSlots.Add("emissiveColor");
+            }
+            if (importedMaterial.SurfaceMode.HasValue && (int)MathF.Round(importedMaterial.SurfaceMode.Value) == 1)
+            {
+                mappedSlots.Add("alphaClip");
+            }
+            else if (importedMaterial.SurfaceMode.HasValue && importedMaterial.SurfaceMode.Value >= 2f)
+            {
+                mappedSlots.Add("alphaBlend");
+            }
+            if (importedMaterial.DoubleSided)
+            {
+                mappedSlots.Add("doubleSided");
+            }
+            if (importedMaterial.IsUnlit)
+            {
+                mappedSlots.Add("unlit");
+            }
+            if (importedMaterial.TransmissionFactor.HasValue && importedMaterial.TransmissionFactor.Value > 0f)
+            {
+                mappedSlots.Add("transmission");
+            }
+
+            string reason = resolutionKind switch
+            {
+                MaterialShaderResolutionKind.StandardPbr =>
+                    "Direct Unity standard PBR/Unlit property mapping.",
+                MaterialShaderResolutionKind.KnownCustomMapping when usedFallbackDiffusePromotion =>
+                    $"Mapped recognized {classification} custom shader via fallback diffuse texture promotion.",
+                MaterialShaderResolutionKind.KnownCustomMapping =>
+                    $"Approximated recognized {classification} shader family into portable PBR channels.",
+                MaterialShaderResolutionKind.UnresolvedShaderFallback =>
+                    "Shader asset could not be resolved; inferred material channels heuristically from saved properties.",
+                _ when usedFallbackDiffusePromotion =>
+                    "Unrecognized custom shader mapped via generic property matching with fallback diffuse promotion.",
+                _ =>
+                    "Unrecognized custom shader approximated via generic property/slot fallback mapping."
+            };
+
+            return new MaterialShaderResolutionRecord
+            {
+                MaterialName = materialName ?? string.Empty,
+                ShaderName = shaderName ?? string.Empty,
+                ResolutionKind = resolutionKind,
+                Classification = classification ?? string.Empty,
+                Reason = reason,
+                UsedFallbackDiffusePromotion = usedFallbackDiffusePromotion,
+                MappedSlots = mappedSlots,
+                UnmappedTextureSlots = unmappedTextureSlots.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase).ToList()
+            };
         }
 
         private static ImportedUnityShaderMetadata BuildUnityShaderMetadata(
@@ -1789,30 +2540,63 @@ namespace AssetStudio
                 || propName.Equals("_SurfaceType", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Blend", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Mode", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_WorkflowMode", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_SrcBlend", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_DstBlend", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_SrcBlendAlpha", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_DstBlendAlpha", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_ZWrite", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Cull", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_CullMode", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_CULL_MODE", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_CULLINGMODE", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_CullModeForward", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_RenderFace", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_DoubleSidedEnable", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_AlphaClip", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_UseAlphaClip", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_AlphaClipping", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_AlphaCutoffEnable", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_UseClip", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_Cutout_toggle", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_AClip", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Cutoff", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_AlphaCutoff", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_ClipThreshold", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_AlphaClipThreshold", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_Clipping_Level", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_MaskClipValue", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Metallic", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_Metalness", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_Metallicness", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Smoothness", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Glossiness", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Roughness", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_BumpScale", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_NormalScale", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_NormalStrength", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_NormalIntensity", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_NormalMapIntensity", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_NormalMapScale", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_Normal_Power", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_OcclusionStrength", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_CoatMask", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_ClearCoatMask", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_IOR", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Refraction", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Opacity", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Alpha", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Transparency", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Fade", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_UseEmission", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EnableEmission", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissionEnabled", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_Emission_toggle", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_EmissiveIntensity", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissionIntensity", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissionStrength", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmisIntensity", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissionPower", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_UseEmissiveIntensity", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -1821,8 +2605,16 @@ namespace AssetStudio
             return propName.Equals("_BaseColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Color", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_MainColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_AlbedoColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_DiffuseColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_Diffuse_Color", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_MainDiffuse", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_MainCol", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_UnlitColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_TintColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_Tint", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_1st_ShadeColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_ShadeColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_ShallowColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_DeepColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_WaterColor", StringComparison.OrdinalIgnoreCase)
@@ -1831,6 +2623,10 @@ namespace AssetStudio
                 || propName.Equals("_SkyColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_EmissionColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_EmissiveColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissiveColorLDR", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmissionCol", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_EmisColor", StringComparison.OrdinalIgnoreCase)
+                || propName.Equals("_GlowColor", StringComparison.OrdinalIgnoreCase)
                 || propName.Equals("_SpecColor", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -2665,26 +3461,34 @@ namespace AssetStudio
                 case "_MainTex":
                 case "_MainTexture":
                 case "_Main_Tex":
+                case "_Main_Texture":
+                case "_Base_MainTex":
                 case "_BaseColorMap":
                 case "_BASE_COLOR_MAP":
                 case "_Base_Color_Map":
+                case "_BaseColorMap0":
                 case "_BaseColorTexture":
                 case "_BaseColorTex":
                 case "_BaseTex":
                 case "_BaseTexture":
                 case "_Base_Texture":
+                case "_UnlitColorMap":
                 case "_Albedo":
                 case "_AlbedoMap":
+                case "_Albedo_Map":
                 case "_AlbedoTex":
                 case "_AlbedoTexture":
                 case "_Diffuse":
                 case "_DiffuseMap":
+                case "_Diffuse_Map":
                 case "_DiffuseTex":
                 case "_DiffuseTexture":
                 case "_ColorMap":
+                case "_Color_Map":
                 case "_ColorTex":
                 case "_ColorTexture":
                 case "_Color_Texture":
+                case "_Tex_Color":
                 case "_FaceTex":
                 case "_BaseEyeIrisMap":
                 case "_EyeIrisMap":
@@ -2693,19 +3497,36 @@ namespace AssetStudio
                 case "_EyeTex":
                 case "_EyeMap":
                 case "_BaseEyeWhiteMap":
+                case "_LeafTex":
+                case "_LeavesMap":
+                case "_LeavesTex":
+                case "_FoliageMap":
+                case "_FoliageTex":
+                case "_BarkTex":
+                case "_Layer0Albedo":
+                case "_Splat0":
+                case "_Splat1Albedo":
                 case "_Texture":
                 case "_Tex":
                     return 0;
                 case "_BumpMap":
                 case "_BumpMap2":
                 case "_BumpMap3":
+                case "_Bump":
                 case "_NormalMap":
+                case "_NormalMap0":
                 case "_NormalMap2":
+                case "_Normal0":
                 case "_DetailNormalMap":
+                case "_RockDetailNormal":
                 case "_WaterNormalMap":
                 case "_WaveNormalMap":
+                case "_Tex_NormalMap":
+                case "_Base_Normal":
                 case "_NormalTex":
                 case "_NormalTex2":
+                case "_NORMAL_TEX":
+                case "_normalTexture":
                 case "_Normal":
                 case "_normal":
                 case "_BumpTex":
@@ -2724,6 +3545,13 @@ namespace AssetStudio
                     return 3;
                 case "_EmissionMap":
                 case "_EmissiveMap":
+                case "_EmissiveColorMap":
+                case "_Emissive_Tex":
+                case "_EmissiveTex":
+                case "_EmissionTex":
+                case "_Emission2ndMap":
+                case "_GlowMap":
+                case "_GlowTex":
                 case "_Emission":
                 case "_emission":
                     return 4;
@@ -2742,7 +3570,10 @@ namespace AssetStudio
                 case "_GlossMap":
                     return 8;
                 case "_AlphaMap":
+                case "_AlphaMask":
+                case "_ClippingMask":
                 case "_OpacityMap":
+                case "_OpacityTex":
                 case "_TransparencyMap":
                     return 9;
             }
@@ -2757,11 +3588,12 @@ namespace AssetStudio
                 return -1;
             }
 
-            if (propertyName.IndexOf("Mask", StringComparison.OrdinalIgnoreCase) >= 0
-                || propertyName.IndexOf("Detail", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (propertyName.IndexOf("ColorA_", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("_Tex_Color", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                return 7;
+                return 0;
             }
+
             if (propertyName.IndexOf("Normal", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("Bump", StringComparison.OrdinalIgnoreCase) >= 0
                 || propertyName.IndexOf("_Nrm", StringComparison.OrdinalIgnoreCase) >= 0
@@ -2769,6 +3601,11 @@ namespace AssetStudio
                 || propertyName.IndexOf("NrmTex", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return 1;
+            }
+            if (propertyName.IndexOf("Mask", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("Detail", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return 7;
             }
             if (propertyName.IndexOf("Spec", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -2779,7 +3616,9 @@ namespace AssetStudio
                 return 3;
             }
             if (propertyName.IndexOf("Emission", StringComparison.OrdinalIgnoreCase) >= 0
-                || propertyName.IndexOf("Emissive", StringComparison.OrdinalIgnoreCase) >= 0)
+                || propertyName.IndexOf("Emissive", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("GlowMap", StringComparison.OrdinalIgnoreCase) >= 0
+                || propertyName.IndexOf("GlowTex", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return 4;
             }
@@ -2840,24 +3679,34 @@ namespace AssetStudio
                 "_MainTex" => 2,
                 "_MainTexture" => 3,
                 "_Main_Tex" => 4,
+                "_Main_Texture" => 4,
+                "_Base_MainTex" => 5,
                 "_BaseColorMap" => 5,
+                "_BASE_COLOR_MAP" => 5,
+                "_Base_Color_Map" => 5,
+                "_BaseColorMap0" => 6,
                 "_BaseColorTexture" => 6,
                 "_BaseColorTex" => 7,
                 "_BaseTex" => 8,
                 "_BaseTexture" => 9,
                 "_Base_Texture" => 10,
+                "_UnlitColorMap" => 10,
                 "_Albedo" => 11,
                 "_AlbedoMap" => 12,
+                "_Albedo_Map" => 12,
                 "_AlbedoTex" => 13,
                 "_AlbedoTexture" => 14,
                 "_Diffuse" => 15,
                 "_DiffuseMap" => 16,
+                "_Diffuse_Map" => 16,
                 "_DiffuseTex" => 17,
                 "_DiffuseTexture" => 18,
                 "_ColorMap" => 19,
+                "_Color_Map" => 19,
                 "_ColorTex" => 20,
                 "_ColorTexture" => 21,
                 "_Color_Texture" => 22,
+                "_Tex_Color" => 22,
                 "_FaceTex" => 23,
                 "_BaseEyeIrisMap" => 24,
                 "_EyeIrisMap" => 25,
@@ -2866,6 +3715,15 @@ namespace AssetStudio
                 "_EyeTex" => 28,
                 "_EyeMap" => 29,
                 "_BaseEyeWhiteMap" => 30,
+                "_LeafTex" => 30,
+                "_LeavesMap" => 30,
+                "_LeavesTex" => 30,
+                "_FoliageMap" => 30,
+                "_FoliageTex" => 30,
+                "_BarkTex" => 30,
+                "_Layer0Albedo" => 30,
+                "_Splat0" => 30,
+                "_Splat1Albedo" => 30,
                 "_Texture" => 31,
                 "_Tex" => 32,
                 _ => 50

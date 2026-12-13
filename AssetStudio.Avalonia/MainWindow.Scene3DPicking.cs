@@ -1116,13 +1116,14 @@ public partial class MainWindow
         for (int i = 0; i < loadedFiles.Count; i++)
         {
             var sf = loadedFiles[i];
-            if (sf?.Objects == null)
+            var sfObjects = sf?.SnapshotObjects();
+            if (sfObjects == null || sfObjects.Length == 0)
             {
                 continue;
             }
-            for (int j = 0; j < sf.Objects.Count; j++)
+            for (int j = 0; j < sfObjects.Length; j++)
             {
-                var obj = sf.Objects[j];
+                var obj = sfObjects[j];
                 if (obj == null || obj.type != expectedType)
                 {
                     continue;

@@ -522,10 +522,20 @@ namespace AssetStudio.Tests
                 Assert.Throws<EndOfStreamException>(() => new SerializedFile(reader, new AssetsManager()));
             }
 
-            // 3) Format 23 with full 48-byte header declaring fileSize = actual length, cut mid-metadata
-            var cutV23MidMeta = validV23.AsSpan(0, 60).ToArray();
-            BinaryPrimitives.WriteInt64BigEndian(cutV23MidMeta.AsSpan(24, 8), cutV23MidMeta.Length);
-            BinaryPrimitives.WriteInt64BigEndian(cutV23MidMeta.AsSpan(32, 8), cutV23MidMeta.Length);
+            // 3a) Format 23 with full 48-byte header declaring fileSize/dataOffset = actual length (60) while original metadataSize overlaps dataOffset
+            var cutV23OverlapMeta = validV23.AsSpan(0, 60).ToArray();
+            BinaryPrimitives.WriteInt64BigEndian(cutV23OverlapMeta.AsSpan(24, 8), cutV23OverlapMeta.Length);
+            BinaryPrimitives.WriteInt64BigEndian(cutV23OverlapMeta.AsSpan(32, 8), cutV23OverlapMeta.Length);
+            using (var ms = new MemoryStream(cutV23OverlapMeta))
+            using (var reader = new FileReader("trunc_v23_meta_overlap.assets", ms))
+            {
+                Assert.Equal(FileType.AssetsFile, reader.FileType);
+                Assert.Throws<InvalidDataException>(() => new SerializedFile(reader, new AssetsManager()));
+            }
+
+            // 3b) Format 23 with consistent metadataSize (48 + 12 == dataOffset == 60) still cut mid-metadata
+            var cutV23MidMeta = (byte[])cutV23OverlapMeta.Clone();
+            BinaryPrimitives.WriteUInt32BigEndian(cutV23MidMeta.AsSpan(20, 4), (uint)(cutV23MidMeta.Length - 48));
             using (var ms = new MemoryStream(cutV23MidMeta))
             using (var reader = new FileReader("trunc_v23_meta.assets", ms))
             {
@@ -533,6 +543,7 @@ namespace AssetStudio.Tests
                 Assert.Throws<EndOfStreamException>(() => new SerializedFile(reader, new AssetsManager()));
             }
 
+            AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v23_meta_overlap.assets", cutV23OverlapMeta);
             AssertAssetsManagerSkipsMalformedFileCleanly("trunc_v23_meta.assets", cutV23MidMeta);
         }
 

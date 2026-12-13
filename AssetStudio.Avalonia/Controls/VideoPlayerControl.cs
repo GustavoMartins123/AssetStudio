@@ -39,9 +39,99 @@ namespace AssetStudio.Avalonia.Controls
             public Task? PendingStopTask;
         }
 
+        internal sealed class HandleGenerationSlot<THandle> where THandle : class
+        {
+            private readonly object _gate = new();
+            private THandle? _activeHandle;
+            private long _generation;
+
+            public THandle? ActiveHandle => Volatile.Read(ref _activeHandle);
+            public long CurrentGeneration => Volatile.Read(ref _generation);
+
+            public long BeginNextGeneration(out THandle? previousHandle, Action? onReset = null)
+            {
+                lock (_gate)
+                {
+                    previousHandle = _activeHandle;
+                    _activeHandle = null;
+                    onReset?.Invoke();
+                    return ++_generation;
+                }
+            }
+
+            public long AdvanceGenerationAndDetach(out THandle? previousHandle, Action? onDetached = null)
+            {
+                lock (_gate)
+                {
+                    previousHandle = _activeHandle;
+                    _activeHandle = null;
+                    onDetached?.Invoke();
+                    return ++_generation;
+                }
+            }
+
+            public bool TryInstallOpeningHandle(
+                long expectedGeneration,
+                THandle handle,
+                CancellationToken cancellationToken,
+                out THandle? replacedHandle)
+            {
+                lock (_gate)
+                {
+                    if (cancellationToken.IsCancellationRequested || _generation != expectedGeneration)
+                    {
+                        replacedHandle = null;
+                        return false;
+                    }
+
+                    replacedHandle = _activeHandle;
+                    _activeHandle = handle;
+                    return true;
+                }
+            }
+
+            public bool TryCommitOpenedHandle(
+                long expectedGeneration,
+                THandle handle,
+                CancellationToken cancellationToken,
+                Func<THandle, bool> tryMarkOpen,
+                Action? onCommitted = null)
+            {
+                lock (_gate)
+                {
+                    if (cancellationToken.IsCancellationRequested
+                        || _generation != expectedGeneration
+                        || !ReferenceEquals(_activeHandle, handle)
+                        || !tryMarkOpen(handle))
+                    {
+                        if (ReferenceEquals(_activeHandle, handle))
+                        {
+                            _activeHandle = null;
+                        }
+                        return false;
+                    }
+
+                    onCommitted?.Invoke();
+                    return true;
+                }
+            }
+
+            public bool DetachIfActive(THandle handle)
+            {
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_activeHandle, handle))
+                    {
+                        _activeHandle = null;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+
         private readonly VideoPlaybackTimelineTracker _timeline = new();
-        private PlayerHandle? _activeHandle;
-        private long _playerGeneration;
+        private readonly HandleGenerationSlot<PlayerHandle> _handleSlot = new();
         private IVideoRenderer? _videoRenderer;
         private Border? _videoBorder;
         private string? _currentMediaPath;
@@ -102,7 +192,7 @@ namespace AssetStudio.Avalonia.Controls
         {
             get
             {
-                var handle = Volatile.Read(ref _activeHandle);
+                var handle = _handleSlot.ActiveHandle;
                 return handle != null && Volatile.Read(ref handle.State) == 1 ? handle.Player : null;
             }
         }
@@ -208,7 +298,7 @@ namespace AssetStudio.Avalonia.Controls
         {
             get
             {
-                var handle = Volatile.Read(ref _activeHandle);
+                var handle = _handleSlot.ActiveHandle;
                 if (handle == null || Volatile.Read(ref handle.State) != 1 || handle.IsPauseTransitionPending)
                 {
                     return false;
@@ -482,7 +572,7 @@ namespace AssetStudio.Avalonia.Controls
 
         private bool IsSenderActivePlayer(object? sender)
         {
-            var handle = Volatile.Read(ref _activeHandle);
+            var handle = _handleSlot.ActiveHandle;
             return handle != null
                 && Volatile.Read(ref handle.State) == 1
                 && !handle.IsStopTransitionPending
@@ -611,7 +701,7 @@ namespace AssetStudio.Avalonia.Controls
         {
             try
             {
-                var handle = Volatile.Read(ref _activeHandle);
+                var handle = _handleSlot.ActiveHandle;
                 if (handle == null
                     || Volatile.Read(ref handle.State) == 2
                     || handle.IsStopTransitionPending
@@ -645,6 +735,25 @@ namespace AssetStudio.Avalonia.Controls
             }
         }
 
+        private long BeginOpenGeneration()
+        {
+            _frameRenderErrorLogged = false;
+            Volatile.Write(ref _pendingSeekPercent, float.NaN);
+            _timeline.Reset(0L);
+
+            var expectedGeneration = _handleSlot.BeginNextGeneration(out var oldHandle, onReset: () =>
+            {
+                _hasMediaLoaded = false;
+                _currentMediaPath = null;
+            });
+            if (oldHandle != null)
+            {
+                ReleaseHandle(oldHandle);
+            }
+
+            return expectedGeneration;
+        }
+
         public Task<bool> OpenAsync(string path, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
@@ -652,47 +761,52 @@ namespace AssetStudio.Avalonia.Controls
                 return Task.FromResult(false);
             }
 
-            return Task.Run(() => OpenCore(path, cancellationToken), cancellationToken);
+            var expectedGeneration = BeginOpenGeneration();
+            return Task.Run(() => OpenCore(path, expectedGeneration, cancellationToken), cancellationToken);
         }
 
         public void Open(string path)
         {
-            _ = OpenCore(path, CancellationToken.None);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            var expectedGeneration = BeginOpenGeneration();
+            _ = OpenCore(path, expectedGeneration, CancellationToken.None);
         }
 
-        private bool OpenCore(string path, CancellationToken cancellationToken)
+        private bool OpenCore(string path, long expectedGeneration, CancellationToken cancellationToken)
         {
-            if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
-            {
-                return false;
-            }
-
-            _hasMediaLoaded = false;
-            _currentMediaPath = null;
-            _frameRenderErrorLogged = false;
-            Volatile.Write(ref _pendingSeekPercent, float.NaN);
-            _timeline.Reset(0L);
-
-            var oldHandle = Interlocked.Exchange(ref _activeHandle, null);
-            if (oldHandle != null)
-            {
-                ReleaseHandle(oldHandle);
-            }
-
-            if (cancellationToken.IsCancellationRequested)
+            if (string.IsNullOrWhiteSpace(path)
+                || cancellationToken.IsCancellationRequested
+                || _handleSlot.CurrentGeneration != expectedGeneration)
             {
                 return false;
             }
 
             var player = CreateMediaPlayerInstance();
-            var generation = Interlocked.Increment(ref _playerGeneration);
-            var handle = new PlayerHandle(player, generation);
-            Volatile.Write(ref _activeHandle, handle);
+            var handle = new PlayerHandle(player, expectedGeneration);
+
+            // Check generation under lock BEFORE installing _activeHandle; if ResetMedia or a newer
+            // OpenAsync ran while creating the player, dispose this handle on the teardown queue immediately.
+            if (!_handleSlot.TryInstallOpeningHandle(expectedGeneration, handle, cancellationToken, out var replacedHandle))
+            {
+                ReleaseHandle(handle);
+                return false;
+            }
+
+            if (replacedHandle != null)
+            {
+                ReleaseHandle(replacedHandle);
+            }
 
             bool opened = false;
             try
             {
-                if (!cancellationToken.IsCancellationRequested && Volatile.Read(ref handle.State) == 0)
+                if (!cancellationToken.IsCancellationRequested
+                    && Volatile.Read(ref handle.State) == 0
+                    && _handleSlot.CurrentGeneration == expectedGeneration)
                 {
                     opened = player.Open(path);
                 }
@@ -703,9 +817,12 @@ namespace AssetStudio.Avalonia.Controls
                 opened = false;
             }
 
-            if (!opened || cancellationToken.IsCancellationRequested || Volatile.Read(ref handle.State) != 0)
+            if (!opened
+                || cancellationToken.IsCancellationRequested
+                || Volatile.Read(ref handle.State) != 0
+                || _handleSlot.CurrentGeneration != expectedGeneration)
             {
-                Interlocked.CompareExchange(ref _activeHandle, null, handle);
+                _handleSlot.DetachIfActive(handle);
                 ReleaseHandle(handle);
                 return false;
             }
@@ -714,7 +831,9 @@ namespace AssetStudio.Avalonia.Controls
 
             try
             {
-                if (!cancellationToken.IsCancellationRequested && Volatile.Read(ref handle.State) == 0)
+                if (!cancellationToken.IsCancellationRequested
+                    && Volatile.Read(ref handle.State) == 0
+                    && _handleSlot.CurrentGeneration == expectedGeneration)
                 {
                     player.DecodeFirstFrame();
                 }
@@ -724,22 +843,27 @@ namespace AssetStudio.Avalonia.Controls
                 Logger.Debug($"FFmpegMediaPlayer.DecodeFirstFrame failed for '{path}': {ex.Message}");
             }
 
-            if (cancellationToken.IsCancellationRequested
-                || !ReferenceEquals(Volatile.Read(ref _activeHandle), handle)
-                || Interlocked.CompareExchange(ref handle.State, 1, 0) != 0)
+            var committed = _handleSlot.TryCommitOpenedHandle(
+                expectedGeneration,
+                handle,
+                cancellationToken,
+                static h => Interlocked.CompareExchange(ref h.State, 1, 0) == 0,
+                onCommitted: () =>
+                {
+                    _currentMediaPath = path;
+                    _hasMediaLoaded = true;
+                });
+            if (!committed)
             {
-                Interlocked.CompareExchange(ref _activeHandle, null, handle);
                 ReleaseHandle(handle);
                 return false;
             }
 
-            _currentMediaPath = path;
-            _hasMediaLoaded = true;
             _timeline.OnMediaOpened(player.Length);
 
             Dispatcher.UIThread.Post(() =>
             {
-                var current = Volatile.Read(ref _activeHandle);
+                var current = _handleSlot.ActiveHandle;
                 if (ReferenceEquals(current, handle) && Volatile.Read(ref handle.State) == 1)
                 {
                     MediaOpened?.Invoke(this, new MediaOpenedEventArgs(path));
@@ -768,7 +892,7 @@ namespace AssetStudio.Avalonia.Controls
 
         public void Play()
         {
-            var handle = Volatile.Read(ref _activeHandle);
+            var handle = _handleSlot.ActiveHandle;
             if (handle == null || Volatile.Read(ref handle.State) != 1)
             {
                 return;
@@ -812,7 +936,7 @@ namespace AssetStudio.Avalonia.Controls
 
         public void Pause()
         {
-            var handle = Volatile.Read(ref _activeHandle);
+            var handle = _handleSlot.ActiveHandle;
             if (handle == null || Volatile.Read(ref handle.State) != 1)
             {
                 return;
@@ -844,7 +968,7 @@ namespace AssetStudio.Avalonia.Controls
         public void Stop()
         {
             Volatile.Write(ref _pendingSeekPercent, float.NaN);
-            var handle = Volatile.Read(ref _activeHandle);
+            var handle = _handleSlot.ActiveHandle;
             if (handle != null && Volatile.Read(ref handle.State) == 1)
             {
                 handle.IsPlayTransitionPending = false;
@@ -889,13 +1013,14 @@ namespace AssetStudio.Avalonia.Controls
         /// </summary>
         public void ResetMedia(Action? onTeardownCompleted = null)
         {
-            _hasMediaLoaded = false;
-            _currentMediaPath = null;
             Volatile.Write(ref _pendingSeekPercent, float.NaN);
             _timeline.Reset(0L);
-            Interlocked.Increment(ref _playerGeneration);
 
-            var oldHandle = Interlocked.Exchange(ref _activeHandle, null);
+            _handleSlot.AdvanceGenerationAndDetach(out var oldHandle, onDetached: () =>
+            {
+                _hasMediaLoaded = false;
+                _currentMediaPath = null;
+            });
             ReleaseHandle(oldHandle, onTeardownCompleted);
 
             if (Dispatcher.UIThread.CheckAccess())
@@ -925,7 +1050,7 @@ namespace AssetStudio.Avalonia.Controls
 
         public void Seek(float positionPercent)
         {
-            var handle = Volatile.Read(ref _activeHandle);
+            var handle = _handleSlot.ActiveHandle;
             if (handle == null || Volatile.Read(ref handle.State) != 1)
             {
                 return;
@@ -962,7 +1087,7 @@ namespace AssetStudio.Avalonia.Controls
                         }
 
                         var currentSeekGen = Volatile.Read(ref _pendingSeekGeneration);
-                        var currentHandle = Volatile.Read(ref _activeHandle);
+                        var currentHandle = _handleSlot.ActiveHandle;
                         if (currentHandle == null || Volatile.Read(ref currentHandle.State) != 1)
                         {
                             break;

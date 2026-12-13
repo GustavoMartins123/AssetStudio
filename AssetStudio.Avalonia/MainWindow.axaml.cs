@@ -96,20 +96,40 @@ public partial class MainWindow : Window
         set => ViewModel.AssetList.SortDescending = value;
     }
     private bool updatingFilterTypeMenu;
-    private Dictionary<Mesh, List<Material?>>? meshToMaterialsCache;
-    private Dictionary<Mesh, List<string>>? meshAssociatedRenderersCache;
-    private Dictionary<Mesh, HashSet<string>>? meshSourceTypesCache;
-    private Dictionary<Material, Texture2D?>? materialMainTextureCache;
-    private Dictionary<Material, Material?>? materialPreviewMaterialCache;
-    private Dictionary<Material, Dictionary<string, Texture2D?>>? materialTextureSlotsCache;
-    private Dictionary<AssetStudio.Object, AssetItem>? objectToAssetItemCache;
-    private Dictionary<AnimationClip, Avatar?>? animationClipAvatarCache;
-    private Dictionary<Avatar, Mesh?>? avatarMeshCache;
-    private Dictionary<Avatar, List<Mesh>>? avatarMeshesCache;
-    private Dictionary<Mesh, Avatar?>? meshAvatarCache;
-    private Dictionary<string, List<SkinnedMeshRenderer>>? meshSkinnedRenderersCache;
-    private Dictionary<AnimationClip, HashSet<uint>>? animationClipTransformBindingsCache;
+    private WeakPreviewNullableListCache<Mesh, Material>? meshToMaterialsCache;
+    private WeakPreviewValueCache<Mesh, List<string>>? meshAssociatedRenderersCache;
+    private WeakPreviewValueCache<Mesh, HashSet<string>>? meshSourceTypesCache;
+    private WeakPreviewObjectCache<Material, Texture2D>? materialMainTextureCache;
+    private WeakPreviewObjectCache<Material, Material>? materialPreviewMaterialCache;
+    private WeakPreviewTextureSlotsCache? materialTextureSlotsCache;
+    private WeakPreviewValueCache<AssetStudio.Object, AssetItem>? objectToAssetItemCache;
+    private WeakPreviewObjectCache<AnimationClip, Avatar>? animationClipAvatarCache;
+    private WeakPreviewObjectCache<Avatar, Mesh>? avatarMeshCache;
+    private WeakPreviewObjectListCache<Avatar, Mesh>? avatarMeshesCache;
+    private WeakPreviewObjectCache<Mesh, Avatar>? meshAvatarCache;
+    private WeakPreviewObjectListCache<Mesh, SkinnedMeshRenderer>? meshSkinnedRenderersCache;
+    private WeakPreviewValueCache<AnimationClip, HashSet<uint>>? animationClipTransformBindingsCache;
     private readonly object previewCacheLock = new object();
+
+    private void ResetPreviewRelationCaches()
+    {
+        lock (previewCacheLock)
+        {
+            meshToMaterialsCache = null;
+            meshAssociatedRenderersCache = null;
+            meshSourceTypesCache = null;
+            materialMainTextureCache = null;
+            materialPreviewMaterialCache = null;
+            materialTextureSlotsCache = null;
+            objectToAssetItemCache = null;
+            animationClipAvatarCache = null;
+            avatarMeshCache = null;
+            avatarMeshesCache = null;
+            meshAvatarCache = null;
+            meshSkinnedRenderersCache = null;
+            animationClipTransformBindingsCache = null;
+        }
+    }
 
     private readonly SQLiteProjectIndexCache _sqliteCache = new();
     private ProjectScanResult? currentScanResult;
@@ -1116,7 +1136,7 @@ public partial class MainWindow : Window
                         if (missingPaths)
                         {
                             assetsManager.ProjectIndex.Clear();
-                            ResetAssetGalleryThumbnails();
+                            Dispatcher.UIThread.Post(ResetAssetGalleryThumbnails);
                             return (Loaded: false, MissingPaths: true, ExportableIndices: (List<int>?)null, ExportableBitset: (ulong[]?)null, ExportableTypes: (HashSet<ClassIDType>?)null, ClassItems: (List<AssetClassItem>?)null, VisibleIndices: (int[]?)null);
                         }
 
@@ -2530,7 +2550,7 @@ public partial class MainWindow : Window
         }
         Stop2DAnimation();
         AudioReset(recreateAudioPlayer: false);
-        VideoReset();
+        VideoReset(clearTempCache: true);
         FlushAvatarPreviewSettingsSave();
 
         var activeIndexingTask = ViewModel.LoadingService.ActiveIndexingTask;
@@ -2649,28 +2669,13 @@ public partial class MainWindow : Window
         UnwireViewModelOptions();
         ViewModel.CommandHandlers.Clear();
         AudioReset(recreateAudioPlayer: false);
-        VideoReset();
+        VideoReset(clearTempCache: true);
         _audioPlaybackService?.Dispose();
         _audioPlaybackService = null;
         _pcmWavePreviewPlayer?.Dispose();
         _pcmWavePreviewPlayer = null;
 
-        lock (previewCacheLock)
-        {
-            meshToMaterialsCache = null;
-            meshAssociatedRenderersCache = null;
-            meshSourceTypesCache = null;
-            materialMainTextureCache = null;
-            materialPreviewMaterialCache = null;
-            materialTextureSlotsCache = null;
-            objectToAssetItemCache = null;
-            animationClipAvatarCache = null;
-            avatarMeshCache = null;
-            avatarMeshesCache = null;
-            meshAvatarCache = null;
-            meshSkinnedRenderersCache = null;
-            animationClipTransformBindingsCache = null;
-        }
+        ResetPreviewRelationCaches();
 
         CloseAllDockedEditors(restoreLivePreview: false);
         sceneTreeNodes.Clear();

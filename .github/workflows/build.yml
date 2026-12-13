@@ -29,6 +29,18 @@ jobs:
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
 
+      - name: Validate Windows packaging scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-ChildItem scripts/*.ps1 | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              throw "PowerShell syntax error(s) in $($_.Name): $($errors[0].Message)"
+            }
+          }
+
       - name: Build Texture2DDecoderNative (x64 Release)
         run: msbuild Texture2DDecoderNative/Texture2DDecoderNative.vcxproj /p:Configuration=Release /p:Platform=x64 /m /verbosity:minimal
 
@@ -90,7 +102,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dotnet publish AssetStudio.CLI failed with exit code $LASTEXITCODE." }
           New-Item -ItemType Directory -Force -Path "$cliDir/x64" | Out-Null
           Copy-Item -LiteralPath "Texture2DDecoderNative/bin/x64/Release/Texture2DDecoderNative.dll" -Destination "$cliDir/x64/"
-          pwsh -File scripts/smoke-test-cli.ps1 -CliExecutable (Join-Path $cliDir "AssetStudio.CLI.exe")
+          pwsh -File scripts/smoke-test-cli.ps1 -CliExecutable (Join-Path $cliDir "AssetStudio.CLI.exe") -RequireNativeDecoder -FixturePath "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
 
       - name: Upload AssetStudio.CLI (win-x64) Artifact
         uses: actions/upload-artifact@v4

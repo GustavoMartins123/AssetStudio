@@ -7,8 +7,11 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 using AssetStudio.Avalonia;
+using AssetStudio.Avalonia.Controls;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using Avalonia;
+using Avalonia.Media;
 using Xunit;
 
 namespace AssetStudio.Tests;
@@ -238,7 +241,98 @@ public sealed class MemoryLessCoreAndGalleryTests
         rowList.UpdateLayout(columnsPerRow: 3, cardWidth: 104, thumbHeight: 64);
         Assert.Equal(9, rowList.Count); // ceil(25 / 3)
         Assert.True(resets >= 2);
+
+        // Verify pure-MVVM hydration updates PNG bytes, swatch hex, and subtitle with zero Avalonia types in ViewModels.
+        var card = rowList[0].Cards[0];
+        Assert.False(card.HasThumbnail);
+        Assert.False(card.HasSwatch);
+        Assert.True(card.ShowPlaceholderBadge);
+        Assert.Equal("#2E7D9E", card.TypeAccentHex);
+
+        card.ApplyHydratedThumbnail(null, "Material • Lit", "#4DA3FF");
+        Assert.False(card.HasThumbnail);
+        Assert.True(card.HasSwatch);
+        Assert.True(card.ShowPlaceholderBadge);
+        Assert.Equal("#4DA3FF", card.SwatchHex);
+        Assert.Equal("Material • Lit", card.Subtitle);
+
+        var pngStub = new byte[] { 0x89, 0x50, 0x4E, 0x47 };
+        card.ApplyHydratedThumbnail(pngStub, "512×512 • BC7", null);
+        Assert.Same(pngStub, card.ThumbnailPngBytes);
+        Assert.True(card.HasThumbnail);
+        Assert.False(card.HasSwatch);
+        Assert.False(card.ShowPlaceholderBadge);
+        Assert.Equal("512×512 • BC7", card.Subtitle);
+
+        int visitedCards = 0;
+        rowList.ForEachMaterializedCard(_ => visitedCards++);
+        Assert.True(visitedCards >= 3);
+
         rowList.Detach();
+    }
+
+    [Fact]
+    public void VisualLinkedTextureCardAndGalleryConverters_RemainPureMvvmAndConvertUiValuesCleanly()
+    {
+        var texRef = new AssetReferenceItem
+        {
+            Name = "Hero_Albedo",
+            AssetUniqueId = "shared.assets:42",
+            AssetType = ClassIDType.Texture2D,
+            PathId = 42
+        };
+        var item = new VisualLinkedTextureItem
+        {
+            TextureReference = texRef,
+            TextureName = "Hero_Albedo",
+            SlotLabel = "_MainTex",
+            OwnerMaterialName = "HeroMat",
+            ResolutionText = "1024×1024"
+        };
+        using var card = new VisualLinkedTextureCardViewModel(item);
+
+        Assert.True(card.IsNavigable);
+        Assert.False(card.HasThumbnail);
+        Assert.Null(card.ThumbnailPngBytes);
+        Assert.Equal("HeroMat • 1024×1024", card.MetaLine);
+
+        var pngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        card.SetThumbnail(pngBytes, "2048×2048");
+        Assert.True(card.HasThumbnail);
+        Assert.Same(pngBytes, card.ThumbnailPngBytes);
+        Assert.Equal("2048×2048", card.ResolutionText);
+        Assert.Equal("HeroMat • 2048×2048", card.MetaLine);
+
+        card.ClearThumbnail();
+        Assert.False(card.HasThumbnail);
+        Assert.Null(card.ThumbnailPngBytes);
+
+        // Verify View-layer converters handle hex brushes, selection state, and empty byte arrays cleanly.
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        Assert.Null(PngBytesToBitmapConverter.Instance.Convert(null, typeof(object), null, culture));
+        Assert.Null(PngBytesToBitmapConverter.Instance.Convert(Array.Empty<byte>(), typeof(object), null, culture));
+
+        var accentBrush1 = Assert.IsAssignableFrom<ISolidColorBrush>(
+            HexColorToBrushConverter.Instance.Convert("#2E7D9E", typeof(IBrush), null, culture));
+        var accentBrush2 = Assert.IsAssignableFrom<ISolidColorBrush>(
+            HexColorToBrushConverter.Instance.Convert("#2e7d9e", typeof(IBrush), null, culture));
+        Assert.Same(accentBrush1, accentBrush2);
+        Assert.Equal(global::Avalonia.Media.Color.Parse("#2E7D9E"), accentBrush1.Color);
+        Assert.Null(HexColorToBrushConverter.Instance.Convert(null, typeof(IBrush), null, culture));
+
+        var selectedThickness = Assert.IsType<Thickness>(
+            BoolToSelectionBorderThicknessConverter.Instance.Convert(true, typeof(Thickness), null, culture));
+        var defaultThickness = Assert.IsType<Thickness>(
+            BoolToSelectionBorderThicknessConverter.Instance.Convert(false, typeof(Thickness), null, culture));
+        Assert.Equal(new Thickness(2), selectedThickness);
+        Assert.Equal(new Thickness(1), defaultThickness);
+
+        var selectedBrush = Assert.IsAssignableFrom<ISolidColorBrush>(
+            BoolToSelectionBorderBrushConverter.Instance.Convert(true, typeof(IBrush), null, culture));
+        var defaultBrush = Assert.IsAssignableFrom<ISolidColorBrush>(
+            BoolToSelectionBorderBrushConverter.Instance.Convert(false, typeof(IBrush), null, culture));
+        Assert.Equal(global::Avalonia.Media.Color.Parse("#4DA3FF"), selectedBrush.Color);
+        Assert.Equal(global::Avalonia.Media.Color.Parse("#3A404B"), defaultBrush.Color);
     }
 
     [Fact]

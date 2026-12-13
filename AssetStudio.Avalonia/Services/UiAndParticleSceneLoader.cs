@@ -25,12 +25,59 @@ public sealed record UiOrParticleTargetDescriptor(
 /// </summary>
 public static class UiAndParticleSceneLoader
 {
-    private const int DefaultMaxSubtreeNodes = 8192;
+    private const int DefaultMaxSubtreeNodes = int.MaxValue;
     private const int MaxAncestorHops = 64;
 
     private static readonly object ExternalLoadGate = new();
 
-    public static AssetStudio.Object? MaterializeSingleObject(SerializedFile? sf, long pathId)
+    private sealed class ReaderScope : IDisposable
+    {
+        private readonly Dictionary<SerializedFile, FileReader> _readers = new(ReferenceEqualityComparer.Instance);
+
+        public FileReader? GetOrClone(SerializedFile? sf)
+        {
+            if (sf?.reader == null)
+            {
+                return null;
+            }
+
+            if (_readers.TryGetValue(sf, out var existing))
+            {
+                return existing;
+            }
+
+            var cloned = sf.reader.Clone();
+            _readers[sf] = cloned;
+            return cloned;
+        }
+
+        public void Dispose()
+        {
+            foreach (var reader in _readers.Values)
+            {
+                try
+                {
+                    reader.Dispose();
+                }
+                catch
+                {
+                }
+            }
+            _readers.Clear();
+        }
+    }
+
+    public static AssetStudio.Object? MaterializeSingleObject(SerializedFile? sf, long pathId) =>
+        MaterializeSingleObject(sf, pathId, cacheInFile: true, sharedReader: null);
+
+    public static AssetStudio.Object? ReadSingleObjectEphemeral(SerializedFile? sf, long pathId, FileReader? sharedReader = null) =>
+        MaterializeSingleObject(sf, pathId, cacheInFile: false, sharedReader: sharedReader);
+
+    public static AssetStudio.Object? MaterializeSingleObject(
+        SerializedFile? sf,
+        long pathId,
+        bool cacheInFile,
+        FileReader? sharedReader = null)
     {
         if (sf == null || pathId == 0)
         {
@@ -39,32 +86,87 @@ public static class UiAndParticleSceneLoader
 
         if (sf.TryGetObject(pathId, out var existing) && existing != null)
         {
+            if (cacheInFile && sf.assetsManager is { LazyLoading: true } existingAm)
+            {
+                var existingHandle = existingAm.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(sf, pathId));
+                if (existingHandle != null)
+                {
+                    existingAm.LruCache.RecordAccess(existingHandle);
+                }
+            }
             return existing;
         }
 
-        var reader = sf.reader;
         var infoDic = sf.ObjectInfoDic;
-        if (reader == null || infoDic == null || !infoDic.TryGetValue(pathId, out var info) || info == null)
+        if ((sharedReader == null && sf.reader == null)
+            || infoDic == null
+            || !infoDic.TryGetValue(pathId, out var info)
+            || info == null)
         {
             return null;
         }
 
+        FileReader? ownedCloned = null;
         try
         {
-            using var cloned = reader.Clone();
-            var objectReader = new ObjectReader(cloned, sf, info);
+            var activeReader = sharedReader ?? (ownedCloned = sf.reader.Clone());
+            var objectReader = new ObjectReader(activeReader, sf, info);
             var created = AssetsManager.CreateObjectFromReader(objectReader);
             if (created == null)
             {
                 return null;
             }
 
+            created.DetachTemporaryReader();
+
+            if (!cacheInFile)
+            {
+                return created;
+            }
+
+            if (sf.assetsManager is { LazyLoading: true } am)
+            {
+                var uniqueId = AssetHandle.BuildUniqueID(sf, pathId);
+                var handle = am.ProjectIndex?.GetHandle(uniqueId);
+                if (handle == null)
+                {
+                    handle = AssetHandle.CreateWithOrigin(
+                        AssetHandleOrigin.Intern(sf),
+                        uniqueId,
+                        pathId,
+                        type: created.type,
+                        byteStart: info.byteStart,
+                        byteSize: info.byteSize,
+                        sourceFile: sf,
+                        realObject: created);
+                }
+
+                lock (handle)
+                {
+                    if (sf.TryGetObject(pathId, out var canonical) && canonical != null)
+                    {
+                        handle.RealObject = canonical;
+                        am.LruCache.RecordAccess(handle);
+                        return canonical;
+                    }
+
+                    handle.RealObject = created;
+                    sf.AddObject(created);
+                    am.LruCache.RecordAccess(handle);
+                    return created;
+                }
+            }
+
             sf.AddObject(created);
-            return sf.TryGetObject(pathId, out var canonical) && canonical != null ? canonical : created;
+            return sf.TryGetObject(pathId, out var cached) && cached != null ? cached : created;
         }
         catch
         {
             return null;
+        }
+        finally
+        {
+            ownedCloned?.Dispose();
         }
     }
 
@@ -72,7 +174,14 @@ public static class UiAndParticleSceneLoader
     /// Reads just the m_GameObject PPtr header of a Component/Canvas/ParticleSystem without
     /// constructing the full component object, then materializes only the owner GameObject.
     /// </summary>
-    public static GameObject? TryReadOwnerGameObjectFast(SerializedFile? sf, long componentPathId)
+    public static GameObject? TryReadOwnerGameObjectFast(SerializedFile? sf, long componentPathId) =>
+        TryReadOwnerGameObjectFast(sf, componentPathId, readerScope: null, cacheInFile: true);
+
+    private static GameObject? TryReadOwnerGameObjectFast(
+        SerializedFile? sf,
+        long componentPathId,
+        ReaderScope? readerScope,
+        bool cacheInFile)
     {
         if (sf == null || componentPathId == 0)
         {
@@ -90,29 +199,29 @@ public static class UiAndParticleSceneLoader
             {
                 if (existingComp.m_GameObject.m_FileID == 0)
                 {
-                    return MaterializeSingleObject(sf, existingComp.m_GameObject.m_PathID) as GameObject;
+                    return MaterializeSingleObject(sf, existingComp.m_GameObject.m_PathID, cacheInFile, readerScope?.GetOrClone(sf)) as GameObject;
                 }
 
                 return existingComp.m_GameObject.TryGet(out var resolvedGo) ? resolvedGo : null;
             }
         }
 
-        var reader = sf.reader;
         var infoDic = sf.ObjectInfoDic;
-        if (reader == null || infoDic == null || !infoDic.TryGetValue(componentPathId, out var info) || info == null)
+        if (sf.reader == null || infoDic == null || !infoDic.TryGetValue(componentPathId, out var info) || info == null)
         {
             return null;
         }
 
         if (info.classID == (int)ClassIDType.GameObject)
         {
-            return MaterializeSingleObject(sf, componentPathId) as GameObject;
+            return MaterializeSingleObject(sf, componentPathId, cacheInFile, readerScope?.GetOrClone(sf)) as GameObject;
         }
 
+        FileReader? ownedCloned = null;
         try
         {
-            using var cloned = reader.Clone();
-            var objReader = new ObjectReader(cloned, sf, info);
+            var activeReader = readerScope?.GetOrClone(sf) ?? (ownedCloned = sf.reader.Clone());
+            var objReader = new ObjectReader(activeReader, sf, info);
             objReader.Reset();
             if (objReader.platform == BuildTarget.NoTarget)
             {
@@ -130,7 +239,7 @@ public static class UiAndParticleSceneLoader
 
             if (fileId == 0)
             {
-                return MaterializeSingleObject(sf, goPathId) as GameObject;
+                return MaterializeSingleObject(sf, goPathId, cacheInFile, activeReader) as GameObject;
             }
 
             var ptr = new PPtr<GameObject>(fileId, goPathId, sf);
@@ -140,9 +249,20 @@ public static class UiAndParticleSceneLoader
         {
             return null;
         }
+        finally
+        {
+            ownedCloned?.Dispose();
+        }
     }
 
-    public static Transform? MaterializeGameObjectComponentsAndTransform(GameObject? go, bool includeAllComponents = true)
+    public static Transform? MaterializeGameObjectComponentsAndTransform(GameObject? go, bool includeAllComponents = true) =>
+        MaterializeGameObjectComponentsAndTransform(go, includeAllComponents, readerScope: null, cacheInFile: true);
+
+    private static Transform? MaterializeGameObjectComponentsAndTransform(
+        GameObject? go,
+        bool includeAllComponents,
+        ReaderScope? readerScope,
+        bool cacheInFile)
     {
         if (go == null)
         {
@@ -154,6 +274,7 @@ public static class UiAndParticleSceneLoader
 
         if (sf != null && go.m_Components != null)
         {
+            var sharedReader = readerScope?.GetOrClone(sf);
             for (int i = 0; i < go.m_Components.Length; i++)
             {
                 var ptr = go.m_Components[i];
@@ -174,7 +295,7 @@ public static class UiAndParticleSceneLoader
                     }
                 }
 
-                var comp = MaterializeSingleObject(sf, ptr.m_PathID);
+                var comp = MaterializeSingleObject(sf, ptr.m_PathID, cacheInFile, sharedReader);
                 switch (comp)
                 {
                     case Transform tr:
@@ -244,16 +365,18 @@ public static class UiAndParticleSceneLoader
             return null;
         }
 
+        using var readerScope = new ReaderScope();
         var sf = seedObject.assetsFile;
+        bool isUiPreviewRootWalk = walkUpToCanvas && !walkUpToParticleRoot;
         GameObject? seedGo = seedObject as GameObject
-            ?? (sf != null ? TryReadOwnerGameObjectFast(sf, seedObject.m_PathID) : null);
+            ?? (sf != null ? TryReadOwnerGameObjectFast(sf, seedObject.m_PathID, readerScope, cacheInFile: !isUiPreviewRootWalk) : null);
         if (seedGo == null)
         {
             return null;
         }
 
         var rootGo = seedGo;
-        var currentTr = MaterializeGameObjectComponentsAndTransform(seedGo, includeAllComponents: false);
+        var currentTr = MaterializeGameObjectComponentsAndTransform(seedGo, includeAllComponents: false, readerScope, cacheInFile: !isUiPreviewRootWalk);
 
         if (currentTr != null && (walkUpToCanvas || walkUpToParticleRoot))
         {
@@ -276,19 +399,19 @@ public static class UiAndParticleSceneLoader
                     break;
                 }
 
-                var parentTr = MaterializeSingleObject(walkTr.assetsFile, fatherPathId) as Transform;
+                var parentTr = MaterializeSingleObject(walkTr.assetsFile, fatherPathId, cacheInFile: false, readerScope.GetOrClone(walkTr.assetsFile)) as Transform;
                 if (parentTr == null)
                 {
                     break;
                 }
 
-                var parentGo = TryReadOwnerGameObjectFast(parentTr.assetsFile, parentTr.m_PathID);
+                var parentGo = TryReadOwnerGameObjectFast(parentTr.assetsFile, parentTr.m_PathID, readerScope, cacheInFile: false);
                 if (parentGo == null)
                 {
                     break;
                 }
 
-                MaterializeGameObjectComponentsAndTransform(parentGo, includeAllComponents: false);
+                parentGo.m_Transform ??= parentTr;
 
                 if (walkUpToCanvas)
                 {
@@ -327,7 +450,15 @@ public static class UiAndParticleSceneLoader
             }
         }
 
-        // BFS materialize ONLY descendants of rootGo.
+        // UI Canvas preview traverses 100% of descendants ephemerally with a shared FileReader inside
+        // UiCanvasPreviewBuilder, so avoid pre-dumping thousands of UI nodes into SerializedFile/LruCache.
+        if (isUiPreviewRootWalk)
+        {
+            MaterializeGameObjectComponentsAndTransform(rootGo, includeAllComponents: false, readerScope, cacheInFile: false);
+            return rootGo;
+        }
+
+        // BFS materialize ONLY descendants of rootGo using the scoped shared FileReader(s).
         var queue = new Queue<GameObject>();
         var visitedGos = new HashSet<long> { rootGo.m_PathID };
         queue.Enqueue(rootGo);
@@ -339,13 +470,14 @@ public static class UiAndParticleSceneLoader
             var go = queue.Dequeue();
             processed++;
 
-            var tr = MaterializeGameObjectComponentsAndTransform(go, includeAllComponents: true);
+            var tr = MaterializeGameObjectComponentsAndTransform(go, includeAllComponents: true, readerScope, cacheInFile: true);
             if (tr?.m_Children == null || tr.m_Children.Length == 0)
             {
                 continue;
             }
 
             var childSf = tr.assetsFile ?? go.assetsFile;
+            var childReader = readerScope.GetOrClone(childSf);
             for (int i = 0; i < tr.m_Children.Length; i++)
             {
                 var childPtr = tr.m_Children[i];
@@ -354,13 +486,13 @@ public static class UiAndParticleSceneLoader
                     continue;
                 }
 
-                var childTr = MaterializeSingleObject(childSf, childPtr.m_PathID) as Transform;
+                var childTr = MaterializeSingleObject(childSf, childPtr.m_PathID, cacheInFile: true, childReader) as Transform;
                 if (childTr == null)
                 {
                     continue;
                 }
 
-                var childGo = TryReadOwnerGameObjectFast(childTr.assetsFile, childTr.m_PathID);
+                var childGo = TryReadOwnerGameObjectFast(childTr.assetsFile, childTr.m_PathID, readerScope, cacheInFile: true);
                 if (childGo != null && visitedGos.Add(childGo.m_PathID))
                 {
                     childGo.m_Transform ??= childTr;
@@ -620,6 +752,7 @@ public static class UiAndParticleSceneLoader
             return results;
         }
 
+        using var readerScope = new ReaderScope();
         var canvasRoots = new Dictionary<(SerializedFile File, long GoPathId), (long CompPathId, GameObject Go, int ChildCount)>();
         var allCanvasGoIds = new HashSet<(SerializedFile File, long GoPathId)>();
         var candidateCanvases = new List<(SerializedFile File, long CompPathId, GameObject Go)>();
@@ -647,13 +780,13 @@ public static class UiAndParticleSceneLoader
                     continue;
                 }
 
-                var ownerGo = TryReadOwnerGameObjectFast(sf, info.m_PathID);
+                var ownerGo = TryReadOwnerGameObjectFast(sf, info.m_PathID, readerScope, cacheInFile: false);
                 if (ownerGo == null)
                 {
                     continue;
                 }
 
-                MaterializeGameObjectComponentsAndTransform(ownerGo, includeAllComponents: false);
+                MaterializeGameObjectComponentsAndTransform(ownerGo, includeAllComponents: false, readerScope, cacheInFile: false);
                 allCanvasGoIds.Add((sf, ownerGo.m_PathID));
                 candidateCanvases.Add((sf, info.m_PathID, ownerGo));
             }
@@ -664,7 +797,7 @@ public static class UiAndParticleSceneLoader
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (sf, compPathId, go) = candidateCanvases[i];
-            if (HasAncestorInSet(go, sf, allCanvasGoIds))
+            if (HasAncestorInSet(go, sf, allCanvasGoIds, readerScope))
             {
                 continue;
             }
@@ -708,6 +841,7 @@ public static class UiAndParticleSceneLoader
                     continue;
                 }
 
+                var sharedReader = readerScope.GetOrClone(sf);
                 int objCount = sf.m_Objects.Count;
                 for (int i = 0; i < objCount && results.Count < 16; i++)
                 {
@@ -717,13 +851,13 @@ public static class UiAndParticleSceneLoader
                         continue;
                     }
 
-                    var rt = MaterializeSingleObject(sf, info.m_PathID) as RectTransform;
+                    var rt = MaterializeSingleObject(sf, info.m_PathID, cacheInFile: false, sharedReader) as RectTransform;
                     if (rt == null || (rt.m_Father != null && !rt.m_Father.IsNull))
                     {
                         continue;
                     }
 
-                    var ownerGo = TryReadOwnerGameObjectFast(sf, info.m_PathID);
+                    var ownerGo = TryReadOwnerGameObjectFast(sf, info.m_PathID, readerScope, cacheInFile: false);
                     if (ownerGo == null)
                     {
                         continue;
@@ -764,6 +898,7 @@ public static class UiAndParticleSceneLoader
             return results;
         }
 
+        using var readerScope = new ReaderScope();
         var psByGo = new Dictionary<(SerializedFile File, long GoPathId), (long CompPathId, GameObject Go)>();
         var psGoSet = new HashSet<(SerializedFile File, long GoPathId)>();
 
@@ -790,13 +925,13 @@ public static class UiAndParticleSceneLoader
                     continue;
                 }
 
-                var ownerGo = TryReadOwnerGameObjectFast(sf, info.m_PathID);
+                var ownerGo = TryReadOwnerGameObjectFast(sf, info.m_PathID, readerScope, cacheInFile: false);
                 if (ownerGo == null)
                 {
                     continue;
                 }
 
-                MaterializeGameObjectComponentsAndTransform(ownerGo, includeAllComponents: false);
+                MaterializeGameObjectComponentsAndTransform(ownerGo, includeAllComponents: false, readerScope, cacheInFile: false);
                 var key = (sf, ownerGo.m_PathID);
                 psGoSet.Add(key);
                 psByGo.TryAdd(key, (info.m_PathID, ownerGo));
@@ -820,6 +955,7 @@ public static class UiAndParticleSceneLoader
             {
                 visited.Add(tr.m_PathID);
                 var cur = tr;
+                var sharedReader = readerScope.GetOrClone(sf);
                 for (int hop = 0; hop < MaxAncestorHops; hop++)
                 {
                     if (cur.m_Father == null || cur.m_Father.IsNull || cur.m_Father.m_FileID != 0)
@@ -832,13 +968,13 @@ public static class UiAndParticleSceneLoader
                         break;
                     }
 
-                    var parentTr = MaterializeSingleObject(sf, cur.m_Father.m_PathID) as Transform;
+                    var parentTr = MaterializeSingleObject(sf, cur.m_Father.m_PathID, cacheInFile: false, sharedReader) as Transform;
                     if (parentTr == null)
                     {
                         break;
                     }
 
-                    var parentGo = TryReadOwnerGameObjectFast(sf, parentTr.m_PathID);
+                    var parentGo = TryReadOwnerGameObjectFast(sf, parentTr.m_PathID, readerScope, cacheInFile: false);
                     if (parentGo == null)
                     {
                         break;
@@ -908,7 +1044,8 @@ public static class UiAndParticleSceneLoader
     private static bool HasAncestorInSet(
         GameObject go,
         SerializedFile sf,
-        HashSet<(SerializedFile File, long GoPathId)> set)
+        HashSet<(SerializedFile File, long GoPathId)> set,
+        ReaderScope readerScope)
     {
         var tr = go.m_Transform;
         if (tr == null)
@@ -916,6 +1053,7 @@ public static class UiAndParticleSceneLoader
             return false;
         }
 
+        var sharedReader = readerScope.GetOrClone(sf);
         var visited = new HashSet<long> { tr.m_PathID };
         var cur = tr;
         for (int hop = 0; hop < MaxAncestorHops; hop++)
@@ -930,13 +1068,13 @@ public static class UiAndParticleSceneLoader
                 return false;
             }
 
-            var parentTr = MaterializeSingleObject(sf, cur.m_Father.m_PathID) as Transform;
+            var parentTr = MaterializeSingleObject(sf, cur.m_Father.m_PathID, cacheInFile: false, sharedReader) as Transform;
             if (parentTr == null)
             {
                 return false;
             }
 
-            var parentGo = TryReadOwnerGameObjectFast(sf, parentTr.m_PathID);
+            var parentGo = TryReadOwnerGameObjectFast(sf, parentTr.m_PathID, readerScope, cacheInFile: false);
             if (parentGo == null)
             {
                 return false;

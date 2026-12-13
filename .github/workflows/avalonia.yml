@@ -35,7 +35,7 @@ jobs:
       # omitted from Git and staged on demand by scripts/publish-linux.sh so tests and
       # Linux packaging have the exact FFmpeg 8.x ABI required by FFmpegVideoPlayer.Core.
       - name: Validate Linux packaging scripts
-        run: bash -n scripts/publish-linux.sh scripts/package-linux.sh scripts/smoke-test-cli.sh
+        run: bash -n scripts/publish-linux.sh scripts/package-linux.sh scripts/publish-cli-linux.sh scripts/smoke-test-cli.sh
 
       - name: Cache Linux FFmpeg shared libraries
         id: ffmpeg-cache
@@ -105,7 +105,7 @@ jobs:
           dotnet publish AssetStudio.CLI/AssetStudio.CLI.csproj -c Release -p:RuntimeIdentifier=linux-x64 --self-contained true --no-restore -o "$cli_dir"
           mkdir -p "$cli_dir/x64"
           cp Texture2DDecoderNative/build/libTexture2DDecoderNative.so "$cli_dir/x64/"
-          bash scripts/smoke-test-cli.sh "$cli_dir/AssetStudio.CLI"
+          bash scripts/smoke-test-cli.sh "$cli_dir/AssetStudio.CLI" --require-native-decoder --fixture "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
 
       - name: Upload AssetStudio.CLI (linux-x64) Artifact
         uses: actions/upload-artifact@v4

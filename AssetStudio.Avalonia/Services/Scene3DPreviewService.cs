@@ -1662,14 +1662,15 @@ public static class Scene3DSceneBuilder
 
         foreach (var sf in sceneFiles)
         {
-            if (sf == null || !visited.Add(sf) || sf.Objects == null)
+            if (sf == null || !visited.Add(sf))
             {
                 continue;
             }
 
-            for (int i = 0; i < sf.Objects.Count; i++)
+            var objs = sf.SnapshotObjects();
+            for (int i = 0; i < objs.Length; i++)
             {
-                var obj = sf.Objects[i];
+                var obj = objs[i];
                 if (rs == null && obj is RenderSettings foundRs)
                 {
                     rs = foundRs;
@@ -1934,12 +1935,25 @@ public static class Scene3DSceneBuilder
 
     private static readonly string[] MaterialColorPropertyNames =
     [
-        "_BaseColor", "_Color", "_MainColor", "_AlbedoColor", "_DiffuseColor", "_TintColor", "_Tint"
+        "_BaseColor", "_Color", "_MainColor", "_AlbedoColor", "_DiffuseColor", "_Diffuse_Color",
+        "_MainDiffuse", "_MainCol", "_UnlitColor", "_Base_Custom_Color", "_MainTextureColor",
+        "_ColorMainTexture", "_AlbedoTint", "_TintColor", "_Tint"
+    ];
+
+    internal static readonly string[] CustomDiffuseTextureSlotOrder =
+    [
+        "_Tex_Color", "_Base_MainTex", "_MainTexture", "_BaseTexture", "_Base_Texture",
+        "_UnlitColorMap", "_ColorTex", "_ColorMap", "_BaseColorMap0", "_Layer0Albedo",
+        "_Splat0", "_Splat1Albedo", "_LeafTex", "_LeavesMap", "_LeavesTex",
+        "_FoliageMap", "_FoliageTex", "_BarkTex"
     ];
 
     internal static readonly string[] NormalTextureSlotOrder =
     [
-        "_BumpMap", "_NormalMap", "_NormalMap0", "_DetailNormalMap", "_Normal", "_NormalTex", "_normalTexture", "_NORMAL_TEX", "_Bump", "Normal", "normal"
+        "_BumpMap", "_NormalMap", "_NormalMap0", "_DetailNormalMap", "_RockDetailNormal",
+        "_Tex_NormalMap", "_Base_Normal", "_Normal0", "_WaterNormalMap", "_WaveNormalMap",
+        "_Normal", "_NormalTex", "_normalTexture", "_NORMAL_TEX", "_Bump", "_BumpTex",
+        "_NrmMap", "_NrmTex", "_Nrm", "Normal", "normal"
     ];
 
     internal static readonly string[] HdrpMaskTextureSlotOrder =
@@ -1964,7 +1978,8 @@ public static class Scene3DSceneBuilder
 
     internal static readonly string[] EmissionTextureSlotOrder =
     [
-        "_EmissionMap", "_EmissiveColorMap", "_EmissiveMap", "_EmissionTex", "_GlowMap"
+        "_EmissionMap", "_EmissiveColorMap", "_EmissiveMap", "_Emissive_Tex", "_EmissiveTex",
+        "_EmissionTex", "_Emission2ndMap", "_GlowMap", "_GlowTex"
     ];
 
     private sealed record UniqueMeshKey(Mesh Mesh, int FirstSubMesh, int SubMeshCount);
@@ -2007,7 +2022,7 @@ public static class Scene3DSceneBuilder
     {
         ArgumentNullException.ThrowIfNull(files);
         var gameObjects = files
-            .SelectMany(static f => f.Objects.OfType<GameObject>())
+            .SelectMany(static f => f.SnapshotObjects().OfType<GameObject>())
             .ToList();
         string title = !string.IsNullOrWhiteSpace(sceneTitle)
             ? sceneTitle!
@@ -3918,11 +3933,51 @@ public static class Scene3DSceneBuilder
 
             if (mainTex == null)
             {
+                foreach (var customSlot in CustomDiffuseTextureSlotOrder)
+                {
+                    mainTex = TryFindDirectTexInSlot(mergedTexEnvs, customSlot, out var customEnv);
+                    if (mainTex != null)
+                    {
+                        uvScaleOffset = ExtractUvScaleOffset(customEnv);
+                        break;
+                    }
+                }
+            }
+
+            // Packed compound diffuse slots (e.g. _Tex_ColorA_HairSpecMap carrying *_Diffuse / *_Albedo)
+            // and any other slot recognized as diffuse (Dest = 0) by ModelConverter.
+            if (mainTex == null)
+            {
+                foreach (var kv in mergedTexEnvs)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+                    var env = kv.Value;
+                    if (env?.m_Texture != null && !env.m_Texture.IsNull && env.m_Texture.TryGet(out var t) && t is Texture2D t2d)
+                    {
+                        int dest = ModelConverter.GetTextureDestination(kv.Key);
+                        bool explicitDiffuseAsset = ShaderPropertyMetadata.HasExplicitDiffuseTextureAssetSuffix(t2d.m_Name);
+                        if ((dest == 0 && !ModelConverter.IsLikelyNormalMapTextureAssetName(t2d.m_Name))
+                            || (explicitDiffuseAsset && (dest < 0 || dest == 2 || dest == 7)
+                                && !kv.Key.Equals("_SpecGlossMap", StringComparison.OrdinalIgnoreCase)
+                                && !kv.Key.Equals("_MaskMap", StringComparison.OrdinalIgnoreCase)
+                                && !kv.Key.Equals("_DetailAlbedoMap", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            mainTex = t2d;
+                            uvScaleOffset = ExtractUvScaleOffset(env);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (mainTex == null)
+            {
                 foreach (var kv in mergedTexEnvs)
                 {
                     if (string.IsNullOrWhiteSpace(kv.Key) || MaterialPreviewBuilder.IsNonDiffuseTextureSlot(kv.Key)) continue;
                     var env = kv.Value;
-                    if (env?.m_Texture != null && !env.m_Texture.IsNull && env.m_Texture.TryGet(out var t) && t is Texture2D t2d)
+                    if (env?.m_Texture != null && !env.m_Texture.IsNull && env.m_Texture.TryGet(out var t) && t is Texture2D t2d
+                        && !ModelConverter.IsLikelyNonDiffuseTextureAssetName(t2d.m_Name))
                     {
                         mainTex = t2d;
                         uvScaleOffset = ExtractUvScaleOffset(env);
@@ -4007,23 +4062,25 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        var color = pbr.BaseColor;
-        if (color.X < 0.01f && color.Y < 0.01f && color.Z < 0.01f && mainTex != null)
-        {
-            color = new System.Numerics.Vector4(1f, 1f, 1f, Math.Clamp(color.W, 0.2f, 1f));
-        }
-
         ClampSceneInstancedPbrScalars(pbr, out float metallic, out float roughness);
         var effectiveShaderName = !string.IsNullOrWhiteSpace(shaderNameOverride)
             ? shaderNameOverride.Trim()
             : pbr.ShaderName;
 
         Dictionary<string, float>? floatMap = null;
+        Dictionary<string, Color>? colorMap = null;
+        Dictionary<string, string>? tagMap = null;
         HashSet<string>? keywordSet = null;
+        int customRenderQueue = -1;
         var visitedMats = new HashSet<Material>(ReferenceEqualityComparer.Instance);
         Material? curMat = mat;
         for (int depth = 0; curMat != null && depth < 8 && visitedMats.Add(curMat); depth++)
         {
+            if (customRenderQueue <= 0 && curMat.m_CustomRenderQueue > 0)
+            {
+                customRenderQueue = curMat.m_CustomRenderQueue;
+            }
+
             var rawFloats = curMat.m_SavedProperties?.m_Floats;
             var rawInts = curMat.m_SavedProperties?.m_Ints;
             if ((rawFloats is { Length: > 0 }) || (rawInts is { Length: > 0 }))
@@ -4051,6 +4108,31 @@ public static class Scene3DSceneBuilder
                 }
             }
 
+            var rawColors = curMat.m_SavedProperties?.m_Colors;
+            if (rawColors is { Length: > 0 })
+            {
+                colorMap ??= new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < rawColors.Length; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(rawColors[i].Key))
+                    {
+                        colorMap.TryAdd(rawColors[i].Key, rawColors[i].Value);
+                    }
+                }
+            }
+
+            if (curMat.stringTagMap is { Length: > 0 } stags)
+            {
+                tagMap ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < stags.Length; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(stags[i].Key) && !string.IsNullOrWhiteSpace(stags[i].Value))
+                    {
+                        tagMap.TryAdd(stags[i].Key, stags[i].Value);
+                    }
+                }
+            }
+
             if (curMat.m_ValidKeywords is { Length: > 0 } kws)
             {
                 keywordSet ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -4073,15 +4155,91 @@ public static class Scene3DSceneBuilder
             }
         }
 
-        var alphaMode = InferSceneAlphaMode(
+        // Inspect resolved Shader SubShader[0] tags and primary color pass render state (blend/cull)
+        // for full Preview 3D <-> Export parity across custom transparent, additive, cutout, and double-sided shaders.
+        InspectMaterialShaderSurfaceState(
+            mat,
+            tagMap,
+            customRenderQueue,
+            out bool shaderHasCutoutTag,
+            out bool shaderHasTransparentTag,
+            out bool shaderForwardPassIsBlend,
+            out bool shaderForwardPassIsAdditive,
+            out bool shaderCullOff);
+
+        bool isUnlit = pbr.IsUnlit
+            || pbr.Workflow == MaterialPbrWorkflow.Unlit
+            || shaderForwardPassIsAdditive
+            || IsAdditionalUnlitShaderName(effectiveShaderName);
+        bool isToon = !isUnlit && (InferIsToon(pbr, mat.m_Name, effectiveShaderName) || HasToonMaterialProperties(colorMap, mergedTexEnvs));
+
+        // Last-resort toon shade texture fallback when no primary diffuse texture exists (parity with ModelConverter).
+        if (mainTex == null && isToon && mergedTexEnvs.Count > 0)
+        {
+            foreach (var shadeSlot in new[] { "_1st_ShadeMap", "_ShadeTexture", "_ShadeMap" })
+            {
+                mainTex = TryFindDirectTexInSlot(mergedTexEnvs, shadeSlot, out var shadeEnv);
+                if (mainTex != null && !ModelConverter.IsLikelyNonDiffuseTextureAssetName(mainTex.m_Name))
+                {
+                    uvScaleOffset = ExtractUvScaleOffset(shadeEnv);
+                    break;
+                }
+                mainTex = null;
+            }
+        }
+
+        var color = pbr.BaseColor;
+        if (colorMap != null
+            && !colorMap.ContainsKey("_BaseColor")
+            && !colorMap.ContainsKey("_Color")
+            && MathF.Abs(color.X - 1f) < 1e-4f
+            && MathF.Abs(color.Y - 1f) < 1e-4f
+            && MathF.Abs(color.Z - 1f) < 1e-4f)
+        {
+            foreach (var altColorKey in MaterialColorPropertyNames)
+            {
+                if (colorMap.TryGetValue(altColorKey, out var altCol))
+                {
+                    color = new System.Numerics.Vector4(altCol.R, altCol.G, altCol.B, altCol.A);
+                    break;
+                }
+            }
+            if (isToon
+                && MathF.Abs(color.X - 1f) < 1e-4f && MathF.Abs(color.Y - 1f) < 1e-4f && MathF.Abs(color.Z - 1f) < 1e-4f
+                && (colorMap.TryGetValue("_1st_ShadeColor", out var shadeCol) || colorMap.TryGetValue("_ShadeColor", out shadeCol)))
+            {
+                color = new System.Numerics.Vector4(shadeCol.R, shadeCol.G, shadeCol.B, shadeCol.A);
+            }
+        }
+
+        if (color.X < 0.01f && color.Y < 0.01f && color.Z < 0.01f && mainTex != null)
+        {
+            color = new System.Numerics.Vector4(1f, 1f, 1f, Math.Clamp(color.W, 0.2f, 1f));
+        }
+
+        var alphaMode = ResolveEffectiveSceneAlphaMode(
             pbr,
             mat.m_Name,
             effectiveShaderName,
-            floats: floatMap,
-            textureSlotNames: mergedTexEnvs.Keys);
-        bool isUnlit = pbr.IsUnlit || pbr.Workflow == MaterialPbrWorkflow.Unlit;
-        bool isToon = !isUnlit && InferIsToon(pbr, mat.m_Name, effectiveShaderName);
-        bool isDoubleSided = InferIsDoubleSided(pbr, alphaMode, mat.m_Name, effectiveShaderName, floatMap, textureSlotNames: mergedTexEnvs.Keys);
+            shaderHasCutoutTag,
+            shaderHasTransparentTag,
+            shaderForwardPassIsBlend,
+            floatMap,
+            keywordSet,
+            mergedTexEnvs.Keys);
+
+        float alphaCutoff = ResolveEffectiveAlphaCutoff(pbr.AlphaCutoff, floatMap);
+        float normalScale = ResolveEffectiveNormalScale(pbr.NormalScale, floatMap);
+
+        bool isDoubleSided = InferIsDoubleSided(
+                pbr,
+                alphaMode,
+                mat.m_Name,
+                effectiveShaderName,
+                floatMap,
+                shaderCullOff: shaderCullOff,
+                textureSlotNames: mergedTexEnvs.Keys)
+            || (keywordSet != null && keywordSet.Contains("_DOUBLESIDED_ON"));
         bool isVertexColorMaterial = InferIsVertexColorMaterial(effectiveShaderName, floatMap, keywordSet);
 
         bool hasSecondaryMaps = normalTex != null || maskTex != null || emissionTex != null;
@@ -4094,11 +4252,13 @@ public static class Scene3DSceneBuilder
             hasSecondaryPbrMaps: hasSecondaryMaps,
             hasMaterialOrShaderIdentity: hasMaterialOrShaderIdentity);
 
-        var emissionColor = pbr.EmissionColor;
-        if (emissionTex != null && emissionColor.LengthSquared() <= 1e-6f)
-        {
-            emissionColor = System.Numerics.Vector3.One;
-        }
+        var emissionColor = ResolveEffectiveEmissionColor(
+            pbr.EmissionColor,
+            effectiveShaderName,
+            colorMap,
+            floatMap,
+            keywordSet,
+            emissionTex != null);
 
         string texId = BuildTexId(mainTex);
         string matSfName = mat.assetsFile?.fileName ?? string.Empty;
@@ -4113,12 +4273,12 @@ public static class Scene3DSceneBuilder
             DirectTexture: mainTex,
             Metallic: metallic,
             Roughness: roughness,
-            AlphaCutoff: pbr.AlphaCutoff,
+            AlphaCutoff: alphaCutoff,
             AlphaMode: (int)alphaMode,
             IsUnlit: isUnlit,
             EmissionColor: emissionColor,
             NormalTextureAssetId: BuildTexId(normalTex),
-            NormalScale: float.IsFinite(pbr.NormalScale) ? Math.Clamp(pbr.NormalScale, 0f, 4f) : 1f,
+            NormalScale: normalScale,
             MaskTextureAssetId: BuildTexId(maskTex),
             MaskPackingKind: maskPackingKind,
             EmissionTextureAssetId: BuildTexId(emissionTex),
@@ -4133,6 +4293,569 @@ public static class Scene3DSceneBuilder
             DirectMaskTexture: maskTex,
             DirectEmissionTexture: emissionTex,
             IsVertexColorMaterial: isVertexColorMaterial);
+    }
+
+    public static ShaderPreviewFallbackSummary BuildShaderFallbackSummary(Scene3DPreviewSnapshot snapshot)
+        => BuildShaderFallbackSummary(snapshot, shaderSession: null);
+
+    internal static ShaderPreviewFallbackSummary BuildShaderFallbackSummary(
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DShaderAssetSession? shaderSession)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (shaderSession != null)
+        {
+            var sessionSummary = shaderSession.GetShaderFallbackSummary();
+            if (sessionSummary.TotalMaterials > 0)
+            {
+                return sessionSummary;
+            }
+        }
+
+        int approximated = 0;
+        int basicFallback = 0;
+        var counts = new Dictionary<(string MaterialName, string ShaderName, ShaderPreviewFallbackKind Kind, string Reason), int>();
+
+        for (int i = 0; i < snapshot.Items.Count; i++)
+        {
+            var item = snapshot.Items[i];
+            if (item == null)
+            {
+                continue;
+            }
+
+            ShaderPreviewFallbackKind kind;
+            string reason;
+            if (item.ShadingMode == Scene3DShadingMode.BasicFallback)
+            {
+                kind = ShaderPreviewFallbackKind.BasicFallback;
+                reason = string.IsNullOrWhiteSpace(item.ShaderName)
+                    ? "Material or shader could not be resolved; rendered with basic fallback."
+                    : "Rendered with basic fallback shading.";
+                basicFallback++;
+            }
+            else if (item.ShadingMode == Scene3DShadingMode.ToonApproximation)
+            {
+                kind = ShaderPreviewFallbackKind.ApproximatedPbr;
+                reason = "Stylized/toon shader approximated in Scene 3D preview.";
+                approximated++;
+            }
+            else if (item.ShadingMode == Scene3DShadingMode.Unlit)
+            {
+                kind = ShaderPreviewFallbackKind.ApproximatedPbr;
+                reason = "Unlit/effect shader rendered via Scene 3D preview approximation.";
+                approximated++;
+            }
+            else
+            {
+                kind = ShaderPreviewFallbackKind.ApproximatedPbr;
+                reason = string.IsNullOrWhiteSpace(item.ShaderName)
+                    ? "Unresolved shader approximated via Scene 3D PBR fallback."
+                    : "Shader approximated via Scene 3D PBR preview.";
+                approximated++;
+            }
+
+            string matName = string.IsNullOrWhiteSpace(item.MaterialName) ? item.Name : item.MaterialName;
+            string shaderName = string.IsNullOrWhiteSpace(item.ShaderName) ? "<unresolved>" : item.ShaderName;
+            var key = (matName ?? "<unnamed>", shaderName, kind, reason);
+            counts[key] = counts.TryGetValue(key, out int existing) ? existing + 1 : 1;
+        }
+
+        var entries = new List<ShaderPreviewFallbackEntry>(counts.Count);
+        foreach (var kv in counts)
+        {
+            entries.Add(new ShaderPreviewFallbackEntry(
+                kv.Key.MaterialName,
+                kv.Key.ShaderName,
+                kv.Key.Kind,
+                kv.Key.Reason,
+                kv.Value));
+        }
+
+        entries.Sort(static (a, b) =>
+        {
+            int cmp = b.Kind.CompareTo(a.Kind);
+            if (cmp != 0) return cmp;
+            cmp = b.OccurrenceCount.CompareTo(a.OccurrenceCount);
+            if (cmp != 0) return cmp;
+            cmp = string.CompareOrdinal(a.ShaderName, b.ShaderName);
+            if (cmp != 0) return cmp;
+            return string.CompareOrdinal(a.MaterialName, b.MaterialName);
+        });
+
+        return new ShaderPreviewFallbackSummary(
+            NativeCompiledCount: 0,
+            RelaxedCompiledCount: 0,
+            ApproximatedPbrCount: approximated,
+            BasicFallbackCount: basicFallback,
+            FallbackEntries: entries);
+    }
+
+    private static void InspectMaterialShaderSurfaceState(
+        Material mat,
+        Dictionary<string, string>? materialTags,
+        int customRenderQueue,
+        out bool shaderHasCutoutTag,
+        out bool shaderHasTransparentTag,
+        out bool shaderForwardPassIsBlend,
+        out bool shaderForwardPassIsAdditive,
+        out bool shaderCullOff)
+    {
+        shaderHasCutoutTag = false;
+        shaderHasTransparentTag = false;
+        shaderForwardPassIsBlend = false;
+        shaderForwardPassIsAdditive = false;
+        shaderCullOff = false;
+
+        string? renderType = null;
+        string? queueTag = null;
+        if (materialTags != null)
+        {
+            materialTags.TryGetValue("RenderType", out renderType);
+            materialTags.TryGetValue("Queue", out queueTag);
+        }
+
+        var shader = ShaderPropertyMetadata.ResolveMaterialShader(mat);
+        var subShaders = shader?.m_ParsedForm?.m_SubShaders;
+        if (subShaders is { Length: > 0 } && subShaders[0] != null)
+        {
+            var sub = subShaders[0];
+            if (sub.m_Tags?.tags != null)
+            {
+                for (int i = 0; i < sub.m_Tags.tags.Length; i++)
+                {
+                    var kv = sub.m_Tags.tags[i];
+                    if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        continue;
+                    }
+                    if (renderType == null && kv.Key.Equals("RenderType", StringComparison.OrdinalIgnoreCase))
+                    {
+                        renderType = kv.Value;
+                    }
+                    else if (queueTag == null && kv.Key.Equals("Queue", StringComparison.OrdinalIgnoreCase))
+                    {
+                        queueTag = kv.Value;
+                    }
+                }
+            }
+
+            if (sub.m_Passes != null)
+            {
+                for (int p = 0; p < sub.m_Passes.Length; p++)
+                {
+                    var pass = sub.m_Passes[p];
+                    if (pass == null || pass.m_Type != PassType.Normal || IsAuxiliaryShaderPass(pass))
+                    {
+                        continue;
+                    }
+
+                    var state = pass.m_State;
+                    if (state == null)
+                    {
+                        continue;
+                    }
+
+                    bool writesColor = true;
+                    if (state.rtBlend is { Length: > 0 } && state.rtBlend[0] != null)
+                    {
+                        var blend0 = state.rtBlend[0];
+                        if (blend0.colMask != null && string.IsNullOrEmpty(blend0.colMask.name) && blend0.colMask.val <= 0.5f)
+                        {
+                            writesColor = false;
+                        }
+
+                        if (writesColor && blend0.destBlend != null && string.IsNullOrEmpty(blend0.destBlend.name) && blend0.destBlend.val >= 0.5f)
+                        {
+                            float srcVal = blend0.srcBlend != null && string.IsNullOrEmpty(blend0.srcBlend.name) ? blend0.srcBlend.val : 5f;
+                            float dstVal = blend0.destBlend.val;
+                            shaderForwardPassIsBlend = true;
+                            if (MathF.Abs(dstVal - 1f) < 0.25f && (MathF.Abs(srcVal - 1f) < 0.25f || MathF.Abs(srcVal - 5f) < 0.25f))
+                            {
+                                shaderForwardPassIsAdditive = true;
+                            }
+                        }
+                    }
+
+                    if (writesColor && state.culling != null && string.IsNullOrEmpty(state.culling.name) && state.culling.val <= 0.5f)
+                    {
+                        shaderCullOff = true;
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(renderType))
+        {
+            if (renderType.Equals("TransparentCutout", StringComparison.OrdinalIgnoreCase)
+                || renderType.Equals("AlphaTest", StringComparison.OrdinalIgnoreCase)
+                || renderType.Equals("TreeTransparentCutout", StringComparison.OrdinalIgnoreCase))
+            {
+                shaderHasCutoutTag = true;
+            }
+            else if (renderType.Equals("Transparent", StringComparison.OrdinalIgnoreCase)
+                || renderType.Equals("Fade", StringComparison.OrdinalIgnoreCase)
+                || renderType.Equals("Overlay", StringComparison.OrdinalIgnoreCase))
+            {
+                shaderHasTransparentTag = true;
+            }
+        }
+
+        int? effectiveQueue = customRenderQueue > 0 ? customRenderQueue : TryParseQueueTag(queueTag);
+        if (!shaderHasCutoutTag && !shaderHasTransparentTag && effectiveQueue.HasValue)
+        {
+            if (effectiveQueue.Value >= 2900)
+            {
+                shaderHasTransparentTag = true;
+            }
+            else if (effectiveQueue.Value >= 2450 && effectiveQueue.Value < 2900)
+            {
+                shaderHasCutoutTag = true;
+            }
+        }
+    }
+
+    private static bool IsAuxiliaryShaderPass(SerializedPass pass)
+    {
+        var passName = pass.m_Name ?? string.Empty;
+        if (passName.Equals("ShadowCaster", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("DepthOnly", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("DepthNormals", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("DepthNormalsOnly", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("Meta", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("MotionVectors", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("SceneSelectionPass", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("ScenePickingPass", StringComparison.OrdinalIgnoreCase)
+            || passName.Equals("Universal2D", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (pass.m_Tags?.tags != null)
+        {
+            for (int i = 0; i < pass.m_Tags.tags.Length; i++)
+            {
+                var kv = pass.m_Tags.tags[i];
+                if (string.Equals(kv.Key, "LightMode", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(kv.Value, "ShadowCaster", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Value, "DepthOnly", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Value, "DepthNormals", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Value, "DepthNormalsOnly", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Value, "Meta", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Value, "MotionVectors", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Value, "Picking", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Value, "SceneSelectionPass", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static int? TryParseQueueTag(string? queueTag)
+    {
+        if (string.IsNullOrWhiteSpace(queueTag))
+        {
+            return null;
+        }
+
+        var trimmed = queueTag.Trim();
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int direct))
+        {
+            return direct;
+        }
+
+        int signIdx = trimmed.IndexOfAny(['+', '-']);
+        string baseName = signIdx >= 0 ? trimmed[..signIdx].Trim() : trimmed;
+        int offset = 0;
+        if (signIdx >= 0 && !int.TryParse(trimmed[signIdx..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out offset))
+        {
+            offset = 0;
+        }
+
+        int? baseVal = baseName.ToLowerInvariant() switch
+        {
+            "background" => 1000,
+            "geometry" => 2000,
+            "alphatest" => 2450,
+            "transparent" => 3000,
+            "overlay" => 4000,
+            _ => null
+        };
+        return baseVal.HasValue ? baseVal.Value + offset : null;
+    }
+
+    private static bool IsAdditionalUnlitShaderName(string? shaderName)
+    {
+        if (string.IsNullOrWhiteSpace(shaderName))
+        {
+            return false;
+        }
+
+        return shaderName.StartsWith("Particles/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Skybox/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("GUI/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Equals("Font", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("TextMeshPro/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.IndexOf("Particle Add", StringComparison.OrdinalIgnoreCase) >= 0
+            || shaderName.IndexOf("Particle Alpha Blend", StringComparison.OrdinalIgnoreCase) >= 0
+            || shaderName.IndexOf("Particle Multiply", StringComparison.OrdinalIgnoreCase) >= 0
+            || shaderName.IndexOf("Particle Premultiply", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static bool HasToonMaterialProperties(
+        Dictionary<string, Color>? colorMap,
+        Dictionary<string, UnityTexEnv> texEnvs)
+    {
+        if (colorMap != null && (colorMap.ContainsKey("_1st_ShadeColor")
+            || colorMap.ContainsKey("_2nd_ShadeColor")
+            || colorMap.ContainsKey("_ShadeColor")))
+        {
+            return true;
+        }
+
+        return texEnvs.ContainsKey("_1st_ShadeMap")
+            || texEnvs.ContainsKey("_ShadeTexture")
+            || texEnvs.ContainsKey("_ToonRamp")
+            || texEnvs.ContainsKey("_RampTex")
+            || texEnvs.ContainsKey("_ShadowRampTex");
+    }
+
+    private static MaterialPbrAlphaMode ResolveEffectiveSceneAlphaMode(
+        MaterialPbrSurface pbr,
+        string? materialName,
+        string? shaderName,
+        bool shaderHasCutoutTag,
+        bool shaderHasTransparentTag,
+        bool shaderForwardPassIsBlend,
+        IReadOnlyDictionary<string, float>? floats,
+        IReadOnlySet<string>? keywords,
+        IEnumerable<string>? textureSlotNames)
+    {
+        // Guard against stale HDRP _SurfaceType=1 on URP/Shader Graph materials whose _Surface=0 (Opaque/Cutout).
+        bool urpOpaqueOverridesStaleHdrpSurfaceType = floats != null
+            && floats.TryGetValue("_Surface", out var urpSurface) && urpSurface < 0.5f
+            && floats.TryGetValue("_SurfaceType", out var hdrpSurface) && hdrpSurface >= 0.5f
+            && !ShaderConversionClassifier.IsHdrpShader(shaderName);
+
+        bool explicitAlphaClipDisabled = floats != null
+            && ((floats.TryGetValue("_UseAlphaClip", out var uac) && uac < 0.5f)
+                || (floats.TryGetValue("_AlphaClipping", out var acp) && acp < 0.5f
+                    && !(floats.TryGetValue("_AlphaClip", out var ac) && ac >= 0.5f)));
+
+        bool hasExplicitCutoutKeyword = keywords != null
+            && (keywords.Contains("_ALPHATEST_ON")
+                || keywords.Contains("_ALPHA_CLIP")
+                || keywords.Contains("_MK_ALPHA_CLIPPING")
+                || keywords.Contains("_CUTOUT_TOGGLE_ON")
+                || keywords.Contains("_IS_CLIPPING_MODE")
+                || keywords.Contains("_IS_CLIPPING_TRANSMODE")
+                || keywords.Contains("UNITY_UI_ALPHACLIP"));
+
+        bool hasExplicitCutoutFloat = floats != null
+            && ((floats.TryGetValue("_UseAlphaClip", out var useClip)
+                    ? useClip >= 0.5f
+                    : (floats.TryGetValue("_AlphaClip", out var clip) && clip >= 0.5f))
+                || (floats.TryGetValue("_AlphaClipping", out var clipping) && clipping >= 0.5f)
+                || (floats.TryGetValue("_AlphaCutoffEnable", out var cutEnable) && cutEnable >= 0.5f)
+                || (floats.TryGetValue("_AlphaTest", out var alphaTest) && alphaTest >= 0.5f)
+                || (floats.TryGetValue("_UseClip", out var useClip2) && useClip2 >= 0.5f)
+                || (floats.TryGetValue("_Cutout_toggle", out var cutoutToggle) && cutoutToggle >= 0.5f)
+                || (floats.TryGetValue("_AClip", out var aClip) && aClip >= 0.5f));
+
+        if (urpOpaqueOverridesStaleHdrpSurfaceType)
+        {
+            if (hasExplicitCutoutKeyword || hasExplicitCutoutFloat || shaderHasCutoutTag)
+            {
+                return MaterialPbrAlphaMode.Mask;
+            }
+            return MaterialPbrAlphaMode.Opaque;
+        }
+
+        if (explicitAlphaClipDisabled
+            && !hasExplicitCutoutKeyword
+            && !hasExplicitCutoutFloat
+            && !shaderHasCutoutTag
+            && !shaderHasTransparentTag
+            && !shaderForwardPassIsBlend
+            && pbr.AlphaMode != MaterialPbrAlphaMode.Blend)
+        {
+            return MaterialPbrAlphaMode.Opaque;
+        }
+
+        if (hasExplicitCutoutKeyword || hasExplicitCutoutFloat)
+        {
+            if (pbr.AlphaMode == MaterialPbrAlphaMode.Blend && !shaderHasCutoutTag)
+            {
+                return MaterialPbrAlphaMode.Blend;
+            }
+            return MaterialPbrAlphaMode.Mask;
+        }
+
+        return InferSceneAlphaMode(
+            pbr,
+            materialName,
+            shaderName,
+            shaderHasCutoutTag: shaderHasCutoutTag,
+            shaderHasTransparentTag: shaderHasTransparentTag,
+            shaderForwardPassIsBlend: shaderForwardPassIsBlend,
+            floats: floats,
+            textureSlotNames: textureSlotNames);
+    }
+
+    private static float ResolveEffectiveAlphaCutoff(float pbrCutoff, IReadOnlyDictionary<string, float>? floats)
+    {
+        float resolved = float.IsFinite(pbrCutoff) ? Math.Clamp(pbrCutoff, 0f, 1f) : 0.5f;
+        if (floats == null)
+        {
+            return resolved;
+        }
+
+        if (floats.TryGetValue("_Cutoff", out var primary) && float.IsFinite(primary))
+        {
+            return Math.Clamp(primary, 0f, 1f);
+        }
+        if (floats.TryGetValue("_AlphaCutoff", out var alphaCutoff) && float.IsFinite(alphaCutoff))
+        {
+            return Math.Clamp(alphaCutoff, 0f, 1f);
+        }
+        if (floats.TryGetValue("_Clipping_Level", out var clipLevel) && float.IsFinite(clipLevel))
+        {
+            return Math.Clamp(clipLevel, 0f, 1f);
+        }
+        if (floats.TryGetValue("_MaskClipValue", out var maskClip) && float.IsFinite(maskClip))
+        {
+            return Math.Clamp(maskClip, 0f, 1f);
+        }
+        if (floats.TryGetValue("_AlphaClipThreshold", out var alphaClipThresh) && float.IsFinite(alphaClipThresh))
+        {
+            return Math.Clamp(alphaClipThresh, 0f, 1f);
+        }
+        if (floats.TryGetValue("_ClipThreshold", out var clipThresh) && float.IsFinite(clipThresh))
+        {
+            return Math.Clamp(clipThresh, 0f, 1f);
+        }
+        if (floats.TryGetValue("_AlphaCutoffThreshold", out var alphaCutThresh) && float.IsFinite(alphaCutThresh))
+        {
+            return Math.Clamp(alphaCutThresh, 0f, 1f);
+        }
+        if (floats.TryGetValue("_UseAlphaClip", out var uac) && uac >= 0.5f
+            && floats.TryGetValue("_AlphaClip", out var ac) && float.IsFinite(ac) && ac > 0f && ac < 1f)
+        {
+            return Math.Clamp(ac, 0f, 1f);
+        }
+
+        return resolved;
+    }
+
+    private static float ResolveEffectiveNormalScale(float pbrNormalScale, IReadOnlyDictionary<string, float>? floats)
+    {
+        float resolved = float.IsFinite(pbrNormalScale) ? Math.Clamp(pbrNormalScale, 0f, 4f) : 1f;
+        if (floats == null || MathF.Abs(resolved - 1f) > 1e-4f)
+        {
+            return resolved;
+        }
+
+        foreach (var key in new[] { "_NormalStrength", "_NormalIntensity", "_NormalMapIntensity", "_NormalMapScale", "_Normal_Power", "_Base_NormalStrength" })
+        {
+            if (floats.TryGetValue(key, out var val) && float.IsFinite(val))
+            {
+                return Math.Clamp(val, 0f, 4f);
+            }
+        }
+
+        return resolved;
+    }
+
+    private static System.Numerics.Vector3 ResolveEffectiveEmissionColor(
+        System.Numerics.Vector3 pbrEmission,
+        string? shaderName,
+        IReadOnlyDictionary<string, Color>? colors,
+        IReadOnlyDictionary<string, float>? floats,
+        IReadOnlySet<string>? keywords,
+        bool hasEmissionTexture)
+    {
+        bool isTmpShader = !string.IsNullOrWhiteSpace(shaderName)
+            && shaderName.StartsWith("TextMeshPro/", StringComparison.OrdinalIgnoreCase);
+
+        bool hasEmissionKeyword = keywords != null
+            && (keywords.Contains("_EMISSION")
+                || keywords.Contains("EMISSION")
+                || keywords.Contains("_EMISSION_ON")
+                || keywords.Contains("EMISSION_ON")
+                || keywords.Contains("_EMISSION_TOGGLE_ON")
+                || keywords.Contains("_EMISSIVE_ON")
+                || keywords.Contains("_USE_EMISSION")
+                || keywords.Contains("_MK_EMISSION")
+                || keywords.Contains("_MK_EMISSION_MAP")
+                || keywords.Contains("GLOW_ON")
+                || keywords.Contains("GLOW11_GLOW_GLOWTEX")
+                || keywords.Contains("_EMISSIVE_COLOR_MAP"));
+
+        float? explicitToggle = null;
+        if (floats != null)
+        {
+            if (floats.TryGetValue("_UseEmission", out var t0)) explicitToggle = t0;
+            else if (floats.TryGetValue("_EnableEmission", out var t1)) explicitToggle = t1;
+            else if (floats.TryGetValue("_EmissionEnabled", out var t2)) explicitToggle = t2;
+            else if (floats.TryGetValue("_Emission_toggle", out var t3)) explicitToggle = t3;
+        }
+
+        if (explicitToggle.HasValue && explicitToggle.Value < 0.5f && !hasEmissionTexture && !hasEmissionKeyword)
+        {
+            return System.Numerics.Vector3.Zero;
+        }
+
+        // Prevent TextMeshPro _GlowColor from lighting up glyphs when GLOW_ON keyword is absent.
+        if (isTmpShader && !hasEmissionTexture && (keywords == null || !keywords.Contains("GLOW_ON")))
+        {
+            bool hasExplicitStdEmission = colors != null && (colors.ContainsKey("_EmissionColor") || colors.ContainsKey("_EmissiveColor"));
+            if (!hasExplicitStdEmission)
+            {
+                return System.Numerics.Vector3.Zero;
+            }
+        }
+
+        var emission = pbrEmission;
+        if (emission.LengthSquared() <= 1e-6f && colors != null)
+        {
+            Color? customCol = null;
+            if (colors.TryGetValue("_EmissionCol", out var c1)) customCol = c1;
+            else if (colors.TryGetValue("_EmisColor", out var c2)) customCol = c2;
+            else if (colors.TryGetValue("_EmmisiveColor", out var c3)) customCol = c3;
+            else if (colors.TryGetValue("_EmissiveColorLDR", out var c4)) customCol = c4;
+            else if ((!isTmpShader || (keywords != null && keywords.Contains("GLOW_ON"))) && colors.TryGetValue("_GlowColor", out var c5)) customCol = c5;
+
+            if (customCol.HasValue && (hasEmissionTexture || hasEmissionKeyword || (explicitToggle ?? 1f) >= 0.5f))
+            {
+                emission = new System.Numerics.Vector3(
+                    MathF.Max(0f, customCol.Value.R),
+                    MathF.Max(0f, customCol.Value.G),
+                    MathF.Max(0f, customCol.Value.B));
+            }
+        }
+
+        if (emission.LengthSquared() > 1e-6f && floats != null)
+        {
+            float intensity = 1f;
+            if (floats.TryGetValue("_EmissionIntensity", out var i0) && float.IsFinite(i0) && i0 > 0f) intensity = i0;
+            else if (floats.TryGetValue("_EmissionStrength", out var i1) && float.IsFinite(i1) && i1 > 0f) intensity = i1;
+            else if (floats.TryGetValue("_EmisIntensity", out var i2) && float.IsFinite(i2) && i2 > 0f) intensity = i2;
+            else if (floats.TryGetValue("_EmissionPower", out var i3) && float.IsFinite(i3) && i3 > 0f) intensity = i3;
+            if (MathF.Abs(intensity - 1f) > 1e-4f && pbrEmission.LengthSquared() <= 1e-6f)
+            {
+                emission *= Math.Clamp(intensity, 0f, 10f);
+            }
+        }
+
+        if (hasEmissionTexture && emission.LengthSquared() <= 1e-6f)
+        {
+            emission = System.Numerics.Vector3.One;
+        }
+
+        return emission;
     }
 
     public static int MapMaskPackingKind(MaskMapPackingKind packing, string? slotName = null)
@@ -4202,6 +4925,8 @@ public static class Scene3DSceneBuilder
         {
             if (floats.TryGetValue("_Cull", out var cull) && cull < 0.5f) return true;
             if (floats.TryGetValue("_CullMode", out var cullMode) && cullMode < 0.5f) return true;
+            if (floats.TryGetValue("_CULL_MODE", out var cullModeUs) && cullModeUs < 0.5f) return true;
+            if (floats.TryGetValue("_CULLINGMODE", out var cullingMode) && cullingMode < 0.5f) return true;
             if (floats.TryGetValue("_CullModeForward", out var cullFwd) && cullFwd < 0.5f) return true;
             if (floats.TryGetValue("_DoubleSidedEnable", out var dsEnable) && dsEnable >= 0.5f) return true;
             if (floats.TryGetValue("_RenderFace", out var renderFace) && renderFace < 0.5f) return true;
@@ -4428,15 +5153,25 @@ public static class Scene3DSceneBuilder
 
         if (floats != null)
         {
-            if ((floats.TryGetValue("_AlphaClip", out var alphaClip) && alphaClip >= 0.5f)
+            bool useAlphaClipPresent = floats.TryGetValue("_UseAlphaClip", out var useAlphaClipVal);
+            bool alphaClipActive = useAlphaClipPresent
+                ? useAlphaClipVal >= 0.5f
+                : (floats.TryGetValue("_AlphaClip", out var alphaClip) && alphaClip >= 0.5f);
+            if (alphaClipActive
+                || (floats.TryGetValue("_AlphaClipping", out var alphaClipping) && alphaClipping >= 0.5f)
                 || (floats.TryGetValue("_AlphaCutoffEnable", out var alphaCutoffEnable) && alphaCutoffEnable >= 0.5f)
-                || (floats.TryGetValue("_AlphaTest", out var alphaTest) && alphaTest >= 0.5f))
+                || (floats.TryGetValue("_AlphaTest", out var alphaTest) && alphaTest >= 0.5f)
+                || (floats.TryGetValue("_UseClip", out var useClip) && useClip >= 0.5f)
+                || (floats.TryGetValue("_Cutout_toggle", out var cutoutToggle) && cutoutToggle >= 0.5f)
+                || (floats.TryGetValue("_AClip", out var aClip) && aClip >= 0.5f))
             {
                 return MaterialPbrAlphaMode.Mask;
             }
 
             if ((floats.TryGetValue("_ClipThreshold", out var clipThresh) && float.IsFinite(clipThresh) && clipThresh > 0.001f && clipThresh < 0.999f)
-                || (floats.TryGetValue("_AlphaClipThreshold", out var alphaClipThresh) && float.IsFinite(alphaClipThresh) && alphaClipThresh > 0.001f && alphaClipThresh < 0.999f))
+                || (floats.TryGetValue("_AlphaClipThreshold", out var alphaClipThresh) && float.IsFinite(alphaClipThresh) && alphaClipThresh > 0.001f && alphaClipThresh < 0.999f)
+                || (floats.TryGetValue("_Clipping_Level", out var clipLevel) && float.IsFinite(clipLevel) && clipLevel > 0.001f && clipLevel < 0.999f)
+                || (floats.TryGetValue("_MaskClipValue", out var maskClipVal) && float.IsFinite(maskClipVal) && maskClipVal > 0.001f && maskClipVal < 0.999f))
             {
                 return MaterialPbrAlphaMode.Mask;
             }

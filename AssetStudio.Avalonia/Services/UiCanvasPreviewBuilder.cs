@@ -29,8 +29,8 @@ public sealed record UiAssetResolver(
 public static class UiCanvasPreviewBuilder
 {
     private const float RadToDeg = 180f / MathF.PI;
-    private const int MaxHierarchyDepth = 128;
     private const int MaxCanPreviewScanNodes = 256;
+    private const int ChildReadBatchSize = 256;
 
     private static readonly HashSet<string> KnownUiMonoScriptNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -71,9 +71,10 @@ public static class UiCanvasPreviewBuilder
             return false;
         }
 
+        using var ctx = new BuildContext(UiAssetResolver.Default, CancellationToken.None);
         if (obj is GameObject go)
         {
-            return CanPreviewAsUi(go);
+            return CanPreviewAsUiCore(go, searchSubtree: true, searchAncestors: true, ctx);
         }
 
         if (obj is RectTransform)
@@ -88,21 +89,26 @@ public static class UiCanvasPreviewBuilder
 
         if (obj is MonoBehaviour mb)
         {
-            var scriptName = TryGetMonoScriptClassNameFast(mb, UiAssetResolver.Default);
+            var scriptName = TryGetMonoScriptClassNameFast(mb, ctx);
             if (!string.IsNullOrEmpty(scriptName) && IsKnownUiScriptName(scriptName))
             {
                 return true;
             }
 
-            if (mb.m_GameObject != null && !mb.m_GameObject.IsNull && mb.m_GameObject.TryGet(out var ownerGo) && ownerGo != null)
+            var ownerGo = ResolveGameObjectPPtr(mb.assetsFile, mb.m_GameObject, ctx);
+            if (ownerGo != null)
             {
-                return CanPreviewAsUi(ownerGo, searchSubtree: false, searchAncestors: true);
+                return CanPreviewAsUiCore(ownerGo, searchSubtree: false, searchAncestors: true, ctx);
             }
         }
 
-        if (obj is Transform transform && transform.m_GameObject != null && transform.m_GameObject.TryGet(out var tGo) && tGo != null)
+        if (obj is Transform transform)
         {
-            return CanPreviewAsUi(tGo);
+            var tGo = ResolveGameObjectPPtr(transform.assetsFile, transform.m_GameObject, ctx);
+            if (tGo != null)
+            {
+                return CanPreviewAsUiCore(tGo, searchSubtree: true, searchAncestors: true, ctx);
+            }
         }
 
         return false;
@@ -115,23 +121,35 @@ public static class UiCanvasPreviewBuilder
             return false;
         }
 
-        if (HasUiMarkerOnGameObject(go))
+        using var ctx = new BuildContext(UiAssetResolver.Default, CancellationToken.None);
+        return CanPreviewAsUiCore(go, searchSubtree, searchAncestors, ctx);
+    }
+
+    private static bool CanPreviewAsUiCore(GameObject go, bool searchSubtree, bool searchAncestors, BuildContext ctx)
+    {
+        if (HasUiMarkerOnGameObject(go, ctx))
         {
             return true;
         }
 
         if (searchAncestors)
         {
-            var current = GetTransformFast(go);
-            int guard = 0;
-            while (current != null && guard++ < 64)
+            var current = GetTransform(go, ctx);
+            var visitedAncestors = new HashSet<(SerializedFile?, long)>();
+            if (current != null)
+            {
+                visitedAncestors.Add((current.assetsFile, current.m_PathID));
+            }
+
+            while (current != null)
             {
                 if (current is RectTransform)
                 {
                     return true;
                 }
 
-                if (current.m_Father == null || current.m_Father.IsNull || !current.m_Father.TryGet(out var parent) || parent == null)
+                var parent = ResolveTransformPPtr(current.assetsFile, current.m_Father, ctx);
+                if (parent == null || !visitedAncestors.Add((parent.assetsFile, parent.m_PathID)))
                 {
                     break;
                 }
@@ -141,8 +159,8 @@ public static class UiCanvasPreviewBuilder
                     return true;
                 }
 
-                if (parent.m_GameObject != null && parent.m_GameObject.TryGet(out var parentGo) && parentGo != null &&
-                    HasUiMarkerOnGameObject(parentGo))
+                var parentGo = ResolveGameObjectPPtr(parent.assetsFile, parent.m_GameObject, ctx);
+                if (parentGo != null && HasUiMarkerOnGameObject(parentGo, ctx))
                 {
                     return true;
                 }
@@ -153,7 +171,7 @@ public static class UiCanvasPreviewBuilder
 
         if (searchSubtree)
         {
-            var rootTransform = GetTransformFast(go);
+            var rootTransform = GetTransform(go, ctx);
             if (rootTransform != null)
             {
                 var queue = new Queue<Transform>();
@@ -172,8 +190,8 @@ public static class UiCanvasPreviewBuilder
                         return true;
                     }
 
-                    if (cur.m_GameObject != null && cur.m_GameObject.TryGet(out var childGo) && childGo != null &&
-                        !ReferenceEquals(childGo, go) && HasUiMarkerOnGameObject(childGo))
+                    var childGo = ResolveGameObjectPPtr(cur.assetsFile, cur.m_GameObject, ctx);
+                    if (childGo != null && !ReferenceEquals(childGo, go) && HasUiMarkerOnGameObject(childGo, ctx))
                     {
                         return true;
                     }
@@ -182,9 +200,8 @@ public static class UiCanvasPreviewBuilder
                     {
                         for (int i = 0; i < cur.m_Children.Length; i++)
                         {
-                            var childPtr = cur.m_Children[i];
-                            if (childPtr != null && !childPtr.IsNull && childPtr.TryGet(out var child) && child != null &&
-                                visited.Add((child.assetsFile, child.m_PathID)))
+                            var child = ResolveTransformPPtr(cur.assetsFile, cur.m_Children[i], ctx);
+                            if (child != null && visited.Add((child.assetsFile, child.m_PathID)))
                             {
                                 queue.Enqueue(child);
                             }
@@ -209,40 +226,46 @@ public static class UiCanvasPreviewBuilder
             return null;
         }
 
-        var activeResolver = resolver ?? UiAssetResolver.Default;
+        using var ctx = new BuildContext(resolver ?? UiAssetResolver.Default, CancellationToken.None);
+        return FindUiRootGameObjectCore(targetGo, ctx);
+    }
 
+    private static GameObject FindUiRootGameObjectCore(GameObject targetGo, BuildContext ctx)
+    {
         // Walk upward from targetGo to find the nearest enclosing Canvas,
         // while tracking the highest RectTransform ancestor for canvas-less UI prefabs.
-        GameObject? topRectTransformGo = HasRectTransform(targetGo, activeResolver) ? targetGo : null;
-        if (HasComponentOfType(targetGo, ClassIDType.Canvas, activeResolver))
+        GameObject? topRectTransformGo = HasRectTransform(targetGo, ctx) ? targetGo : null;
+        if (HasComponentOfType(targetGo, ClassIDType.Canvas, ctx))
         {
             return targetGo;
         }
 
-        var currentTransform = GetTransform(targetGo, activeResolver);
+        var currentTransform = GetTransform(targetGo, ctx);
         var visited = new HashSet<(SerializedFile?, long)> { (targetGo.assetsFile, targetGo.m_PathID) };
-        int guard = 0;
 
-        while (currentTransform != null && guard++ < MaxHierarchyDepth)
+        while (currentTransform != null)
         {
-            var father = ResolveTransformPPtr(currentTransform.assetsFile, currentTransform.m_Father, activeResolver);
+            ctx.CancellationToken.ThrowIfCancellationRequested();
+            var father = ResolveTransformPPtr(currentTransform.assetsFile, currentTransform.m_Father, ctx);
             if (father == null)
             {
                 break;
             }
 
-            var parentGo = ResolveGameObjectPPtr(father.assetsFile, father.m_GameObject, activeResolver);
+            var parentGo = ResolveGameObjectPPtr(father.assetsFile, father.m_GameObject, ctx);
             if (parentGo == null || !visited.Add((parentGo.assetsFile, parentGo.m_PathID)))
             {
                 break;
             }
 
-            if (HasComponentOfType(parentGo, ClassIDType.Canvas, activeResolver))
+            parentGo.m_Transform ??= father;
+
+            if (HasComponentOfType(parentGo, ClassIDType.Canvas, ctx))
             {
                 return parentGo;
             }
 
-            if (father is RectTransform || HasRectTransform(parentGo, activeResolver))
+            if (father is RectTransform || HasRectTransform(parentGo, ctx))
             {
                 topRectTransformGo = parentGo;
             }
@@ -256,7 +279,7 @@ public static class UiCanvasPreviewBuilder
         }
 
         // If targetGo is a prefab wrapper above a Canvas, locate the first descendant Canvas via BFS.
-        var rootTransform = GetTransform(targetGo, activeResolver);
+        var rootTransform = GetTransform(targetGo, ctx);
         if (rootTransform != null)
         {
             var queue = new Queue<Transform>();
@@ -266,18 +289,23 @@ public static class UiCanvasPreviewBuilder
 
             while (queue.Count > 0 && scanned++ < MaxCanPreviewScanNodes)
             {
+                ctx.CancellationToken.ThrowIfCancellationRequested();
                 var cur = queue.Dequeue();
-                var curGo = ResolveGameObjectPPtr(cur.assetsFile, cur.m_GameObject, activeResolver);
-                if (curGo != null && HasComponentOfType(curGo, ClassIDType.Canvas, activeResolver))
+                var curGo = ResolveGameObjectPPtr(cur.assetsFile, cur.m_GameObject, ctx);
+                if (curGo != null)
                 {
-                    return curGo;
+                    curGo.m_Transform ??= cur;
+                    if (HasComponentOfType(curGo, ClassIDType.Canvas, ctx))
+                    {
+                        return curGo;
+                    }
                 }
 
                 if (cur.m_Children != null)
                 {
                     for (int i = 0; i < cur.m_Children.Length; i++)
                     {
-                        var child = ResolveTransformPPtr(cur.assetsFile, cur.m_Children[i], activeResolver);
+                        var child = ResolveTransformPPtr(cur.assetsFile, cur.m_Children[i], ctx);
                         if (child != null && bfsVisited.Add((child.assetsFile, child.m_PathID)))
                         {
                             queue.Enqueue(child);
@@ -305,19 +333,20 @@ public static class UiCanvasPreviewBuilder
             return BuildFromGameObject(go, activeResolver, cancellationToken);
         }
 
+        using var ctx = new BuildContext(activeResolver, cancellationToken);
         GameObject? ownerGo = null;
         if (obj is Component comp)
         {
-            ownerGo = ResolveGameObjectPPtr(comp.assetsFile, comp.m_GameObject, activeResolver);
+            ownerGo = ResolveGameObjectPPtr(comp.assetsFile, comp.m_GameObject, ctx);
         }
         else if (obj.type is ClassIDType.Canvas or ClassIDType.CanvasGroup or ClassIDType.CanvasRenderer)
         {
-            ownerGo = TryResolveComponentOwnerGameObject(obj, activeResolver);
+            ownerGo = TryResolveComponentOwnerGameObject(obj, ctx);
         }
 
         if (ownerGo != null)
         {
-            return BuildFromGameObject(ownerGo, activeResolver, cancellationToken);
+            return BuildFromGameObjectCore(ownerGo, ctx);
         }
 
         return new UiPreviewDocument
@@ -337,16 +366,14 @@ public static class UiCanvasPreviewBuilder
         cancellationToken.ThrowIfCancellationRequested();
 
         var activeResolver = resolver ?? UiAssetResolver.Default;
-        var rootGo = FindUiRootGameObject(targetGo, activeResolver) ?? targetGo;
+        using var ctx = new BuildContext(activeResolver, cancellationToken);
+        return BuildFromGameObjectCore(targetGo, ctx);
+    }
 
-        var ctx = new BuildContext(activeResolver, cancellationToken);
-        var rootNode = BuildNodeRecursive(
-            rootGo,
-            parentPath: string.Empty,
-            parentActiveInHierarchy: true,
-            depth: 0,
-            isRoot: true,
-            ctx);
+    private static UiPreviewDocument BuildFromGameObjectCore(GameObject targetGo, BuildContext ctx)
+    {
+        var rootGo = FindUiRootGameObjectCore(targetGo, ctx);
+        var rootNode = BuildTreeIterative(rootGo, ctx);
 
         var title = !string.IsNullOrWhiteSpace(rootGo.m_Name)
             ? rootGo.m_Name
@@ -485,8 +512,14 @@ public static class UiCanvasPreviewBuilder
         }
     }
 
-    private sealed class BuildContext
+    private sealed class BuildContext : IDisposable
     {
+        private readonly Dictionary<SerializedFile, FileReader> _sharedReaders = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<(SerializedFile Source, int FileId), SerializedFile> _externalFileCache = new();
+        private readonly Dictionary<(SerializedFile File, long PathId), AssetStudio.Object> _sharedAssetCache = new();
+        private readonly Dictionary<(SerializedFile Source, int FileId, long PathId), AssetStudio.Object?> _fallbackPPtrCache = new();
+        private readonly Dictionary<(SerializedFile? Source, int FileId, long PathId), string> _monoScriptClassNameCache = new();
+
         public BuildContext(UiAssetResolver resolver, CancellationToken cancellationToken)
         {
             Resolver = resolver;
@@ -510,6 +543,62 @@ public static class UiCanvasPreviewBuilder
         public int UnresolvedSpriteCount { get; set; }
         public int UnresolvedFontCount { get; set; }
 
+        public Dictionary<(SerializedFile File, long PathId), AssetStudio.Object> SharedAssetCache => _sharedAssetCache;
+        public Dictionary<(SerializedFile Source, int FileId, long PathId), AssetStudio.Object?> FallbackPPtrCache => _fallbackPPtrCache;
+        public Dictionary<(SerializedFile? Source, int FileId, long PathId), string> MonoScriptClassNameCache => _monoScriptClassNameCache;
+
+        public FileReader? GetSharedReader(SerializedFile? sf)
+        {
+            if (sf?.reader == null)
+            {
+                return null;
+            }
+
+            if (_sharedReaders.TryGetValue(sf, out var existing))
+            {
+                return existing;
+            }
+
+            var cloned = sf.reader.Clone();
+            _sharedReaders[sf] = cloned;
+            return cloned;
+        }
+
+        public SerializedFile? ResolveTargetSerializedFile(SerializedFile? sourceFile, int fileId)
+        {
+            if (sourceFile == null || fileId < 0)
+            {
+                return null;
+            }
+
+            if (fileId == 0)
+            {
+                return sourceFile;
+            }
+
+            if (_externalFileCache.TryGetValue((sourceFile, fileId), out var cached))
+            {
+                return cached;
+            }
+
+            var probe = new PPtr<AssetStudio.Object>(fileId, 1, sourceFile);
+            if (probe.TryGetAssetsFile(out var resolved) && resolved != null)
+            {
+                _externalFileCache[(sourceFile, fileId)] = resolved;
+                return resolved;
+            }
+
+            return null;
+        }
+
+        public void CacheExternalFile(SerializedFile sourceFile, int fileId, SerializedFile resolvedFile)
+        {
+            if (fileId > 0)
+            {
+                _externalFileCache[(sourceFile, fileId)] = resolvedFile;
+            }
+        }
+
         public string BuildDiagnosticNotice()
         {
             var parts = new List<string>();
@@ -527,15 +616,291 @@ public static class UiCanvasPreviewBuilder
             }
             return parts.Count > 0 ? string.Join(" ", parts) : string.Empty;
         }
+
+        public void Dispose()
+        {
+            foreach (var reader in _sharedReaders.Values)
+            {
+                try
+                {
+                    reader.Dispose();
+                }
+                catch
+                {
+                }
+            }
+            _sharedReaders.Clear();
+            _externalFileCache.Clear();
+            _sharedAssetCache.Clear();
+            _fallbackPPtrCache.Clear();
+            _monoScriptClassNameCache.Clear();
+        }
     }
 
-    private static UiPreviewNode BuildNodeRecursive(
+    private sealed class TraversalFrame
+    {
+        public readonly UiPreviewNode Node;
+        public readonly SerializedFile? ChildrenFile;
+        public readonly PPtr<Transform>[] Children;
+        public readonly string HierarchyPath;
+        public readonly bool IsActiveInHierarchy;
+        public readonly int ChildDepth;
+        public int NextChildIndex;
+        public Transform?[]? BatchTransforms;
+        public GameObject?[]? BatchGos;
+        public int BatchStartIndex;
+        public int BatchCount;
+
+        public TraversalFrame(
+            UiPreviewNode node,
+            SerializedFile? childrenFile,
+            PPtr<Transform>[] children,
+            string hierarchyPath,
+            bool isActiveInHierarchy,
+            int childDepth)
+        {
+            Node = node;
+            ChildrenFile = childrenFile;
+            Children = children;
+            HierarchyPath = hierarchyPath;
+            IsActiveInHierarchy = isActiveInHierarchy;
+            ChildDepth = childDepth;
+        }
+    }
+
+    private readonly struct OffsetReadItem : IComparable<OffsetReadItem>
+    {
+        public readonly int OriginalIndex;
+        public readonly long ByteStart;
+        public readonly long PathId;
+
+        public OffsetReadItem(int originalIndex, long byteStart, long pathId)
+        {
+            OriginalIndex = originalIndex;
+            ByteStart = byteStart;
+            PathId = pathId;
+        }
+
+        public int CompareTo(OffsetReadItem other) => ByteStart.CompareTo(other.ByteStart);
+    }
+
+    private static UiPreviewNode BuildTreeIterative(GameObject rootGo, BuildContext ctx)
+    {
+        var rootNode = BuildSingleNode(
+            rootGo,
+            knownTransform: rootGo.m_Transform,
+            parentPath: string.Empty,
+            parentActiveInHierarchy: true,
+            depth: 0,
+            isRoot: true,
+            ctx,
+            out var rootTransform);
+
+        if (rootTransform?.m_Children == null || rootTransform.m_Children.Length == 0)
+        {
+            return rootNode;
+        }
+
+        var stack = new Stack<TraversalFrame>();
+        stack.Push(new TraversalFrame(
+            rootNode,
+            rootTransform.assetsFile,
+            rootTransform.m_Children,
+            rootNode.HierarchyPath,
+            rootNode.IsActiveInHierarchy,
+            childDepth: 1));
+
+        while (stack.Count > 0)
+        {
+            ctx.CancellationToken.ThrowIfCancellationRequested();
+            var frame = stack.Peek();
+            if (frame.NextChildIndex >= frame.Children.Length)
+            {
+                frame.BatchTransforms = null;
+                frame.BatchGos = null;
+                stack.Pop();
+                continue;
+            }
+
+            if (frame.BatchGos == null || frame.NextChildIndex >= frame.BatchStartIndex + frame.BatchCount)
+            {
+                LoadChildBatch(frame, ctx);
+            }
+
+            int localIdx = frame.NextChildIndex - frame.BatchStartIndex;
+            var childTransform = frame.BatchTransforms![localIdx];
+            var childGo = frame.BatchGos![localIdx];
+            frame.BatchTransforms[localIdx] = null;
+            frame.BatchGos[localIdx] = null;
+            frame.NextChildIndex++;
+
+            if (childGo == null)
+            {
+                continue;
+            }
+
+            if (ctx.VisitedGameObjects.Contains((childGo.assetsFile, childGo.m_PathID)))
+            {
+                continue;
+            }
+
+            var childNode = BuildSingleNode(
+                childGo,
+                knownTransform: childTransform,
+                parentPath: frame.HierarchyPath,
+                parentActiveInHierarchy: frame.IsActiveInHierarchy,
+                depth: frame.ChildDepth,
+                isRoot: false,
+                ctx,
+                out var resolvedChildTransform);
+
+            frame.Node.Children.Add(childNode);
+
+            if (resolvedChildTransform?.m_Children is { Length: > 0 } grandChildren)
+            {
+                stack.Push(new TraversalFrame(
+                    childNode,
+                    resolvedChildTransform.assetsFile,
+                    grandChildren,
+                    childNode.HierarchyPath,
+                    childNode.IsActiveInHierarchy,
+                    childDepth: frame.ChildDepth + 1));
+            }
+        }
+
+        return rootNode;
+    }
+
+    private static void LoadChildBatch(TraversalFrame frame, BuildContext ctx)
+    {
+        int start = frame.NextChildIndex;
+        int count = Math.Min(ChildReadBatchSize, frame.Children.Length - start);
+        var transforms = frame.BatchTransforms != null && frame.BatchTransforms.Length >= count
+            ? frame.BatchTransforms
+            : new Transform?[count];
+        var gos = frame.BatchGos != null && frame.BatchGos.Length >= count
+            ? frame.BatchGos
+            : new GameObject?[count];
+
+        Array.Clear(transforms, 0, count);
+        Array.Clear(gos, 0, count);
+
+        var sourceFile = frame.ChildrenFile;
+        bool canBatchLocal = count >= 2 && sourceFile?.ObjectInfoDic != null && sourceFile.reader != null;
+
+        if (canBatchLocal)
+        {
+            var localTransformReads = new List<OffsetReadItem>(count);
+            bool transformNeedsSort = false;
+            long prevOffset = -1;
+
+            for (int i = 0; i < count; i++)
+            {
+                var ptr = frame.Children[start + i];
+                if (ptr == null || ptr.IsNull)
+                {
+                    continue;
+                }
+
+                if (ptr.m_FileID == 0
+                    && sourceFile!.TryGetObjectMetadata(ptr.m_PathID, out long byteStart, out _, out _, out _))
+                {
+                    if (byteStart < prevOffset)
+                    {
+                        transformNeedsSort = true;
+                    }
+                    prevOffset = byteStart;
+                    localTransformReads.Add(new OffsetReadItem(i, byteStart, ptr.m_PathID));
+                }
+                else
+                {
+                    transforms[i] = ResolveTransformPPtr(sourceFile, ptr, ctx);
+                }
+            }
+
+            if (transformNeedsSort && localTransformReads.Count > 1)
+            {
+                localTransformReads.Sort();
+            }
+
+            for (int k = 0; k < localTransformReads.Count; k++)
+            {
+                ctx.CancellationToken.ThrowIfCancellationRequested();
+                var item = localTransformReads[k];
+                transforms[item.OriginalIndex] = ResolveObjectByPPtr(sourceFile, 0, item.PathId, ctx) as Transform;
+            }
+
+            var localGoReads = new List<OffsetReadItem>(count);
+            bool goNeedsSort = false;
+            prevOffset = -1;
+
+            for (int i = 0; i < count; i++)
+            {
+                var childTr = transforms[i];
+                if (childTr?.m_GameObject == null || childTr.m_GameObject.IsNull)
+                {
+                    continue;
+                }
+
+                var goPtr = childTr.m_GameObject;
+                if (goPtr.m_FileID == 0
+                    && ReferenceEquals(childTr.assetsFile, sourceFile)
+                    && sourceFile!.TryGetObjectMetadata(goPtr.m_PathID, out long byteStart, out _, out _, out _))
+                {
+                    if (byteStart < prevOffset)
+                    {
+                        goNeedsSort = true;
+                    }
+                    prevOffset = byteStart;
+                    localGoReads.Add(new OffsetReadItem(i, byteStart, goPtr.m_PathID));
+                }
+                else
+                {
+                    gos[i] = ResolveGameObjectPPtr(childTr.assetsFile, goPtr, ctx);
+                }
+            }
+
+            if (goNeedsSort && localGoReads.Count > 1)
+            {
+                localGoReads.Sort();
+            }
+
+            for (int k = 0; k < localGoReads.Count; k++)
+            {
+                ctx.CancellationToken.ThrowIfCancellationRequested();
+                var item = localGoReads[k];
+                gos[item.OriginalIndex] = ResolveObjectByPPtr(sourceFile, 0, item.PathId, ctx) as GameObject;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; i++)
+            {
+                ctx.CancellationToken.ThrowIfCancellationRequested();
+                var childTr = ResolveTransformPPtr(sourceFile, frame.Children[start + i], ctx);
+                transforms[i] = childTr;
+                if (childTr != null)
+                {
+                    gos[i] = ResolveGameObjectPPtr(childTr.assetsFile, childTr.m_GameObject, ctx);
+                }
+            }
+        }
+
+        frame.BatchTransforms = transforms;
+        frame.BatchGos = gos;
+        frame.BatchStartIndex = start;
+        frame.BatchCount = count;
+    }
+
+    private static UiPreviewNode BuildSingleNode(
         GameObject go,
+        Transform? knownTransform,
         string parentPath,
         bool parentActiveInHierarchy,
         int depth,
         bool isRoot,
-        BuildContext ctx)
+        BuildContext ctx,
+        out Transform? resolvedTransform)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         ctx.VisitedGameObjects.Add((go.assetsFile, go.m_PathID));
@@ -545,9 +910,19 @@ public static class UiCanvasPreviewBuilder
         bool isActiveSelf = go.m_IsActive;
         bool isActiveInHierarchy = parentActiveInHierarchy && isActiveSelf;
 
-        Transform? transform = go.m_Transform;
+        Transform? transform = knownTransform ?? go.m_Transform;
         UiPreviewRectData? rectData = null;
         long rectTransformPathId = 0;
+
+        if (transform is RectTransform knownRt)
+        {
+            rectTransformPathId = knownRt.m_PathID;
+            rectData = ExtractRectTransformData(knownRt);
+        }
+        else if (transform != null)
+        {
+            rectTransformPathId = transform.m_PathID;
+        }
 
         UiPreviewCanvasSettings? nodeCanvasSettings = null;
         UiPreviewCanvasOverrideData? nestedCanvasOverride = null;
@@ -565,6 +940,7 @@ public static class UiCanvasPreviewBuilder
 
         if (go.m_Components != null)
         {
+            var goFile = go.assetsFile;
             for (int i = 0; i < go.m_Components.Length; i++)
             {
                 ctx.CancellationToken.ThrowIfCancellationRequested();
@@ -574,7 +950,28 @@ public static class UiCanvasPreviewBuilder
                     continue;
                 }
 
-                var comp = ResolveObjectByPPtr(go.assetsFile, compPtr.m_FileID, compPtr.m_PathID, ctx.Resolver);
+                // Skip re-reading the Transform/RectTransform already provided by parent traversal.
+                if (transform != null
+                    && compPtr.m_FileID == 0
+                    && ReferenceEquals(goFile, transform.assetsFile)
+                    && compPtr.m_PathID == transform.m_PathID)
+                {
+                    continue;
+                }
+
+                // Zero-allocation ClassID pre-filter: skip CanvasRenderer and other non-UI components
+                // before reading a single byte from disk.
+                var compTargetFile = ctx.ResolveTargetSerializedFile(goFile, compPtr.m_FileID);
+                if (compTargetFile != null && compTargetFile.TryGetObjectClassId(compPtr.m_PathID, out int rawClassId))
+                {
+                    var cid = ClassIDTypeHelper.FromClassId(rawClassId);
+                    if (cid is not (ClassIDType.RectTransform or ClassIDType.Transform or ClassIDType.Canvas or ClassIDType.CanvasGroup or ClassIDType.MonoBehaviour))
+                    {
+                        continue;
+                    }
+                }
+
+                var comp = ResolveObjectByPPtr(goFile, compPtr.m_FileID, compPtr.m_PathID, ctx);
                 if (comp == null)
                 {
                     continue;
@@ -593,7 +990,7 @@ public static class UiCanvasPreviewBuilder
                 }
                 else if (comp.type == ClassIDType.Canvas)
                 {
-                    var fields = ReadCanvasOrGroupFields(comp, isCanvas: true, ctx.Resolver);
+                    var fields = ReadCanvasOrGroupFields(comp, isCanvas: true, ctx);
                     bool enabled = ReadBool(fields, "m_Enabled", true);
                     if (enabled)
                     {
@@ -607,7 +1004,7 @@ public static class UiCanvasPreviewBuilder
                 }
                 else if (comp.type == ClassIDType.CanvasGroup)
                 {
-                    var fields = ReadCanvasOrGroupFields(comp, isCanvas: false, ctx.Resolver);
+                    var fields = ReadCanvasOrGroupFields(comp, isCanvas: false, ctx);
                     if (ReadBool(fields, "m_Enabled", true))
                     {
                         canvasGroup = ExtractCanvasGroupData(fields);
@@ -711,39 +1108,7 @@ public static class UiCanvasPreviewBuilder
             ctx.NodesByPathId[go.m_PathID] = node;
         }
 
-        if (transform?.m_Children != null && depth < MaxHierarchyDepth)
-        {
-            for (int i = 0; i < transform.m_Children.Length; i++)
-            {
-                ctx.CancellationToken.ThrowIfCancellationRequested();
-                var childTransform = ResolveTransformPPtr(transform.assetsFile, transform.m_Children[i], ctx.Resolver);
-                if (childTransform == null)
-                {
-                    continue;
-                }
-
-                var childGo = ResolveGameObjectPPtr(childTransform.assetsFile, childTransform.m_GameObject, ctx.Resolver);
-                if (childGo == null)
-                {
-                    continue;
-                }
-
-                if (ctx.VisitedGameObjects.Contains((childGo.assetsFile, childGo.m_PathID)))
-                {
-                    continue;
-                }
-
-                var childNode = BuildNodeRecursive(
-                    childGo,
-                    hierarchyPath,
-                    isActiveInHierarchy,
-                    depth + 1,
-                    isRoot: false,
-                    ctx);
-                node.Children.Add(childNode);
-            }
-        }
-
+        resolvedTransform = transform;
         return node;
     }
 
@@ -761,7 +1126,7 @@ public static class UiCanvasPreviewBuilder
         ref UiPreviewGraphicEffectData? outlineEffect,
         ref UiPreviewGraphicEffectData? shadowEffect)
     {
-        string className = TryGetMonoScriptClassNameFast(mb, ctx.Resolver);
+        string className = TryGetMonoScriptClassNameFast(mb, ctx);
 
         // Quick skip for known non-visual Unity scripts that don't affect preview rendering.
         if (IsIgnorableUiScript(className))
@@ -769,7 +1134,7 @@ public static class UiCanvasPreviewBuilder
             return;
         }
 
-        OrderedDictionary? fields = ReadMonoBehaviourFieldsSafe(mb, ctx.Resolver);
+        OrderedDictionary? fields = ReadMonoBehaviourFieldsSafe(mb, ctx);
         if (fields == null)
         {
             if (IsRenderCriticalUiScript(className))
@@ -1043,7 +1408,7 @@ public static class UiCanvasPreviewBuilder
 
         if (TryReadPPtr(fields, "m_Sprite", out int fileId, out long pathId) && pathId != 0)
         {
-            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx.Resolver);
+            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx, cacheInBuildScope: true);
             if (resolved is Sprite sprite)
             {
                 spriteName = sprite.m_Name ?? string.Empty;
@@ -1090,7 +1455,7 @@ public static class UiCanvasPreviewBuilder
 
         if (TryReadPPtr(fields, "m_Texture", out int fileId, out long pathId) && pathId != 0)
         {
-            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx.Resolver);
+            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx, cacheInBuildScope: true);
             if (resolved is Texture2D tex)
             {
                 textureName = tex.m_Name ?? string.Empty;
@@ -1133,7 +1498,7 @@ public static class UiCanvasPreviewBuilder
 
         if (TryReadPPtr(fontData ?? fields, "m_Font", out int fileId, out long pathId) && pathId != 0)
         {
-            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx.Resolver);
+            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx, cacheInBuildScope: true);
             if (resolved is Font unityFont)
             {
                 fontName = !string.IsNullOrWhiteSpace(unityFont.m_Name)
@@ -1231,7 +1596,7 @@ public static class UiCanvasPreviewBuilder
 
         if (TryReadPPtr(fields, "m_fontAsset", out int fileId, out long pathId) && pathId != 0)
         {
-            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx.Resolver);
+            var resolved = ResolveObjectByPPtr(mb.assetsFile, fileId, pathId, ctx, cacheInBuildScope: true);
             if (resolved is MonoBehaviour fontAssetMb)
             {
                 tmpFontKey = EnsureTmpFontAssetLoaded(fontAssetMb, ctx, out fontName);
@@ -1246,7 +1611,7 @@ public static class UiCanvasPreviewBuilder
         float outlineWidth = 0f;
         Color shadowColor = new(0f, 0f, 0f, 0f);
         Vector2 shadowOffset = Vector2.Zero;
-        ExtractTmpMaterialEffects(mb.assetsFile, fields, fontSize, ctx.Resolver, ref outlineColor, ref outlineWidth, ref shadowColor, ref shadowOffset);
+        ExtractTmpMaterialEffects(mb.assetsFile, fields, fontSize, ctx, ref outlineColor, ref outlineWidth, ref shadowColor, ref shadowOffset);
 
         return new UiPreviewTmpTextData
         {
@@ -1284,7 +1649,7 @@ public static class UiCanvasPreviewBuilder
         SerializedFile? sourceFile,
         IDictionary fields,
         float fontSize,
-        UiAssetResolver resolver,
+        BuildContext ctx,
         ref Color outlineColor,
         ref float outlineWidth,
         ref Color shadowColor,
@@ -1293,15 +1658,15 @@ public static class UiCanvasPreviewBuilder
         Material? mat = null;
         if (TryReadPPtr(fields, "m_sharedMaterial", out int f1, out long p1) && p1 != 0)
         {
-            mat = ResolveObjectByPPtr(sourceFile, f1, p1, resolver) as Material;
+            mat = ResolveObjectByPPtr(sourceFile, f1, p1, ctx, cacheInBuildScope: true) as Material;
         }
         if (mat == null && TryReadPPtr(fields, "m_Material", out int f2, out long p2) && p2 != 0)
         {
-            mat = ResolveObjectByPPtr(sourceFile, f2, p2, resolver) as Material;
+            mat = ResolveObjectByPPtr(sourceFile, f2, p2, ctx, cacheInBuildScope: true) as Material;
         }
         if (mat == null && TryReadPPtr(fields, "m_fontMaterial", out int f3, out long p3) && p3 != 0)
         {
-            mat = ResolveObjectByPPtr(sourceFile, f3, p3, resolver) as Material;
+            mat = ResolveObjectByPPtr(sourceFile, f3, p3, ctx, cacheInBuildScope: true) as Material;
         }
 
         if (mat?.m_SavedProperties == null)
@@ -1508,7 +1873,7 @@ public static class UiCanvasPreviewBuilder
             return null;
         }
 
-        OrderedDictionary? fields = ReadMonoBehaviourFieldsSafe(fontAssetMb, ctx.Resolver);
+        OrderedDictionary? fields = ReadMonoBehaviourFieldsSafe(fontAssetMb, ctx);
         if (fields == null)
         {
             ctx.FailedResourceKeys.Add(key);
@@ -1567,7 +1932,7 @@ public static class UiCanvasPreviewBuilder
 
         // Load primary atlas Texture2D (m_AtlasTextures[0], m_AtlasTexture, or legacy atlas)
         SKBitmap? alphaAtlas = null;
-        Texture2D? atlasTex = ResolvePrimaryTmpAtlasTexture(fontAssetMb.assetsFile, fields, ctx.Resolver);
+        Texture2D? atlasTex = ResolvePrimaryTmpAtlasTexture(fontAssetMb.assetsFile, fields, ctx);
         if (atlasTex != null)
         {
             try
@@ -1591,7 +1956,7 @@ public static class UiCanvasPreviewBuilder
         SKTypeface? fallbackTypeface = null;
         if (TryReadPPtr(fields, "m_SourceFontFile", out int srcFontFileId, out long srcFontPathId) && srcFontPathId != 0)
         {
-            var srcFontObj = ResolveObjectByPPtr(fontAssetMb.assetsFile, srcFontFileId, srcFontPathId, ctx.Resolver);
+            var srcFontObj = ResolveObjectByPPtr(fontAssetMb.assetsFile, srcFontFileId, srcFontPathId, ctx, cacheInBuildScope: true);
             if (srcFontObj is Font srcFont && srcFont.m_FontData is { Length: > 12 })
             {
                 try
@@ -1630,13 +1995,13 @@ public static class UiCanvasPreviewBuilder
         return key;
     }
 
-    private static Texture2D? ResolvePrimaryTmpAtlasTexture(SerializedFile? sourceFile, IDictionary fields, UiAssetResolver resolver)
+    private static Texture2D? ResolvePrimaryTmpAtlasTexture(SerializedFile? sourceFile, IDictionary fields, BuildContext ctx)
     {
         foreach (var item in EnumerateCollection(fields, "m_AtlasTextures"))
         {
             if (item is IDictionary ptrDict && TryParsePPtrDictionary(ptrDict, out int fId, out long pId) && pId != 0)
             {
-                if (ResolveObjectByPPtr(sourceFile, fId, pId, resolver) is Texture2D tex)
+                if (ResolveObjectByPPtr(sourceFile, fId, pId, ctx, cacheInBuildScope: true) is Texture2D tex)
                 {
                     return tex;
                 }
@@ -1644,13 +2009,13 @@ public static class UiCanvasPreviewBuilder
         }
 
         if (TryReadPPtr(fields, "m_AtlasTexture", out int singleF, out long singleP) && singleP != 0 &&
-            ResolveObjectByPPtr(sourceFile, singleF, singleP, resolver) is Texture2D singleTex)
+            ResolveObjectByPPtr(sourceFile, singleF, singleP, ctx, cacheInBuildScope: true) is Texture2D singleTex)
         {
             return singleTex;
         }
 
         if (TryReadPPtr(fields, "atlas", out int legF, out long legP) && legP != 0 &&
-            ResolveObjectByPPtr(sourceFile, legF, legP, resolver) is Texture2D legTex)
+            ResolveObjectByPPtr(sourceFile, legF, legP, ctx, cacheInBuildScope: true) is Texture2D legTex)
         {
             return legTex;
         }
@@ -1759,13 +2124,22 @@ public static class UiCanvasPreviewBuilder
     // Stripped-binary fallback readers for Canvas (223) and CanvasGroup (225)
     // -------------------------------------------------------------------------
 
-    private static OrderedDictionary? ReadCanvasOrGroupFields(AssetStudio.Object obj, bool isCanvas, UiAssetResolver resolver)
+    private static OrderedDictionary? ReadCanvasOrGroupFields(AssetStudio.Object obj, bool isCanvas, BuildContext ctx)
     {
-        if (resolver.ReadObjectFields != null)
+        if (obj.serializedType?.m_Type?.m_Nodes is { Count: > 0 } && obj.assetsFile?.reader != null && obj.byteSize > 0)
+        {
+            var direct = TryReadTypeTreeWithSharedReader(obj, obj.serializedType.m_Type, ctx);
+            if (direct != null && direct.Count > 0)
+            {
+                return direct;
+            }
+        }
+
+        if (ctx.Resolver.ReadObjectFields != null)
         {
             try
             {
-                var custom = resolver.ReadObjectFields(obj);
+                var custom = ctx.Resolver.ReadObjectFields(obj);
                 if (custom != null && custom.Count > 0)
                 {
                     return custom;
@@ -1777,27 +2151,27 @@ public static class UiCanvasPreviewBuilder
             }
         }
 
-        var fromTypeTree = SafeToType(obj);
+        var fromTypeTree = TryReadTypeTreeWithSharedReader(obj, obj.serializedType?.m_Type, ctx);
         if (fromTypeTree != null && fromTypeTree.Count > 0)
         {
             return fromTypeTree;
         }
 
         return isCanvas
-            ? TryReadCanvasBinaryFallback(obj)
-            : TryReadCanvasGroupBinaryFallback(obj);
+            ? TryReadCanvasBinaryFallback(obj, ctx)
+            : TryReadCanvasGroupBinaryFallback(obj, ctx);
     }
 
-    private static OrderedDictionary? TryReadCanvasBinaryFallback(AssetStudio.Object obj)
+    private static OrderedDictionary? TryReadCanvasBinaryFallback(AssetStudio.Object obj, BuildContext ctx)
     {
-        if (obj.assetsFile?.reader == null)
+        var fileReader = ctx.GetSharedReader(obj.assetsFile);
+        if (fileReader == null)
         {
             return null;
         }
 
         try
         {
-            using var fileReader = obj.assetsFile.reader.Clone();
             var reader = CreateFreshObjectReader(fileReader, obj);
             reader.Reset();
 
@@ -1897,16 +2271,16 @@ public static class UiCanvasPreviewBuilder
         }
     }
 
-    private static OrderedDictionary? TryReadCanvasGroupBinaryFallback(AssetStudio.Object obj)
+    private static OrderedDictionary? TryReadCanvasGroupBinaryFallback(AssetStudio.Object obj, BuildContext ctx)
     {
-        if (obj.assetsFile?.reader == null)
+        var fileReader = ctx.GetSharedReader(obj.assetsFile);
+        if (fileReader == null)
         {
             return null;
         }
 
         try
         {
-            using var fileReader = obj.assetsFile.reader.Clone();
             var reader = CreateFreshObjectReader(fileReader, obj);
             reader.Reset();
 
@@ -1940,28 +2314,34 @@ public static class UiCanvasPreviewBuilder
         }
     }
 
-    private static GameObject? TryResolveComponentOwnerGameObject(AssetStudio.Object obj, UiAssetResolver resolver)
+    private static GameObject? TryResolveComponentOwnerGameObject(AssetStudio.Object obj, BuildContext ctx)
     {
-        var fields = resolver.ReadObjectFields?.Invoke(obj) ?? SafeToType(obj);
+        OrderedDictionary? fields = null;
+        if (obj.serializedType?.m_Type?.m_Nodes is { Count: > 0 } && obj.assetsFile?.reader != null && obj.byteSize > 0)
+        {
+            fields = TryReadTypeTreeWithSharedReader(obj, obj.serializedType.m_Type, ctx);
+        }
+
+        fields ??= ctx.Resolver.ReadObjectFields?.Invoke(obj) ?? TryReadTypeTreeWithSharedReader(obj, obj.serializedType?.m_Type, ctx);
         if (fields != null && TryReadPPtr(fields, "m_GameObject", out int fId, out long pId) && pId != 0)
         {
-            return ResolveObjectByPPtr(obj.assetsFile, fId, pId, resolver) as GameObject;
+            return ResolveObjectByPPtr(obj.assetsFile, fId, pId, ctx) as GameObject;
         }
 
         // Stripped binary fallback: Canvas/CanvasGroup/CanvasRenderer all begin with Component.m_GameObject.
-        if (obj.assetsFile?.reader == null)
+        var fileReader = ctx.GetSharedReader(obj.assetsFile);
+        if (fileReader == null)
         {
             return null;
         }
 
         try
         {
-            using var fileReader = obj.assetsFile.reader.Clone();
             var reader = CreateFreshObjectReader(fileReader, obj);
             reader.Reset();
             SkipObjectAndEditorExtensionHeader(reader);
             var goPtr = new PPtr<GameObject>(reader);
-            return ResolveGameObjectPPtr(obj.assetsFile, goPtr, resolver);
+            return ResolveGameObjectPPtr(obj.assetsFile, goPtr, ctx);
         }
         catch
         {
@@ -2003,97 +2383,154 @@ public static class UiCanvasPreviewBuilder
     // Hierarchy & PPtr Resolution Helpers
     // -------------------------------------------------------------------------
 
-    private static AssetStudio.Object? ResolveObjectByPPtr(SerializedFile? sourceFile, int fileId, long pathId, UiAssetResolver resolver)
+    private static bool IsReusableUiAsset(AssetStudio.Object obj) =>
+        obj is MonoScript or Sprite or Texture2D or Font or Material;
+
+    private static AssetStudio.Object? ResolveObjectByPPtr(
+        SerializedFile? sourceFile,
+        int fileId,
+        long pathId,
+        BuildContext ctx,
+        bool cacheInBuildScope = false)
     {
         if (sourceFile == null || pathId == 0 || fileId < 0)
         {
             return null;
         }
 
-        if (fileId == 0 && sourceFile.TryGetObject(pathId, out var localObj) && localObj != null)
+        var targetFile = ctx.ResolveTargetSerializedFile(sourceFile, fileId);
+        if (targetFile != null)
         {
-            return localObj;
+            var sharedKey = (targetFile, pathId);
+            if (ctx.SharedAssetCache.TryGetValue(sharedKey, out var cachedShared))
+            {
+                return cachedShared;
+            }
+
+            if (targetFile.TryGetObject(pathId, out var alreadyMaterialized) && alreadyMaterialized != null)
+            {
+                return alreadyMaterialized;
+            }
+
+            var sharedReader = ctx.GetSharedReader(targetFile);
+            if (sharedReader != null
+                && targetFile.ObjectInfoDic != null
+                && targetFile.ObjectInfoDic.TryGetValue(pathId, out var info)
+                && info != null)
+            {
+                try
+                {
+                    var objReader = new ObjectReader(sharedReader, targetFile, info);
+                    var created = AssetsManager.CreateObjectFromReader(objReader);
+                    if (created != null)
+                    {
+                        created.DetachTemporaryReader();
+                        if (cacheInBuildScope || IsReusableUiAsset(created))
+                        {
+                            ctx.SharedAssetCache[sharedKey] = created;
+                        }
+                        return created;
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            // Local PPtr whose PathID is not present in sourceFile's object table.
+            if (fileId == 0 && targetFile.reader != null && targetFile.ObjectInfoDic != null)
+            {
+                return null;
+            }
         }
 
-        if (resolver.ResolvePPtrObject != null)
+        var fallbackKey = (sourceFile, fileId, pathId);
+        if (ctx.FallbackPPtrCache.TryGetValue(fallbackKey, out var cachedFallback))
+        {
+            return cachedFallback;
+        }
+
+        if (ctx.Resolver.ResolvePPtrObject != null)
         {
             try
             {
-                var resolved = resolver.ResolvePPtrObject(sourceFile, fileId, pathId);
+                var resolved = ctx.Resolver.ResolvePPtrObject(sourceFile, fileId, pathId);
                 if (resolved != null)
                 {
+                    if (fileId > 0 && resolved.assetsFile != null)
+                    {
+                        ctx.CacheExternalFile(sourceFile, fileId, resolved.assetsFile);
+                    }
+
+                    if (cacheInBuildScope || IsReusableUiAsset(resolved))
+                    {
+                        ctx.FallbackPPtrCache[fallbackKey] = resolved;
+                    }
+
                     return resolved;
                 }
             }
             catch
             {
-                // Fall back to standard PPtr resolution.
+                // Fall through to standard PPtr resolution when target file has no reader.
             }
         }
 
-        var pptr = new PPtr<AssetStudio.Object>(fileId, pathId, sourceFile);
-        return pptr.TryGet(out var fallback) ? fallback : null;
-    }
-
-    private static Transform? ResolveTransformPPtr(SerializedFile? sourceFile, PPtr<Transform>? pptr, UiAssetResolver resolver)
-    {
-        if (pptr == null || pptr.IsNull)
+        if (targetFile == null || targetFile.reader == null)
         {
-            return null;
-        }
-
-        if (sourceFile != null)
-        {
-            if (ResolveObjectByPPtr(sourceFile, pptr.m_FileID, pptr.m_PathID, resolver) is Transform resolved)
+            var pptr = new PPtr<AssetStudio.Object>(fileId, pathId, sourceFile);
+            if (pptr.TryGet(out var fallback) && fallback != null)
             {
-                return resolved;
-            }
-        }
-
-        return pptr.TryGet(out var direct) ? direct : null;
-    }
-
-    private static GameObject? ResolveGameObjectPPtr(SerializedFile? sourceFile, PPtr<GameObject>? pptr, UiAssetResolver resolver)
-    {
-        if (pptr == null || pptr.IsNull)
-        {
-            return null;
-        }
-
-        if (sourceFile != null)
-        {
-            if (ResolveObjectByPPtr(sourceFile, pptr.m_FileID, pptr.m_PathID, resolver) is GameObject resolved)
-            {
-                return resolved;
-            }
-        }
-
-        return pptr.TryGet(out var direct) ? direct : null;
-    }
-
-    private static Transform? GetTransformFast(GameObject go)
-    {
-        if (go.m_Transform != null)
-        {
-            return go.m_Transform;
-        }
-
-        if (go.m_Components != null)
-        {
-            for (int i = 0; i < go.m_Components.Length; i++)
-            {
-                var ptr = go.m_Components[i];
-                if (ptr != null && !ptr.IsNull && ptr.TryGet<AssetStudio.Object>(out var comp) && comp is Transform t)
+                if (fileId > 0 && fallback.assetsFile != null)
                 {
-                    return t;
+                    ctx.CacheExternalFile(sourceFile, fileId, fallback.assetsFile);
                 }
+
+                if (cacheInBuildScope || IsReusableUiAsset(fallback))
+                {
+                    ctx.FallbackPPtrCache[fallbackKey] = fallback;
+                }
+
+                return fallback;
             }
         }
 
+        ctx.FallbackPPtrCache[fallbackKey] = null;
         return null;
     }
 
-    private static Transform? GetTransform(GameObject go, UiAssetResolver resolver)
+    private static Transform? ResolveTransformPPtr(SerializedFile? sourceFile, PPtr<Transform>? pptr, BuildContext ctx)
+    {
+        if (pptr == null || pptr.IsNull)
+        {
+            return null;
+        }
+
+        if (sourceFile != null)
+        {
+            return ResolveObjectByPPtr(sourceFile, pptr.m_FileID, pptr.m_PathID, ctx) as Transform;
+        }
+
+        return pptr.TryGet(out var direct) ? direct : null;
+    }
+
+    private static GameObject? ResolveGameObjectPPtr(SerializedFile? sourceFile, PPtr<GameObject>? pptr, BuildContext ctx)
+    {
+        if (pptr == null || pptr.IsNull)
+        {
+            return null;
+        }
+
+        if (sourceFile != null)
+        {
+            return ResolveObjectByPPtr(sourceFile, pptr.m_FileID, pptr.m_PathID, ctx) as GameObject;
+        }
+
+        return pptr.TryGet(out var direct) ? direct : null;
+    }
+
+    private static Transform? GetTransform(GameObject go, BuildContext ctx)
     {
         if (go.m_Transform != null)
         {
@@ -2102,11 +2539,23 @@ public static class UiCanvasPreviewBuilder
 
         if (go.m_Components != null)
         {
+            var file = go.assetsFile;
             for (int i = 0; i < go.m_Components.Length; i++)
             {
                 var ptr = go.m_Components[i];
                 if (ptr == null || ptr.IsNull) continue;
-                var comp = ResolveObjectByPPtr(go.assetsFile, ptr.m_FileID, ptr.m_PathID, resolver);
+
+                var targetFile = ctx.ResolveTargetSerializedFile(file, ptr.m_FileID);
+                if (targetFile != null && targetFile.TryGetObjectClassId(ptr.m_PathID, out int rawClassId))
+                {
+                    var cid = ClassIDTypeHelper.FromClassId(rawClassId);
+                    if (cid is not (ClassIDType.RectTransform or ClassIDType.Transform))
+                    {
+                        continue;
+                    }
+                }
+
+                var comp = ResolveObjectByPPtr(file, ptr.m_FileID, ptr.m_PathID, ctx);
                 if (comp is Transform t)
                 {
                     return t;
@@ -2117,7 +2566,7 @@ public static class UiCanvasPreviewBuilder
         return null;
     }
 
-    private static bool HasUiMarkerOnGameObject(GameObject go)
+    private static bool HasUiMarkerOnGameObject(GameObject go, BuildContext ctx)
     {
         if (go.m_Transform is RectTransform)
         {
@@ -2138,18 +2587,24 @@ public static class UiCanvasPreviewBuilder
                 continue;
             }
 
-            // Fast zero-materialization ClassID check for local components
-            if (ptr.m_FileID == 0 && file?.ObjectInfoDic != null &&
-                file.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info) && info != null)
+            // Fast zero-materialization ClassID check
+            var targetFile = ctx.ResolveTargetSerializedFile(file, ptr.m_FileID);
+            if (targetFile != null && targetFile.TryGetObjectClassId(ptr.m_PathID, out int rawClassId))
             {
-                var cid = ClassIDTypeHelper.FromClassId(info.classID);
+                var cid = ClassIDTypeHelper.FromClassId(rawClassId);
                 if (cid is ClassIDType.Canvas or ClassIDType.RectTransform or ClassIDType.CanvasGroup or ClassIDType.CanvasRenderer)
                 {
                     return true;
                 }
+
+                if (cid != ClassIDType.MonoBehaviour)
+                {
+                    continue;
+                }
             }
 
-            if (ptr.TryGet<AssetStudio.Object>(out var comp) && comp != null)
+            var comp = ResolveObjectByPPtr(file, ptr.m_FileID, ptr.m_PathID, ctx);
+            if (comp != null)
             {
                 if (comp is RectTransform ||
                     comp.type is ClassIDType.Canvas or ClassIDType.RectTransform or ClassIDType.CanvasGroup or ClassIDType.CanvasRenderer)
@@ -2159,7 +2614,7 @@ public static class UiCanvasPreviewBuilder
 
                 if (comp is MonoBehaviour mb)
                 {
-                    var className = TryGetMonoScriptClassNameFast(mb, UiAssetResolver.Default);
+                    var className = TryGetMonoScriptClassNameFast(mb, ctx);
                     if (!string.IsNullOrEmpty(className) && IsKnownUiScriptName(className))
                     {
                         return true;
@@ -2171,17 +2626,17 @@ public static class UiCanvasPreviewBuilder
         return false;
     }
 
-    private static bool HasRectTransform(GameObject go, UiAssetResolver resolver)
+    private static bool HasRectTransform(GameObject go, BuildContext ctx)
     {
         if (go.m_Transform is RectTransform)
         {
             return true;
         }
 
-        return HasComponentOfType(go, ClassIDType.RectTransform, resolver);
+        return HasComponentOfType(go, ClassIDType.RectTransform, ctx);
     }
 
-    private static bool HasComponentOfType(GameObject go, ClassIDType classId, UiAssetResolver resolver)
+    private static bool HasComponentOfType(GameObject go, ClassIDType classId, BuildContext ctx)
     {
         if (go.m_Components == null)
         {
@@ -2197,16 +2652,18 @@ public static class UiCanvasPreviewBuilder
                 continue;
             }
 
-            if (ptr.m_FileID == 0 && file?.ObjectInfoDic != null &&
-                file.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info) && info != null)
+            var targetFile = ctx.ResolveTargetSerializedFile(file, ptr.m_FileID);
+            if (targetFile != null && targetFile.TryGetObjectClassId(ptr.m_PathID, out int rawClassId))
             {
-                if (ClassIDTypeHelper.FromClassId(info.classID) == classId)
+                if (ClassIDTypeHelper.FromClassId(rawClassId) == classId)
                 {
                     return true;
                 }
+
+                continue;
             }
 
-            var comp = ResolveObjectByPPtr(file, ptr.m_FileID, ptr.m_PathID, resolver);
+            var comp = ResolveObjectByPPtr(file, ptr.m_FileID, ptr.m_PathID, ctx);
             if (comp != null && comp.type == classId)
             {
                 return true;
@@ -2216,39 +2673,50 @@ public static class UiCanvasPreviewBuilder
         return false;
     }
 
-    private static string TryGetMonoScriptClassNameFast(MonoBehaviour mb, UiAssetResolver resolver)
+    private static string TryGetMonoScriptClassNameFast(MonoBehaviour mb, BuildContext ctx)
     {
         if (mb.m_Script != null && !mb.m_Script.IsNull)
         {
-            if (ResolveObjectByPPtr(mb.assetsFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID, resolver) is MonoScript resolvedScript &&
+            (SerializedFile? Source, int FileId, long PathId) scriptKey = (mb.assetsFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID);
+            if (ctx.MonoScriptClassNameCache.TryGetValue(scriptKey, out var cachedName))
+            {
+                return cachedName;
+            }
+
+            string resolvedName = string.Empty;
+            if (ResolveObjectByPPtr(mb.assetsFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID, ctx, cacheInBuildScope: true) is MonoScript resolvedScript &&
                 !string.IsNullOrWhiteSpace(resolvedScript.m_ClassName))
             {
-                return resolvedScript.m_ClassName;
+                resolvedName = resolvedScript.m_ClassName;
             }
-
-            if (mb.m_Script.TryGet(out var directScript) && directScript != null && !string.IsNullOrWhiteSpace(directScript.m_ClassName))
+            else if (!string.IsNullOrWhiteSpace(mb.m_Name))
             {
-                return directScript.m_ClassName;
+                resolvedName = mb.m_Name;
             }
+
+            ctx.MonoScriptClassNameCache[scriptKey] = resolvedName;
+            return resolvedName;
         }
 
-        try
-        {
-            return mb.GetDisplayName() ?? string.Empty;
-        }
-        catch
-        {
-            return string.Empty;
-        }
+        return mb.m_Name ?? string.Empty;
     }
 
-    private static OrderedDictionary? ReadMonoBehaviourFieldsSafe(MonoBehaviour mb, UiAssetResolver resolver)
+    private static OrderedDictionary? ReadMonoBehaviourFieldsSafe(MonoBehaviour mb, BuildContext ctx)
     {
-        if (resolver.ReadMonoBehaviourFields != null)
+        if (mb.serializedType?.m_Type?.m_Nodes is { Count: > 0 } && mb.assetsFile?.reader != null && mb.byteSize > 0)
+        {
+            var direct = TryReadTypeTreeWithSharedReader(mb, mb.serializedType.m_Type, ctx);
+            if (direct != null)
+            {
+                return direct;
+            }
+        }
+
+        if (ctx.Resolver.ReadMonoBehaviourFields != null)
         {
             try
             {
-                var custom = resolver.ReadMonoBehaviourFields(mb);
+                var custom = ctx.Resolver.ReadMonoBehaviourFields(mb);
                 if (custom != null)
                 {
                     return custom;
@@ -2260,11 +2728,11 @@ public static class UiCanvasPreviewBuilder
             }
         }
 
-        if (resolver.ReadObjectFields != null)
+        if (ctx.Resolver.ReadObjectFields != null)
         {
             try
             {
-                var customObj = resolver.ReadObjectFields(mb);
+                var customObj = ctx.Resolver.ReadObjectFields(mb);
                 if (customObj != null)
                 {
                     return customObj;
@@ -2276,7 +2744,31 @@ public static class UiCanvasPreviewBuilder
             }
         }
 
-        return SafeToType(mb);
+        return TryReadTypeTreeWithSharedReader(mb, mb.serializedType?.m_Type, ctx);
+    }
+
+    private static OrderedDictionary? TryReadTypeTreeWithSharedReader(AssetStudio.Object obj, TypeTree? typeTree, BuildContext ctx)
+    {
+        if (typeTree == null || typeTree.m_Nodes == null || typeTree.m_Nodes.Count == 0)
+        {
+            return null;
+        }
+
+        var sharedReader = ctx.GetSharedReader(obj.assetsFile);
+        if (sharedReader == null)
+        {
+            return SafeToType(obj);
+        }
+
+        try
+        {
+            var objReader = CreateFreshObjectReader(sharedReader, obj);
+            return TypeTreeHelper.ReadType(typeTree, objReader);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static OrderedDictionary? SafeToType(AssetStudio.Object obj)
@@ -2311,7 +2803,21 @@ public static class UiCanvasPreviewBuilder
             || shortName.Equals("StandaloneInputModule", StringComparison.OrdinalIgnoreCase)
             || shortName.Equals("InputSystemUIInputModule", StringComparison.OrdinalIgnoreCase)
             || shortName.Equals("TMP_SubMeshUI", StringComparison.OrdinalIgnoreCase)
-            || shortName.Equals("TMP_SubMesh", StringComparison.OrdinalIgnoreCase);
+            || shortName.Equals("TMP_SubMesh", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Button", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Toggle", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("ToggleGroup", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Slider", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Scrollbar", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("ScrollRect", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Dropdown", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("TMP_Dropdown", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("InputField", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("TMP_InputField", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Selectable", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("ContentSizeFitter", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("AspectRatioFitter", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("EventTrigger", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsRenderCriticalUiScript(string className)

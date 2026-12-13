@@ -5,10 +5,7 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Globalization;
-using System.IO;
 using AssetStudio.Avalonia.Services;
-using Avalonia.Media;
-using Avalonia.Media.Immutable;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
@@ -25,112 +22,11 @@ public enum AssetGalleryTileSize
     Large = 164
 }
 
-/// <summary>
-/// Bounded UI-thread Avalonia Bitmap LRU cache for the Asset List gallery so scrolling through hundreds of
-/// thousands of assets keeps GPU/native bitmap RAM strictly bounded and disposes evicted bitmaps cleanly.
-/// </summary>
-public sealed class AssetGalleryUiBitmapLru : IDisposable
-{
-    public const int DefaultMaxBitmaps = 128;
-
-    private readonly int _capacity;
-    private readonly Dictionary<string, LinkedListNode<(string Key, global::Avalonia.Media.Imaging.Bitmap Bitmap)>> _map;
-    private readonly LinkedList<(string Key, global::Avalonia.Media.Imaging.Bitmap Bitmap)> _lru = new();
-
-    public AssetGalleryUiBitmapLru(int capacity = DefaultMaxBitmaps)
-    {
-        _capacity = Math.Max(8, capacity);
-        _map = new Dictionary<string, LinkedListNode<(string, global::Avalonia.Media.Imaging.Bitmap)>>(_capacity, StringComparer.Ordinal);
-    }
-
-    public int Count => _map.Count;
-
-    public global::Avalonia.Media.Imaging.Bitmap? GetOrCreate(string key, byte[]? pngBytes)
-    {
-        if (string.IsNullOrEmpty(key))
-        {
-            return null;
-        }
-
-        if (_map.TryGetValue(key, out var existing))
-        {
-            _lru.Remove(existing);
-            _lru.AddFirst(existing);
-            return existing.Value.Bitmap;
-        }
-
-        if (pngBytes == null || pngBytes.Length == 0)
-        {
-            return null;
-        }
-
-        global::Avalonia.Media.Imaging.Bitmap? created = null;
-        try
-        {
-            using var ms = new MemoryStream(pngBytes, writable: false);
-            created = new global::Avalonia.Media.Imaging.Bitmap(ms);
-        }
-        catch
-        {
-            created?.Dispose();
-            return null;
-        }
-
-        if (_map.Count >= _capacity && _lru.Last != null)
-        {
-            var victim = _lru.Last;
-            _lru.RemoveLast();
-            _map.Remove(victim.Value.Key);
-            victim.Value.Bitmap.Dispose();
-        }
-
-        var node = new LinkedListNode<(string, global::Avalonia.Media.Imaging.Bitmap)>((key, created));
-        _lru.AddFirst(node);
-        _map[key] = node;
-        return created;
-    }
-
-    public bool TryGet(string key, out global::Avalonia.Media.Imaging.Bitmap? bitmap)
-    {
-        if (!string.IsNullOrEmpty(key) && _map.TryGetValue(key, out var node))
-        {
-            _lru.Remove(node);
-            _lru.AddFirst(node);
-            bitmap = node.Value.Bitmap;
-            return true;
-        }
-
-        bitmap = null;
-        return false;
-    }
-
-    public void Clear()
-    {
-        foreach (var entry in _lru)
-        {
-            entry.Bitmap.Dispose();
-        }
-
-        _lru.Clear();
-        _map.Clear();
-    }
-
-    public void Dispose()
-    {
-        Clear();
-    }
-}
-
 public sealed class AssetGalleryCardViewModel : ViewModelBase
 {
-    private static readonly Dictionary<string, IBrush> BrushCache = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly IBrush DefaultCardBorderBrush = new ImmutableSolidColorBrush(global::Avalonia.Media.Color.Parse("#3A404B"));
-    private static readonly IBrush SelectedCardBorderBrush = new ImmutableSolidColorBrush(global::Avalonia.Media.Color.Parse("#4DA3FF"));
-
-    private global::Avalonia.Media.Imaging.Bitmap? _thumbnail;
+    private byte[]? _thumbnailPngBytes;
     private string _subtitle;
     private string? _swatchHex;
-    private IBrush? _swatchBrush;
     private bool _isSelected;
 
     public AssetGalleryCardViewModel(
@@ -147,7 +43,6 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase
         var (badge, accent) = AssetGalleryThumbnailCache.GetTypeVisualBadge(item.Type);
         TypeBadge = badge;
         TypeAccentHex = accent;
-        TypeAccentBrush = GetCachedBrush(accent);
         CardWidth = cardWidth;
         ThumbHeight = thumbHeight;
         _isSelected = isSelected;
@@ -161,17 +56,16 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase
     public ClassIDType AssetType { get; }
     public string TypeBadge { get; }
     public string TypeAccentHex { get; }
-    public IBrush TypeAccentBrush { get; }
     public double CardWidth { get; }
     public double ThumbHeight { get; }
     public string TooltipText { get; }
 
-    public global::Avalonia.Media.Imaging.Bitmap? Thumbnail
+    public byte[]? ThumbnailPngBytes
     {
-        get => _thumbnail;
+        get => _thumbnailPngBytes;
         private set
         {
-            if (SetProperty(ref _thumbnail, value))
+            if (SetProperty(ref _thumbnailPngBytes, value))
             {
                 OnPropertyChanged(nameof(HasThumbnail));
                 OnPropertyChanged(nameof(HasSwatch));
@@ -180,8 +74,8 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase
         }
     }
 
-    public bool HasThumbnail => _thumbnail != null;
-    public bool HasSwatch => _swatchBrush != null && !HasThumbnail;
+    public bool HasThumbnail => _thumbnailPngBytes is { Length: > 0 };
+    public bool HasSwatch => !string.IsNullOrWhiteSpace(_swatchHex) && !HasThumbnail;
     public bool ShowPlaceholderBadge => !HasThumbnail;
 
     public string? SwatchHex
@@ -191,14 +85,10 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase
         {
             if (SetProperty(ref _swatchHex, value))
             {
-                _swatchBrush = !string.IsNullOrEmpty(value) ? GetCachedBrush(value!) : null;
-                OnPropertyChanged(nameof(SwatchBrush));
                 OnPropertyChanged(nameof(HasSwatch));
             }
         }
     }
-
-    public IBrush? SwatchBrush => _swatchBrush;
 
     public string Subtitle
     {
@@ -209,58 +99,17 @@ public sealed class AssetGalleryCardViewModel : ViewModelBase
     public bool IsSelected
     {
         get => _isSelected;
-        set
-        {
-            if (SetProperty(ref _isSelected, value))
-            {
-                OnPropertyChanged(nameof(CardBorderThickness));
-                OnPropertyChanged(nameof(CardBorderBrush));
-            }
-        }
-    }
-
-    public global::Avalonia.Thickness CardBorderThickness => _isSelected
-        ? new global::Avalonia.Thickness(2)
-        : new global::Avalonia.Thickness(1);
-
-    public IBrush CardBorderBrush => _isSelected ? SelectedCardBorderBrush : DefaultCardBorderBrush;
-
-    private static IBrush GetCachedBrush(string hex)
-    {
-        lock (BrushCache)
-        {
-            if (BrushCache.TryGetValue(hex, out var brush))
-            {
-                return brush;
-            }
-
-            IBrush created;
-            try
-            {
-                created = new ImmutableSolidColorBrush(global::Avalonia.Media.Color.Parse(hex));
-            }
-            catch
-            {
-                created = DefaultCardBorderBrush;
-            }
-
-            if (BrushCache.Count < 256)
-            {
-                BrushCache[hex] = created;
-            }
-
-            return created;
-        }
+        set => SetProperty(ref _isSelected, value);
     }
 
     public void ApplyHydratedThumbnail(
-        global::Avalonia.Media.Imaging.Bitmap? bitmap,
+        byte[]? pngBytes,
         string? subtitle,
         string? swatchHex)
     {
-        if (bitmap != null)
+        if (pngBytes is { Length: > 0 })
         {
-            Thumbnail = bitmap;
+            ThumbnailPngBytes = pngBytes;
         }
 
         if (!string.IsNullOrWhiteSpace(subtitle))
@@ -307,7 +156,7 @@ public sealed class AssetGalleryRowViewModel
 
 /// <summary>
 /// Row-virtualized <see cref="IList"/> adapter over <see cref="VirtualAssetList"/> for the Asset List visual gallery.
-/// Only materializes the rows currently requested by Avalonia's <c>VirtualizingStackPanel</c>, keeping a tiny bounded
+/// Only materializes the rows currently requested by the virtualizing list host, keeping a tiny bounded
 /// row cache so projects with hundreds of thousands of assets scroll smoothly with minimal RAM.
 /// </summary>
 public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalleryRowViewModel>, INotifyCollectionChanged, INotifyPropertyChanged
@@ -436,6 +285,19 @@ public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalle
         }
     }
 
+    public void ForEachMaterializedCard(Action<AssetGalleryCardViewModel> visitor)
+    {
+        ArgumentNullException.ThrowIfNull(visitor);
+        foreach (var entry in _rowLru)
+        {
+            var cards = entry.Row.Cards;
+            for (int i = 0; i < cards.Count; i++)
+            {
+                visitor(cards[i]);
+            }
+        }
+    }
+
     public void ResetRows()
     {
         _rowCache.Clear();
@@ -457,7 +319,7 @@ public sealed class VirtualAssetGalleryRowList : IList, IReadOnlyList<AssetGalle
         ResetRows();
     }
 
-    // IList explicit implementation for Avalonia VirtualizingStackPanel compatibility
+    // IList explicit implementation for virtualizing panel compatibility
     object? IList.this[int index]
     {
         get => this[index];

@@ -18,18 +18,20 @@ public partial class MainWindow
         PreviewCandidateItem? selectedCandidate,
         bool preferModelGroup)
     {
-        var previewId = texturePreviewIdCounter;
+        var token = BeginAsyncPreviewRequest(out var requestId, out var previewId);
         StatusStripUpdate("Loading model relations...");
 
         _ = Task.Run(() =>
         {
             try
             {
-                var candidates = BuildMeshPreviewCandidates(mesh);
+                token.ThrowIfCancellationRequested();
+                var candidates = BuildMeshPreviewCandidates(mesh, token);
+                token.ThrowIfCancellationRequested();
                 var activeCandidate = SelectMeshPreviewCandidate(mesh, candidates, selectedCandidate, preferModelGroup);
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (previewId != texturePreviewIdCounter
+                    if (!IsPreviewRequestCurrent(requestId, previewId, token)
                         || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
                     {
                         return;
@@ -51,12 +53,15 @@ public partial class MainWindow
                         preferModelGroup: preferModelGroup);
                 });
             }
+            catch (OperationCanceledException)
+            {
+            }
             catch (Exception ex)
             {
                 logger.Log(LoggerEvent.Error, $"Model relation query failed for {assetItem.Name}: {ex}");
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (previewId == texturePreviewIdCounter
+                    if (IsPreviewRequestCurrent(requestId, previewId, token)
                         && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
                     {
                         ClearPreviewCandidateControls();
@@ -69,10 +74,10 @@ public partial class MainWindow
                     }
                 });
             }
-        });
+        }, token);
     }
 
-    private List<PreviewCandidateItem> BuildMeshPreviewCandidates(Mesh mesh)
+    private List<PreviewCandidateItem> BuildMeshPreviewCandidates(Mesh mesh, CancellationToken cancellationToken = default)
     {
         var candidates = new List<PreviewCandidateItem>();
         var meshId = GetPreviewObjectKey(mesh);
@@ -222,12 +227,14 @@ public partial class MainWindow
         // (e.g. single-file loads or clicking a multi-SMR character mesh before connections finish).
         if (candidates.Count <= 1 && mesh.assetsFile != null)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             TryAddLocalSerializedFileModelGroupCandidates(
                 mesh,
                 meshId,
                 candidates,
                 seenGroups,
-                seenGroupPartSignatures);
+                seenGroupPartSignatures,
+                cancellationToken);
         }
 
         return candidates;
@@ -292,49 +299,65 @@ public partial class MainWindow
         return filtered.Count > 0 ? filtered : infos.ToList();
     }
 
-    private void EnsureLocalHierarchyObjectsLoadedForFile(SerializedFile? sourceFile)
+    private static readonly HashSet<ClassIDType> LocalHierarchyReferenceTypes = new()
     {
-        if (sourceFile == null || !assetsManager.LazyLoading || assetsManager.ProjectIndex == null)
+        ClassIDType.GameObject,
+        ClassIDType.Transform,
+        ClassIDType.RectTransform,
+        ClassIDType.Animator,
+        ClassIDType.SkinnedMeshRenderer,
+        ClassIDType.MeshRenderer,
+        ClassIDType.MeshFilter
+    };
+
+    private void EnsureLocalHierarchyObjectsLoadedForFile(
+        SerializedFile? sourceFile,
+        CancellationToken cancellationToken = default)
+    {
+        if (sourceFile?.reader == null || !assetsManager.LazyLoading || assetsManager.ProjectIndex == null)
         {
             return;
         }
 
-        var handles = assetsManager.ProjectIndex.GetHandlesForFile(sourceFile.fileName);
-        if (handles == null)
+        // Cap-free, origin-strict hierarchy materialization over 100% of sourceFile.m_Objects sorted by byteStart.
+        // Never collides with duplicate fileName entries from different on-disk directories.
+        var matchingInfos = CollectOffsetSortedObjectInfos(sourceFile, LocalHierarchyReferenceTypes.Contains);
+        if (matchingInfos.Count == 0)
         {
             return;
         }
 
-        foreach (var handle in handles)
+        using var sharedReader = sourceFile.reader.Clone();
+        for (int i = 0; i < matchingInfos.Count; i++)
         {
+            if ((i & 0x3F) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var info = matchingInfos[i];
+            if (sourceFile.TryGetObject(info.m_PathID, out _))
+            {
+                continue;
+            }
+
+            var handle = assetsManager.ProjectIndex.GetHandle(sourceFile, info.m_PathID)
+                ?? assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(sourceFile, info.m_PathID));
             if (handle == null || handle.RealObject != null)
             {
                 continue;
             }
 
-            if (handle.Type != ClassIDType.GameObject
-                && handle.Type != ClassIDType.Transform
-                && handle.Type != ClassIDType.Animator
-                && handle.Type != ClassIDType.SkinnedMeshRenderer
-                && handle.Type != ClassIDType.MeshRenderer
-                && handle.Type != ClassIDType.MeshFilter)
-            {
-                continue;
-            }
-
-            // Never bind or materialize handles belonging to a different file on disk that merely shares fileName
-            // (e.g., level1 / sharedassets0.assets present in both base game and DLC/mod subdirectories).
             if (!string.IsNullOrEmpty(handle.OriginalPath)
                 && !string.IsNullOrEmpty(sourceFile.originalPath)
-                && !string.Equals(handle.OriginalPath, sourceFile.originalPath, StringComparison.OrdinalIgnoreCase))
+                && !IsSameLazySource(handle.OriginalPath, sourceFile.originalPath))
             {
                 continue;
             }
 
-            if (!sourceFile.ObjectInfoDic.TryGetValue(handle.PathID, out var localInfo)
-                || localInfo.classID != (int)handle.Type
-                || localInfo.byteStart != handle.ByteStart
-                || localInfo.byteSize != (uint)handle.ByteSize)
+            if ((int)handle.Type != info.classID
+                || handle.ByteStart != info.byteStart
+                || (uint)handle.ByteSize != info.byteSize)
             {
                 continue;
             }
@@ -350,7 +373,7 @@ public partial class MainWindow
 
             try
             {
-                assetsManager.ResolveHandle(handle);
+                assetsManager.ResolveHandle(handle, sharedReader);
             }
             catch
             {
@@ -359,67 +382,683 @@ public partial class MainWindow
         }
     }
 
+    private void EnsureLocalHierarchyObjectsLoadedForMesh(
+        Mesh? mesh,
+        CancellationToken cancellationToken = default)
+    {
+        var sourceFile = mesh?.assetsFile;
+        if (mesh == null || sourceFile?.reader == null || !assetsManager.LazyLoading || assetsManager.ProjectIndex == null)
+        {
+            return;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Stream sequentially over 100% of SkinnedMeshRenderers in sourceFile (zero cap, zero retention)
+        // to locate only the renderer(s) referencing this mesh, then materialize ONLY the reachable rig
+        // connected component/subtree instead of dumping every hierarchy object in the entire file.
+        var meshAssetId = AssetHandle.BuildUniqueID(sourceFile, mesh.m_PathID);
+        var smrInfos = CollectOffsetSortedObjectInfos(sourceFile, static t => t == ClassIDType.SkinnedMeshRenderer);
+        if (smrInfos.Count == 0)
+        {
+            return;
+        }
+
+        var reachablePathIds = new HashSet<long>();
+        var matchedSmrPathIds = new List<long>();
+        var rootTransformPathIds = new HashSet<long>();
+
+        using var localReader = sourceFile.reader.Clone();
+
+        Transform? ReadTransformForGameObject(GameObject? go, out long animatorPathId)
+        {
+            animatorPathId = 0;
+            if (go?.m_Components == null)
+            {
+                return null;
+            }
+
+            Transform? transform = null;
+            for (int c = 0; c < go.m_Components.Length; c++)
+            {
+                var compPtr = go.m_Components[c];
+                if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
+                {
+                    continue;
+                }
+
+                if (sourceFile.ObjectInfoDic == null
+                    || !sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                    || compInfo == null)
+                {
+                    continue;
+                }
+
+                var compType = ClassIDTypeHelper.FromClassId(compInfo.classID);
+                if (compType == ClassIDType.Animator && animatorPathId == 0)
+                {
+                    animatorPathId = compPtr.m_PathID;
+                }
+                else if (transform == null && compType is ClassIDType.Transform or ClassIDType.RectTransform)
+                {
+                    transform = ReadEphemeralObject(sourceFile, localReader, compInfo, useLightweight: false) as Transform;
+                }
+            }
+
+            return transform;
+        }
+
+        void CollectTransformAncestry(long startTransformPathId)
+        {
+            var visited = new HashSet<long>();
+            long curPathId = startTransformPathId;
+            long topTransformPathId = 0;
+            long outermostAnimatorTransformPathId = 0;
+
+            for (int depth = 0; curPathId != 0 && depth < 128 && visited.Add(curPathId); depth++)
+            {
+                var tr = ReadEphemeralLocalObject<Transform>(sourceFile, localReader, curPathId, expectedType: null, useLightweight: false);
+                if (tr == null)
+                {
+                    break;
+                }
+
+                reachablePathIds.Add(curPathId);
+                topTransformPathId = curPathId;
+
+                if (tr.m_GameObject != null && !tr.m_GameObject.IsNull && tr.m_GameObject.m_FileID == 0)
+                {
+                    reachablePathIds.Add(tr.m_GameObject.m_PathID);
+                    var go = ReadEphemeralLocalObject<GameObject>(sourceFile, localReader, tr.m_GameObject.m_PathID, ClassIDType.GameObject, useLightweight: false);
+                    if (go?.m_Components != null)
+                    {
+                        for (int c = 0; c < go.m_Components.Length; c++)
+                        {
+                            var compPtr = go.m_Components[c];
+                            if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
+                            {
+                                continue;
+                            }
+
+                            if (sourceFile.ObjectInfoDic != null
+                                && sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                                && compInfo != null
+                                && ClassIDTypeHelper.FromClassId(compInfo.classID) == ClassIDType.Animator)
+                            {
+                                reachablePathIds.Add(compPtr.m_PathID);
+                                outermostAnimatorTransformPathId = curPathId;
+                            }
+                        }
+                    }
+                }
+
+                if (tr.m_Father == null || tr.m_Father.IsNull || tr.m_Father.m_FileID != 0)
+                {
+                    break;
+                }
+
+                curPathId = tr.m_Father.m_PathID;
+            }
+
+            long chosenRoot = outermostAnimatorTransformPathId != 0 ? outermostAnimatorTransformPathId : topTransformPathId;
+            if (chosenRoot != 0)
+            {
+                rootTransformPathIds.Add(chosenRoot);
+            }
+        }
+
+        for (int i = 0; i < smrInfos.Count; i++)
+        {
+            if ((i & 0x3F) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var info = smrInfos[i];
+            if (ReadEphemeralObject(sourceFile, localReader, info, useLightweight: true) is not SkinnedMeshRenderer smr)
+            {
+                continue;
+            }
+
+            if (smr.m_Mesh == null
+                || smr.m_Mesh.IsNull
+                || !TryPPtrMatchTarget(sourceFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, mesh, meshAssetId))
+            {
+                continue;
+            }
+
+            matchedSmrPathIds.Add(info.m_PathID);
+            reachablePathIds.Add(info.m_PathID);
+
+            if (smr.m_GameObject != null && !smr.m_GameObject.IsNull && smr.m_GameObject.m_FileID == 0)
+            {
+                reachablePathIds.Add(smr.m_GameObject.m_PathID);
+                var go = ReadEphemeralLocalObject<GameObject>(sourceFile, localReader, smr.m_GameObject.m_PathID, ClassIDType.GameObject, useLightweight: false);
+                var goTr = ReadTransformForGameObject(go, out var animPathId);
+                if (animPathId != 0)
+                {
+                    reachablePathIds.Add(animPathId);
+                }
+                if (goTr != null)
+                {
+                    CollectTransformAncestry(goTr.m_PathID);
+                }
+            }
+
+            if (smr.m_RootBone != null && !smr.m_RootBone.IsNull && smr.m_RootBone.m_FileID == 0)
+            {
+                CollectTransformAncestry(smr.m_RootBone.m_PathID);
+            }
+
+            if (smr.m_Bones != null)
+            {
+                for (int b = 0; b < smr.m_Bones.Length; b++)
+                {
+                    var bonePtr = smr.m_Bones[b];
+                    if (bonePtr != null && !bonePtr.IsNull && bonePtr.m_FileID == 0)
+                    {
+                        CollectTransformAncestry(bonePtr.m_PathID);
+                    }
+                }
+            }
+        }
+
+        if (matchedSmrPathIds.Count == 0)
+        {
+            return;
+        }
+
+        // BFS down only the discovered character/rig root subtrees so intermediate animated nodes and
+        // sibling SkinnedMeshRenderers on the same Animator are materialized without touching unrelated scene objects.
+        var bfsVisited = new HashSet<long>();
+        var queue = new Queue<long>();
+        foreach (var rootId in rootTransformPathIds)
+        {
+            if (bfsVisited.Add(rootId))
+            {
+                queue.Enqueue(rootId);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var trPathId = queue.Dequeue();
+            reachablePathIds.Add(trPathId);
+
+            var tr = ReadEphemeralLocalObject<Transform>(sourceFile, localReader, trPathId, expectedType: null, useLightweight: false);
+            if (tr == null)
+            {
+                continue;
+            }
+
+            if (tr.m_GameObject != null && !tr.m_GameObject.IsNull && tr.m_GameObject.m_FileID == 0)
+            {
+                reachablePathIds.Add(tr.m_GameObject.m_PathID);
+                var go = ReadEphemeralLocalObject<GameObject>(sourceFile, localReader, tr.m_GameObject.m_PathID, ClassIDType.GameObject, useLightweight: false);
+                if (go?.m_Components != null)
+                {
+                    for (int c = 0; c < go.m_Components.Length; c++)
+                    {
+                        var compPtr = go.m_Components[c];
+                        if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
+                        {
+                            continue;
+                        }
+
+                        if (sourceFile.ObjectInfoDic != null
+                            && sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                            && compInfo != null
+                            && LocalHierarchyReferenceTypes.Contains(ClassIDTypeHelper.FromClassId(compInfo.classID)))
+                        {
+                            reachablePathIds.Add(compPtr.m_PathID);
+                        }
+                    }
+                }
+            }
+
+            if (tr.m_Children != null)
+            {
+                for (int c = 0; c < tr.m_Children.Length; c++)
+                {
+                    var childPtr = tr.m_Children[c];
+                    if (childPtr != null && !childPtr.IsNull && childPtr.m_FileID == 0 && bfsVisited.Add(childPtr.m_PathID))
+                    {
+                        queue.Enqueue(childPtr.m_PathID);
+                    }
+                }
+            }
+        }
+
+        var toMaterialize = new List<ObjectInfo>(reachablePathIds.Count);
+        foreach (var pathId in reachablePathIds)
+        {
+            if (sourceFile.TryGetObject(pathId, out _))
+            {
+                continue;
+            }
+
+            if (sourceFile.ObjectInfoDic != null && sourceFile.ObjectInfoDic.TryGetValue(pathId, out var info) && info != null)
+            {
+                toMaterialize.Add(info);
+            }
+        }
+
+        if (toMaterialize.Count > 1)
+        {
+            toMaterialize.Sort(static (a, b) => a.byteStart.CompareTo(b.byteStart));
+        }
+
+        for (int i = 0; i < toMaterialize.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var info = toMaterialize[i];
+            var handle = assetsManager.ProjectIndex.GetHandle(sourceFile, info.m_PathID)
+                ?? assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(sourceFile, info.m_PathID));
+            if (handle == null || handle.RealObject != null)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(handle.OriginalPath)
+                && !string.IsNullOrEmpty(sourceFile.originalPath)
+                && !IsSameLazySource(handle.OriginalPath, sourceFile.originalPath))
+            {
+                continue;
+            }
+
+            if ((int)handle.Type != info.classID || handle.ByteStart != info.byteStart || (uint)handle.ByteSize != info.byteSize)
+            {
+                continue;
+            }
+
+            if (handle.SourceFile?.reader == null)
+            {
+                handle.SourceFile = sourceFile;
+            }
+            else if (!ReferenceEquals(handle.SourceFile, sourceFile))
+            {
+                continue;
+            }
+
+            try
+            {
+                assetsManager.ResolveHandle(handle, localReader);
+            }
+            catch
+            {
+            }
+        }
+
+        var resolvedSmrs = new List<SkinnedMeshRenderer>(matchedSmrPathIds.Count);
+        for (int i = 0; i < matchedSmrPathIds.Count; i++)
+        {
+            if (sourceFile.TryGetObject(matchedSmrPathIds[i], out var obj) && obj is SkinnedMeshRenderer resolvedSmr)
+            {
+                resolvedSmrs.Add(resolvedSmr);
+            }
+        }
+
+        if (resolvedSmrs.Count > 0)
+        {
+            lock (previewCacheLock)
+            {
+                meshSkinnedRenderersCache ??= new WeakPreviewObjectListCache<Mesh, SkinnedMeshRenderer>();
+                meshSkinnedRenderersCache[mesh] = resolvedSmrs;
+            }
+        }
+    }
+
+    private static AssetStudio.Matrix4x4 CreateUnityIdentityMatrix()
+    {
+        var matrix = new AssetStudio.Matrix4x4();
+        matrix.M00 = 1f;
+        matrix.M11 = 1f;
+        matrix.M22 = 1f;
+        matrix.M33 = 1f;
+        return matrix;
+    }
+
+    private static AssetStudio.Matrix4x4 BuildUnityLocalMatrix(Transform transform)
+    {
+        return AssetStudio.Matrix4x4.Translate(transform.m_LocalPosition)
+            * AssetStudio.Matrix4x4.Rotate(transform.m_LocalRotation)
+            * AssetStudio.Matrix4x4.Scale(transform.m_LocalScale);
+    }
+
     private void TryAddLocalSerializedFileModelGroupCandidates(
         Mesh mesh,
         string meshId,
         List<PreviewCandidateItem> candidates,
         HashSet<string> seenGroups,
-        HashSet<string> seenGroupPartSignatures)
+        HashSet<string> seenGroupPartSignatures,
+        CancellationToken cancellationToken = default)
     {
         var sourceFile = mesh.assetsFile;
-        if (sourceFile == null)
+        if (sourceFile?.reader == null)
         {
             return;
         }
 
-        EnsureLocalHierarchyObjectsLoadedForFile(sourceFile);
-        var localRelations = AssetStudio.Modding.SemanticGraphService.BuildAssetReferenceIndexForFile(sourceFile).SemanticRelations;
-        if (localRelations.ModelGroups.Count == 0 || localRelations.ModelGroupMeshes.Count == 0)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Zero-limit, zero-retention streaming discovery over 100% of SkinnedMeshRenderer and MeshFilter
+        // entries in sourceFile. Only walks the connected subtree of the enclosing Animator/root for
+        // renderers that actually reference this mesh — never dumps all file hierarchy objects into RAM.
+        var candidateInfos = CollectOffsetSortedObjectInfos(
+            sourceFile,
+            static t => t is ClassIDType.SkinnedMeshRenderer or ClassIDType.MeshFilter);
+        if (candidateInfos.Count == 0)
         {
             return;
         }
 
-        var meshesByGroupId = localRelations.ModelGroupMeshes
-            .GroupBy(m => m.GroupId, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var matchedGoPathIds = new List<long>();
+        var seenMatchedGos = new HashSet<long>();
 
-        foreach (var group in localRelations.ModelGroups
-            .OrderByDescending(g => string.Equals(g.GroupKind, "Animator", StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(g => g.Confidence))
+        using var localReader = sourceFile.reader.Clone();
+
+        for (int i = 0; i < candidateInfos.Count; i++)
         {
-            if (string.IsNullOrWhiteSpace(group.GroupId)
-                || seenGroups.Contains(group.GroupId)
-                || !meshesByGroupId.TryGetValue(group.GroupId, out var rawParts))
+            if ((i & 0x3F) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var obj = ReadEphemeralObject(sourceFile, localReader, candidateInfos[i], useLightweight: true);
+            if (obj is SkinnedMeshRenderer smr
+                && smr.m_Mesh != null
+                && !smr.m_Mesh.IsNull
+                && TryPPtrMatchTarget(sourceFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, mesh, meshId)
+                && smr.m_GameObject != null
+                && !smr.m_GameObject.IsNull
+                && smr.m_GameObject.m_FileID == 0)
+            {
+                if (seenMatchedGos.Add(smr.m_GameObject.m_PathID))
+                {
+                    matchedGoPathIds.Add(smr.m_GameObject.m_PathID);
+                }
+            }
+            else if (obj is MeshFilter mf
+                && mf.m_Mesh != null
+                && !mf.m_Mesh.IsNull
+                && TryPPtrMatchTarget(sourceFile, mf.m_Mesh.m_FileID, mf.m_Mesh.m_PathID, mesh, meshId)
+                && mf.m_GameObject != null
+                && !mf.m_GameObject.IsNull
+                && mf.m_GameObject.m_FileID == 0)
+            {
+                if (seenMatchedGos.Add(mf.m_GameObject.m_PathID))
+                {
+                    matchedGoPathIds.Add(mf.m_GameObject.m_PathID);
+                }
+            }
+        }
+
+        if (matchedGoPathIds.Count == 0)
+        {
+            return;
+        }
+
+        // Resolve enclosing Animator or top-most ancestor root Transform for each matched GameObject.
+        var discoveredRoots = new List<(long RootTransformPathId, long RootGoPathId, string RootGoName, long AnimatorPathId, bool IsAnimatorRoot)>();
+        var seenRoots = new HashSet<long>();
+
+        for (int m = 0; m < matchedGoPathIds.Count; m++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var startGo = ReadEphemeralLocalObject<GameObject>(sourceFile, localReader, matchedGoPathIds[m], ClassIDType.GameObject, useLightweight: false);
+            if (startGo?.m_Components == null)
             {
                 continue;
             }
 
-            if (!rawParts.Any(p => string.Equals(p.MeshAssetId, meshId, StringComparison.Ordinal)))
+            long startTrPathId = 0;
+            for (int c = 0; c < startGo.m_Components.Length; c++)
+            {
+                var compPtr = startGo.m_Components[c];
+                if (compPtr != null
+                    && !compPtr.IsNull
+                    && compPtr.m_FileID == 0
+                    && sourceFile.ObjectInfoDic != null
+                    && sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                    && compInfo != null
+                    && ClassIDTypeHelper.FromClassId(compInfo.classID) is ClassIDType.Transform or ClassIDType.RectTransform)
+                {
+                    startTrPathId = compPtr.m_PathID;
+                    break;
+                }
+            }
+
+            if (startTrPathId == 0)
             {
                 continue;
             }
 
-            var mappedParts = rawParts.Select(p =>
-            {
-                var handle = assetsManager.ProjectIndex?.GetHandle(p.MeshAssetId);
-                return new ModelGroupMeshInfo(
-                    p.GroupId,
-                    p.MeshAssetId,
-                    p.RendererAssetId,
-                    p.RendererType,
-                    p.GameObjectAssetId,
-                    p.GameObjectName,
-                    p.SlotIndex,
-                    p.Confidence,
-                    p.ConfidenceReason,
-                    p.LocalToWorldMatrix,
-                    handle?.Name ?? (string.Equals(p.MeshAssetId, meshId, StringComparison.Ordinal) ? mesh.m_Name ?? string.Empty : string.Empty),
-                    handle?.PathID ?? (string.Equals(p.MeshAssetId, meshId, StringComparison.Ordinal) ? mesh.m_PathID : 0L),
-                    handle?.ByteSize ?? 0L,
-                    (int)ClassIDType.Mesh);
-            }).ToList();
+            long curTrPathId = startTrPathId;
+            var visited = new HashSet<long>();
+            (long TrId, long GoId, string GoName, long AnimId) bestAnimator = default;
+            (long TrId, long GoId, string GoName) topRoot = default;
 
-            var groupMeshes = FilterActivePreviewModelGroupParts(mappedParts, meshId);
+            for (int depth = 0; curTrPathId != 0 && depth < 128 && visited.Add(curTrPathId); depth++)
+            {
+                var tr = ReadEphemeralLocalObject<Transform>(sourceFile, localReader, curTrPathId, expectedType: null, useLightweight: false);
+                if (tr == null)
+                {
+                    break;
+                }
+
+                long goId = (tr.m_GameObject != null && !tr.m_GameObject.IsNull && tr.m_GameObject.m_FileID == 0)
+                    ? tr.m_GameObject.m_PathID
+                    : 0;
+                GameObject? go = goId != 0
+                    ? ReadEphemeralLocalObject<GameObject>(sourceFile, localReader, goId, ClassIDType.GameObject, useLightweight: false)
+                    : null;
+                var goName = go?.m_Name ?? string.Empty;
+                topRoot = (curTrPathId, goId, goName);
+
+                if (go?.m_Components != null)
+                {
+                    for (int c = 0; c < go.m_Components.Length; c++)
+                    {
+                        var compPtr = go.m_Components[c];
+                        if (compPtr != null
+                            && !compPtr.IsNull
+                            && compPtr.m_FileID == 0
+                            && sourceFile.ObjectInfoDic != null
+                            && sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                            && compInfo != null
+                            && ClassIDTypeHelper.FromClassId(compInfo.classID) == ClassIDType.Animator)
+                        {
+                            // Keep walking up so nested Animators pick the enclosing root Animator (matching SemanticGraphService).
+                            bestAnimator = (curTrPathId, goId, goName, compPtr.m_PathID);
+                            break;
+                        }
+                    }
+                }
+
+                if (tr.m_Father == null || tr.m_Father.IsNull || tr.m_Father.m_FileID != 0)
+                {
+                    break;
+                }
+
+                curTrPathId = tr.m_Father.m_PathID;
+            }
+
+            if (bestAnimator.TrId != 0)
+            {
+                if (seenRoots.Add(bestAnimator.TrId))
+                {
+                    discoveredRoots.Add((bestAnimator.TrId, bestAnimator.GoId, bestAnimator.GoName ?? string.Empty, bestAnimator.AnimId, true));
+                }
+            }
+            else if (topRoot.TrId != 0)
+            {
+                if (seenRoots.Add(topRoot.TrId))
+                {
+                    discoveredRoots.Add((topRoot.TrId, topRoot.GoId, topRoot.GoName ?? string.Empty, 0, false));
+                }
+            }
+        }
+
+        // Prefer Animator roots first, matching previous ordering.
+        discoveredRoots.Sort(static (a, b) => b.IsAnimatorRoot.CompareTo(a.IsAnimatorRoot));
+
+        foreach (var root in discoveredRoots)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var rootGoId = root.RootGoPathId != 0
+                ? AssetHandle.BuildUniqueID(sourceFile, root.RootGoPathId)
+                : AssetHandle.BuildUniqueID(sourceFile, root.RootTransformPathId);
+            var groupId = root.IsAnimatorRoot
+                ? $"modelgroup:animator:{AssetHandle.BuildUniqueID(sourceFile, root.AnimatorPathId)}"
+                : $"modelgroup:sceneobject:{rootGoId}";
+            var groupKind = root.IsAnimatorRoot ? "Animator" : "SceneObject";
+            if (seenGroups.Contains(groupId))
+            {
+                continue;
+            }
+
+            var rawParts = new List<ModelGroupMeshInfo>();
+            var bfsVisited = new HashSet<long>();
+            var queue = new Queue<(long TransformPathId, AssetStudio.Matrix4x4 LocalToRoot, bool ParentActive, bool IsRoot)>();
+            queue.Enqueue((root.RootTransformPathId, CreateUnityIdentityMatrix(), true, true));
+            bfsVisited.Add(root.RootTransformPathId);
+            int slotIndex = 0;
+
+            while (queue.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (trPathId, parentMatrix, parentActive, isRoot) = queue.Dequeue();
+                var tr = ReadEphemeralLocalObject<Transform>(sourceFile, localReader, trPathId, expectedType: null, useLightweight: false);
+                if (tr == null)
+                {
+                    continue;
+                }
+
+                var currentMatrix = isRoot ? parentMatrix : parentMatrix * BuildUnityLocalMatrix(tr);
+                GameObject? go = tr.m_GameObject != null && !tr.m_GameObject.IsNull && tr.m_GameObject.m_FileID == 0
+                    ? ReadEphemeralLocalObject<GameObject>(sourceFile, localReader, tr.m_GameObject.m_PathID, ClassIDType.GameObject, useLightweight: false)
+                    : null;
+                bool effectiveActive = parentActive && (go == null || go.m_IsActive);
+
+                if (go?.m_Components != null)
+                {
+                    long meshFilterPathId = 0;
+                    long meshRendererPathId = 0;
+                    for (int c = 0; c < go.m_Components.Length; c++)
+                    {
+                        var compPtr = go.m_Components[c];
+                        if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
+                        {
+                            continue;
+                        }
+
+                        if (sourceFile.ObjectInfoDic == null
+                            || !sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                            || compInfo == null)
+                        {
+                            continue;
+                        }
+
+                        var compType = ClassIDTypeHelper.FromClassId(compInfo.classID);
+                        if (compType == ClassIDType.SkinnedMeshRenderer)
+                        {
+                            if (ReadEphemeralObject(sourceFile, localReader, compInfo, useLightweight: true) is SkinnedMeshRenderer smr
+                                && smr.m_Mesh != null
+                                && !smr.m_Mesh.IsNull)
+                            {
+                                var partMeshId = smr.m_Mesh.m_FileID == 0
+                                    ? AssetHandle.BuildUniqueID(sourceFile, smr.m_Mesh.m_PathID)
+                                    : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(sourceFile, smr.m_Mesh, ClassIDType.Mesh);
+                                if (!string.IsNullOrWhiteSpace(partMeshId))
+                                {
+                                    var handle = assetsManager.ProjectIndex?.GetHandle(partMeshId);
+                                    var confidence = effectiveActive ? (root.IsAnimatorRoot ? 100 : 85) : 35;
+                                    var reason = effectiveActive
+                                        ? (root.IsAnimatorRoot ? "Local Animator descendant" : "Local SceneObject descendant")
+                                        : "Local hierarchy descendant (inactive)";
+                                    rawParts.Add(new ModelGroupMeshInfo(
+                                        groupId,
+                                        partMeshId,
+                                        AssetHandle.BuildUniqueID(sourceFile, compInfo.m_PathID),
+                                        "SkinnedMeshRenderer",
+                                        AssetHandle.BuildUniqueID(sourceFile, go.m_PathID),
+                                        go.m_Name ?? string.Empty,
+                                        slotIndex++,
+                                        confidence,
+                                        reason,
+                                        AssetStudio.Modding.SemanticGraphService.MatrixToRowMajorArray(currentMatrix, omitIdentity: true),
+                                        handle?.Name ?? (string.Equals(partMeshId, meshId, StringComparison.Ordinal) ? mesh.m_Name ?? string.Empty : string.Empty),
+                                        handle?.PathID ?? (string.Equals(partMeshId, meshId, StringComparison.Ordinal) ? mesh.m_PathID : smr.m_Mesh.m_PathID),
+                                        handle?.ByteSize ?? 0L,
+                                        (int)ClassIDType.Mesh));
+                                }
+                            }
+                        }
+                        else if (compType == ClassIDType.MeshFilter && meshFilterPathId == 0)
+                        {
+                            meshFilterPathId = compPtr.m_PathID;
+                        }
+                        else if (compType == ClassIDType.MeshRenderer && meshRendererPathId == 0)
+                        {
+                            meshRendererPathId = compPtr.m_PathID;
+                        }
+                    }
+
+                    if (meshFilterPathId != 0)
+                    {
+                        var mf = ReadEphemeralLocalObject<MeshFilter>(sourceFile, localReader, meshFilterPathId, ClassIDType.MeshFilter, useLightweight: false);
+                        if (mf?.m_Mesh != null && !mf.m_Mesh.IsNull)
+                        {
+                            var partMeshId = mf.m_Mesh.m_FileID == 0
+                                ? AssetHandle.BuildUniqueID(sourceFile, mf.m_Mesh.m_PathID)
+                                : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(sourceFile, mf.m_Mesh, ClassIDType.Mesh);
+                            if (!string.IsNullOrWhiteSpace(partMeshId))
+                            {
+                                var handle = assetsManager.ProjectIndex?.GetHandle(partMeshId);
+                                var confidence = effectiveActive ? (root.IsAnimatorRoot ? 90 : 80) : 35;
+                                var reason = effectiveActive
+                                    ? (root.IsAnimatorRoot ? "Local Animator MeshRenderer descendant" : "Local SceneObject MeshRenderer descendant")
+                                    : "Local hierarchy MeshRenderer descendant (inactive)";
+                                rawParts.Add(new ModelGroupMeshInfo(
+                                    groupId,
+                                    partMeshId,
+                                    meshRendererPathId != 0 ? AssetHandle.BuildUniqueID(sourceFile, meshRendererPathId) : string.Empty,
+                                    "MeshRenderer",
+                                    AssetHandle.BuildUniqueID(sourceFile, go.m_PathID),
+                                    go.m_Name ?? string.Empty,
+                                    slotIndex++,
+                                    confidence,
+                                    reason,
+                                    AssetStudio.Modding.SemanticGraphService.MatrixToRowMajorArray(currentMatrix, omitIdentity: true),
+                                    handle?.Name ?? (string.Equals(partMeshId, meshId, StringComparison.Ordinal) ? mesh.m_Name ?? string.Empty : string.Empty),
+                                    handle?.PathID ?? (string.Equals(partMeshId, meshId, StringComparison.Ordinal) ? mesh.m_PathID : mf.m_Mesh.m_PathID),
+                                    handle?.ByteSize ?? 0L,
+                                    (int)ClassIDType.Mesh));
+                            }
+                        }
+                    }
+                }
+
+                if (tr.m_Children != null)
+                {
+                    for (int c = 0; c < tr.m_Children.Length; c++)
+                    {
+                        var childPtr = tr.m_Children[c];
+                        if (childPtr != null && !childPtr.IsNull && childPtr.m_FileID == 0 && bfsVisited.Add(childPtr.m_PathID))
+                        {
+                            queue.Enqueue((childPtr.m_PathID, currentMatrix, effectiveActive, false));
+                        }
+                    }
+                }
+            }
+
+            if (rawParts.Count < 2 || !rawParts.Any(p => string.Equals(p.MeshAssetId, meshId, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            var groupMeshes = FilterActivePreviewModelGroupParts(rawParts, meshId);
             var meshIds = groupMeshes
                 .Select(item => item.MeshAssetId)
                 .Where(id => !string.IsNullOrWhiteSpace(id))
@@ -429,7 +1068,7 @@ public partial class MainWindow
                 continue;
             }
 
-            seenGroups.Add(group.GroupId);
+            seenGroups.Add(groupId);
             var partSignature = string.Join("\u001f", groupMeshes.Select(part => $"{part.MeshAssetId}:{part.RendererAssetId}:{part.SlotIndex}"));
             if (!seenGroupPartSignatures.Add(partSignature))
             {
@@ -438,27 +1077,26 @@ public partial class MainWindow
 
             var representative = SelectRepresentativeModelGroupMesh(groupMeshes);
             var representativeMeshId = representative?.MeshAssetId ?? meshId;
-            var groupName = !string.IsNullOrWhiteSpace(group.GroupName)
-                ? group.GroupName
-                : !string.IsNullOrWhiteSpace(group.RootGameObjectName)
-                    ? group.RootGameObjectName
-                    : GetPreviewHandleName(representativeMeshId, "Model");
+            var groupName = !string.IsNullOrWhiteSpace(root.RootGoName)
+                ? root.RootGoName
+                : GetPreviewHandleName(representativeMeshId, "Model");
             var representativeName = !string.IsNullOrWhiteSpace(representative?.MeshName)
                 ? representative!.MeshName
                 : GetPreviewHandleName(representativeMeshId, "Mesh");
+            var groupConfidence = groupMeshes.Max(p => p.Confidence);
 
             candidates.Add(new PreviewCandidateItem
             {
                 Mesh = string.Equals(representativeMeshId, meshId, StringComparison.Ordinal) ? mesh : null,
                 MeshId = representativeMeshId,
-                ModelGroupId = group.GroupId,
+                ModelGroupId = groupId,
                 ModelGroupName = groupName,
-                ModelGroupKind = group.GroupKind,
+                ModelGroupKind = groupKind,
                 ModelGroupMeshIds = meshIds,
                 ModelGroupMeshInfos = groupMeshes.ToArray(),
                 ModelGroupTransforms = groupMeshes.Select(part => part.TransformMatrix).ToArray(),
                 ModelGroupMeshCount = meshIds.Length,
-                ModelGroupConfidence = group.Confidence,
+                ModelGroupConfidence = groupConfidence,
                 Label = $"Model group: {groupName} ({meshIds.Length:N0} parts) -> {representativeName}"
             });
         }
@@ -824,7 +1462,7 @@ public partial class MainWindow
             return;
         }
 
-        var meshPreviewId = texturePreviewIdCounter;
+        var token = BeginAsyncPreviewRequest(out var requestId, out var meshPreviewId);
         var localAssetItem = AssetListDataGrid.SelectedItem as AssetItem;
         var includeMeshInfo = ViewModel.Options.DisplayInfo;
         PreviewSession.ActivateSurface(
@@ -839,12 +1477,14 @@ public partial class MainWindow
             SetPreviewInfoOverlay("Loading model group details...");
         }
 
-        Task.Run(() =>
+        _ = Task.Run(async () =>
         {
             try
             {
+                token.ThrowIfCancellationRequested();
                 foreach (var mesh in meshes)
                 {
+                    token.ThrowIfCancellationRequested();
                     mesh.EnsureProcessed();
                 }
 
@@ -918,7 +1558,7 @@ public partial class MainWindow
 
                 for (var partIdx = 0; partIdx < meshes.Count; partIdx++)
                 {
-                    if (meshPreviewId != texturePreviewIdCounter)
+                    if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                     {
                         return;
                     }
@@ -982,11 +1622,11 @@ public partial class MainWindow
                     }
                     else
                     {
-                        var materials = FindMaterialsForMeshPreview(mesh, partRendererId);
+                        var materials = FindMaterialsForMeshPreview(mesh, partRendererId, token);
                         if (!materials.Any(m => m != null))
                         {
-                            EnsureMeshPreviewDependenciesLoaded(mesh);
-                            materials = FindMaterialsForMeshPreview(mesh, partRendererId);
+                            EnsureMeshPreviewDependenciesLoaded(mesh, token);
+                            materials = FindMaterialsForMeshPreview(mesh, partRendererId, token);
                         }
 
                         var slotCount = Math.Max(mesh.m_SubMeshes?.Length ?? 0, materials.Count);
@@ -1038,7 +1678,7 @@ public partial class MainWindow
                     });
                 }
 
-                if (meshPreviewId != texturePreviewIdCounter)
+                if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                 {
                     return;
                 }
@@ -1053,13 +1693,13 @@ public partial class MainWindow
                 var infoText = includeMeshInfo
                     ? FormatModelGroupPreviewSummaryWithNames(candidate, meshes, localAssetItem, allMaterialNames)
                     : string.Empty;
-                var loadedSnapshotReady = new System.Threading.ManualResetEventSlim(false);
+                var loadedSnapshotReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
                 Dispatcher.UIThread.Post(() =>
                 {
                     try
                     {
-                        if (meshPreviewId != texturePreviewIdCounter)
+                        if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                         {
                             return;
                         }
@@ -1092,28 +1732,37 @@ public partial class MainWindow
                     }
                     finally
                     {
-                        loadedSnapshotReady.Set();
+                        loadedSnapshotReady.TrySetResult(true);
                     }
                 });
 
                 if (hasTextures)
                 {
-                    loadedSnapshotReady.Wait(TimeSpan.FromSeconds(5));
-                    if (meshPreviewId == texturePreviewIdCounter)
+                    try
+                    {
+                        await loadedSnapshotReady.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                    }
+
+                    if (IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                     {
                         StreamSnapshotTexturesToGpu(
                             pbrSnapshot,
-                            shouldCancel: () => IsWindowClosingOrClosed || meshPreviewId != texturePreviewIdCounter);
+                            shouldCancel: () => IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, meshPreviewId, token));
                     }
                 }
-                loadedSnapshotReady.Dispose();
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
                 logger.Log(LoggerEvent.Error, $"Model group preview failed for {candidate.ModelGroupName}: {ex.Message}");
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (meshPreviewId == texturePreviewIdCounter)
+                    if (IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                     {
                         _activeMeshMaterialsLoading = false;
                         PreviewSession.IsLoading = false;
@@ -1122,7 +1771,7 @@ public partial class MainWindow
                     }
                 });
             }
-        });
+        }, token);
     }
 
     private string FormatModelGroupPreviewSummaryWithNames(
@@ -2012,11 +2661,7 @@ public partial class MainWindow
                 continue;
             }
 
-            AssetStudio.Object[] objs;
-            lock (file)
-            {
-                objs = file.Objects.ToArray();
-            }
+            var objs = file.SnapshotObjects();
 
             var animators = objs.OfType<Animator>().ToList();
             if (animators.Count == 0)

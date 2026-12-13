@@ -29,7 +29,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private RenderWorkItem? _pendingRender;
     private CancellationTokenSource? _activeRenderCts;
     private long _workEpoch;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public Scene3DShaderViewWorker()
         : this(static () => new D3D11ShaderPreviewRenderer.SceneRenderer(), DefaultUploadBudgetMs)
@@ -91,6 +91,25 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     internal Task Completion => _exitCompletion.Task;
+
+    public ShaderPreviewTexture? TryGetUploadedTextureStub(
+        string assetCacheKey,
+        bool srgb,
+        ShaderPreviewTextureDimension? dimension)
+    {
+        if (_disposed || string.IsNullOrEmpty(assetCacheKey))
+        {
+            return null;
+        }
+
+        var renderer = Volatile.Read(ref _renderer);
+        if (renderer == null || _disposed)
+        {
+            return null;
+        }
+
+        return renderer.TryGetUploadedTextureStub(assetCacheKey, srgb, dimension);
+    }
 
     public Task<T> InvokeAsync<T>(Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work) =>
         EnqueueUploadAsync(work, CancellationToken.None);
@@ -322,16 +341,16 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
         finally
         {
+            var renderer = Interlocked.Exchange(ref _renderer, null);
             try
             {
-                _renderer?.Dispose();
+                renderer?.Dispose();
             }
             catch
             {
             }
             finally
             {
-                _renderer = null;
                 CancelRemainingItemsOnExit();
                 _exitCompletion.TrySetResult();
             }
@@ -441,8 +460,18 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
     }
 
-    private D3D11ShaderPreviewRenderer.SceneRenderer GetOrCreateRenderer() =>
-        _renderer ??= _rendererFactory();
+    private D3D11ShaderPreviewRenderer.SceneRenderer GetOrCreateRenderer()
+    {
+        var existing = Volatile.Read(ref _renderer);
+        if (existing != null)
+        {
+            return existing;
+        }
+
+        var created = _rendererFactory();
+        Volatile.Write(ref _renderer, created);
+        return created;
+    }
 
     private void CancelActiveRenderLocked()
     {

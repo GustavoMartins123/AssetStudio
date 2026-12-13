@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Threading;
 using AssetStudio;
@@ -28,8 +29,8 @@ public partial class MainWindow
         }
 
         currentPreviewTexture = null;
-        var currentId = ++texturePreviewIdCounter;
-        PreviewSession.SyncPreviewVersion(currentId);
+        var currentId = Interlocked.Increment(ref texturePreviewIdCounter);
+        var token = BeginAsyncPreviewRequest(out var requestId, out _);
         var initialText = $"Material: {m_Material.m_Name}\n\nLoading material preview...";
         PreviewSession.ActivateSurface(
             PreviewSurfaceKind.Material,
@@ -44,10 +45,11 @@ public partial class MainWindow
         ClearPreviewInfoOverlay();
         StatusStripUpdate("Loading material preview...");
 
-        Task.Run(() =>
+        _ = Task.Run(() =>
         {
             try
             {
+                token.ThrowIfCancellationRequested();
                 // Cache-first lookup via v15 MaterialCache / MaterialTextures (WAL read works even during connections build).
                 MaterialCacheEntryInfo? cachedEntry = null;
                 var folderPath = GetCurrentCacheFolderPath();
@@ -63,12 +65,16 @@ public partial class MainWindow
                     cachedEntry = _sqliteCache.LoadMaterialCacheEntry(folderPath, signature, materialAssetId);
                 }
 
-                // Only materialize local material file references on cache miss; never scan all 50 preloaded files.
+                // Resolve ONLY the target material's own parent chain and texture slots on cache miss.
                 if (cachedEntry == null || string.IsNullOrWhiteSpace(cachedEntry.MainTextureAssetId))
                 {
                     try
                     {
-                        EnsureMaterialPreviewDependenciesLoaded(m_Material);
+                        EnsureMaterialPreviewDependenciesLoaded(m_Material, token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
                     }
                     catch (Exception ex)
                     {
@@ -76,8 +82,9 @@ public partial class MainWindow
                     }
                 }
 
+                token.ThrowIfCancellationRequested();
                 var previewData = BuildMaterialPreviewData(m_Material);
-                if (currentId != texturePreviewIdCounter)
+                if (!IsPreviewRequestCurrent(requestId, currentId, token))
                 {
                     return;
                 }
@@ -95,37 +102,48 @@ public partial class MainWindow
                 {
                     Dispatcher.UIThread.Post(() =>
                     {
-                        if (currentId != texturePreviewIdCounter || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                        if (!IsPreviewRequestCurrent(requestId, currentId, token) || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
                         {
                             return;
                         }
                         var projectPipelineHint = GetDetectedProjectRenderPipelineHint();
                         OpenMaterialShaderPreview(
                             previewData.InfoText,
-                            token => PrepareShaderScene(
+                            shaderToken => PrepareShaderScene(
                                 ResolveShaderPreviewReference(m_Material.m_Shader, m_Material.assetsFile ??
-                                    throw new InvalidOperationException("The material has no serialized source."), token), m_Material, token, projectPipelineHint),
+                                    throw new InvalidOperationException("The material has no serialized source."), shaderToken), m_Material, shaderToken, projectPipelineHint),
                             shaderName: previewData.ResolvedShaderName,
                             unityVersion: m_Material.version,
                             isMaterial: true,
                             fallbackOnD3D11Error: m_Material.version is [7000, 0, ..] && previewData.ResolvedShaderName == "GUI/Text Shader"
                                 ? null : d3d11Error =>
                             {
-                                var fallbackId = ++texturePreviewIdCounter;
-                                PreviewSession.SyncPreviewVersion(fallbackId);
-                                Task.Run(() => RenderMaterialFallbackPreview(assetItem, m_Material, previewData, cachedEntry, fallbackId, d3d11Error));
+                                var fallbackId = Interlocked.Increment(ref texturePreviewIdCounter);
+                                var fallbackToken = BeginAsyncPreviewRequest(out var fallbackRequestId, out _);
+                                _ = Task.Run(() => RenderMaterialFallbackPreview(
+                                    assetItem,
+                                    m_Material,
+                                    previewData,
+                                    cachedEntry,
+                                    fallbackId,
+                                    d3d11Error,
+                                    fallbackRequestId,
+                                    fallbackToken), fallbackToken);
                             });
                     });
                     return;
                 }
 
-                RenderMaterialFallbackPreview(assetItem, m_Material, previewData, cachedEntry, currentId, d3d11FailureReason: null);
+                RenderMaterialFallbackPreview(assetItem, m_Material, previewData, cachedEntry, currentId, d3d11FailureReason: null, requestId, token);
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (currentId == texturePreviewIdCounter && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                    if (IsPreviewRequestCurrent(requestId, currentId, token) && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
                     {
                         TextPreviewBox.Text = $"Material: {m_Material.m_Name}\n\n[Error loading material preview: {ex.Message}]";
                         TextPreviewBox.IsVisible = true;
@@ -137,7 +155,7 @@ public partial class MainWindow
                     }
                 });
             }
-        });
+        }, token);
     }
 
     private const int MaxPbrSecondaryTextureDimension = 512;
@@ -148,11 +166,14 @@ public partial class MainWindow
         MaterialPreviewData previewData,
         MaterialCacheEntryInfo? cachedEntry,
         long currentId,
-        string? d3d11FailureReason)
+        string? d3d11FailureReason,
+        long requestId = 0,
+        CancellationToken cancellationToken = default)
     {
         TexturePreviewImageResult? previewImage = null;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var pbrSurface = previewData.PbrSurface
                 ?? MaterialPbrApproximationResolver.Resolve(m_Material, previewData.ResolvedShaderName);
 
@@ -282,11 +303,16 @@ public partial class MainWindow
             }
 
             // Decode auxiliary PBR maps (Normal, Mask/MetallicRoughness/Specular, Occlusion, Emission).
+            cancellationToken.ThrowIfCancellationRequested();
             var normalPayload = TryLoadSecondaryPbrTexturePayload(previewData.NormalTexture);
+            cancellationToken.ThrowIfCancellationRequested();
             var maskSourceTex = previewData.MaskOrMetallicRoughnessTexture ?? previewData.SpecularTexture;
             var maskPayload = TryLoadSecondaryPbrTexturePayload(maskSourceTex);
+            cancellationToken.ThrowIfCancellationRequested();
             var occlusionPayload = TryLoadSecondaryPbrTexturePayload(previewData.OcclusionTexture);
+            cancellationToken.ThrowIfCancellationRequested();
             var emissionPayload = TryLoadSecondaryPbrTexturePayload(previewData.EmissionTexture);
+            cancellationToken.ThrowIfCancellationRequested();
 
             var pbrPayload = new MaterialPbrPreviewPayload(
                 pbrSurface,
@@ -315,7 +341,9 @@ public partial class MainWindow
             {
                 try
                 {
-                    if (currentId != texturePreviewIdCounter
+                    if (cancellationToken.IsCancellationRequested
+                        || (requestId != 0 && !_previewRequestCoordinator.IsCurrent(requestId))
+                        || currentId != texturePreviewIdCounter
                         || (!ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem)
                             && !ReferenceEquals(_dockedMaterialEditorItem, assetItem)))
                     {
@@ -381,11 +409,17 @@ public partial class MainWindow
                 }
             });
         }
+        catch (OperationCanceledException)
+        {
+        }
         catch (Exception ex)
         {
             Dispatcher.UIThread.Post(() =>
             {
-                if (currentId == texturePreviewIdCounter && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                if (!cancellationToken.IsCancellationRequested
+                    && (requestId == 0 || _previewRequestCoordinator.IsCurrent(requestId))
+                    && currentId == texturePreviewIdCounter
+                    && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
                 {
                     PreviewSession.IsLoading = false;
                     TextPreviewBox.Text = $"Material: {m_Material.m_Name}\n\n[Error loading material preview: {ex.Message}]";

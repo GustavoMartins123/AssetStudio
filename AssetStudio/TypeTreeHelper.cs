@@ -2459,6 +2459,11 @@ namespace AssetStudio
                     {
                         return RendererBinaryProbeResult.Fallback("Truncated Renderer probe anchor PPtrs.");
                     }
+                    if (reader.m_Version >= SerializedFileFormatVersion.SharedTypeTrees
+                        && (!Advance(ref pos, 2, limit) || !Align4(ref pos, limit)))
+                    {
+                        return RendererBinaryProbeResult.Fallback("Truncated Unity 7000+ Renderer.m_GlobalIlluminationMeshLod.");
+                    }
                 }
                 else if (version[0] > 3 || (version[0] == 3 && version[1] >= 5))
                 {
@@ -2718,6 +2723,23 @@ namespace AssetStudio
             {
                 target.m_SmallMeshCulling = smallMeshCulling;
             }
+            if (TryExtractByte(dict, "m_VirtualGeometry", out var virtualGeometry)
+                || TryExtractByte(dict, "m_virtualGeometry", out virtualGeometry))
+            {
+                target.m_VirtualGeometry = virtualGeometry;
+            }
+            if (TryExtractByte(dict, "m_ShadingRate", out var shadingRate))
+            {
+                target.m_ShadingRate = shadingRate;
+            }
+            if (TryExtractByte(dict, "m_ForceDisableGRD", out var forceDisableGrd))
+            {
+                target.m_ForceDisableGRD = forceDisableGrd;
+            }
+            if (TryExtractByte(dict, "m_ForceDisableSmallMeshCull", out var forceDisableSmallMeshCull))
+            {
+                target.m_ForceDisableSmallMeshCull = forceDisableSmallMeshCull;
+            }
             if (TryExtractInt16(dict, "m_ForceMeshLod", out var forceMeshLod))
             {
                 target.m_ForceMeshLod = forceMeshLod;
@@ -2725,6 +2747,10 @@ namespace AssetStudio
             if (TryExtractSingle(dict, "m_MeshLodSelectionBias", out var lodBias))
             {
                 target.m_MeshLodSelectionBias = lodBias;
+            }
+            if (TryExtractUInt16(dict, "m_GlobalIlluminationMeshLod", out var globalIlluminationMeshLod))
+            {
+                target.m_GlobalIlluminationMeshLod = globalIlluminationMeshLod;
             }
             if (TryExtractUInt32(dict, "m_RenderingLayerMask", out var renderingLayerMask))
             {

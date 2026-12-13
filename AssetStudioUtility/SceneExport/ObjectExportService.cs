@@ -1338,6 +1338,7 @@ public static class ObjectExportService
                     using var localReader = file.reader.Clone();
                     var objReader = new ObjectReader(localReader, file, info);
                     var created = AssetsManager.CreateObjectFromReader(objReader);
+                    created.DetachTemporaryReader();
                     file.AddObject(created);
                     if (handle != null)
                     {

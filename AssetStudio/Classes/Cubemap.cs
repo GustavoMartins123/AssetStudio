@@ -24,6 +24,12 @@ namespace AssetStudio
             }
         }
 
+        public override void DetachTemporaryReader()
+        {
+            base.DetachTemporaryReader();
+            Image?.DetachTemporaryReader();
+        }
+
         private Texture2D CreateEmptyFallbackImage(ObjectReader sourceReader)
         {
             var fallback = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));

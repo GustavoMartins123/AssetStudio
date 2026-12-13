@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -1413,8 +1414,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private PackedUrpAdditionalLights? _cachedPackedAdditionalLinear;
         private long _packedAdditionalGeneration;
         private long _drawSeq;
+        private static readonly ShaderPreviewTextureDimension[] ResidentStubProbeDimensions =
+        [
+            ShaderPreviewTextureDimension.Texture2D,
+            ShaderPreviewTextureDimension.Cube,
+            ShaderPreviewTextureDimension.Texture2DArray,
+            ShaderPreviewTextureDimension.Texture3D,
+            ShaderPreviewTextureDimension.TextureCubeArray
+        ];
+
         private readonly ConditionalWeakTable<ShaderPreviewTexture, UploadedTextureRefEntry> _texturesByReference = new();
         private readonly Dictionary<SharedTextureKey, ShaderPreviewRenderer.GpuTexture> _sharedTextures = new();
+        private readonly ConcurrentDictionary<(string AssetCacheKey, bool Srgb, ShaderPreviewTextureDimension Dimension), ShaderPreviewTexture> _residentTextureStubs = new();
         private readonly List<GpuTextureHandle> _targetTextures = new();
         private readonly List<GpuSamplerHandle> _targetSamplers = new();
         private readonly List<Scene3DShaderDraw> _visibleScratch = new();
@@ -1434,7 +1445,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private Half[]? _hdrReadbackScratch;
         private int _targetWidth, _targetHeight;
         private bool _linearTargets, _linearMaterials, _targetsUnified;
-        private bool _disposed;
+        private volatile bool _disposed;
         private long _frameId;
         private float _lastFrameTime;
         private bool _hasLastFrameTime;

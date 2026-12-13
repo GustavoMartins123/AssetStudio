@@ -267,10 +267,38 @@ namespace AssetStudio
                 case 52: // R32G32B32A32_SFloat
                     textureFormat = TextureFormat.RGBAFloat;
                     return true;
-                case 58: // B8G8R8A8_SRGB
+                case 54: // Alpha8_UNorm (internal Unity GraphicsFormat for TextureFormat.Alpha8)
+                    textureFormat = TextureFormat.Alpha8;
+                    return true;
+                case 56: // B8G8R8_SRGB
+                case 58: // B8G8R8_UNorm
+                case 60: // B8G8R8_SNorm
+                    textureFormat = TextureFormat.BGR24;
+                    return true;
+                case 57: // B8G8R8A8_SRGB
                 case 59: // B8G8R8A8_UNorm
-                case 60: // B8G8R8A8_SNorm
+                case 61: // B8G8R8A8_SNorm
                     textureFormat = TextureFormat.BGRA32;
+                    return true;
+                case 66: // R4G4B4A4_UNormPack16
+                    textureFormat = TextureFormat.RGBA4444;
+                    return true;
+                case 67: // B4G4R4A4_UNormPack16
+                    textureFormat = TextureFormat.ARGB4444;
+                    return true;
+                case 68: // R5G6B5_UNormPack16
+                case 69: // B5G6R5_UNormPack16
+                    textureFormat = TextureFormat.RGB565;
+                    return true;
+                case 73: // E5B9G9R9_UFloatPack32
+                    textureFormat = TextureFormat.RGB9e5Float;
+                    return true;
+                case 87: // A8R8G8B8_SRGB (internal Unity GraphicsFormat for sRGB TextureFormat.ARGB32)
+                case 88: // A8R8G8B8_UNorm (internal Unity GraphicsFormat for linear TextureFormat.ARGB32)
+                    textureFormat = TextureFormat.ARGB32;
+                    return true;
+                case 89: // A32R32G32B32_SFloat (internal Unity GraphicsFormat for TextureFormat.ARGBFloat)
+                    textureFormat = TextureFormat.ARGBFloat;
                     return true;
                 case 96: // RGBA_DXT1_SRGB
                 case 97: // RGBA_DXT1_UNorm
@@ -366,6 +394,9 @@ namespace AssetStudio
                 case 139: // RGBA_ASTC12X12_SRGB
                 case 140: // RGBA_ASTC12X12_UNorm
                     textureFormat = TextureFormat.ASTC_RGBA_12x12;
+                    return true;
+                case 141: // YUV2
+                    textureFormat = TextureFormat.YUY2;
                     return true;
                 case 145: // RGBA_ASTC4X4_UFloat
                     textureFormat = TextureFormat.ASTC_HDR_4x4;

@@ -20,12 +20,16 @@ public partial class MainWindow
         _previewRequestCoordinator.CancelCurrent();
         _dumpRequestCoordinator.CancelCurrent();
         _referencesRequestCoordinator.CancelCurrent();
+        _scriptRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
         _animationRigPreviewCache.Clear();
         ClearPreparedCompositePreviewCache();
         treeSearchSession.Invalidate();
         appliedTreeSearchMatches = null;
+        CloseAllDockedEditors(restoreLivePreview: false);
+        VideoReset(clearTempCache: true);
         ClearPreview();
+        ResetAssetGalleryThumbnails();
         ReleaseGlPreviewResources();
         _sqliteCache.ReleaseReadConnections();
         assetsManager.DecompressionCache = null;
@@ -37,22 +41,7 @@ public partial class MainWindow
             preloaderCts = null;
             preloadedUniqueIds.Clear();
         }
-        lock (previewCacheLock)
-        {
-            meshToMaterialsCache = null;
-            meshAssociatedRenderersCache = null;
-            meshSourceTypesCache = null;
-            materialMainTextureCache = null;
-            materialPreviewMaterialCache = null;
-            materialTextureSlotsCache = null;
-            objectToAssetItemCache = null;
-            animationClipAvatarCache = null;
-            avatarMeshCache = null;
-            avatarMeshesCache = null;
-            meshAvatarCache = null;
-            meshSkinnedRenderersCache = null;
-            animationClipTransformBindingsCache = null;
-        }
+        ResetPreviewRelationCaches();
         Volatile.Write(ref _spriteDependenciesLoadedFor, null);
         SpriteHelper.ClearAtlasCache();
         AssetExportHelper.ClearShaderGuidCache();
@@ -170,10 +159,89 @@ public partial class MainWindow
         PreviewSession.PreviewMetadataSummary = string.Empty;
     }
 
+    private int _lazyLruEvictScheduled;
+
+    private void ScheduleLazyLruEviction(bool keepAtLeastOne)
+    {
+        if (!assetsManager.LazyLoading)
+        {
+            return;
+        }
+
+        var scheduledVersion = Volatile.Read(ref texturePreviewIdCounter);
+        if (Interlocked.Exchange(ref _lazyLruEvictScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                // If another preview already started before this background eviction ran,
+                // preserve at least the freshly loaded entry so it is never evicted underneath it.
+                var effectiveKeepAtLeastOne = keepAtLeastOne
+                    || Volatile.Read(ref texturePreviewIdCounter) != scheduledVersion;
+                if (assetsManager.LazyLoading)
+                {
+                    assetsManager.LruCache.EvictToBudget(keepAtLeastOne: effectiveKeepAtLeastOne);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _lazyLruEvictScheduled, 0);
+            }
+        });
+    }
+
+    private void ClearCurrentPreviewAssetPins()
+    {
+        currentPreviewTexture = null;
+        currentPreviewSprite = null;
+        ResetTextureArrayPreview();
+        ResetTextureMipmapPreview();
+        Volatile.Write(ref _spriteDependenciesLoadedFor, null);
+        currentPreviewMesh = null;
+        currentPreviewAvatar = null;
+        currentPreviewAnimationClip = null;
+        currentPreviewAudioClip = null;
+        currentPreviewVideoClip = null;
+    }
+
+    private void ClearPreviewOverlaysAndControls()
+    {
+        PreviewSession.ShaderPreview.Clear();
+        PreviewSession.ClearShaderPreviewDiagnostic();
+        ApplyAvatarPreviewControlSettings();
+        HidePreviewGeometryControls();
+        ClearMeshMaterialControls();
+        ClearPreviewCandidateControls();
+        ClearPreviewCacheBadge();
+        ClearPreviewInfoOverlay();
+    }
+
     private void ClearPreview(string message = "[Preview Panel]")
     {
         _lastPreviewedAssetUniqueId = null;
-        PreviewSession.ShaderPreview.Clear();
+        _2dAnimWasPlayingBeforeTabSwitch = false;
+        _scene3DAnimWasPlayingBeforeTabSwitch = false;
+
+        // Cancel in-flight preview work BEFORE tearing down surfaces or scheduling LRU eviction.
+        _previewRequestCoordinator.CancelCurrent();
+        _animationPreviewCoordinator.CancelCurrent();
+        _previewResolutionCoordinator.ClearActivePreview();
+        var nextVersion = Interlocked.Increment(ref texturePreviewIdCounter);
+        PreviewSession.SyncPreviewVersion(nextVersion);
+        PreviewSession.CancelPendingPreview();
+
+        CloseAllDockedEditors(restoreLivePreview: false);
+        ClearScene3DAndLive2DPreviewState();
+        ClearUiAndParticlePreviewState();
+        PreviewSession.ClearMonoBehaviourTree();
+        PreviewSession.ClearGameObjectInspector();
         Stop2DAnimation();
         TextPreviewBox.Text = string.Empty;
         TextPreviewBox.IsVisible = false;
@@ -190,39 +258,23 @@ public partial class MainWindow
             GLPreviewControl.StopAnimation();
             GLPreviewControl.IsVisible = false;
         }
-        ApplyAvatarPreviewControlSettings();
-        HidePreviewGeometryControls();
-        ClearMeshMaterialControls();
-        ClearPreviewCandidateControls();
-        ClearPreviewCacheBadge();
         HideAnimationPlayback();
         if (TextureGLPreview != null)
         {
             TextureGLPreview.IsVisible = false;
         }
-        ClearPreviewInfoOverlay();
+        ClearPreviewOverlaysAndControls();
         AudioReset();
         VideoReset();
-        currentPreviewTexture = null;
-        currentPreviewSprite = null;
-        ResetTextureArrayPreview();
-        ResetTextureMipmapPreview();
-        Volatile.Write(ref _spriteDependenciesLoadedFor, null);
-        currentPreviewMesh = null;
-        currentPreviewAvatar = null;
-        currentPreviewAnimationClip = null;
-        currentPreviewAudioClip = null;
-        currentPreviewVideoClip = null;
-        _previewRequestCoordinator.CancelCurrent();
-        _animationPreviewCoordinator.CancelCurrent();
-        Interlocked.Increment(ref texturePreviewIdCounter); // Cancel any running background image decoding task
-        _previewResolutionCoordinator.ClearActivePreview();
+        ClearCurrentPreviewAssetPins();
+        PreviewSession.ActivateSurface(PreviewSurfaceKind.None, asset: null, title: message, isLoading: false);
         for (int i = 0; i < 4; i++)
         {
             textureChannels[i] = true;
         }
         PreviewLabel.Text = message;
         PreviewLabel.IsVisible = true;
+        ScheduleLazyLruEviction(keepAtLeastOne: false);
     }
 
     private void ReleaseGlPreviewResources()

@@ -22,6 +22,7 @@ namespace AssetStudio
         public BuildType? buildType;
         public List<Object> Objects;
         public Dictionary<long, Object> ObjectsDic;
+        private Dictionary<long, int>? _objectListIndexByPathId;
         public CompactObjectInfoDictionary ObjectInfoDic;
         private readonly object objectCollectionLock = new object();
 
@@ -1082,8 +1083,10 @@ namespace AssetStudio
                     return;
                 }
 
+                int index = Objects.Count;
                 Objects.Add(obj);
                 ObjectsDic.Add(obj.m_PathID, obj);
+                (_objectListIndexByPathId ??= new Dictionary<long, int>())[obj.m_PathID] = index;
             }
         }
 
@@ -1128,10 +1131,83 @@ namespace AssetStudio
 
         public void RemoveObject(Object obj)
         {
+            if (obj == null)
+            {
+                return;
+            }
+
             lock (objectCollectionLock)
             {
-                Objects.Remove(obj);
-                ObjectsDic.Remove(obj.m_PathID);
+                bool removedFromDic = false;
+                if (ObjectsDic.TryGetValue(obj.m_PathID, out var current) && ReferenceEquals(current, obj))
+                {
+                    ObjectsDic.Remove(obj.m_PathID);
+                    removedFromDic = true;
+                }
+
+                bool removedFromList = false;
+                if (_objectListIndexByPathId != null
+                    && _objectListIndexByPathId.TryGetValue(obj.m_PathID, out int idx)
+                    && (uint)idx < (uint)Objects.Count
+                    && ReferenceEquals(Objects[idx], obj))
+                {
+                    _objectListIndexByPathId.Remove(obj.m_PathID);
+                    int lastIdx = Objects.Count - 1;
+                    if (idx != lastIdx)
+                    {
+                        var lastObj = Objects[lastIdx];
+                        Objects[idx] = lastObj;
+                        _objectListIndexByPathId[lastObj.m_PathID] = idx;
+                    }
+                    Objects.RemoveAt(lastIdx);
+                    removedFromList = true;
+                }
+                else
+                {
+                    int fallbackIdx = Objects.IndexOf(obj);
+                    if (fallbackIdx >= 0)
+                    {
+                        if (_objectListIndexByPathId != null
+                            && _objectListIndexByPathId.TryGetValue(obj.m_PathID, out int mappedIdx)
+                            && mappedIdx == fallbackIdx)
+                        {
+                            _objectListIndexByPathId.Remove(obj.m_PathID);
+                        }
+
+                        int lastIdx = Objects.Count - 1;
+                        if (fallbackIdx != lastIdx)
+                        {
+                            var lastObj = Objects[lastIdx];
+                            Objects[fallbackIdx] = lastObj;
+                            if (_objectListIndexByPathId != null
+                                && _objectListIndexByPathId.TryGetValue(lastObj.m_PathID, out int lastMappedIdx)
+                                && lastMappedIdx == lastIdx)
+                            {
+                                _objectListIndexByPathId[lastObj.m_PathID] = fallbackIdx;
+                            }
+                        }
+                        Objects.RemoveAt(lastIdx);
+                        removedFromList = true;
+                    }
+                }
+
+                if (!removedFromList && !removedFromDic)
+                {
+                    return;
+                }
+
+                if (Objects.Count == 0)
+                {
+                    Objects.TrimExcess();
+                    ObjectsDic.TrimExcess();
+                    _objectListIndexByPathId = null;
+                }
+                else if (Objects.Capacity > 65_536 && Objects.Count * 8 < Objects.Capacity)
+                {
+                    Objects.TrimExcess();
+                    ObjectsDic.TrimExcess();
+                    _objectListIndexByPathId?.TrimExcess();
+                }
             }
         }
 
@@ -1149,6 +1225,7 @@ namespace AssetStudio
                 Objects.TrimExcess();
                 ObjectsDic.Clear();
                 ObjectsDic.TrimExcess();
+                _objectListIndexByPathId = null;
                 return cleared;
             }
         }

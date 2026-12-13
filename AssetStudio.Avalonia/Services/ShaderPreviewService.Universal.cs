@@ -190,6 +190,7 @@ internal static partial class ShaderPreviewService
 
         var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
         var cameraTextures = new HashSet<string>(StringComparer.Ordinal);
+        List<string>? fallbackNotes = null;
         foreach (var draw in operations.OfType<ShaderPreviewDraw>())
         {
             foreach (var binding in draw.Pass.Stages.SelectMany(stage => stage.Textures))
@@ -213,7 +214,7 @@ internal static partial class ShaderPreviewService
                     continue;
                 }
 
-                textures.Add(name, CreateUniversalTexture(name, binding.Dimension, material, textureSlots, reader, loadExternalSources, resolveAsset, effectiveCache, sceneCameraTextures, cancellationToken));
+                textures.Add(name, CreateUniversalTexture(name, binding.Dimension, material, textureSlots, reader, loadExternalSources, resolveAsset, effectiveCache, sceneCameraTextures, cancellationToken, ref fallbackNotes));
             }
         }
 
@@ -227,7 +228,13 @@ internal static partial class ShaderPreviewService
             LinearColorSpace = true,
             PipelineKind = RenderPipelineKind.Urp,
             StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
-            RenderQueue = ResolveRenderQueue(material, subShader)
+            RenderQueue = ResolveRenderQueue(material, subShader),
+            FallbackKind = fallbackNotes is { Count: > 0 }
+                ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
+                : ShaderPreviewFallbackKind.NativeCompiled,
+            FallbackNotes = fallbackNotes is { Count: > 0 }
+                ? fallbackNotes.ToArray()
+                : Array.Empty<string>()
         };
     }
 
@@ -739,13 +746,20 @@ internal static partial class ShaderPreviewService
     private static ShaderPreviewTexture CreateUniversalTexture(string name, ShaderPreviewTextureDimension dimension, Material? material,
         IReadOnlyDictionary<string, UnityTexEnv> textureSlots, ShaderPreviewReader reader,
         Action<SerializedFile, CancellationToken> loadExternalSources, Func<AssetHandle, AssetStudio.Object?> resolveAsset,
-        ShaderPreviewSceneCache cache, bool reversedZ, CancellationToken cancellationToken)
+        ShaderPreviewSceneCache cache, bool reversedZ, CancellationToken cancellationToken,
+        ref List<string>? fallbackNotes)
     {
         if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
         {
             if (IsRuntimeRenderTextureReference(slot.m_Texture, material.assetsFile, loadExternalSources, cancellationToken))
             {
                 // Runtime RenderTexture slots have no baked pixels on disk; fall through to declared/neutral fallback.
+                fallbackNotes ??= new List<string>(2);
+                var note = $"Substituted neutral fallback texture for runtime RenderTexture slot '{name}'";
+                if (!fallbackNotes.Contains(note, StringComparer.Ordinal))
+                {
+                    fallbackNotes.Add(note);
+                }
             }
             else
             {
@@ -757,6 +771,12 @@ internal static partial class ShaderPreviewService
                 catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
                 {
                     Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                    fallbackNotes ??= new List<string>(2);
+                    var note = $"Texture slot '{name}' could not be decoded; bound fallback default";
+                    if (!fallbackNotes.Contains(note, StringComparer.Ordinal))
+                    {
+                        fallbackNotes.Add(note);
+                    }
                 }
             }
         }
@@ -786,9 +806,33 @@ internal static partial class ShaderPreviewService
                 VolumeDepth: 1, Dimension: ShaderPreviewTextureDimension.Texture3D),
             ShaderPreviewTextureDimension.Texture2DArray => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255, 255, 255, 255, 255], 1, 1, 1, 0,
                 ArraySize: 2, Dimension: ShaderPreviewTextureDimension.Texture2DArray),
-            _ => CreateSolidTexture(name.Contains("Normal", StringComparison.OrdinalIgnoreCase) || name.Contains("Bump", StringComparison.OrdinalIgnoreCase)
-                ? [128, 128, 255, 255] : [255, 255, 255, 255], 1)
+            _ => CreateSolidTexture(ResolveNeutralUniversalFallbackColor(name), 1)
         };
+    }
+
+    internal static byte[] ResolveNeutralUniversalFallbackColor(string texturePropertyName)
+    {
+        if (string.IsNullOrWhiteSpace(texturePropertyName))
+        {
+            return [255, 255, 255, 255];
+        }
+
+        if (texturePropertyName.Contains("Normal", StringComparison.OrdinalIgnoreCase)
+            || texturePropertyName.Contains("Bump", StringComparison.OrdinalIgnoreCase)
+            || texturePropertyName.Contains("_Nrm", StringComparison.OrdinalIgnoreCase))
+        {
+            return [128, 128, 255, 255];
+        }
+
+        if (texturePropertyName.Contains("Emission", StringComparison.OrdinalIgnoreCase)
+            || texturePropertyName.Contains("Emissive", StringComparison.OrdinalIgnoreCase)
+            || texturePropertyName.Contains("GlowMap", StringComparison.OrdinalIgnoreCase)
+            || texturePropertyName.Contains("GlowTex", StringComparison.OrdinalIgnoreCase))
+        {
+            return [0, 0, 0, 255];
+        }
+
+        return [255, 255, 255, 255];
     }
 
     private static ShaderPreviewTexture CreateFarDepthTexture(bool reversedZ = true) =>

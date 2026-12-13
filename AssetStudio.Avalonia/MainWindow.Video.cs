@@ -32,7 +32,11 @@ public partial class MainWindow
     private ActiveVideoPreviewSource? _currentVideoPreviewSource;
     private string? _currentTempVideoPath;
     private string? _currentTempVideoAssetId;
+    private readonly object _videoSessionCtsLock = new();
+    private CancellationTokenSource? _videoSessionCts;
     private CancellationTokenSource? _videoPreviewLoadCts;
+    private CancellationTokenSource? _videoThumbnailDelayCts;
+    private CancellationTokenSource? _videoLoopReopenCts;
     private Task<bool>? _activeVideoLoadTask;
     private long _activeVideoLoadSessionId = -1;
     private long _autoPlayRequestedSessionId = -1;
@@ -66,9 +70,136 @@ public partial class MainWindow
 
     private long BeginNextVideoSession(string? assetIdKey = null)
     {
+        CancellationTokenSource? prevSessionCts;
+        CancellationTokenSource? prevThumbCts;
+        CancellationTokenSource? prevLoopCts;
+        lock (_videoSessionCtsLock)
+        {
+            prevSessionCts = _videoSessionCts;
+            _videoSessionCts = new CancellationTokenSource();
+            prevThumbCts = _videoThumbnailDelayCts;
+            _videoThumbnailDelayCts = null;
+            prevLoopCts = _videoLoopReopenCts;
+            _videoLoopReopenCts = null;
+        }
+
+        CancelAndDisposeVideoCtsQuietly(prevThumbCts);
+        CancelAndDisposeVideoCtsQuietly(prevLoopCts);
+        CancelAndDisposeVideoCtsQuietly(prevSessionCts);
+
         var nextSession = _videoPreviewCoordinator.BeginSession(assetIdKey);
         Interlocked.Exchange(ref _videoSessionCounter, nextSession);
         return nextSession;
+    }
+
+    private static void CancelAndDisposeVideoCtsQuietly(CancellationTokenSource? cts)
+    {
+        if (cts == null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        try
+        {
+            cts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private CancellationTokenSource? CreateLinkedVideoSessionCts(bool forLoopReopen)
+    {
+        CancellationTokenSource? prevSlot = null;
+        CancellationTokenSource? linked = null;
+        lock (_videoSessionCtsLock)
+        {
+            var sessionCts = _videoSessionCts;
+            if (sessionCts == null || sessionCts.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            linked = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
+            if (forLoopReopen)
+            {
+                prevSlot = _videoLoopReopenCts;
+                _videoLoopReopenCts = linked;
+            }
+            else
+            {
+                prevSlot = _videoThumbnailDelayCts;
+                _videoThumbnailDelayCts = linked;
+            }
+        }
+
+        CancelAndDisposeVideoCtsQuietly(prevSlot);
+        return linked;
+    }
+
+    private void ReleaseLinkedVideoSessionCts(CancellationTokenSource? cts, bool forLoopReopen)
+    {
+        if (cts == null)
+        {
+            return;
+        }
+
+        lock (_videoSessionCtsLock)
+        {
+            if (forLoopReopen)
+            {
+                if (ReferenceEquals(_videoLoopReopenCts, cts))
+                {
+                    _videoLoopReopenCts = null;
+                }
+            }
+            else
+            {
+                if (ReferenceEquals(_videoThumbnailDelayCts, cts))
+                {
+                    _videoThumbnailDelayCts = null;
+                }
+            }
+        }
+
+        try
+        {
+            cts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    internal bool IsVideoPreparationInFlight()
+    {
+        var activeTask = _activeVideoLoadTask;
+        if (activeTask != null && !activeTask.IsCompleted)
+        {
+            return true;
+        }
+
+        bool hasPendingSubCts;
+        lock (_videoSessionCtsLock)
+        {
+            hasPendingSubCts = _videoThumbnailDelayCts != null || _videoLoopReopenCts != null;
+        }
+
+        if (hasPendingSubCts || _videoPreviewLoadCts != null || MediaPlayback.IsPreparing)
+        {
+            return true;
+        }
+
+        return _currentVideoPreviewSource != null
+            && (FfmpegVideoPlayer == null || !FfmpegVideoPlayer.HasMediaLoaded);
     }
 
     private bool IsVideoSourceCurrent(ActiveVideoPreviewSource source, long sessionId)
@@ -217,6 +348,32 @@ public partial class MainWindow
         Interlocked.Exchange(ref _autoPlayRequestedSessionId, -1);
         _videoPreviewCoordinator.CancelInFlightPreparation();
 
+        CancellationTokenSource? thumbCts;
+        CancellationTokenSource? loopCts;
+        lock (_videoSessionCtsLock)
+        {
+            thumbCts = _videoThumbnailDelayCts;
+            _videoThumbnailDelayCts = null;
+            loopCts = _videoLoopReopenCts;
+            _videoLoopReopenCts = null;
+        }
+
+        try
+        {
+            thumbCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        try
+        {
+            loopCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
         try
         {
             _videoPreviewLoadCts?.Cancel();
@@ -229,6 +386,7 @@ public partial class MainWindow
         CancelVideoPreviewLoad();
         BeginNextVideoSession();
         _currentVideoPreviewSource = null;
+        currentPreviewVideoClip = null;
         _activeVideoLoadTask = null;
         _activeVideoLoadSessionId = -1;
 
@@ -578,11 +736,13 @@ public partial class MainWindow
         }
         else
         {
+            VideoReset();
             var statusMessage = m_VideoPlayer.m_Source == 1 && !string.IsNullOrEmpty(m_VideoPlayer.m_Url)
                 ? $"VideoPlayer references URL: {m_VideoPlayer.m_Url}"
                 : "VideoPlayer has no loaded VideoClip or URL.";
             StatusStripUpdate(statusMessage);
 
+            PreviewSession.ActivateSurface(PreviewSurfaceKind.Text, assetItem, title: $"{assetItem.DisplayType}: {assetItem.Name}");
             var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
             TextPreviewBox.Text = "Loading VideoPlayer preview...";
             TextPreviewBox.IsVisible = true;
@@ -856,15 +1016,25 @@ public partial class MainWindow
 
     private async void StartVideoThumbnailPreview(ActiveVideoPreviewSource source, long sessionId)
     {
+        var delayCts = CreateLinkedVideoSessionCts(forLoopReopen: false);
+        if (delayCts == null)
+        {
+            return;
+        }
+
+        var delayToken = delayCts.Token;
         try
         {
-            await Task.Delay(80);
-            if (!IsVideoSourceCurrent(source, sessionId))
+            await Task.Delay(80, delayToken);
+            if (delayToken.IsCancellationRequested || !IsVideoSourceCurrent(source, sessionId))
             {
                 return;
             }
 
             await EnsureVideoPreviewLoadedAsync(source, sessionId, isThumbnailLoad: true);
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception ex)
         {
@@ -872,6 +1042,10 @@ public partial class MainWindow
             {
                 MediaPlayback.SetError($"Failed to load thumbnail: {ex.Message}", "Error");
             }
+        }
+        finally
+        {
+            ReleaseLinkedVideoSessionCts(delayCts, forLoopReopen: false);
         }
     }
 
@@ -969,7 +1143,25 @@ public partial class MainWindow
                     && !string.IsNullOrEmpty(loopPath)
                     && File.Exists(loopPath))
                 {
-                    bool reopened = await FfmpegVideoPlayer.OpenAsync(loopPath);
+                    var loopCts = CreateLinkedVideoSessionCts(forLoopReopen: true);
+                    if (loopCts == null)
+                    {
+                        return;
+                    }
+
+                    bool reopened;
+                    try
+                    {
+                        reopened = await FfmpegVideoPlayer.OpenAsync(loopPath, loopCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    finally
+                    {
+                        ReleaseLinkedVideoSessionCts(loopCts, forLoopReopen: true);
+                    }
 
                     if (reopened && sessionId == Volatile.Read(ref _videoSessionCounter))
                     {

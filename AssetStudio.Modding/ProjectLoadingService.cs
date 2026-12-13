@@ -2679,11 +2679,7 @@ namespace AssetStudio.Modding
 
                         if (!hasRs && rendererCount > 0 && sf.Objects != null)
                         {
-                            AssetStudio.Object[] objs;
-                            lock (sf)
-                            {
-                                objs = sf.Objects.ToArray();
-                            }
+                            var objs = sf.SnapshotObjects();
 
                             for (var o = 0; o < objs.Length; o++)
                             {
@@ -2788,10 +2784,70 @@ namespace AssetStudio.Modding
                 {
                     sourceFilesWithRenderSettings.TryAdd(kvp.Key, (sfName, origPath));
                 }
+                if (kvp.Value.GameObjectCount > 0)
+                {
+                    sourceFilesWithGameObjects.TryAdd(kvp.Key, (sfName, origPath));
+                }
             }
 
-            var handleSource = handles ?? (assetsManager?.ProjectIndex?.Count > 0 ? assetsManager.ProjectIndex.GetHandles().ToList() : null);
-            if (handleSource != null)
+            void RecordSourceOrigin(string sfName, string origPath)
+            {
+                if (sfName.Length > 0 && sourceByFileName.TryAdd(sfName, (sfName, origPath)) && origPath.Length > 0)
+                {
+                    var origLeaf = Path.GetFileName(origPath);
+                    if (!string.IsNullOrEmpty(origLeaf))
+                    {
+                        sourceByFileName.TryAdd(origLeaf, (sfName, origPath));
+                    }
+                }
+
+                if (sfName.Length > 0 && origPath.Length > 0 && seenRawOrigPaths.Add(origPath))
+                {
+                    sourceByOrigPath.TryAdd(SafeNormalizePath(origPath), (sfName, origPath));
+                }
+            }
+
+            var indexStatsByKey = new Dictionary<string, (string SerializedFileName, int GameObjectCount, int RendererCount, bool HasRenderSettings, bool HasSceneAsset, string OriginalPath, string BestGoName, int BestGoScore, ulong BestGoPathRank)>(StringComparer.OrdinalIgnoreCase);
+
+            void AccumulateIndexStats(
+                string sfName,
+                string origPath,
+                int goCount,
+                int rendererCount,
+                bool hasRenderSettings,
+                bool hasSceneAsset,
+                string? bestGoName,
+                int bestGoScore,
+                ulong bestGoPathRank)
+            {
+                if (string.IsNullOrEmpty(sfName))
+                {
+                    return;
+                }
+
+                var orig = origPath ?? string.Empty;
+                var statsKey = BuildSceneFileStatsKey(sfName, orig);
+                if (indexStatsByKey.TryGetValue(statsKey, out var prev))
+                {
+                    var totalGo = prev.GameObjectCount + goCount;
+                    var totalRend = prev.RendererCount + rendererCount;
+                    var totalRs = prev.HasRenderSettings || hasRenderSettings;
+                    var totalSceneAsset = prev.HasSceneAsset || hasSceneAsset;
+                    var takeNewBest = bestGoScore > prev.BestGoScore
+                        || (bestGoScore == prev.BestGoScore && bestGoScore > 0 && bestGoPathRank < prev.BestGoPathRank);
+                    var bestName = takeNewBest ? (bestGoName ?? string.Empty) : prev.BestGoName;
+                    var bestScore = takeNewBest ? bestGoScore : prev.BestGoScore;
+                    var bestRank = takeNewBest ? bestGoPathRank : prev.BestGoPathRank;
+                    var bestOrig = !string.IsNullOrEmpty(prev.OriginalPath) ? prev.OriginalPath : orig;
+                    indexStatsByKey[statsKey] = (sfName, totalGo, totalRend, totalRs, totalSceneAsset, bestOrig, bestName, bestScore, bestRank);
+                }
+                else
+                {
+                    indexStatsByKey[statsKey] = (sfName, goCount, rendererCount, hasRenderSettings, hasSceneAsset, orig, bestGoName ?? string.Empty, bestGoScore, bestGoPathRank);
+                }
+            }
+
+            if (handles != null)
             {
                 string? lastSfName = null;
                 string? lastOrigPath = null;
@@ -2822,40 +2878,16 @@ namespace AssetStudio.Modding
                         return;
                     }
 
-                    var orig = lastOrigPath ?? string.Empty;
-                    var statsKey = BuildSceneFileStatsKey(lastSfName, orig);
-                    if (fileStatsByKey.TryGetValue(statsKey, out var prev))
-                    {
-                        var totalGo = prev.GameObjectCount + runGoCount;
-                        var totalRend = prev.RendererCount + runRendererCount;
-                        var totalRs = prev.HasRenderSettings || runHasRenderSettings;
-                        var bestName = runBestGoScore > prev.BestGoScore ? (runBestGoName ?? string.Empty) : prev.BestGoName;
-                        var bestScore = Math.Max(prev.BestGoScore, runBestGoScore);
-                        var bestOrig = !string.IsNullOrEmpty(prev.OriginalPath) ? prev.OriginalPath : orig;
-                        fileStatsByKey[statsKey] = (lastSfName, totalGo, totalRend, totalRs, bestOrig, bestName, bestScore);
-                        UpdateScenePrimaryForOrigPath(bestOrig, lastSfName, totalGo, totalRs);
-                        if (totalRs && !IsSharedAssetsCompanionName(lastSfName))
-                        {
-                            sourceFilesWithRenderSettings.TryAdd(statsKey, (lastSfName, bestOrig));
-                        }
-                        if (totalGo > 0 || runHasSceneAsset)
-                        {
-                            sourceFilesWithGameObjects.TryAdd(statsKey, (lastSfName, bestOrig));
-                        }
-                    }
-                    else
-                    {
-                        fileStatsByKey[statsKey] = (lastSfName, runGoCount, runRendererCount, runHasRenderSettings, orig, runBestGoName ?? string.Empty, runBestGoScore);
-                        UpdateScenePrimaryForOrigPath(orig, lastSfName, runGoCount, runHasRenderSettings);
-                        if (runHasRenderSettings && !IsSharedAssetsCompanionName(lastSfName))
-                        {
-                            sourceFilesWithRenderSettings.TryAdd(statsKey, (lastSfName, orig));
-                        }
-                        if (runGoCount > 0 || runHasSceneAsset)
-                        {
-                            sourceFilesWithGameObjects.TryAdd(statsKey, (lastSfName, orig));
-                        }
-                    }
+                    AccumulateIndexStats(
+                        lastSfName,
+                        lastOrigPath ?? string.Empty,
+                        runGoCount,
+                        runRendererCount,
+                        runHasRenderSettings,
+                        runHasSceneAsset,
+                        runBestGoName,
+                        runBestGoScore,
+                        runBestGoPathRank);
 
                     runGoCount = 0;
                     runRendererCount = 0;
@@ -2866,9 +2898,9 @@ namespace AssetStudio.Modding
                     runBestGoPathRank = ulong.MaxValue;
                 }
 
-                for (var i = 0; i < handleSource.Count; i++)
+                for (var i = 0; i < handles.Count; i++)
                 {
-                    var h = handleSource[i];
+                    var h = handles[i];
                     if (h == null)
                     {
                         continue;
@@ -2886,19 +2918,7 @@ namespace AssetStudio.Modding
 
                         lastSfName = sfName;
                         lastOrigPath = origPath;
-                        if (sfName.Length > 0 && sourceByFileName.TryAdd(sfName, (sfName, origPath)) && origPath.Length > 0)
-                        {
-                            var origLeaf = Path.GetFileName(origPath);
-                            if (!string.IsNullOrEmpty(origLeaf))
-                            {
-                                sourceByFileName.TryAdd(origLeaf, (sfName, origPath));
-                            }
-                        }
-
-                        if (sfName.Length > 0 && origPath.Length > 0 && seenRawOrigPaths.Add(origPath))
-                        {
-                            sourceByOrigPath.TryAdd(SafeNormalizePath(origPath), (sfName, origPath));
-                        }
+                        RecordSourceOrigin(sfName, origPath);
                     }
 
                     var handleType = h.Type;
@@ -2957,6 +2977,81 @@ namespace AssetStudio.Modding
                 }
 
                 FlushCurrentSfRun();
+            }
+            else if (assetsManager?.ProjectIndex?.Count > 0)
+            {
+                var originStats = assetsManager.ProjectIndex.Arena.CollectOriginSceneStats(
+                    scoreGameObjectName: ScoreSceneGameObjectName,
+                    onCandidateMonoBehaviour: (sfName, mbName) => RecordCandidatePresetMonoBehaviourName(mbNamesBySfName, sfName, mbName),
+                    onUnityContainer: (container, sfName, origPath) =>
+                    {
+                        var normalizedContainer = NormalizeScenePath(container);
+                        bundleContainerFilesByPath.TryAdd(normalizedContainer, (sfName, origPath));
+                    });
+
+                for (var i = 0; i < originStats.Count; i++)
+                {
+                    var s = originStats[i];
+                    var sfName = s.SerializedFileName ?? string.Empty;
+                    var origPath = s.OriginalPath ?? string.Empty;
+                    RecordSourceOrigin(sfName, origPath);
+
+                    if (s.HasBuildSettings && origPath.Length > 0 && !buildSettingsFilesToProbe.Contains(origPath) && File.Exists(origPath))
+                    {
+                        buildSettingsFilesToProbe.Add(origPath);
+                    }
+
+                    AccumulateIndexStats(
+                        sfName,
+                        origPath,
+                        s.GameObjectCount,
+                        s.RendererCount,
+                        s.HasRenderSettings,
+                        s.HasSceneAsset,
+                        s.BestGameObjectName,
+                        s.BestGameObjectScore,
+                        s.BestGameObjectPathRank);
+                }
+            }
+
+            foreach (var kvp in indexStatsByKey)
+            {
+                var statsKey = kvp.Key;
+                var idx = kvp.Value;
+                if (fileStatsByKey.TryGetValue(statsKey, out var prev))
+                {
+                    // File was already counted from loadedFileStats; avoid double-counting by taking the max
+                    // while still enriching RenderSettings, SceneAsset, and best GameObject display name.
+                    var totalGo = Math.Max(prev.GameObjectCount, idx.GameObjectCount);
+                    var totalRend = Math.Max(prev.RendererCount, idx.RendererCount);
+                    var totalRs = prev.HasRenderSettings || idx.HasRenderSettings;
+                    var bestName = idx.BestGoScore > prev.BestGoScore ? idx.BestGoName : prev.BestGoName;
+                    var bestScore = Math.Max(prev.BestGoScore, idx.BestGoScore);
+                    var bestOrig = !string.IsNullOrEmpty(prev.OriginalPath) ? prev.OriginalPath : idx.OriginalPath;
+                    fileStatsByKey[statsKey] = (idx.SerializedFileName, totalGo, totalRend, totalRs, bestOrig, bestName, bestScore);
+                    UpdateScenePrimaryForOrigPath(bestOrig, idx.SerializedFileName, totalGo, totalRs);
+                    if (totalRs && !IsSharedAssetsCompanionName(idx.SerializedFileName))
+                    {
+                        sourceFilesWithRenderSettings.TryAdd(statsKey, (idx.SerializedFileName, bestOrig));
+                    }
+                    if (totalGo > 0 || idx.HasSceneAsset)
+                    {
+                        sourceFilesWithGameObjects.TryAdd(statsKey, (idx.SerializedFileName, bestOrig));
+                    }
+                }
+                else
+                {
+                    fileStatsByKey[statsKey] = (idx.SerializedFileName, idx.GameObjectCount, idx.RendererCount, idx.HasRenderSettings, idx.OriginalPath, idx.BestGoName, idx.BestGoScore);
+                    UpdateScenePrimaryForOrigPath(idx.OriginalPath, idx.SerializedFileName, idx.GameObjectCount, idx.HasRenderSettings);
+                    if (idx.HasRenderSettings && !IsSharedAssetsCompanionName(idx.SerializedFileName))
+                    {
+                        sourceFilesWithRenderSettings.TryAdd(statsKey, (idx.SerializedFileName, idx.OriginalPath));
+                    }
+                    if (idx.GameObjectCount > 0 || idx.HasSceneAsset)
+                    {
+                        sourceFilesWithGameObjects.TryAdd(statsKey, (idx.SerializedFileName, idx.OriginalPath));
+                    }
+                }
             }
 
             var statsCountBySfName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -3757,11 +3852,7 @@ namespace AssetStudio.Modding
 
             var hasGameObjects = false;
             var hasRenderSettings = false;
-            AssetStudio.Object[] objectsSnapshot;
-            lock (sf)
-            {
-                objectsSnapshot = sf.Objects != null ? sf.Objects.ToArray() : Array.Empty<AssetStudio.Object>();
-            }
+            var objectsSnapshot = sf.SnapshotObjects();
 
             for (var i = 0; i < objectsSnapshot.Length; i++)
             {
@@ -4169,11 +4260,7 @@ namespace AssetStudio.Modding
                 return (goCount, rendererCount, hasRenderSettings);
             }
 
-            AssetStudio.Object[] objs;
-            lock (sf)
-            {
-                objs = sf.Objects != null ? sf.Objects.ToArray() : Array.Empty<AssetStudio.Object>();
-            }
+            var objs = sf.SnapshotObjects();
 
             for (var i = 0; i < objs.Length; i++)
             {

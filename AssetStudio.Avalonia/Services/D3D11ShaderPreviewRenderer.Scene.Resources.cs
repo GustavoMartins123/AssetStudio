@@ -112,7 +112,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             PreviewTextureFormat[]? ColorTargetFormats,
             PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240);
 
-        private readonly record struct SharedTextureKey(
+        internal readonly record struct SharedTextureKey(
             string? AssetCacheKey,
             int Width,
             int Height,
@@ -172,7 +172,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Dimension: texture.Dimension,
                     Srgb: texture.Srgb,
                     GenerateMips: generateMips,
-                    PixelByteLength: texture.Pixels.Length,
+                    PixelByteLength: texture.EffectivePixelByteLength,
                     ContentHash0: h0,
                     ContentHash1: h1,
                     ContentHash2: h2,
@@ -1956,6 +1956,36 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return pipeline;
         }
 
+        public ShaderPreviewTexture? TryGetUploadedTextureStub(
+            string assetCacheKey,
+            bool srgb,
+            ShaderPreviewTextureDimension? dimension)
+        {
+            if (_disposed || string.IsNullOrEmpty(assetCacheKey))
+            {
+                return null;
+            }
+
+            if (dimension.HasValue)
+            {
+                if (_residentTextureStubs.TryGetValue((assetCacheKey, srgb, dimension.Value), out var stub) && !_disposed)
+                {
+                    return stub;
+                }
+                return null;
+            }
+
+            for (int i = 0; i < ResidentStubProbeDimensions.Length; i++)
+            {
+                if (_residentTextureStubs.TryGetValue((assetCacheKey, srgb, ResidentStubProbeDimensions[i]), out var stub) && !_disposed)
+                {
+                    return stub;
+                }
+            }
+
+            return null;
+        }
+
         private static ShaderPreviewScene StripUploadedTexturePixels(ShaderPreviewScene scene)
         {
             if (scene.Textures.Count == 0)
@@ -1980,7 +2010,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var stripped = new Dictionary<string, ShaderPreviewTexture>(scene.Textures.Count, StringComparer.Ordinal);
             foreach (var (name, tex) in scene.Textures)
             {
-                stripped[name] = tex.Pixels.Length > 0 ? tex with { Pixels = Array.Empty<byte>() } : tex;
+                stripped[name] = tex.Pixels.Length > 0 ? tex.ToGpuResidentStub() : tex;
             }
             return scene with { Textures = stripped };
         }
@@ -2013,8 +2043,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var key = SharedTextureKey.Create(texture, effectiveGenMips);
             if (!_sharedTextures.TryGetValue(key, out var gpu))
             {
+                if (texture.IsGpuResidentStub)
+                {
+                    throw new InvalidOperationException(
+                        $"GPU-resident texture stub '{texture.AssetCacheKey}' ('{name}') was not found in the active renderer's shared texture cache.");
+                }
+
                 gpu = ShaderPreviewRenderer.UploadTexture(_device, texture, name, mutable: false, generateMips: effectiveGenMips);
                 _sharedTextures.Add(key, gpu);
+            }
+
+            if (!generateMips
+                && !effectiveGenMips
+                && retainReferenceCache
+                && !string.IsNullOrEmpty(texture.AssetCacheKey)
+                && !_disposed)
+            {
+                var stubKey = (texture.AssetCacheKey, texture.Srgb, texture.Dimension);
+                if (!_residentTextureStubs.ContainsKey(stubKey))
+                {
+                    _residentTextureStubs.TryAdd(stubKey, texture.ToGpuResidentStub());
+                }
             }
 
             if (retainReferenceCache)
@@ -2647,6 +2696,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             _disposed = true;
+            _residentTextureStubs.Clear();
             try
             {
                 using (_device.EnterContextScope())
@@ -2754,6 +2804,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             finally
             {
+                _residentTextureStubs.Clear();
                 _sharedTextures.Clear();
                 _texturesByReference.Clear();
                 Array.Clear(_denseMaterials, 0, _materialSlotHighWater);

@@ -2700,6 +2700,7 @@ namespace AssetStudio.Modding
                             var obj = useLightweightReader
                                 ? SemanticLightweightObjectFactory.CreateForSemanticGraph(objectReader)
                                 : AssetsManager.CreateObjectFromReader(objectReader);
+                            obj.DetachTemporaryReader();
                             sourceFile.AddObject(obj);
 
                             stats.ResolvedByType.TryGetValue(classId, out var count);

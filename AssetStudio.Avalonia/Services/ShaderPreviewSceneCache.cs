@@ -213,51 +213,99 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
-    private readonly object _readerLock = new();
-    private readonly Dictionary<ReaderCacheKey, LinkedListNode<ReaderEntry>> _readers = new();
-    private readonly LinkedList<ReaderEntry> _readerLru = new();
-    private readonly ConcurrentDictionary<ReaderCacheKey, Lazy<ShaderPreviewReader>> _inFlightReaders = new();
-    private readonly int _maxReaderEntries;
-    private readonly long _maxReaderBytes;
-    private long _readerBytes;
-    private long _readerClearGeneration;
+    private static readonly ShaderPreviewTextureDimension[] StubProbeDimensions =
+    [
+        ShaderPreviewTextureDimension.Texture2D,
+        ShaderPreviewTextureDimension.Cube,
+        ShaderPreviewTextureDimension.Texture2DArray,
+        ShaderPreviewTextureDimension.Texture3D,
+        ShaderPreviewTextureDimension.TextureCubeArray
+    ];
 
-    private readonly object _textureLock = new();
-    private readonly Dictionary<TextureCacheKey, LinkedListNode<TextureEntry>> _textures = new();
-    private readonly LinkedList<TextureEntry> _textureLru = new();
-    private readonly ConcurrentDictionary<TextureCacheKey, Lazy<ShaderPreviewTexture>> _inFlightTextures = new();
-    private readonly int _maxTextureEntries;
-    private readonly long _maxTextureBytes;
-    private long _textureBytes;
-    private long _textureUncompressedBytes;
-    private int _compressedTextureCount;
-    private int _rawTextureCount;
-    private long _textureClearGeneration;
+    private sealed class CacheState
+    {
+        public readonly object ReaderLock = new();
+        public readonly Dictionary<ReaderCacheKey, LinkedListNode<ReaderEntry>> Readers = new();
+        public readonly LinkedList<ReaderEntry> ReaderLru = new();
+        public readonly ConcurrentDictionary<ReaderCacheKey, Lazy<ShaderPreviewReader>> InFlightReaders = new();
+        public readonly int MaxReaderEntries;
+        public readonly long MaxReaderBytes;
+        public long ReaderBytes;
+        public long ReaderClearGeneration;
+
+        public readonly object TextureLock = new();
+        public readonly Dictionary<TextureCacheKey, LinkedListNode<TextureEntry>> Textures = new();
+        public readonly LinkedList<TextureEntry> TextureLru = new();
+        public readonly Dictionary<TextureCacheKey, WeakReference<ShaderPreviewTexture>> LiveTextures = new();
+        public readonly ConcurrentDictionary<TextureCacheKey, Lazy<ShaderPreviewTexture>> InFlightTextures = new();
+        public readonly int MaxTextureEntries;
+        public readonly long MaxTextureBytes;
+        public long TextureBytes;
+        public long TextureUncompressedBytes;
+        public int CompressedTextureCount;
+        public int RawTextureCount;
+        public long TextureClearGeneration;
+        public int NextLiveTexturePruneCount;
+
+        public CacheState(int maxReaderEntries, int maxTextureEntries, long maxTextureBytes, long maxReaderBytes)
+        {
+            MaxReaderEntries = maxReaderEntries;
+            MaxTextureEntries = maxTextureEntries;
+            MaxTextureBytes = maxTextureBytes;
+            MaxReaderBytes = maxReaderBytes;
+            NextLiveTexturePruneCount = Math.Max(256, maxTextureEntries * 2);
+        }
+    }
+
+    private readonly CacheState _state;
+    private readonly Func<string, bool, ShaderPreviewTextureDimension?, ShaderPreviewTexture?>? _gpuResidentStubLookup;
 
     internal ShaderPreviewSceneCache(
         int maxReaderEntries = DefaultMaxReaderEntries,
         int maxTextureEntries = DefaultMaxTextureEntries,
         long maxTextureBytes = DefaultMaxTextureBytes,
-        long maxReaderBytes = DefaultMaxReaderBytes)
+        long maxReaderBytes = DefaultMaxReaderBytes,
+        Func<string, bool, ShaderPreviewTextureDimension?, ShaderPreviewTexture?>? gpuResidentStubLookup = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReaderEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTextureEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTextureBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReaderBytes);
 
-        _maxReaderEntries = maxReaderEntries;
-        _maxTextureEntries = maxTextureEntries;
-        _maxTextureBytes = maxTextureBytes;
-        _maxReaderBytes = maxReaderBytes;
+        _state = new CacheState(maxReaderEntries, maxTextureEntries, maxTextureBytes, maxReaderBytes);
+        _gpuResidentStubLookup = gpuResidentStubLookup;
+    }
+
+    private ShaderPreviewSceneCache(
+        CacheState state,
+        Func<string, bool, ShaderPreviewTextureDimension?, ShaderPreviewTexture?>? gpuResidentStubLookup)
+    {
+        _state = state;
+        _gpuResidentStubLookup = gpuResidentStubLookup;
+    }
+
+    /// <summary>
+    /// Creates a lightweight scoped view over this cache's reader, LZ4 texture, and live-reference storage
+    /// that consults <paramref name="gpuResidentStubLookup"/> first without mutating shared cache state.
+    /// </summary>
+    internal ShaderPreviewSceneCache CreateScopedView(
+        Func<string, bool, ShaderPreviewTextureDimension?, ShaderPreviewTexture?>? gpuResidentStubLookup)
+    {
+        if (gpuResidentStubLookup == null && _gpuResidentStubLookup == null)
+        {
+            return this;
+        }
+
+        return new ShaderPreviewSceneCache(_state, gpuResidentStubLookup);
     }
 
     internal int ReaderCount
     {
         get
         {
-            lock (_readerLock)
+            lock (_state.ReaderLock)
             {
-                return _readers.Count;
+                return _state.Readers.Count;
             }
         }
     }
@@ -266,22 +314,22 @@ internal sealed class ShaderPreviewSceneCache
     {
         get
         {
-            lock (_readerLock)
+            lock (_state.ReaderLock)
             {
-                return _readerBytes;
+                return _state.ReaderBytes;
             }
         }
     }
 
-    internal long MaxReaderBytes => _maxReaderBytes;
+    internal long MaxReaderBytes => _state.MaxReaderBytes;
 
     internal int TextureCount
     {
         get
         {
-            lock (_textureLock)
+            lock (_state.TextureLock)
             {
-                return _textures.Count;
+                return _state.Textures.Count;
             }
         }
     }
@@ -291,9 +339,9 @@ internal sealed class ShaderPreviewSceneCache
     {
         get
         {
-            lock (_textureLock)
+            lock (_state.TextureLock)
             {
-                return _textureBytes;
+                return _state.TextureBytes;
             }
         }
     }
@@ -306,9 +354,9 @@ internal sealed class ShaderPreviewSceneCache
     {
         get
         {
-            lock (_textureLock)
+            lock (_state.TextureLock)
             {
-                return _textureUncompressedBytes;
+                return _state.TextureUncompressedBytes;
             }
         }
     }
@@ -317,9 +365,9 @@ internal sealed class ShaderPreviewSceneCache
     {
         get
         {
-            lock (_textureLock)
+            lock (_state.TextureLock)
             {
-                return _compressedTextureCount;
+                return _state.CompressedTextureCount;
             }
         }
     }
@@ -328,14 +376,14 @@ internal sealed class ShaderPreviewSceneCache
     {
         get
         {
-            lock (_textureLock)
+            lock (_state.TextureLock)
             {
-                return _rawTextureCount;
+                return _state.RawTextureCount;
             }
         }
     }
 
-    internal long MaxTextureBytes => _maxTextureBytes;
+    internal long MaxTextureBytes => _state.MaxTextureBytes;
 
     internal static long EstimateReaderMemoryBytes(ShaderPreviewReader? reader)
     {
@@ -421,16 +469,16 @@ internal sealed class ShaderPreviewSceneCache
 
     internal bool TryGetReader(ReaderCacheKey key, out ShaderPreviewReader? reader)
     {
-        lock (_readerLock)
+        lock (_state.ReaderLock)
         {
-            if (_readers.TryGetValue(key, out var node))
+            if (_state.Readers.TryGetValue(key, out var node))
             {
-                Promote(_readerLru, node);
+                Promote(_state.ReaderLru, node);
                 reader = node.Value.Reader;
                 long currentBytes = EstimateReaderMemoryBytes(reader);
                 if (currentBytes != node.Value.ByteSize)
                 {
-                    _readerBytes += currentBytes - node.Value.ByteSize;
+                    _state.ReaderBytes += currentBytes - node.Value.ByteSize;
                     node.Value = new ReaderEntry(key, reader, currentBytes);
                     EvictReadersToBudgetLocked(keepNode: node);
                 }
@@ -471,9 +519,9 @@ internal sealed class ShaderPreviewSceneCache
             return cached;
         }
 
-        long generation = Volatile.Read(ref _readerClearGeneration);
+        long generation = Volatile.Read(ref _state.ReaderClearGeneration);
         var createdLazy = new Lazy<ShaderPreviewReader>(factory, LazyThreadSafetyMode.ExecutionAndPublication);
-        var activeLazy = _inFlightReaders.GetOrAdd(key, createdLazy);
+        var activeLazy = _state.InFlightReaders.GetOrAdd(key, createdLazy);
 
         try
         {
@@ -488,24 +536,103 @@ internal sealed class ShaderPreviewSceneCache
         {
             if (ReferenceEquals(activeLazy, createdLazy))
             {
-                _inFlightReaders.TryRemove(new KeyValuePair<ReaderCacheKey, Lazy<ShaderPreviewReader>>(key, createdLazy));
+                _state.InFlightReaders.TryRemove(new KeyValuePair<ReaderCacheKey, Lazy<ShaderPreviewReader>>(key, createdLazy));
             }
         }
     }
 
     internal bool TryGetTexture(TextureCacheKey key, out ShaderPreviewTexture? texture) =>
-        TryGetTextureCore(key, requiredDimension: null, out texture);
+        TryGetTextureCore(key, requiredDimension: null, expectedSrgb: null, out texture);
+
+    private bool TryGetGpuResidentStub(
+        TextureCacheKey key,
+        ShaderPreviewTextureDimension? requiredDimension,
+        bool? expectedSrgb,
+        out ShaderPreviewTexture? stub)
+    {
+        var lookup = _gpuResidentStubLookup;
+        if (lookup == null)
+        {
+            stub = null;
+            return false;
+        }
+
+        bool srgb = expectedSrgb ?? key.LinearColorSpace;
+        if (requiredDimension.HasValue)
+        {
+            string assetCacheKey = BuildTextureAssetCacheKey(key, requiredDimension.Value);
+            var candidate = lookup(assetCacheKey, srgb, requiredDimension.Value);
+            if (candidate != null
+                && candidate.IsGpuResidentStub
+                && candidate.Dimension == requiredDimension.Value
+                && candidate.Srgb == srgb)
+            {
+                stub = candidate;
+                return true;
+            }
+
+            stub = null;
+            return false;
+        }
+
+        for (int i = 0; i < StubProbeDimensions.Length; i++)
+        {
+            var dim = StubProbeDimensions[i];
+            string assetCacheKey = BuildTextureAssetCacheKey(key, dim);
+            var candidate = lookup(assetCacheKey, srgb, dim);
+            if (candidate != null
+                && candidate.IsGpuResidentStub
+                && candidate.Dimension == dim
+                && candidate.Srgb == srgb)
+            {
+                stub = candidate;
+                return true;
+            }
+        }
+
+        stub = null;
+        return false;
+    }
 
     private bool TryGetTextureCore(
         TextureCacheKey key,
         ShaderPreviewTextureDimension? requiredDimension,
+        bool? expectedSrgb,
         out ShaderPreviewTexture? texture)
     {
+        if (TryGetGpuResidentStub(key, requiredDimension, expectedSrgb, out var stub))
+        {
+            texture = stub;
+            return true;
+        }
+
         TextureEntry entry;
         bool found;
-        lock (_textureLock)
+        long generation;
+        lock (_state.TextureLock)
         {
-            if (_textures.TryGetValue(key, out var node))
+            if (_state.LiveTextures.TryGetValue(key, out var weakRef))
+            {
+                if (weakRef.TryGetTarget(out var live) && live.Pixels.Length > 0)
+                {
+                    if (!requiredDimension.HasValue || live.Dimension == requiredDimension.Value)
+                    {
+                        if (_state.Textures.TryGetValue(key, out var liveNode))
+                        {
+                            Promote(_state.TextureLru, liveNode);
+                        }
+
+                        texture = live;
+                        return true;
+                    }
+                }
+                else
+                {
+                    _state.LiveTextures.Remove(key);
+                }
+            }
+
+            if (_state.Textures.TryGetValue(key, out var node))
             {
                 if (requiredDimension.HasValue && node.Value.Dimension != requiredDimension.Value)
                 {
@@ -513,13 +640,15 @@ internal sealed class ShaderPreviewSceneCache
                     return false;
                 }
 
-                Promote(_textureLru, node);
+                Promote(_state.TextureLru, node);
                 entry = node.Value;
+                generation = Volatile.Read(ref _state.TextureClearGeneration);
                 found = true;
             }
             else
             {
                 entry = default;
+                generation = 0;
                 found = false;
             }
         }
@@ -530,7 +659,19 @@ internal sealed class ShaderPreviewSceneCache
             return false;
         }
 
-        texture = entry.Materialize();
+        var materialized = entry.Materialize();
+        if (materialized.Pixels.Length > 0)
+        {
+            lock (_state.TextureLock)
+            {
+                if (Volatile.Read(ref _state.TextureClearGeneration) == generation)
+                {
+                    RecordLiveTextureLocked(key, materialized);
+                }
+            }
+        }
+
+        texture = materialized;
         return true;
     }
 
@@ -545,13 +686,18 @@ internal sealed class ShaderPreviewSceneCache
             return ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey: null);
         }
 
-        if (TryGetTextureCore(key, dimension, out var cached) && cached != null)
+        bool expectedSrgb = ShaderPreviewService.ComputeExpectedTextureSrgb(asset, effectiveLinear);
+        if (TryGetTextureCore(key, dimension, expectedSrgb, out var cached) && cached != null)
         {
             return cached;
         }
 
         string assetCacheKey = BuildTextureAssetCacheKey(key, dimension);
-        var decoded = GetOrAddTexture(key, () => ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey));
+        var decoded = GetOrAddTextureCore(
+            key,
+            dimension,
+            expectedSrgb,
+            () => ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey));
         return decoded.Dimension == dimension
             ? decoded
             : ShaderPreviewService.ReadTextureUncached(asset, dimension, effectiveLinear, assetCacheKey);
@@ -560,15 +706,23 @@ internal sealed class ShaderPreviewSceneCache
     internal ShaderPreviewTexture GetOrAddTexture(TextureCacheKey key, Func<ShaderPreviewTexture> factory)
     {
         ArgumentNullException.ThrowIfNull(factory);
+        return GetOrAddTextureCore(key, requiredDimension: null, expectedSrgb: null, factory);
+    }
 
-        if (TryGetTexture(key, out var cached) && cached != null)
+    private ShaderPreviewTexture GetOrAddTextureCore(
+        TextureCacheKey key,
+        ShaderPreviewTextureDimension? requiredDimension,
+        bool? expectedSrgb,
+        Func<ShaderPreviewTexture> factory)
+    {
+        if (TryGetTextureCore(key, requiredDimension, expectedSrgb, out var cached) && cached != null)
         {
             return cached;
         }
 
-        long generation = Volatile.Read(ref _textureClearGeneration);
+        long generation = Volatile.Read(ref _state.TextureClearGeneration);
         var createdLazy = new Lazy<ShaderPreviewTexture>(factory, LazyThreadSafetyMode.ExecutionAndPublication);
-        var activeLazy = _inFlightTextures.GetOrAdd(key, createdLazy);
+        var activeLazy = _state.InFlightTextures.GetOrAdd(key, createdLazy);
 
         try
         {
@@ -583,33 +737,35 @@ internal sealed class ShaderPreviewSceneCache
         {
             if (ReferenceEquals(activeLazy, createdLazy))
             {
-                _inFlightTextures.TryRemove(new KeyValuePair<TextureCacheKey, Lazy<ShaderPreviewTexture>>(key, createdLazy));
+                _state.InFlightTextures.TryRemove(new KeyValuePair<TextureCacheKey, Lazy<ShaderPreviewTexture>>(key, createdLazy));
             }
         }
     }
 
     internal void Clear()
     {
-        lock (_readerLock)
+        lock (_state.ReaderLock)
         {
-            Interlocked.Increment(ref _readerClearGeneration);
-            _readers.Clear();
-            _readerLru.Clear();
-            _readerBytes = 0;
+            Interlocked.Increment(ref _state.ReaderClearGeneration);
+            _state.Readers.Clear();
+            _state.ReaderLru.Clear();
+            _state.ReaderBytes = 0;
         }
-        _inFlightReaders.Clear();
+        _state.InFlightReaders.Clear();
 
-        lock (_textureLock)
+        lock (_state.TextureLock)
         {
-            Interlocked.Increment(ref _textureClearGeneration);
-            _textures.Clear();
-            _textureLru.Clear();
-            _textureBytes = 0;
-            _textureUncompressedBytes = 0;
-            _compressedTextureCount = 0;
-            _rawTextureCount = 0;
+            Interlocked.Increment(ref _state.TextureClearGeneration);
+            _state.Textures.Clear();
+            _state.TextureLru.Clear();
+            _state.LiveTextures.Clear();
+            _state.NextLiveTexturePruneCount = Math.Max(256, _state.MaxTextureEntries * 2);
+            _state.TextureBytes = 0;
+            _state.TextureUncompressedBytes = 0;
+            _state.CompressedTextureCount = 0;
+            _state.RawTextureCount = 0;
         }
-        _inFlightTextures.Clear();
+        _state.InFlightTextures.Clear();
 
         SerializedShaderPreview.ClearSharedSegmentCache();
     }
@@ -617,29 +773,29 @@ internal sealed class ShaderPreviewSceneCache
     private void StoreReader(ReaderCacheKey key, ShaderPreviewReader reader, long expectedGeneration)
     {
         long byteSize = EstimateReaderMemoryBytes(reader);
-        if (byteSize > _maxReaderBytes)
+        if (byteSize > _state.MaxReaderBytes)
         {
             return;
         }
 
-        lock (_readerLock)
+        lock (_state.ReaderLock)
         {
-            if (Volatile.Read(ref _readerClearGeneration) != expectedGeneration)
+            if (Volatile.Read(ref _state.ReaderClearGeneration) != expectedGeneration)
             {
                 return;
             }
 
-            if (_readers.TryGetValue(key, out var existing))
+            if (_state.Readers.TryGetValue(key, out var existing))
             {
-                _readerBytes -= existing.Value.ByteSize;
-                _readerLru.Remove(existing);
-                _readers.Remove(key);
+                _state.ReaderBytes -= existing.Value.ByteSize;
+                _state.ReaderLru.Remove(existing);
+                _state.Readers.Remove(key);
             }
 
             var node = new LinkedListNode<ReaderEntry>(new ReaderEntry(key, reader, byteSize));
-            _readerLru.AddFirst(node);
-            _readers.Add(key, node);
-            _readerBytes += byteSize;
+            _state.ReaderLru.AddFirst(node);
+            _state.Readers.Add(key, node);
+            _state.ReaderBytes += byteSize;
 
             EvictReadersToBudgetLocked(keepNode: node);
         }
@@ -647,9 +803,9 @@ internal sealed class ShaderPreviewSceneCache
 
     private void EvictReadersToBudgetLocked(LinkedListNode<ReaderEntry>? keepNode)
     {
-        while ((_readers.Count > _maxReaderEntries || _readerBytes > _maxReaderBytes) && _readerLru.Last is { } oldest)
+        while ((_state.Readers.Count > _state.MaxReaderEntries || _state.ReaderBytes > _state.MaxReaderBytes) && _state.ReaderLru.Last is { } oldest)
         {
-            if (ReferenceEquals(oldest, keepNode) && _readers.Count <= 1)
+            if (ReferenceEquals(oldest, keepNode) && _state.Readers.Count <= 1)
             {
                 break;
             }
@@ -658,17 +814,17 @@ internal sealed class ShaderPreviewSceneCache
             {
                 if (oldest.Previous is { } prior)
                 {
-                    _readerLru.Remove(prior);
-                    _readers.Remove(prior.Value.Key);
-                    _readerBytes -= prior.Value.ByteSize;
+                    _state.ReaderLru.Remove(prior);
+                    _state.Readers.Remove(prior.Value.Key);
+                    _state.ReaderBytes -= prior.Value.ByteSize;
                     continue;
                 }
                 break;
             }
 
-            _readerLru.RemoveLast();
-            _readers.Remove(oldest.Value.Key);
-            _readerBytes -= oldest.Value.ByteSize;
+            _state.ReaderLru.RemoveLast();
+            _state.Readers.Remove(oldest.Value.Key);
+            _state.ReaderBytes -= oldest.Value.ByteSize;
         }
     }
 
@@ -779,42 +935,97 @@ internal sealed class ShaderPreviewSceneCache
         return TextureEntry.CreateRaw(key, texture, rawLength);
     }
 
-    private void StoreTexture(TextureCacheKey key, ShaderPreviewTexture texture, long expectedGeneration)
+    private void RecordLiveTextureLocked(TextureCacheKey key, ShaderPreviewTexture texture)
     {
-        if (Volatile.Read(ref _textureClearGeneration) != expectedGeneration)
+        if (texture.Pixels.Length == 0)
         {
             return;
+        }
+
+        _state.LiveTextures[key] = new WeakReference<ShaderPreviewTexture>(texture);
+        if (_state.LiveTextures.Count > _state.NextLiveTexturePruneCount)
+        {
+            PruneDeadLiveTexturesLocked();
+            int baseThreshold = Math.Max(256, _state.MaxTextureEntries * 2);
+            _state.NextLiveTexturePruneCount = Math.Max(baseThreshold, _state.LiveTextures.Count * 2);
+        }
+    }
+
+    private void PruneDeadLiveTexturesLocked()
+    {
+        List<TextureCacheKey>? deadKeys = null;
+        foreach (var (k, weakRef) in _state.LiveTextures)
+        {
+            if (!weakRef.TryGetTarget(out var target) || target.Pixels.Length == 0)
+            {
+                deadKeys ??= new List<TextureCacheKey>();
+                deadKeys.Add(k);
+            }
+        }
+
+        if (deadKeys != null)
+        {
+            for (int i = 0; i < deadKeys.Count; i++)
+            {
+                _state.LiveTextures.Remove(deadKeys[i]);
+            }
+        }
+    }
+
+    private void StoreTexture(TextureCacheKey key, ShaderPreviewTexture texture, long expectedGeneration)
+    {
+        if (Volatile.Read(ref _state.TextureClearGeneration) != expectedGeneration)
+        {
+            return;
+        }
+
+        if (texture.IsGpuResidentStub)
+        {
+            return;
+        }
+
+        if (texture.Pixels.Length > 0)
+        {
+            lock (_state.TextureLock)
+            {
+                if (Volatile.Read(ref _state.TextureClearGeneration) != expectedGeneration)
+                {
+                    return;
+                }
+
+                RecordLiveTextureLocked(key, texture);
+            }
         }
 
         var entry = CreateTextureEntry(key, texture);
-        if (entry.StoredByteSize > _maxTextureBytes)
+        if (entry.StoredByteSize > _state.MaxTextureBytes)
         {
             return;
         }
 
-        lock (_textureLock)
+        lock (_state.TextureLock)
         {
-            if (Volatile.Read(ref _textureClearGeneration) != expectedGeneration)
+            if (Volatile.Read(ref _state.TextureClearGeneration) != expectedGeneration)
             {
                 return;
             }
 
-            if (_textures.TryGetValue(key, out var existing))
+            if (_state.Textures.TryGetValue(key, out var existing))
             {
                 RemoveTextureEntryStatsLocked(existing.Value);
-                _textureLru.Remove(existing);
-                _textures.Remove(key);
+                _state.TextureLru.Remove(existing);
+                _state.Textures.Remove(key);
             }
 
             var node = new LinkedListNode<TextureEntry>(entry);
-            _textureLru.AddFirst(node);
-            _textures.Add(key, node);
+            _state.TextureLru.AddFirst(node);
+            _state.Textures.Add(key, node);
             AddTextureEntryStatsLocked(entry);
 
-            while ((_textures.Count > _maxTextureEntries || _textureBytes > _maxTextureBytes) && _textureLru.Last is { } oldest)
+            while ((_state.Textures.Count > _state.MaxTextureEntries || _state.TextureBytes > _state.MaxTextureBytes) && _state.TextureLru.Last is { } oldest)
             {
-                _textureLru.RemoveLast();
-                _textures.Remove(oldest.Value.Key);
+                _state.TextureLru.RemoveLast();
+                _state.Textures.Remove(oldest.Value.Key);
                 RemoveTextureEntryStatsLocked(oldest.Value);
             }
         }
@@ -822,29 +1033,29 @@ internal sealed class ShaderPreviewSceneCache
 
     private void AddTextureEntryStatsLocked(in TextureEntry entry)
     {
-        _textureBytes += entry.StoredByteSize;
-        _textureUncompressedBytes += entry.RawPixelByteLength;
+        _state.TextureBytes += entry.StoredByteSize;
+        _state.TextureUncompressedBytes += entry.RawPixelByteLength;
         if (entry.IsCompressed)
         {
-            _compressedTextureCount++;
+            _state.CompressedTextureCount++;
         }
         else
         {
-            _rawTextureCount++;
+            _state.RawTextureCount++;
         }
     }
 
     private void RemoveTextureEntryStatsLocked(in TextureEntry entry)
     {
-        _textureBytes -= entry.StoredByteSize;
-        _textureUncompressedBytes -= entry.RawPixelByteLength;
+        _state.TextureBytes -= entry.StoredByteSize;
+        _state.TextureUncompressedBytes -= entry.RawPixelByteLength;
         if (entry.IsCompressed)
         {
-            _compressedTextureCount--;
+            _state.CompressedTextureCount--;
         }
         else
         {
-            _rawTextureCount--;
+            _state.RawTextureCount--;
         }
     }
 

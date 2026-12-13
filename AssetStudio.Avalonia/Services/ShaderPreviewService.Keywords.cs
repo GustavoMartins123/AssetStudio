@@ -220,7 +220,20 @@ internal static partial class ShaderPreviewService
         IReadOnlyDictionary<string, NumericsVector4> values,
         Scene3DShaderPrepareOptions? sceneOptions,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible = null)
+        => PrepareColorPassWithFallback(owner, ownerSub, definition, pipelineProvider, basePassKeywords, values, sceneOptions, isPassCompatible, out _);
+
+    private static LegacyShaderPreviewPass PrepareColorPassWithFallback(
+        ShaderPreviewReader owner,
+        ShaderPreviewSubShader ownerSub,
+        ShaderPreviewPassDefinition definition,
+        IRenderPipelineProvider pipelineProvider,
+        IReadOnlySet<string> basePassKeywords,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Scene3DShaderPrepareOptions? sceneOptions,
+        Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
+        out bool usedFallbackVariant)
     {
+        usedFallbackVariant = false;
         isPassCompatible ??= sceneOptions != null ? IsSceneCompatiblePass : null;
         IReadOnlySet<string> primaryKeywords = basePassKeywords;
         IReadOnlySet<string>? primaryAllowed = null;
@@ -262,6 +275,7 @@ internal static partial class ShaderPreviewService
                 var minimalPass = PrepareSingleColorPass(owner, ownerSub, definition, pipelineProvider, minimalKeywords, values, minimalAllowed, isPassCompatible);
                 if (isPassCompatible == null || isPassCompatible(minimalPass))
                 {
+                    usedFallbackVariant = true;
                     return minimalPass;
                 }
                 firstCompiled ??= minimalPass;
@@ -280,6 +294,7 @@ internal static partial class ShaderPreviewService
                     owner, ownerSub, definition, basePassKeywords, values, allowRelaxed: true, allowedRuntimeKeywords: null, isPassCompatible: isPassCompatible));
                 if (isPassCompatible == null || isPassCompatible(basePass))
                 {
+                    usedFallbackVariant = true;
                     return basePass;
                 }
                 firstCompiled ??= basePass;
@@ -292,6 +307,7 @@ internal static partial class ShaderPreviewService
 
         if (firstCompiled != null)
         {
+            usedFallbackVariant = true;
             return firstCompiled;
         }
 

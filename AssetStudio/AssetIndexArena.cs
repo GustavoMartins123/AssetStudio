@@ -54,6 +54,48 @@ namespace AssetStudio
     }
 
     /// <summary>
+    /// Aggregated per-origin scene discovery statistics computed directly from <see cref="AssetIndexArena"/>
+    /// primitive columns without allocating <see cref="AssetHandle"/> instances.
+    /// </summary>
+    public readonly struct ArenaOriginSceneStats
+    {
+        public string SerializedFileName { get; }
+        public string OriginalPath { get; }
+        public int GameObjectCount { get; }
+        public int RendererCount { get; }
+        public bool HasRenderSettings { get; }
+        public bool HasSceneAsset { get; }
+        public bool HasBuildSettings { get; }
+        public string BestGameObjectName { get; }
+        public int BestGameObjectScore { get; }
+        public ulong BestGameObjectPathRank { get; }
+
+        public ArenaOriginSceneStats(
+            string serializedFileName,
+            string originalPath,
+            int gameObjectCount,
+            int rendererCount,
+            bool hasRenderSettings,
+            bool hasSceneAsset,
+            bool hasBuildSettings,
+            string bestGameObjectName,
+            int bestGameObjectScore,
+            ulong bestGameObjectPathRank)
+        {
+            SerializedFileName = serializedFileName;
+            OriginalPath = originalPath;
+            GameObjectCount = gameObjectCount;
+            RendererCount = rendererCount;
+            HasRenderSettings = hasRenderSettings;
+            HasSceneAsset = hasSceneAsset;
+            HasBuildSettings = hasBuildSettings;
+            BestGameObjectName = bestGameObjectName;
+            BestGameObjectScore = bestGameObjectScore;
+            BestGameObjectPathRank = bestGameObjectPathRank;
+        }
+    }
+
+    /// <summary>
     /// Struct-of-Arrays (SoA) columnar arena for indexed assets with origin deduplication
     /// and a packed UTF-8 byte-slab string pool (directory prefix + leaf splitting).
     /// Eliminates per-asset managed object and string overhead in Gen2 while keeping O(1) lookups.
@@ -100,7 +142,8 @@ namespace AssetStudio
         private int _pendingCount;
 
         // Sparse runtime attachments (null until needed; 0 bytes when unused)
-        private Dictionary<int, SerializedFile>? _sourceFilesByIndex;
+        private Dictionary<int, SerializedFile>? _sourceFileByOriginId;
+        private Dictionary<int, SerializedFile?>? _sourceFilesByIndex;
         private Dictionary<int, Object>? _realObjectsByIndex;
         private Dictionary<int, object>? _tagsByIndex;
         private Dictionary<int, string>? _customUniqueIdsByIndex;
@@ -561,6 +604,10 @@ namespace AssetStudio
                 {
                     return file;
                 }
+                if (_sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(_originIds[index], out SerializedFile? originFile))
+                {
+                    return originFile;
+                }
                 return null;
             }
         }
@@ -674,6 +721,81 @@ namespace AssetStudio
             }
         }
 
+        public int CountIndicesForFile(string? fileName, IReadOnlySet<ClassIDType>? typeFilter = null)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                return 0;
+            }
+
+            lock (_syncRoot)
+            {
+                if (!TryGetOriginIdsForFileNameUnlocked(fileName, out List<int>? originIds) || originIds == null || originIds.Count == 0)
+                {
+                    return 0;
+                }
+
+                int total = 0;
+                for (int o = 0; o < originIds.Count; o++)
+                {
+                    List<int> list = _indicesByOriginId[originIds[o]];
+                    if (typeFilter == null)
+                    {
+                        total += list.Count;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            if (typeFilter.Contains((ClassIDType)_classIds[list[i]]))
+                            {
+                                total++;
+                            }
+                        }
+                    }
+                }
+
+                return total;
+            }
+        }
+
+        public int[] GetIndicesForFile(string? fileName, IReadOnlySet<ClassIDType>? typeFilter, int maxCount = int.MaxValue)
+        {
+            if (typeFilter == null && maxCount == int.MaxValue)
+            {
+                return GetIndicesForFile(fileName);
+            }
+
+            if (string.IsNullOrWhiteSpace(fileName) || maxCount <= 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            lock (_syncRoot)
+            {
+                if (!TryGetOriginIdsForFileNameUnlocked(fileName, out List<int>? originIds) || originIds == null || originIds.Count == 0)
+                {
+                    return Array.Empty<int>();
+                }
+
+                var matched = new List<int>();
+                for (int o = 0; o < originIds.Count && matched.Count < maxCount; o++)
+                {
+                    List<int> list = _indicesByOriginId[originIds[o]];
+                    for (int i = 0; i < list.Count && matched.Count < maxCount; i++)
+                    {
+                        int idx = list[i];
+                        if (typeFilter == null || typeFilter.Contains((ClassIDType)_classIds[idx]))
+                        {
+                            matched.Add(idx);
+                        }
+                    }
+                }
+
+                return matched.Count == 0 ? Array.Empty<int>() : matched.ToArray();
+            }
+        }
+
         public int[] DrainPendingIndices(int maxCount = int.MaxValue)
         {
             if (maxCount <= 0)
@@ -755,6 +877,7 @@ namespace AssetStudio
                 _pendingTail = 0;
                 _pendingCount = 0;
 
+                _sourceFileByOriginId = null;
                 _sourceFilesByIndex = null;
                 _realObjectsByIndex = null;
                 _tagsByIndex = null;
@@ -1002,9 +1125,26 @@ namespace AssetStudio
             lock (_syncRoot)
             {
                 if ((uint)index >= (uint)_count) return;
-                if (value != null)
+                int originId = _originIds[index];
+                SerializedFile? originFile = null;
+                bool hasOriginFile = _sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(originId, out originFile);
+
+                if (ReferenceEquals(value, originFile))
                 {
-                    (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile>())[index] = value;
+                    if (_sourceFilesByIndex != null)
+                    {
+                        _sourceFilesByIndex.Remove(index);
+                        if (_sourceFilesByIndex.Count == 0)
+                        {
+                            _sourceFilesByIndex = null;
+                        }
+                    }
+                    return;
+                }
+
+                if (value != null || hasOriginFile)
+                {
+                    (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = value;
                 }
                 else if (_sourceFilesByIndex != null)
                 {
@@ -1231,6 +1371,7 @@ namespace AssetStudio
 
                     hasCachedHandles = true;
 
+                    int effectiveOriginId = originId;
                     if (string.IsNullOrEmpty(current.OriginalPath) && !string.IsNullOrEmpty(assetsFile.originalPath))
                     {
                         SourceOriginRecord updated = GetOrAddOriginUnlocked(
@@ -1242,21 +1383,25 @@ namespace AssetStudio
                             current.UniqueIdPrefix);
                         if (updated.OriginId != originId)
                         {
-                            int[] snapshot = indices.ToArray();
-                            for (int k = 0; k < snapshot.Length; k++)
-                            {
-                                MoveIndexOriginUnlocked(snapshot[k], originId, updated.OriginId);
-                            }
-                            indices = _indicesByOriginId[updated.OriginId];
+                            MoveAllIndicesOriginUnlocked(originId, updated.OriginId);
+                            effectiveOriginId = updated.OriginId;
+                            indices = _indicesByOriginId[effectiveOriginId];
                         }
                     }
 
                     if (attachSourceFile)
                     {
-                        Dictionary<int, SerializedFile> map = (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile>());
-                        for (int i = 0; i < indices.Count; i++)
+                        (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[effectiveOriginId] = assetsFile;
+                        if (_sourceFilesByIndex != null && _sourceFilesByIndex.Count > 0)
                         {
-                            map[indices[i]] = assetsFile;
+                            for (int i = 0; i < indices.Count; i++)
+                            {
+                                _sourceFilesByIndex.Remove(indices[i]);
+                            }
+                            if (_sourceFilesByIndex.Count == 0)
+                            {
+                                _sourceFilesByIndex = null;
+                            }
                         }
                     }
                 }
@@ -1301,35 +1446,63 @@ namespace AssetStudio
                                     current.UniqueIdPrefix);
                                 if (updated.OriginId != originId)
                                 {
-                                    int[] snapshot = indices.ToArray();
-                                    for (int k = 0; k < snapshot.Length; k++)
-                                    {
-                                        MoveIndexOriginUnlocked(snapshot[k], originId, updated.OriginId);
-                                    }
+                                    MoveAllIndicesOriginUnlocked(originId, updated.OriginId);
                                 }
                             }
                         }
                     }
                 }
 
-                if (_sourceFilesByIndex == null && _realObjectsByIndex == null)
+                if (_sourceFileByOriginId == null && _sourceFilesByIndex == null && _realObjectsByIndex == null)
                 {
                     return;
                 }
 
+                HashSet<int>? detachedOriginIds = null;
                 for (int o = 0; o < originIds.Count; o++)
                 {
-                    List<int> indices = _indicesByOriginId[originIds[o]];
+                    int oid = originIds[o];
+                    bool originDetached = false;
+                    if (_sourceFileByOriginId != null
+                        && _sourceFileByOriginId.TryGetValue(oid, out SerializedFile? originSf)
+                        && ReferenceEquals(originSf, assetsFile))
+                    {
+                        _sourceFileByOriginId.Remove(oid);
+                        originDetached = true;
+                        (detachedOriginIds ??= new HashSet<int>()).Add(oid);
+                    }
+
+                    bool hasPerIndexState = _sourceFilesByIndex != null || _realObjectsByIndex != null;
+                    if (!hasPerIndexState)
+                    {
+                        continue;
+                    }
+
+                    List<int> indices = _indicesByOriginId[oid];
                     for (int i = 0; i < indices.Count; i++)
                     {
                         int index = indices[i];
-                        bool matchedSource = false;
+                        bool matchedSource = originDetached;
                         if (_sourceFilesByIndex != null
-                            && _sourceFilesByIndex.TryGetValue(index, out SerializedFile? sf)
-                            && ReferenceEquals(sf, assetsFile))
+                            && _sourceFilesByIndex.TryGetValue(index, out SerializedFile? sf))
                         {
-                            _sourceFilesByIndex.Remove(index);
-                            matchedSource = true;
+                            if (ReferenceEquals(sf, assetsFile))
+                            {
+                                _sourceFilesByIndex.Remove(index);
+                                matchedSource = true;
+                            }
+                            else if (originDetached && sf == null)
+                            {
+                                // Explicit null override is now redundant after removing the origin binding,
+                                // but this index did not belong to assetsFile so do not clear its RealObject/tag.
+                                _sourceFilesByIndex.Remove(index);
+                                matchedSource = false;
+                            }
+                            else if (originDetached)
+                            {
+                                // Explicit per-index override pointing to a different SerializedFile.
+                                matchedSource = false;
+                            }
                         }
 
                         if (_realObjectsByIndex != null
@@ -1348,6 +1521,26 @@ namespace AssetStudio
                             (tagsToClear ??= new List<IAssetHandleTag>()).Add(tag);
                         }
                     }
+                }
+
+                if (detachedOriginIds != null
+                    && _sourceFilesByIndex == null
+                    && _realObjectsByIndex == null
+                    && _tagsByIndex != null
+                    && _tagsByIndex.Count > 0)
+                {
+                    foreach (var pair in _tagsByIndex)
+                    {
+                        if (detachedOriginIds.Contains(_originIds[pair.Key]) && pair.Value is IAssetHandleTag tag)
+                        {
+                            (tagsToClear ??= new List<IAssetHandleTag>()).Add(tag);
+                        }
+                    }
+                }
+
+                if (_sourceFileByOriginId != null && _sourceFileByOriginId.Count == 0)
+                {
+                    _sourceFileByOriginId = null;
                 }
 
                 if (_sourceFilesByIndex != null && _sourceFilesByIndex.Count == 0)
@@ -1432,6 +1625,184 @@ namespace AssetStudio
             }
 
             return clearedCount;
+        }
+
+        /// <summary>
+        /// Scans the arena's primitive columns grouped by origin without allocating
+        /// <see cref="AssetHandle"/> objects, computing scene-discovery counts and optional
+        /// best GameObject names, candidate MonoBehaviour names, and <c>.unity</c> container entries.
+        /// </summary>
+        public List<ArenaOriginSceneStats> CollectOriginSceneStats(
+            Func<string, int>? scoreGameObjectName = null,
+            Action<string, string>? onCandidateMonoBehaviour = null,
+            Action<string, string, string>? onUnityContainer = null)
+        {
+            List<ArenaOriginSceneStats> stats;
+            List<(string SerializedFileName, string Name)>? candidateMonoBehaviours = null;
+            List<(string Container, string SerializedFileName, string OriginalPath)>? unityContainers = null;
+
+            lock (_syncRoot)
+            {
+                int originTotal = _origins.Count;
+                stats = new List<ArenaOriginSceneStats>(Math.Max(0, originTotal - 1));
+                Dictionary<int, int>? goScoreByNameId = scoreGameObjectName != null ? new Dictionary<int, int>() : null;
+                Dictionary<string, HashSet<int>>? seenMbNameIdsBySfName = onCandidateMonoBehaviour != null
+                    ? new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase)
+                    : null;
+
+                for (int originId = 1; originId < originTotal; originId++)
+                {
+                    List<int> indices = _indicesByOriginId[originId];
+                    if (indices.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    SourceOriginRecord origin = _origins[originId];
+                    string sfName = origin.SerializedFileName;
+                    string origPath = origin.OriginalPath;
+
+                    int goCount = 0;
+                    int rendererCount = 0;
+                    bool hasRenderSettings = false;
+                    bool hasSceneAsset = false;
+                    bool hasBuildSettings = false;
+                    int bestGoNameId = 0;
+                    int bestGoScore = 0;
+                    ulong bestGoPathRank = ulong.MaxValue;
+
+                    HashSet<int>? seenMbNameIds = null;
+                    if (seenMbNameIdsBySfName != null && !string.IsNullOrWhiteSpace(sfName))
+                    {
+                        if (!seenMbNameIdsBySfName.TryGetValue(sfName, out seenMbNameIds))
+                        {
+                            seenMbNameIds = new HashSet<int>();
+                            seenMbNameIdsBySfName[sfName] = seenMbNameIds;
+                        }
+                    }
+
+                    for (int i = 0; i < indices.Count; i++)
+                    {
+                        int idx = indices[i];
+                        var classId = (ClassIDType)_classIds[idx];
+                        switch (classId)
+                        {
+                            case ClassIDType.GameObject:
+                                goCount++;
+                                if (goScoreByNameId != null)
+                                {
+                                    int nameId = _nameIds[idx];
+                                    if (nameId > 0)
+                                    {
+                                        if (!goScoreByNameId.TryGetValue(nameId, out int baseScore))
+                                        {
+                                            if (_stringPool.GetUtf8Length(nameId) < 4
+                                                || _stringPool.StartsWithTrimmedAsciiIgnoreCase(nameId, "Unnamed_"u8))
+                                            {
+                                                baseScore = 0;
+                                            }
+                                            else
+                                            {
+                                                baseScore = scoreGameObjectName!(_stringPool.GetString(nameId));
+                                            }
+                                            goScoreByNameId[nameId] = baseScore;
+                                        }
+
+                                        if (baseScore > 0)
+                                        {
+                                            long pathId = _pathIds[idx];
+                                            ulong pathRank = pathId == 0
+                                                ? ulong.MaxValue
+                                                : (pathId > 0 ? (ulong)pathId : ulong.MaxValue - 1UL);
+                                            int candidateScore = pathRank < 1_000_000UL ? baseScore + 20 : baseScore;
+                                            if (candidateScore > bestGoScore
+                                                || (candidateScore == bestGoScore && pathRank < bestGoPathRank))
+                                            {
+                                                bestGoScore = candidateScore;
+                                                bestGoPathRank = pathRank;
+                                                bestGoNameId = nameId;
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            case ClassIDType.MeshRenderer:
+                            case ClassIDType.SkinnedMeshRenderer:
+                            case ClassIDType.SpriteRenderer:
+                            case ClassIDType.ParticleSystemRenderer:
+                            case ClassIDType.Terrain:
+                                rendererCount++;
+                                break;
+                            case ClassIDType.RenderSettings:
+                                hasRenderSettings = true;
+                                break;
+                            case ClassIDType.SceneAsset:
+                                hasSceneAsset = true;
+                                break;
+                            case ClassIDType.BuildSettings:
+                                hasBuildSettings = true;
+                                break;
+                            case ClassIDType.MonoBehaviour:
+                                if (seenMbNameIds != null && seenMbNameIds.Count < 128)
+                                {
+                                    int nameId = _nameIds[idx];
+                                    if (nameId > 0
+                                        && _stringPool.IsCandidatePresetName(nameId)
+                                        && seenMbNameIds.Add(nameId))
+                                    {
+                                        (candidateMonoBehaviours ??= new List<(string, string)>())
+                                            .Add((sfName, _stringPool.GetString(nameId)));
+                                    }
+                                }
+                                break;
+                        }
+
+                        if (onUnityContainer != null)
+                        {
+                            int leafId = _containerLeafIds[idx];
+                            if (leafId > 0 && _stringPool.EndsWithAsciiIgnoreCase(leafId, ".unity"u8))
+                            {
+                                string container = _stringPool.GetConcatenatedString(_containerDirIds[idx], leafId);
+                                (unityContainers ??= new List<(string, string, string)>())
+                                    .Add((container, sfName, origPath));
+                            }
+                        }
+                    }
+
+                    string bestGoName = bestGoNameId > 0 ? _stringPool.GetString(bestGoNameId) : string.Empty;
+                    stats.Add(new ArenaOriginSceneStats(
+                        sfName,
+                        origPath,
+                        goCount,
+                        rendererCount,
+                        hasRenderSettings,
+                        hasSceneAsset,
+                        hasBuildSettings,
+                        bestGoName,
+                        bestGoScore,
+                        bestGoPathRank));
+                }
+            }
+
+            if (candidateMonoBehaviours != null && onCandidateMonoBehaviour != null)
+            {
+                for (int i = 0; i < candidateMonoBehaviours.Count; i++)
+                {
+                    var item = candidateMonoBehaviours[i];
+                    onCandidateMonoBehaviour(item.SerializedFileName, item.Name);
+                }
+            }
+
+            if (unityContainers != null && onUnityContainer != null)
+            {
+                for (int i = 0; i < unityContainers.Count; i++)
+                {
+                    var item = unityContainers[i];
+                    onUnityContainer(item.Container, item.SerializedFileName, item.OriginalPath);
+                }
+            }
+
+            return stats;
         }
 
         // Private helpers (caller holds _syncRoot)
@@ -1592,11 +1963,75 @@ namespace AssetStudio
 
             if (sourceFile != null)
             {
-                (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile>())[index] = sourceFile;
+                if (_sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(origin.OriginId, out var originSf))
+                {
+                    if (ReferenceEquals(originSf, sourceFile))
+                    {
+                        RemoveSourceFileOverrideUnlocked(index);
+                    }
+                    else
+                    {
+                        (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = sourceFile;
+                    }
+                }
+                else
+                {
+                    List<int> originIndices = _indicesByOriginId[origin.OriginId];
+                    if (originIndices.Count == 1)
+                    {
+                        (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[origin.OriginId] = sourceFile;
+                        RemoveSourceFileOverrideUnlocked(index);
+                    }
+                    else
+                    {
+                        (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = sourceFile;
+                        if (originIndices.Count <= 16)
+                        {
+                            int matchingCount = 0;
+                            for (int i = 0; i < originIndices.Count; i++)
+                            {
+                                if (_sourceFilesByIndex.TryGetValue(originIndices[i], out var existingSf)
+                                    && ReferenceEquals(existingSf, sourceFile))
+                                {
+                                    matchingCount++;
+                                }
+                            }
+
+                            if (matchingCount * 2 >= originIndices.Count)
+                            {
+                                (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[origin.OriginId] = sourceFile;
+                                for (int i = 0; i < originIndices.Count; i++)
+                                {
+                                    int originIdx = originIndices[i];
+                                    if (_sourceFilesByIndex.TryGetValue(originIdx, out var existingSf))
+                                    {
+                                        if (ReferenceEquals(existingSf, sourceFile))
+                                        {
+                                            _sourceFilesByIndex.Remove(originIdx);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        _sourceFilesByIndex[originIdx] = null;
+                                    }
+                                }
+
+                                if (_sourceFilesByIndex.Count == 0)
+                                {
+                                    _sourceFilesByIndex = null;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            else if (_sourceFileByOriginId != null && _sourceFileByOriginId.ContainsKey(origin.OriginId))
+            {
+                (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = null;
             }
             else if (isExisting && _sourceFilesByIndex != null)
             {
-                _sourceFilesByIndex.Remove(index);
+                RemoveSourceFileOverrideUnlocked(index);
             }
 
             if (realObject != null)
@@ -1606,6 +2041,10 @@ namespace AssetStudio
             else if (isExisting && _realObjectsByIndex != null)
             {
                 _realObjectsByIndex.Remove(index);
+                if (_realObjectsByIndex.Count == 0)
+                {
+                    _realObjectsByIndex = null;
+                }
             }
 
             if (tag != null)
@@ -1615,10 +2054,68 @@ namespace AssetStudio
             else if (isExisting && _tagsByIndex != null)
             {
                 _tagsByIndex.Remove(index);
+                if (_tagsByIndex.Count == 0)
+                {
+                    _tagsByIndex = null;
+                }
             }
 
             EnqueuePendingUnlocked(index);
             return index;
+        }
+
+        private SerializedFile? GetEffectiveSourceFileUnlocked(int index, int originId)
+        {
+            if (_sourceFilesByIndex != null && _sourceFilesByIndex.TryGetValue(index, out SerializedFile? perIdx))
+            {
+                return perIdx;
+            }
+            if (_sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(originId, out SerializedFile? originFile))
+            {
+                return originFile;
+            }
+            return null;
+        }
+
+        private void RemoveSourceFileOverrideUnlocked(int index)
+        {
+            if (_sourceFilesByIndex != null && _sourceFilesByIndex.Remove(index) && _sourceFilesByIndex.Count == 0)
+            {
+                _sourceFilesByIndex = null;
+            }
+        }
+
+        private void ApplySourceFileToMovedIndexUnlocked(int index, int newOriginId, SerializedFile? effectiveFile)
+        {
+            if (_sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(newOriginId, out SerializedFile? newOriginFile))
+            {
+                if (ReferenceEquals(effectiveFile, newOriginFile))
+                {
+                    RemoveSourceFileOverrideUnlocked(index);
+                }
+                else
+                {
+                    (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = effectiveFile;
+                }
+                return;
+            }
+
+            if (effectiveFile != null)
+            {
+                if (_indicesByOriginId[newOriginId].Count == 1)
+                {
+                    (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[newOriginId] = effectiveFile;
+                    RemoveSourceFileOverrideUnlocked(index);
+                }
+                else
+                {
+                    (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[index] = effectiveFile;
+                }
+            }
+            else
+            {
+                RemoveSourceFileOverrideUnlocked(index);
+            }
         }
 
         private void MoveIndexOriginUnlocked(int index, int oldOriginId, int newOriginId)
@@ -1628,13 +2125,99 @@ namespace AssetStudio
                 return;
             }
 
+            SerializedFile? effectiveFile = GetEffectiveSourceFileUnlocked(index, oldOriginId);
+
             if (oldOriginId > 0 && oldOriginId < _indicesByOriginId.Count)
             {
-                _indicesByOriginId[oldOriginId].Remove(index);
+                List<int> oldList = _indicesByOriginId[oldOriginId];
+                oldList.Remove(index);
+                if (oldList.Count == 0 && _sourceFileByOriginId != null)
+                {
+                    _sourceFileByOriginId.Remove(oldOriginId);
+                    if (_sourceFileByOriginId.Count == 0)
+                    {
+                        _sourceFileByOriginId = null;
+                    }
+                }
             }
 
             _originIds[index] = newOriginId;
             _indicesByOriginId[newOriginId].Add(index);
+
+            ApplySourceFileToMovedIndexUnlocked(index, newOriginId, effectiveFile);
+        }
+
+        private void MoveAllIndicesOriginUnlocked(int oldOriginId, int newOriginId)
+        {
+            if (oldOriginId == newOriginId)
+            {
+                return;
+            }
+
+            List<int> oldList = _indicesByOriginId[oldOriginId];
+            if (oldList.Count == 0)
+            {
+                if (_sourceFileByOriginId != null && _sourceFileByOriginId.Remove(oldOriginId) && _sourceFileByOriginId.Count == 0)
+                {
+                    _sourceFileByOriginId = null;
+                }
+                return;
+            }
+
+            List<int> newList = _indicesByOriginId[newOriginId];
+            bool newWasEmpty = newList.Count == 0;
+
+            SerializedFile? oldOriginFile = null;
+            bool hasOldOriginFile = _sourceFileByOriginId != null && _sourceFileByOriginId.Remove(oldOriginId, out oldOriginFile);
+            if (_sourceFileByOriginId != null && _sourceFileByOriginId.Count == 0)
+            {
+                _sourceFileByOriginId = null;
+            }
+
+            SerializedFile? newOriginFile = null;
+            bool hasNewOriginFile = _sourceFileByOriginId != null && _sourceFileByOriginId.TryGetValue(newOriginId, out newOriginFile);
+
+            if (newWasEmpty && !hasNewOriginFile && hasOldOriginFile && oldOriginFile != null)
+            {
+                (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[newOriginId] = oldOriginFile;
+                newOriginFile = oldOriginFile;
+                hasNewOriginFile = true;
+            }
+
+            bool originFilesMatch = ReferenceEquals(oldOriginFile, newOriginFile);
+            newList.EnsureCapacity(newList.Count + oldList.Count);
+            for (int k = 0; k < oldList.Count; k++)
+            {
+                int idx = oldList[k];
+                _originIds[idx] = newOriginId;
+                newList.Add(idx);
+
+                if (!originFilesMatch)
+                {
+                    SerializedFile? perIdxFile = null;
+                    bool hadPerIdx = _sourceFilesByIndex != null && _sourceFilesByIndex.TryGetValue(idx, out perIdxFile);
+                    SerializedFile? effectiveFile = hadPerIdx ? perIdxFile : oldOriginFile;
+                    if (ReferenceEquals(effectiveFile, newOriginFile))
+                    {
+                        if (hadPerIdx)
+                        {
+                            _sourceFilesByIndex!.Remove(idx);
+                        }
+                    }
+                    else
+                    {
+                        (_sourceFilesByIndex ??= new Dictionary<int, SerializedFile?>())[idx] = effectiveFile;
+                    }
+                }
+            }
+
+            oldList.Clear();
+            oldList.TrimExcess();
+
+            if (_sourceFilesByIndex != null && _sourceFilesByIndex.Count == 0)
+            {
+                _sourceFilesByIndex = null;
+            }
         }
 
         private SourceOriginRecord GetOrAddOriginUnlocked(
@@ -1958,6 +2541,135 @@ namespace AssetStudio
                 }
 
                 return Encoding.UTF8.GetString(_bytes, _offsets[id], len);
+            }
+
+            public int GetUtf8Length(int id)
+            {
+                if (id <= 0 || id >= _count)
+                {
+                    return 0;
+                }
+
+                return _lengths[id];
+            }
+
+            public bool StartsWithTrimmedAsciiIgnoreCase(int id, ReadOnlySpan<byte> asciiPrefix)
+            {
+                if (id <= 0 || id >= _count)
+                {
+                    return false;
+                }
+
+                int len = _lengths[id];
+                if (len < asciiPrefix.Length)
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<byte> bytes = _bytes.AsSpan(_offsets[id], len);
+                int start = 0;
+                while (start < bytes.Length && bytes[start] <= 0x20)
+                {
+                    start++;
+                }
+
+                if (bytes.Length - start < asciiPrefix.Length)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < asciiPrefix.Length; i++)
+                {
+                    byte b = bytes[start + i];
+                    byte p = asciiPrefix[i];
+                    if (b == p)
+                    {
+                        continue;
+                    }
+                    if ((b | 0x20) == (p | 0x20) && (uint)((b | 0x20) - 'a') <= ('z' - 'a'))
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+
+                return true;
+            }
+
+            public bool EndsWithAsciiIgnoreCase(int id, ReadOnlySpan<byte> asciiSuffix)
+            {
+                if (id <= 0 || id >= _count)
+                {
+                    return false;
+                }
+
+                int len = _lengths[id];
+                if (len < asciiSuffix.Length)
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<byte> tail = _bytes.AsSpan(_offsets[id] + len - asciiSuffix.Length, asciiSuffix.Length);
+                for (int i = 0; i < asciiSuffix.Length; i++)
+                {
+                    byte b = tail[i];
+                    byte s = asciiSuffix[i];
+                    if (b == s)
+                    {
+                        continue;
+                    }
+                    if ((b | 0x20) == (s | 0x20) && (uint)((b | 0x20) - 'a') <= ('z' - 'a'))
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+
+                return true;
+            }
+
+            public bool IsCandidatePresetName(int id)
+            {
+                if (id <= 0 || id >= _count)
+                {
+                    return false;
+                }
+
+                int len = _lengths[id];
+                if (len < 7)
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<byte> bytes = _bytes.AsSpan(_offsets[id], len);
+                if (bytes.IndexOf((byte)'_') < 0)
+                {
+                    return false;
+                }
+
+                // Reject "Unnamed_" prefix without allocating.
+                ReadOnlySpan<byte> unnamed = "Unnamed_"u8;
+                if (len >= unnamed.Length)
+                {
+                    bool matchesUnnamed = true;
+                    for (int i = 0; i < unnamed.Length; i++)
+                    {
+                        byte b = bytes[i];
+                        byte p = unnamed[i];
+                        if (b != p && !((b | 0x20) == (p | 0x20) && (uint)((b | 0x20) - 'a') <= ('z' - 'a')))
+                        {
+                            matchesUnnamed = false;
+                            break;
+                        }
+                    }
+
+                    if (matchesUnnamed)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
             }
 
             public string GetConcatenatedString(int prefixId, int leafId)

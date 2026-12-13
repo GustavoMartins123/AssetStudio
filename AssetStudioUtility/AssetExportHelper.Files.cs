@@ -560,9 +560,42 @@ namespace AssetStudio
             return exported;
         }
 
-        public static void ExportShaderToFile(Shader shader, string path) => WriteTextExport(path, shader.Convert());
+        public static void ExportShaderToFile(Shader shader, string path) =>
+            ExportShaderToFile(shader, path, CancellationToken.None);
+
+        public static void ExportShaderToFile(Shader shader, string path, CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(shader);
+            SafePathValidator.ValidateWritableOutputFilePath(path);
+            EnsureParentDirectory(path);
+            try
+            {
+                using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                using var writer = new StreamWriter(
+                    file,
+                    new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                    bufferSize: 64 * 1024);
+                shader.Convert(writer, cancellationToken);
+            }
+            catch
+            {
+                TryDeletePartialExport(path);
+                throw;
+            }
+        }
 
         public static string ExportShaderToFileUnderRoot(Shader shader, string exportRoot, string relativePath) =>
-            WriteTextExportUnderRoot(exportRoot, relativePath, shader.Convert());
+            ExportShaderToFileUnderRoot(shader, exportRoot, relativePath, CancellationToken.None);
+
+        public static string ExportShaderToFileUnderRoot(
+            Shader shader,
+            string exportRoot,
+            string relativePath,
+            CancellationToken cancellationToken)
+        {
+            string targetPath = PrepareSafePathUnderRoot(exportRoot, relativePath);
+            ExportShaderToFile(shader, targetPath, cancellationToken);
+            return targetPath;
+        }
     }
 }

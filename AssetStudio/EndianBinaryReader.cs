@@ -17,6 +17,12 @@ namespace AssetStudio
             buffer = new byte[8];
         }
 
+        protected EndianBinaryReader(Stream stream, EndianType endian, bool leaveOpen) : base(stream, System.Text.Encoding.UTF8, leaveOpen)
+        {
+            Endian = endian;
+            buffer = new byte[8];
+        }
+
         public long Position
         {
             get => BaseStream.Position;

@@ -317,7 +317,11 @@ public partial class MainWindow
                     }
                     else if (RightTabControl.SelectedIndex == 2)
                     {
-                        _ = UpdateReferencesForSelectedAssetAsync();
+                        _ = UpdateReferencesForActiveSelectionAsync();
+                    }
+                    else if (RightTabControl.SelectedIndex == 3)
+                    {
+                        _ = UpdateScriptForActiveSelectionAsync();
                     }
                     QueuePreviewAsset(newSelectedItem);
                 }
@@ -325,10 +329,18 @@ public partial class MainWindow
                 {
                     _dumpRequestCoordinator.CancelCurrent();
                     _referencesRequestCoordinator.CancelCurrent();
+                    _scriptRequestCoordinator.CancelCurrent();
                     PreviewSession.DumpTextContent = string.Empty;
                     PreviewSession.ClearReferences();
+                    PreviewSession.ClearScript();
                     CancelPendingPreview();
-                    ClearPreview("Preview Panel");
+                    if (!ViewModel.Scene3DPreview.IsSceneModeActive
+                        && !ViewModel.Scene3DPreview.IsLoading
+                        && !ViewModel.Live2DPreview.IsActive
+                        && !IsUiOrParticlePreviewActive)
+                    {
+                        ClearPreview("Preview Panel");
+                    }
                 }
             }
         }

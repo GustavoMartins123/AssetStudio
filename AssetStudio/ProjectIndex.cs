@@ -168,6 +168,27 @@ namespace AssetStudio
             return MaterializeIndices(indices);
         }
 
+        public int CountHandlesForFile(string fileName, IReadOnlySet<ClassIDType>? typeFilter = null)
+        {
+            return _arena.CountIndicesForFile(fileName, typeFilter);
+        }
+
+        public IEnumerable<AssetHandle> GetHandlesForFile(string fileName, IReadOnlySet<ClassIDType>? typeFilter, int maxCount = int.MaxValue)
+        {
+            if (string.IsNullOrEmpty(fileName) || maxCount <= 0)
+            {
+                return Array.Empty<AssetHandle>();
+            }
+
+            int[] indices = _arena.GetIndicesForFile(fileName, typeFilter, maxCount);
+            if (indices.Length == 0)
+            {
+                return Array.Empty<AssetHandle>();
+            }
+
+            return MaterializeIndices(indices);
+        }
+
         private IEnumerable<AssetHandle> MaterializeIndices(int[] indices)
         {
             for (int i = 0; i < indices.Length; i++)

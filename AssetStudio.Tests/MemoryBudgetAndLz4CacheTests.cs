@@ -162,13 +162,6 @@ public sealed class MemoryBudgetAndLz4CacheTests
             rgbaPixels[i + 2] = (byte)(((px >> 3) & 0x3F) * 4);
             rgbaPixels[i + 3] = 255;
         }
-        var rgbaTex = new ShaderPreviewTexture(
-            512, 512, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, rgbaPixels,
-            Filter: 2, Wrap: 0, Anisotropy: 8, MipBias: -0.5f, ArraySize: 1, Comparison: false, VolumeDepth: 0,
-            Dimension: ShaderPreviewTextureDimension.Texture2D, Srgb: true, WrapV: 1, WrapW: 2)
-        {
-            AssetCacheKey = "bundle_a:100:2:0"
-        };
 
         // 2) Compressible HDRP RGBA16F texture (256x256x8 = 512 KB raw)
         var hdrpPixels = new byte[256 * 256 * 8];
@@ -183,31 +176,58 @@ public sealed class MemoryBudgetAndLz4CacheTests
             hdrpPixels[i + 6] = 0x00;
             hdrpPixels[i + 7] = 0x3C;
         }
-        var hdrpTex = new ShaderPreviewTexture(
-            256, 256, 1, PreviewTextureFormat.Rgba16Float, 8, false, hdrpPixels,
-            Filter: 1, Wrap: 1, Anisotropy: 1, MipBias: 0f, ArraySize: 1, Comparison: false, VolumeDepth: 0,
-            Dimension: ShaderPreviewTextureDimension.Texture2D, Srgb: false)
-        {
-            AssetCacheKey = "bundle_a:101:2:1"
-        };
 
         // 3) Incompressible random noise texture (64 KB -> >= 92% compressed ratio -> stored raw)
         var randomPixels = new byte[64 * 1024];
         new Random(12345).NextBytes(randomPixels);
-        var randomTex = new ShaderPreviewTexture(
-            128, 128, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, randomPixels,
-            Filter: 1, Wrap: 0, Anisotropy: 1, MipBias: 0f)
-        {
-            AssetCacheKey = "bundle_a:102:2:0"
-        };
 
         var kRgba = new ShaderPreviewSceneCache.TextureCacheKey("bundle_a", 100, false);
         var kHdrp = new ShaderPreviewSceneCache.TextureCacheKey("bundle_a", 101, true);
         var kRand = new ShaderPreviewSceneCache.TextureCacheKey("bundle_a", 102, false);
 
-        cache.GetOrAddTexture(kRgba, () => rgbaTex);
-        cache.GetOrAddTexture(kHdrp, () => hdrpTex);
-        cache.GetOrAddTexture(kRand, () => randomTex);
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<ShaderPreviewTexture> PopulateAndVerifyLiveSharing(
+            ShaderPreviewSceneCache targetCache,
+            ShaderPreviewSceneCache.TextureCacheKey keyRgba,
+            byte[] srcRgba,
+            ShaderPreviewSceneCache.TextureCacheKey keyHdrp,
+            byte[] srcHdrp,
+            ShaderPreviewSceneCache.TextureCacheKey keyRand,
+            byte[] srcRand)
+        {
+            var localRgbaTex = new ShaderPreviewTexture(
+                512, 512, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, (byte[])srcRgba.Clone(),
+                Filter: 2, Wrap: 0, Anisotropy: 8, MipBias: -0.5f, ArraySize: 1, Comparison: false, VolumeDepth: 0,
+                Dimension: ShaderPreviewTextureDimension.Texture2D, Srgb: true, WrapV: 1, WrapW: 2)
+            {
+                AssetCacheKey = "bundle_a:100:2:0"
+            };
+            var localHdrpTex = new ShaderPreviewTexture(
+                256, 256, 1, PreviewTextureFormat.Rgba16Float, 8, false, (byte[])srcHdrp.Clone(),
+                Filter: 1, Wrap: 1, Anisotropy: 1, MipBias: 0f, ArraySize: 1, Comparison: false, VolumeDepth: 0,
+                Dimension: ShaderPreviewTextureDimension.Texture2D, Srgb: false)
+            {
+                AssetCacheKey = "bundle_a:101:2:1"
+            };
+            var localRandTex = new ShaderPreviewTexture(
+                128, 128, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, (byte[])srcRand.Clone(),
+                Filter: 1, Wrap: 0, Anisotropy: 1, MipBias: 0f)
+            {
+                AssetCacheKey = "bundle_a:102:2:0"
+            };
+
+            targetCache.GetOrAddTexture(keyRgba, () => localRgbaTex);
+            targetCache.GetOrAddTexture(keyHdrp, () => localHdrpTex);
+            targetCache.GetOrAddTexture(keyRand, () => localRandTex);
+
+            // While strongly alive, zero-retention WeakReference sharing returns the exact same instance.
+            Assert.True(targetCache.TryGetTexture(keyRgba, out var liveHit));
+            Assert.Same(localRgbaTex, liveHit);
+
+            return new WeakReference<ShaderPreviewTexture>(localRgbaTex);
+        }
+
+        var weakRgba = PopulateAndVerifyLiveSharing(cache, kRgba, rgbaPixels, kHdrp, hdrpPixels, kRand, randomPixels);
 
         Assert.Equal(3, cache.TextureCount);
         Assert.Equal(2, cache.CompressedTextureCount);
@@ -217,25 +237,38 @@ public sealed class MemoryBudgetAndLz4CacheTests
         Assert.True(cache.TextureBytes < expectedRawTotal / 4,
             $"Expected LZ4 texture cache ({cache.TextureBytes} B) to compress far below raw total ({expectedRawTotal} B).");
 
-        // Verify bit-exact round-trip and metadata preservation on cache hits.
-        Assert.True(cache.TryGetTexture(kRgba, out var hitRgba));
-        Assert.NotNull(hitRgba);
-        Assert.NotSame(rgbaTex, hitRgba); // Compressed cache hits return a fresh transient ShaderPreviewTexture.
-        Assert.True(hitRgba!.Pixels.AsSpan().SequenceEqual(rgbaPixels));
-        Assert.Equal(rgbaTex.Width, hitRgba.Width);
-        Assert.Equal(rgbaTex.Height, hitRgba.Height);
-        Assert.Equal(rgbaTex.Format, hitRgba.Format);
-        Assert.Equal(rgbaTex.Filter, hitRgba.Filter);
-        Assert.Equal(rgbaTex.Wrap, hitRgba.Wrap);
-        Assert.Equal(rgbaTex.WrapV, hitRgba.WrapV);
-        Assert.Equal(rgbaTex.WrapW, hitRgba.WrapW);
-        Assert.Equal(rgbaTex.Anisotropy, hitRgba.Anisotropy);
-        Assert.Equal(rgbaTex.MipBias, hitRgba.MipBias);
-        Assert.Equal(rgbaTex.Srgb, hitRgba.Srgb);
-        Assert.Equal(rgbaTex.AssetCacheKey, hitRgba.AssetCacheKey);
+        // Once the live reference is GC-collected, cache re-materializes a fresh bit-exact copy from LZ4.
+        ForceFullCompactingGc();
+        Assert.False(weakRgba.TryGetTarget(out _), "LZ4-compressed cache entry must not strongly retain the original ShaderPreviewTexture.");
 
-        // Mutating the transient returned buffer must NEVER corrupt cached LZ4 payload.
-        hitRgba.Pixels[0] ^= 0xFF;
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void VerifyMaterializedAndMutateDetached(
+            ShaderPreviewSceneCache targetCache,
+            ShaderPreviewSceneCache.TextureCacheKey key,
+            byte[] expectedPixels)
+        {
+            Assert.True(targetCache.TryGetTexture(key, out var hitRgba));
+            Assert.NotNull(hitRgba);
+            Assert.True(hitRgba!.Pixels.AsSpan().SequenceEqual(expectedPixels));
+            Assert.Equal(512, hitRgba.Width);
+            Assert.Equal(512, hitRgba.Height);
+            Assert.Equal(PreviewTextureFormat.Rgba8Unorm, hitRgba.Format);
+            Assert.Equal(2, hitRgba.Filter);
+            Assert.Equal(0, hitRgba.Wrap);
+            Assert.Equal(1, hitRgba.WrapV);
+            Assert.Equal(2, hitRgba.WrapW);
+            Assert.Equal(8, hitRgba.Anisotropy);
+            Assert.Equal(-0.5f, hitRgba.MipBias);
+            Assert.True(hitRgba.Srgb);
+            Assert.Equal("bundle_a:100:2:0", hitRgba.AssetCacheKey);
+
+            // Mutating a transient copy before it is collected must NEVER corrupt the cached LZ4 payload.
+            hitRgba.Pixels[0] ^= 0xFF;
+        }
+
+        VerifyMaterializedAndMutateDetached(cache, kRgba, rgbaPixels);
+        ForceFullCompactingGc();
+
         Assert.True(cache.TryGetTexture(kRgba, out var hitRgbaAgain));
         Assert.True(hitRgbaAgain!.Pixels.AsSpan().SequenceEqual(rgbaPixels));
 
@@ -280,23 +313,34 @@ public sealed class MemoryBudgetAndLz4CacheTests
         Assert.True(texCache.TextureBytes <= texBudget);
 
         // Now insert incompressible 48 KB textures -> at most 2 fit in 128 KB alongside small compressed entries.
-        var rng = new Random(99);
         var randKeys = new ShaderPreviewSceneCache.TextureCacheKey[5];
-        for (int i = 0; i < randKeys.Length; i++)
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void InsertRandomTextures(
+            ShaderPreviewSceneCache targetCache,
+            ShaderPreviewSceneCache.TextureCacheKey[] keys,
+            long budget)
         {
-            var buf = new byte[48 * 1024];
-            rng.NextBytes(buf);
-            randKeys[i] = new ShaderPreviewSceneCache.TextureCacheKey("rand.assets", 2000 + i, false);
-            var tex = new ShaderPreviewTexture(128, 96, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, buf, 1, 0, 1, 0f);
-            texCache.GetOrAddTexture(randKeys[i], () => tex);
-            Assert.True(texCache.TextureBytes <= texBudget,
-                $"TextureBytes ({texCache.TextureBytes}) exceeded budget ({texBudget}).");
-            if (i == 1)
+            var rng = new Random(99);
+            for (int i = 0; i < keys.Length; i++)
             {
-                // Promote randKeys[0] so randKeys[1] becomes older than randKeys[0].
-                Assert.True(texCache.TryGetTexture(randKeys[0], out _));
+                var buf = new byte[48 * 1024];
+                rng.NextBytes(buf);
+                keys[i] = new ShaderPreviewSceneCache.TextureCacheKey("rand.assets", 2000 + i, false);
+                var tex = new ShaderPreviewTexture(128, 96, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, buf, 1, 0, 1, 0f);
+                targetCache.GetOrAddTexture(keys[i], () => tex);
+                Assert.True(targetCache.TextureBytes <= budget,
+                    $"TextureBytes ({targetCache.TextureBytes}) exceeded budget ({budget}).");
+                if (i == 1)
+                {
+                    // Promote randKeys[0] so randKeys[1] becomes older than randKeys[0].
+                    Assert.True(targetCache.TryGetTexture(keys[0], out _));
+                }
             }
         }
+
+        InsertRandomTextures(texCache, randKeys, texBudget);
+        ForceFullCompactingGc();
 
         Assert.False(texCache.TryGetTexture(randKeys[1], out _));
         Assert.True(texCache.TryGetTexture(randKeys[4], out _));

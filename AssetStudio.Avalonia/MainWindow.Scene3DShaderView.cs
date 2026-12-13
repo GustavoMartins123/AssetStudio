@@ -22,6 +22,7 @@ public partial class MainWindow
     internal const int Scene3DShaderStreamingRedrawIntervalMs = 150;
     internal const int Scene3DShaderMaterialUploadBatchSize = 16;
     internal const int Scene3DShaderMeshUploadBatchSize = 32;
+    private const int Scene3DShaderMaxInFlightMaterialBatches = 4;
     internal static readonly DispatcherPriority Scene3DShaderWaveCompletionPriority = DispatcherPriority.Normal;
     private const int Scene3DShaderPrepWaveLimit = 24;
     private const int Scene3DShaderMeshWaveLimit = 96;
@@ -2860,7 +2861,7 @@ public partial class MainWindow
             var attempted = new HashSet<int>(entries.Length);
             try
             {
-                var cache = ShaderPreviewSceneCache.Shared;
+                var cache = ShaderPreviewSceneCache.Shared.CreateScopedView(worker.TryGetUploadedTextureStub);
                 for (int i = 0; i < entries.Length; i++)
                 {
                     prepToken.ThrowIfCancellationRequested();
@@ -3053,7 +3054,7 @@ public partial class MainWindow
 
             try
             {
-                var cache = ShaderPreviewSceneCache.Shared;
+                var cache = ShaderPreviewSceneCache.Shared.CreateScopedView(worker.TryGetUploadedTextureStub);
                 var env = snapshot.Environment;
 
                 // 1. Real Scene Skybox material
@@ -5135,7 +5136,7 @@ public partial class MainWindow
                 }
 
                 int prepConcurrency = ResolveScene3DShaderPrepConcurrency(IsScene3DAssetStreamingActive, Environment.ProcessorCount);
-                var cache = ShaderPreviewSceneCache.Shared;
+                var cache = ShaderPreviewSceneCache.Shared.CreateScopedView(worker.TryGetUploadedTextureStub);
 
                 // Group materials by (bundle, shader) so adjacent items share both open bundles and
                 // ShaderPreviewSceneCache's reader LRU while workers dynamically steal across the array.
@@ -5156,56 +5157,112 @@ public partial class MainWindow
                 var pendingMaterialUploads = new List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)>(Scene3DShaderMaterialUploadBatchSize);
                 var meshBatchLock = new object();
                 var pendingMeshUploads = new List<(Scene3DShaderMeshPrepWork Work, PreparedScene3DShaderMesh Prepared)>(Scene3DShaderMeshUploadBatchSize);
+                using var materialUploadBackpressure = new SemaphoreSlim(
+                    Scene3DShaderMaxInFlightMaterialBatches,
+                    Scene3DShaderMaxInFlightMaterialBatches);
 
                 Task EnqueueMaterialBatchAsync(List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
                 {
-                    return worker.EnqueueUploadAsync(renderer =>
+                    int permitReleased = 0;
+                    void ReleasePermitOnce(bool clearBatch)
                     {
-                        for (int b = 0; b < batch.Count; b++)
+                        if (Interlocked.Exchange(ref permitReleased, 1) == 0)
                         {
-                            prepToken.ThrowIfCancellationRequested();
-                            if (Volatile.Read(ref fatalDeviceError) != null)
+                            if (clearBatch)
                             {
-                                return;
+                                batch.Clear();
                             }
 
-                            var (work, prepared) = batch[b];
                             try
                             {
-                                renderer.AddMaterial(work.MaterialKey, prepared.Scene);
-                                waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(
-                                    work.MaterialKey,
-                                    Scene3DShaderAssetState.Ready,
-                                    prepared.IsAnimated,
-                                    prepared.RequiresFullMeshAttributes));
-                                if (prepared.RequiresFullMeshAttributes)
-                                {
-                                    Volatile.Write(ref hasMoreAfterWave, 1);
-                                }
+                                materialUploadBackpressure.Release();
                             }
-                            catch (OperationCanceledException)
+                            catch (ObjectDisposedException)
                             {
-                                throw;
-                            }
-                            catch (Exception ex) when (IsFatalShaderDeviceException(ex))
-                            {
-                                Volatile.Write(ref fatalDeviceError, ex.Message);
-                                waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
-                                return;
-                            }
-                            catch (Exception ex)
-                            {
-                                LogScene3DShaderWarningOnce(
-                                    $"mat:{work.MaterialKey}",
-                                    ex.Message,
-                                    $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
-                                var state = ex is Scene3DMaterialTextureException
-                                    ? Scene3DShaderAssetState.InvalidTexture
-                                    : Scene3DShaderAssetState.Unsupported;
-                                waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
                             }
                         }
-                    }, prepToken);
+                    }
+
+                    Task uploadTask;
+                    try
+                    {
+                        uploadTask = worker.EnqueueUploadAsync(renderer =>
+                        {
+                            try
+                            {
+                                for (int b = 0; b < batch.Count; b++)
+                                {
+                                    prepToken.ThrowIfCancellationRequested();
+                                    if (Volatile.Read(ref fatalDeviceError) != null)
+                                    {
+                                        return;
+                                    }
+
+                                    var (work, prepared) = batch[b];
+                                    try
+                                    {
+                                        renderer.AddMaterial(work.MaterialKey, prepared.Scene);
+                                        waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(
+                                            work.MaterialKey,
+                                            Scene3DShaderAssetState.Ready,
+                                            prepared.IsAnimated,
+                                            prepared.RequiresFullMeshAttributes));
+                                        if (prepared.RequiresFullMeshAttributes)
+                                        {
+                                            Volatile.Write(ref hasMoreAfterWave, 1);
+                                        }
+                                    }
+                                    catch (OperationCanceledException)
+                                    {
+                                        throw;
+                                    }
+                                    catch (Exception ex) when (IsFatalShaderDeviceException(ex))
+                                    {
+                                        Volatile.Write(ref fatalDeviceError, ex.Message);
+                                        waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
+                                        return;
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        LogScene3DShaderWarningOnce(
+                                            $"mat:{work.MaterialKey}",
+                                            ex.Message,
+                                            $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
+                                        var state = ex is Scene3DMaterialTextureException
+                                            ? Scene3DShaderAssetState.InvalidTexture
+                                            : Scene3DShaderAssetState.Unsupported;
+                                        waveMaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                batch.Clear();
+                                ReleasePermitOnce(clearBatch: false);
+                            }
+                        }, prepToken);
+                    }
+                    catch
+                    {
+                        ReleasePermitOnce(clearBatch: true);
+                        throw;
+                    }
+
+                    if (uploadTask.IsCompleted)
+                    {
+                        ReleasePermitOnce(clearBatch: true);
+                    }
+                    else
+                    {
+                        _ = uploadTask.ContinueWith(
+                            static (_, state) => ((Action<bool>)state!)(true),
+                            (Action<bool>)ReleasePermitOnce,
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                    }
+
+                    return uploadTask;
                 }
 
                 bool retainCpuOccluders = GLPreviewControl?.ShouldRetainCpuOccluderMeshes() ?? false;
@@ -5333,6 +5390,41 @@ public partial class MainWindow
                     }
                 }
 
+                void FlushMaterialBatchWithBackpressure(
+                    List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
+                {
+                    if (Volatile.Read(ref fatalDeviceError) != null)
+                    {
+                        batch.Clear();
+                        return;
+                    }
+
+                    try
+                    {
+                        materialUploadBackpressure.Wait(prepToken);
+                    }
+                    catch
+                    {
+                        batch.Clear();
+                        throw;
+                    }
+
+                    if (Volatile.Read(ref fatalDeviceError) != null)
+                    {
+                        batch.Clear();
+                        try
+                        {
+                            materialUploadBackpressure.Release();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                        return;
+                    }
+
+                    RegisterUploadTask(EnqueueMaterialBatchAsync(batch));
+                }
+
                 void StagePreparedMaterial(Scene3DShaderMaterialPrepWork work, PreparedScene3DShaderMaterial prepared)
                 {
                     List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)>? toFlush = null;
@@ -5348,7 +5440,7 @@ public partial class MainWindow
 
                     if (toFlush != null)
                     {
-                        RegisterUploadTask(EnqueueMaterialBatchAsync(toFlush));
+                        FlushMaterialBatchWithBackpressure(toFlush);
                     }
                 }
 
@@ -5598,7 +5690,7 @@ public partial class MainWindow
                     }
                     if (finalMatBatch != null)
                     {
-                        RegisterUploadTask(EnqueueMaterialBatchAsync(finalMatBatch));
+                        FlushMaterialBatchWithBackpressure(finalMatBatch);
                     }
 
                     List<(Scene3DShaderMeshPrepWork Work, PreparedScene3DShaderMesh Prepared)>? finalMeshBatch = null;
@@ -5613,6 +5705,17 @@ public partial class MainWindow
                     if (finalMeshBatch != null)
                     {
                         RegisterUploadTask(EnqueueMeshBatchAsync(finalMeshBatch));
+                    }
+                }
+                else
+                {
+                    lock (matBatchLock)
+                    {
+                        pendingMaterialUploads.Clear();
+                    }
+                    lock (meshBatchLock)
+                    {
+                        pendingMeshUploads.Clear();
                     }
                 }
 

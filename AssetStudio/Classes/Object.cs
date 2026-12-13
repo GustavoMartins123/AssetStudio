@@ -73,6 +73,20 @@ namespace AssetStudio
             });
         }
 
+        /// <summary>
+        /// Detaches <see cref="reader"/> from a short-lived cloned <see cref="FileReader"/> stream while
+        /// preserving all object offset/size/type/endian metadata on <see cref="reader"/>. Prevents
+        /// materialized objects from pinning disposed <see cref="System.IO.FileStream"/> and 4 KiB read buffers.
+        /// </summary>
+        public virtual void DetachTemporaryReader()
+        {
+            var current = reader;
+            if (current != null && assetsFile?.reader != null && !ReferenceEquals(current.BaseStream, System.IO.Stream.Null))
+            {
+                reader = new ObjectReader(current);
+            }
+        }
+
         private ObjectInfo GetObjectInfo()
         {
             assetsFile.ObjectInfoDic.TryGetValue(m_PathID, out var objectInfo);

@@ -248,6 +248,9 @@ namespace AssetStudio.Avalonia.ViewModels
             ToggleAnimationPlayPause = null;
             StopAnimation = null;
             RestartAnimation = null;
+            StepPreviousAnimationFrame = null;
+            StepNextAnimationFrame = null;
+            ResetBlendShapes = null;
             ResetMeshView = null;
             RotateMeshLeft = null;
             RotateMeshRight = null;
@@ -256,6 +259,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ResetMeshMaterialColor = null;
             ExportPreviewModelAsync = null;
             BatchExportPreviewAnimationsAsync = null;
+            ExportLinkedAssetsAsync = null;
             NavigateToReferencedAssetAsync = null;
             CopyMonoBehaviourJsonAsync = null;
             NavigateToPPtrAsync = null;

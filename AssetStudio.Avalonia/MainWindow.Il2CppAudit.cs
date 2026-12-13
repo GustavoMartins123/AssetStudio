@@ -76,14 +76,12 @@ public partial class MainWindow
                         }
                     }
 
-                    lock (file)
+                    var fileObjects = file.SnapshotObjects();
+                    for (var o = 0; o < fileObjects.Length; o++)
                     {
-                        for (var o = 0; o < file.Objects.Count; o++)
+                        if (fileObjects[o] is MonoScript)
                         {
-                            if (file.Objects[o] is MonoScript)
-                            {
-                                loadedMonoScriptCount++;
-                            }
+                            loadedMonoScriptCount++;
                         }
                     }
                 }

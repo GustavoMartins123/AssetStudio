@@ -766,10 +766,11 @@ namespace AssetStudio.Analysis
                     continue;
                 }
 
-                for (var i = 0; i < sf.Objects.Count; i++)
+                var objectsSnapshot = sf.SnapshotObjects();
+                for (var i = 0; i < objectsSnapshot.Length; i++)
                 {
                     if ((i & 0x3FF) == 0) ct.ThrowIfCancellationRequested();
-                    var obj = sf.Objects[i];
+                    var obj = objectsSnapshot[i];
                     if (obj == null) continue;
 
                     totalScanned++;

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional version tag for artifact naming (e.g. v0.18.0). Leave empty to auto-resolve from git release tags / DefaultReleaseVersion.'
+        description: 'Optional version tag for artifact naming (e.g. v0.25.0). Leave empty to auto-resolve from git release tags / DefaultReleaseVersion.'
         required: false
         type: string
         default: ''
@@ -125,7 +125,7 @@ jobs:
               }
 
               if ([string]::IsNullOrWhiteSpace($raw)) {
-                $raw = "0.18.0"
+                $raw = "0.25.0"
               }
             }
           }
@@ -137,6 +137,18 @@ jobs:
 
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Resolved release version: $version"
+
+      - name: Validate Windows packaging scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-ChildItem scripts/*.ps1 | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              throw "PowerShell syntax error(s) in $($_.Name): $($errors[0].Message)"
+            }
+          }
 
       - name: Build Texture2DDecoderNative (x64 Release)
         run: msbuild Texture2DDecoderNative/Texture2DDecoderNative.vcxproj /p:Configuration=Release /p:Platform=x64 /m /verbosity:minimal
@@ -187,6 +199,11 @@ jobs:
             if (-not (Test-Path -LiteralPath $required)) {
               throw "Expected release file was not found: '$required'."
             }
+          }
+
+          $exeInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath (Join-Path $publishDir "AssetStudio.Avalonia.exe")).Path)
+          if ([string]::IsNullOrWhiteSpace($exeInfo.ProductVersion) -or -not $exeInfo.ProductVersion.Contains($env:RELEASE_VERSION)) {
+            throw "Published AssetStudio.Avalonia.exe ProductVersion '$($exeInfo.ProductVersion)' did not match expected release version '$($env:RELEASE_VERSION)'."
           }
 
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
@@ -312,7 +329,7 @@ jobs:
                   raw="$default_ver"
                 fi
               fi
-              raw="${raw:-0.18.0}"
+              raw="${raw:-0.25.0}"
             fi
           fi
 
@@ -492,8 +509,16 @@ jobs:
             echo "No release artifacts were downloaded." >&2
             exit 1
           fi
+          gui_win=(AssetStudio-win-x64-*.zip)
+          gui_appimage=(AssetStudio-*-x86_64.AppImage)
+          gui_deb=(assetstudio_*_amd64.deb)
+          gui_linux_tar=(AssetStudio-linux-x64-*.tar.gz)
           cli_win=(AssetStudio.CLI-win-x64-*.zip)
           cli_linux=(AssetStudio.CLI-linux-x64-*.tar.gz)
+          if [[ ${#gui_win[@]} -eq 0 || ${#gui_appimage[@]} -eq 0 || ${#gui_deb[@]} -eq 0 || ${#gui_linux_tar[@]} -eq 0 ]]; then
+            echo "Expected packaged AssetStudio GUI archives for Windows (.zip) and Linux (.AppImage, .deb, .tar.gz)." >&2
+            exit 1
+          fi
           if [[ ${#cli_win[@]} -eq 0 || ${#cli_linux[@]} -eq 0 ]]; then
             echo "Expected packaged AssetStudio.CLI archives for both win-x64 and linux-x64." >&2
             exit 1

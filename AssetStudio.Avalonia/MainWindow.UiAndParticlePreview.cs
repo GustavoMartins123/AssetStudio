@@ -1151,10 +1151,23 @@ public partial class MainWindow
                 return;
             }
 
+            _lastPreviewedAssetUniqueId = null;
+            _2dAnimWasPlayingBeforeTabSwitch = false;
             SwitchToPreviewTabSilently();
+            PreviewSession.ActiveRightTab = RightPanelTab.Preview;
+            CancelPendingPreview();
+            CloseAllDockedEditors(restoreLivePreview: false);
             ClearScene3DAndLive2DPreviewState();
+            VideoReset();
+            AudioReset();
+            Stop2DAnimation();
+            HideAnimationPlayback();
+            ClearTextAssetPreview();
             PreviewSession.ClearGameObjectInspector();
             PreviewSession.ClearMonoBehaviourTree();
+            ClearPreviewOverlaysAndControls();
+            ClearCurrentPreviewAssetPins();
+            GLPreviewControl?.StopAnimation();
             PreviewSession.ActivateSurface(PreviewSurfaceKind.UiCanvas, null, isLoading: false);
             HideStandardPreviewSurfacesForInteractivePanel();
 
@@ -1279,10 +1292,23 @@ public partial class MainWindow
                 return;
             }
 
+            _lastPreviewedAssetUniqueId = null;
+            _2dAnimWasPlayingBeforeTabSwitch = false;
             SwitchToPreviewTabSilently();
+            PreviewSession.ActiveRightTab = RightPanelTab.Preview;
+            CancelPendingPreview();
+            CloseAllDockedEditors(restoreLivePreview: false);
             ClearScene3DAndLive2DPreviewState();
+            VideoReset();
+            AudioReset();
+            Stop2DAnimation();
+            HideAnimationPlayback();
+            ClearTextAssetPreview();
             PreviewSession.ClearGameObjectInspector();
             PreviewSession.ClearMonoBehaviourTree();
+            ClearPreviewOverlaysAndControls();
+            ClearCurrentPreviewAssetPins();
+            GLPreviewControl?.StopAnimation();
             PreviewSession.ActivateSurface(PreviewSurfaceKind.ParticleSystem, null, isLoading: false);
             HideStandardPreviewSurfacesForInteractivePanel();
 
@@ -1629,7 +1655,20 @@ public partial class MainWindow
                         return;
                     }
 
+                    _2dAnimWasPlayingBeforeTabSwitch = false;
+                    CancelPendingPreview();
+                    CloseAllDockedEditors(restoreLivePreview: false);
                     ClearScene3DAndLive2DPreviewState();
+                    VideoReset();
+                    AudioReset();
+                    Stop2DAnimation();
+                    HideAnimationPlayback();
+                    ClearTextAssetPreview();
+                    PreviewSession.ClearMonoBehaviourTree();
+                    PreviewSession.ClearGameObjectInspector();
+                    ClearPreviewOverlaysAndControls();
+                    ClearCurrentPreviewAssetPins();
+                    GLPreviewControl?.StopAnimation();
                     PreviewSession.ActivateSurface(PreviewSurfaceKind.ParticleSystem, assetItem, isLoading: false);
                     HideStandardPreviewSurfacesForInteractivePanel();
                     _activeParticleRootGameObject = particleRoot;
@@ -1673,7 +1712,20 @@ public partial class MainWindow
                         return;
                     }
 
+                    _2dAnimWasPlayingBeforeTabSwitch = false;
+                    CancelPendingPreview();
+                    CloseAllDockedEditors(restoreLivePreview: false);
                     ClearScene3DAndLive2DPreviewState();
+                    VideoReset();
+                    AudioReset();
+                    Stop2DAnimation();
+                    HideAnimationPlayback();
+                    ClearTextAssetPreview();
+                    PreviewSession.ClearMonoBehaviourTree();
+                    PreviewSession.ClearGameObjectInspector();
+                    ClearPreviewOverlaysAndControls();
+                    ClearCurrentPreviewAssetPins();
+                    GLPreviewControl?.StopAnimation();
                     PreviewSession.ActivateSurface(PreviewSurfaceKind.UiCanvas, assetItem, isLoading: false);
                     HideStandardPreviewSurfacesForInteractivePanel();
                     _activeUiRootGameObject = uiRoot;

@@ -75,6 +75,8 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _assemblyLoaderGate = new(1, 1);
     private string? _lastPreviewedAssetUniqueId;
     private bool _suppressNextRightTabSelectionPreview;
+    private bool _2dAnimWasPlayingBeforeTabSwitch;
+    private bool _scene3DAnimWasPlayingBeforeTabSwitch;
 
     private CancellationToken BeginAsyncPreviewRequest(out long requestId, out long previewVersion)
     {
@@ -151,6 +153,79 @@ public partial class MainWindow : Window
         }
     }
 
+    private void SuspendPreviewMediaAndTimersForHiddenTab()
+    {
+        try
+        {
+            if (FfmpegVideoPlayer?.IsPlaying == true)
+            {
+                Interlocked.Exchange(ref _autoPlayRequestedSessionId, -1);
+                FfmpegVideoPlayer.Pause();
+                if (MediaPlayback.IsVideoActive)
+                {
+                    MediaPlayback.SetPaused();
+                }
+            }
+            _ffmpegVideoTimer?.Stop();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            var audioService = _audioPlaybackService;
+            if (audioService != null && audioService.HasActiveBackend && audioService.IsPlaying)
+            {
+                audioService.Pause();
+                if (MediaPlayback.IsAudioActive)
+                {
+                    MediaPlayback.SetPaused();
+                }
+            }
+            _audioTimer?.Stop();
+        }
+        catch
+        {
+        }
+
+        if (_is2dAnimationPreviewActive && !_2dAnimPaused)
+        {
+            _2dAnimWasPlayingBeforeTabSwitch = true;
+            _2dAnimClock.Pause();
+        }
+        else
+        {
+            _2dAnimWasPlayingBeforeTabSwitch = false;
+        }
+        _2dAnimTimer?.Stop();
+
+        _live2DPreviewTimer?.Stop();
+
+        if (_scene3DAnimationPlayback != null && _scene3DAnimationClock.IsPlaying)
+        {
+            _scene3DAnimWasPlayingBeforeTabSwitch = true;
+            _scene3DAnimationClock.Pause();
+        }
+        else
+        {
+            _scene3DAnimWasPlayingBeforeTabSwitch = false;
+        }
+        _scene3DAnimationTimer?.Stop();
+    }
+
+    private void SuspendPreviewForHiddenTab()
+    {
+        if (PreviewSession.IsLoading || IsVideoPreparationInFlight())
+        {
+            _lastPreviewedAssetUniqueId = null;
+        }
+        CancelPendingPreview();
+        SuspendPreviewMediaAndTimersForHiddenTab();
+        GLPreviewControl?.SuspendForHiddenTab();
+        SuspendUiAndParticlePreviewForHiddenTab();
+    }
+
     private async void RightTabControl_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (e.Source == RightTabControl)
@@ -161,13 +236,7 @@ public partial class MainWindow : Window
                 PreviewSession.ActiveRightTab = RightPanelTab.Dump;
                 _referencesRequestCoordinator.CancelCurrent();
                 _scriptRequestCoordinator.CancelCurrent();
-                if (PreviewSession.IsLoading)
-                {
-                    _lastPreviewedAssetUniqueId = null;
-                }
-                CancelPendingPreview();
-                GLPreviewControl?.SuspendForHiddenTab();
-                SuspendUiAndParticlePreviewForHiddenTab();
+                SuspendPreviewForHiddenTab();
                 await UpdateDumpForSelectedAsset();
             }
             else if (RightTabControl.SelectedIndex == 2)
@@ -175,13 +244,7 @@ public partial class MainWindow : Window
                 PreviewSession.ActiveRightTab = RightPanelTab.References;
                 _dumpRequestCoordinator.CancelCurrent();
                 _scriptRequestCoordinator.CancelCurrent();
-                if (PreviewSession.IsLoading)
-                {
-                    _lastPreviewedAssetUniqueId = null;
-                }
-                CancelPendingPreview();
-                GLPreviewControl?.SuspendForHiddenTab();
-                SuspendUiAndParticlePreviewForHiddenTab();
+                SuspendPreviewForHiddenTab();
                 await UpdateReferencesForActiveSelectionAsync();
             }
             else if (RightTabControl.SelectedIndex == 3)
@@ -189,13 +252,7 @@ public partial class MainWindow : Window
                 PreviewSession.ActiveRightTab = RightPanelTab.Script;
                 _dumpRequestCoordinator.CancelCurrent();
                 _referencesRequestCoordinator.CancelCurrent();
-                if (PreviewSession.IsLoading)
-                {
-                    _lastPreviewedAssetUniqueId = null;
-                }
-                CancelPendingPreview();
-                GLPreviewControl?.SuspendForHiddenTab();
-                SuspendUiAndParticlePreviewForHiddenTab();
+                SuspendPreviewForHiddenTab();
                 await UpdateScriptForActiveSelectionAsync();
             }
             else if (RightTabControl.SelectedIndex == 0)
@@ -227,6 +284,11 @@ public partial class MainWindow : Window
                         GLPreviewControl.IsVisible = true;
                         GLPreviewControl.ResumeAfterHiddenTab();
                     }
+                    if (_scene3DAnimWasPlayingBeforeTabSwitch && _scene3DAnimationPlayback != null)
+                    {
+                        _scene3DAnimWasPlayingBeforeTabSwitch = false;
+                        ApplyScene3DAnimationTime(_scene3DAnimationClock.Play(), render: false);
+                    }
                     return;
                 }
 
@@ -246,6 +308,9 @@ public partial class MainWindow : Window
                     {
                         GLPreviewControl.IsVisible = false;
                     }
+                    _live2DLastTickUtc = DateTime.UtcNow;
+                    _live2DPreviewTimer?.Start();
+                    RenderLive2DPreviewFrame();
                     return;
                 }
 
@@ -260,6 +325,12 @@ public partial class MainWindow : Window
                 {
                     GLPreviewControl?.ResumeAfterHiddenTab();
                     TextureGLPreview?.RequestNextFrameRendering();
+                    if (_2dAnimWasPlayingBeforeTabSwitch && _is2dAnimationPreviewActive && !_2dAnimPaused)
+                    {
+                        _2dAnimWasPlayingBeforeTabSwitch = false;
+                        _2dAnimClock.Resume();
+                        _2dAnimTimer?.Start();
+                    }
                 }
                 else
                 {
@@ -1296,6 +1367,8 @@ public partial class MainWindow : Window
 
         _previewRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
+        _2dAnimWasPlayingBeforeTabSwitch = false;
+        _scene3DAnimWasPlayingBeforeTabSwitch = false;
         PreviewSession.ShaderPreview.Clear();
         Interlocked.Increment(ref texturePreviewIdCounter);
         _lastPreviewedAssetUniqueId = assetItem.Handle != null ? assetItem.Handle.UniqueID : assetItem.UniqueID;
@@ -1365,6 +1438,7 @@ public partial class MainWindow : Window
         ResetTextureMipmapPreview();
         currentPreviewAudioClip = null;
         currentPreviewVideoClip = null;
+        ScheduleLazyLruEviction(keepAtLeastOne: true);
 
         PreviewLabel.IsVisible = ViewModel.Options.DisplayInfo;
         PreviewLabel.Text = ViewModel.Options.DisplayInfo ? $"{assetItem.DisplayType}: {assetItem.Name}" : string.Empty;

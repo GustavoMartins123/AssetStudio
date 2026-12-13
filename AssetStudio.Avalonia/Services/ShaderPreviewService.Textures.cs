@@ -189,6 +189,88 @@ internal static partial class ShaderPreviewService
         }
     }
 
+    internal static bool ComputeExpectedTextureSrgb(Texture asset, bool effectiveLinear)
+    {
+        if (!effectiveLinear)
+        {
+            return false;
+        }
+
+        int colorSpace;
+        TextureFormat unityFormat;
+        bool isSwitch;
+        bool is2DOrCube;
+
+        switch (asset)
+        {
+            case Cubemap cubemap:
+                var img = cubemap.Image;
+                if (img == null)
+                {
+                    return false;
+                }
+                colorSpace = img.m_ColorSpace;
+                unityFormat = img.m_TextureFormat;
+                isSwitch = img.platform == BuildTarget.Switch;
+                is2DOrCube = true;
+                break;
+            case Texture2D texture2D:
+                colorSpace = texture2D.m_ColorSpace;
+                unityFormat = texture2D.m_TextureFormat;
+                isSwitch = texture2D.platform == BuildTarget.Switch;
+                is2DOrCube = true;
+                break;
+            case Texture2DArray array:
+                colorSpace = array.m_ColorSpace;
+                unityFormat = array.m_TextureFormat;
+                if (unityFormat == default && array.m_Format != 0 &&
+                    Texture2DArray.TryMapGraphicsFormatToTextureFormat(array.m_Format, out var mappedArrayFormat))
+                {
+                    unityFormat = mappedArrayFormat;
+                }
+                isSwitch = array.platform == BuildTarget.Switch;
+                is2DOrCube = false;
+                break;
+            case Texture3D volume:
+                colorSpace = volume.m_ColorSpace;
+                unityFormat = volume.m_TextureFormat;
+                if (unityFormat == default && volume.m_Format != 0)
+                {
+                    if (Texture2DArray.TryMapGraphicsFormatToTextureFormat(volume.m_Format, out var mappedVolFormat))
+                    {
+                        unityFormat = mappedVolFormat;
+                    }
+                    else if (Enum.IsDefined(typeof(TextureFormat), volume.m_Format))
+                    {
+                        unityFormat = (TextureFormat)volume.m_Format;
+                    }
+                }
+                isSwitch = volume.platform == BuildTarget.Switch;
+                is2DOrCube = false;
+                break;
+            default:
+                return false;
+        }
+
+        if (colorSpace != 1)
+        {
+            return false;
+        }
+
+        if (!isSwitch
+            && (is2DOrCube || unityFormat is not (TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched))
+            && TryMapDirectTextureFormat(unityFormat, out var format, out _, out _, out _))
+        {
+            return format is PreviewTextureFormat.Bc1Unorm
+                or PreviewTextureFormat.Bc3Unorm
+                or PreviewTextureFormat.Bc7Unorm
+                or PreviewTextureFormat.Rgba8Unorm
+                or PreviewTextureFormat.Bgra8Unorm;
+        }
+
+        return !IsLinearOnlyTextureFormat(unityFormat);
+    }
+
     internal static ShaderPreviewTexture ReadTextureUncached(Texture asset, ShaderPreviewTextureDimension dimension, bool linearColorSpace, string? assetCacheKey)
     {
         if (asset is Texture2DArray textureArray && dimension == ShaderPreviewTextureDimension.Texture2DArray)

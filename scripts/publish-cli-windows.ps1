@@ -28,9 +28,40 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $CliProject = Join-Path $RepoRoot "AssetStudio.CLI\AssetStudio.CLI.csproj"
-$NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\$Configuration\Texture2DDecoderNative.dll"
-if (-not (Test-Path -LiteralPath $NativeDll)) {
-    $NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll"
+
+function Find-MSBuild {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path -LiteralPath $vswhere) {
+        $installPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+        if ($installPath) {
+            $candidate = Join-Path $installPath "MSBuild\Current\Bin\MSBuild.exe"
+            if (Test-Path -LiteralPath $candidate) {
+                return $candidate
+            }
+        }
+    }
+
+    $pathCommand = Get-Command "msbuild" -ErrorAction SilentlyContinue
+    if ($pathCommand) {
+        return $pathCommand.Source
+    }
+
+    $candidates = @(
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\Professional\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\Enterprise\MSBuild\Current\Bin\MSBuild.exe"
+    )
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) {
+            return $candidate
+        }
+    }
+
+    throw "msbuild was not found via vswhere, PATH, or Visual Studio installation paths. Build Texture2DDecoderNative first or rerun with -SkipNative."
 }
 
 $ResolvedOutputDir = if ([System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $RepoRoot $OutputDir }
@@ -42,12 +73,14 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 $Version = ($Version.Trim() -replace '^[vV]+(?=[0-9])', '')
 
 if (-not $SkipNative) {
-    $msbuildCmd = Get-Command "msbuild" -ErrorAction SilentlyContinue
-    if (-not $msbuildCmd) {
-        throw "msbuild was not found in PATH. Build Texture2DDecoderNative first or rerun with -SkipNative."
-    }
-    & $msbuildCmd.Source (Join-Path $RepoRoot "Texture2DDecoderNative\Texture2DDecoderNative.vcxproj") "/p:Configuration=$Configuration" "/p:Platform=x64" "/m" "/nr:false" "/verbosity:minimal"
+    $msbuildExe = Find-MSBuild
+    & $msbuildExe (Join-Path $RepoRoot "Texture2DDecoderNative\Texture2DDecoderNative.vcxproj") "/p:Configuration=$Configuration" "/p:Platform=x64" "/m" "/nr:false" "/verbosity:minimal"
     if ($LASTEXITCODE -ne 0) { throw "MSBuild Texture2DDecoderNative failed with exit code $LASTEXITCODE." }
+}
+
+$NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\$Configuration\Texture2DDecoderNative.dll"
+if (-not (Test-Path -LiteralPath $NativeDll)) {
+    $NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll"
 }
 
 if (-not (Test-Path -LiteralPath $NativeDll)) {
@@ -145,6 +178,6 @@ foreach ($line in [System.IO.File]::ReadAllLines($checksumPath)) {
     }
 }
 
-Write-Host "[package] Verified checksums in $checksumPath:"
+Write-Host "[package] Verified checksums in ${checksumPath}:"
 Get-Content -LiteralPath $checksumPath
 Get-Item -LiteralPath $zipPath | Select-Object Name, Length

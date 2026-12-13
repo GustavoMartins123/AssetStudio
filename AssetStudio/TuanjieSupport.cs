@@ -454,14 +454,14 @@ namespace AssetStudio
                     capabilities.Add(new FeatureCapabilityEntry(
                         "CoreAssetSerialization7000",
                         FeatureSupportStatus.Supported,
-                        "Verified exact binary consumption for Mesh, Texture2D, AnimationClip (MuscleClipBlob + DiscreteCurves), and MeshRenderer."));
+                        "Verified exact binary consumption for Mesh, Texture2D, AnimationClip (MuscleClipBlob + DiscreteCurves), MeshRenderer, and SkinnedMeshRenderer."));
                     capabilities.Add(new FeatureCapabilityEntry(
                         "Experimental7000ClassLayouts",
                         FeatureSupportStatus.Experimental,
-                        "Unity 7000.0 alpha class layouts outside committed fixtures (and stripped SkinnedMeshRenderer layout probing without TypeTrees) remain experimental."));
+                        "Unity 7000.0 alpha class layouts outside committed core fixtures remain experimental."));
                     if (!hasEmbeddedTypeTrees)
                     {
-                        diagnostics.Add("Unity 7000.0 alpha file without embedded TypeTrees: SkinnedMeshRenderer direct binary probing and unverified 7000.0 class layouts may degrade.");
+                        diagnostics.Add("Unity 7000.0 alpha file without embedded TypeTrees: unverified 7000.0 class layouts outside core fixtures may degrade.");
                     }
                 }
                 else if ((major == 6000 && minor == 5) || parsedFormat == SerializedFileFormatVersion.ExtractableTypeTree)

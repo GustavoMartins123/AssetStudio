@@ -30,22 +30,13 @@ public partial class MainWindow
     {
         lock (previewCacheLock)
         {
-            avatarMeshCache ??= new Dictionary<Avatar, Mesh?>();
+            avatarMeshCache ??= new WeakPreviewObjectCache<Avatar, Mesh>();
             avatarMeshCache[avatar] = mesh;
 
-            avatarMeshesCache ??= new Dictionary<Avatar, List<Mesh>>();
-            if (!avatarMeshesCache.TryGetValue(avatar, out var meshes))
-            {
-                meshes = new List<Mesh>();
-                avatarMeshesCache[avatar] = meshes;
-            }
+            avatarMeshesCache ??= new WeakPreviewObjectListCache<Avatar, Mesh>();
+            avatarMeshesCache.AddUnique(avatar, mesh, AreSamePreviewObject);
 
-            if (!meshes.Any(existing => AreSamePreviewObject(existing, mesh)))
-            {
-                meshes.Add(mesh);
-            }
-
-            meshAvatarCache ??= new Dictionary<Mesh, Avatar?>();
+            meshAvatarCache ??= new WeakPreviewObjectCache<Mesh, Avatar>();
             meshAvatarCache[mesh] = avatar;
         }
     }
@@ -116,12 +107,48 @@ public partial class MainWindow
                 .FirstOrDefault();
         }
 
+        // Also inspect already-materialized local SkinnedMeshRenderers (e.g. from targeted rig subtree loading).
+        var meshAssetId = AssetHandle.BuildUniqueID(mesh.assetsFile, mesh.m_PathID);
+        var localMatches = new List<SkinnedMeshRenderer>();
+        var snapshot = mesh.assetsFile.SnapshotObjects();
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            if (snapshot[i] is SkinnedMeshRenderer smr
+                && smr.m_Mesh != null
+                && !smr.m_Mesh.IsNull
+                && TryPPtrMatchTarget(mesh.assetsFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, mesh, meshAssetId))
+            {
+                localMatches.Add(smr);
+            }
+        }
+
+        if (localMatches.Count > 0)
+        {
+            return localMatches
+                .OrderByDescending(renderer => ScoreSkinnedRendererForMesh(renderer, avatar, mesh))
+                .FirstOrDefault();
+        }
+
         return null;
     }
 
     private List<SkinnedMeshRenderer> TryLoadSkinnedRenderersForMeshFromSemanticCache(Mesh mesh)
     {
-        if (!assetsManager.LazyLoading || mesh.assetsFile == null || currentScanResult == null)
+        if (!assetsManager.LazyLoading || mesh.assetsFile == null)
+        {
+            return new List<SkinnedMeshRenderer>();
+        }
+
+        lock (previewCacheLock)
+        {
+            meshSkinnedRenderersCache ??= new WeakPreviewObjectListCache<Mesh, SkinnedMeshRenderer>();
+            if (meshSkinnedRenderersCache.TryGetValue(mesh, out var cachedRenderers))
+            {
+                return new List<SkinnedMeshRenderer>(cachedRenderers);
+            }
+        }
+
+        if (currentScanResult == null)
         {
             return new List<SkinnedMeshRenderer>();
         }
@@ -136,15 +163,6 @@ public partial class MainWindow
         if (string.IsNullOrWhiteSpace(meshAssetId))
         {
             return new List<SkinnedMeshRenderer>();
-        }
-
-        lock (previewCacheLock)
-        {
-            meshSkinnedRenderersCache ??= new Dictionary<string, List<SkinnedMeshRenderer>>(StringComparer.Ordinal);
-            if (meshSkinnedRenderersCache.TryGetValue(meshAssetId, out var cachedRenderers))
-            {
-                return new List<SkinnedMeshRenderer>(cachedRenderers);
-            }
         }
 
         var signature = _sqliteCache.GetFolderSignature(currentScanResult);
@@ -172,8 +190,8 @@ public partial class MainWindow
 
         lock (previewCacheLock)
         {
-            meshSkinnedRenderersCache ??= new Dictionary<string, List<SkinnedMeshRenderer>>(StringComparer.Ordinal);
-            meshSkinnedRenderersCache[meshAssetId] = renderers;
+            meshSkinnedRenderersCache ??= new WeakPreviewObjectListCache<Mesh, SkinnedMeshRenderer>();
+            meshSkinnedRenderersCache[mesh] = renderers;
         }
         return new List<SkinnedMeshRenderer>(renderers);
     }
@@ -318,11 +336,7 @@ public partial class MainWindow
             }
         }
 
-        AssetStudio.Object[] objs;
-        lock (sourceFile)
-        {
-            objs = sourceFile.Objects.ToArray();
-        }
+        var objs = sourceFile.SnapshotObjects();
 
         foreach (var anim in objs.OfType<Animator>())
         {
@@ -465,9 +479,9 @@ public partial class MainWindow
         return ResolveFirstMeshForAvatar(avatar);
     }
 
-    private static Dictionary<Avatar, List<Mesh>> BuildAvatarMeshListCache(Dictionary<Avatar, Mesh?>? singleMeshCache)
+    private static WeakPreviewObjectListCache<Avatar, Mesh> BuildAvatarMeshListCache(Dictionary<Avatar, Mesh?>? singleMeshCache)
     {
-        var result = new Dictionary<Avatar, List<Mesh>>();
+        var result = new WeakPreviewObjectListCache<Avatar, Mesh>();
         if (singleMeshCache == null)
         {
             return result;
@@ -515,13 +529,13 @@ public partial class MainWindow
         {
             lock (previewCacheLock)
             {
-                avatarMeshesCache ??= new Dictionary<Avatar, List<Mesh>>();
+                avatarMeshesCache ??= new WeakPreviewObjectListCache<Avatar, Mesh>();
                 avatarMeshesCache[avatar] = meshes;
 
-                avatarMeshCache ??= new Dictionary<Avatar, Mesh?>();
+                avatarMeshCache ??= new WeakPreviewObjectCache<Avatar, Mesh>();
                 avatarMeshCache[avatar] = meshes[0];
 
-                meshAvatarCache ??= new Dictionary<Mesh, Avatar?>();
+                meshAvatarCache ??= new WeakPreviewObjectCache<Mesh, Avatar>();
                 foreach (var mesh in meshes)
                 {
                     meshAvatarCache[mesh] = avatar;
@@ -613,24 +627,15 @@ public partial class MainWindow
         {
             lock (previewCacheLock)
             {
-                meshAvatarCache ??= new Dictionary<Mesh, Avatar?>();
+                meshAvatarCache ??= new WeakPreviewObjectCache<Mesh, Avatar>();
                 meshAvatarCache[mesh] = avatars[0];
 
-                avatarMeshCache ??= new Dictionary<Avatar, Mesh?>();
-                avatarMeshesCache ??= new Dictionary<Avatar, List<Mesh>>();
+                avatarMeshCache ??= new WeakPreviewObjectCache<Avatar, Mesh>();
+                avatarMeshesCache ??= new WeakPreviewObjectListCache<Avatar, Mesh>();
                 foreach (var avatar in avatars)
                 {
                     avatarMeshCache.TryAdd(avatar, mesh);
-                    if (!avatarMeshesCache.TryGetValue(avatar, out var meshes))
-                    {
-                        meshes = new List<Mesh>();
-                        avatarMeshesCache[avatar] = meshes;
-                    }
-
-                    if (!meshes.Any(existing => ReferenceEquals(existing, mesh)))
-                    {
-                        meshes.Add(mesh);
-                    }
+                    avatarMeshesCache.AddUnique(avatar, mesh, ReferenceEquals);
                 }
             }
         }

@@ -43,7 +43,7 @@ public partial class MainWindow
 
     private void ShowShaderLabTextFallback(AssetItem item, Shader shader, string shaderName, string? d3d11FailureReason)
     {
-        var previewId = ++texturePreviewIdCounter;
+        var previewId = Interlocked.Increment(ref texturePreviewIdCounter);
         PreviewSession.SyncPreviewVersion(previewId);
 
         var pbrSurface = MaterialPbrApproximationResolver.ResolveFromShaderDefaults(shader, shaderName);
@@ -62,6 +62,7 @@ public partial class MainWindow
 
         if (pbrSurface.CanRenderVisualPreview && GLPreviewControl != null)
         {
+            _previewRequestCoordinator.CancelCurrent();
             GLPreviewControl.StopAnimation();
             GLPreviewControl.SetMaterialPbrPreview(new MaterialPbrPreviewPayload(pbrSurface));
             GLPreviewControl.IsVisible = true;
@@ -94,16 +95,27 @@ public partial class MainWindow
         PreviewLabel.IsVisible = false;
         ClearPreviewInfoOverlay();
 
-        Task.Run(() =>
+        var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
+        _ = Task.Run(() =>
         {
             string shaderLab;
             try
             {
-                shaderLab = shader.Convert() ?? string.Empty;
+                token.ThrowIfCancellationRequested();
+                shaderLab = shader.ConvertPreview(PreviewSessionViewModel.MaxPreviewTextChars, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch (Exception ex)
             {
                 shaderLab = $"[ShaderLab conversion error: {ex.Message}]";
+            }
+
+            if (!IsPreviewRequestCurrent(requestId, previewVersion, token))
+            {
+                return;
             }
 
             var report = diagnostic.BuildOverlayHeader()
@@ -115,18 +127,19 @@ public partial class MainWindow
 
             Dispatcher.UIThread.Post(() =>
             {
-                if (previewId != texturePreviewIdCounter || !ReferenceEquals(AssetListDataGrid.SelectedItem, item))
+                if (!IsPreviewRequestCurrent(requestId, previewVersion, token)
+                    || !ReferenceEquals(AssetListDataGrid.SelectedItem, item))
                 {
                     return;
                 }
 
                 PreviewSession.IsLoading = false;
-                PreviewSession.ShowTextPreview(report, PreviewSurfaceKind.Shader, item);
+                PreviewSession.ShowTextPreview(report, PreviewSurfaceKind.Shader, item, truncate: false);
                 TextPreviewBox.Text = PreviewSession.TextContent;
                 TextPreviewBox.IsVisible = true;
                 StatusStripUpdate($"Shader loaded ({diagnostic.BadgeLabel}): {shaderName}");
             });
-        });
+        }, token);
     }
 
     private void OpenMaterialShaderPreview(

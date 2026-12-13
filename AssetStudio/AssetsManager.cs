@@ -2017,8 +2017,7 @@ namespace AssetStudio
                     {
                         if (IsCanceledOrSuperseded(context))
                         {
-                            assetsFile.Objects.Clear();
-                            assetsFile.ObjectsDic.Clear();
+                            assetsFile.ClearMaterializedObjects();
                             throw new OperationCanceledException(context.CancellationToken);
                         }
                         assetsFileList.Add(assetsFile);
@@ -2232,8 +2231,7 @@ namespace AssetStudio
                     {
                         if (IsCanceledOrSuperseded(context))
                         {
-                            assetsFile.Objects.Clear();
-                            assetsFile.ObjectsDic.Clear();
+                            assetsFile.ClearMaterializedObjects();
                             throw new OperationCanceledException(context.CancellationToken);
                         }
                         assetsFileList.Add(assetsFile);
@@ -3938,8 +3936,7 @@ namespace AssetStudio
 
             foreach (var assetsFile in filesToDispose)
             {
-                assetsFile.Objects.Clear();
-                assetsFile.ObjectsDic.Clear();
+                assetsFile.ClearMaterializedObjects();
                 try
                 {
                     assetsFile.reader?.Close();
@@ -3998,8 +3995,7 @@ namespace AssetStudio
                     if (removed || isCurrentSession)
                     {
                         ProjectIndex.Arena.DetachSourceFile(assetsFile);
-                        assetsFile.Objects.Clear();
-                        assetsFile.ObjectsDic.Clear();
+                        assetsFile.ClearMaterializedObjects();
                         if (assetsFile.reader != null)
                         {
                             readersToClose.Add(assetsFile.reader);
@@ -4105,8 +4101,7 @@ namespace AssetStudio
 
                     ProjectIndex.Arena.DetachSourceFile(assetsFile);
 
-                    assetsFile.Objects.Clear();
-                    assetsFile.ObjectsDic.Clear();
+                    assetsFile.ClearMaterializedObjects();
                     if (assetsFile.reader != null)
                     {
                         assetsFile.reader.Close();
@@ -4605,8 +4600,7 @@ namespace AssetStudio
 
                     ProjectIndex.Arena.DetachSourceFile(assetsFile);
 
-                    assetsFile.Objects.Clear();
-                    assetsFile.ObjectsDic.Clear();
+                    assetsFile.ClearMaterializedObjects();
                     if (assetsFile.reader != null)
                     {
                         readersToClose.Add(assetsFile.reader);
@@ -4855,7 +4849,9 @@ namespace AssetStudio
             return false;
         }
 
-        public Object? ResolveHandle(AssetHandle? handle)
+        public Object? ResolveHandle(AssetHandle? handle) => ResolveHandle(handle, sharedLocalReader: null);
+
+        public Object? ResolveHandle(AssetHandle? handle, FileReader? sharedLocalReader)
         {
             if (handle == null) return null;
             if (handle.RealObject != null)
@@ -4919,8 +4915,10 @@ namespace AssetStudio
                         return null;
                     }
 
-                    using (var localReader = assetsFile.reader.Clone())
+                    FileReader? ownedLocalReader = null;
+                    try
                     {
+                        var activeReader = sharedLocalReader ?? (ownedLocalReader = assetsFile.reader.Clone());
                         var objectInfo = existingObjectInfo ?? new ObjectInfo
                         {
                             m_PathID = handle.PathID,
@@ -4930,8 +4928,9 @@ namespace AssetStudio
                             serializedType = null
                         };
 
-                        var objectReader = new ObjectReader(localReader, assetsFile, objectInfo);
+                        var objectReader = new ObjectReader(activeReader, assetsFile, objectInfo);
                         var obj = CreateObjectFromReader(objectReader);
+                        obj.DetachTemporaryReader();
 
                         if (assetsFile.TryGetObject(obj.m_PathID, out var existing))
                         {
@@ -4951,6 +4950,10 @@ namespace AssetStudio
                             LruCache.RecordAccess(handle);
                         }
                         return obj;
+                    }
+                    finally
+                    {
+                        ownedLocalReader?.Dispose();
                     }
                 }
                 catch (Exception ex)
@@ -5260,6 +5263,7 @@ namespace AssetStudio
                         try
                         {
                             Object obj = CreateObjectFromReader(objectReader);
+                            obj.DetachTemporaryReader();
                             localObjects[objectIndex] = obj;
                         }
                         catch (Exception e)
@@ -5860,13 +5864,46 @@ namespace AssetStudio
                     return mesh.EstimateTotalRetainedByteSize();
                 }
 
+                if (obj is AnimationClip clip)
+                {
+                    long clipBytes = Math.Max(512L, handle.ByteSize);
+                    var muscleClip = clip.m_MuscleClip?.m_Clip;
+                    if (muscleClip != null)
+                    {
+                        long arrayBytes = 0;
+                        if (muscleClip.m_StreamedClip?.data != null)
+                        {
+                            arrayBytes += muscleClip.m_StreamedClip.data.LongLength * 4L;
+                        }
+                        if (muscleClip.m_DenseClip?.m_SampleArray != null)
+                        {
+                            arrayBytes += muscleClip.m_DenseClip.m_SampleArray.LongLength * 4L;
+                        }
+                        if (muscleClip.m_ConstantClip?.data != null)
+                        {
+                            arrayBytes += muscleClip.m_ConstantClip.data.LongLength * 4L;
+                        }
+                        if (arrayBytes > clipBytes)
+                        {
+                            clipBytes = arrayBytes;
+                        }
+                    }
+                    return clipBytes;
+                }
+
+                if (obj is Shader shader)
+                {
+                    long blobBytes = shader.compressedBlob != null ? shader.compressedBlob.LongLength : 0L;
+                    return Math.Max(4096L, Math.Max(blobBytes, handle.ByteSize));
+                }
+
                 if (obj is Texture2D tex)
                 {
                     long rawBytes = tex.image_data != null ? Math.Max(0L, tex.image_data.Size) : 0L;
                     return Math.Max(4096L, Math.Min(rawBytes, handle.ByteSize > 0 ? handle.ByteSize : rawBytes));
                 }
 
-                return Math.Max(256L, handle.ByteSize);
+                return Math.Max(512L, handle.ByteSize);
             }
 
             public void RecordAccess(AssetHandle handle)
@@ -5899,15 +5936,17 @@ namespace AssetStudio
                 }
             }
 
-            public void EvictToBudget()
+            public void EvictToBudget(bool keepAtLeastOne = false)
             {
                 lock (cacheLock)
                 {
-                    RecomputeEstimatedBytesUnlocked();
-                    if (evictionSuspendCount == 0)
+                    if (evictionSuspendCount != 0)
                     {
-                        EvictOverBudgetUnlocked(keepAtLeastOne: false);
+                        return;
                     }
+
+                    RecomputeEstimatedBytesUnlocked();
+                    EvictOverBudgetUnlocked(keepAtLeastOne: keepAtLeastOne);
                 }
             }
 
@@ -5958,6 +5997,7 @@ namespace AssetStudio
             private void EvictOverBudgetUnlocked(bool keepAtLeastOne)
             {
                 int minRemaining = keepAtLeastOne ? 1 : 0;
+                int evicted = 0;
                 while (list.Count > maxCapacity
                     || (maxByteBudget > 0 && currentEstimatedBytes > maxByteBudget && list.Count > minRemaining))
                 {
@@ -5965,6 +6005,12 @@ namespace AssetStudio
                     {
                         break;
                     }
+                    evicted++;
+                }
+
+                if (evicted >= 4096 || (evicted > 0 && map.Count == 0))
+                {
+                    map.TrimExcess();
                 }
             }
 
@@ -5994,14 +6040,31 @@ namespace AssetStudio
 
             public void EvictCount(int count)
             {
+                if (count <= 0)
+                {
+                    return;
+                }
+
                 lock (cacheLock)
                 {
+                    if (evictionSuspendCount != 0)
+                    {
+                        return;
+                    }
+
+                    int evicted = 0;
                     for (int i = 0; i < count && list.Count > 0; i++)
                     {
                         if (!EvictLastUnlocked())
                         {
                             break;
                         }
+                        evicted++;
+                    }
+
+                    if (evicted >= 1024 || (evicted > 0 && map.Count == 0))
+                    {
+                        map.TrimExcess();
                     }
                 }
             }

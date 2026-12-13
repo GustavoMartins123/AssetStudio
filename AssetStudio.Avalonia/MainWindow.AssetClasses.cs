@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.ViewModels;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -161,14 +162,52 @@ public partial class MainWindow
     private void ShowAssetClassPreview(AssetClassItem item)
     {
         _lastPreviewedAssetUniqueId = null;
+        _2dAnimWasPlayingBeforeTabSwitch = false;
         if (RightTabControl.SelectedIndex != 0)
         {
             _suppressNextRightTabSelectionPreview = true;
             RightTabControl.SelectedIndex = 0;
         }
         PreviewSession.ActiveRightTab = ViewModels.RightPanelTab.Preview;
+
+        CancelPendingPreview();
+        CloseAllDockedEditors(restoreLivePreview: false);
+        ClearScene3DAndLive2DPreviewState();
+        ClearUiAndParticlePreviewState();
+        VideoReset();
+        AudioReset();
+        Stop2DAnimation();
+        HideAnimationPlayback();
         ClearTextAssetPreview();
-        TextPreviewBox.Text = FormatAssetClass(item);
+        PreviewSession.ClearMonoBehaviourTree();
+        PreviewSession.ClearGameObjectInspector();
+        ClearPreviewOverlaysAndControls();
+        ClearCurrentPreviewAssetPins();
+        if (ImagePreviewBox != null)
+        {
+            ImagePreviewBox.Source = null;
+            ImagePreviewBox.IsVisible = false;
+        }
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.StopAnimation();
+            GLPreviewControl.IsVisible = false;
+        }
+        if (TextureGLPreview != null)
+        {
+            TextureGLPreview.IsVisible = false;
+        }
+
+        var formatted = FormatAssetClass(item);
+        PreviewSession.ShowTextPreview(
+            formatted,
+            PreviewSurfaceKind.Text,
+            asset: null,
+            title: $"{item.Name} (ClassID {item.ClassID})",
+            truncate: false);
+        TextPreviewBox.FontFamily = global::Avalonia.Media.FontFamily.Default;
+        TextPreviewBox.FontSize = 14;
+        TextPreviewBox.Text = formatted;
         TextPreviewBox.IsVisible = true;
         PreviewLabel.IsVisible = false;
         StatusStripUpdate($"Asset class {item.ClassID}: {item.Name} ({item.ObjectCount} objects)");

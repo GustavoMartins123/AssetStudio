@@ -133,6 +133,7 @@ public sealed class SceneExportManifest
     public List<SceneExportMissingAsset> MissingAssets { get; init; } = new();
     public SortedDictionary<string, int> UnsupportedComponents { get; init; } = new(StringComparer.Ordinal);
     public List<MaterialConversionDiagnostic> MaterialDiagnostics { get; init; } = new();
+    public List<MaterialShaderResolutionRecord> ShaderResolutions { get; init; } = new();
     public List<ExportDiagnostic> Diagnostics { get; init; } = new();
     public SceneExportScriptSpawnsSection ScriptSpawns { get; init; } = new();
 }
@@ -162,6 +163,10 @@ public sealed class SceneExportManifestStatistics
     public int Materials { get; init; }
     public int ApproximatedMaterials { get; init; }
     public int FallbackMaterials { get; init; }
+    public int StandardPbrShaderMaterials { get; init; }
+    public int KnownCustomShaderMaterials { get; init; }
+    public int GenericFallbackShaderMaterials { get; init; }
+    public int UnresolvedShaderMaterials { get; init; }
     public int Textures { get; init; }
     public int Cameras { get; init; }
     public int Lights { get; init; }
@@ -997,6 +1002,7 @@ public class SceneGlbExporter
                 {
                     var objectReader = new ObjectReader(localReader, sourceFile, objectInfo);
                     var obj = AssetsManager.CreateObjectFromReader(objectReader);
+                    obj.DetachTemporaryReader();
                     sourceFile.AddObject(obj);
 
                     if (projectIndex != null && fileOrigin != null)
@@ -1079,6 +1085,7 @@ public class SceneGlbExporter
                 {
                     var objectReader = new ObjectReader(localReader, sourceFile, objectInfo);
                     var obj = AssetsManager.CreateObjectFromReader(objectReader);
+                    obj.DetachTemporaryReader();
                     sourceFile.AddObject(obj);
                     materializedCount++;
 
@@ -1631,12 +1638,14 @@ public class SceneGlbExporter
 
             sw.Stop();
             progressCallback?.Invoke(100, 100, "Scene export complete.");
+            var shaderFallbackCount = computedManifest.ShaderResolutions.Count(static r => r.RequiresFallbackDiagnostic);
             var summary = BuildRichSummaryMessage(
                 Path.GetFileName(fullOutputPath),
                 stats,
                 converted.SkippedLodRendererCount,
                 converted.HiddenAuxiliaryRendererCount,
                 converted.AttachedScriptSpawnCount,
+                shaderFallbackCount,
                 writtenManifestPath);
 
             var exportedCount = Math.Max(1, stats.TotalNodes > 0 ? stats.TotalNodes : rootGameObjects.Count);
@@ -1912,9 +1921,35 @@ public class SceneGlbExporter
         var orderedMissingDeps = missingDeps.OrderBy(static s => s, StringComparer.Ordinal).ToList();
         var missingAssetsList = missingAssetsTracker.ToDeterministicList();
         var materialDiagnosticsList = stats.MaterialDiagnostics.ToList();
+        var shaderResolutionsList = converted.MaterialShaderResolutions
+            .OrderBy(static r => r.MaterialName, StringComparer.Ordinal)
+            .ToList();
+
+        int standardPbrShaderCount = 0;
+        int knownCustomShaderCount = 0;
+        int genericFallbackShaderCount = 0;
+        int unresolvedShaderCount = 0;
+        for (var i = 0; i < shaderResolutionsList.Count; i++)
+        {
+            switch (shaderResolutionsList[i].ResolutionKind)
+            {
+                case MaterialShaderResolutionKind.StandardPbr:
+                    standardPbrShaderCount++;
+                    break;
+                case MaterialShaderResolutionKind.KnownCustomMapping:
+                    knownCustomShaderCount++;
+                    break;
+                case MaterialShaderResolutionKind.GenericPropertyFallback:
+                    genericFallbackShaderCount++;
+                    break;
+                case MaterialShaderResolutionKind.UnresolvedShaderFallback:
+                    unresolvedShaderCount++;
+                    break;
+            }
+        }
 
         unifiedDiagnostics = new List<ExportDiagnostic>(
-            runtimeDiagnostics.Count + missingAssetsList.Count + orderedMissingDeps.Count + unsupportedComponents.Count + materialDiagnosticsList.Count);
+            runtimeDiagnostics.Count + missingAssetsList.Count + orderedMissingDeps.Count + unsupportedComponents.Count + materialDiagnosticsList.Count + shaderResolutionsList.Count);
         for (var i = 0; i < runtimeDiagnostics.Count; i++)
         {
             unifiedDiagnostics.Add(runtimeDiagnostics[i]);
@@ -1966,6 +2001,21 @@ public class SceneGlbExporter
                     FieldOrResource = md.ShaderName,
                     Message = $"Material '{md.MaterialName}' (shader '{md.ShaderName}') exported using basic fallback shading."
                 });
+            }
+        }
+
+        for (var i = 0; i < shaderResolutionsList.Count; i++)
+        {
+            var resolution = shaderResolutionsList[i];
+            if (!resolution.RequiresFallbackDiagnostic)
+            {
+                continue;
+            }
+
+            var diag = resolution.ToExportDiagnostic();
+            if (diag != null)
+            {
+                unifiedDiagnostics.Add(diag);
             }
         }
 
@@ -2050,6 +2100,10 @@ public class SceneGlbExporter
                 Materials = stats.MaterialsCount,
                 ApproximatedMaterials = stats.ApproximatedMaterialsCount,
                 FallbackMaterials = stats.FallbackMaterialsCount,
+                StandardPbrShaderMaterials = standardPbrShaderCount,
+                KnownCustomShaderMaterials = knownCustomShaderCount,
+                GenericFallbackShaderMaterials = genericFallbackShaderCount,
+                UnresolvedShaderMaterials = unresolvedShaderCount,
                 Textures = stats.TexturesCount,
                 Cameras = stats.CamerasCount,
                 Lights = stats.LightsCount,
@@ -2063,6 +2117,7 @@ public class SceneGlbExporter
             MissingAssets = missingAssetsList,
             UnsupportedComponents = new SortedDictionary<string, int>(unsupportedComponents, StringComparer.Ordinal),
             MaterialDiagnostics = materialDiagnosticsList,
+            ShaderResolutions = shaderResolutionsList,
             Diagnostics = unifiedDiagnostics,
             ScriptSpawns = scriptSpawnsSection
         };
@@ -2246,6 +2301,7 @@ public class SceneGlbExporter
         int skippedLodRenderers,
         int hiddenAuxiliaryRenderers,
         int attachedScriptSpawns,
+        int shaderFallbackCount,
         string? manifestPath)
     {
         var baseSummary = stats.BuildSummary(outputFileName);
@@ -2269,6 +2325,10 @@ public class SceneGlbExporter
         if (attachedScriptSpawns > 0)
         {
             extras.Add($"{attachedScriptSpawns:N0} script-spawned prefab(s) attached");
+        }
+        if (shaderFallbackCount > 0)
+        {
+            extras.Add($"{shaderFallbackCount:N0} shader fallback/approximated material(s)");
         }
         if (!string.IsNullOrWhiteSpace(manifestPath))
         {

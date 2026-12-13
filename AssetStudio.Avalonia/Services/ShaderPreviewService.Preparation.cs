@@ -286,9 +286,26 @@ internal static partial class ShaderPreviewService
         // Unity's keyword list belongs to the material. A program observes only the keywords its shader declares.
         string[] unusedKeywords = materialKeywords.Except(known, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         string[] missingKeywords = unusedKeywords.Where(reader.PropertyKeywords.Contains).ToArray();
-        if (missingKeywords.Length != 0 && !pipelineProvider.AllowRelaxedKeywordMatching)
+        List<string>? fallbackNotes = null;
+        void RecordFallbackNote(string note)
         {
-            throw new NotSupportedException($"There is no compiled D3D11 variant for declared material keywords [{string.Join(", ", missingKeywords)}].");
+            if (string.IsNullOrWhiteSpace(note))
+            {
+                return;
+            }
+            fallbackNotes ??= new List<string>(2);
+            if (!fallbackNotes.Contains(note, StringComparer.Ordinal))
+            {
+                fallbackNotes.Add(note);
+            }
+        }
+        if (missingKeywords.Length != 0)
+        {
+            if (!pipelineProvider.AllowRelaxedKeywordMatching)
+            {
+                throw new NotSupportedException($"There is no compiled D3D11 variant for declared material keywords [{string.Join(", ", missingKeywords)}].");
+            }
+            RecordFallbackNote($"Relaxed keyword match (missing compiled variant keywords: {string.Join(", ", missingKeywords)})");
         }
 
         var operations = new List<ShaderPreviewOperation>();
@@ -344,7 +361,12 @@ internal static partial class ShaderPreviewService
                     pass = PrepareColorPassWithFallback(
                         owner, ownerSub, definition, pipelineProvider, basePassKeywords, values,
                         forceLinearSkybox ? null : sceneOptions,
-                        forceLinearSkybox ? null : effectivePassPredicate);
+                        forceLinearSkybox ? null : effectivePassPredicate,
+                        out bool usedFallbackVariant);
+                    if (usedFallbackVariant)
+                    {
+                        RecordFallbackNote($"Degraded color pass '{definition.DisplayName}' to minimal/relaxed Scene 3D variant");
+                    }
                 }
                 if (additive)
                 {
@@ -988,7 +1010,13 @@ internal static partial class ShaderPreviewService
             IsHdrpDistortionOnly = isHdrpDistortionOnly,
             HdrpDistortionDraw = hdrpDistortionDraw,
             ShadowCasterDraw = shadowCasterDraw,
-            ForwardAddDraw = forwardAddDraw
+            ForwardAddDraw = forwardAddDraw,
+            FallbackKind = fallbackNotes is { Count: > 0 }
+                ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
+                : ShaderPreviewFallbackKind.NativeCompiled,
+            FallbackNotes = fallbackNotes is { Count: > 0 }
+                ? fallbackNotes.ToArray()
+                : Array.Empty<string>()
         };
 
         T Resolve<T>(SerializedFile source, PPtr<T> reference) where T : AssetStudio.Object =>
@@ -1107,19 +1135,28 @@ internal static partial class ShaderPreviewService
                         : (dimension == ShaderPreviewTextureDimension.Texture2D
                             ? CreateSolidTexture([128, 128, 128, 255], 1)
                             : SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, sceneCameraTextures));
+                    RecordFallbackNote($"Substituted neutral fallback texture for runtime RenderTexture slot '{name}'");
                 }
                 else
                 {
                     try
                     {
                         var asset = Resolve(material.assetsFile, slot.m_Texture);
-                        if (shader?.version is [7000, 0, ..] && reader.Name == "GUI/Text Shader" && image && name == "_MainTex" &&
-                            asset is Texture2D { m_Width: 0, m_Height: 0, m_TextureFormat: TextureFormat.Alpha8, image_data.Size: 0 } atlas)
+                        if ((reader.Name is "GUI/Text Shader" or "Font") && image && name == "_MainTex" &&
+                            asset is Texture2D { m_Width: 0, m_Height: 0, image_data.Size: 0 } atlas)
                         {
-                            var font = DynamicFontMaterialPreview.FindOwner(material, atlas, resolveAsset, cancellationToken);
-                            texture = DynamicFontMaterialPreview.CreateSample(font);
-                            sampleFontName = font.m_Name;
-                            geometry = ShaderPreviewGeometry.Plane;
+                            try
+                            {
+                                var font = DynamicFontMaterialPreview.FindOwner(material, atlas, resolveAsset, cancellationToken);
+                                texture = DynamicFontMaterialPreview.CreateSample(font);
+                                sampleFontName = font.m_Name;
+                                geometry = ShaderPreviewGeometry.Plane;
+                            }
+                            catch (Exception fontEx) when (fontEx is InvalidDataException or NotSupportedException or IOException)
+                            {
+                                texture = CreateSolidTexture([255, 255, 255, 255], 1);
+                                RecordFallbackNote($"Dynamic font atlas '{atlas.m_Name}' has no baked pixels; bound neutral fallback texture");
+                            }
                         }
                         else
                         {
@@ -1136,6 +1173,7 @@ internal static partial class ShaderPreviewService
                         && (pipelineProvider.AllowSoftUniformFallbacks || !IsPrimaryColorTexture(name)))
                     {
                         Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                        RecordFallbackNote($"Texture slot '{name}' could not be decoded; bound fallback default");
                     }
                 }
             }
@@ -1171,6 +1209,7 @@ internal static partial class ShaderPreviewService
                 || (hasBoundMaterialTexture && !IsPrimaryColorTexture(name))))
             {
                 texture = SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, useReversedZDefaults);
+                RecordFallbackNote($"Substituted neutral default texture for unbound slot '{name}'");
             }
             else
             {
@@ -1181,7 +1220,10 @@ internal static partial class ShaderPreviewService
     }
 
     private static bool IsPrimaryColorTexture(string name) =>
-        name is "_MainTex" or "_BaseMap" or "_Albedo" or "_Diffuse";
+        name is "_MainTex" or "_BaseMap" or "_BaseColorMap" or "_BASE_COLOR_MAP" or "_Base_Color_Map"
+            or "_Albedo" or "_AlbedoMap" or "_Diffuse" or "_DiffuseMap"
+            or "_MainTexture" or "_BaseTexture" or "_Tex_Color" or "_Tex_ColorA_HairSpecMap"
+            or "_ColorTex" or "_LeafTex" or "_LeavesMap" or "_FoliageMap";
 
     private static int GetSkyboxSide(LegacyShaderPreviewPass pass)
     {

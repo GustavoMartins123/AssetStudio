@@ -11,6 +11,78 @@ namespace AssetStudio.Avalonia.Services;
 
 public sealed record ShaderPreviewFrame(int Width, int Height, byte[] RgbaPixels);
 
+public enum ShaderPreviewFallbackKind
+{
+    NativeCompiled = 0,
+    NativeCompiledWithRelaxedFallback = 1,
+    ApproximatedPbr = 2,
+    BasicFallback = 3
+}
+
+public sealed record ShaderPreviewFallbackEntry(
+    string MaterialName,
+    string ShaderName,
+    ShaderPreviewFallbackKind Kind,
+    string Reason,
+    int OccurrenceCount = 1);
+
+public sealed record ShaderPreviewFallbackSummary(
+    int NativeCompiledCount,
+    int RelaxedCompiledCount,
+    int ApproximatedPbrCount,
+    int BasicFallbackCount,
+    IReadOnlyList<ShaderPreviewFallbackEntry> FallbackEntries)
+{
+    public static ShaderPreviewFallbackSummary Empty { get; } = new(0, 0, 0, 0, Array.Empty<ShaderPreviewFallbackEntry>());
+
+    public int TotalMaterials => NativeCompiledCount + RelaxedCompiledCount + ApproximatedPbrCount + BasicFallbackCount;
+
+    public int TotalFallbackOrApproximatedCount => RelaxedCompiledCount + ApproximatedPbrCount + BasicFallbackCount;
+
+    public bool HasAnyFallback => TotalFallbackOrApproximatedCount > 0;
+
+    public string FormatStatusSummary()
+    {
+        if (TotalMaterials == 0)
+        {
+            return "Shaders: none prepared";
+        }
+        if (!HasAnyFallback)
+        {
+            return $"Shaders: {NativeCompiledCount} native compiled";
+        }
+
+        var parts = new List<string>(4);
+        if (NativeCompiledCount > 0) parts.Add($"{NativeCompiledCount} native");
+        if (RelaxedCompiledCount > 0) parts.Add($"{RelaxedCompiledCount} relaxed");
+        if (ApproximatedPbrCount > 0) parts.Add($"{ApproximatedPbrCount} approximated PBR");
+        if (BasicFallbackCount > 0) parts.Add($"{BasicFallbackCount} basic fallback");
+        return $"Shaders: {string.Join(", ", parts)}";
+    }
+
+    public string FormatDetailedReport(int maxEntries = 12)
+    {
+        var lines = new List<string> { FormatStatusSummary() };
+        if (FallbackEntries.Count > 0)
+        {
+            int limit = maxEntries > 0 ? Math.Min(maxEntries, FallbackEntries.Count) : FallbackEntries.Count;
+            for (int i = 0; i < limit; i++)
+            {
+                var entry = FallbackEntries[i];
+                var shaderLabel = string.IsNullOrWhiteSpace(entry.ShaderName) ? "<unresolved>" : entry.ShaderName;
+                var matLabel = string.IsNullOrWhiteSpace(entry.MaterialName) ? "<unnamed>" : entry.MaterialName;
+                var countSuffix = entry.OccurrenceCount > 1 ? $" (x{entry.OccurrenceCount})" : string.Empty;
+                lines.Add($"- [{entry.Kind}] {matLabel} / {shaderLabel}{countSuffix}: {entry.Reason}");
+            }
+            if (FallbackEntries.Count > limit)
+            {
+                lines.Add($"- ... and {FallbackEntries.Count - limit} more fallback shader entries");
+            }
+        }
+        return string.Join(Environment.NewLine, lines);
+    }
+}
+
 internal sealed class Scene3DMaterialTextureException(string message, Exception cause) : IOException(message, cause);
 
 public sealed record Scene3DShaderPrepareOptions(
@@ -153,6 +225,8 @@ internal sealed record ShaderPreviewScene(
     internal ShaderPreviewDraw? ForwardAddDraw { get; init; }
     internal bool FlatUvBake { get; init; }
     internal int? OutputSizeOverride { get; init; }
+    internal ShaderPreviewFallbackKind FallbackKind { get; init; } = ShaderPreviewFallbackKind.NativeCompiled;
+    internal IReadOnlyList<string> FallbackNotes { get; init; } = Array.Empty<string>();
 }
 
 internal enum UrpDynamicTextureKind : byte
@@ -177,8 +251,20 @@ internal sealed record ShaderPreviewTexture(
     int WrapV = -1, int WrapW = -1)
 {
     internal string? AssetCacheKey { get; init; }
+    internal int LogicalPixelByteLength { get; init; }
+    internal int EffectivePixelByteLength => LogicalPixelByteLength > 0 ? LogicalPixelByteLength : Pixels.Length;
+    internal bool IsGpuResidentStub => Pixels.Length == 0 && LogicalPixelByteLength > 0 && !string.IsNullOrEmpty(AssetCacheKey);
     internal int EffectiveWrapV => WrapV >= 0 ? WrapV : Wrap;
     internal int EffectiveWrapW => WrapW >= 0 ? WrapW : Wrap;
+
+    internal ShaderPreviewTexture ToGpuResidentStub() =>
+        Pixels.Length == 0
+            ? this
+            : this with
+            {
+                Pixels = Array.Empty<byte>(),
+                LogicalPixelByteLength = EffectivePixelByteLength
+            };
 }
 
 internal readonly record struct ShaderPreviewCamera(float Yaw, float Pitch, float Distance, System.Numerics.Vector2 Pan = default)

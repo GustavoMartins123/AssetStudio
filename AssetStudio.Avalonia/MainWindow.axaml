@@ -19,6 +19,13 @@
         Width="1264" Height="681"
         WindowStartupLocation="CenterScreen">
 
+    <Window.Resources>
+        <controls:PngBytesToBitmapConverter x:Key="PngBytesToBitmapConverter" />
+        <controls:HexColorToBrushConverter x:Key="HexColorToBrushConverter" />
+        <controls:BoolToSelectionBorderThicknessConverter x:Key="BoolToSelectionBorderThicknessConverter" />
+        <controls:BoolToSelectionBorderBrushConverter x:Key="BoolToSelectionBorderBrushConverter" />
+    </Window.Resources>
+
     <Window.KeyBindings>
         <KeyBinding Gesture="Ctrl+Shift+P" Command="{Binding OpenProjectManagerCommand}" />
         <KeyBinding Gesture="Ctrl+Shift+M" Command="{Binding OpenModdingHubCommand}" />
@@ -987,8 +994,8 @@
                                                 <Border Width="{Binding CardWidth, Mode=OneTime}"
                                                         Padding="5"
                                                         CornerRadius="5"
-                                                        BorderThickness="{Binding CardBorderThickness}"
-                                                        BorderBrush="{Binding CardBorderBrush}"
+                                                        BorderThickness="{Binding IsSelected, Converter={StaticResource BoolToSelectionBorderThicknessConverter}}"
+                                                        BorderBrush="{Binding IsSelected, Converter={StaticResource BoolToSelectionBorderBrushConverter}}"
                                                         Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
                                                         Cursor="Hand"
                                                         ToolTip.Tip="{Binding TooltipText, Mode=OneTime}"
@@ -999,16 +1006,16 @@
                                                                 Background="#181A1F"
                                                                 ClipToBounds="True">
                                                             <Panel>
-                                                                <Border Background="{Binding SwatchBrush}"
+                                                                <Border Background="{Binding SwatchHex, Converter={StaticResource HexColorToBrushConverter}}"
                                                                         IsVisible="{Binding HasSwatch}"
                                                                         Opacity="0.88" />
-                                                                <Image Source="{Binding Thumbnail}"
+                                                                <Image Source="{Binding ThumbnailPngBytes, Converter={StaticResource PngBytesToBitmapConverter}}"
                                                                        Stretch="Uniform"
                                                                        HorizontalAlignment="Center"
                                                                        VerticalAlignment="Center" />
                                                                 <Border Padding="6,2"
                                                                         CornerRadius="3"
-                                                                        Background="{Binding TypeAccentBrush, Mode=OneTime}"
+                                                                        Background="{Binding TypeAccentHex, Mode=OneTime, Converter={StaticResource HexColorToBrushConverter}}"
                                                                         HorizontalAlignment="Center"
                                                                         VerticalAlignment="Center"
                                                                         IsVisible="{Binding ShowPlaceholderBadge}">
@@ -1020,7 +1027,7 @@
                                                                 <Border Padding="4,1"
                                                                         CornerRadius="2"
                                                                         Margin="3"
-                                                                        Background="{Binding TypeAccentBrush, Mode=OneTime}"
+                                                                        Background="{Binding TypeAccentHex, Mode=OneTime, Converter={StaticResource HexColorToBrushConverter}}"
                                                                         HorizontalAlignment="Left"
                                                                         VerticalAlignment="Top"
                                                                         IsVisible="{Binding HasThumbnail}">
@@ -2850,7 +2857,7 @@
                                                                                        HorizontalAlignment="Center"
                                                                                        VerticalAlignment="Center"
                                                                                        IsVisible="{Binding !HasThumbnail}" />
-                                                                            <Image Source="{Binding Thumbnail}"
+                                                                            <Image Source="{Binding ThumbnailPngBytes, Converter={StaticResource PngBytesToBitmapConverter}}"
                                                                                    Stretch="Uniform"
                                                                                    HorizontalAlignment="Center"
                                                                                    VerticalAlignment="Center" />

@@ -514,20 +514,6 @@ ensure_ffmpeg_libs() {
     exit 1
 }
 
-if [[ "$STAGE_FFMPEG_ONLY" == "true" ]]; then
-    if [[ -n "$FFMPEG_SOURCE_OVERRIDE" ]]; then
-        if ! copy_ffmpeg_libs "$FFMPEG_SOURCE_OVERRIDE" "$FFMPEG_SOURCE_DIR"; then
-            echo "FFmpeg libraries were not found in --ffmpeg-dir '$FFMPEG_SOURCE_OVERRIDE'." >&2
-            exit 1
-        fi
-        echo "Staged Linux x64 FFmpeg libraries into $FFMPEG_SOURCE_DIR"
-        exit 0
-    fi
-
-    ensure_linux_ffmpeg_bundle
-    exit 0
-fi
-
 ensure_ffmpeg_libs
 
 ICON_SRC="$REPO_ROOT/AssetStudio.Avalonia/Assets/as.png"

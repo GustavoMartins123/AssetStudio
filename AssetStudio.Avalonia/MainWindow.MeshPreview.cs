@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia;
@@ -136,7 +137,7 @@ public partial class MainWindow
             return;
         }
 
-        var meshPreviewId = texturePreviewIdCounter;
+        var token = BeginAsyncPreviewRequest(out var requestId, out var meshPreviewId);
         PreviewSession.ActivateSurface(
             PreviewSurfaceKind.Mesh3D,
             assetItem,
@@ -152,10 +153,11 @@ public partial class MainWindow
 
         var localAssetItem = assetItem;
         var includeMeshInfo = ViewModel.Options.DisplayInfo;
-        Task.Run(() =>
+        _ = Task.Run(async () =>
         {
             try
             {
+                token.ThrowIfCancellationRequested();
                 m_Mesh.EnsureProcessed();
                 if (TryGetEmptyMeshPreviewDiagnostic(m_Mesh, out var isMissingStreamError, out var emptyDiagnosticMessage))
                 {
@@ -241,7 +243,7 @@ public partial class MainWindow
                     StatusStripUpdate("OpenGL PBR Preview | Mesh loaded | Loading materials...");
                 });
 
-                if (meshPreviewId != texturePreviewIdCounter)
+                if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                 {
                     return;
                 }
@@ -255,7 +257,7 @@ public partial class MainWindow
 
                 // Cache-first O(1) lookup via v15 MeshMaterialResolvedCache
                 var resolvedSlots = TryLoadResolvedMeshMaterialsForPreview(m_Mesh);
-                if (meshPreviewId != texturePreviewIdCounter)
+                if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                 {
                     return;
                 }
@@ -284,7 +286,7 @@ public partial class MainWindow
 
                     for (int s = 0; s < slotCount; s++)
                     {
-                        if (meshPreviewId != texturePreviewIdCounter) return;
+                        if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token)) return;
                         if (bySubMesh.TryGetValue(s, out var resolved))
                         {
                             subMeshSurfaces.Add(BuildUnifiedPbrSurfaceFromResolvedSlot(resolved, cacheFolder, cacheSignature, m_Mesh.m_Name));
@@ -318,14 +320,14 @@ public partial class MainWindow
                 }
                 else
                 {
-                    var allMaterials = FindMaterialsForMeshPreview(m_Mesh);
+                    var allMaterials = FindMaterialsForMeshPreview(m_Mesh, cancellationToken: token);
                     if (!allMaterials.Any(m => m != null))
                     {
-                        EnsureMeshPreviewDependenciesLoaded(m_Mesh);
-                        allMaterials = FindMaterialsForMeshPreview(m_Mesh);
+                        EnsureMeshPreviewDependenciesLoaded(m_Mesh, token);
+                        allMaterials = FindMaterialsForMeshPreview(m_Mesh, cancellationToken: token);
                     }
 
-                    if (meshPreviewId != texturePreviewIdCounter)
+                    if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                     {
                         return;
                     }
@@ -338,7 +340,7 @@ public partial class MainWindow
 
                     for (int s = 0; s < slotCount; s++)
                     {
-                        if (meshPreviewId != texturePreviewIdCounter) return;
+                        if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token)) return;
                         var mat = s < allMaterials.Count ? allMaterials[s] : null;
                         if (mat != null)
                         {
@@ -387,13 +389,13 @@ public partial class MainWindow
                     m_Mesh.m_Name ?? localAssetItem.Name);
 
                 var hasTextures = pbrSnapshot.UniqueTextureCount > 0;
-                var loadedSnapshotReady = new System.Threading.ManualResetEventSlim(false);
+                var loadedSnapshotReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
                 Dispatcher.UIThread.Post(() =>
                 {
                     try
                     {
-                        if (meshPreviewId != texturePreviewIdCounter || !ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
+                        if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token) || !ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
                         {
                             return;
                         }
@@ -429,28 +431,37 @@ public partial class MainWindow
                     }
                     finally
                     {
-                        loadedSnapshotReady.Set();
+                        loadedSnapshotReady.TrySetResult(true);
                     }
                 });
 
                 if (hasTextures)
                 {
-                    loadedSnapshotReady.Wait(TimeSpan.FromSeconds(5));
-                    if (meshPreviewId == texturePreviewIdCounter)
+                    try
+                    {
+                        await loadedSnapshotReady.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                    }
+
+                    if (IsPreviewRequestCurrent(requestId, meshPreviewId, token))
                     {
                         StreamSnapshotTexturesToGpu(
                             pbrSnapshot,
-                            shouldCancel: () => IsWindowClosingOrClosed || meshPreviewId != texturePreviewIdCounter);
+                            shouldCancel: () => IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, meshPreviewId, token));
                     }
                 }
-                loadedSnapshotReady.Dispose();
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
                 logger.Log(LoggerEvent.Error, $"Mesh preview failed for {localAssetItem.Name}: {ex.Message}");
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (meshPreviewId == texturePreviewIdCounter && ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
+                    if (IsPreviewRequestCurrent(requestId, meshPreviewId, token) && ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
                     {
                         _activeMeshMaterialsLoading = false;
                         PreviewSession.IsLoading = false;
@@ -460,7 +471,7 @@ public partial class MainWindow
                     }
                 });
             }
-        });
+        }, token);
     }
 
     private void QueueLoadMaterialsForUnifiedMeshPreviewAsync(
@@ -495,11 +506,12 @@ public partial class MainWindow
         }
 
         var partsSnapshot = parts.ToArray();
+        var token = BeginAsyncPreviewRequest(out var requestId, out _);
         _ = Task.Run(() =>
         {
             try
             {
-                if (expectedPreviewId != texturePreviewIdCounter)
+                if (token.IsCancellationRequested || !_previewRequestCoordinator.IsCurrent(requestId) || expectedPreviewId != texturePreviewIdCounter)
                 {
                     return;
                 }
@@ -525,7 +537,7 @@ public partial class MainWindow
 
                 for (var partIdx = 0; partIdx < partsSnapshot.Length; partIdx++)
                 {
-                    if (expectedPreviewId != texturePreviewIdCounter)
+                    if (token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter)
                     {
                         return;
                     }
@@ -533,7 +545,7 @@ public partial class MainWindow
                     var part = partsSnapshot[partIdx];
                     var mesh = part.Mesh;
                     var resolvedPartSlots = TryLoadResolvedMeshMaterialsForPreview(mesh, part.RendererAssetId);
-                    if (expectedPreviewId != texturePreviewIdCounter)
+                    if (token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter)
                     {
                         return;
                     }
@@ -595,14 +607,14 @@ public partial class MainWindow
                     }
                     else
                     {
-                        var materials = FindMaterialsForMeshPreview(mesh, part.RendererAssetId);
+                        var materials = FindMaterialsForMeshPreview(mesh, part.RendererAssetId, token);
                         if (!materials.Any(m => m != null))
                         {
-                            EnsureMeshPreviewDependenciesLoaded(mesh);
-                            materials = FindMaterialsForMeshPreview(mesh, part.RendererAssetId);
+                            EnsureMeshPreviewDependenciesLoaded(mesh, token);
+                            materials = FindMaterialsForMeshPreview(mesh, part.RendererAssetId, token);
                         }
 
-                        if (expectedPreviewId != texturePreviewIdCounter)
+                        if (token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter)
                         {
                             return;
                         }
@@ -659,7 +671,7 @@ public partial class MainWindow
 
                 BuildDeduplicatedPreviewTexturesByAssetIds(
                     allSubMeshTextureIds,
-                    () => expectedPreviewId != texturePreviewIdCounter,
+                    () => token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter,
                     out var uniqueTextures,
                     out var uniqueWidths,
                     out var uniqueHeights,
@@ -785,6 +797,7 @@ public partial class MainWindow
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (IsWindowClosingOrClosed
+                        || token.IsCancellationRequested
                         || expectedPreviewId != texturePreviewIdCounter
                         || (expectedPrimaryMesh != null && !ReferenceEquals(currentPreviewMesh, expectedPrimaryMesh))
                         || (expectedSelectedAsset != null && !ReferenceEquals(AssetListDataGrid?.SelectedItem, expectedSelectedAsset)))
@@ -821,11 +834,14 @@ public partial class MainWindow
                     }
                 });
             }
+            catch (OperationCanceledException)
+            {
+            }
             catch
             {
                 // Best-effort material/texture enrichment for Avatar and AnimationClip previews.
             }
-        });
+        }, token);
     }
 
     private static string GetPreviewObjectKey(AssetStudio.Object? asset)

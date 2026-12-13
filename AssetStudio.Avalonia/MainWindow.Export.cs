@@ -1009,11 +1009,7 @@ public partial class MainWindow
         {
             var file = loadedFiles[f];
             if (file == null) continue;
-            AssetStudio.Object[] objs;
-            lock (file)
-            {
-                objs = file.Objects.ToArray();
-            }
+            var objs = file.SnapshotObjects();
 
             foreach (var av in objs.OfType<Avatar>())
             {
@@ -1043,11 +1039,7 @@ public partial class MainWindow
         {
             var file = loadedFiles[f];
             if (file == null) continue;
-            AssetStudio.Object[] objs;
-            lock (file)
-            {
-                objs = file.Objects.ToArray();
-            }
+            var objs = file.SnapshotObjects();
 
             foreach (var mesh in objs.OfType<Mesh>())
             {
@@ -2703,11 +2695,7 @@ public partial class MainWindow
             {
                 var file = loadedFiles[f];
                 if (file == null) continue;
-                AssetStudio.Object[] objs;
-                lock (file)
-                {
-                    objs = file.Objects.ToArray();
-                }
+                var objs = file.SnapshotObjects();
 
                 // Check Animators matching our Avatar or RootGameObject
                 foreach (var anim in objs.OfType<Animator>())
@@ -2897,7 +2885,7 @@ public partial class MainWindow
                             {
                                 lock (previewCacheLock)
                                 {
-                                    materialMainTextureCache ??= new Dictionary<Material, Texture2D?>();
+                                    materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
                                     materialMainTextureCache[resolvedMat] = resolvedTex;
                                 }
                             }
@@ -3373,11 +3361,7 @@ public partial class MainWindow
         {
             var file = loadedFiles[f];
             if (file == null) continue;
-            AssetStudio.Object[] objs;
-            lock (file)
-            {
-                objs = file.Objects.ToArray();
-            }
+            var objs = file.SnapshotObjects();
 
             for (var i = 0; i < objs.Length; i++)
             {
@@ -3448,11 +3432,7 @@ public partial class MainWindow
 
     private Renderer? FindSingleRendererForMeshInFile(Mesh mesh, SerializedFile file)
     {
-        AssetStudio.Object[] objs;
-        lock (file)
-        {
-            objs = file.Objects.ToArray();
-        }
+        var objs = file.SnapshotObjects();
 
         for (var i = 0; i < objs.Length; i++)
         {
@@ -4254,8 +4234,8 @@ public partial class MainWindow
 
         for (int f = 0; f < filesSnapshot.Count && rootGameObject == null; f++)
         {
-            var objects = filesSnapshot[f].Objects;
-            for (int i = 0; i < objects.Count; i++)
+            var objects = filesSnapshot[f].SnapshotObjects();
+            for (int i = 0; i < objects.Length; i++)
             {
                 if (objects[i] is Animator anim
                     && anim.m_Avatar != null

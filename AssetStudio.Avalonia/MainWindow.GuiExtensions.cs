@@ -12,6 +12,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 using SkiaSharp;
 
@@ -127,6 +128,7 @@ public partial class MainWindow
 
     internal void ClearScene3DAndLive2DPreviewState()
     {
+        _scene3DAnimWasPlayingBeforeTabSwitch = false;
         CloseAllDockedEditors(restoreLivePreview: true);
         ResetScene3DSessionEdits();
         CancelPendingScene3DPreview();
@@ -223,26 +225,41 @@ public partial class MainWindow
         }
 
         // Dismiss competing inspector/preview panels immediately so the user sees live progress right away.
+        _lastPreviewedAssetUniqueId = null;
+        _2dAnimWasPlayingBeforeTabSwitch = false;
+        _scene3DAnimWasPlayingBeforeTabSwitch = false;
+        CancelPendingPreview();
+        CloseAllDockedEditors(restoreLivePreview: false);
+        VideoReset();
+        AudioReset();
+        Stop2DAnimation();
+        HideAnimationPlayback();
+        ClearTextAssetPreview();
+        PreviewSession.ClearMonoBehaviourTree();
         PreviewSession.ClearGameObjectInspector();
-        PreviewSession.ShaderPreview.Clear();
+        ClearPreviewOverlaysAndControls();
+        ClearCurrentPreviewAssetPins();
         ViewModel.Live2DPreview.IsActive = false;
         _live2DPreviewTimer?.Stop();
         ClearUiAndParticlePreviewState();
-        Stop2DAnimation();
-        HideAnimationPlayback();
         GLPreviewControl.StopAnimation();
-        currentPreviewAnimationClip = null;
-        currentPreviewAvatar = null;
+        TextPreviewBox.Text = string.Empty;
         TextPreviewBox.IsVisible = false;
         PreviewLabel.IsVisible = false;
-        ImagePreviewBox.IsVisible = false;
+        if (ImagePreviewBox != null)
+        {
+            ImagePreviewBox.Source = null;
+            ImagePreviewBox.IsVisible = false;
+        }
         TextureGLPreview.IsVisible = false;
+        PreviewSession.ActivateSurface(PreviewSurfaceKind.None, asset: null, isLoading: false);
         GLPreviewControl.IsVisible = true;
         if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
         {
             _suppressNextRightTabSelectionPreview = true;
             RightTabControl.SelectedIndex = 0;
         }
+        PreviewSession.ActiveRightTab = RightPanelTab.Preview;
 
         var initialCountHint = descriptor is { GameObjectCount: > 0 }
             ? $" ({descriptor.GameObjectCount:N0} objects, {Math.Max(0, descriptor.RendererCount):N0} renderers)"
@@ -2014,16 +2031,45 @@ public partial class MainWindow
                 return;
             }
 
+            _lastPreviewedAssetUniqueId = null;
+            _2dAnimWasPlayingBeforeTabSwitch = false;
+            _scene3DAnimWasPlayingBeforeTabSwitch = false;
+            CancelPendingPreview();
+            CloseAllDockedEditors(restoreLivePreview: false);
             ResetScene3DSessionEdits();
+            CancelPendingScene3DPreview();
             ViewModel.Scene3DPreview.ClearScene();
             GLPreviewControl.ClearScene3DMode();
+            GLPreviewControl.StopAnimation();
+            ClearUiAndParticlePreviewState();
+            VideoReset();
+            AudioReset();
+            Stop2DAnimation();
+            HideAnimationPlayback();
+            ClearTextAssetPreview();
+            PreviewSession.ClearGameObjectInspector();
+            PreviewSession.ClearMonoBehaviourTree();
+            ClearPreviewOverlaysAndControls();
+            ClearCurrentPreviewAssetPins();
+            TextPreviewBox.Text = string.Empty;
+            TextPreviewBox.IsVisible = false;
             GLPreviewControl.IsVisible = false;
             TextureGLPreview.IsVisible = false;
-            ImagePreviewBox.IsVisible = false;
+            if (ImagePreviewBox != null)
+            {
+                ImagePreviewBox.Source = null;
+                ImagePreviewBox.IsVisible = false;
+            }
             PreviewLabel.IsVisible = false;
-            RightTabControl.SelectedIndex = 0;
+            PreviewSession.ActivateSurface(PreviewSurfaceKind.None, asset: null, isLoading: false);
 
             ViewModel.Live2DPreview.LoadModels(models);
+            if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+            {
+                _suppressNextRightTabSelectionPreview = true;
+                RightTabControl.SelectedIndex = 0;
+            }
+            PreviewSession.ActiveRightTab = RightPanelTab.Preview;
             RenderLive2DPreviewFrame();
 
             _live2DLastTickUtc = DateTime.UtcNow;

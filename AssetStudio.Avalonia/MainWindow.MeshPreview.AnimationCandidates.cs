@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia;
@@ -89,7 +90,8 @@ public partial class MainWindow
         string? preferredAvatarId = null,
         string? preferredMeshId = null,
         Avatar? currentAvatarSnapshot = null,
-        Mesh? currentMeshSnapshot = null)
+        Mesh? currentMeshSnapshot = null,
+        CancellationToken cancellationToken = default)
     {
         var candidates = new List<PreviewCandidateItem>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -560,6 +562,7 @@ public partial class MainWindow
             // On-demand local-file fallback when connections are not built yet or SQLite returned 0 usable targets.
             if (!addedClipLinkedCandidate)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 TryAddLocalFallbackAnimationClipCandidates(
                     clip,
                     (avatar, mesh, avatarId, meshId, source) =>
@@ -570,7 +573,8 @@ public partial class MainWindow
                             avatarIdsCoveredByMesh.Add(avatarId);
                             meshIdsCoveredByAvatar.Add(meshId);
                         }
-                    });
+                    },
+                    cancellationToken);
             }
 
             if (meshIdsCoveredByAvatar.Count > 0)
@@ -646,102 +650,458 @@ public partial class MainWindow
 
     private void TryAddLocalFallbackAnimationClipCandidates(
         AnimationClip clip,
-        Action<Avatar?, Mesh?, string?, string?, string> addCandidate)
+        Action<Avatar?, Mesh?, string?, string?, string> addCandidate,
+        CancellationToken cancellationToken = default)
     {
-        if (clip.assetsFile == null)
+        var sourceFile = clip.assetsFile;
+        if (sourceFile?.reader == null)
         {
             return;
         }
 
         try
         {
-            using (assetsManager.LruCache.SuspendEviction())
-            {
-                MaterializeReferenceObjects(clip.assetsFile, AnimationLocalFallbackReferenceTypes);
-            }
-
-            var filesToInspect = new List<SerializedFile> { clip.assetsFile };
-            var seenFiles = new HashSet<SerializedFile> { clip.assetsFile };
-            foreach (var loadedFile in GetLoadedFilesSnapshot())
-            {
-                if (loadedFile != null && seenFiles.Add(loadedFile))
-                {
-                    filesToInspect.Add(loadedFile);
-                }
-            }
+            cancellationToken.ThrowIfCancellationRequested();
 
             var clipId = GetPreviewObjectKey(clip);
             var backfill = new SemanticAssetRelations();
             var discoveredAny = false;
+            var clipBindings = GetTransformBindingPathsBackground(clip);
 
-            // 1. Run SemanticGraphService locally on clip.assetsFile (and loaded files) to catch same-file Controller -> Animator -> Avatar + Mesh and Legacy Animation -> Mesh.
-            var localRelations = new SemanticAssetRelations();
-            AssetStudio.Modding.SemanticGraphService.BuildSemanticRelationsForFilesBackground(
-                new[] { clip.assetsFile },
-                localRelations,
-                maxDegreeOfParallelism: 1);
+            var matchedControllerPathIds = new HashSet<long>();
+            var matchedControllerAssetIds = new HashSet<string>(StringComparer.Ordinal);
+            var scoredAvatars = new List<(SerializedFile File, long PathId, string AvatarId, int Overlap, bool SameFile)>();
+            var seenAvatarIds = new HashSet<string>(StringComparer.Ordinal);
 
-            foreach (var target in localRelations.AnimationClipTargets)
+            static string? FindFirstSubtreeMeshAssetIdEphemeral(
+                SerializedFile file,
+                FileReader reader,
+                long rootGoPathId,
+                CancellationToken token)
             {
-                if (!string.Equals(target.ClipAssetId, clipId, StringComparison.Ordinal))
+                if (file?.ObjectInfoDic == null || rootGoPathId == 0)
                 {
-                    continue;
+                    return null;
                 }
 
-                if (string.IsNullOrWhiteSpace(target.AvatarAssetId)
-                    && string.IsNullOrWhiteSpace(target.MeshAssetId)
-                    && string.IsNullOrWhiteSpace(target.ModelGroupId))
+                var rootGo = ReadEphemeralLocalObject<GameObject>(file, reader, rootGoPathId, ClassIDType.GameObject, useLightweight: false);
+                if (rootGo?.m_Components == null)
                 {
-                    continue;
+                    return null;
                 }
 
-                addCandidate(null, null, target.AvatarAssetId, target.MeshAssetId, "Local rig");
-                backfill.AnimationClipTargets.Add(target);
-                discoveredAny = true;
-            }
-
-            // 2. Also link Controller -> Animator -> Avatar + Mesh when Controller and Animator are across already-loaded files or via AssetEdges in clip.assetsFile.
-            if (!discoveredAny)
-            {
-                var controllersForClip = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var edge in localRelations.AssetEdges)
+                long startTrPathId = 0;
+                for (int c = 0; c < rootGo.m_Components.Length; c++)
                 {
-                    if (string.Equals(edge.EdgeKind, "AnimationClip", StringComparison.Ordinal)
-                        && string.Equals(edge.TargetAssetId, clipId, StringComparison.Ordinal)
-                        && !string.IsNullOrWhiteSpace(edge.SourceAssetId))
+                    var compPtr = rootGo.m_Components[c];
+                    if (compPtr != null
+                        && !compPtr.IsNull
+                        && compPtr.m_FileID == 0
+                        && file.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                        && compInfo != null
+                        && ClassIDTypeHelper.FromClassId(compInfo.classID) is ClassIDType.Transform or ClassIDType.RectTransform)
                     {
-                        controllersForClip.Add(edge.SourceAssetId);
+                        startTrPathId = compPtr.m_PathID;
+                        break;
                     }
                 }
 
-                if (controllersForClip.Count > 0)
+                string? CheckGameObjectForMesh(GameObject? go, out string? fallbackMeshFilterMeshId)
                 {
-                    foreach (var file in filesToInspect)
+                    fallbackMeshFilterMeshId = null;
+                    if (go?.m_Components == null)
                     {
-                        var rels = ReferenceEquals(file, clip.assetsFile)
-                            ? localRelations
-                            : AssetStudio.Modding.SemanticGraphService.BuildAssetReferenceIndexForFile(file).SemanticRelations;
-                        foreach (var ctrlEdge in rels.AssetEdges)
+                        return null;
+                    }
+
+                    for (int c = 0; c < go.m_Components.Length; c++)
+                    {
+                        var compPtr = go.m_Components[c];
+                        if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
                         {
-                            if (!string.Equals(ctrlEdge.EdgeKind, "AnimatorController", StringComparison.Ordinal)
-                                || !controllersForClip.Contains(ctrlEdge.TargetAssetId))
+                            continue;
+                        }
+
+                        if (!file.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo) || compInfo == null)
+                        {
+                            continue;
+                        }
+
+                        var compType = ClassIDTypeHelper.FromClassId(compInfo.classID);
+                        if (compType == ClassIDType.SkinnedMeshRenderer)
+                        {
+                            if (ReadEphemeralObject(file, reader, compInfo, useLightweight: true) is SkinnedMeshRenderer smr
+                                && smr.m_Mesh != null
+                                && !smr.m_Mesh.IsNull)
+                            {
+                                var smrMeshId = smr.m_Mesh.m_FileID == 0
+                                    ? AssetHandle.BuildUniqueID(file, smr.m_Mesh.m_PathID)
+                                    : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(file, smr.m_Mesh, ClassIDType.Mesh);
+                                if (!string.IsNullOrWhiteSpace(smrMeshId))
+                                {
+                                    return smrMeshId;
+                                }
+                            }
+                        }
+                        else if (compType == ClassIDType.MeshFilter && fallbackMeshFilterMeshId == null)
+                        {
+                            if (ReadEphemeralObject(file, reader, compInfo, useLightweight: false) is MeshFilter mf
+                                && mf.m_Mesh != null
+                                && !mf.m_Mesh.IsNull)
+                            {
+                                var mfMeshId = mf.m_Mesh.m_FileID == 0
+                                    ? AssetHandle.BuildUniqueID(file, mf.m_Mesh.m_PathID)
+                                    : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(file, mf.m_Mesh, ClassIDType.Mesh);
+                                if (!string.IsNullOrWhiteSpace(mfMeshId))
+                                {
+                                    fallbackMeshFilterMeshId = mfMeshId;
+                                }
+                            }
+                        }
+                    }
+
+                    return null;
+                }
+
+                string? bestFallback = null;
+                var directSmr = CheckGameObjectForMesh(rootGo, out var rootFallback);
+                if (!string.IsNullOrWhiteSpace(directSmr))
+                {
+                    return directSmr;
+                }
+                bestFallback ??= rootFallback;
+
+                if (startTrPathId == 0)
+                {
+                    return bestFallback;
+                }
+
+                var visited = new HashSet<long> { startTrPathId };
+                var queue = new Queue<long>();
+                queue.Enqueue(startTrPathId);
+
+                while (queue.Count > 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var trPathId = queue.Dequeue();
+                    var tr = ReadEphemeralLocalObject<Transform>(file, reader, trPathId, expectedType: null, useLightweight: false);
+                    if (tr == null)
+                    {
+                        continue;
+                    }
+
+                    if (trPathId != startTrPathId && tr.m_GameObject != null && !tr.m_GameObject.IsNull && tr.m_GameObject.m_FileID == 0)
+                    {
+                        var childGo = ReadEphemeralLocalObject<GameObject>(file, reader, tr.m_GameObject.m_PathID, ClassIDType.GameObject, useLightweight: false);
+                        var smrMesh = CheckGameObjectForMesh(childGo, out var childFallback);
+                        if (!string.IsNullOrWhiteSpace(smrMesh))
+                        {
+                            return smrMesh;
+                        }
+                        bestFallback ??= childFallback;
+                    }
+
+                    if (tr.m_Children != null)
+                    {
+                        for (int c = 0; c < tr.m_Children.Length; c++)
+                        {
+                            var childPtr = tr.m_Children[c];
+                            if (childPtr != null && !childPtr.IsNull && childPtr.m_FileID == 0 && visited.Add(childPtr.m_PathID))
+                            {
+                                queue.Enqueue(childPtr.m_PathID);
+                            }
+                        }
+                    }
+                }
+
+                return bestFallback;
+            }
+
+            void ScoreAvatarCandidate(Avatar avatar, SerializedFile ownerFile, bool sameFile)
+            {
+                if (clipBindings.Count == 0 || avatar == null || ownerFile == null)
+                {
+                    return;
+                }
+
+                var avatarId = AssetHandle.BuildUniqueID(ownerFile, avatar.m_PathID);
+                if (string.IsNullOrWhiteSpace(avatarId) || !seenAvatarIds.Add(avatarId))
+                {
+                    return;
+                }
+
+                var rigHashes = clip.m_Legacy
+                    ? AssetStudio.Modding.SemanticGraphService.ExtractAvatarRigBoneHashes(avatar)
+                    : AssetStudio.Modding.SemanticGraphService.ExtractAvatarBindingPathHashes(avatar);
+                if (rigHashes.Count == 0)
+                {
+                    return;
+                }
+
+                var overlap = clipBindings.Count(rigHashes.Contains);
+                if (IsStrongAnimationAvatarMatch(clipBindings.Count, overlap))
+                {
+                    scoredAvatars.Add((ownerFile, avatar.m_PathID, avatarId, overlap, sameFile));
+                }
+            }
+
+            using var localReader = sourceFile.reader.Clone();
+
+            // Pass A (zero-limit, zero-retention streaming): scan 100% of AnimatorController,
+            // AnimatorOverrideController, Animation, and Avatar in clip.assetsFile sorted by byteStart.
+            var passAInfos = CollectOffsetSortedObjectInfos(
+                sourceFile,
+                static type => type is ClassIDType.AnimatorController
+                    or ClassIDType.AnimatorOverrideController
+                    or ClassIDType.Animation
+                    or ClassIDType.Avatar);
+
+            for (int i = 0; i < passAInfos.Count; i++)
+            {
+                if ((i & 0x3F) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                var info = passAInfos[i];
+                var obj = ReadEphemeralObject(sourceFile, localReader, info, useLightweight: true);
+                if (obj is AnimatorController ctrl)
+                {
+                    var clips = ctrl.m_AnimationClips;
+                    if (clips != null)
+                    {
+                        for (int c = 0; c < clips.Length; c++)
+                        {
+                            var clipPtr = clips[c];
+                            if (clipPtr != null && !clipPtr.IsNull && TryPPtrMatchTarget(sourceFile, clipPtr.m_FileID, clipPtr.m_PathID, clip, clipId))
+                            {
+                                matchedControllerPathIds.Add(info.m_PathID);
+                                matchedControllerAssetIds.Add(AssetHandle.BuildUniqueID(sourceFile, info.m_PathID));
+                                break;
+                            }
+                        }
+                    }
+                }
+                else if (obj is AnimatorOverrideController aoc)
+                {
+                    var overrides = aoc.m_Clips;
+                    if (overrides != null)
+                    {
+                        for (int c = 0; c < overrides.Length; c++)
+                        {
+                            var ov = overrides[c];
+                            if (ov == null)
                             {
                                 continue;
                             }
 
-                            var animatorId = ctrlEdge.SourceAssetId;
-                            var avatarId = rels.AssetEdges
-                                .FirstOrDefault(e => string.Equals(e.SourceAssetId, animatorId, StringComparison.Ordinal)
-                                    && string.Equals(e.EdgeKind, "Avatar", StringComparison.Ordinal)
-                                    && !string.IsNullOrWhiteSpace(e.TargetAssetId))
-                                ?.TargetAssetId ?? string.Empty;
-                            var meshId = rels.AssetEdges
-                                .FirstOrDefault(e => string.Equals(e.SourceAssetId, animatorId, StringComparison.Ordinal)
-                                    && string.Equals(e.EdgeKind, "Mesh", StringComparison.Ordinal)
-                                    && !string.IsNullOrWhiteSpace(e.TargetAssetId))
-                                ?.TargetAssetId ?? string.Empty;
+                            bool matchesOriginal = ov.m_OriginalClip != null
+                                && !ov.m_OriginalClip.IsNull
+                                && TryPPtrMatchTarget(sourceFile, ov.m_OriginalClip.m_FileID, ov.m_OriginalClip.m_PathID, clip, clipId);
+                            bool matchesOverride = ov.m_OverrideClip != null
+                                && !ov.m_OverrideClip.IsNull
+                                && TryPPtrMatchTarget(sourceFile, ov.m_OverrideClip.m_FileID, ov.m_OverrideClip.m_PathID, clip, clipId);
+                            if (matchesOriginal || matchesOverride)
+                            {
+                                matchedControllerPathIds.Add(info.m_PathID);
+                                matchedControllerAssetIds.Add(AssetHandle.BuildUniqueID(sourceFile, info.m_PathID));
+                                break;
+                            }
+                        }
+                    }
+                }
+                else if (obj is Animation legacyAnim)
+                {
+                    var anims = legacyAnim.m_Animations;
+                    bool matchesClip = false;
+                    if (anims != null)
+                    {
+                        for (int a = 0; a < anims.Length; a++)
+                        {
+                            var animPtr = anims[a];
+                            if (animPtr != null && !animPtr.IsNull && TryPPtrMatchTarget(sourceFile, animPtr.m_FileID, animPtr.m_PathID, clip, clipId))
+                            {
+                                matchesClip = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (matchesClip && legacyAnim.m_GameObject != null && !legacyAnim.m_GameObject.IsNull && legacyAnim.m_GameObject.m_FileID == 0)
+                    {
+                        var foundMeshId = FindFirstSubtreeMeshAssetIdEphemeral(sourceFile, localReader, legacyAnim.m_GameObject.m_PathID, cancellationToken);
+                        if (!string.IsNullOrWhiteSpace(foundMeshId))
+                        {
+                            addCandidate(null, null, string.Empty, foundMeshId, "Local rig");
+                            backfill.AnimationClipTargets.Add(new SemanticAnimationClipTargetRelation(
+                                clipId,
+                                AssetHandle.BuildUniqueID(sourceFile, info.m_PathID),
+                                string.Empty,
+                                foundMeshId,
+                                string.Empty,
+                                "LegacyAnimation",
+                                9000));
+                            discoveredAny = true;
+                        }
+                    }
+                }
+                else if (obj is Avatar avatar)
+                {
+                    ScoreAvatarCandidate(avatar, sourceFile, sameFile: true);
+                }
+            }
+
+            // Also inspect already-materialized controllers & avatars in other loaded files (using SnapshotObjects()).
+            var otherLoadedFiles = new List<SerializedFile>();
+            foreach (var loadedFile in GetLoadedFilesSnapshot())
+            {
+                if (loadedFile != null && !ReferenceEquals(loadedFile, sourceFile))
+                {
+                    otherLoadedFiles.Add(loadedFile);
+                }
+            }
+
+            foreach (var otherFile in otherLoadedFiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var snapshot = otherFile.SnapshotObjects();
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    var obj = snapshot[i];
+                    if (obj is Avatar otherAvatar)
+                    {
+                        ScoreAvatarCandidate(otherAvatar, otherFile, sameFile: false);
+                    }
+                    else if (obj is AnimatorController otherCtrl && otherCtrl.m_AnimationClips != null)
+                    {
+                        for (int c = 0; c < otherCtrl.m_AnimationClips.Length; c++)
+                        {
+                            var clipPtr = otherCtrl.m_AnimationClips[c];
+                            if (clipPtr != null && !clipPtr.IsNull && TryPPtrMatchTarget(otherFile, clipPtr.m_FileID, clipPtr.m_PathID, clip, clipId))
+                            {
+                                matchedControllerAssetIds.Add(AssetHandle.BuildUniqueID(otherFile, otherCtrl.m_PathID));
+                                break;
+                            }
+                        }
+                    }
+                    else if (obj is AnimatorOverrideController otherAoc && otherAoc.m_Clips != null)
+                    {
+                        for (int c = 0; c < otherAoc.m_Clips.Length; c++)
+                        {
+                            var ov = otherAoc.m_Clips[c];
+                            if (ov == null) continue;
+                            bool hit = (ov.m_OriginalClip != null && !ov.m_OriginalClip.IsNull && TryPPtrMatchTarget(otherFile, ov.m_OriginalClip.m_FileID, ov.m_OriginalClip.m_PathID, clip, clipId))
+                                || (ov.m_OverrideClip != null && !ov.m_OverrideClip.IsNull && TryPPtrMatchTarget(otherFile, ov.m_OverrideClip.m_FileID, ov.m_OverrideClip.m_PathID, clip, clipId));
+                            if (hit)
+                            {
+                                matchedControllerAssetIds.Add(AssetHandle.BuildUniqueID(otherFile, otherAoc.m_PathID));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pass B (only if controllers matched): stream 100% of Animator objects ephemerally,
+            // resolving ONLY matched animators' m_GameObject -> SkinnedMeshRenderer / Avatar on demand.
+            if (matchedControllerPathIds.Count > 0 || matchedControllerAssetIds.Count > 0)
+            {
+                bool DoesAnimatorMatchController(SerializedFile animFile, Animator animator)
+                {
+                    if (animator.m_Controller == null || animator.m_Controller.IsNull)
+                    {
+                        return false;
+                    }
+
+                    if (animator.m_Controller.m_FileID == 0
+                        && ReferenceEquals(animFile, sourceFile)
+                        && matchedControllerPathIds.Contains(animator.m_Controller.m_PathID))
+                    {
+                        return true;
+                    }
+
+                    var ctrlId = animator.m_Controller.m_FileID == 0
+                        ? AssetHandle.BuildUniqueID(animFile, animator.m_Controller.m_PathID)
+                        : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(animFile, animator.m_Controller, ClassIDType.RuntimeAnimatorController);
+                    return !string.IsNullOrWhiteSpace(ctrlId) && matchedControllerAssetIds.Contains(ctrlId);
+                }
+
+                var animatorInfos = CollectOffsetSortedObjectInfos(sourceFile, static t => t == ClassIDType.Animator);
+                for (int i = 0; i < animatorInfos.Count; i++)
+                {
+                    if ((i & 0x3F) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+
+                    var info = animatorInfos[i];
+                    if (ReadEphemeralObject(sourceFile, localReader, info, useLightweight: false) is not Animator animator)
+                    {
+                        continue;
+                    }
+
+                    if (!DoesAnimatorMatchController(sourceFile, animator))
+                    {
+                        continue;
+                    }
+
+                    var avatarId = animator.m_Avatar != null && !animator.m_Avatar.IsNull
+                        ? (animator.m_Avatar.m_FileID == 0
+                            ? AssetHandle.BuildUniqueID(sourceFile, animator.m_Avatar.m_PathID)
+                            : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(sourceFile, animator.m_Avatar, ClassIDType.Avatar))
+                        : string.Empty;
+                    var meshId = animator.m_GameObject != null && !animator.m_GameObject.IsNull && animator.m_GameObject.m_FileID == 0
+                        ? FindFirstSubtreeMeshAssetIdEphemeral(sourceFile, localReader, animator.m_GameObject.m_PathID, cancellationToken) ?? string.Empty
+                        : string.Empty;
+
+                    if (!string.IsNullOrWhiteSpace(avatarId) || !string.IsNullOrWhiteSpace(meshId))
+                    {
+                        var animatorId = AssetHandle.BuildUniqueID(sourceFile, info.m_PathID);
+                        addCandidate(null, null, avatarId, meshId, "Local controller");
+                        backfill.AnimationClipTargets.Add(new SemanticAnimationClipTargetRelation(
+                            clipId,
+                            animatorId,
+                            avatarId,
+                            meshId,
+                            string.Empty,
+                            "AnimatorController",
+                            9500));
+                        discoveredAny = true;
+                    }
+                }
+
+                foreach (var otherFile in otherLoadedFiles)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var snapshot = otherFile.SnapshotObjects();
+                    FileReader? otherReader = null;
+                    try
+                    {
+                        for (int i = 0; i < snapshot.Length; i++)
+                        {
+                            if (snapshot[i] is not Animator otherAnimator || !DoesAnimatorMatchController(otherFile, otherAnimator))
+                            {
+                                continue;
+                            }
+
+                            var avatarId = otherAnimator.m_Avatar != null && !otherAnimator.m_Avatar.IsNull
+                                ? (otherAnimator.m_Avatar.m_FileID == 0
+                                    ? AssetHandle.BuildUniqueID(otherFile, otherAnimator.m_Avatar.m_PathID)
+                                    : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(otherFile, otherAnimator.m_Avatar, ClassIDType.Avatar))
+                                : string.Empty;
+                            string meshId = string.Empty;
+                            if (otherFile.reader != null
+                                && otherAnimator.m_GameObject != null
+                                && !otherAnimator.m_GameObject.IsNull
+                                && otherAnimator.m_GameObject.m_FileID == 0)
+                            {
+                                otherReader ??= otherFile.reader.Clone();
+                                meshId = FindFirstSubtreeMeshAssetIdEphemeral(otherFile, otherReader, otherAnimator.m_GameObject.m_PathID, cancellationToken) ?? string.Empty;
+                            }
+
                             if (!string.IsNullOrWhiteSpace(avatarId) || !string.IsNullOrWhiteSpace(meshId))
                             {
+                                var animatorId = AssetHandle.BuildUniqueID(otherFile, otherAnimator.m_PathID);
                                 addCandidate(null, null, avatarId, meshId, "Local controller");
                                 backfill.AnimationClipTargets.Add(new SemanticAnimationClipTargetRelation(
                                     clipId,
@@ -755,149 +1115,358 @@ public partial class MainWindow
                             }
                         }
                     }
+                    finally
+                    {
+                        otherReader?.Dispose();
+                    }
                 }
             }
 
-            // 3. On-demand bone-hash match against Avatar.m_TOS / m_AvatarSkeleton in clip.assetsFile + loaded files.
-            var clipBindings = GetTransformBindingPathsBackground(clip);
-            if (clipBindings.Count > 0)
+            // Emit top Avatar bone-hash matches discovered during Pass A (materializing ONLY the top <= 4 winners).
+            if (scoredAvatars.Count > 0)
             {
-                var scoredAvatars = new List<(Avatar Avatar, int Overlap, bool SameFile)>();
-                foreach (var file in filesToInspect)
+                var bestOverlap = scoredAvatars.Max(m => m.Overlap);
+                var topAvatarMatches = scoredAvatars
+                    .Where(m => m.Overlap >= Math.Max(6, bestOverlap / 2))
+                    .OrderByDescending(m => m.Overlap)
+                    .ThenByDescending(m => m.SameFile)
+                    .Take(4)
+                    .ToList();
+
+                // Stream Animator objects in sourceFile once to pair any top-4 local avatars with their subtree Mesh.
+                var meshByAvatarId = new Dictionary<string, string>(StringComparer.Ordinal);
+                var targetAvatarIds = new HashSet<string>(topAvatarMatches.Select(m => m.AvatarId), StringComparer.Ordinal);
+                var localAnimatorInfos = CollectOffsetSortedObjectInfos(sourceFile, static t => t == ClassIDType.Animator);
+                for (int i = 0; i < localAnimatorInfos.Count && meshByAvatarId.Count < targetAvatarIds.Count; i++)
                 {
-                    AssetStudio.Object[] objs;
-                    lock (file)
+                    if ((i & 0x3F) == 0)
                     {
-                        objs = file.Objects.ToArray();
+                        cancellationToken.ThrowIfCancellationRequested();
                     }
 
-                    foreach (var avatar in objs.OfType<Avatar>())
+                    if (ReadEphemeralObject(sourceFile, localReader, localAnimatorInfos[i], useLightweight: false) is not Animator anim
+                        || anim.m_Avatar == null
+                        || anim.m_Avatar.IsNull)
                     {
-                        var rigHashes = clip.m_Legacy
-                            ? AssetStudio.Modding.SemanticGraphService.ExtractAvatarRigBoneHashes(avatar)
-                            : AssetStudio.Modding.SemanticGraphService.ExtractAvatarBindingPathHashes(avatar);
-                        if (rigHashes.Count == 0)
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        var overlap = clipBindings.Count(rigHashes.Contains);
-                        if (IsStrongAnimationAvatarMatch(clipBindings.Count, overlap))
+                    var animAvatarId = anim.m_Avatar.m_FileID == 0
+                        ? AssetHandle.BuildUniqueID(sourceFile, anim.m_Avatar.m_PathID)
+                        : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(sourceFile, anim.m_Avatar, ClassIDType.Avatar);
+                    if (string.IsNullOrWhiteSpace(animAvatarId)
+                        || !targetAvatarIds.Contains(animAvatarId)
+                        || meshByAvatarId.ContainsKey(animAvatarId))
+                    {
+                        continue;
+                    }
+
+                    if (anim.m_GameObject != null && !anim.m_GameObject.IsNull && anim.m_GameObject.m_FileID == 0)
+                    {
+                        var subtreeMesh = FindFirstSubtreeMeshAssetIdEphemeral(sourceFile, localReader, anim.m_GameObject.m_PathID, cancellationToken);
+                        if (!string.IsNullOrWhiteSpace(subtreeMesh))
                         {
-                            scoredAvatars.Add((avatar, overlap, ReferenceEquals(file, clip.assetsFile)));
+                            meshByAvatarId[animAvatarId] = subtreeMesh;
                         }
                     }
                 }
 
-                var bestOverlap = scoredAvatars.Count > 0 ? scoredAvatars.Max(m => m.Overlap) : 0;
-                foreach (var match in scoredAvatars
-                    .Where(m => m.Overlap >= Math.Max(6, bestOverlap / 2))
-                    .OrderByDescending(m => m.Overlap)
-                    .ThenByDescending(m => m.SameFile)
-                    .Take(4))
+                foreach (var match in topAvatarMatches)
                 {
-                    var avatar = match.Avatar;
-                    var avatarId = GetPreviewObjectKey(avatar);
-                    var avatarMeshId = string.Empty;
-
-                    // Check same-file AvatarMesh/AnimatorMesh edges first, then SkinnedMeshRenderer bone overlap.
-                    if (avatar.assetsFile != null)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Avatar? resolvedAvatar = null;
+                    if (match.File.TryGetObject(match.PathId, out var existingObj) && existingObj is Avatar existingAvatar)
                     {
-                        var avatarFileRels = ReferenceEquals(avatar.assetsFile, clip.assetsFile)
-                            ? localRelations
-                            : AssetStudio.Modding.SemanticGraphService.BuildAssetReferenceIndexForFile(avatar.assetsFile).SemanticRelations;
-                        avatarMeshId = avatarFileRels.AssetEdges
-                            .FirstOrDefault(e => string.Equals(e.SourceAssetId, avatarId, StringComparison.Ordinal)
-                                && string.Equals(e.EdgeKind, "Mesh", StringComparison.Ordinal)
-                                && !string.IsNullOrWhiteSpace(e.TargetAssetId))
-                            ?.TargetAssetId ?? string.Empty;
+                        resolvedAvatar = existingAvatar;
+                    }
+                    else
+                    {
+                        var avHandle = assetsManager.ProjectIndex?.GetHandle(match.File, match.PathId)
+                            ?? assetsManager.ProjectIndex?.GetHandle(match.AvatarId);
+                        if (avHandle != null)
+                        {
+                            if (avHandle.SourceFile?.reader == null)
+                            {
+                                avHandle.SourceFile = match.File;
+                            }
+
+                            var readerToUse = ReferenceEquals(avHandle.SourceFile, sourceFile) ? localReader : null;
+                            resolvedAvatar = assetsManager.ResolveHandle(avHandle, readerToUse) as Avatar;
+                        }
                     }
 
-                    addCandidate(avatar, null, avatarId, avatarMeshId, "Local bone match");
+                    meshByAvatarId.TryGetValue(match.AvatarId, out var avatarMeshId);
+                    avatarMeshId ??= string.Empty;
+
+                    addCandidate(resolvedAvatar, null, match.AvatarId, avatarMeshId, "Local bone match");
                     backfill.AnimationClipTargets.Add(new SemanticAnimationClipTargetRelation(
                         clipId,
                         string.Empty,
-                        avatarId,
+                        match.AvatarId,
                         avatarMeshId,
                         string.Empty,
                         "BoneHashMatch",
                         match.Overlap * 100,
                         match.Overlap,
                         clipBindings.Count));
+                    discoveredAny = true;
+                }
+            }
+
+            // Pass C (ONLY if no controller/legacy or avatar matched): stream 100% of SkinnedMeshRenderer
+            // objects ephemerally and resolve ONLY their bone transforms on demand via ObjectInfoDic + localReader
+            // (never materializing hundreds of thousands of unrelated GameObjects/Transforms!).
+            if (!discoveredAny && scoredAvatars.Count == 0 && clipBindings.Count > 0)
+            {
+                var scoredRenderers = new List<(string MeshId, int Overlap, bool SameFile)>();
+                var seenMeshKeys = new HashSet<string>(StringComparer.Ordinal);
+
+                void ScanFileSmrTransformRigs(SerializedFile file, FileReader? reader, bool sameFile)
+                {
+                    if (file?.ObjectInfoDic == null)
+                    {
+                        return;
+                    }
+
+                    // Small per-file ephemeral metadata cache for visited Transform nodes (never retains AssetStudio.Object!).
+                    var transformMetaCache = new Dictionary<long, (long FatherPathId, string GoName, bool HasAnimator)>();
+
+                    bool TryGetTransformMeta(long trPathId, FileReader? activeReader, out (long FatherPathId, string GoName, bool HasAnimator) meta)
+                    {
+                        if (transformMetaCache.TryGetValue(trPathId, out meta))
+                        {
+                            return true;
+                        }
+
+                        Transform? tr = null;
+                        if (file.TryGetObject(trPathId, out var existingTr))
+                        {
+                            tr = existingTr as Transform;
+                        }
+                        else if (activeReader != null)
+                        {
+                            tr = ReadEphemeralLocalObject<Transform>(file, activeReader, trPathId, expectedType: null, useLightweight: false);
+                        }
+
+                        if (tr == null)
+                        {
+                            meta = default;
+                            return false;
+                        }
+
+                        long fatherId = (tr.m_Father != null && !tr.m_Father.IsNull && tr.m_Father.m_FileID == 0)
+                            ? tr.m_Father.m_PathID
+                            : 0;
+                        string goName = string.Empty;
+                        bool hasAnimator = false;
+
+                        if (tr.m_GameObject != null && !tr.m_GameObject.IsNull && tr.m_GameObject.m_FileID == 0)
+                        {
+                            GameObject? go = null;
+                            if (file.TryGetObject(tr.m_GameObject.m_PathID, out var existingGo))
+                            {
+                                go = existingGo as GameObject;
+                            }
+                            else if (activeReader != null)
+                            {
+                                go = ReadEphemeralLocalObject<GameObject>(file, activeReader, tr.m_GameObject.m_PathID, ClassIDType.GameObject, useLightweight: false);
+                            }
+
+                            if (go != null)
+                            {
+                                goName = go.m_Name ?? string.Empty;
+                                if (go.m_Components != null)
+                                {
+                                    for (int c = 0; c < go.m_Components.Length; c++)
+                                    {
+                                        var compPtr = go.m_Components[c];
+                                        if (compPtr != null
+                                            && !compPtr.IsNull
+                                            && compPtr.m_FileID == 0
+                                            && file.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                                            && compInfo != null
+                                            && ClassIDTypeHelper.FromClassId(compInfo.classID) == ClassIDType.Animator)
+                                        {
+                                            hasAnimator = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        meta = (fatherId, goName, hasAnimator);
+                        // Bound ephemeral metadata table cleanly if scanning an enormous file.
+                        if (transformMetaCache.Count >= 65_536)
+                        {
+                            transformMetaCache.Clear();
+                        }
+
+                        transformMetaCache[trPathId] = meta;
+                        return true;
+                    }
+
+                    void EvaluateSmr(SkinnedMeshRenderer smr, FileReader? activeReader)
+                    {
+                        if (smr.m_Bones == null || smr.m_Bones.Length == 0 || smr.m_Mesh == null || smr.m_Mesh.IsNull)
+                        {
+                            return;
+                        }
+
+                        var smrMeshId = smr.m_Mesh.m_FileID == 0
+                            ? AssetHandle.BuildUniqueID(file, smr.m_Mesh.m_PathID)
+                            : AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(file, smr.m_Mesh, ClassIDType.Mesh);
+                        if (string.IsNullOrWhiteSpace(smrMeshId) || !seenMeshKeys.Add(smrMeshId))
+                        {
+                            return;
+                        }
+
+                        var rigHashes = new HashSet<uint>();
+                        var pathSegments = new List<string>(24);
+                        var pathHasAnimator = new List<bool>(24);
+                        var visitedBones = new HashSet<long>();
+
+                        for (int b = 0; b < smr.m_Bones.Length; b++)
+                        {
+                            var bonePtr = smr.m_Bones[b];
+                            if (bonePtr == null || bonePtr.IsNull || bonePtr.m_FileID != 0)
+                            {
+                                continue;
+                            }
+
+                            pathSegments.Clear();
+                            pathHasAnimator.Clear();
+                            visitedBones.Clear();
+                            long curId = bonePtr.m_PathID;
+
+                            for (int depth = 0; curId != 0 && depth < 64 && visitedBones.Add(curId); depth++)
+                            {
+                                if (!TryGetTransformMeta(curId, activeReader, out var meta))
+                                {
+                                    break;
+                                }
+
+                                pathSegments.Add(meta.GoName);
+                                pathHasAnimator.Add(meta.HasAnimator);
+                                curId = meta.FatherPathId;
+                            }
+
+                            if (pathSegments.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            bool emittedAnimatorRelative = false;
+                            for (int a = 1; a < pathHasAnimator.Count; a++)
+                            {
+                                if (!pathHasAnimator[a])
+                                {
+                                    continue;
+                                }
+
+                                emittedAnimatorRelative = true;
+                                var sb = new System.Text.StringBuilder(128);
+                                for (int s = a - 1; s >= 0; s--)
+                                {
+                                    var seg = pathSegments[s];
+                                    if (string.IsNullOrEmpty(seg))
+                                    {
+                                        break;
+                                    }
+
+                                    if (sb.Length > 0) sb.Append('/');
+                                    sb.Append(seg);
+                                    var h = AssetStudio.Modding.SemanticGraphService.ComputeUnityBonePathHash(sb.ToString());
+                                    if (h != 0) rigHashes.Add(h);
+                                }
+                            }
+
+                            if (!emittedAnimatorRelative)
+                            {
+                                pathSegments.Reverse();
+                                var nonEmpty = pathSegments.Where(s => !string.IsNullOrEmpty(s)).ToList();
+                                if (nonEmpty.Count > 0)
+                                {
+                                    for (int strip = 0; strip < Math.Min(3, nonEmpty.Count); strip++)
+                                    {
+                                        var candidatePath = string.Join("/", nonEmpty.Skip(strip));
+                                        var fh = AssetStudio.Modding.SemanticGraphService.ComputeUnityBonePathHash(candidatePath);
+                                        if (fh != 0) rigHashes.Add(fh);
+                                    }
+
+                                    var leafHash = AssetStudio.Modding.SemanticGraphService.ComputeUnityBonePathHash(nonEmpty[^1]);
+                                    if (leafHash != 0) rigHashes.Add(leafHash);
+                                }
+                            }
+                        }
+
+                        if (rigHashes.Count == 0)
+                        {
+                            return;
+                        }
+
+                        var overlap = clipBindings.Count(rigHashes.Contains);
+                        if (IsStrongAnimationAvatarMatch(clipBindings.Count, overlap))
+                        {
+                            scoredRenderers.Add((smrMeshId, overlap, sameFile));
+                        }
+                    }
+
+                    if (sameFile && reader != null)
+                    {
+                        var smrInfos = CollectOffsetSortedObjectInfos(file, static t => t == ClassIDType.SkinnedMeshRenderer);
+                        for (int i = 0; i < smrInfos.Count; i++)
+                        {
+                            if ((i & 0x3F) == 0)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                            }
+
+                            if (ReadEphemeralObject(file, reader, smrInfos[i], useLightweight: true) is SkinnedMeshRenderer smr)
+                            {
+                                EvaluateSmr(smr, reader);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var snapshot = file.SnapshotObjects();
+                        for (int i = 0; i < snapshot.Length; i++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (snapshot[i] is SkinnedMeshRenderer smr)
+                            {
+                                EvaluateSmr(smr, activeReader: null);
+                            }
+                        }
+                    }
                 }
 
-                // 4. Avatar-less Generic rig fallback: match Transform-hierarchy bone hashes of loaded
-                //    SkinnedMeshRenderers (e.g. characters whose Animator has m_Avatar = null and zeroed m_BoneNameHashes).
-                if (scoredAvatars.Count == 0)
+                ScanFileSmrTransformRigs(sourceFile, localReader, sameFile: true);
+                foreach (var otherFile in otherLoadedFiles)
                 {
-                    var scoredRenderers = new List<(Mesh Mesh, string MeshId, int Overlap, bool SameFile)>();
-                    var seenMeshKeys = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var file in filesToInspect)
-                    {
-                        EnsureLocalHierarchyObjectsLoadedForFile(file);
-                        AssetStudio.Object[] objs;
-                        lock (file)
-                        {
-                            objs = file.Objects.ToArray();
-                        }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ScanFileSmrTransformRigs(otherFile, reader: null, sameFile: false);
+                }
 
-                        var animatorRoots = objs.OfType<Animator>()
-                            .Select(a =>
-                            {
-                                var go = ResolveGameObjectBackground(file, a.m_GameObject);
-                                return go != null ? AssetStudio.Modding.SemanticGraphService.ResolveTransformForGameObjectBackground(file, go) : null;
-                            })
-                            .Where(t => t != null)
-                            .Select(t => t!)
-                            .ToList();
-
-                        foreach (var smr in objs.OfType<SkinnedMeshRenderer>())
-                        {
-                            if (smr.m_Bones == null || smr.m_Bones.Length == 0)
-                            {
-                                continue;
-                            }
-
-                            var smrMeshId = AssetStudio.Modding.SemanticGraphService.GetSemanticAssetIdFromPPtr(file, smr.m_Mesh, ClassIDType.Mesh);
-                            if (string.IsNullOrWhiteSpace(smrMeshId) || !seenMeshKeys.Add(smrMeshId))
-                            {
-                                continue;
-                            }
-
-                            var rigHashes = Services.MeshPreviewSkeletonBuilder.ComputeRendererTransformBoneHashes(file, smr, animatorRoots);
-                            if (rigHashes.Count == 0)
-                            {
-                                continue;
-                            }
-
-                            var overlap = clipBindings.Count(rigHashes.Contains);
-                            if (IsStrongAnimationAvatarMatch(clipBindings.Count, overlap))
-                            {
-                                var loadedMesh = smr.m_Mesh.TryGet(out var m) ? m : null;
-                                scoredRenderers.Add((loadedMesh!, smrMeshId, overlap, ReferenceEquals(file, clip.assetsFile)));
-                            }
-                        }
-                    }
-
-                    var bestRendererOverlap = scoredRenderers.Count > 0 ? scoredRenderers.Max(m => m.Overlap) : 0;
-                    foreach (var match in scoredRenderers
-                        .Where(m => m.Overlap >= Math.Max(3, bestRendererOverlap / 2))
-                        .OrderByDescending(m => m.Overlap)
-                        .ThenByDescending(m => m.SameFile)
-                        .Take(4))
-                    {
-                        addCandidate(null, match.Mesh, string.Empty, match.MeshId, "Local transform rig");
-                        backfill.AnimationClipTargets.Add(new SemanticAnimationClipTargetRelation(
-                            clipId,
-                            string.Empty,
-                            string.Empty,
-                            match.MeshId,
-                            string.Empty,
-                            "BoneHashMatch",
-                            match.Overlap * 100,
-                            match.Overlap,
-                            clipBindings.Count));
-                    }
+                var bestRendererOverlap = scoredRenderers.Count > 0 ? scoredRenderers.Max(m => m.Overlap) : 0;
+                foreach (var match in scoredRenderers
+                    .Where(m => m.Overlap >= Math.Max(3, bestRendererOverlap / 2))
+                    .OrderByDescending(m => m.Overlap)
+                    .ThenByDescending(m => m.SameFile)
+                    .Take(4))
+                {
+                    addCandidate(null, null, string.Empty, match.MeshId, "Local transform rig");
+                    backfill.AnimationClipTargets.Add(new SemanticAnimationClipTargetRelation(
+                        clipId,
+                        string.Empty,
+                        string.Empty,
+                        match.MeshId,
+                        string.Empty,
+                        "BoneHashMatch",
+                        match.Overlap * 100,
+                        match.Overlap,
+                        clipBindings.Count));
                 }
             }
 
@@ -905,6 +1474,10 @@ public partial class MainWindow
             {
                 EnqueueLazySemanticRelationsBackfill(backfill);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1209,7 +1782,7 @@ public partial class MainWindow
         {
             lock (previewCacheLock)
             {
-                animationClipAvatarCache ??= new Dictionary<AnimationClip, Avatar?>();
+                animationClipAvatarCache ??= new WeakPreviewObjectCache<AnimationClip, Avatar>();
                 animationClipAvatarCache[clip] = avatars[0];
             }
         }
@@ -1281,7 +1854,7 @@ public partial class MainWindow
         HashSet<uint>? bindingPaths;
         lock (previewCacheLock)
         {
-            animationClipTransformBindingsCache ??= new Dictionary<AnimationClip, HashSet<uint>>();
+            animationClipTransformBindingsCache ??= new WeakPreviewValueCache<AnimationClip, HashSet<uint>>();
             animationClipTransformBindingsCache.TryGetValue(clip, out bindingPaths);
         }
 
@@ -1290,7 +1863,7 @@ public partial class MainWindow
             bindingPaths = GetTransformBindingPathsBackground(clip);
             lock (previewCacheLock)
             {
-                animationClipTransformBindingsCache ??= new Dictionary<AnimationClip, HashSet<uint>>();
+                animationClipTransformBindingsCache ??= new WeakPreviewValueCache<AnimationClip, HashSet<uint>>();
                 animationClipTransformBindingsCache[clip] = bindingPaths;
             }
         }
@@ -1328,7 +1901,7 @@ public partial class MainWindow
         // compute CRC32 hashes of Animator-relative Transform paths from the owning SkinnedMeshRenderer.
         if (mesh.assetsFile != null)
         {
-            EnsureLocalHierarchyObjectsLoadedForFile(mesh.assetsFile);
+            EnsureLocalHierarchyObjectsLoadedForMesh(mesh);
             var renderer = FindSkinnedRendererForAvatarMesh(null, mesh);
             if (renderer != null && renderer.assetsFile != null)
             {

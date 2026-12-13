@@ -52,6 +52,24 @@ namespace AssetStudio
             }
         }
 
+        /// <summary>
+        /// Creates a lightweight metadata-only clone backed by <see cref="Stream.Null"/> so materialized
+        /// <see cref="Object"/> instances never retain temporary cloned <see cref="FileStream"/> buffers
+        /// (4 KiB <c>BufferedFileStreamStrategy</c> + handles) after deserialization finishes.
+        /// </summary>
+        internal ObjectReader(ObjectReader metadataSource) : base(Stream.Null, metadataSource.Endian, leaveOpen: true)
+        {
+            assetsFile = metadataSource.assetsFile;
+            m_PathID = metadataSource.m_PathID;
+            byteStart = metadataSource.byteStart;
+            byteSize = metadataSource.byteSize;
+            type = metadataSource.type;
+            serializedType = metadataSource.serializedType;
+            platform = metadataSource.platform;
+            m_Version = metadataSource.m_Version;
+            mappedVersion = metadataSource.mappedVersion;
+        }
+
         public void Reset()
         {
             if (byteStart < 0 || (BaseStream.CanSeek && byteStart > BaseStream.Length))

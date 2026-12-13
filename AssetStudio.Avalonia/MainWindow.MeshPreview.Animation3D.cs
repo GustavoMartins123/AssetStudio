@@ -1146,7 +1146,8 @@ public partial class MainWindow
                 preferredAvatarId,
                 preferredMeshId,
                 currentAvatarSnapshot,
-                currentMeshSnapshot);
+                currentMeshSnapshot,
+                token);
             token.ThrowIfCancellationRequested();
 
             activeCandidate = selectedCandidate
@@ -2123,12 +2124,12 @@ public partial class MainWindow
         {
             token.ThrowIfCancellationRequested();
             mesh.EnsureProcessed();
-            EnsureLocalHierarchyObjectsLoadedForFile(mesh.assetsFile);
+            EnsureLocalHierarchyObjectsLoadedForMesh(mesh, token);
             var renderer = FindSkinnedRendererForAvatarMesh(null, mesh);
             if (renderer == null && !CanUseLazySemanticRelationCache(GetCurrentCacheFolderPath()))
             {
-                EnsureMeshPreviewDependenciesLoaded(mesh);
-                EnsureLocalHierarchyObjectsLoadedForFile(mesh.assetsFile);
+                EnsureMeshPreviewDependenciesLoaded(mesh, token);
+                EnsureLocalHierarchyObjectsLoadedForMesh(mesh, token);
                 renderer = FindSkinnedRendererForAvatarMesh(null, mesh);
             }
 
@@ -2158,7 +2159,7 @@ public partial class MainWindow
                 // from mesh.assetsFile so full multi-SMR characters animate together seamlessly.
                 if (showFullModelGroup && !effectiveCandidate.IsModelGroup && mesh.assetsFile != null)
                 {
-                    var localMeshCandidates = BuildMeshPreviewCandidates(mesh);
+                    var localMeshCandidates = BuildMeshPreviewCandidates(mesh, token);
                     var localGroup = localMeshCandidates.FirstOrDefault(c => c.IsModelGroup && c.ModelGroupMeshInfos.Count > 1);
                     if (localGroup != null)
                     {

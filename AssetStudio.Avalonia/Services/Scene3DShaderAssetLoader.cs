@@ -16,7 +16,9 @@ namespace AssetStudio.Avalonia.Services;
 internal sealed record PreparedScene3DShaderMaterial(
     ShaderPreviewScene Scene,
     bool IsAnimated,
-    bool RequiresFullMeshAttributes = false);
+    bool RequiresFullMeshAttributes = false,
+    ShaderPreviewFallbackKind FallbackKind = ShaderPreviewFallbackKind.NativeCompiled,
+    IReadOnlyList<string>? FallbackNotes = null);
 
 internal sealed record PreparedScene3DShaderMesh(ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices)
 {
@@ -222,6 +224,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private readonly HashSet<string> _failedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DiskPathCacheEntry> _diskPathCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<(string Key, string Reason), byte> _loggedWarnings = new();
+    private readonly ConcurrentDictionary<(string MaterialName, string ShaderName, ShaderPreviewFallbackKind Kind, string Reason), FallbackEntryCounter> _shaderFallbackEntries = new();
     private readonly object _terrainDataCacheLock = new();
     private int _terrainDataCacheScopeDepth;
     private ConcurrentDictionary<TerrainDataCacheKey, TerrainData>? _terrainDataPassCache;
@@ -234,8 +237,18 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     private int _totalEvictedBundleCount;
     private int _emittedWarningCount;
     private int _missingMaterialCount;
+    private int _recordedMissingMaterialCount;
     private int _missingShaderCount;
     private int _unsupportedShaderCount;
+    private int _nativeCompiledShaderCount;
+    private int _relaxedCompiledShaderCount;
+    private int _approximatedFallbackShaderCount;
+    private int _basicFallbackShaderCount;
+
+    private sealed class FallbackEntryCounter
+    {
+        public int Count;
+    }
     private int _totalShaderDiskDecodeCount;
     private int _lastBatchUniqueMeshDecodeCount;
     private int _lastBatchPreparedSliceCount;
@@ -287,6 +300,98 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
     internal int MissingMaterialCount => Volatile.Read(ref _missingMaterialCount);
     internal int MissingShaderCount => Volatile.Read(ref _missingShaderCount);
     internal int UnsupportedShaderCount => Volatile.Read(ref _unsupportedShaderCount);
+    internal int NativeCompiledShaderCount => Volatile.Read(ref _nativeCompiledShaderCount);
+    internal int RelaxedCompiledShaderCount => Volatile.Read(ref _relaxedCompiledShaderCount);
+    internal int ApproximatedFallbackShaderCount => Volatile.Read(ref _approximatedFallbackShaderCount);
+    internal int BasicFallbackShaderCount => Volatile.Read(ref _basicFallbackShaderCount) + Math.Max(0, MissingMaterialCount - Volatile.Read(ref _recordedMissingMaterialCount));
+
+    internal void RecordShaderOutcome(
+        string? materialName,
+        string? shaderName,
+        ShaderPreviewFallbackKind kind,
+        string? reason = null)
+    {
+        switch (kind)
+        {
+            case ShaderPreviewFallbackKind.NativeCompiled:
+                Interlocked.Increment(ref _nativeCompiledShaderCount);
+                return;
+            case ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback:
+                Interlocked.Increment(ref _relaxedCompiledShaderCount);
+                break;
+            case ShaderPreviewFallbackKind.ApproximatedPbr:
+                Interlocked.Increment(ref _approximatedFallbackShaderCount);
+                break;
+            case ShaderPreviewFallbackKind.BasicFallback:
+                Interlocked.Increment(ref _basicFallbackShaderCount);
+                break;
+        }
+
+        string safeMat = string.IsNullOrWhiteSpace(materialName) ? "<unnamed>" : materialName.Trim();
+        string safeShader = string.IsNullOrWhiteSpace(shaderName) ? "<unresolved>" : shaderName.Trim();
+        string safeReason = string.IsNullOrWhiteSpace(reason) ? kind.ToString() : reason.Trim();
+        var key = (safeMat, safeShader, kind, safeReason);
+
+        if (_shaderFallbackEntries.TryGetValue(key, out var existing))
+        {
+            Interlocked.Increment(ref existing.Count);
+            return;
+        }
+
+        if (_shaderFallbackEntries.Count < 512)
+        {
+            var added = _shaderFallbackEntries.GetOrAdd(key, static _ => new FallbackEntryCounter());
+            Interlocked.Increment(ref added.Count);
+        }
+    }
+
+    internal ShaderPreviewFallbackSummary GetShaderFallbackSummary()
+    {
+        var entries = new List<ShaderPreviewFallbackEntry>(_shaderFallbackEntries.Count);
+        foreach (var kv in _shaderFallbackEntries)
+        {
+            int count = Volatile.Read(ref kv.Value.Count);
+            if (count <= 0)
+            {
+                continue;
+            }
+            entries.Add(new ShaderPreviewFallbackEntry(
+                kv.Key.MaterialName,
+                kv.Key.ShaderName,
+                kv.Key.Kind,
+                kv.Key.Reason,
+                count));
+        }
+
+        int unrecordedMissingMaterials = Math.Max(0, MissingMaterialCount - Volatile.Read(ref _recordedMissingMaterialCount));
+        if (unrecordedMissingMaterials > 0)
+        {
+            entries.Add(new ShaderPreviewFallbackEntry(
+                "<missing-material>",
+                "<unresolved>",
+                ShaderPreviewFallbackKind.BasicFallback,
+                "Material asset could not be loaded for real shader preview.",
+                unrecordedMissingMaterials));
+        }
+
+        entries.Sort(static (a, b) =>
+        {
+            int cmp = b.Kind.CompareTo(a.Kind);
+            if (cmp != 0) return cmp;
+            cmp = b.OccurrenceCount.CompareTo(a.OccurrenceCount);
+            if (cmp != 0) return cmp;
+            cmp = string.CompareOrdinal(a.ShaderName, b.ShaderName);
+            if (cmp != 0) return cmp;
+            return string.CompareOrdinal(a.MaterialName, b.MaterialName);
+        });
+
+        return new ShaderPreviewFallbackSummary(
+            NativeCompiledCount: NativeCompiledShaderCount,
+            RelaxedCompiledCount: RelaxedCompiledShaderCount,
+            ApproximatedPbrCount: ApproximatedFallbackShaderCount,
+            BasicFallbackCount: BasicFallbackShaderCount,
+            FallbackEntries: entries);
+    }
     internal int TotalShaderDiskDecodeCount => Volatile.Read(ref _totalShaderDiskDecodeCount);
     internal int LastBatchUniqueMeshDecodeCount => Volatile.Read(ref _lastBatchUniqueMeshDecodeCount);
     internal int LastBatchPreparedSliceCount => Volatile.Read(ref _lastBatchPreparedSliceCount);
@@ -507,14 +612,17 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             }
 
             Interlocked.Increment(ref _missingMaterialCount);
+            Interlocked.Increment(ref _recordedMissingMaterialCount);
             if (item.MaterialPathId == 0 && item.TerrainDataId.Length == 0)
             {
+                RecordShaderOutcome(item.Name, item.ShaderName, ShaderPreviewFallbackKind.BasicFallback, "Renderer has no assigned material asset.");
                 return null;
             }
             string warnKey = BuildMaterialFailureKey(item);
             string diagnostic = item.TerrainDataId.Length != 0 && item.MaterialPathId == 0
                 ? "the Terrain component has no material template"
                 : BuildMissingMaterialDiagnostic(item, slot);
+            RecordShaderOutcome(item.Name, item.ShaderName, ShaderPreviewFallbackKind.BasicFallback, diagnostic);
             LogWarningOnce(
                 warnKey,
                 "missing-material",
@@ -3674,6 +3782,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         if (!TryResolveShaderInMainReadOnly(material, out var shader) || shader == null)
         {
             Interlocked.Increment(ref _missingShaderCount);
+            RecordShaderOutcome(material.m_Name, null, ShaderPreviewFallbackKind.ApproximatedPbr, "Shader asset could not be resolved; falling back to PBR approximation.");
             LogWarningOnce(
                 BuildMaterialWarningKey(material),
                 "missing-shader",
@@ -3701,6 +3810,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         if (material.assetsFile == null)
         {
             Interlocked.Increment(ref _missingShaderCount);
+            RecordShaderOutcome(material.m_Name, null, ShaderPreviewFallbackKind.ApproximatedPbr, "Material has no source serialized file; falling back to PBR approximation.");
             LogWarningOnce(
                 BuildMaterialWarningKey(material),
                 "missing-shader",
@@ -3718,6 +3828,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         if (material.m_Shader == null || material.m_Shader.IsNull)
         {
             Interlocked.Increment(ref _missingShaderCount);
+            RecordShaderOutcome(material.m_Name, null, ShaderPreviewFallbackKind.ApproximatedPbr, "Material has an empty shader reference; falling back to PBR approximation.");
             LogWarningOnce(
                 BuildMaterialWarningKey(material),
                 "missing-shader",
@@ -3734,6 +3845,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             {
                 Interlocked.Increment(ref _unsupportedShaderCount);
                 string versionText = string.Join(".", shaderTargetFile.version);
+                RecordShaderOutcome(material.m_Name, null, ShaderPreviewFallbackKind.ApproximatedPbr, $"Unity {versionText} shaders are not natively compiled; using PBR approximation.");
                 LogWarningOnce(
                     versionText,
                     "unsupported-unity-version",
@@ -3771,6 +3883,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
                 if (missingShaderAsset)
                 {
                     Interlocked.Increment(ref _missingShaderCount);
+                    RecordShaderOutcome(material.m_Name, null, ShaderPreviewFallbackKind.ApproximatedPbr, "Shader asset could not be resolved; falling back to PBR approximation.");
                     LogWarningOnce(
                         BuildMaterialWarningKey(material),
                         "missing-shader",
@@ -3807,6 +3920,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         if (shader == null)
         {
             Interlocked.Increment(ref _missingShaderCount);
+            RecordShaderOutcome(material.m_Name, null, ShaderPreviewFallbackKind.ApproximatedPbr, "Shader asset could not be resolved; falling back to PBR approximation.");
             LogWarningOnce(
                 BuildMaterialWarningKey(material),
                 "missing-shader",
@@ -3819,6 +3933,8 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         {
             Interlocked.Increment(ref _unsupportedShaderCount);
             string versionText = string.Join(".", shader.version);
+            string shaderLabel = !string.IsNullOrWhiteSpace(shader.m_ParsedForm?.m_Name) ? shader.m_ParsedForm.m_Name : shader.m_Name;
+            RecordShaderOutcome(material.m_Name, shaderLabel, ShaderPreviewFallbackKind.ApproximatedPbr, $"Unity {versionText} shaders are not natively compiled; using PBR approximation.");
             LogWarningOnce(
                 versionText,
                 "unsupported-unity-version",
@@ -4399,10 +4515,12 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         Scene3DShaderPrepareOptions? options = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        string shaderLabel = !string.IsNullOrWhiteSpace(shader.m_ParsedForm?.m_Name) ? shader.m_ParsedForm.m_Name : shader.m_Name;
         if (!ShaderPreviewService.UsesShaderPreview(shader.version))
         {
             Interlocked.Increment(ref _unsupportedShaderCount);
             string versionText = string.Join(".", shader.version);
+            RecordShaderOutcome(material.m_Name, shaderLabel, ShaderPreviewFallbackKind.ApproximatedPbr, $"Unity {versionText} shaders are not natively compiled; using PBR approximation.");
             LogWarningOnce(
                 versionText,
                 "unsupported-unity-version",
@@ -4413,12 +4531,23 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         ShaderPreviewScene Prepare(Shader program, Material? template, Scene3DShaderPrepareOptions? settings) =>
             ShaderPreviewService.PrepareForScene3D(program, template, loadExternalSources, resolveAsset, cancellationToken,
                 cache: cache, sceneOptions: settings, isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
-        var prepared = options?.TerrainMesh != null
-            ? PrepareTerrainMaterial(shader, material, options, cache, Prepare, cancellationToken)
-            : Prepare(shader, material, options);
+        ShaderPreviewScene prepared;
+        try
+        {
+            prepared = options?.TerrainMesh != null
+                ? PrepareTerrainMaterial(shader, material, options, cache, Prepare, cancellationToken)
+                : Prepare(shader, material, options);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            Interlocked.Increment(ref _unsupportedShaderCount);
+            RecordShaderOutcome(material.m_Name, shaderLabel, ShaderPreviewFallbackKind.ApproximatedPbr, ex.Message);
+            throw;
+        }
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
             Interlocked.Increment(ref _unsupportedShaderCount);
+            RecordShaderOutcome(material.m_Name, prepared.ShaderName, ShaderPreviewFallbackKind.ApproximatedPbr, reason);
             LogWarningOnce(
                 prepared.ShaderName,
                 reason,
@@ -4426,8 +4555,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
+        string? fallbackReason = prepared.FallbackNotes.Count > 0 ? string.Join("; ", prepared.FallbackNotes) : null;
+        RecordShaderOutcome(material.m_Name, prepared.ShaderName, prepared.FallbackKind, fallbackReason);
         bool requiresFullMeshAttributes = D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(prepared);
-        return new PreparedScene3DShaderMaterial(prepared, prepared.IsAnimated, requiresFullMeshAttributes);
+        return new PreparedScene3DShaderMaterial(prepared, prepared.IsAnimated, requiresFullMeshAttributes, prepared.FallbackKind, prepared.FallbackNotes);
     }
 
     private sealed class ShaderAssetNotFoundException : Exception;
@@ -4447,6 +4578,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         {
             Interlocked.Increment(ref _unsupportedShaderCount);
             string versionText = string.Join(".", unityVersion);
+            RecordShaderOutcome(material.m_Name, reader.Name, ShaderPreviewFallbackKind.ApproximatedPbr, $"Unity {versionText} shaders are not natively compiled; using PBR approximation.");
             LogWarningOnce(
                 versionText,
                 "unsupported-unity-version",
@@ -4454,18 +4586,29 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
-        var prepared = ShaderPreviewService.PrepareForScene3DWithReader(
-            reader,
-            material,
-            loadExternalSources,
-            resolveAsset,
-            cancellationToken,
-            cache: cache,
-            sceneOptions: options,
-            isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
+        ShaderPreviewScene prepared;
+        try
+        {
+            prepared = ShaderPreviewService.PrepareForScene3DWithReader(
+                reader,
+                material,
+                loadExternalSources,
+                resolveAsset,
+                cancellationToken,
+                cache: cache,
+                sceneOptions: options,
+                isPassCompatible: D3D11ShaderPreviewRenderer.SupportsScenePassVariant);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            Interlocked.Increment(ref _unsupportedShaderCount);
+            RecordShaderOutcome(material.m_Name, reader.Name, ShaderPreviewFallbackKind.ApproximatedPbr, ex.Message);
+            throw;
+        }
         if (!D3D11ShaderPreviewRenderer.SupportsSceneRendering(prepared, out string reason))
         {
             Interlocked.Increment(ref _unsupportedShaderCount);
+            RecordShaderOutcome(material.m_Name, prepared.ShaderName, ShaderPreviewFallbackKind.ApproximatedPbr, reason);
             LogWarningOnce(
                 prepared.ShaderName,
                 reason,
@@ -4473,8 +4616,10 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
+        string? fallbackReason = prepared.FallbackNotes.Count > 0 ? string.Join("; ", prepared.FallbackNotes) : null;
+        RecordShaderOutcome(material.m_Name, prepared.ShaderName, prepared.FallbackKind, fallbackReason);
         bool requiresFullMeshAttributes = D3D11ShaderPreviewRenderer.SceneRequiresFullMeshAttributes(prepared);
-        return new PreparedScene3DShaderMaterial(prepared, prepared.IsAnimated, requiresFullMeshAttributes);
+        return new PreparedScene3DShaderMaterial(prepared, prepared.IsAnimated, requiresFullMeshAttributes, prepared.FallbackKind, prepared.FallbackNotes);
     }
 
     private SerializedFile? TryResolveShaderTargetFileEphemerally(
@@ -6613,6 +6758,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             var obj = AssetsManager.CreateObjectFromReader(objectReader);
             if (cacheInFile && ShouldCacheObjectInEphemeralFile((ClassIDType)info.classID))
             {
+                obj.DetachTemporaryReader();
                 sf.AddObject(obj);
             }
             return obj as T;

@@ -1436,21 +1436,38 @@ public partial class MainWindow
                         return;
                     }
 
+                    _lastPreviewedAssetUniqueId = null;
+                    _2dAnimWasPlayingBeforeTabSwitch = false;
                     if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
                     {
                         _suppressNextRightTabSelectionPreview = true;
                         RightTabControl.SelectedIndex = 0;
                     }
+                    PreviewSession.ActiveRightTab = RightPanelTab.Preview;
 
+                    CancelPendingPreview();
+                    CloseAllDockedEditors(restoreLivePreview: false);
                     ClearScene3DAndLive2DPreviewState();
+                    ClearUiAndParticlePreviewState();
+                    VideoReset();
+                    AudioReset();
+                    Stop2DAnimation();
+                    HideAnimationPlayback();
+                    ClearTextAssetPreview();
+                    PreviewSession.ClearMonoBehaviourTree();
+                    ClearPreviewOverlaysAndControls();
+                    ClearCurrentPreviewAssetPins();
 
+                    TextPreviewBox.Text = string.Empty;
                     TextPreviewBox.IsVisible = false;
                     if (ImagePreviewBox != null)
                     {
+                        ImagePreviewBox.Source = null;
                         ImagePreviewBox.IsVisible = false;
                     }
                     if (GLPreviewControl != null)
                     {
+                        GLPreviewControl.StopAnimation();
                         GLPreviewControl.IsVisible = false;
                     }
                     if (TextureGLPreview != null)
@@ -1458,6 +1475,7 @@ public partial class MainWindow
                         TextureGLPreview.IsVisible = false;
                     }
                     PreviewLabel.IsVisible = false;
+                    PreviewSession.ActivateSurface(PreviewSurfaceKind.None, asset: null, isLoading: false);
 
                     PreviewSession.CompleteGameObjectInspectorRequest(requestId, snapshot);
                     var compCount = snapshot.Components.Count;

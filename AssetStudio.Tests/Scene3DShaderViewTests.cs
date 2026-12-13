@@ -379,6 +379,87 @@ public sealed class Scene3DShaderViewTests
     }
 
     [Fact]
+    public async Task SceneRenderer_AndWorker_ExposeGpuResidentStubs_ReuseGpuTextureAndClearOnDispose()
+    {
+        var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Direct3D11, "Mock D3D11");
+        using var worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(device));
+
+        var pass = CreateTexturedDxbcPass("_MainTex");
+        var texKey = new ShaderPreviewSceneCache.TextureCacheKey("sharedassets0.assets#deadbeef", 777, LinearColorSpace: true);
+        string assetCacheKey = ShaderPreviewSceneCache.BuildTextureAssetCacheKey(texKey, ShaderPreviewTextureDimension.Texture2D);
+
+        var pixels = new byte[64 * 64 * 4];
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i + 0] = 200;
+            pixels[i + 1] = 100;
+            pixels[i + 2] = 50;
+            pixels[i + 3] = 255;
+        }
+
+        var fullTex = new ShaderPreviewTexture(
+            64, 64, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels,
+            Filter: 1, Wrap: 0, Anisotropy: 4, MipBias: 0f,
+            Dimension: ShaderPreviewTextureDimension.Texture2D, Srgb: true)
+        {
+            AssetCacheKey = assetCacheKey
+        };
+
+        // Before any upload, stub lookup returns null.
+        Assert.Null(worker.TryGetUploadedTextureStub(assetCacheKey, srgb: true, ShaderPreviewTextureDimension.Texture2D));
+
+        // Upload material 1 with full texture.
+        var scene1 = CreateScene([Draw(pass)], new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = fullTex });
+        await worker.EnqueueUploadAsync(r => r.AddMaterial(1, scene1));
+        int createdAfterMat1 = device.CreatedTextures.Count;
+
+        // Resident stub must now be published with 0-byte Pixels and preserved LogicalPixelByteLength.
+        var stub = worker.TryGetUploadedTextureStub(assetCacheKey, srgb: true, ShaderPreviewTextureDimension.Texture2D);
+        Assert.NotNull(stub);
+        Assert.True(stub!.IsGpuResidentStub);
+        Assert.Empty(stub.Pixels);
+        Assert.Equal(pixels.Length, stub.EffectivePixelByteLength);
+        Assert.Equal(assetCacheKey, stub.AssetCacheKey);
+        Assert.True(stub.Srgb);
+
+        // Mismatched sRGB must not match the sRGB resident stub.
+        Assert.Null(worker.TryGetUploadedTextureStub(assetCacheKey, srgb: false, ShaderPreviewTextureDimension.Texture2D));
+
+        // Scoped cache view hits the GPU-resident stub without invoking the decode factory,
+        // while the unscoped parent cache NEVER returns a stub.
+        var parentCache = new ShaderPreviewSceneCache();
+        var scopedCache = parentCache.CreateScopedView(worker.TryGetUploadedTextureStub);
+        int decodeFactoryCalls = 0;
+        var scopedHit = scopedCache.GetOrAddTexture(texKey, () => { decodeFactoryCalls++; return fullTex; });
+        Assert.Equal(0, decodeFactoryCalls);
+        Assert.True(scopedHit.IsGpuResidentStub);
+        Assert.Same(stub, scopedHit);
+        Assert.False(parentCache.TryGetTexture(texKey, out _));
+
+        // Upload material 2 using ONLY the 0-byte GPU-resident stub -> must reuse GPU SRV with 0 new CreateTexture calls.
+        var scene2 = CreateScene([Draw(pass)], new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = scopedHit });
+        await worker.EnqueueUploadAsync(r => r.AddMaterial(2, scene2));
+        Assert.Equal(createdAfterMat1, device.CreatedTextures.Count);
+
+        // Defensive guard: passing an unknown 0-byte GPU-resident stub must throw InvalidOperationException
+        // instead of attempting to upload an empty pixel buffer.
+        var unknownStub = fullTex with
+        {
+            AssetCacheKey = "sharedassets0.assets#deadbeef:9999:2",
+            Pixels = Array.Empty<byte>(),
+            LogicalPixelByteLength = pixels.Length
+        };
+        Assert.True(unknownStub.IsGpuResidentStub);
+        var badScene = CreateScene([Draw(pass)], new Dictionary<string, ShaderPreviewTexture> { ["_MainTex"] = unknownStub });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.EnqueueUploadAsync(r => r.AddMaterial(3, badScene)));
+        Assert.Equal(createdAfterMat1, device.CreatedTextures.Count);
+
+        // Disposing the worker clears resident stubs immediately.
+        worker.Dispose();
+        Assert.Null(worker.TryGetUploadedTextureStub(assetCacheKey, srgb: true, ShaderPreviewTextureDimension.Texture2D));
+    }
+
+    [Fact]
     public void ShaderPreviewSceneCache_DeduplicatesReaderAndTextureReadsAndEvictsLru()
     {
         var cache = new ShaderPreviewSceneCache(maxReaderEntries: 2, maxTextureEntries: 2, maxTextureBytes: 16);
@@ -412,22 +493,40 @@ public sealed class Scene3DShaderViewTests
         var tk1 = new ShaderPreviewSceneCache.TextureCacheKey("bundleA", 10, false);
         var tk2 = new ShaderPreviewSceneCache.TextureCacheKey("bundleA", 11, false);
         var tk3 = new ShaderPreviewSceneCache.TextureCacheKey("bundleA", 12, false);
-        var t1 = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[8], 1, 0, 1, 0f);
         var t2 = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[8], 1, 0, 1, 0f);
         var t3 = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[8], 1, 0, 1, 0f);
 
-        Assert.Same(t1, cache.GetOrAddTexture(tk1, () => { textureFactoryCalls++; return t1; }));
-        Assert.Same(t1, cache.GetOrAddTexture(tk1, () => { textureFactoryCalls++; return t2; }));
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<ShaderPreviewTexture> InsertFirstTexture(
+            ShaderPreviewSceneCache targetCache,
+            ShaderPreviewSceneCache.TextureCacheKey key,
+            ShaderPreviewTexture fallback,
+            ref int calls)
+        {
+            int localCalls = calls;
+            var t1 = new ShaderPreviewTexture(2, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, new byte[8], 1, 0, 1, 0f);
+            Assert.Same(t1, targetCache.GetOrAddTexture(key, () => { localCalls++; return t1; }));
+            Assert.Same(t1, targetCache.GetOrAddTexture(key, () => { localCalls++; return fallback; }));
+            calls = localCalls;
+            return new WeakReference<ShaderPreviewTexture>(t1);
+        }
+
+        var weakT1 = InsertFirstTexture(cache, tk1, t2, ref textureFactoryCalls);
         Assert.Equal(1, textureFactoryCalls);
 
         cache.GetOrAddTexture(tk2, () => { textureFactoryCalls++; return t2; });
         Assert.Equal(2, cache.TextureCount);
         Assert.Equal(16, cache.TextureBytes);
 
-        // Adding tk3 (8 bytes) exceeds 16-byte cap and evicts tk1.
+        // Adding tk3 (8 bytes) exceeds 16-byte cap and evicts tk1 from the strong LRU.
         cache.GetOrAddTexture(tk3, () => { textureFactoryCalls++; return t3; });
         Assert.Equal(2, cache.TextureCount);
         Assert.Equal(16, cache.TextureBytes);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(weakT1.TryGetTarget(out _));
         Assert.False(cache.TryGetTexture(tk1, out _));
         Assert.True(cache.TryGetTexture(tk2, out _));
         Assert.True(cache.TryGetTexture(tk3, out _));

@@ -1837,15 +1837,16 @@ public partial class MainWindow
 
             string? defaultSourceLabel = BuildSourceLabel(resolvedDiskPath, primarySfName);
 
-            if (file?.Objects != null)
+            var fileObjects = file?.SnapshotObjects();
+            if (fileObjects is { Length: > 0 })
             {
-                for (int i = 0; i < file.Objects.Count; i++)
+                for (int i = 0; i < fileObjects.Length; i++)
                 {
                     if (cancellationToken.IsCancellationRequested || choices.Count >= maxChoices)
                     {
                         return;
                     }
-                    if (file.Objects[i] is Texture2D tex)
+                    if (fileObjects[i] is Texture2D tex)
                     {
                         string? dims = tex.m_Width > 0 && tex.m_Height > 0
                             ? string.Create(CultureInfo.InvariantCulture, $"{tex.m_Width}×{tex.m_Height}")
