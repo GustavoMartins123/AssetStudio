@@ -551,6 +551,8 @@ namespace AssetStudio.Indexing
                     EntrySourceFileId INTEGER NOT NULL DEFAULT 0,
                     ContainerKey TEXT NOT NULL DEFAULT '',
                     SourceKind TEXT NOT NULL DEFAULT '',
+                    GameObjectCount INTEGER NOT NULL DEFAULT -1,
+                    RendererCount INTEGER NOT NULL DEFAULT -1,
                     PRIMARY KEY (ProjectId, SceneId),
                     FOREIGN KEY (ProjectId) REFERENCES Projects(Id) ON DELETE CASCADE
                 ) WITHOUT ROWID;
@@ -587,6 +589,27 @@ namespace AssetStudio.Indexing
                 CREATE INDEX IF NOT EXISTS idx_source_externals_lookup ON SourceFileExternals(ProjectId, SourceFileId);
                 CREATE INDEX IF NOT EXISTS idx_scenes_project_build ON Scenes(ProjectId, BuildIndex, Name);";
             cmd.ExecuteNonQuery();
+
+            // Idempotent migration for existing databases created before scene stats columns existed.
+            var sceneCols = GetTableColumnNames(conn, "Scenes", transaction);
+            if (sceneCols.Count > 0)
+            {
+                if (!sceneCols.Contains("GameObjectCount"))
+                {
+                    using var alterCmd = conn.CreateCommand();
+                    alterCmd.Transaction = transaction;
+                    alterCmd.CommandText = "ALTER TABLE Scenes ADD COLUMN GameObjectCount INTEGER NOT NULL DEFAULT -1;";
+                    alterCmd.ExecuteNonQuery();
+                }
+
+                if (!sceneCols.Contains("RendererCount"))
+                {
+                    using var alterCmd = conn.CreateCommand();
+                    alterCmd.Transaction = transaction;
+                    alterCmd.CommandText = "ALTER TABLE Scenes ADD COLUMN RendererCount INTEGER NOT NULL DEFAULT -1;";
+                    alterCmd.ExecuteNonQuery();
+                }
+            }
         }
 
         private static void EnsureMaterialTexturesV15Columns(SqliteConnection conn, SqliteTransaction? transaction)

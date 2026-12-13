@@ -419,8 +419,8 @@ namespace AssetStudio.Avalonia.Services
                     }
                 }
 
-                var goCount = -1;
-                var rendererCount = -1;
+                var goCount = rec.GameObjectCount;
+                var rendererCount = rec.RendererCount;
                 if (ProjectLoadingService.TryGetSceneFileStats(sceneFileStats, sfName, origPath, out var stats))
                 {
                     goCount = stats.GameObjectCount;

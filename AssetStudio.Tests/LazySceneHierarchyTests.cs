@@ -322,6 +322,122 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void ContainersVisibleFlatList_ExpandsDeepFoldersInPlaceAndFiresScrollPreservationHooks()
+        {
+            var handles = new List<AssetHandle>();
+            for (int f = 0; f < 40; f++)
+            {
+                string folder = $"folder_{f:D2}";
+                for (int i = 0; i < 3; i++)
+                {
+                    handles.Add(new AssetHandle
+                    {
+                        UniqueID = $"CAB-test|{f * 100 + i + 1}",
+                        Name = $"Asset_{f:D2}_{i}",
+                        Type = ClassIDType.Texture2D,
+                        Container = $"assets/{folder}/sub/asset_{i}.png",
+                        SerializedFileName = "CAB-test",
+                        OriginalPath = @"C:\Synthetic\test.bundle",
+                        PathID = f * 100 + i + 1
+                    });
+                }
+            }
+
+            var index = VirtualContainerTreeIndex.BuildFromHandles(handles);
+            var vm = new SceneHierarchyViewModel(dispatchToUi: action => action());
+
+            int rebuildingCount = 0;
+            int rebuiltCount = 0;
+            vm.VisibleContainerNodesRebuilding += () => rebuildingCount++;
+            vm.VisibleContainerNodesRebuilt += () => rebuiltCount++;
+
+            vm.SetContainerIndex(index);
+
+            Assert.Single(vm.VisibleContainerNodes);
+            var rootAssets = vm.VisibleContainerNodes[0];
+            Assert.Equal(0, rootAssets.Depth);
+            Assert.Equal(0.0, rootAssets.IndentWidth);
+            Assert.True(rootAssets.HasExpandableChildren);
+
+            // Expand root -> reveals 40 subfolders at depth 1
+            rootAssets.IsExpanded = true;
+            Assert.Equal(41, vm.VisibleContainerNodes.Count);
+            Assert.Equal(1, vm.VisibleContainerNodes[1].Depth);
+            Assert.Equal(14.0, vm.VisibleContainerNodes[1].IndentWidth);
+
+            // Expand a deep folder (#35) in-place without reordering preceding items
+            var deepFolder = vm.VisibleContainerNodes.Single(n => n.Name == "folder_35");
+            int deepIdx = vm.VisibleContainerNodes.IndexOf(deepFolder);
+            int beforeRebuilds = rebuildingCount;
+
+            deepFolder.IsExpanded = true;
+
+            Assert.True(rebuildingCount > beforeRebuilds);
+            Assert.Equal(rebuildingCount, rebuiltCount);
+            Assert.Same(deepFolder, vm.VisibleContainerNodes[deepIdx]);
+            Assert.Equal("sub", vm.VisibleContainerNodes[deepIdx + 1].Name);
+            Assert.Equal(2, vm.VisibleContainerNodes[deepIdx + 1].Depth);
+            Assert.Equal(28.0, vm.VisibleContainerNodes[deepIdx + 1].IndentWidth);
+
+            // Collapse restores original visible count cleanly
+            deepFolder.IsExpanded = false;
+            Assert.Equal(41, vm.VisibleContainerNodes.Count);
+        }
+
+        [Fact]
+        public void BuildLazySceneDescriptors_ReusesPersistedSqliteCountsWithoutStatsScan()
+        {
+            var records = new List<IndexedSceneRecord>
+            {
+                new()
+                {
+                    Name = "BossArena_Main",
+                    ScenePath = "Assets/Scenes/BossArena_Main.unity",
+                    BuildIndex = 0,
+                    EntrySerializedFileName = "CAB-arena",
+                    EntryOriginalPath = @"C:\Synthetic\arena.bundle",
+                    SourceKind = "Addressables",
+                    GameObjectCount = 18303,
+                    RendererCount = 9904
+                },
+                new()
+                {
+                    Name = "EmptyShell",
+                    ScenePath = "Assets/Scenes/EmptyShell.unity",
+                    BuildIndex = 1,
+                    EntrySerializedFileName = "CAB-empty",
+                    EntryOriginalPath = @"C:\Synthetic\empty.bundle",
+                    SourceKind = "BuildSettings",
+                    GameObjectCount = 0,
+                    RendererCount = 0
+                }
+            };
+
+            // Pass null sceneFileStats to prove persisted SQLite counts are honored with zero handle rescan.
+            var descriptors = SceneHierarchyBuilderService.BuildLazySceneDescriptors(
+                discoveredScenes: null,
+                sqliteIndexedScenes: records,
+                sceneFileStats: null);
+            Assert.Equal(2, descriptors.Count);
+
+            var arena = descriptors[0];
+            Assert.Equal("BossArena_Main", arena.Name);
+            Assert.Equal(18303, arena.GameObjectCount);
+            Assert.Equal(9904, arena.RendererCount);
+
+            var empty = descriptors[1];
+            Assert.Equal("EmptyShell", empty.Name);
+            Assert.Equal(0, empty.GameObjectCount);
+            Assert.Equal(0, empty.RendererCount);
+
+            var roots = SceneHierarchyBuilderService.BuildLazySceneRootNodes(descriptors);
+            Assert.Equal(2, roots.Count);
+            Assert.Contains("18,303 objects", roots[0].Subtitle);
+            Assert.Contains("9,904 renderers", roots[0].Subtitle);
+            Assert.Contains("shell", roots[1].Subtitle);
+        }
+
+        [Fact]
         public void LazyScenes_OnDemandExpansion_HandlesMissingCorruptEmptyAndCyclicFilesGracefully()
         {
             var tempDir = Path.Combine(Path.GetTempPath(), "AssetStudio_LazySceneTests_" + Guid.NewGuid().ToString("N"));

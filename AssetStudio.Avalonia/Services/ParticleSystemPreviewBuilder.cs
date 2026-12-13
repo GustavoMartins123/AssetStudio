@@ -36,24 +36,66 @@ public static class ParticleSystemPreviewBuilder
         "_BaseMap",
         "_BaseColorMap",
         "_MainTex",
+        "_UnlitColorMap",
+        "_Main",
+        "_Main_Tex",
+        "_MainTexture",
         "_ParticleTex",
+        "_Flipbook",
+        "_FlipbookTex",
         "_Diffuse",
         "_Albedo",
         "_EmissiveColorMap",
-        "_NoiseTex",
+        "_FireTex",
+        "_FlameTex",
+        "_SmokeTex",
         "_Tex",
         "_Texture"
+    };
+
+    private static readonly string[] AlphaMaskTexturePropertyNames =
+    {
+        "_Alpha",
+        "_AlphaTex",
+        "_AlphaMap",
+        "_AlphaMask",
+        "_MaskTex",
+        "_Mask",
+        "_OpacityMap",
+        "_OpacityTex",
+        "_ShapeTex",
+        "_ShapeMask"
+    };
+
+    private static readonly string[] ExcludedFallbackTextureTokens =
+    {
+        "Distortion",
+        "Dissolve",
+        "Bump",
+        "Normal",
+        "Vertex_Offset",
+        "VertexOffset",
+        "FlowMap",
+        "Lightmap",
+        "ShadowMask",
+        "Metallic",
+        "Roughness",
+        "MaskMap",
+        "Detail",
+        "MipInfo"
     };
 
     private static readonly string[] PriorityTintPropertyNames =
     {
         "_TintColor",
         "_BaseColor",
+        "_Main_Color",
+        "_MainColor",
+        "_MainTexColor",
         "_Color",
         "_EmissiveColor",
         "_ColorTint",
-        "_HDRColor",
-        "_MainColor"
+        "_HDRColor"
     };
 
     private sealed class BinaryParticleSystemRendererReader : AsRenderer
@@ -503,6 +545,8 @@ public static class ParticleSystemPreviewBuilder
             }
         }
 
+        int scalingMode = Math.Clamp(ReadInt(psFields, "scalingMode", 0), 0, 2);
+
         ParticleMinMaxCurve startDelay = TryGetValue(psFields, "startDelay", out var sdObj) && sdObj != null
             ? ParseMinMaxCurveOrFloat(sdObj, 0f)
             : ParticleMinMaxCurve.FromConstant(0f);
@@ -720,6 +764,7 @@ public static class ParticleSystemPreviewBuilder
             StartColor = startColor,
             GravityModifier = gravityModifier,
             WorldSimulationSpace = worldSimSpace,
+            ScalingMode = scalingMode,
             MaxParticles = maxParticles,
             RandomSeed = randomSeed,
             AutoRandomSeed = autoRandomSeed,
@@ -1037,13 +1082,18 @@ public static class ParticleSystemPreviewBuilder
             return;
         }
 
-        // Extract main texture & UV scale/offset
-        UnityTexEnv? chosenTexEnv = null;
-        Texture2D? chosenTex2D = null;
+        // Extract main texture & optional silhouette alpha-mask texture
+        string? mainSlotName = null;
+        UnityTexEnv? mainTexEnv = null;
+        Texture2D? mainTex2D = null;
+
+        string? alphaSlotName = null;
+        UnityTexEnv? alphaTexEnv = null;
+        Texture2D? alphaTex2D = null;
 
         if (props.m_TexEnvs is { Length: > 0 } texEnvs)
         {
-            for (int p = 0; p < PriorityTexturePropertyNames.Length && chosenTex2D == null; p++)
+            for (int p = 0; p < PriorityTexturePropertyNames.Length && mainTex2D == null; p++)
             {
                 string key = PriorityTexturePropertyNames[p];
                 for (int i = 0; i < texEnvs.Length; i++)
@@ -1054,26 +1104,53 @@ public static class ParticleSystemPreviewBuilder
                         var resolved = ResolvePPtr(material.assetsFile, texPtr.m_FileID, texPtr.m_PathID, resolver);
                         if (resolved is Texture2D t2d)
                         {
-                            chosenTexEnv = texEnvs[i].Value;
-                            chosenTex2D = t2d;
+                            mainSlotName = texEnvs[i].Key;
+                            mainTexEnv = texEnvs[i].Value;
+                            mainTex2D = t2d;
                             break;
                         }
                     }
                 }
             }
 
-            if (chosenTex2D == null)
+            for (int p = 0; p < AlphaMaskTexturePropertyNames.Length && alphaTex2D == null; p++)
+            {
+                string key = AlphaMaskTexturePropertyNames[p];
+                for (int i = 0; i < texEnvs.Length; i++)
+                {
+                    if (string.Equals(texEnvs[i].Key, key, StringComparison.OrdinalIgnoreCase)
+                        && texEnvs[i].Value?.m_Texture is { IsNull: false } texPtr)
+                    {
+                        var resolved = ResolvePPtr(material.assetsFile, texPtr.m_FileID, texPtr.m_PathID, resolver);
+                        if (resolved is Texture2D t2d)
+                        {
+                            alphaSlotName = texEnvs[i].Key;
+                            alphaTexEnv = texEnvs[i].Value;
+                            alphaTex2D = t2d;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Fallback: pick first non-auxiliary Texture2D if neither main nor alpha mask matched
+            if (mainTex2D == null && alphaTex2D == null)
             {
                 for (int i = 0; i < texEnvs.Length; i++)
                 {
+                    if (IsExcludedFallbackTextureSlot(texEnvs[i].Key))
+                    {
+                        continue;
+                    }
                     var env = texEnvs[i].Value;
                     if (env?.m_Texture is { IsNull: false } texPtr)
                     {
                         var resolved = ResolvePPtr(material.assetsFile, texPtr.m_FileID, texPtr.m_PathID, resolver);
                         if (resolved is Texture2D t2d)
                         {
-                            chosenTexEnv = env;
-                            chosenTex2D = t2d;
+                            mainSlotName = texEnvs[i].Key;
+                            mainTexEnv = env;
+                            mainTex2D = t2d;
                             break;
                         }
                     }
@@ -1081,27 +1158,58 @@ public static class ParticleSystemPreviewBuilder
             }
         }
 
-        if (chosenTexEnv != null)
-        {
-            float sx = float.IsFinite(chosenTexEnv.m_Scale.X) && MathF.Abs(chosenTexEnv.m_Scale.X) > 1e-5f ? chosenTexEnv.m_Scale.X : 1f;
-            float sy = float.IsFinite(chosenTexEnv.m_Scale.Y) && MathF.Abs(chosenTexEnv.m_Scale.Y) > 1e-5f ? chosenTexEnv.m_Scale.Y : 1f;
-            float ox = float.IsFinite(chosenTexEnv.m_Offset.X) ? chosenTexEnv.m_Offset.X : 0f;
-            float oy = float.IsFinite(chosenTexEnv.m_Offset.Y) ? chosenTexEnv.m_Offset.Y : 0f;
-            info.TextureScale = new NumVec2(sx, sy);
-            info.TextureOffset = new NumVec2(ox, oy);
-        }
+        bool forceGrayToAlpha = TryGetMaterialScalar(material, "_GrayToAlpha", out float grayToAlphaVal)
+            && grayToAlphaVal > 0.5f;
 
-        if (chosenTex2D != null)
+        ExtractSlotTilingOffset(material, mainSlotName, mainTexEnv, out var mainScale, out var mainOffset);
+        ExtractSlotTilingOffset(material, alphaSlotName, alphaTexEnv, out var alphaScale, out var alphaOffset);
+
+        bool hasDistinctAlphaMask = mainTex2D != null
+            && alphaTex2D != null
+            && (mainTex2D.m_PathID != alphaTex2D.m_PathID || !ReferenceEquals(mainTex2D.assetsFile, alphaTex2D.assetsFile));
+
+        if (hasDistinctAlphaMask && mainTex2D != null && alphaTex2D != null)
         {
-            string texKey = $"{chosenTex2D.assetsFile?.fileName ?? string.Empty}:{chosenTex2D.m_PathID}";
-            if (!textures.ContainsKey(texKey))
+            string mainId = $"{mainTex2D.assetsFile?.fileName ?? string.Empty}:{mainTex2D.m_PathID}";
+            string alphaId = $"{alphaTex2D.assetsFile?.fileName ?? string.Empty}:{alphaTex2D.m_PathID}";
+            string composedKey = $"comp:{mainId}|{alphaId}|{mainScale.X:0.##}x{mainScale.Y:0.##}|{alphaScale.X:0.##}x{alphaScale.Y:0.##}";
+
+            bool useAlphaTiling = false;
+            if (!textures.ContainsKey(composedKey))
             {
                 try
                 {
-                    var bmp = chosenTex2D.ConvertToImage(flip: true);
-                    if (bmp != null)
+                    using var rawMain = mainTex2D.ConvertToImage(flip: true);
+                    using var rawAlpha = alphaTex2D.ConvertToImage(flip: true);
+                    if (rawMain != null && rawAlpha != null)
                     {
-                        textures[texKey] = bmp;
+                        var mainStats = AnalyzeParticleBitmap(rawMain);
+                        var alphaStats = AnalyzeParticleBitmap(rawAlpha);
+
+                        if (mainStats.MinAlpha < 220 && mainStats.EdgeOpaqueRatio < 0.55f)
+                        {
+                            // Main texture already carries an artist-authored transparent silhouette
+                            textures[composedKey] = NormalizeParticleTexture(rawMain, forceGrayToAlpha: false);
+                        }
+                        else if (alphaStats.MinAlpha < 220 || alphaStats.EdgeAvgLuma < 0.35f)
+                        {
+                            // Compose tiling main detail inside silhouette alpha mask (common in Shader Graph VFX)
+                            textures[composedKey] = ComposeParticleTextureWithAlphaMask(rawMain, rawAlpha, mainScale, alphaScale);
+                            useAlphaTiling = true;
+                        }
+                        else
+                        {
+                            textures[composedKey] = NormalizeParticleTexture(rawMain, forceGrayToAlpha);
+                        }
+                    }
+                    else if (rawAlpha != null)
+                    {
+                        textures[composedKey] = NormalizeParticleTexture(rawAlpha, forceGrayToAlpha: true);
+                        useAlphaTiling = true;
+                    }
+                    else if (rawMain != null)
+                    {
+                        textures[composedKey] = NormalizeParticleTexture(rawMain, forceGrayToAlpha);
                     }
                 }
                 catch
@@ -1109,50 +1217,579 @@ public static class ParticleSystemPreviewBuilder
                     // Skip unreadable texture and allow renderer soft-glow fallback
                 }
             }
-            if (textures.ContainsKey(texKey))
+            else
             {
-                info.TextureKey = texKey;
+                // Cached composed sprite uses alpha tiling when main texture was opaque noise
+                useAlphaTiling = alphaScale.X > 1.01f || alphaScale.Y > 1.01f || mainScale.X > 1.01f || mainScale.Y > 1.01f;
+            }
+
+            if (textures.ContainsKey(composedKey))
+            {
+                info.TextureKey = composedKey;
+                info.TextureScale = useAlphaTiling ? alphaScale : mainScale;
+                info.TextureOffset = useAlphaTiling ? alphaOffset : mainOffset;
+            }
+        }
+        else
+        {
+            Texture2D? chosenTex2D = mainTex2D ?? alphaTex2D;
+            bool isFromAlphaSlot = mainTex2D == null && alphaTex2D != null;
+            info.TextureScale = isFromAlphaSlot ? alphaScale : mainScale;
+            info.TextureOffset = isFromAlphaSlot ? alphaOffset : mainOffset;
+
+            if (chosenTex2D != null)
+            {
+                bool treatAsGrayMask = forceGrayToAlpha || isFromAlphaSlot;
+                string texKey = $"{chosenTex2D.assetsFile?.fileName ?? string.Empty}:{chosenTex2D.m_PathID}:{(treatAsGrayMask ? "g2a" : "std")}";
+                if (!textures.ContainsKey(texKey))
+                {
+                    try
+                    {
+                        using var rawBmp = chosenTex2D.ConvertToImage(flip: true);
+                        if (rawBmp != null)
+                        {
+                            textures[texKey] = NormalizeParticleTexture(rawBmp, treatAsGrayMask);
+                        }
+                    }
+                    catch
+                    {
+                        // Skip unreadable texture and allow renderer soft-glow fallback
+                    }
+                }
+                if (textures.ContainsKey(texKey))
+                {
+                    info.TextureKey = texKey;
+                }
             }
         }
 
-        // Extract tint color
+        // Extract tint color (respecting HDR emissive intensity without letting default white or zeroed slots hide it)
         if (props.m_Colors is { Length: > 0 } colors)
         {
+            NumVec4? chosenTint = null;
+            bool chosenIsDefaultWhite = false;
+
             for (int p = 0; p < PriorityTintPropertyNames.Length; p++)
             {
                 string key = PriorityTintPropertyNames[p];
-                bool matched = false;
                 for (int i = 0; i < colors.Length; i++)
                 {
-                    if (string.Equals(colors[i].Key, key, StringComparison.OrdinalIgnoreCase))
+                    if (!string.Equals(colors[i].Key, key, StringComparison.OrdinalIgnoreCase))
                     {
-                        var c = colors[i].Value;
-                        // Unity legacy particle shaders multiply _TintColor by 2.0
-                        float boost = string.Equals(key, "_TintColor", StringComparison.OrdinalIgnoreCase) ? 2f : 1f;
-                        float r = ClampFinite(c.R * boost, 0f, 4f, 1f);
-                        float g = ClampFinite(c.G * boost, 0f, 4f, 1f);
-                        float b = ClampFinite(c.B * boost, 0f, 4f, 1f);
-                        float a = ClampFinite(c.A * boost, 0f, 1f, 1f);
-                        // Avoid completely invisible white/zero alpha fallback tints on emissive-only colors
-                        if (string.Equals(key, "_EmissiveColor", StringComparison.OrdinalIgnoreCase) && a <= 0.001f)
+                        continue;
+                    }
+
+                    var c = colors[i].Value;
+                    // Skip unused all-zero slots (common on Shader Graph materials with inactive sub-layers)
+                    if (c.R <= 1e-4f && c.G <= 1e-4f && c.B <= 1e-4f && c.A <= 1e-4f)
+                    {
+                        continue;
+                    }
+
+                    // Unity legacy particle shaders multiply _TintColor by 2.0
+                    float boost = string.Equals(key, "_TintColor", StringComparison.OrdinalIgnoreCase) ? 2f : 1f;
+                    float r = ClampFinite(c.R * boost, 0f, 4096f, 1f);
+                    float g = ClampFinite(c.G * boost, 0f, 4096f, 1f);
+                    float b = ClampFinite(c.B * boost, 0f, 4096f, 1f);
+                    float a = ClampFinite(c.A * boost, 0f, 1f, 1f);
+
+                    if (string.Equals(key, "_EmissiveColor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (r <= 1e-4f && g <= 1e-4f && b <= 1e-4f)
+                        {
+                            continue;
+                        }
+                        if (a <= 0.001f)
                         {
                             a = 1f;
                         }
-                        info.MaterialTint = new NumVec4(r, g, b, a);
-                        matched = true;
+                    }
+
+                    var mapped = MapHdrMaterialTint(new NumVec4(r, g, b, a), info.DetectedBlendMode);
+                    bool isPlainWhite = MathF.Abs(r - 1f) < 0.01f
+                        && MathF.Abs(g - 1f) < 0.01f
+                        && MathF.Abs(b - 1f) < 0.01f
+                        && MathF.Abs(a - 1f) < 0.01f;
+
+                    if (chosenTint == null)
+                    {
+                        chosenTint = mapped;
+                        chosenIsDefaultWhite = isPlainWhite;
+                        if (!isPlainWhite)
+                        {
+                            break;
+                        }
+                    }
+                    else if (chosenIsDefaultWhite && !isPlainWhite)
+                    {
+                        chosenTint = mapped;
+                        chosenIsDefaultWhite = false;
                         break;
                     }
                 }
-                if (matched)
+
+                if (chosenTint != null && !chosenIsDefaultWhite)
                 {
+                    break;
+                }
+            }
+
+            if (chosenTint.HasValue)
+            {
+                info.MaterialTint = chosenTint.Value;
+            }
+        }
+    }
+
+    private readonly record struct ParticleBitmapStats(
+        byte MinAlpha,
+        byte MaxAlpha,
+        float EdgeAvgLuma,
+        float EdgeOpaqueRatio);
+
+    private static bool IsExcludedFallbackTextureSlot(string? slotName)
+    {
+        if (string.IsNullOrWhiteSpace(slotName))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < ExcludedFallbackTextureTokens.Length; i++)
+        {
+            if (slotName.Contains(ExcludedFallbackTextureTokens[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void ExtractSlotTilingOffset(
+        Material material,
+        string? slotName,
+        UnityTexEnv? texEnv,
+        out NumVec2 scale,
+        out NumVec2 offset)
+    {
+        scale = NumVec2.One;
+        offset = NumVec2.Zero;
+
+        if (texEnv != null)
+        {
+            float sx = float.IsFinite(texEnv.m_Scale.X) && MathF.Abs(texEnv.m_Scale.X) > 1e-5f ? texEnv.m_Scale.X : 1f;
+            float sy = float.IsFinite(texEnv.m_Scale.Y) && MathF.Abs(texEnv.m_Scale.Y) > 1e-5f ? texEnv.m_Scale.Y : 1f;
+            float ox = float.IsFinite(texEnv.m_Offset.X) ? texEnv.m_Offset.X : 0f;
+            float oy = float.IsFinite(texEnv.m_Offset.Y) ? texEnv.m_Offset.Y : 0f;
+            scale = new NumVec2(sx, sy);
+            offset = new NumVec2(ox, oy);
+        }
+
+        // Shader Graph / Amplify VFX materials often store per-slot tiling & offset as Vector4 in m_Colors
+        if (!string.IsNullOrWhiteSpace(slotName)
+            && MathF.Abs(scale.X - 1f) < 1e-3f
+            && MathF.Abs(scale.Y - 1f) < 1e-3f
+            && material.m_SavedProperties?.m_Colors is { Length: > 0 } colors)
+        {
+            string c1 = slotName + "_Tiling_Offset";
+            string c2 = slotName + "_TilingOffset";
+            string c3 = slotName + "_ST";
+            string c4 = slotName + "TilingOffset";
+            for (int i = 0; i < colors.Length; i++)
+            {
+                string k = colors[i].Key;
+                if (string.Equals(k, c1, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, c2, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, c3, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, c4, StringComparison.OrdinalIgnoreCase))
+                {
+                    var v = colors[i].Value;
+                    if (float.IsFinite(v.R) && float.IsFinite(v.G) && MathF.Abs(v.R) > 1e-4f && MathF.Abs(v.G) > 1e-4f)
+                    {
+                        scale = new NumVec2(v.R, v.G);
+                        offset = new NumVec2(
+                            float.IsFinite(v.B) ? v.B : 0f,
+                            float.IsFinite(v.A) ? v.A : 0f);
+                    }
                     break;
                 }
             }
         }
     }
 
+    private static NumVec4 MapHdrMaterialTint(NumVec4 raw, ParticleBlendMode blendMode)
+    {
+        float maxRgb = MathF.Max(raw.X, MathF.Max(raw.Y, raw.Z));
+        if (maxRgb <= 1.001f)
+        {
+            return new NumVec4(
+                Math.Clamp(raw.X, 0f, 1f),
+                Math.Clamp(raw.Y, 0f, 1f),
+                Math.Clamp(raw.Z, 0f, 1f),
+                Math.Clamp(raw.W, 0f, 1f));
+        }
+
+        // Non-additive alpha/smoke particles should not be blown out by huge HDRP luminance scalars
+        if (blendMode == ParticleBlendMode.AlphaBlend || blendMode == ParticleBlendMode.Multiply)
+        {
+            float inv = 1f / maxRgb;
+            return new NumVec4(
+                Math.Clamp(raw.X * inv, 0f, 1f),
+                Math.Clamp(raw.Y * inv, 0f, 1f),
+                Math.Clamp(raw.Z * inv, 0f, 1f),
+                Math.Clamp(raw.W, 0f, 1f));
+        }
+
+        // Perceptually compress huge HDR linear multipliers (e.g. 12..1024) into a nuanced 1.0..1.85 glow boost
+        // so overlapping additive fire/spark sprites retain internal noise detail instead of flat-clipping.
+        float mappedPeak = 1f + MathF.Min(0.85f, MathF.Log2(1f + (maxRgb - 1f)) * 0.10f);
+        float scale = mappedPeak / maxRgb;
+        return new NumVec4(
+            raw.X * scale,
+            raw.Y * scale,
+            raw.Z * scale,
+            Math.Clamp(raw.W, 0f, 1f));
+    }
+
+    private static ParticleBitmapStats AnalyzeParticleBitmap(SKBitmap bmp)
+    {
+        int w = bmp.Width;
+        int h = bmp.Height;
+        if (w <= 0 || h <= 0)
+        {
+            return new ParticleBitmapStats(255, 255, 0f, 1f);
+        }
+
+        byte minA = 255;
+        byte maxA = 0;
+        int stepX = Math.Max(1, w / 48);
+        int stepY = Math.Max(1, h / 48);
+
+        for (int y = 0; y < h; y += stepY)
+        {
+            for (int x = 0; x < w; x += stepX)
+            {
+                byte a = bmp.GetPixel(x, y).Alpha;
+                if (a < minA) minA = a;
+                if (a > maxA) maxA = a;
+            }
+        }
+
+        double edgeLumaSum = 0;
+        int edgeOpaque = 0;
+        int edgeCount = 0;
+        int exStep = Math.Max(1, w / 32);
+        int eyStep = Math.Max(1, h / 32);
+
+        void SampleEdge(int x, int y)
+        {
+            var px = bmp.GetPixel(x, y);
+            edgeLumaSum += Math.Max(px.Red, Math.Max(px.Green, px.Blue)) / 255.0;
+            if (px.Alpha > 24) edgeOpaque++;
+            edgeCount++;
+        }
+
+        for (int x = 0; x < w; x += exStep)
+        {
+            SampleEdge(x, 0);
+            SampleEdge(x, h - 1);
+        }
+        for (int y = 0; y < h; y += eyStep)
+        {
+            SampleEdge(0, y);
+            SampleEdge(w - 1, y);
+        }
+
+        float avgLuma = edgeCount > 0 ? (float)(edgeLumaSum / edgeCount) : 0f;
+        float opaqueRatio = edgeCount > 0 ? (float)edgeOpaque / edgeCount : 1f;
+        return new ParticleBitmapStats(minA, maxA, avgLuma, opaqueRatio);
+    }
+
+    /// <summary>
+    /// Normalizes a decoded particle texture into <see cref="SKColorType.Bgra8888"/> / <see cref="SKAlphaType.Premul"/>,
+    /// synthesizing smooth luminance alpha for opaque-alpha black-background RGB/DXT1 particle sheets
+    /// and feathering opaque seamless noise textures so particle quads never render as opaque dark boxes.
+    /// </summary>
+    public static SKBitmap NormalizeParticleTexture(SKBitmap source, bool forceGrayToAlpha = false)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+
+        int w = source.Width;
+        int h = source.Height;
+        var outInfo = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
+        var result = new SKBitmap(outInfo);
+        if (w <= 0 || h <= 0)
+        {
+            return result;
+        }
+
+        var stats = AnalyzeParticleBitmap(source);
+
+        // Ensure source is read as unpremultiplied Bgra8888 so channel math is exact
+        using var unpremul = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        if (!source.CopyTo(unpremul, SKColorType.Bgra8888))
+        {
+            using var c = new SKCanvas(unpremul);
+            c.Clear(SKColors.Transparent);
+            c.DrawBitmap(source, 0, 0);
+        }
+
+        var srcSpan = unpremul.GetPixelSpan();
+        var dstSpan = result.GetPixelSpan();
+        int srcRowBytes = unpremul.RowBytes;
+        int dstRowBytes = result.RowBytes;
+
+        bool hasArtistAlpha = stats.MinAlpha < 220 && stats.EdgeOpaqueRatio < 0.60f;
+        bool synthesizeLumaAlpha = !hasArtistAlpha && (forceGrayToAlpha || (stats.MinAlpha >= 240 && stats.EdgeAvgLuma < 0.35f));
+        bool applyRadialFeather = !hasArtistAlpha && !synthesizeLumaAlpha && stats.MinAlpha >= 240 && stats.EdgeAvgLuma >= 0.35f;
+
+        if (synthesizeLumaAlpha)
+        {
+            for (int y = 0; y < h; y++)
+            {
+                int sRow = y * srcRowBytes;
+                int dRow = y * dstRowBytes;
+                for (int x = 0; x < w; x++)
+                {
+                    int si = sRow + x * 4;
+                    int di = dRow + x * 4;
+                    byte b = srcSpan[si];
+                    byte g = srcSpan[si + 1];
+                    byte r = srcSpan[si + 2];
+
+                    int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+
+                    // Clean DXT1 near-black compression artifacts (<= 4) cleanly to transparent
+                    int outA = maxC <= 4 ? 0 : Math.Min(255, ((maxC - 4) * 255 + 125) / 251);
+                    if (outA == 0)
+                    {
+                        dstSpan[di] = 0;
+                        dstSpan[di + 1] = 0;
+                        dstSpan[di + 2] = 0;
+                        dstSpan[di + 3] = 0;
+                    }
+                    else if (maxC - minC <= 14)
+                    {
+                        // Grayscale smoke/flame mask -> premultiplied white so any emitter tint (including black smoke) renders cleanly
+                        byte aByte = (byte)outA;
+                        dstSpan[di] = aByte;
+                        dstSpan[di + 1] = aByte;
+                        dstSpan[di + 2] = aByte;
+                        dstSpan[di + 3] = aByte;
+                    }
+                    else
+                    {
+                        // Colored particle on black -> preserve saturated hue without dark halo
+                        dstSpan[di] = (byte)((b * outA + (maxC >> 1)) / maxC);
+                        dstSpan[di + 1] = (byte)((g * outA + (maxC >> 1)) / maxC);
+                        dstSpan[di + 2] = (byte)((r * outA + (maxC >> 1)) / maxC);
+                        dstSpan[di + 3] = (byte)outA;
+                    }
+                }
+            }
+        }
+        else if (applyRadialFeather)
+        {
+            float invHalfW = 2f / MathF.Max(1f, w);
+            float invHalfH = 2f / MathF.Max(1f, h);
+            for (int y = 0; y < h; y++)
+            {
+                float ny = (y + 0.5f) * invHalfH - 1f;
+                int sRow = y * srcRowBytes;
+                int dRow = y * dstRowBytes;
+                for (int x = 0; x < w; x++)
+                {
+                    float nx = (x + 0.5f) * invHalfW - 1f;
+                    float dist = MathF.Sqrt(nx * nx + ny * ny);
+                    float edge = Math.Clamp((0.98f - dist) / 0.50f, 0f, 1f);
+                    float mask = edge * edge * (3f - 2f * edge);
+
+                    int si = sRow + x * 4;
+                    int di = dRow + x * 4;
+                    int outA = (int)MathF.Round(mask * 255f);
+                    dstSpan[di] = (byte)((srcSpan[si] * outA + 127) / 255);
+                    dstSpan[di + 1] = (byte)((srcSpan[si + 1] * outA + 127) / 255);
+                    dstSpan[di + 2] = (byte)((srcSpan[si + 2] * outA + 127) / 255);
+                    dstSpan[di + 3] = (byte)outA;
+                }
+            }
+        }
+        else
+        {
+            // Preserve existing artist-authored alpha channel in Premul Bgra8888
+            for (int y = 0; y < h; y++)
+            {
+                int sRow = y * srcRowBytes;
+                int dRow = y * dstRowBytes;
+                for (int x = 0; x < w; x++)
+                {
+                    int si = sRow + x * 4;
+                    int di = dRow + x * 4;
+                    byte a = srcSpan[si + 3];
+                    if (a == 0)
+                    {
+                        dstSpan[di] = 0;
+                        dstSpan[di + 1] = 0;
+                        dstSpan[di + 2] = 0;
+                        dstSpan[di + 3] = 0;
+                    }
+                    else if (a == 255)
+                    {
+                        dstSpan[di] = srcSpan[si];
+                        dstSpan[di + 1] = srcSpan[si + 1];
+                        dstSpan[di + 2] = srcSpan[si + 2];
+                        dstSpan[di + 3] = 255;
+                    }
+                    else
+                    {
+                        dstSpan[di] = (byte)((srcSpan[si] * a + 127) / 255);
+                        dstSpan[di + 1] = (byte)((srcSpan[si + 1] * a + 127) / 255);
+                        dstSpan[di + 2] = (byte)((srcSpan[si + 2] * a + 127) / 255);
+                        dstSpan[di + 3] = a;
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Composes a tiling RGB detail texture (<c>_Main</c>) with a silhouette alpha mask texture (<c>_Alpha</c> / <c>_Mask</c>)
+    /// at the alpha mask's resolution so flipbook cells remain crisp while retaining internal noise detail.
+    /// </summary>
+    public static SKBitmap ComposeParticleTextureWithAlphaMask(
+        SKBitmap mainBitmap,
+        SKBitmap alphaBitmap,
+        NumVec2 mainTiling,
+        NumVec2 alphaTiling)
+    {
+        ArgumentNullException.ThrowIfNull(mainBitmap);
+        ArgumentNullException.ThrowIfNull(alphaBitmap);
+
+        int w = alphaBitmap.Width;
+        int h = alphaBitmap.Height;
+        var outInfo = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
+        var result = new SKBitmap(outInfo);
+        if (w <= 0 || h <= 0 || mainBitmap.Width <= 0 || mainBitmap.Height <= 0)
+        {
+            return result;
+        }
+
+        var alphaStats = AnalyzeParticleBitmap(alphaBitmap);
+        bool useAlphaChannel = alphaStats.MinAlpha < 220 && alphaStats.EdgeOpaqueRatio < 0.60f;
+
+        using var alphaUnpremul = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        if (!alphaBitmap.CopyTo(alphaUnpremul, SKColorType.Bgra8888))
+        {
+            using var c = new SKCanvas(alphaUnpremul);
+            c.Clear(SKColors.Transparent);
+            c.DrawBitmap(alphaBitmap, 0, 0);
+        }
+
+        int mw = mainBitmap.Width;
+        int mh = mainBitmap.Height;
+        using var mainUnpremul = new SKBitmap(new SKImageInfo(mw, mh, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        if (!mainBitmap.CopyTo(mainUnpremul, SKColorType.Bgra8888))
+        {
+            using var c = new SKCanvas(mainUnpremul);
+            c.Clear(SKColors.Transparent);
+            c.DrawBitmap(mainBitmap, 0, 0);
+        }
+
+        var aSpan = alphaUnpremul.GetPixelSpan();
+        var mSpan = mainUnpremul.GetPixelSpan();
+        var dSpan = result.GetPixelSpan();
+        int aRowBytes = alphaUnpremul.RowBytes;
+        int mRowBytes = mainUnpremul.RowBytes;
+        int dRowBytes = result.RowBytes;
+
+        float relScaleX = Math.Clamp(MathF.Abs(mainTiling.X) / MathF.Max(0.25f, MathF.Abs(alphaTiling.X)), 0.25f, 4f);
+        float relScaleY = Math.Clamp(MathF.Abs(mainTiling.Y) / MathF.Max(0.25f, MathF.Abs(alphaTiling.Y)), 0.25f, 4f);
+
+        for (int y = 0; y < h; y++)
+        {
+            int aRow = y * aRowBytes;
+            int dRow = y * dRowBytes;
+            float vf = ((y + 0.5f) / h) * relScaleY;
+            int my = (int)((vf - MathF.Floor(vf)) * mh);
+            if ((uint)my >= (uint)mh) my = mh - 1;
+            int mRow = my * mRowBytes;
+
+            for (int x = 0; x < w; x++)
+            {
+                int ai = aRow + x * 4;
+                int di = dRow + x * 4;
+
+                int outA;
+                if (useAlphaChannel)
+                {
+                    outA = aSpan[ai + 3];
+                }
+                else
+                {
+                    byte ab = aSpan[ai];
+                    byte ag = aSpan[ai + 1];
+                    byte ar = aSpan[ai + 2];
+                    int maxA = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+                    outA = maxA <= 4 ? 0 : Math.Min(255, ((maxA - 4) * 255 + 125) / 251);
+                }
+
+                if (outA == 0)
+                {
+                    dSpan[di] = 0;
+                    dSpan[di + 1] = 0;
+                    dSpan[di + 2] = 0;
+                    dSpan[di + 3] = 0;
+                    continue;
+                }
+
+                float uf = ((x + 0.5f) / w) * relScaleX;
+                int mx = (int)((uf - MathF.Floor(uf)) * mw);
+                if ((uint)mx >= (uint)mw) mx = mw - 1;
+                int mi = mRow + mx * 4;
+
+                byte mb = mSpan[mi];
+                byte mg = mSpan[mi + 1];
+                byte mr = mSpan[mi + 2];
+
+                int mMax = mr > mg ? (mr > mb ? mr : mb) : (mg > mb ? mg : mb);
+                int mMin = mr < mg ? (mr < mb ? mr : mb) : (mg < mb ? mg : mb);
+
+                // Keep bright silhouette core while modulating internal texture contrast from _Main noise
+                int rgbB, rgbG, rgbR;
+                if (mMax - mMin <= 14)
+                {
+                    int detail = 135 + ((mMax * 120 + 127) / 255);
+                    rgbB = rgbG = rgbR = Math.Min(255, detail);
+                }
+                else
+                {
+                    rgbB = Math.Min(255, 64 + ((mb * 191 + 127) / 255));
+                    rgbG = Math.Min(255, 64 + ((mg * 191 + 127) / 255));
+                    rgbR = Math.Min(255, 64 + ((mr * 191 + 127) / 255));
+                }
+
+                // Slightly erode soft outer alpha edges with main noise for organic flame/smoke breakup
+                int modulatedA = (outA * (165 + ((mMax * 90 + 127) / 255)) + 127) / 255;
+                modulatedA = Math.Clamp(modulatedA, 0, 255);
+
+                dSpan[di] = (byte)((rgbB * modulatedA + 127) / 255);
+                dSpan[di + 1] = (byte)((rgbG * modulatedA + 127) / 255);
+                dSpan[di + 2] = (byte)((rgbR * modulatedA + 127) / 255);
+                dSpan[di + 3] = (byte)modulatedA;
+            }
+        }
+
+        return result;
+    }
+
     public static ParticleBlendMode DetectBlendMode(Material? material, string shaderName, Shader? shader = null)
     {
+        string matName = material?.m_Name ?? string.Empty;
+        bool isDarkSmokeMat = IsDarkSmokeMaterialName(matName);
+
         if (material != null)
         {
             // 1. Check explicit GPU blend factor floats / ints (_DstBlend, _SrcBlend, _Blend, _BlendMode)
@@ -1175,7 +1812,21 @@ public static class ParticleSystemPreviewBuilder
                 }
                 if (dst == 10) // BlendMode.OneMinusSrcAlpha
                 {
-                    return src == 1 ? ParticleBlendMode.PremultipliedAlpha : ParticleBlendMode.AlphaBlend;
+                    if (src == 1)
+                    {
+                        // HDRP transparent VFX use Src=One, Dst=OneMinusSrcAlpha for BOTH dark smoke
+                        // and HDR emissive glowing fire/sparks (where huge HDR luminance adds light over dst).
+                        if (isDarkSmokeMat)
+                        {
+                            return ParticleBlendMode.AlphaBlend;
+                        }
+                        if (HasStrongHdrEmissiveGlow(material, matName))
+                        {
+                            return ParticleBlendMode.Additive;
+                        }
+                        return ParticleBlendMode.PremultipliedAlpha;
+                    }
+                    return ParticleBlendMode.AlphaBlend;
                 }
             }
 
@@ -1242,7 +1893,11 @@ public static class ParticleSystemPreviewBuilder
         }
 
         // 4. Heuristic from shader name & material name
-        string combined = $"{shaderName} {material?.m_Name ?? string.Empty}";
+        if (isDarkSmokeMat)
+        {
+            return ParticleBlendMode.AlphaBlend;
+        }
+        string combined = $"{shaderName} {matName}";
         if (ContainsAnyToken(combined, "Additive", "SoftAdditive", "LinearDodge", "Glow", "Beam", "Spark", "Fire", "Flame", "Lightning", "Flare", "Laser", "Energy")
             || ContainsStandaloneWord(combined, "Add"))
         {
@@ -1258,6 +1913,56 @@ public static class ParticleSystemPreviewBuilder
         }
 
         return ParticleBlendMode.AlphaBlend;
+    }
+
+    private static bool IsDarkSmokeMaterialName(string? materialName)
+    {
+        if (string.IsNullOrWhiteSpace(materialName))
+        {
+            return false;
+        }
+
+        return ContainsAnyToken(materialName, "Black", "Smoke", "Dark", "Shadow", "Ink", "Ash", "Dust", "Soot", "Mist", "Fog", "Cloud", "Steam");
+    }
+
+    private static bool HasStrongHdrEmissiveGlow(Material material, string materialName)
+    {
+        if (TryGetMaterialScalar(material, "_Power_Luminance", out float powerLum) && powerLum >= 20f)
+        {
+            return true;
+        }
+        if (TryGetMaterialScalar(material, "_PowerLuminance", out float powerLum2) && powerLum2 >= 20f)
+        {
+            return true;
+        }
+        if (TryGetMaterialScalar(material, "_EmissiveIntensity", out float emissiveInt) && emissiveInt >= 4f)
+        {
+            return true;
+        }
+
+        var colors = material.m_SavedProperties?.m_Colors;
+        if (colors != null)
+        {
+            for (int i = 0; i < colors.Length; i++)
+            {
+                string k = colors[i].Key;
+                if (string.Equals(k, "_Color", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, "_MainColor", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, "_MainTexColor", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, "_EmissiveColor", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(k, "_HDRColor", StringComparison.OrdinalIgnoreCase))
+                {
+                    var c = colors[i].Value;
+                    float peak = MathF.Max(c.R, MathF.Max(c.G, c.B));
+                    if (peak >= 4.0f)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return ContainsAnyToken(materialName, "Fire", "Flame", "Glow", "Spark", "Ember", "Beam", "Laser", "Flare", "Lightning");
     }
 
     private static bool TryGetMaterialScalar(Material material, string propertyName, out float value)
@@ -1384,6 +2089,17 @@ public static class ParticleSystemPreviewBuilder
         NumVec3 minB = new(float.PositiveInfinity);
         NumVec3 maxB = new(float.NegativeInfinity);
 
+        bool anyActiveEmitting = false;
+        for (int i = 0; i < emitters.Count; i++)
+        {
+            var e = emitters[i];
+            if (e.IsActiveInHierarchy && e.IsRendererEnabled && e.EmissionEnabled)
+            {
+                anyActiveEmitting = true;
+                break;
+            }
+        }
+
         for (int i = 0; i < emitters.Count; i++)
         {
             var e = emitters[i];
@@ -1394,6 +2110,11 @@ public static class ParticleSystemPreviewBuilder
             if (e.Duration > maxDuration)
             {
                 maxDuration = e.Duration;
+            }
+
+            if (anyActiveEmitting && (!e.IsActiveInHierarchy || !e.IsRendererEnabled || !e.EmissionEnabled))
+            {
+                continue;
             }
 
             NumVec3 origin = NumVec3.Transform(NumVec3.Zero, e.WorldMatrix);
@@ -1408,12 +2129,20 @@ public static class ParticleSystemPreviewBuilder
         if (emitters.Count > 0 && float.IsFinite(minB.X) && float.IsFinite(maxB.X))
         {
             boundsCenter = (minB + maxB) * 0.5f;
-            boundsRadius = Math.Clamp((maxB - minB).Length() * 0.5f, 1.25f, 40f);
+            boundsRadius = Math.Clamp((maxB - minB).Length() * 0.5f, 1.25f, 5000f);
         }
 
         float suggestedDuration = maxDuration > 0.05f
             ? Math.Clamp(maxDuration, 1f, 30f)
             : 5f;
+
+        // Refine camera framing bounds using a fast deterministic simulation probe so VFX of any
+        // transform scale (0.1x sparks up to 200x boss-arena fire) frame snugly in the viewport.
+        if (emitters.Count > 0 && TryMeasureSimulatedBounds(emitters, suggestedDuration, out var simCenter, out var simRadius))
+        {
+            boundsCenter = simCenter;
+            boundsRadius = simRadius;
+        }
 
         return new ParticleEffectDocument
         {
@@ -1429,15 +2158,130 @@ public static class ParticleSystemPreviewBuilder
         };
     }
 
+    private static bool TryMeasureSimulatedBounds(
+        IReadOnlyList<ParticleEmitterSpec> emitters,
+        float suggestedDuration,
+        out NumVec3 center,
+        out float radius)
+    {
+        center = NumVec3.Zero;
+        radius = 3f;
+
+        var probeDoc = new ParticleEffectDocument
+        {
+            Emitters = emitters,
+            Textures = new Dictionary<string, SKBitmap>(0),
+            SuggestedDuration = suggestedDuration
+        };
+
+        var sim = new ParticleSystemSimulator(probeDoc) { IsLooping = true };
+        var samples = new List<(NumVec3 Pos, float HalfSize)>(256);
+
+        float probeEnd = Math.Clamp(suggestedDuration * 0.45f, 0.5f, 1.8f);
+        const int steps = 24;
+        float dt = probeEnd / steps;
+        for (int s = 0; s < steps; s++)
+        {
+            sim.Step(dt);
+            if (s == 7 || s == 15 || s == 23)
+            {
+                for (int e = 0; e < emitters.Count; e++)
+                {
+                    if (!sim.IsEmitterEnabled(e))
+                    {
+                        continue;
+                    }
+                    var parts = sim.GetEmitterParticles(e);
+                    for (int p = 0; p < parts.Length; p++)
+                    {
+                        ref readonly var part = ref parts[p];
+                        if (!part.Alive)
+                        {
+                            continue;
+                        }
+                        if (!float.IsFinite(part.Position.X) || !float.IsFinite(part.Position.Y) || !float.IsFinite(part.Position.Z))
+                        {
+                            continue;
+                        }
+                        float hs = MathF.Max(MathF.Abs(part.Size.X), MathF.Abs(part.Size.Y)) * 0.55f;
+                        samples.Add((part.Position, float.IsFinite(hs) ? hs : 0.25f));
+                    }
+                }
+            }
+        }
+
+        if (samples.Count == 0)
+        {
+            return false;
+        }
+
+        // Compute weighted centroid (slightly preferring core/larger particles)
+        NumVec3 sumPos = NumVec3.Zero;
+        double sumWeight = 0.0;
+        for (int i = 0; i < samples.Count; i++)
+        {
+            float w = MathF.Max(0.1f, samples[i].HalfSize);
+            sumPos += samples[i].Pos * w;
+            sumWeight += w;
+        }
+        if (sumWeight <= 1e-6)
+        {
+            return false;
+        }
+        center = sumPos / (float)sumWeight;
+
+        // Use 90th-percentile radial extent so occasional far-flung sparks do not zoom the camera out excessively
+        var dists = new float[samples.Count];
+        for (int i = 0; i < samples.Count; i++)
+        {
+            dists[i] = (samples[i].Pos - center).Length() + samples[i].HalfSize;
+        }
+        Array.Sort(dists);
+        int p90Index = Math.Clamp((int)MathF.Floor((dists.Length - 1) * 0.90f), 0, dists.Length - 1);
+        float p90Radius = dists[p90Index];
+
+        if (!float.IsFinite(p90Radius) || p90Radius <= 0.01f)
+        {
+            return false;
+        }
+
+        radius = Math.Clamp(p90Radius * 1.15f, 0.75f, 5000f);
+        return true;
+    }
+
     private static float EstimateEmitterExtent(ParticleEmitterSpec e)
     {
+        float worldScale = 1f;
+        if (NumMat4.Decompose(e.WorldMatrix, out var wScale, out _, out _))
+        {
+            worldScale = MathF.Max(0.001f, (MathF.Abs(wScale.X) + MathF.Abs(wScale.Y) + MathF.Abs(wScale.Z)) / 3f);
+        }
+        float localScale = MathF.Max(0.001f, (MathF.Abs(e.LocalScale.X) + MathF.Abs(e.LocalScale.Y) + MathF.Abs(e.LocalScale.Z)) / 3f);
+        float particleScale = e.ScalingMode switch
+        {
+            1 => localScale,
+            2 => 1f,
+            _ => worldScale
+        };
+
         float life = Math.Clamp(e.StartLifetime.EstimateMaxValue(), 0.2f, 5f);
         float speed = Math.Clamp(MathF.Abs(e.StartSpeed.EstimateMaxValue()), 0f, 12f);
-        float size = Math.Clamp(MathF.Abs(e.StartSizeX.EstimateMaxValue()), 0.1f, 6f);
+        if (e.Velocity.Enabled)
+        {
+            float vx = MathF.Abs(e.Velocity.X.EstimateMaxValue());
+            float vy = MathF.Abs(e.Velocity.Y.EstimateMaxValue());
+            float vz = MathF.Abs(e.Velocity.Z.EstimateMaxValue());
+            speed += MathF.Sqrt(vx * vx + vy * vy + vz * vz);
+        }
+
+        float sizeMult = e.SizeOverLifetime.Enabled
+            ? Math.Clamp(MathF.Abs(e.SizeOverLifetime.X.EstimateMaxValue()), 0.2f, 4f)
+            : 1f;
+        float size = Math.Clamp(MathF.Max(MathF.Abs(e.StartSizeX.EstimateMaxValue()), MathF.Abs(e.StartSizeY.EstimateMaxValue())) * sizeMult, 0.05f, 8f) * particleScale;
         float shapeSize = MathF.Max(e.Radius, MathF.Max(e.ShapeScale.X, MathF.Max(e.ShapeScale.Y, e.ShapeScale.Z)));
-        shapeSize = Math.Clamp(shapeSize, 0.25f, 15f);
-        float travel = MathF.Min(speed * life * 0.45f, 10f);
-        return Math.Clamp(shapeSize + travel + size, 1.0f, 18f);
+        shapeSize = Math.Clamp(shapeSize, 0.1f, 15f) * (e.ScalingMode == 1 ? localScale : worldScale);
+        float travel = MathF.Min(speed * life * 0.5f, 12f) * particleScale;
+        return Math.Clamp(shapeSize * 0.5f + travel + size * 1.15f, 1.0f, 4000f);
     }
 
     // ---------- Hierarchy & PPtr Helpers ----------

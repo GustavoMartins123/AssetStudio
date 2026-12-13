@@ -894,6 +894,161 @@ public sealed class UiCanvasAndParticlePreviewTests
         Assert.Equal(1, fxExportClicks);
     }
 
+    [Fact]
+    public void ParticleTextureNormalization_SynthesizesSmoothAlphaForOpaqueBlackBackgroundSprites()
+    {
+        // Synthetic DXT1-style 64x64 grayscale puff on pure black background with opaque A=255 everywhere
+        using var src = new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        for (int y = 0; y < 64; y++)
+        {
+            for (int x = 0; x < 64; x++)
+            {
+                float dx = (x - 31.5f) / 22f;
+                float dy = (y - 31.5f) / 22f;
+                float dist = MathF.Sqrt(dx * dx + dy * dy);
+                byte v = dist >= 1f ? (byte)2 : (byte)Math.Clamp((int)MathF.Round((1f - dist) * 255f), 0, 255);
+                src.SetPixel(x, y, new SKColor(v, v, v, 255));
+            }
+        }
+
+        using var normalized = ParticleSystemPreviewBuilder.NormalizeParticleTexture(src);
+        Assert.Equal(SKAlphaType.Premul, normalized.AlphaType);
+        // Near-black DXT1 noise at corners must become fully transparent
+        Assert.Equal((byte)0, normalized.GetPixel(0, 0).Alpha);
+        Assert.Equal((byte)0, normalized.GetPixel(63, 63).Alpha);
+        // Center of smoke puff must remain pure unpremultiplied white with high alpha (zero dark halo)
+        var center = normalized.GetPixel(32, 32);
+        Assert.True(center.Alpha >= 220, $"Expected center alpha >= 220, got {center.Alpha}");
+        Assert.Equal((byte)255, center.Red);
+        Assert.Equal((byte)255, center.Green);
+        Assert.Equal((byte)255, center.Blue);
+    }
+
+    [Fact]
+    public void ParticleTextureComposition_CombinesSeamlessMainNoiseWithDarkBackgroundAlphaMask()
+    {
+        using var mainNoise = new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using var alphaMask = new SKBitmap(new SKImageInfo(64, 64, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+
+        for (int y = 0; y < 64; y++)
+        {
+            for (int x = 0; x < 64; x++)
+            {
+                byte noise = (byte)(120 + ((x * 7 + y * 13) % 135));
+                mainNoise.SetPixel(x, y, new SKColor(noise, noise, noise, 255));
+
+                float dx = (x - 31.5f) / 20f;
+                float dy = (y - 31.5f) / 20f;
+                float dist = MathF.Sqrt(dx * dx + dy * dy);
+                byte mask = dist >= 1f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round((1f - dist) * 255f), 0, 255);
+                alphaMask.SetPixel(x, y, new SKColor(mask, mask, mask, 255));
+            }
+        }
+
+        using var composed = ParticleSystemPreviewBuilder.ComposeParticleTextureWithAlphaMask(
+            mainNoise,
+            alphaMask,
+            new NumVec2(3f, 3f),
+            new NumVec2(4f, 4f));
+
+        Assert.Equal((byte)0, composed.GetPixel(0, 0).Alpha);
+        Assert.Equal((byte)0, composed.GetPixel(63, 0).Alpha);
+        Assert.True(composed.GetPixel(32, 32).Alpha >= 180);
+    }
+
+    [Fact]
+    public void ParticleDetectBlendMode_DistinguishesHdrpEmissiveFireFromDarkSmoke()
+    {
+        using var am = new AssetsManager { LazyLoading = true };
+        var sf = CreateSyntheticSf(am, "CAB-fx", "synthetic_fx.bundle");
+
+        var fireMat = CreateSyntheticObj<Material>(sf, 1001, ClassIDType.Material);
+        fireMat.m_Name = "Vfx_FireYellow";
+        fireMat.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Floats = new[]
+            {
+                new KeyValuePair<string, float>("_SrcBlend", 1f),
+                new KeyValuePair<string, float>("_DstBlend", 10f),
+                new KeyValuePair<string, float>("_Power_Luminance", 1000f)
+            },
+            m_Colors = new[]
+            {
+                new KeyValuePair<string, Color>("_Color", new Color(1024f, 1024f, 1024f, 1f))
+            }
+        };
+
+        var smokeMat = CreateSyntheticObj<Material>(sf, 1002, ClassIDType.Material);
+        smokeMat.m_Name = "Vfx_FireBlack";
+        smokeMat.m_SavedProperties = new UnityPropertySheet
+        {
+            m_Floats = new[]
+            {
+                new KeyValuePair<string, float>("_SrcBlend", 1f),
+                new KeyValuePair<string, float>("_DstBlend", 10f),
+                new KeyValuePair<string, float>("_Power_Luminance", 350f)
+            },
+            m_Colors = new[]
+            {
+                new KeyValuePair<string, Color>("_Color", new Color(1024f, 1024f, 1024f, 1f))
+            }
+        };
+
+        Assert.Equal(ParticleBlendMode.Additive, ParticleSystemPreviewBuilder.DetectBlendMode(fireMat, "Shader Graphs/VFX Basic"));
+        Assert.Equal(ParticleBlendMode.AlphaBlend, ParticleSystemPreviewBuilder.DetectBlendMode(smokeMat, "Shader Graphs/VFX Basic"));
+    }
+
+    [Fact]
+    public void ParticleSourceRectAndSimulator_ApplyUvTilingBleedInsetAndEffectiveVelocity()
+    {
+        var spec = new ParticleEmitterSpec
+        {
+            Name = "FireSheet",
+            Duration = 5f,
+            ScalingMode = 0, // Hierarchy
+            WorldMatrix = System.Numerics.Matrix4x4.CreateScale(10f),
+            StartSpeed = ParticleMinMaxCurve.FromConstant(0f),
+            StartLifetime = ParticleMinMaxCurve.FromConstant(2f),
+            StartSizeX = ParticleMinMaxCurve.FromConstant(0.4f),
+            RateOverTime = ParticleMinMaxCurve.FromConstant(20f),
+            Velocity = new ParticleVelocityModule
+            {
+                Enabled = true,
+                InWorldSpace = true,
+                Y = ParticleMinMaxCurve.FromConstant(0.5f)
+            },
+            TextureSheetAnimation = new ParticleUvModule
+            {
+                Enabled = true,
+                TilesX = 8,
+                TilesY = 8
+            },
+            TextureScale = new NumVec2(4f, 4f)
+        };
+
+        // 8x8 UVModule combined with 4x4 alpha tiling maps cleanly onto 2x2 flipbook tiles with inset
+        var rect0 = ParticleSystemPreviewRenderer.ComputeSourceRect(spec, tileIndex: 0, texW: 512, texH: 512);
+        var rect1 = ParticleSystemPreviewRenderer.ComputeSourceRect(spec, tileIndex: 1, texW: 512, texH: 512);
+        Assert.True(rect0.Left > 0f && rect0.Right < 256f, $"Expected bleed-guarded tile 0 inside [0..256], got [{rect0.Left}..{rect0.Right}]");
+        Assert.True(rect1.Left > 256f && rect1.Right < 512f, $"Expected bleed-guarded tile 1 inside [256..512], got [{rect1.Left}..{rect1.Right}]");
+
+        // Simulator must record VelocityOverLifetime into EffectiveVelocity for stretched billboards
+        var doc = new ParticleEffectDocument { Emitters = new[] { spec }, SuggestedDuration = 5f };
+        var sim = new ParticleSystemSimulator(doc);
+        sim.SeekTo(0.4f);
+        var particles = sim.GetEmitterParticles(0);
+        bool sawRising = false;
+        for (int i = 0; i < particles.Length; i++)
+        {
+            if (particles[i].Alive && particles[i].EffectiveVelocity.Y > 1f)
+            {
+                sawRising = true;
+                break;
+            }
+        }
+        Assert.True(sawRising, "Expected EffectiveVelocity.Y to reflect scaled VelocityOverLifetime even when StartSpeed is 0.");
+    }
+
     private static SerializedFile CreateSyntheticSf(AssetsManager am, string fileName, string originalPath)
     {
         var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));

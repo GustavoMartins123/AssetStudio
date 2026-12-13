@@ -52,6 +52,134 @@ namespace AssetStudio.Tests
                     Assert.Contains("PayloadBlob", previewColumns);
                     Assert.Contains("PayloadCompression", previewColumns);
                     Assert.Contains("UncompressedByteSize", previewColumns);
+
+                    var sceneColumns = GetColumnNames(conn, "Scenes");
+                    Assert.Contains("GameObjectCount", sceneColumns);
+                    Assert.Contains("RendererCount", sceneColumns);
+                }
+            }
+            finally
+            {
+                SqliteConnection.ClearAllPools();
+                TryDeleteDirectory(tempRoot);
+            }
+        }
+
+        [Fact]
+        public void ScenesTable_PersistsAndMigratesGameObjectAndRendererCounts()
+        {
+            var tempRoot = CreateTempDirectory("sqlite_scene_counts");
+            try
+            {
+                var (cache, projectDir, signature, scanResult, sourcePath) = CreateSampleProject(tempRoot);
+                using (cache)
+                {
+                    var handle = CreateHandle("level0|100", "SceneRoot", ClassIDType.GameObject, sourcePath, 100);
+                    Assert.True(cache.SaveIndexCache(projectDir, signature, scanResult, "2022.3.56f1", new[] { handle }));
+
+                    var scenes = new List<IndexedSceneRecord>
+                    {
+                        new()
+                        {
+                            Name = "Arena_Main",
+                            ScenePath = "Assets/Scenes/Arena_Main.unity",
+                            BuildIndex = 0,
+                            EntrySerializedFileName = "level0",
+                            EntryOriginalPath = sourcePath,
+                            SourceKind = "BuildSettings",
+                            GameObjectCount = 18303,
+                            RendererCount = 9904
+                        },
+                        new()
+                        {
+                            Name = "Bootstrap_Shell",
+                            ScenePath = "Assets/Scenes/Bootstrap_Shell.unity",
+                            BuildIndex = 1,
+                            EntrySerializedFileName = "level0",
+                            EntryOriginalPath = sourcePath,
+                            SourceKind = "BuildSettings",
+                            GameObjectCount = 0,
+                            RendererCount = 0
+                        }
+                    };
+
+                    Assert.True(cache.SaveScenes(projectDir, signature, scenes));
+
+                    var loaded = cache.GetIndexedScenes(projectDir, signature);
+                    Assert.Equal(2, loaded.Count);
+
+                    var arena = Assert.Single(loaded, s => s.Name == "Arena_Main");
+                    Assert.Equal(18303, arena.GameObjectCount);
+                    Assert.Equal(9904, arena.RendererCount);
+
+                    var shell = Assert.Single(loaded, s => s.Name == "Bootstrap_Shell");
+                    Assert.Equal(0, shell.GameObjectCount);
+                    Assert.Equal(0, shell.RendererCount);
+                }
+
+                // Verify legacy v16 DB lacking GameObjectCount / RendererCount columns auto-migrates cleanly.
+                var legacyRoot = Path.Combine(tempRoot, "Legacy");
+                Directory.CreateDirectory(legacyRoot);
+                var (legacyCache, legacyProjectDir, legacySig, legacyScan, legacySourcePath) = CreateSampleProject(legacyRoot);
+                var legacyDbPath = legacyCache.GetDbPath(legacyProjectDir);
+                using (legacyCache)
+                {
+                    var h = CreateHandle("level0|200", "Root", ClassIDType.GameObject, legacySourcePath, 200);
+                    Assert.True(legacyCache.SaveIndexCache(legacyProjectDir, legacySig, legacyScan, "2022.3.56f1", new[] { h }));
+                }
+                SqliteConnection.ClearAllPools();
+
+                // Recreate Scenes table without GameObjectCount/RendererCount to simulate an older cached v16 DB.
+                using (var rawConn = new SqliteConnection($"Data Source={legacyDbPath};Mode=ReadWrite"))
+                {
+                    rawConn.Open();
+                    using var cmd = rawConn.CreateCommand();
+                    cmd.CommandText = @"
+                        DROP TABLE Scenes;
+                        CREATE TABLE Scenes (
+                            ProjectId INTEGER NOT NULL,
+                            SceneId INTEGER NOT NULL,
+                            Name TEXT NOT NULL DEFAULT '',
+                            ScenePath TEXT NOT NULL DEFAULT '',
+                            BuildIndex INTEGER NOT NULL DEFAULT -1,
+                            EntrySourceFileId INTEGER NOT NULL DEFAULT 0,
+                            ContainerKey TEXT NOT NULL DEFAULT '',
+                            SourceKind TEXT NOT NULL DEFAULT '',
+                            PRIMARY KEY (ProjectId, SceneId)
+                        ) WITHOUT ROWID;
+                        INSERT INTO Scenes (ProjectId, SceneId, Name, ScenePath, BuildIndex, EntrySourceFileId, ContainerKey, SourceKind)
+                        SELECT Id, 1, 'LegacyLevel', 'Assets/Scenes/LegacyLevel.unity', 0, 0, '', 'BuildSettings' FROM Projects LIMIT 1;";
+                    cmd.ExecuteNonQuery();
+                }
+
+                using (var reopened = new SQLiteProjectIndexCache(Path.Combine(legacyRoot, "IndexCache")))
+                {
+                    reopened.EnsureInitialized(legacyProjectDir);
+                    var migrated = reopened.GetIndexedScenes(legacyProjectDir, legacySig);
+                    var rec = Assert.Single(migrated);
+                    Assert.Equal("LegacyLevel", rec.Name);
+                    Assert.Equal(-1, rec.GameObjectCount);
+                    Assert.Equal(-1, rec.RendererCount);
+
+                    Assert.True(reopened.SaveScenes(legacyProjectDir, legacySig, new[]
+                    {
+                        new IndexedSceneRecord
+                        {
+                            Name = "LegacyLevel",
+                            ScenePath = "Assets/Scenes/LegacyLevel.unity",
+                            BuildIndex = 0,
+                            EntrySerializedFileName = "level0",
+                            EntryOriginalPath = legacySourcePath,
+                            SourceKind = "BuildSettings",
+                            GameObjectCount = 420,
+                            RendererCount = 128
+                        }
+                    }));
+
+                    var refreshed = reopened.GetIndexedScenes(legacyProjectDir, legacySig);
+                    var updated = Assert.Single(refreshed);
+                    Assert.Equal(420, updated.GameObjectCount);
+                    Assert.Equal(128, updated.RendererCount);
                 }
             }
             finally

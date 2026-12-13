@@ -536,6 +536,7 @@ public sealed class ParticleEmitterSpec
     public ParticleMinMaxGradient StartColor { get; init; } = ParticleMinMaxGradient.FromColor(Vector4.One);
     public ParticleMinMaxCurve GravityModifier { get; init; } = ParticleMinMaxCurve.FromConstant(0f);
     public bool WorldSimulationSpace { get; init; }
+    public int ScalingMode { get; init; } // 0 = Hierarchy, 1 = Local, 2 = Shape
     public int MaxParticles { get; init; } = 1000;
     public uint RandomSeed { get; init; }
     public bool AutoRandomSeed { get; init; } = true;

@@ -29,6 +29,8 @@ namespace AssetStudio.Indexing
         public string EntryOriginalPath { get; init; } = string.Empty;
         public string ContainerKey { get; init; } = string.Empty;
         public string SourceKind { get; init; } = string.Empty;
+        public int GameObjectCount { get; init; } = -1;
+        public int RendererCount { get; init; } = -1;
     }
 
     public partial class SQLiteProjectIndexCache
@@ -707,7 +709,7 @@ namespace AssetStudio.Indexing
                     .ToList();
 
                 var nextAutoId = 1;
-                var rows = new List<(int SceneId, string Name, string ScenePath, int BuildIndex, long EntrySourceFileId, string ContainerKey, string SourceKind)>(ordered.Count);
+                var rows = new List<(int SceneId, string Name, string ScenePath, int BuildIndex, long EntrySourceFileId, string ContainerKey, string SourceKind, int GameObjectCount, int RendererCount)>(ordered.Count);
 
                 foreach (var scene in ordered)
                 {
@@ -736,7 +738,9 @@ namespace AssetStudio.Indexing
                         scene.BuildIndex,
                         entrySourceFileId,
                         scene.ContainerKey ?? string.Empty,
-                        scene.SourceKind ?? string.Empty));
+                        scene.SourceKind ?? string.Empty,
+                        scene.GameObjectCount,
+                        scene.RendererCount));
                 }
 
                 rows.Sort(static (a, b) => a.SceneId.CompareTo(b.SceneId));
@@ -745,9 +749,9 @@ namespace AssetStudio.Indexing
                 insertCmd.Transaction = transaction;
                 insertCmd.CommandText = @"
                     INSERT OR REPLACE INTO Scenes (
-                        ProjectId, SceneId, Name, ScenePath, BuildIndex, EntrySourceFileId, ContainerKey, SourceKind)
+                        ProjectId, SceneId, Name, ScenePath, BuildIndex, EntrySourceFileId, ContainerKey, SourceKind, GameObjectCount, RendererCount)
                     VALUES (
-                        @projectId, @sceneId, @name, @scenePath, @buildIndex, @entrySourceFileId, @containerKey, @sourceKind);";
+                        @projectId, @sceneId, @name, @scenePath, @buildIndex, @entrySourceFileId, @containerKey, @sourceKind, @goCount, @rendererCount);";
                 var pProj = insertCmd.Parameters.Add("@projectId", SqliteType.Integer);
                 var pSceneId = insertCmd.Parameters.Add("@sceneId", SqliteType.Integer);
                 var pName = insertCmd.Parameters.Add("@name", SqliteType.Text);
@@ -756,6 +760,8 @@ namespace AssetStudio.Indexing
                 var pEntrySrc = insertCmd.Parameters.Add("@entrySourceFileId", SqliteType.Integer);
                 var pContainer = insertCmd.Parameters.Add("@containerKey", SqliteType.Text);
                 var pKind = insertCmd.Parameters.Add("@sourceKind", SqliteType.Text);
+                var pGoCount = insertCmd.Parameters.Add("@goCount", SqliteType.Integer);
+                var pRendererCount = insertCmd.Parameters.Add("@rendererCount", SqliteType.Integer);
                 pProj.Value = projectId;
 
                 for (var i = 0; i < rows.Count; i++)
@@ -768,6 +774,8 @@ namespace AssetStudio.Indexing
                     pEntrySrc.Value = row.EntrySourceFileId;
                     pContainer.Value = row.ContainerKey;
                     pKind.Value = row.SourceKind;
+                    pGoCount.Value = row.GameObjectCount;
+                    pRendererCount.Value = row.RendererCount;
                     insertCmd.ExecuteNonQuery();
                 }
             }
@@ -941,7 +949,7 @@ namespace AssetStudio.Indexing
             cmd.CommandText = @"
                 SELECT s.SceneId, s.Name, s.ScenePath, s.BuildIndex, s.EntrySourceFileId,
                        COALESCE(sf.SerializedFileName, ''), COALESCE(sf.OriginalPath, ''),
-                       s.ContainerKey, s.SourceKind
+                       s.ContainerKey, s.SourceKind, s.GameObjectCount, s.RendererCount
                 FROM Scenes s
                 LEFT JOIN SourceFiles sf
                   ON sf.ProjectId = s.ProjectId
@@ -963,7 +971,9 @@ namespace AssetStudio.Indexing
                     EntrySerializedFileName = reader.IsDBNull(5) ? string.Empty : reader.GetString(5),
                     EntryOriginalPath = reader.IsDBNull(6) ? string.Empty : reader.GetString(6),
                     ContainerKey = reader.IsDBNull(7) ? string.Empty : reader.GetString(7),
-                    SourceKind = reader.IsDBNull(8) ? string.Empty : reader.GetString(8)
+                    SourceKind = reader.IsDBNull(8) ? string.Empty : reader.GetString(8),
+                    GameObjectCount = reader.IsDBNull(9) ? -1 : reader.GetInt32(9),
+                    RendererCount = reader.IsDBNull(10) ? -1 : reader.GetInt32(10)
                 });
             }
         }

@@ -37,6 +37,9 @@ public partial class MainWindow
     private Vector? _savedSceneTreeScrollOffset;
     private GameObjectNode? _savedSceneTreeSelectedNode;
     private bool _suppressSceneTreeSelectionChanged;
+    private Vector? _savedContainerTreeScrollOffset;
+    private ContainerTreeNode? _savedContainerTreeSelectedNode;
+    private bool _suppressContainerTreeSelectionChanged;
 
     private void LeftTabControl_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -98,6 +101,8 @@ public partial class MainWindow
         SceneHierarchy.ExportContainerAssetHandlerAsync = ExportContainerLeafAssetAsync;
         SceneHierarchy.VisibleNodesRebuilding += OnSceneHierarchyVisibleNodesRebuilding;
         SceneHierarchy.VisibleNodesRebuilt += OnSceneHierarchyVisibleNodesRebuilt;
+        SceneHierarchy.VisibleContainerNodesRebuilding += OnContainerHierarchyVisibleNodesRebuilding;
+        SceneHierarchy.VisibleContainerNodesRebuilt += OnContainerHierarchyVisibleNodesRebuilt;
     }
 
     private void OnSceneHierarchyVisibleNodesRebuilding()
@@ -148,6 +153,62 @@ public partial class MainWindow
                     return;
                 }
                 var sv = SceneTreeView.FindDescendantOfType<ScrollViewer>();
+                if (sv != null)
+                {
+                    sv.Offset = new Vector(targetOffset.X, Math.Min(targetOffset.Y, sv.ScrollBarMaximum.Y));
+                }
+            }, DispatcherPriority.Render);
+        }
+    }
+
+    private void OnContainerHierarchyVisibleNodesRebuilding()
+    {
+        if (IsWindowClosingOrClosed || ContainersTreeView == null)
+        {
+            return;
+        }
+
+        _savedContainerTreeSelectedNode = ContainersTreeView.SelectedItem as ContainerTreeNode;
+        var scrollViewer = ContainersTreeView.FindDescendantOfType<ScrollViewer>();
+        _savedContainerTreeScrollOffset = scrollViewer?.Offset;
+        _suppressContainerTreeSelectionChanged = true;
+    }
+
+    private void OnContainerHierarchyVisibleNodesRebuilt()
+    {
+        if (IsWindowClosingOrClosed || ContainersTreeView == null)
+        {
+            _suppressContainerTreeSelectionChanged = false;
+            return;
+        }
+
+        var savedOffset = _savedContainerTreeScrollOffset;
+        var savedSelection = _savedContainerTreeSelectedNode;
+        _savedContainerTreeScrollOffset = null;
+        _savedContainerTreeSelectedNode = null;
+
+        try
+        {
+            if (savedSelection != null && SceneHierarchy.VisibleContainerNodes.Contains(savedSelection))
+            {
+                ContainersTreeView.SelectedItem = savedSelection;
+            }
+        }
+        finally
+        {
+            _suppressContainerTreeSelectionChanged = false;
+        }
+
+        if (savedOffset.HasValue)
+        {
+            var targetOffset = savedOffset.Value;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsWindowClosingOrClosed || ContainersTreeView == null)
+                {
+                    return;
+                }
+                var sv = ContainersTreeView.FindDescendantOfType<ScrollViewer>();
                 if (sv != null)
                 {
                     sv.Offset = new Vector(targetOffset.X, Math.Min(targetOffset.Y, sv.ScrollBarMaximum.Y));
@@ -354,20 +415,30 @@ public partial class MainWindow
             {
                 token.ThrowIfCancellationRequested();
 
-                // Fast SQLite first pass (<5 ms): show persisted scenes immediately without waiting for full handle scan.
+                // Fast SQLite first pass (<5 ms): show persisted scenes and cached object/renderer counts immediately without scanning handles.
                 List<IndexedSceneRecord>? sqliteScenes = null;
+                string? folderSignature = null;
                 if (scanResultSnapshot != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
                 {
-                    var signature = _sqliteCache.GetFolderSignature(scanResultSnapshot);
-                    sqliteScenes = _sqliteCache.GetIndexedScenes(cacheFolder, signature);
+                    folderSignature = _sqliteCache.GetFolderSignature(scanResultSnapshot);
+                    sqliteScenes = _sqliteCache.GetIndexedScenes(cacheFolder, folderSignature);
                 }
 
-                if (sqliteScenes is { Count: > 0 } && SceneHierarchy.Nodes.Count == 0)
+                bool hasCachedSceneCounts = sqliteScenes is { Count: > 0 }
+                    && sqliteScenes.Any(static s => s.GameObjectCount >= 0 && s.RendererCount >= 0);
+
+                if (sqliteScenes is { Count: > 0 } && (SceneHierarchy.Nodes.Count == 0 || (hasCachedSceneCounts && !forceFullScan)))
                 {
                     var quickDescriptors = SceneHierarchyBuilderService.BuildLazySceneDescriptors(
                         discoveredScenes: null,
                         sqliteIndexedScenes: sqliteScenes);
-                    ApplyDescriptorsOnUiThread(quickDescriptors, markSessionLoaded: false);
+                    ApplyDescriptorsOnUiThread(quickDescriptors, markSessionLoaded: hasCachedSceneCounts && !forceFullScan);
+                }
+
+                if (!forceFullScan && hasCachedSceneCounts)
+                {
+                    _lazySceneHierarchyFullScanIndexCount = currentIndexCount;
+                    return;
                 }
 
                 if (!forceFullScan
@@ -380,6 +451,20 @@ public partial class MainWindow
                 token.ThrowIfCancellationRequested();
                 var discovered = ProjectLoadingService.DiscoverScenesAndExternals(assetsManager, projectRoot);
                 token.ThrowIfCancellationRequested();
+
+                // Persist computed object/renderer counts back to SQLite so subsequent opens skip the handle scan completely.
+                if (discovered.Scenes.Count > 0
+                    && !string.IsNullOrWhiteSpace(cacheFolder)
+                    && !string.IsNullOrWhiteSpace(folderSignature))
+                {
+                    try
+                    {
+                        _sqliteCache.SaveScenes(cacheFolder, folderSignature, discovered.Scenes, replaceExisting: true);
+                    }
+                    catch
+                    {
+                    }
+                }
 
                 var descriptors = SceneHierarchyBuilderService.BuildLazySceneDescriptors(
                     discovered.Scenes,
@@ -1067,7 +1152,7 @@ public partial class MainWindow
 
     private void ContainersTreeView_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (IsWindowClosingOrClosed)
+        if (IsWindowClosingOrClosed || _suppressContainerTreeSelectionChanged)
         {
             return;
         }

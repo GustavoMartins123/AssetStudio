@@ -1610,6 +1610,9 @@ namespace AssetStudio.Indexing
                                     pragma.ExecuteNonQuery();
                                 }
 
+                                // Idempotent additive column/table guard for existing v16 caches (e.g. Scenes.GameObjectCount/RendererCount).
+                                EnsureV16SceneTablesAndIndexes(conn, transaction: null);
+
                                 TryOptimizeDatabase(conn, "database initialization");
                             }
 

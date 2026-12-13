@@ -821,17 +821,20 @@
                                 </ListBox.ItemTemplate>
                             </ListBox>
 
-                            <TreeView x:Name="ContainersTreeView"
-                                      IsVisible="{Binding SceneHierarchy.IsContainersMode}"
-                                      ItemsSource="{Binding SceneHierarchy.ContainerNodes}"
-                                      AutoScrollToSelectedItem="False"
-                                      SelectionChanged="ContainersTreeView_SelectionChanged">
-                                <TreeView.ItemsPanel>
+                            <ListBox x:Name="ContainersTreeView"
+                                     IsVisible="{Binding SceneHierarchy.IsContainersMode}"
+                                     ItemsSource="{Binding SceneHierarchy.VisibleContainerNodes}"
+                                     AutoScrollToSelectedItem="False"
+                                     SelectionMode="Single"
+                                     Background="Transparent"
+                                     BorderThickness="0"
+                                     SelectionChanged="ContainersTreeView_SelectionChanged">
+                                <ListBox.ItemsPanel>
                                     <ItemsPanelTemplate>
                                         <VirtualizingStackPanel />
                                     </ItemsPanelTemplate>
-                                </TreeView.ItemsPanel>
-                                <TreeView.ContextMenu>
+                                </ListBox.ItemsPanel>
+                                <ListBox.ContextMenu>
                                     <ContextMenu x:DataType="vm:MainWindowViewModel" x:CompileBindings="True">
                                         <MenuItem Header="Show in Asset List"
                                                   Command="{Binding SceneHierarchy.ShowSelectedContainerInAssetListCommand}" />
@@ -840,15 +843,33 @@
                                         <MenuItem Header="Copy Container Path"
                                                   Command="{Binding SceneHierarchy.CopySelectedContainerPathCommand}" />
                                     </ContextMenu>
-                                </TreeView.ContextMenu>
-                                <TreeView.Styles>
-                                    <Style Selector="TreeViewItem" x:DataType="vm:ContainerTreeNode">
-                                        <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+                                </ListBox.ContextMenu>
+                                <ListBox.Styles>
+                                    <Style Selector="ListBoxItem">
+                                        <Setter Property="Height" Value="24" />
+                                        <Setter Property="MinHeight" Value="24" />
+                                        <Setter Property="Padding" Value="2,0" />
+                                        <Setter Property="VerticalContentAlignment" Value="Center" />
                                     </Style>
-                                </TreeView.Styles>
-                                <TreeView.ItemTemplate>
-                                    <TreeDataTemplate ItemsSource="{Binding Children, Mode=OneWay}" x:DataType="vm:ContainerTreeNode" x:CompileBindings="True">
-                                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                </ListBox.Styles>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:ContainerTreeNode" x:CompileBindings="True">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Height="24">
+                                            <Border Width="{Binding IndentWidth, Mode=OneWay}" />
+                                            <ToggleButton IsChecked="{Binding IsExpanded, Mode=TwoWay}"
+                                                          IsVisible="{Binding HasExpandableChildren, Mode=OneWay}"
+                                                          Content="{Binding ExpandGlyph, Mode=OneWay}"
+                                                          Width="18"
+                                                          Height="18"
+                                                          Padding="0"
+                                                          FontSize="11"
+                                                          Background="Transparent"
+                                                          BorderThickness="0"
+                                                          Focusable="False"
+                                                          VerticalAlignment="Center"
+                                                          HorizontalContentAlignment="Center"
+                                                          VerticalContentAlignment="Center" />
+                                            <Border Width="18" IsVisible="{Binding ShowExpanderSpacer, Mode=OneWay}" />
                                             <TextBlock Text="{Binding NodeGlyph, Mode=OneTime}"
                                                        FontSize="11"
                                                        Opacity="{Binding NodeTextOpacity, Mode=OneWay}"
@@ -869,9 +890,9 @@
                                                        Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
                                                        VerticalAlignment="Center" />
                                         </StackPanel>
-                                    </TreeDataTemplate>
-                                </TreeView.ItemTemplate>
-                            </TreeView>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
                         </Panel>
                     </Grid>
 
@@ -1320,51 +1341,56 @@
                                 IsVisible="{Binding PreviewSession.IsGameObjectInspectorVisible}">
                             <Grid RowDefinitions="Auto,Auto,*" Margin="8" RowSpacing="8">
                                 <Border Grid.Row="0" Classes="inspector-card">
-                                    <StackPanel Spacing="4">
+                                    <StackPanel Spacing="6">
                                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                                            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                                <TextBlock x:Name="InspectorGameObjectNameText"
-                                                           Text="{Binding PreviewSession.InspectedGameObject.Name}"
-                                                           FontSize="14"
-                                                           FontWeight="SemiBold"
-                                                           TextTrimming="CharacterEllipsis"
-                                                           VerticalAlignment="Center" />
-                                                <Border Classes="badge-chip">
-                                                    <TextBlock Text="{Binding PreviewSession.InspectedGameObject.ActiveStateText}"
-                                                               FontSize="10"
-                                                               FontWeight="SemiBold" />
-                                                </Border>
-                                            </StackPanel>
-                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                                <Button Classes="toolbar-btn"
-                                                        Content="Preview 3D"
-                                                        ToolTip.Tip="Preview this Scene or GameObject subtree in 3D Free Camera (loads on demand in Lazy Mode)"
-                                                        Command="{Binding SceneHierarchy.PreviewSelectedSubtree3DCommand}" />
-                                                <Button Classes="toolbar-btn"
-                                                        Content="Preview UI"
-                                                        IsVisible="{Binding PreviewSession.InspectedGameObject.ShowUiPreviewAction}"
-                                                        ToolTip.Tip="Render this UI Canvas / RectTransform hierarchy visually (auto-loads scene in Lazy Mode)"
-                                                        Command="{Binding SceneHierarchy.PreviewSelectedUiCommand}" />
-                                                <Button Classes="toolbar-btn"
-                                                        Content="Preview Particles"
-                                                        IsVisible="{Binding PreviewSession.InspectedGameObject.ShowParticlePreviewAction}"
-                                                        ToolTip.Tip="Simulate and render ParticleSystem VFX visually (auto-loads scene in Lazy Mode)"
-                                                        Command="{Binding SceneHierarchy.PreviewSelectedParticlesCommand}" />
-                                                <Button Classes="toolbar-btn"
-                                                        Content="Preview Full Scene"
-                                                        ToolTip.Tip="Preview the entire parent Scene in 3D Free Camera"
-                                                        Command="{Binding SceneHierarchy.PreviewSelectedScene3DCommand}" />
-                                                <Button Classes="toolbar-btn"
-                                                        Content="Export .glb"
-                                                        ToolTip.Tip="Export this GameObject subtree to .glb with mesh instancing"
-                                                        Command="{Binding ExportSelectedSubtreeGlbCommand}" />
-                                                <Button Classes="toolbar-btn"
-                                                        Content="Open Asset"
-                                                        IsVisible="{Binding PreviewSession.InspectedGameObject.HasGameObjectTarget}"
-                                                        Command="{Binding NavigateToInspectorTargetCommand}"
-                                                        CommandParameter="{Binding PreviewSession.InspectedGameObject.GameObjectTarget}" />
-                                            </StackPanel>
+                                            <TextBlock x:Name="InspectorGameObjectNameText"
+                                                       Grid.Column="0"
+                                                       Text="{Binding PreviewSession.InspectedGameObject.Name}"
+                                                       FontSize="14"
+                                                       FontWeight="SemiBold"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       VerticalAlignment="Center" />
+                                            <Border Grid.Column="1" Classes="badge-chip" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding PreviewSession.InspectedGameObject.ActiveStateText}"
+                                                           FontSize="10"
+                                                           FontWeight="SemiBold" />
+                                            </Border>
                                         </Grid>
+                                        <WrapPanel Orientation="Horizontal">
+                                            <Button Classes="toolbar-btn"
+                                                    Content="Preview 3D"
+                                                    Margin="0,0,4,4"
+                                                    ToolTip.Tip="Preview this Scene or GameObject subtree in 3D Free Camera (loads on demand in Lazy Mode)"
+                                                    Command="{Binding SceneHierarchy.PreviewSelectedSubtree3DCommand}" />
+                                            <Button Classes="toolbar-btn"
+                                                    Content="Preview UI"
+                                                    Margin="0,0,4,4"
+                                                    IsVisible="{Binding PreviewSession.InspectedGameObject.ShowUiPreviewAction}"
+                                                    ToolTip.Tip="Render this UI Canvas / RectTransform hierarchy visually (auto-loads scene in Lazy Mode)"
+                                                    Command="{Binding SceneHierarchy.PreviewSelectedUiCommand}" />
+                                            <Button Classes="toolbar-btn"
+                                                    Content="Preview Particles"
+                                                    Margin="0,0,4,4"
+                                                    IsVisible="{Binding PreviewSession.InspectedGameObject.ShowParticlePreviewAction}"
+                                                    ToolTip.Tip="Simulate and render ParticleSystem VFX visually (auto-loads scene in Lazy Mode)"
+                                                    Command="{Binding SceneHierarchy.PreviewSelectedParticlesCommand}" />
+                                            <Button Classes="toolbar-btn"
+                                                    Content="Preview Full Scene"
+                                                    Margin="0,0,4,4"
+                                                    ToolTip.Tip="Preview the entire parent Scene in 3D Free Camera"
+                                                    Command="{Binding SceneHierarchy.PreviewSelectedScene3DCommand}" />
+                                            <Button Classes="toolbar-btn"
+                                                    Content="Export .glb"
+                                                    Margin="0,0,4,4"
+                                                    ToolTip.Tip="Export this GameObject subtree to .glb with mesh instancing"
+                                                    Command="{Binding ExportSelectedSubtreeGlbCommand}" />
+                                            <Button Classes="toolbar-btn"
+                                                    Content="Open Asset"
+                                                    Margin="0,0,4,4"
+                                                    IsVisible="{Binding PreviewSession.InspectedGameObject.HasGameObjectTarget}"
+                                                    Command="{Binding NavigateToInspectorTargetCommand}"
+                                                    CommandParameter="{Binding PreviewSession.InspectedGameObject.GameObjectTarget}" />
+                                        </WrapPanel>
                                         <TextBlock Text="{Binding PreviewSession.InspectedGameObject.HierarchyPath}"
                                                    FontSize="11"
                                                    Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"

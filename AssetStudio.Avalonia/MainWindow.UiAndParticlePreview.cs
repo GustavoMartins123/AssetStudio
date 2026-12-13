@@ -696,12 +696,50 @@ public partial class MainWindow
                     return UiAndParticleSceneLoader.MaterializeSingleObject(extFile, pathId);
                 }
 
-                // Only fall back to AssetList search for bundle/CAB externals (never standalone sibling mismatches).
+                // Only fall back to SQLite/disk bundle resolution and AssetList search for bundle/CAB externals
+                // (never standalone sibling mismatches).
                 if (UiAndParticleSceneLoader.TryComputeStandaloneSiblingPath(sourceFile, ext) == null)
                 {
-                    string? targetSfName = !string.IsNullOrWhiteSpace(ext.fileName)
-                        ? ext.fileName
-                        : (!string.IsNullOrWhiteSpace(ext.pathName) ? Path.GetFileName(ext.pathName) : null);
+                    string? rawExtName = !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName;
+                    string? targetSfName = !string.IsNullOrWhiteSpace(rawExtName)
+                        ? Path.GetFileName(rawExtName.Replace('\\', '/'))
+                        : null;
+
+                    if (!string.IsNullOrWhiteSpace(targetSfName))
+                    {
+                        string? diskPath = ResolveSceneDependencyDiskPath(targetSfName);
+                        if (!string.IsNullOrWhiteSpace(diskPath)
+                            && File.Exists(diskPath)
+                            && !_missingUiParticleExternalPaths.ContainsKey(diskPath))
+                        {
+                            var exactLoaded = UiAndParticleSceneLoader.FindLoadedSerializedFileByExactPath(
+                                assetsManager,
+                                diskPath,
+                                targetSfName);
+                            if (exactLoaded == null)
+                            {
+                                try
+                                {
+                                    RemovePendingFileFromProgressiveQueue(diskPath);
+                                    assetsManager.LoadFiles(new[] { diskPath }, CancellationToken.None, includeCatalogDependenciesWhenLazy: false);
+                                }
+                                catch
+                                {
+                                    _missingUiParticleExternalPaths.TryAdd(diskPath, 1);
+                                }
+                                exactLoaded = UiAndParticleSceneLoader.FindLoadedSerializedFileByExactPath(
+                                    assetsManager,
+                                    diskPath,
+                                    targetSfName);
+                            }
+
+                            if (exactLoaded != null)
+                            {
+                                return UiAndParticleSceneLoader.MaterializeSingleObject(exactLoaded, pathId);
+                            }
+                        }
+                    }
+
                     var extItem = ResolveScene3DAssetItem(targetSfName, pathId, ClassIDType.UnknownType, null);
                     if (extItem != null)
                     {

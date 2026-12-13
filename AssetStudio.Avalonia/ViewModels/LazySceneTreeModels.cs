@@ -56,6 +56,8 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public event Action<ContainerTreeNode>? Expanded;
+        public event Action<ContainerTreeNode>? ExpansionChanged;
+        public event Action<ContainerTreeNode>? ChildrenChanged;
 
         public string Name { get; }
         public string FullPath { get; }
@@ -97,6 +99,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool HasSubtitle => !string.IsNullOrEmpty(_subtitle);
         public bool HasTypeBadge => !string.IsNullOrEmpty(TypeBadge);
+        public double IndentWidth => Depth * 14.0;
+        public bool HasExpandableChildren => IsFolder;
+        public bool ShowExpanderSpacer => !IsFolder;
+        public string ExpandGlyph => _isExpanded ? "▾" : "▸";
         public string NodeGlyph => IsLoadMoreNode ? "…" : (IsFolder ? "📁" : (IsPlaceholder ? "·" : "▪"));
         public double NodeTextOpacity => (IsPlaceholder || IsLoadMoreNode) ? 0.65 : 1.0;
 
@@ -105,9 +111,14 @@ namespace AssetStudio.Avalonia.ViewModels
             get => _isExpanded;
             set
             {
-                if (SetProperty(ref _isExpanded, value) && value)
+                if (SetProperty(ref _isExpanded, value))
                 {
-                    Expanded?.Invoke(this);
+                    OnPropertyChanged(nameof(ExpandGlyph));
+                    if (value)
+                    {
+                        Expanded?.Invoke(this);
+                    }
+                    ExpansionChanged?.Invoke(this);
                 }
             }
         }
@@ -130,6 +141,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             Children.ReplaceAll(newChildren);
+            ChildrenChanged?.Invoke(this);
         }
 
         public void ExpandAncestors()

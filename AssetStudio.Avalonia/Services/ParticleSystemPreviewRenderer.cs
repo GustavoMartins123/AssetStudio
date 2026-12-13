@@ -26,10 +26,10 @@ public sealed class ParticleCameraState
         Target = center;
         YawDeg = 35f;
         PitchDeg = 20f;
-        float safeRadius = Math.Clamp(radius, 0.75f, 60f);
+        float safeRadius = Math.Clamp(radius, 0.75f, 5000f);
         float halfFovRad = Math.Clamp(FovDeg, 15f, 120f) * 0.5f * Deg2Rad;
         float fitDistance = safeRadius / MathF.Sin(halfFovRad);
-        Distance = Math.Clamp(fitDistance * 0.95f, 2.5f, 180f);
+        Distance = Math.Clamp(fitDistance * 0.95f, 2.5f, 15000f);
     }
 
     public void OrbitDelta(float dx, float dy)
@@ -52,7 +52,7 @@ public sealed class ParticleCameraState
             return;
         }
         float factor = MathF.Pow(0.88f, Math.Clamp(wheelDelta, -10f, 10f));
-        Distance = Math.Clamp(Distance * factor, 0.5f, 500f);
+        Distance = Math.Clamp(Distance * factor, 0.5f, 25000f);
     }
 
     public void GetBasis(out Vector3 camPos, out Vector3 right, out Vector3 up, out Vector3 forward)
@@ -379,7 +379,11 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         float halfH,
         float camDistance)
     {
-        float step = camDistance > 30f ? 5f : camDistance > 14f ? 2f : 1f;
+        float step = camDistance > 300f ? 50f
+            : camDistance > 100f ? 20f
+            : camDistance > 30f ? 5f
+            : camDistance > 14f ? 2f
+            : 1f;
         int halfCells = 8;
         float extent = step * halfCells;
 
@@ -394,7 +398,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             DrawProjectedLine(canvas, new Vector3(-extent, 0f, coord), new Vector3(extent, 0f, coord), camPos, camRight, camUp, camForward, focal, halfW, halfH, p);
         }
 
-        float axisLen = Math.Clamp(step * 1.6f, 0.75f, 8f);
+        float axisLen = Math.Clamp(step * 1.6f, 0.75f, 80f);
         using var axisX = new SKPaint { Color = new SKColor(224, 90, 90, 215), StrokeWidth = 1.8f, IsAntialias = true };
         using var axisY = new SKPaint { Color = new SKColor(84, 196, 120, 215), StrokeWidth = 1.8f, IsAntialias = true };
         using var axisZ = new SKPaint { Color = new SKColor(90, 156, 230, 215), StrokeWidth = 1.8f, IsAntialias = true };
@@ -455,7 +459,10 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                 case ParticleShapeType.ConeVolumeShell:
                 {
                     float angleRad = Math.Clamp(spec.AngleDegrees, 0f, 89f) * Deg2Rad;
-                    float len = Math.Clamp(spec.Length, 0.2f, 20f);
+                    bool isVolume = spec.ShapeType is ParticleShapeType.ConeVolume or ParticleShapeType.ConeVolumeShell;
+                    float len = isVolume
+                        ? Math.Clamp(spec.Length, 0.2f, 20f)
+                        : Math.Clamp(spec.Length, 0.15f, MathF.Max(0.35f, radius * 2.5f));
                     float topRadius = radius + len * MathF.Tan(angleRad);
                     DrawWireArc(canvas, shapeToWorld, Vector3.Zero, Vector3.UnitX, Vector3.UnitY, radius, arcRad, 28, camPos, camRight, camUp, camForward, focal, halfW, halfH, paint);
                     DrawWireArc(canvas, shapeToWorld, new Vector3(0f, 0f, len), Vector3.UnitX, Vector3.UnitY, topRadius, arcRad, 28, camPos, camRight, camUp, camForward, focal, halfW, halfH, paint);
@@ -675,7 +682,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
     {
         float pxPerUnit = focal / viewZ;
         float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
-        float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 1.5f, spec.MaxParticleSize * viewportHeight));
+        float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.90f, spec.MaxParticleSize * viewportHeight));
 
         float drawW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
         float drawH = Math.Clamp(MathF.Abs(part.Size.Y) * pxPerUnit, minPx, maxPx);
@@ -723,16 +730,25 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
     {
         float pxPerUnit = focal / viewZ;
         float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
-        float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 1.5f, spec.MaxParticleSize * viewportHeight));
+        float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.85f, spec.MaxParticleSize * viewportHeight));
         float baseW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
         float baseH = Math.Clamp(MathF.Abs(part.Size.Y) * pxPerUnit, minPx, maxPx);
 
         float angleRad = 0f;
         float screenSpeedPx = 0f;
 
-        if (part.Velocity.LengthSquared() > 1e-6f)
+        var stretchVel = part.EffectiveVelocity.LengthSquared() > 1e-10f
+            ? part.EffectiveVelocity
+            : part.Velocity;
+
+        if (stretchVel.LengthSquared() > 1e-10f)
         {
-            var tipWorld = part.Position + part.Velocity * 0.1f;
+            float speed = stretchVel.Length();
+            var dir = stretchVel / speed;
+            // Project a stable finite ray along velocity direction so tiny orientation-only velocities
+            // (e.g. VelocityOverLifetime.y = 0.001 used to keep flames upright) align accurately.
+            float probeDist = MathF.Max(0.25f, viewZ * 0.05f);
+            var tipWorld = part.Position + dir * probeDist;
             var tipRel = tipWorld - camPos;
             float tipZ = MathF.Max(NearClip, Vector3.Dot(tipRel, camForward));
             float tipSx = halfW + (Vector3.Dot(tipRel, camRight) / tipZ) * focal;
@@ -743,12 +759,16 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             if (dist > 0.01f)
             {
                 angleRad = MathF.Atan2(dy, dx) - MathF.PI * 0.5f;
-                screenSpeedPx = dist * 10f; // restore per-second screen speed
+                if (spec.LengthScale < 0f)
+                {
+                    angleRad += MathF.PI;
+                }
+                screenSpeedPx = (dist / probeDist) * speed;
             }
         }
 
         float stretchLen = baseH * MathF.Abs(spec.LengthScale) + screenSpeedPx * MathF.Abs(spec.VelocityScale) * 0.12f;
-        stretchLen = Math.Clamp(stretchLen, baseH * 0.5f, viewportHeight * 1.5f);
+        stretchLen = Math.Clamp(stretchLen, baseH * 0.45f, viewportHeight * 0.90f);
 
         float pivotX = -spec.Pivot.X * baseW;
         float pivotY = spec.Pivot.Y * stretchLen;
@@ -961,28 +981,50 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         SKBlendMode skBlend,
         ParticleBlendMode effectiveBlend)
     {
-        var tint = ToSkColor(combinedColor);
-        using var cf = SKColorFilter.CreateBlendMode(tint, SKBlendMode.Modulate);
+        float r = Math.Clamp(combinedColor.X, 0f, 1f);
+        float g = Math.Clamp(combinedColor.Y, 0f, 1f);
+        float b = Math.Clamp(combinedColor.Z, 0f, 1f);
+        float a = Math.Clamp(combinedColor.W, 0f, 1f);
+
+        // Use ColorMatrix instead of CreateBlendMode(Modulate) so Skia scales RGB and Alpha independently
+        // without premultiplying tint.RGB by tint.Alpha a second time (which previously caused double-alpha darkening).
+        float[] matrix =
+        {
+            r, 0f, 0f, 0f, 0f,
+            0f, g, 0f, 0f, 0f,
+            0f, 0f, b, 0f, 0f,
+            0f, 0f, 0f, a, 0f
+        };
+        using var cf = SKColorFilter.CreateColorMatrix(matrix);
         paint.Shader = null;
         paint.Color = SKColors.White;
         paint.BlendMode = skBlend;
         paint.ColorFilter = cf;
         canvas.DrawImage(image, srcRect, dstRect, LinearSampling, paint);
 
-        // Preserve HDR emissive overbright punch on additive particles
+        // Preserve HDR emissive overbright punch on additive particles with subtle filmlike
+        // incandescent highlight desaturation (warm white core rather than flat single-channel clipping).
         if (effectiveBlend == ParticleBlendMode.Additive)
         {
-            float overR = combinedColor.X - 1f;
-            float overG = combinedColor.Y - 1f;
-            float overB = combinedColor.Z - 1f;
-            if (overR > 0.08f || overG > 0.08f || overB > 0.08f)
+            float overR = MathF.Max(0f, combinedColor.X - 1f);
+            float overG = MathF.Max(0f, combinedColor.Y - 1f);
+            float overB = MathF.Max(0f, combinedColor.Z - 1f);
+            float overPeak = MathF.Max(overR, MathF.Max(overG, overB));
+            if (overPeak > 0.05f)
             {
-                var overColor = ToSkColor(new Vector4(
-                    Math.Clamp(overR, 0f, 1f),
-                    Math.Clamp(overG, 0f, 1f),
-                    Math.Clamp(overB, 0f, 1f),
-                    Math.Clamp(combinedColor.W * 0.7f, 0f, 1f)));
-                using var cfOver = SKColorFilter.CreateBlendMode(overColor, SKBlendMode.Modulate);
+                float hotDesat = Math.Clamp(overPeak * 0.22f, 0f, 0.28f);
+                float or = Math.Clamp(overR * 0.65f + hotDesat, 0f, 1f);
+                float og = Math.Clamp(overG * 0.65f + hotDesat * 0.90f, 0f, 1f);
+                float ob = Math.Clamp(overB * 0.65f + hotDesat * 0.65f, 0f, 1f);
+                float oa = Math.Clamp(a * 0.45f, 0f, 1f);
+                float[] overMatrix =
+                {
+                    or, 0f, 0f, 0f, 0f,
+                    0f, og, 0f, 0f, 0f,
+                    0f, 0f, ob, 0f, 0f,
+                    0f, 0f, 0f, oa, 0f
+                };
+                using var cfOver = SKColorFilter.CreateColorMatrix(overMatrix);
                 paint.ColorFilter = cfOver;
                 canvas.DrawImage(image, srcRect, dstRect, LinearSampling, paint);
             }
@@ -991,7 +1033,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         paint.ColorFilter = null;
     }
 
-    private static SKRect ComputeSourceRect(ParticleEmitterSpec spec, int tileIndex, int texW, int texH, bool isFallbackTexture = false)
+    internal static SKRect ComputeSourceRect(ParticleEmitterSpec spec, int tileIndex, int texW, int texH, bool isFallbackTexture = false)
     {
         if (isFallbackTexture)
         {
@@ -1003,12 +1045,44 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         {
             int tilesX = Math.Max(1, uv.TilesX);
             int tilesY = Math.Max(1, uv.TilesY);
-            int safeTile = Math.Clamp(tileIndex, 0, tilesX * tilesY - 1);
-            int col = safeTile % tilesX;
-            int row = safeTile / tilesX;
-            float tw = texW / (float)tilesX;
-            float th = texH / (float)tilesY;
-            return new SKRect(col * tw, row * th, (col + 1) * tw, (row + 1) * th);
+
+            // Apply material UV tiling against UVModule cell size (uv_tex = uv_particle * tiling):
+            // e.g. 8x8 UVModule with _Alpha_Tiling_Offset=(4,4) samples exact 2x2 cells (4/8 = 0.5).
+            float scaleX = float.IsFinite(spec.TextureScale.X) && MathF.Abs(spec.TextureScale.X) > 1e-3f
+                ? MathF.Abs(spec.TextureScale.X)
+                : 1f;
+            float scaleY = float.IsFinite(spec.TextureScale.Y) && MathF.Abs(spec.TextureScale.Y) > 1e-3f
+                ? MathF.Abs(spec.TextureScale.Y)
+                : 1f;
+
+            int effTilesX = tilesX;
+            int effTilesY = tilesY;
+            if (scaleX > 1.01f && scaleX <= tilesX + 0.01f)
+            {
+                float spanU = scaleX / tilesX;
+                effTilesX = Math.Max(1, (int)MathF.Round(1f / spanU));
+            }
+            if (scaleY > 1.01f && scaleY <= tilesY + 0.01f)
+            {
+                float spanV = scaleY / tilesY;
+                effTilesY = Math.Max(1, (int)MathF.Round(1f / spanV));
+            }
+
+            int totalCells = Math.Max(1, effTilesX * effTilesY);
+            int safeTile = Math.Abs(tileIndex) % totalCells;
+            int col = safeTile % effTilesX;
+            int row = safeTile / effTilesX;
+            float tw = texW / (float)effTilesX;
+            float th = texH / (float)effTilesY;
+
+            // Inset flipbook sub-rects slightly to avoid linear filtering bleed from neighboring tiles
+            float insetX = effTilesX > 1 ? MathF.Min(0.75f, tw * 0.03f) : 0f;
+            float insetY = effTilesY > 1 ? MathF.Min(0.75f, th * 0.03f) : 0f;
+            return new SKRect(
+                col * tw + insetX,
+                row * th + insetY,
+                (col + 1) * tw - insetX,
+                (row + 1) * th - insetY);
         }
 
         if (spec.TextureScale.X > 0.01f && spec.TextureScale.X <= 1f

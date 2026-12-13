@@ -12,6 +12,7 @@ public struct SimulatedParticle
 {
     public Vector3 Position;
     public Vector3 Velocity;
+    public Vector3 EffectiveVelocity;
     public Vector3 BaseSize;
     public Vector3 Size;
     public float RotationZRad;
@@ -46,6 +47,7 @@ public sealed class ParticleSystemSimulator
         public readonly Quaternion ShapeToWorldRotation;
         public readonly Vector3 EmitterWorldOrigin;
         public readonly float EmitterWorldScale;
+        public readonly float ParticleScale;
 
         public uint RngState;
         public int ActiveCount;
@@ -71,12 +73,29 @@ public sealed class ParticleSystemSimulator
             }
             EmitterWorldRotation = wRot.LengthSquared() > 1e-8f ? Quaternion.Normalize(wRot) : Quaternion.Identity;
             EmitterWorldScale = MathF.Max(0.001f, (MathF.Abs(wScale.X) + MathF.Abs(wScale.Y) + MathF.Abs(wScale.Z)) / 3f);
+            float localScaleAvg = MathF.Max(0.001f, (MathF.Abs(spec.LocalScale.X) + MathF.Abs(spec.LocalScale.Y) + MathF.Abs(spec.LocalScale.Z)) / 3f);
+            ParticleScale = spec.ScalingMode switch
+            {
+                1 => localScaleAvg,       // Local
+                2 => 1f,                  // Shape only
+                _ => EmitterWorldScale    // Hierarchy (default)
+            };
 
             var shapeRot = CreateUnityEulerQuaternion(spec.ShapeRotationDegrees);
             var shapeLocalMatrix = Matrix4x4.CreateScale(spec.ShapeScale)
                 * Matrix4x4.CreateFromQuaternion(shapeRot)
                 * Matrix4x4.CreateTranslation(spec.ShapePosition);
-            ShapeToWorld = shapeLocalMatrix * spec.WorldMatrix;
+            if (spec.ScalingMode == 1)
+            {
+                var localOnlyWorld = Matrix4x4.CreateScale(spec.LocalScale)
+                    * Matrix4x4.CreateFromQuaternion(EmitterWorldRotation)
+                    * Matrix4x4.CreateTranslation(EmitterWorldOrigin);
+                ShapeToWorld = shapeLocalMatrix * localOnlyWorld;
+            }
+            else
+            {
+                ShapeToWorld = shapeLocalMatrix * spec.WorldMatrix;
+            }
             var combinedRot = Quaternion.Multiply(EmitterWorldRotation, shapeRot);
             ShapeToWorldRotation = combinedRot.LengthSquared() > 1e-8f ? Quaternion.Normalize(combinedRot) : Quaternion.Identity;
         }
@@ -471,7 +490,7 @@ public sealed class ParticleSystemSimulator
             float s = MathF.Max(0.005f, spec.StartSizeX.Evaluate(emitterNormTime, state.NextFloat()));
             baseSize = new Vector3(s, s, s);
         }
-        baseSize *= state.EmitterWorldScale;
+        baseSize *= state.ParticleScale;
 
         float rotZ = spec.StartRotationZ.Evaluate(emitterNormTime, state.NextFloat());
         var startColor = spec.StartColor.Evaluate(emitterNormTime, state.NextFloat());
@@ -487,11 +506,32 @@ public sealed class ParticleSystemSimulator
 
         var initialSize = EvaluateSizeOverLifetime(spec, baseSize, 0f, sizeRand);
         int initialTile = EvaluateUvTileIndex(spec, 0f, uvRand);
+        var initialVelocity = worldDir * (startSpeed * state.ParticleScale);
+        var initialEffectiveVel = initialVelocity;
+        if (spec.Velocity.Enabled)
+        {
+            float speedMod0 = spec.Velocity.SpeedModifier.Evaluate(0f, sizeRand);
+            initialEffectiveVel *= speedMod0;
+            var linear0 = new Vector3(
+                spec.Velocity.X.Evaluate(0f, sizeRand),
+                spec.Velocity.Y.Evaluate(0f, sizeRand),
+                spec.Velocity.Z.Evaluate(0f, sizeRand));
+            if (!spec.Velocity.InWorldSpace)
+            {
+                linear0 = Vector3.Transform(linear0, state.EmitterWorldRotation);
+            }
+            if (!spec.Velocity.InWorldSpace || !spec.WorldSimulationSpace)
+            {
+                linear0 *= state.ParticleScale;
+            }
+            initialEffectiveVel += linear0;
+        }
 
         particles[slot] = new SimulatedParticle
         {
             Position = worldPos,
-            Velocity = worldDir * (startSpeed * state.EmitterWorldScale),
+            Velocity = initialVelocity,
+            EffectiveVelocity = initialEffectiveVel,
             BaseSize = baseSize,
             Size = initialSize,
             RotationZRad = rotZ,
@@ -551,7 +591,8 @@ public sealed class ParticleSystemSimulator
             float grav = spec.GravityModifier.Evaluate(lifeT, p.RotRand);
             if (MathF.Abs(grav) > 1e-5f)
             {
-                p.Velocity.Y -= 9.81f * grav * edt;
+                float gravScale = spec.WorldSimulationSpace ? 1f : state.ParticleScale;
+                p.Velocity.Y -= 9.81f * grav * gravScale * edt;
             }
 
             // Force over Lifetime
@@ -564,6 +605,10 @@ public sealed class ParticleSystemSimulator
                 if (!spec.Force.InWorldSpace)
                 {
                     force = Vector3.Transform(force, state.EmitterWorldRotation);
+                }
+                if (!spec.Force.InWorldSpace || !spec.WorldSimulationSpace)
+                {
+                    force *= state.ParticleScale;
                 }
                 p.Velocity += force * edt;
             }
@@ -580,7 +625,7 @@ public sealed class ParticleSystemSimulator
                 float dampen = spec.ClampVelocity.Dampen;
                 if (dampen > 1e-5f)
                 {
-                    float maxSpeed = Math.Max(0f, spec.ClampVelocity.Magnitude.Evaluate(lifeT, p.SizeRand));
+                    float maxSpeed = Math.Max(0f, spec.ClampVelocity.Magnitude.Evaluate(lifeT, p.SizeRand)) * state.ParticleScale;
                     float speedSq = p.Velocity.LengthSquared();
                     if (speedSq > maxSpeed * maxSpeed && speedSq > 1e-8f)
                     {
@@ -607,13 +652,17 @@ public sealed class ParticleSystemSimulator
                 {
                     linear = Vector3.Transform(linear, state.EmitterWorldRotation);
                 }
+                if (!spec.Velocity.InWorldSpace || !spec.WorldSimulationSpace)
+                {
+                    linear *= state.ParticleScale;
+                }
                 effectiveVelocity += linear;
 
                 Vector3 relPos = p.Position - state.EmitterWorldOrigin;
                 float radial = spec.Velocity.Radial.Evaluate(lifeT, p.SizeRand);
                 if (MathF.Abs(radial) > 1e-5f && relPos.LengthSquared() > 1e-8f)
                 {
-                    effectiveVelocity += Vector3.Normalize(relPos) * radial;
+                    effectiveVelocity += Vector3.Normalize(relPos) * (radial * state.ParticleScale);
                 }
 
                 var orbital = new Vector3(
@@ -630,6 +679,8 @@ public sealed class ParticleSystemSimulator
                 }
             }
 
+            p.EffectiveVelocity = effectiveVelocity;
+
             // Integrate position
             p.Position += effectiveVelocity * edt;
 
@@ -640,7 +691,7 @@ public sealed class ParticleSystemSimulator
                 if (MathF.Abs(strength) > 1e-5f)
                 {
                     var turbulence = EvaluateCurlNoise(p.Position * noiseFreq, noiseScroll);
-                    p.Position += turbulence * (strength * edt);
+                    p.Position += turbulence * (strength * state.ParticleScale * edt);
                 }
             }
 

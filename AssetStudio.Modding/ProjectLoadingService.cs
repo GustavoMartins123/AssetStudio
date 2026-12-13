@@ -3463,6 +3463,14 @@ namespace AssetStudio.Modding
             for (var i = 0; i < orderedScenes.Count; i++)
             {
                 var s = orderedScenes[i];
+                var goCount = s.GameObjectCount;
+                var rendererCount = s.RendererCount;
+                if (TryGetSceneFileStats(result.SceneFileStats, s.EntrySerializedFileName, s.EntryOriginalPath, out var sceneStats))
+                {
+                    goCount = sceneStats.GameObjectCount;
+                    rendererCount = sceneStats.RendererCount;
+                }
+
                 result.Scenes.Add(new IndexedSceneRecord
                 {
                     SceneId = i + 1,
@@ -3473,7 +3481,9 @@ namespace AssetStudio.Modding
                     EntrySerializedFileName = s.EntrySerializedFileName,
                     EntryOriginalPath = s.EntryOriginalPath,
                     ContainerKey = s.ContainerKey,
-                    SourceKind = s.SourceKind
+                    SourceKind = s.SourceKind,
+                    GameObjectCount = goCount,
+                    RendererCount = rendererCount
                 });
             }
 

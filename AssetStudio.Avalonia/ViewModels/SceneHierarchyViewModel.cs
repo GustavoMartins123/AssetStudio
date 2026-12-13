@@ -13,7 +13,9 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly SceneTreeSearchSession _searchSession;
         private readonly object _stateLock = new();
         private readonly HashSet<GameObjectNode> _observedVisibleNodes = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<ContainerTreeNode> _observedVisibleContainerNodes = new(ReferenceEqualityComparer.Instance);
         private bool _suppressVisibleRebuild;
+        private bool _suppressVisibleContainerRebuild;
 
         private IReadOnlyList<GameObjectNode> _rootNodesSource = Array.Empty<GameObjectNode>();
         private GameObjectNode[]? _appliedMatches;
@@ -57,6 +59,7 @@ namespace AssetStudio.Avalonia.ViewModels
             Nodes = new BulkObservableCollection<GameObjectNode>();
             VisibleNodes = new BulkObservableCollection<GameObjectNode>();
             ContainerNodes = new BulkObservableCollection<ContainerTreeNode>();
+            VisibleContainerNodes = new BulkObservableCollection<ContainerTreeNode>();
 
             ShowScenesModeCommand = new RelayCommand(() => SetActiveMode(SceneHierarchyViewMode.Scenes));
             ShowContainersModeCommand = new RelayCommand(() => SetActiveMode(SceneHierarchyViewMode.Containers));
@@ -88,8 +91,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public BulkObservableCollection<ContainerTreeNode> ContainerNodes { get; }
 
+        public BulkObservableCollection<ContainerTreeNode> VisibleContainerNodes { get; }
+
         public event Action? VisibleNodesRebuilding;
         public event Action? VisibleNodesRebuilt;
+        public event Action? VisibleContainerNodesRebuilding;
+        public event Action? VisibleContainerNodesRebuilt;
 
         public IReadOnlyList<GameObjectNode> RootNodes => _rootNodesSource;
 
@@ -490,6 +497,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     ContainerNodes.ReplaceAll(roots);
                 }
 
+                RebuildVisibleContainerNodesInternal();
                 UpdateModeSummaryText();
             });
         }
@@ -501,7 +509,87 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            _containerIndex.MaterializeFolderChildren(folderNode, HandleContainerFolderExpanded);
+            _suppressVisibleContainerRebuild = true;
+            try
+            {
+                _containerIndex.MaterializeFolderChildren(folderNode, HandleContainerFolderExpanded);
+            }
+            finally
+            {
+                _suppressVisibleContainerRebuild = false;
+            }
+        }
+
+        private void RebuildVisibleContainerNodesInternal()
+        {
+            if (_suppressVisibleContainerRebuild)
+            {
+                return;
+            }
+
+            foreach (var oldNode in _observedVisibleContainerNodes)
+            {
+                oldNode.ExpansionChanged -= OnObservedContainerNodeStructureChanged;
+                oldNode.ChildrenChanged -= OnObservedContainerNodeStructureChanged;
+            }
+            _observedVisibleContainerNodes.Clear();
+
+            var flat = new List<ContainerTreeNode>(Math.Max(ContainerNodes.Count, 16));
+            var stack = new Stack<ContainerTreeNode>();
+            for (int i = ContainerNodes.Count - 1; i >= 0; i--)
+            {
+                stack.Push(ContainerNodes[i]);
+            }
+
+            while (stack.Count > 0)
+            {
+                var node = stack.Pop();
+                flat.Add(node);
+                if (_observedVisibleContainerNodes.Add(node))
+                {
+                    node.ExpansionChanged += OnObservedContainerNodeStructureChanged;
+                    node.ChildrenChanged += OnObservedContainerNodeStructureChanged;
+                }
+
+                if (node.IsExpanded && node.Children.Count > 0)
+                {
+                    var children = node.Children;
+                    for (int c = children.Count - 1; c >= 0; c--)
+                    {
+                        stack.Push(children[c]);
+                    }
+                }
+            }
+
+            VisibleContainerNodesRebuilding?.Invoke();
+            if (flat.Count == 0)
+            {
+                if (VisibleContainerNodes.Count > 0)
+                {
+                    VisibleContainerNodes.Clear();
+                }
+            }
+            else
+            {
+                VisibleContainerNodes.ReplaceAll(flat);
+            }
+            VisibleContainerNodesRebuilt?.Invoke();
+        }
+
+        private void OnObservedContainerNodeStructureChanged(ContainerTreeNode _)
+        {
+            if (_suppressVisibleContainerRebuild)
+            {
+                return;
+            }
+
+            _dispatchToUi(() =>
+            {
+                lock (_stateLock)
+                {
+                    RebuildVisibleContainerNodesInternal();
+                }
+            });
         }
 
         public bool TryLoadMoreContainerNodes(ContainerTreeNode? loadMoreNode)
@@ -530,6 +618,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 updated.AddRange(nextPage);
                 ContainerNodes.ReplaceAll(updated);
+                RebuildVisibleContainerNodesInternal();
                 return true;
             }
 
@@ -551,6 +640,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             mergedChildren.AddRange(nextChildren);
             parent.ReplaceChildren(mergedChildren);
+            RebuildVisibleContainerNodesInternal();
             return true;
         }
 
@@ -642,6 +732,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         ? string.Create(CultureInfo.InvariantCulture, $"{result.DisplayedMatchedAssets:N0}/{result.TotalMatchedAssets:N0} matches")
                         : string.Create(CultureInfo.InvariantCulture, $"{result.TotalMatchedAssets:N0} {(result.TotalMatchedAssets == 1 ? "match" : "matches")}");
                 }
+                RebuildVisibleContainerNodesInternal();
             });
 
             return result;
@@ -666,6 +757,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     ContainerNodes.ReplaceAll(indexSnapshot.CreateRootNodes(0, HandleContainerFolderExpanded));
                 }
 
+                RebuildVisibleContainerNodesInternal();
                 UpdateModeSummaryText();
             });
         }
@@ -1126,6 +1218,17 @@ namespace AssetStudio.Avalonia.ViewModels
                     if (VisibleNodes.Count > 0)
                     {
                         VisibleNodes.Clear();
+                    }
+
+                    foreach (var oldContainer in _observedVisibleContainerNodes)
+                    {
+                        oldContainer.ExpansionChanged -= OnObservedContainerNodeStructureChanged;
+                        oldContainer.ChildrenChanged -= OnObservedContainerNodeStructureChanged;
+                    }
+                    _observedVisibleContainerNodes.Clear();
+                    if (VisibleContainerNodes.Count > 0)
+                    {
+                        VisibleContainerNodes.Clear();
                     }
 
                     if (ContainerNodes.Count > 0)
