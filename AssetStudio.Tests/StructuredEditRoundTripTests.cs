@@ -406,6 +406,90 @@ public sealed class StructuredEditRoundTripTests
     }
 
     [Fact]
+    public void NestedStructuredFields_RealUnity60005Bundle_RoundTripAndRejectManagedReferenceEdits()
+    {
+        using var temp = new TempTestDir("as-rt-nested-structured-");
+        string sourceCopy = CopyFixtureToTemp("6000.5/fixture/StandaloneWindows64/lz4/fixture", temp.Root, "source.bundle");
+        string outputPath = Path.Combine(temp.Root, "nested-edited.bundle");
+        byte[] sourceBytesBefore = File.ReadAllBytes(sourceCopy);
+
+        string serializedFileName;
+        long monoPathId;
+        AssetEditCommand nestedCommand;
+
+        using (var manager = CreateIsolatedManager())
+        {
+            manager.LoadFiles(sourceCopy);
+            var sf = Assert.Single(manager.assetsFileList);
+            serializedFileName = sf.fileName;
+            var mono = FindRichMonoBehaviour(sf);
+            monoPathId = mono.m_PathID;
+
+            var nestedTree = Assert.IsType<OrderedDictionary>(mono.ToType());
+            var nestedArray = Assert.IsAssignableFrom<IList>(nestedTree["nestedArray"]);
+            Assert.True(nestedArray.Count >= 2);
+
+            nestedCommand = AssetEditCommand.CreateGenericSerializedField(
+                mono,
+                new[]
+                {
+                    new GenericSerializedFieldPatch("nestedArray[0].id", "101"),
+                    new GenericSerializedFieldPatch("nestedArray[1].pos", "x=3.5,y=-2.5")
+                },
+                containerFilePath: sourceCopy);
+
+            var nestedValidation = nestedCommand.Validate(mono, sf);
+            Assert.True(nestedValidation.IsValid, nestedValidation.ToSummaryString());
+
+            var managedReferenceCommand = AssetEditCommand.CreateGenericSerializedField(
+                mono,
+                new[] { new GenericSerializedFieldPatch("shape.rid", "999") },
+                containerFilePath: sourceCopy);
+            var managedReferenceValidation = managedReferenceCommand.Validate(mono, sf);
+            Assert.False(managedReferenceValidation.IsValid);
+            Assert.Contains(
+                managedReferenceValidation.Issues,
+                issue => issue.Code == "MANAGED_REFERENCE_UNSUPPORTED");
+        }
+
+        EditRoundTripVerifier.WritePatchedContainerCopy(
+            sourceCopy,
+            outputPath,
+            new[] { nestedCommand },
+            UnityFsCompressionMode.Lz4);
+        Assert.Equal(sourceBytesBefore, File.ReadAllBytes(sourceCopy));
+
+        var report = EditRoundTripVerifier.VerifyRoundTrip(
+            sourceCopy,
+            outputPath,
+            new[]
+            {
+                new EditedObjectExpectation
+                {
+                    SerializedFileName = serializedFileName,
+                    PathId = monoPathId,
+                    ExpectedClassId = ClassIDType.MonoBehaviour,
+                    AssertEditedObject = (obj, _) =>
+                    {
+                        var parsed = Assert.IsType<OrderedDictionary>(obj.ToType());
+                        var nestedArray = Assert.IsAssignableFrom<IList>(parsed["nestedArray"]);
+                        var first = Assert.IsType<OrderedDictionary>(nestedArray[0]);
+                        Assert.Equal(101, Assert.IsType<int>(first["id"]));
+
+                        var second = Assert.IsType<OrderedDictionary>(nestedArray[1]);
+                        var pos = Assert.IsType<OrderedDictionary>(second["pos"]);
+                        Assert.Equal(3.5f, Assert.IsType<float>(pos["x"]), precision: 5);
+                        Assert.Equal(-2.5f, Assert.IsType<float>(pos["y"]), precision: 5);
+                    }
+                }
+            });
+
+        Assert.True(report.Passed, report.ToSummaryString());
+        Assert.Equal(1, report.EditedObjectsVerified);
+        Assert.Equal(report.TotalObjectsVerified - 1, report.UntouchedObjectsVerified);
+    }
+
+    [Fact]
     public void AudioAnimationAndRawPayloadTypedEdits_RealUnity60005Bundle_RoundTripAndEnforceExperimentalOptIn()
     {
         using var temp = new TempTestDir("as-rt-audio-anim-");

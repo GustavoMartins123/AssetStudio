@@ -2928,7 +2928,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            if (node.m_Type is "TypelessData" or "map" or "ReferencedObject" or "ManagedReferencesRegistry")
+            if (node.m_Type is "TypelessData" or "map" or "ReferencedObject"
+                || IsManagedReferenceType(node.m_Type))
             {
                 i = nodeEnd - 1;
                 return;
@@ -3007,7 +3008,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            if (elemNode.m_Type is "TypelessData" or "map" or "ReferencedObject" or "ManagedReferencesRegistry")
+            if (elemNode.m_Type is "TypelessData" or "map" or "ReferencedObject"
+                || IsManagedReferenceType(elemNode.m_Type))
             {
                 return;
             }
@@ -3037,6 +3039,10 @@ namespace AssetStudio.Avalonia.ViewModels
             !string.IsNullOrWhiteSpace(typeName)
             && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
             && typeName.EndsWith('>');
+
+        private static bool IsManagedReferenceType(string? typeName) =>
+            string.Equals(typeName, "ManagedReference", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "ManagedReferencesRegistry", StringComparison.OrdinalIgnoreCase);
 
         private static string FormatPPtrValue(object? value)
         {

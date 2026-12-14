@@ -4036,6 +4036,18 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
+        if (IsManagedReferenceType(node.m_Type))
+        {
+            ReportUnsupportedManagedReferenceTargets(
+                currentPath,
+                node.m_Type,
+                patchMap,
+                matchedPaths,
+                issues);
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            return;
+        }
+
         int nodeEnd = nextSibling[i];
         if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
         {
@@ -4191,6 +4203,18 @@ internal static class TypeTreeFieldPatcher
                 matchedPaths.Add(elemPath);
                 ValidateScalarPatch(node, patch, elemPath, issues);
             }
+            return;
+        }
+
+        if (IsManagedReferenceType(node.m_Type))
+        {
+            ReportUnsupportedManagedReferenceTargets(
+                elemPath,
+                node.m_Type,
+                patchMap,
+                matchedPaths,
+                issues);
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
             return;
         }
 
@@ -4399,6 +4423,22 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
+        if (IsManagedReferenceType(node.m_Type))
+        {
+            if (patchMap.Keys.Any(k => k == currentPath
+                || k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException(
+                    $"Direct editing of '{node.m_Type}' field '{currentPath}' requires an explicit managed-reference contract.");
+            }
+
+            long startPos = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            return;
+        }
+
         if (patchMap.TryGetValue(currentPath, out var compositePatch))
         {
             if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var contract))
@@ -4592,6 +4632,22 @@ internal static class TypeTreeFieldPatcher
             {
                 outMs.Write(sourceBytes, checked((int)startPos), checked((int)(endPos - startPos)));
             }
+            return;
+        }
+
+        if (IsManagedReferenceType(node.m_Type))
+        {
+            if (patchMap.Keys.Any(k => k == elemPath
+                || k.StartsWith(elemPath + ".", StringComparison.Ordinal)
+                || k.StartsWith(elemPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException(
+                    $"Direct editing of '{node.m_Type}' field '{elemPath}' requires an explicit managed-reference contract.");
+            }
+
+            long startPos = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
+            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
             return;
         }
 
@@ -4842,6 +4898,10 @@ internal static class TypeTreeFieldPatcher
         && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
         && typeName.EndsWith('>');
 
+    private static bool IsManagedReferenceType(string? typeName) =>
+        string.Equals(typeName, "ManagedReference", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(typeName, "ManagedReferencesRegistry", StringComparison.OrdinalIgnoreCase);
+
     private static bool TryGetPPtrLayout(
         List<TypeTreeNode> nodes,
         int[] nextSibling,
@@ -4982,6 +5042,27 @@ internal static class TypeTreeFieldPatcher
                 "UNSUPPORTED_PPTR_LAYOUT",
                 AssetEditValidationSeverity.Error,
                 $"PPtr field '{currentPath}' has an unsupported TypeTree layout: {layoutError}",
+                targetPath));
+        }
+    }
+
+    private static void ReportUnsupportedManagedReferenceTargets(
+        string currentPath,
+        string typeName,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues)
+    {
+        foreach (string targetPath in patchMap.Keys.Where(k =>
+                     k == currentPath
+                     || k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                     || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+        {
+            matchedPaths.Add(targetPath);
+            issues.Add(new AssetEditValidationIssue(
+                "MANAGED_REFERENCE_UNSUPPORTED",
+                AssetEditValidationSeverity.Error,
+                $"Direct generic editing of '{typeName}' field '{targetPath}' requires an explicit managed-reference registry contract.",
                 targetPath));
         }
     }
