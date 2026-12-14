@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional version tag for artifact naming (e.g. v0.25.0). Leave empty to auto-resolve from git release tags / DefaultReleaseVersion.'
+        description: 'Optional version tag for artifact naming (e.g. v0.25.1). Leave empty to auto-resolve from git release tags / DefaultReleaseVersion.'
         required: false
         type: string
         default: ''
@@ -125,7 +125,7 @@ jobs:
               }
 
               if ([string]::IsNullOrWhiteSpace($raw)) {
-                $raw = "0.25.0"
+                $raw = "0.25.1"
               }
             }
           }
@@ -329,7 +329,7 @@ jobs:
                   raw="$default_ver"
                 fi
               fi
-              raw="${raw:-0.25.0}"
+              raw="${raw:-0.25.1}"
             fi
           fi
 
