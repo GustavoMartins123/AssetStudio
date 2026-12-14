@@ -2934,6 +2934,14 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            if (StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var compositeContract)
+                && container.Contains(node.m_Name)
+                && container[node.m_Name] is IDictionary compositeValue
+                && StructuredCompositeValue.TryFormat(compositeValue, compositeContract, out string compositeText))
+            {
+                output.Add(new ExtractedScalarField(currentPath, node.m_Type, compositeText));
+            }
+
             if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
             {
                 int arrayEnd = nextSibling[i + 1];
@@ -3002,6 +3010,13 @@ namespace AssetStudio.Avalonia.ViewModels
             if (elemNode.m_Type is "TypelessData" or "map" or "ReferencedObject" or "ManagedReferencesRegistry")
             {
                 return;
+            }
+
+            if (StructuredCompositeValue.TryGetContract(nodes, nextSibling, elemNodeIdx, out var compositeContract)
+                && elemValue is IDictionary compositeValue
+                && StructuredCompositeValue.TryFormat(compositeValue, compositeContract, out string compositeText))
+            {
+                output.Add(new ExtractedScalarField(elemPath, elemNode.m_Type, compositeText));
             }
 
             if (elemNodeIdx + 1 < elemEnd && nodes[elemNodeIdx + 1].m_Type == "Array")

@@ -176,6 +176,57 @@ public sealed class StructuredEditWorkbenchUiTests
     }
 
     [Fact]
+    public async Task StageAndCommit_CompositeVector3Field_UsesStrictContractAndPreservesRoundTrip()
+    {
+        using var temp = new TempTestDir("as-wb-composite-");
+        string bundleCopy = CopyFixtureToTemp(BundleFixtureRelativePath, temp.Root, "composite_bundle.unity3d");
+        string outputCopy = Path.Combine(temp.Root, "composite_edited.unity3d");
+        string journalDir = Path.Combine(temp.Root, "journals");
+        byte[] originalBytes = File.ReadAllBytes(bundleCopy);
+
+        using var vm = new StructuredEditWorkbenchViewModel(
+            initialContainerFilePath: bundleCopy,
+            journalDirectoryPath: journalDir);
+        Assert.True(vm.ProbeContainer());
+
+        var transform = vm.EditableObjects.First(o => o.ClassId == ClassIDType.Transform);
+        vm.SelectedObject = transform;
+
+        var positionField = vm.EditableFields.Single(f => f.FieldPath == "m_LocalPosition");
+        Assert.Contains("Vector3", positionField.TypeName, StringComparison.Ordinal);
+        Assert.Matches("^x=-?[0-9]+(?:\\.[0-9]+)?,y=-?[0-9]+(?:\\.[0-9]+)?,z=-?[0-9]+(?:\\.[0-9]+)?$", positionField.CurrentValueText);
+        Assert.Contains(vm.EditableFields, f => f.FieldPath == "m_LocalPosition.x");
+
+        Assert.False(vm.StageFieldEdit("m_LocalPosition", "12.5,-3.25,7.75"));
+        Assert.Empty(vm.StagedEdits);
+        Assert.Contains(vm.ValidationIssues, i => i.Code == "INVALID_COMPOSITE_VALUE");
+
+        positionField.CurrentValueText = "x=12.5,y=-3.25,z=7.75";
+        var positionXField = vm.EditableFields.Single(f => f.FieldPath == "m_LocalPosition.x");
+        positionXField.CurrentValueText = "99";
+        Assert.False(vm.StageFieldEdit());
+        Assert.Empty(vm.StagedEdits);
+        Assert.Contains(vm.ValidationIssues, i => i.Code == "COMPOSITE_COMPONENT_CONFLICT");
+
+        positionXField.ResetToOriginal();
+        Assert.True(vm.StageFieldEdit("m_LocalPosition", "x=12.5,y=-3.25,z=7.75"));
+        Assert.Single(vm.StagedEdits);
+        Assert.Equal(AssetEditCommandKind.GenericSerializedField, vm.StagedEdits[0].Kind);
+
+        vm.CommitMode = StructuredEditCommitMode.VerifiedCopy;
+        vm.OutputCopyPath = outputCopy;
+        Assert.True(await vm.ExecuteCommitAsync());
+        Assert.True(vm.VerificationPassed, vm.VerificationSummary);
+        Assert.Equal(originalBytes, File.ReadAllBytes(bundleCopy));
+
+        using var checkManager = CreateIsolatedManager();
+        checkManager.LoadFiles(outputCopy);
+        var editedTransform = Assert.IsType<Transform>(
+            Assert.Single(checkManager.assetsFileList).ObjectsDic[transform.PathId]);
+        Assert.Equal(new Vector3(12.5f, -3.25f, 7.75f), editedTransform.m_LocalPosition);
+    }
+
+    [Fact]
     public async Task StagedEditHistory_UndoRedoRestoresOrderAndCoalescingWithoutWriting()
     {
         using var temp = new TempTestDir("as-wb-undo-");

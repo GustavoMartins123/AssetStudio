@@ -81,6 +81,264 @@ public sealed record GenericSerializedFieldPatch(
     string? ExpectedTypeTreeType = null);
 
 /// <summary>
+/// Describes a small, explicitly supported Unity value-struct layout that can
+/// be edited atomically while preserving the serialized field's surrounding
+/// bytes. The contract is intentionally limited to flat float components.
+/// </summary>
+public readonly record struct StructuredCompositeContract(
+    string TypeName,
+    IReadOnlyList<string> ComponentNames);
+
+/// <summary>
+/// Shared contracts and parsing rules for atomic TypeTree value-struct edits.
+/// This helper is used by the workbench and the byte-preserving patcher so the
+/// UI text format cannot drift from the writer's validation rules.
+/// </summary>
+public static class StructuredCompositeValue
+{
+    private static readonly string[] Vector2Components = { "x", "y" };
+    private static readonly string[] Vector3Components = { "x", "y", "z" };
+    private static readonly string[] Vector4Components = { "x", "y", "z", "w" };
+    private static readonly string[] ColorComponents = { "r", "g", "b", "a" };
+    private static readonly string[] RectComponents = { "x", "y", "width", "height" };
+
+    public static bool TryGetContract(
+        IReadOnlyList<TypeTreeNode> nodes,
+        IReadOnlyList<int> nextSibling,
+        int nodeIndex,
+        out StructuredCompositeContract contract)
+    {
+        contract = default;
+        if (nodes == null
+            || nextSibling == null
+            || nextSibling.Count < nodes.Count
+            || nodeIndex < 0
+            || nodeIndex >= nodes.Count
+            || nodeIndex >= nextSibling.Count)
+        {
+            return false;
+        }
+
+        string[]? expectedComponents = nodes[nodeIndex].m_Type switch
+        {
+            "Vector2f" or "Vector2" => Vector2Components,
+            "Vector3f" or "Vector3" => Vector3Components,
+            "Vector4f" or "Vector4" => Vector4Components,
+            "Quaternionf" or "Quaternion" => Vector4Components,
+            "ColorRGBA" or "Color" => ColorComponents,
+            "Rectf" or "Rect" => RectComponents,
+            _ => null
+        };
+
+        if (expectedComponents == null)
+        {
+            return false;
+        }
+
+        int nodeEnd = nextSibling[nodeIndex];
+        if (nodeEnd < nodeIndex + 1
+            || nodeEnd > nodes.Count
+            || nodeEnd - nodeIndex - 1 != expectedComponents.Length)
+        {
+            return false;
+        }
+
+        for (int component = 0; component < expectedComponents.Length; component++)
+        {
+            TypeTreeNode child = nodes[nodeIndex + 1 + component];
+            if (child.m_Type != "float"
+                || child.m_Name != expectedComponents[component]
+                || nextSibling[nodeIndex + 1 + component] != nodeIndex + 2 + component)
+            {
+                return false;
+            }
+        }
+
+        contract = new StructuredCompositeContract(nodes[nodeIndex].m_Type, expectedComponents);
+        return true;
+    }
+
+    internal static bool TryGetContractByComponentNames(
+        IReadOnlyList<string> componentNames,
+        out StructuredCompositeContract contract)
+    {
+        contract = default;
+        if (componentNames == null)
+        {
+            return false;
+        }
+
+        string[]? expected = componentNames.Count switch
+        {
+            2 when componentNames.SequenceEqual(Vector2Components, StringComparer.Ordinal) => Vector2Components,
+            3 when componentNames.SequenceEqual(Vector3Components, StringComparer.Ordinal) => Vector3Components,
+            4 when componentNames.SequenceEqual(Vector4Components, StringComparer.Ordinal) => Vector4Components,
+            4 when componentNames.SequenceEqual(ColorComponents, StringComparer.Ordinal) => ColorComponents,
+            4 when componentNames.SequenceEqual(RectComponents, StringComparer.Ordinal) => RectComponents,
+            _ => null
+        };
+
+        if (expected == null)
+        {
+            return false;
+        }
+
+        contract = new StructuredCompositeContract("verified", expected);
+        return true;
+    }
+
+    public static bool TryParse(
+        string? text,
+        StructuredCompositeContract contract,
+        out float[] values,
+        out string error)
+    {
+        values = Array.Empty<float>();
+        error = string.Empty;
+        if (contract.ComponentNames == null || contract.ComponentNames.Count == 0)
+        {
+            error = "The composite contract has no components.";
+            return false;
+        }
+
+        string[] parts = (text ?? string.Empty).Split(',', StringSplitOptions.None);
+        if (parts.Length != contract.ComponentNames.Count)
+        {
+            error = FormatExpected(contract);
+            return false;
+        }
+
+        var parsed = new float[contract.ComponentNames.Count];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string part = parts[i].Trim();
+            int equals = part.IndexOf('=');
+            if (equals <= 0 || equals != part.LastIndexOf('='))
+            {
+                error = FormatExpected(contract);
+                return false;
+            }
+
+            string name = part[..equals].Trim();
+            if (!string.Equals(name, contract.ComponentNames[i], StringComparison.Ordinal))
+            {
+                error = FormatExpected(contract);
+                return false;
+            }
+
+            string valueText = part[(equals + 1)..].Trim();
+            if (!float.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed[i])
+                || !float.IsFinite(parsed[i]))
+            {
+                error = $"'{valueText}' is not a valid finite invariant-culture float for '{name}'.";
+                return false;
+            }
+        }
+
+        values = parsed;
+        return true;
+    }
+
+    public static bool TryFormat(
+        IDictionary? value,
+        StructuredCompositeContract contract,
+        out string text)
+    {
+        text = string.Empty;
+        if (value == null || value.Count != contract.ComponentNames.Count)
+        {
+            return false;
+        }
+
+        var values = new float[contract.ComponentNames.Count];
+        for (int i = 0; i < contract.ComponentNames.Count; i++)
+        {
+            string name = contract.ComponentNames[i];
+            if (!value.Contains(name))
+            {
+                return false;
+            }
+
+            try
+            {
+                values[i] = Convert.ToSingle(value[name], CultureInfo.InvariantCulture);
+                if (!float.IsFinite(values[i]))
+                {
+                    return false;
+                }
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException)
+            {
+                return false;
+            }
+        }
+
+        text = Format(values, contract);
+        return true;
+    }
+
+    public static bool Matches(
+        IDictionary? value,
+        StructuredCompositeContract contract,
+        string? expectedText)
+    {
+        if (!TryParse(expectedText, contract, out float[] expected, out _)
+            || value == null
+            || value.Count != contract.ComponentNames.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < contract.ComponentNames.Count; i++)
+        {
+            string name = contract.ComponentNames[i];
+            if (!value.Contains(name))
+            {
+                return false;
+            }
+
+            float actual;
+            try
+            {
+                actual = Convert.ToSingle(value[name], CultureInfo.InvariantCulture);
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException)
+            {
+                return false;
+            }
+
+            if (BitConverter.SingleToInt32Bits(actual) != BitConverter.SingleToInt32Bits(expected[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static string Format(
+        IReadOnlyList<float> values,
+        StructuredCompositeContract contract)
+    {
+        if (values == null || values.Count != contract.ComponentNames.Count)
+        {
+            throw new ArgumentException("The value count does not match the composite contract.", nameof(values));
+        }
+
+        return string.Join(",", Enumerable.Range(0, values.Count).Select(i =>
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{contract.ComponentNames[i]}={values[i]:G9}")));
+    }
+
+    private static string FormatExpected(StructuredCompositeContract contract) =>
+        $"Expected '{FormatComponentNames(contract)}'.";
+
+    private static string FormatComponentNames(StructuredCompositeContract contract) =>
+        string.Join(",", contract.ComponentNames.Select(static name => $"{name}=<float>"));
+}
+
+/// <summary>
 /// Non-throwing parameter carrier for Texture2D replacement validation when inputs have not yet been
 /// validated into a <see cref="Texture2DReplacementSpec"/>.
 /// </summary>
@@ -3849,13 +4107,25 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
-        if (patchMap.ContainsKey(currentPath))
+        if (patchMap.TryGetValue(currentPath, out var compositePatch))
         {
-            issues.Add(new AssetEditValidationIssue(
-                "NON_LEAF_FIELD_TARGET",
-                AssetEditValidationSeverity.Error,
-                $"Cannot assign a scalar value directly to composite struct '{currentPath}' ({node.m_Type}); specify a leaf member path.",
-                currentPath));
+            matchedPaths.Add(currentPath);
+            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var contract))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_COMPOSITE_LAYOUT",
+                    AssetEditValidationSeverity.Error,
+                    $"Composite field '{currentPath}' ({node.m_Type}) does not match a supported flat-float layout.",
+                    currentPath));
+            }
+            else
+            {
+                ValidateCompositePatch(node, contract, compositePatch, currentPath, issues);
+            }
+
+            ReportCompositeComponentTargets(currentPath, patchMap, matchedPaths, issues);
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            return;
         }
 
         string structPrefix = currentPath + ".";
@@ -3921,6 +4191,27 @@ internal static class TypeTreeFieldPatcher
                 matchedPaths.Add(elemPath);
                 ValidateScalarPatch(node, patch, elemPath, issues);
             }
+            return;
+        }
+
+        if (patchMap.TryGetValue(elemPath, out var compositePatch))
+        {
+            matchedPaths.Add(elemPath);
+            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, elemIndex, out var contract))
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_COMPOSITE_LAYOUT",
+                    AssetEditValidationSeverity.Error,
+                    $"Composite field '{elemPath}' ({node.m_Type}) does not match a supported flat-float layout.",
+                    elemPath));
+            }
+            else
+            {
+                ValidateCompositePatch(node, contract, compositePatch, elemPath, issues);
+            }
+
+            ReportCompositeComponentTargets(elemPath, patchMap, matchedPaths, issues);
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
             return;
         }
 
@@ -4108,6 +4399,56 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
+        if (patchMap.TryGetValue(currentPath, out var compositePatch))
+        {
+            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var contract))
+            {
+                throw new NotSupportedException(
+                    $"Composite field '{currentPath}' ({node.m_Type}) does not match a supported flat-float layout.");
+            }
+
+            int nodeIndex = i;
+            if (!TryCaptureCompositeField(
+                    nodes,
+                    nextSibling,
+                    reader,
+                    ref i,
+                    nodeIndex,
+                    contract,
+                    out var layout,
+                    out string layoutError))
+            {
+                throw new InvalidDataException(
+                    $"Composite field '{currentPath}' has an invalid serialized layout: {layoutError}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(compositePatch.ExpectedTypeTreeType)
+                && !string.Equals(compositePatch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{compositePatch.ExpectedTypeTreeType}'.");
+            }
+
+            WriteCompositeValue(
+                outMs,
+                sourceBytes,
+                layout,
+                contract,
+                compositePatch.ValueText,
+                currentPath);
+            appliedPaths.Add(currentPath);
+
+            foreach (string componentPath in patchMap.Keys.Where(k =>
+                         k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                         || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException(
+                    $"Composite field '{currentPath}' must be edited as a complete value. Component path '{componentPath}' is not supported together with the composite value.");
+            }
+
+            return;
+        }
+
         int nodeEnd = nextSibling[i];
         if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
         {
@@ -4254,6 +4595,56 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
+        if (patchMap.TryGetValue(elemPath, out var compositePatch))
+        {
+            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, elemIndex, out var contract))
+            {
+                throw new NotSupportedException(
+                    $"Composite field '{elemPath}' ({node.m_Type}) does not match a supported flat-float layout.");
+            }
+
+            int nodeIndex = elemIndex;
+            if (!TryCaptureCompositeField(
+                    nodes,
+                    nextSibling,
+                    reader,
+                    ref elemIndex,
+                    nodeIndex,
+                    contract,
+                    out var layout,
+                    out string layoutError))
+            {
+                throw new InvalidDataException(
+                    $"Composite field '{elemPath}' has an invalid serialized layout: {layoutError}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(compositePatch.ExpectedTypeTreeType)
+                && !string.Equals(compositePatch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"Field '{elemPath}' has TypeTree type '{node.m_Type}', expected '{compositePatch.ExpectedTypeTreeType}'.");
+            }
+
+            WriteCompositeValue(
+                outMs,
+                sourceBytes,
+                layout,
+                contract,
+                compositePatch.ValueText,
+                elemPath);
+            appliedPaths.Add(elemPath);
+
+            foreach (string componentPath in patchMap.Keys.Where(k =>
+                         k.StartsWith(elemPath + ".", StringComparison.Ordinal)
+                         || k.StartsWith(elemPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException(
+                    $"Composite field '{elemPath}' must be edited as a complete value. Component path '{componentPath}' is not supported together with the composite value.");
+            }
+
+            return;
+        }
+
         int nodeEnd = nextSibling[elemIndex];
         string prefix = elemPath + ".";
         if (!patchMap.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)))
@@ -4283,6 +4674,168 @@ internal static class TypeTreeFieldPatcher
         int PathIdOffset,
         int PathIdByteSize,
         int SerializedSize);
+
+    private readonly record struct CompositeComponentLayout(int RelativeOffset);
+
+    private readonly record struct CompositeFieldLayout(
+        long FieldStart,
+        long FieldEnd,
+        IReadOnlyList<CompositeComponentLayout> Components);
+
+    private static void ValidateCompositePatch(
+        TypeTreeNode node,
+        StructuredCompositeContract contract,
+        GenericSerializedFieldPatch patch,
+        string fieldPath,
+        List<AssetEditValidationIssue> issues)
+    {
+        if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+            && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "FIELD_TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"Field '{fieldPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.",
+                fieldPath));
+            return;
+        }
+
+        if (!StructuredCompositeValue.TryParse(patch.ValueText, contract, out _, out string error))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "INVALID_COMPOSITE_VALUE",
+                AssetEditValidationSeverity.Error,
+                $"Cannot parse composite value for '{fieldPath}' ({node.m_Type}): {error}",
+                fieldPath));
+        }
+    }
+
+    private static void ReportCompositeComponentTargets(
+        string currentPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues)
+    {
+        foreach (string componentPath in patchMap.Keys.Where(k =>
+                     k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                     || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+        {
+            matchedPaths.Add(componentPath);
+            issues.Add(new AssetEditValidationIssue(
+                "COMPOSITE_COMPONENT_CONFLICT",
+                AssetEditValidationSeverity.Error,
+                $"Composite field '{currentPath}' must be edited as a complete value. Component path '{componentPath}' cannot be staged together with it.",
+                componentPath));
+        }
+    }
+
+    private static bool TryCaptureCompositeField(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        ref int nodeIndex,
+        int originalNodeIndex,
+        StructuredCompositeContract contract,
+        out CompositeFieldLayout layout,
+        out string error)
+    {
+        layout = default;
+        error = string.Empty;
+        if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, originalNodeIndex, out _))
+        {
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref nodeIndex);
+            error = "The TypeTree node does not match a supported composite contract.";
+            return false;
+        }
+
+        long fieldStart = reader.Position;
+        int nodeEnd = nextSibling[originalNodeIndex];
+        var components = new List<CompositeComponentLayout>(contract.ComponentNames.Count);
+        int childIndex = originalNodeIndex + 1;
+        for (int component = 0; component < contract.ComponentNames.Count; component++)
+        {
+            if (childIndex >= nodeEnd)
+            {
+                error = "The TypeTree ended before all composite components were read.";
+                return false;
+            }
+
+            long componentStart = reader.Position;
+            int childCursor = childIndex;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref childCursor);
+            long componentEnd = reader.Position;
+            if (componentEnd - componentStart != sizeof(float))
+            {
+                error = $"Component '{contract.ComponentNames[component]}' consumed {componentEnd - componentStart} bytes instead of 4.";
+                return false;
+            }
+
+            components.Add(new CompositeComponentLayout(
+                checked((int)(componentStart - fieldStart))));
+            childIndex = childCursor + 1;
+        }
+
+        if (childIndex != nodeEnd)
+        {
+            error = "The TypeTree composite contains unexpected child nodes.";
+            return false;
+        }
+
+        if ((nodes[originalNodeIndex].m_MetaFlag & 0x4000) != 0)
+        {
+            reader.AlignStream();
+        }
+
+        long fieldEnd = reader.Position;
+        nodeIndex = nodeEnd - 1;
+        layout = new CompositeFieldLayout(fieldStart, fieldEnd, components);
+        return true;
+    }
+
+    private static void WriteCompositeValue(
+        MemoryStream outMs,
+        byte[] sourceBytes,
+        CompositeFieldLayout layout,
+        StructuredCompositeContract contract,
+        string text,
+        string fieldPath)
+    {
+        if (!StructuredCompositeValue.TryParse(text, contract, out float[] values, out string error))
+        {
+            throw new InvalidDataException(
+                $"Cannot parse composite value for '{fieldPath}' ({contract.TypeName}): {error}");
+        }
+
+        long fieldLength = layout.FieldEnd - layout.FieldStart;
+        if (fieldLength < 0 || fieldLength > int.MaxValue)
+        {
+            throw new InvalidDataException($"Composite field '{fieldPath}' has an invalid serialized length.");
+        }
+
+        int start = checked((int)layout.FieldStart);
+        int length = checked((int)fieldLength);
+        if (start < 0 || start > sourceBytes.Length - length)
+        {
+            throw new InvalidDataException($"Composite field '{fieldPath}' is outside the serialized object bytes.");
+        }
+
+        byte[] fieldBytes = sourceBytes.AsSpan(start, length).ToArray();
+        for (int i = 0; i < values.Length; i++)
+        {
+            int offset = layout.Components[i].RelativeOffset;
+            if (offset < 0 || offset > fieldBytes.Length - sizeof(float))
+            {
+                throw new InvalidDataException(
+                    $"Composite field '{fieldPath}' component '{contract.ComponentNames[i]}' is outside its serialized layout.");
+            }
+
+            BinaryPrimitives.WriteSingleLittleEndian(
+                fieldBytes.AsSpan(offset, sizeof(float)),
+                values[i]);
+        }
+
+        outMs.Write(fieldBytes);
+    }
 
     private static bool IsPPtrType(string? typeName) =>
         !string.IsNullOrWhiteSpace(typeName)
@@ -4764,6 +5317,11 @@ internal static class TypeTreeFieldPatcher
         {
             matches = actualFileId == expectedFileId && actualPathId == expectedPathId;
         }
+        else if (current is IDictionary compositeDict
+            && TryCreateCompositeContractFromText(compositeDict, expectedText, out var contract))
+        {
+            matches = StructuredCompositeValue.Matches(compositeDict, contract, expectedText);
+        }
         else
         {
             matches = current switch
@@ -4789,6 +5347,45 @@ internal static class TypeTreeFieldPatcher
         {
             throw new InvalidDataException($"Verification mismatch at '{fieldPath}': read back '{current}', expected '{expectedText}'.");
         }
+    }
+
+    private static bool TryCreateCompositeContractFromText(
+        IDictionary value,
+        string? expectedText,
+        out StructuredCompositeContract contract)
+    {
+        contract = default;
+        if (value == null || string.IsNullOrWhiteSpace(expectedText))
+        {
+            return false;
+        }
+
+        string[] parts = expectedText.Split(',', StringSplitOptions.None);
+        if (parts.Length == 0 || parts.Length != value.Count)
+        {
+            return false;
+        }
+
+        var names = new string[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string part = parts[i].Trim();
+            int equals = part.IndexOf('=');
+            if (equals <= 0 || equals != part.LastIndexOf('='))
+            {
+                return false;
+            }
+
+            string name = part[..equals].Trim();
+            if (name.Length == 0 || !value.Contains(name))
+            {
+                return false;
+            }
+
+            names[i] = name;
+        }
+
+        return StructuredCompositeValue.TryGetContractByComponentNames(names, out contract);
     }
 
     private static IEnumerable<(string Name, int? Index)> SplitPathSegments(string path)
