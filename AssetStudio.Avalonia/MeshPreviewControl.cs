@@ -40,7 +40,13 @@ namespace AssetStudio.Avalonia
         private Vector3[][]? animatedMeshNormals;
         private Vector3[]? pendingMeshVertices;
         private Vector3[]? pendingMeshNormals;
-        private Vector3[]? dynamicSkinNormalsScratch;
+        private readonly Vector3[]?[] dynamicSkinVerticesBuffers = new Vector3[]?[2];
+        private readonly Vector3[]?[] dynamicSkinNormalsBuffers = new Vector3[]?[2];
+        private int dynamicSkinBufferIndex;
+        private Vector3[]?[]? dynamicCompositeMorphPosScratch;
+        private Vector3[]?[]? dynamicCompositeMorphNormScratch;
+        private Vector3[]? dynamicSingleMorphPosScratch;
+        private Vector3[]? dynamicSingleMorphNormScratch;
         private readonly object meshLock = new object();
         private float previewMeshDensityPercent = PreviewMeshSimplifier.DefaultDensityPercent;
         private Mesh? avatarReferenceMeshSource;

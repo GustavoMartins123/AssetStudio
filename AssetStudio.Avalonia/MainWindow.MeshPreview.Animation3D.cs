@@ -188,6 +188,57 @@ internal sealed class PreparedAnimationRigData
             && AvatarDeformChainMask[avatarNodeIdx];
     }
 
+    public long EstimateRetainedBytes()
+    {
+        long bytes = 1024L;
+        if (SourceVertexData != null)
+        {
+            bytes += SourceVertexData.LongLength * 12L;
+        }
+
+        if (Mesh != null)
+        {
+            var meshBufferBytes = (long)Math.Max(0, Mesh.m_VertexCount) * 48L + (Mesh.m_Indices?.Count ?? 0) * 4L;
+            bytes += Math.Max(Mesh.EstimateTotalRetainedByteSize(), meshBufferBytes);
+        }
+
+        if (Skeleton != null)
+        {
+            bytes += (Skeleton.RestBonePositions?.LongLength ?? 0L) * 12L;
+            bytes += (Skeleton.BindPoseInverses?.LongLength ?? 0L) * 64L;
+            bytes += (Skeleton.MeshBoneToSkelNode?.LongLength ?? 0L) * 4L;
+            bytes += (Skeleton.MeshParentIndices?.LongLength ?? 0L) * 4L;
+            bytes += (Skeleton.AvatarParentIndices?.LongLength ?? 0L) * 4L;
+            bytes += (Skeleton.SkelNodeToMeshBone?.LongLength ?? 0L) * 4L;
+            bytes += (Skeleton.MeshBoneNames?.LongLength ?? 0L) * 32L;
+            bytes += (Skeleton.AvatarNodeNames?.LongLength ?? 0L) * 32L;
+            bytes += (Skeleton.MeshBoneHashToIdx?.Count ?? 0) * 24L;
+            bytes += (Skeleton.AvatarNodeHashToIdx?.Count ?? 0) * 24L;
+        }
+
+        bytes += (MeshBonePathToIdx?.Count ?? 0) * 48L;
+        bytes += (DirectBindingPathToMeshBoneIdx?.Count ?? 0) * 24L;
+        bytes += (AvatarNodePathToIdx?.Count ?? 0) * 48L;
+        bytes += (DirectBindingPathToAvatarNodeIdx?.Count ?? 0) * 24L;
+        bytes += WeightedBoneMask?.LongLength ?? 0L;
+        bytes += DeformChainMask?.LongLength ?? 0L;
+        bytes += AvatarWeightedNodeMask?.LongLength ?? 0L;
+        bytes += AvatarDeformChainMask?.LongLength ?? 0L;
+
+        lock (_meshGeometryGate)
+        {
+            if (_cachedReferenceMesh != null)
+            {
+                bytes += (_cachedReferenceMesh.Vertices?.LongLength ?? 0L) * 12L;
+                bytes += (_cachedReferenceMesh.Indices?.LongLength ?? 0L) * 4L;
+                bytes += (_cachedReferenceMesh.SourceVertexIndices?.LongLength ?? 0L) * 4L;
+                bytes += (_cachedReferenceMesh.SubMeshIndexCounts?.LongLength ?? 0L) * 4L;
+            }
+        }
+
+        return Math.Max(1024L, bytes);
+    }
+
     public PreviewMeshGeometry? GetOrBuildReferenceMesh(float densityPercent)
     {
         if (SourceVertexData == null || SourceVertexData.Length == 0)
@@ -363,29 +414,50 @@ internal sealed class PreparedAnimationRigData
 
 internal sealed class AnimationRigPreviewCache
 {
+    public const long DefaultMaxRigCacheBytes = 128L * 1024 * 1024;
+
     private readonly object _gate = new();
     private readonly int _maxRigEntries;
     private readonly int _maxClipEntries;
-    private readonly Dictionary<string, LinkedListNode<(string Key, PreparedAnimationRigData Value)>> _rigMap;
-    private readonly LinkedList<(string Key, PreparedAnimationRigData Value)> _rigLru = new();
+    private readonly long _maxEstimatedBytes;
+    private readonly Dictionary<string, LinkedListNode<(string Key, PreparedAnimationRigData Value, long EstimatedBytes)>> _rigMap;
+    private readonly LinkedList<(string Key, PreparedAnimationRigData Value, long EstimatedBytes)> _rigLru = new();
     private readonly Dictionary<string, LinkedListNode<(string ClipKey, string RigKey)>> _clipTargetMap;
     private readonly LinkedList<(string ClipKey, string RigKey)> _clipTargetLru = new();
-    private readonly Dictionary<string, LinkedListNode<(string Key, AvatarDefaultSkeletonData Value)>> _skeletonMap;
-    private readonly LinkedList<(string Key, AvatarDefaultSkeletonData Value)> _skeletonLru = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, AvatarDefaultSkeletonData Value, long EstimatedBytes)>> _skeletonMap;
+    private readonly LinkedList<(string Key, AvatarDefaultSkeletonData Value, long EstimatedBytes)> _skeletonLru = new();
+    private long _currentRigEstimatedBytes;
+    private long _currentSkeletonEstimatedBytes;
     private long _hitCount;
     private long _missCount;
 
-    public AnimationRigPreviewCache(int maxRigEntries = 16, int maxClipEntries = 64)
+    public AnimationRigPreviewCache(
+        int maxRigEntries = 16,
+        int maxClipEntries = 64,
+        long maxEstimatedBytes = DefaultMaxRigCacheBytes)
     {
         _maxRigEntries = Math.Max(1, maxRigEntries);
         _maxClipEntries = Math.Max(1, maxClipEntries);
-        _rigMap = new Dictionary<string, LinkedListNode<(string Key, PreparedAnimationRigData Value)>>(StringComparer.Ordinal);
+        _maxEstimatedBytes = Math.Max(0L, maxEstimatedBytes);
+        _rigMap = new Dictionary<string, LinkedListNode<(string Key, PreparedAnimationRigData Value, long EstimatedBytes)>>(StringComparer.Ordinal);
         _clipTargetMap = new Dictionary<string, LinkedListNode<(string ClipKey, string RigKey)>>(StringComparer.Ordinal);
-        _skeletonMap = new Dictionary<string, LinkedListNode<(string Key, AvatarDefaultSkeletonData Value)>>(StringComparer.Ordinal);
+        _skeletonMap = new Dictionary<string, LinkedListNode<(string Key, AvatarDefaultSkeletonData Value, long EstimatedBytes)>>(StringComparer.Ordinal);
     }
 
     public long HitCount => Interlocked.Read(ref _hitCount);
     public long MissCount => Interlocked.Read(ref _missCount);
+    public long MaxEstimatedBytes => _maxEstimatedBytes;
+
+    public long CurrentEstimatedBytes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _currentRigEstimatedBytes + _currentSkeletonEstimatedBytes;
+            }
+        }
+    }
 
     public int RigCount
     {
@@ -396,6 +468,86 @@ internal sealed class AnimationRigPreviewCache
                 return _rigMap.Count;
             }
         }
+    }
+
+    public int SkeletonCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _skeletonMap.Count;
+            }
+        }
+    }
+
+    internal static long EstimateDefaultSkeletonBytes(AvatarDefaultSkeletonData? skeleton)
+    {
+        if (skeleton == null)
+        {
+            return 256L;
+        }
+
+        long bytes = 512L;
+        bytes += (skeleton.ParentIndices?.LongLength ?? 0L) * 4L;
+        bytes += (skeleton.NodeNames?.LongLength ?? 0L) * 32L;
+        bytes += (skeleton.RestLocalPositions?.LongLength ?? 0L) * 12L;
+        bytes += (skeleton.RestLocalRotations?.LongLength ?? 0L) * 16L;
+        bytes += (skeleton.RestLocalScales?.LongLength ?? 0L) * 12L;
+        bytes += (skeleton.RestLocalMatrices?.LongLength ?? 0L) * 64L;
+        bytes += (skeleton.RestWorldMatrices?.LongLength ?? 0L) * 64L;
+        bytes += (skeleton.RestWorldPositions?.LongLength ?? 0L) * 12L;
+        bytes += (skeleton.NodeHashToIdx?.Count ?? 0) * 24L;
+        bytes += (skeleton.NodePathToIdx?.Count ?? 0) * 48L;
+        bytes += (skeleton.DirectBindingPathToNodeIdx?.Count ?? 0) * 24L;
+        return Math.Max(512L, bytes);
+    }
+
+    private void RefreshRigByteEstimatesUnlocked()
+    {
+        long total = 0L;
+        var node = _rigLru.First;
+        while (node != null)
+        {
+            var est = node.Value.Value.EstimateRetainedBytes();
+            if (est != node.Value.EstimatedBytes)
+            {
+                node.Value = (node.Value.Key, node.Value.Value, est);
+            }
+
+            total += est;
+            node = node.Next;
+        }
+
+        _currentRigEstimatedBytes = total;
+    }
+
+    private bool EvictOldestRigUnlocked()
+    {
+        var tail = _rigLru.Last;
+        if (tail == null)
+        {
+            return false;
+        }
+
+        _rigLru.RemoveLast();
+        _rigMap.Remove(tail.Value.Key);
+        _currentRigEstimatedBytes = Math.Max(0L, _currentRigEstimatedBytes - tail.Value.EstimatedBytes);
+        return true;
+    }
+
+    private bool EvictOldestSkeletonUnlocked()
+    {
+        var tail = _skeletonLru.Last;
+        if (tail == null)
+        {
+            return false;
+        }
+
+        _skeletonLru.RemoveLast();
+        _skeletonMap.Remove(tail.Value.Key);
+        _currentSkeletonEstimatedBytes = Math.Max(0L, _currentSkeletonEstimatedBytes - tail.Value.EstimatedBytes);
+        return true;
     }
 
     public bool TryGetRig(string rigKey, out PreparedAnimationRigData? rig)
@@ -450,27 +602,43 @@ internal sealed class AnimationRigPreviewCache
             return null;
         }
 
+        var entryBytes = EstimateDefaultSkeletonBytes(built);
         lock (_gate)
         {
-            if (_skeletonMap.TryGetValue(skeletonKey, out var existingNode))
+            if (_maxEstimatedBytes > 0)
+            {
+                RefreshRigByteEstimatesUnlocked();
+            }
+
+            if (_skeletonMap.Remove(skeletonKey, out var existingNode))
             {
                 _skeletonLru.Remove(existingNode);
-                existingNode.Value = (skeletonKey, built);
-                _skeletonLru.AddFirst(existingNode);
+                _currentSkeletonEstimatedBytes = Math.Max(0L, _currentSkeletonEstimatedBytes - existingNode.Value.EstimatedBytes);
+            }
+
+            if (_maxEstimatedBytes > 0 && entryBytes > _maxEstimatedBytes)
+            {
                 return built;
             }
 
-            while (_skeletonMap.Count >= _maxRigEntries && _skeletonLru.Last != null)
+            while (_skeletonMap.Count >= _maxRigEntries && EvictOldestSkeletonUnlocked())
             {
-                var tail = _skeletonLru.Last;
-                _skeletonLru.RemoveLast();
-                _skeletonMap.Remove(tail.Value.Key);
             }
 
-            var node = new LinkedListNode<(string Key, AvatarDefaultSkeletonData Value)>(
-                (skeletonKey, built));
+            while (_maxEstimatedBytes > 0
+                && _currentRigEstimatedBytes + _currentSkeletonEstimatedBytes + entryBytes > _maxEstimatedBytes)
+            {
+                if (!EvictOldestSkeletonUnlocked() && !EvictOldestRigUnlocked())
+                {
+                    break;
+                }
+            }
+
+            var node = new LinkedListNode<(string Key, AvatarDefaultSkeletonData Value, long EstimatedBytes)>(
+                (skeletonKey, built, entryBytes));
             _skeletonLru.AddFirst(node);
             _skeletonMap[skeletonKey] = node;
+            _currentSkeletonEstimatedBytes += entryBytes;
         }
 
         return built;
@@ -491,26 +659,42 @@ internal sealed class AnimationRigPreviewCache
             return built;
         }
 
+        var entryBytes = built.EstimateRetainedBytes();
         lock (_gate)
         {
-            if (_rigMap.TryGetValue(rigKey, out var existingNode))
+            if (_maxEstimatedBytes > 0)
+            {
+                RefreshRigByteEstimatesUnlocked();
+            }
+
+            if (_rigMap.Remove(rigKey, out var existingNode))
             {
                 _rigLru.Remove(existingNode);
-                existingNode.Value = (rigKey, built);
-                _rigLru.AddFirst(existingNode);
+                _currentRigEstimatedBytes = Math.Max(0L, _currentRigEstimatedBytes - existingNode.Value.EstimatedBytes);
+            }
+
+            if (_maxEstimatedBytes > 0 && entryBytes > _maxEstimatedBytes)
+            {
                 return built;
             }
 
-            while (_rigMap.Count >= _maxRigEntries && _rigLru.Last != null)
+            while (_rigMap.Count >= _maxRigEntries && EvictOldestRigUnlocked())
             {
-                var tail = _rigLru.Last;
-                _rigLru.RemoveLast();
-                _rigMap.Remove(tail.Value.Key);
             }
 
-            var node = new LinkedListNode<(string Key, PreparedAnimationRigData Value)>((rigKey, built));
+            while (_maxEstimatedBytes > 0
+                && _currentRigEstimatedBytes + _currentSkeletonEstimatedBytes + entryBytes > _maxEstimatedBytes)
+            {
+                if (!EvictOldestRigUnlocked() && !EvictOldestSkeletonUnlocked())
+                {
+                    break;
+                }
+            }
+
+            var node = new LinkedListNode<(string Key, PreparedAnimationRigData Value, long EstimatedBytes)>((rigKey, built, entryBytes));
             _rigLru.AddFirst(node);
             _rigMap[rigKey] = node;
+            _currentRigEstimatedBytes += entryBytes;
         }
 
         return built;
@@ -578,6 +762,8 @@ internal sealed class AnimationRigPreviewCache
             _clipTargetLru.Clear();
             _skeletonMap.Clear();
             _skeletonLru.Clear();
+            _currentRigEstimatedBytes = 0L;
+            _currentSkeletonEstimatedBytes = 0L;
             Interlocked.Exchange(ref _hitCount, 0);
             Interlocked.Exchange(ref _missCount, 0);
         }
@@ -594,12 +780,134 @@ public partial class MainWindow
         maxEstimatedBytes: 128L * 1024 * 1024,
         sizeEstimator: EstimatePreparedAnimationOutcomeBytes);
 
-    private const int MaxPreparedCompositePreviewEntries = 2;
-    private readonly object _preparedCompositePreviewCacheGate = new();
-    private readonly Dictionary<string, LinkedListNode<(string Key, PreparedAnimationClipPreviewOutcome Value)>> _preparedCompositePreviewMap = new(StringComparer.Ordinal);
-    private readonly LinkedList<(string Key, PreparedAnimationClipPreviewOutcome Value)> _preparedCompositePreviewLru = new();
+    internal const int MaxPreparedCompositePreviewEntries = 2;
+    internal const long MaxPreparedCompositePreviewBytes = 128L * 1024 * 1024;
+    private readonly PreparedCompositePreviewCache _preparedCompositePreviewCache = new(
+        MaxPreparedCompositePreviewEntries,
+        MaxPreparedCompositePreviewBytes,
+        EstimatePreparedAnimationOutcomeBytes);
 
-    private sealed class PreparedAnimationClipPreviewOutcome
+    internal sealed class PreparedCompositePreviewCache
+    {
+        private readonly object _gate = new();
+        private readonly int _maxEntries;
+        private readonly long _maxEstimatedBytes;
+        private readonly Func<PreparedAnimationClipPreviewOutcome?, long> _sizeEstimator;
+        private readonly Dictionary<string, LinkedListNode<(string Key, PreparedAnimationClipPreviewOutcome Value, long EstimatedBytes)>> _preparedCompositePreviewMap = new(StringComparer.Ordinal);
+        private readonly LinkedList<(string Key, PreparedAnimationClipPreviewOutcome Value, long EstimatedBytes)> _preparedCompositePreviewLru = new();
+        private long _currentEstimatedBytes;
+
+        public PreparedCompositePreviewCache(
+            int maxEntries = MaxPreparedCompositePreviewEntries,
+            long maxEstimatedBytes = MaxPreparedCompositePreviewBytes,
+            Func<PreparedAnimationClipPreviewOutcome?, long>? sizeEstimator = null)
+        {
+            _maxEntries = Math.Max(1, maxEntries);
+            _maxEstimatedBytes = Math.Max(0L, maxEstimatedBytes);
+            _sizeEstimator = sizeEstimator ?? EstimatePreparedAnimationOutcomeBytes;
+        }
+
+        public int MaxEntries => _maxEntries;
+        public long MaxEstimatedBytes => _maxEstimatedBytes;
+
+        public int Count
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _preparedCompositePreviewMap.Count;
+                }
+            }
+        }
+
+        public long CurrentEstimatedBytes
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _currentEstimatedBytes;
+                }
+            }
+        }
+
+        public bool TryGet(string key, out PreparedAnimationClipPreviewOutcome? outcome)
+        {
+            outcome = null;
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                return false;
+            }
+
+            lock (_gate)
+            {
+                if (!_preparedCompositePreviewMap.TryGetValue(key, out var node))
+                {
+                    return false;
+                }
+
+                _preparedCompositePreviewLru.Remove(node);
+                _preparedCompositePreviewLru.AddFirst(node);
+                outcome = node.Value.Value;
+                return true;
+            }
+        }
+
+        public bool TryRemember(string key, PreparedAnimationClipPreviewOutcome? outcome)
+        {
+            if (string.IsNullOrWhiteSpace(key) || outcome?.GlData == null)
+            {
+                return false;
+            }
+
+            var cacheableOutcome = outcome.WithoutClipReferences();
+            var entryBytes = Math.Max(0L, _sizeEstimator(cacheableOutcome));
+
+            lock (_gate)
+            {
+                if (_preparedCompositePreviewMap.Remove(key, out var existingNode))
+                {
+                    _preparedCompositePreviewLru.Remove(existingNode);
+                    _currentEstimatedBytes = Math.Max(0L, _currentEstimatedBytes - existingNode.Value.EstimatedBytes);
+                }
+
+                if (_maxEstimatedBytes > 0 && entryBytes > _maxEstimatedBytes)
+                {
+                    return false;
+                }
+
+                while ((_preparedCompositePreviewMap.Count >= _maxEntries
+                        || (_maxEstimatedBytes > 0 && _currentEstimatedBytes + entryBytes > _maxEstimatedBytes))
+                    && _preparedCompositePreviewLru.Last != null)
+                {
+                    var tail = _preparedCompositePreviewLru.Last;
+                    _preparedCompositePreviewLru.RemoveLast();
+                    _preparedCompositePreviewMap.Remove(tail.Value.Key);
+                    _currentEstimatedBytes = Math.Max(0L, _currentEstimatedBytes - tail.Value.EstimatedBytes);
+                }
+
+                var node = new LinkedListNode<(string Key, PreparedAnimationClipPreviewOutcome Value, long EstimatedBytes)>(
+                    (key, cacheableOutcome, entryBytes));
+                _preparedCompositePreviewLru.AddFirst(node);
+                _preparedCompositePreviewMap[key] = node;
+                _currentEstimatedBytes += entryBytes;
+                return true;
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_gate)
+            {
+                _preparedCompositePreviewMap.Clear();
+                _preparedCompositePreviewLru.Clear();
+                _currentEstimatedBytes = 0L;
+            }
+        }
+    }
+
+    internal sealed class PreparedAnimationClipPreviewOutcome
     {
         public string ClipName { get; init; } = string.Empty;
         public float SampleRate { get; init; } = 30f;
@@ -617,9 +925,39 @@ public partial class MainWindow
         public string StatusMessage { get; init; } = string.Empty;
         public string SummaryText { get; init; } = string.Empty;
 
-        public PreparedAnimationClipPreviewOutcome WithCandidates(IReadOnlyList<PreviewCandidateItem>? candidates)
+        private static PreviewCandidateItem CloneCandidateWithClip(PreviewCandidateItem item, AnimationClip? clip)
         {
-            if (candidates == null || ReferenceEquals(Candidates, candidates))
+            if (ReferenceEquals(item.AnimationClip, clip))
+            {
+                return item;
+            }
+
+            return new PreviewCandidateItem
+            {
+                AnimationClip = clip,
+                Avatar = item.Avatar,
+                Mesh = item.Mesh,
+                AvatarId = item.AvatarId,
+                MeshId = item.MeshId,
+                ModelGroupId = item.ModelGroupId,
+                ModelGroupName = item.ModelGroupName,
+                ModelGroupKind = item.ModelGroupKind,
+                ModelGroupMeshIds = item.ModelGroupMeshIds,
+                ModelGroupMeshInfos = item.ModelGroupMeshInfos,
+                ModelGroupMeshes = item.ModelGroupMeshes,
+                ModelGroupTransforms = item.ModelGroupTransforms,
+                ModelGroupMeshCount = item.ModelGroupMeshCount,
+                ModelGroupConfidence = item.ModelGroupConfidence,
+                IsCurrentPreviewFallback = item.IsCurrentPreviewFallback,
+                Label = item.Label
+            };
+        }
+
+        private PreparedAnimationClipPreviewOutcome CloneWith(
+            IReadOnlyList<PreviewCandidateItem>? candidates,
+            PreviewCandidateItem? selectedCandidate)
+        {
+            if (ReferenceEquals(Candidates, candidates) && ReferenceEquals(SelectedCandidate, selectedCandidate))
             {
                 return this;
             }
@@ -629,7 +967,7 @@ public partial class MainWindow
                 ClipName = ClipName,
                 SampleRate = SampleRate,
                 Candidates = candidates,
-                SelectedCandidate = SelectedCandidate,
+                SelectedCandidate = selectedCandidate,
                 Avatar = Avatar,
                 Mesh = Mesh,
                 GlData = GlData,
@@ -643,22 +981,261 @@ public partial class MainWindow
                 SummaryText = SummaryText
             };
         }
+
+        public PreparedAnimationClipPreviewOutcome WithoutClipReferences()
+        {
+            bool anyCandidateHasClip = false;
+            if (Candidates != null)
+            {
+                for (var i = 0; i < Candidates.Count; i++)
+                {
+                    if (Candidates[i]?.AnimationClip != null)
+                    {
+                        anyCandidateHasClip = true;
+                        break;
+                    }
+                }
+            }
+
+            bool selectedHasClip = SelectedCandidate?.AnimationClip != null;
+            if (!anyCandidateHasClip && !selectedHasClip)
+            {
+                return this;
+            }
+
+            PreviewCandidateItem? detachedSelected = null;
+            IReadOnlyList<PreviewCandidateItem>? detachedCandidates = Candidates;
+            if (Candidates != null)
+            {
+                var copies = new PreviewCandidateItem[Candidates.Count];
+                for (var i = 0; i < Candidates.Count; i++)
+                {
+                    var item = Candidates[i];
+                    var copy = item != null ? CloneCandidateWithClip(item, null) : item!;
+                    copies[i] = copy;
+                    if (SelectedCandidate != null && ReferenceEquals(item, SelectedCandidate))
+                    {
+                        detachedSelected = copy;
+                    }
+                }
+
+                detachedCandidates = copies;
+            }
+
+            if (detachedSelected == null && SelectedCandidate != null)
+            {
+                detachedSelected = CloneCandidateWithClip(SelectedCandidate, null);
+            }
+
+            return CloneWith(detachedCandidates, detachedSelected);
+        }
+
+        public PreparedAnimationClipPreviewOutcome WithClipReference(AnimationClip? clip)
+        {
+            if (clip == null)
+            {
+                return this;
+            }
+
+            bool needsCandidateRebind = false;
+            if (Candidates != null)
+            {
+                for (var i = 0; i < Candidates.Count; i++)
+                {
+                    if (Candidates[i] != null && !ReferenceEquals(Candidates[i].AnimationClip, clip))
+                    {
+                        needsCandidateRebind = true;
+                        break;
+                    }
+                }
+            }
+
+            bool needsSelectedRebind = SelectedCandidate != null && !ReferenceEquals(SelectedCandidate.AnimationClip, clip);
+            if (!needsCandidateRebind && !needsSelectedRebind)
+            {
+                return this;
+            }
+
+            PreviewCandidateItem? reboundSelected = null;
+            IReadOnlyList<PreviewCandidateItem>? reboundCandidates = Candidates;
+            if (Candidates != null && needsCandidateRebind)
+            {
+                var copies = new PreviewCandidateItem[Candidates.Count];
+                for (var i = 0; i < Candidates.Count; i++)
+                {
+                    var item = Candidates[i];
+                    var copy = item != null ? CloneCandidateWithClip(item, clip) : item!;
+                    copies[i] = copy;
+                    if (SelectedCandidate != null && ReferenceEquals(item, SelectedCandidate))
+                    {
+                        reboundSelected = copy;
+                    }
+                }
+
+                reboundCandidates = copies;
+            }
+
+            if (reboundSelected == null && SelectedCandidate != null)
+            {
+                reboundSelected = needsSelectedRebind
+                    ? CloneCandidateWithClip(SelectedCandidate, clip)
+                    : SelectedCandidate;
+            }
+
+            return CloneWith(reboundCandidates, reboundSelected);
+        }
+
+        public PreparedAnimationClipPreviewOutcome WithCandidatesAndClip(
+            IReadOnlyList<PreviewCandidateItem>? candidates,
+            AnimationClip? clip)
+        {
+            var effectiveCandidates = candidates ?? Candidates;
+            var updated = ReferenceEquals(effectiveCandidates, Candidates)
+                ? this
+                : CloneWith(effectiveCandidates, SelectedCandidate);
+            return updated.WithClipReference(clip);
+        }
+
+        public PreparedAnimationClipPreviewOutcome WithCandidates(IReadOnlyList<PreviewCandidateItem>? candidates)
+        {
+            if (candidates == null || ReferenceEquals(Candidates, candidates))
+            {
+                return this;
+            }
+
+            return CloneWith(candidates, SelectedCandidate);
+        }
     }
 
-    private static long EstimatePreparedAnimationOutcomeBytes(PreparedAnimationClipPreviewOutcome? outcome)
+    private static long EstimateMeshRetainedBytes(Mesh mesh)
     {
-        if (outcome?.GlData == null)
+        var bufferBytes = (long)Math.Max(0, mesh.m_VertexCount) * 48L + (mesh.m_Indices?.Count ?? 0) * 4L;
+        return Math.Max(mesh.EstimateTotalRetainedByteSize(), bufferBytes);
+    }
+
+    private static long EstimateBlendShapesBytes(Scene3DBlendShapes? blendShapes, Mesh? mesh)
+    {
+        if (blendShapes == null)
+        {
+            return 0L;
+        }
+
+        long bytes = Math.Max(blendShapes.EstimateMemoryBytes(), Math.Max(1, blendShapes.ChannelCount) * 256L);
+        if (mesh?.m_Shapes?.vertices != null)
+        {
+            bytes = Math.Max(bytes, Math.Max(1, blendShapes.ChannelCount) * 256L + mesh.m_Shapes.vertices.LongLength * 40L);
+        }
+
+        return bytes;
+    }
+
+    private static long EstimateAttachedAnimationClipBytes(AnimationClip clip)
+    {
+        long bytes = 512L;
+        var muscleClip = clip.m_MuscleClip?.m_Clip;
+        if (muscleClip != null)
+        {
+            long arrayBytes = 0L;
+            if (muscleClip.m_StreamedClip?.data != null)
+            {
+                arrayBytes += muscleClip.m_StreamedClip.data.LongLength * 4L;
+            }
+            if (muscleClip.m_DenseClip?.m_SampleArray != null)
+            {
+                arrayBytes += muscleClip.m_DenseClip.m_SampleArray.LongLength * 4L;
+            }
+            if (muscleClip.m_ConstantClip?.data != null)
+            {
+                arrayBytes += muscleClip.m_ConstantClip.data.LongLength * 4L;
+            }
+
+            bytes = Math.Max(bytes, arrayBytes);
+        }
+
+        if (clip.m_PositionCurves != null)
+        {
+            for (var i = 0; i < clip.m_PositionCurves.Length; i++)
+            {
+                bytes += (clip.m_PositionCurves[i]?.curve?.m_Curve?.LongLength ?? 0L) * 40L;
+            }
+        }
+        if (clip.m_RotationCurves != null)
+        {
+            for (var i = 0; i < clip.m_RotationCurves.Length; i++)
+            {
+                bytes += (clip.m_RotationCurves[i]?.curve?.m_Curve?.LongLength ?? 0L) * 52L;
+            }
+        }
+        if (clip.m_EulerCurves != null)
+        {
+            for (var i = 0; i < clip.m_EulerCurves.Length; i++)
+            {
+                bytes += (clip.m_EulerCurves[i]?.curve?.m_Curve?.LongLength ?? 0L) * 40L;
+            }
+        }
+        if (clip.m_ScaleCurves != null)
+        {
+            for (var i = 0; i < clip.m_ScaleCurves.Length; i++)
+            {
+                bytes += (clip.m_ScaleCurves[i]?.curve?.m_Curve?.LongLength ?? 0L) * 40L;
+            }
+        }
+        if (clip.m_FloatCurves != null)
+        {
+            for (var i = 0; i < clip.m_FloatCurves.Length; i++)
+            {
+                bytes += (clip.m_FloatCurves[i]?.curve?.m_Curve?.LongLength ?? 0L) * 20L;
+            }
+        }
+
+        return bytes;
+    }
+
+    internal static long EstimatePreparedAnimationOutcomeBytes(PreparedAnimationClipPreviewOutcome? outcome)
+    {
+        if (outcome == null)
         {
             return 256L;
         }
 
+        long attachedClipBytes = 0L;
+        HashSet<AnimationClip>? seenClips = null;
+        void AccountCandidateClip(PreviewCandidateItem? item)
+        {
+            var clip = item?.AnimationClip;
+            if (clip == null)
+            {
+                return;
+            }
+
+            seenClips ??= new HashSet<AnimationClip>(ReferenceEqualityComparer.Instance);
+            if (seenClips.Add(clip))
+            {
+                attachedClipBytes += EstimateAttachedAnimationClipBytes(clip);
+            }
+        }
+
+        AccountCandidateClip(outcome.SelectedCandidate);
+        if (outcome.Candidates != null)
+        {
+            for (var i = 0; i < outcome.Candidates.Count; i++)
+            {
+                AccountCandidateClip(outcome.Candidates[i]);
+            }
+        }
+
+        if (outcome.GlData == null)
+        {
+            return Math.Max(256L, 256L + attachedClipBytes);
+        }
+
         var gl = outcome.GlData;
-        long bytes = 1024L;
+        long bytes = 1024L + attachedClipBytes;
         if (gl.AnimationFrames != null)
         {
             for (var i = 0; i < gl.AnimationFrames.Length; i++)
             {
-                bytes += (gl.AnimationFrames[i]?.Length ?? 0) * 12L;
+                bytes += (gl.AnimationFrames[i]?.LongLength ?? 0L) * 12L;
             }
         }
 
@@ -666,23 +1243,153 @@ public partial class MainWindow
         {
             for (var i = 0; i < gl.BoneMatrices.Length; i++)
             {
-                bytes += (gl.BoneMatrices[i]?.Length ?? 0) * 64L;
+                bytes += (gl.BoneMatrices[i]?.LongLength ?? 0L) * 64L;
             }
         }
 
+        if (gl.AnimatedMeshVertices != null)
+        {
+            for (var i = 0; i < gl.AnimatedMeshVertices.Length; i++)
+            {
+                bytes += (gl.AnimatedMeshVertices[i]?.LongLength ?? 0L) * 12L;
+            }
+        }
+
+        if (gl.AnimatedMeshNormals != null)
+        {
+            for (var i = 0; i < gl.AnimatedMeshNormals.Length; i++)
+            {
+                bytes += (gl.AnimatedMeshNormals[i]?.LongLength ?? 0L) * 12L;
+            }
+        }
+
+        var firstAnimatedVerts = gl.AnimatedMeshVertices is { Length: > 0 } ? gl.AnimatedMeshVertices[0] : null;
+        var firstAnimatedNormals = gl.AnimatedMeshNormals is { Length: > 0 } ? gl.AnimatedMeshNormals[0] : null;
+
+        if (gl.SourceVertexData != null && !ReferenceEquals(gl.SourceVertexData, firstAnimatedVerts))
+        {
+            bytes += gl.SourceVertexData.LongLength * 12L;
+        }
+
+        if (gl.SourceNormals != null && !ReferenceEquals(gl.SourceNormals, firstAnimatedNormals))
+        {
+            bytes += gl.SourceNormals.LongLength * 12L;
+        }
+
+        if (gl.Normals != null
+            && !ReferenceEquals(gl.Normals, gl.SourceNormals)
+            && !ReferenceEquals(gl.Normals, firstAnimatedNormals))
+        {
+            bytes += gl.Normals.LongLength * 12L;
+        }
+
+        if (gl.CalculatedNormals != null)
+        {
+            bytes += gl.CalculatedNormals.LongLength * 12L;
+        }
+
+        if (gl.Uvs != null)
+        {
+            bytes += gl.Uvs.LongLength * 8L;
+        }
+
+        if (gl.Colors != null)
+        {
+            bytes += gl.Colors.LongLength * 16L;
+        }
+
+        if (gl.SkeletonVertices != null)
+        {
+            bytes += gl.SkeletonVertices.LongLength * 12L;
+        }
+
+        if (gl.StaticBonePositions != null)
+        {
+            bytes += gl.StaticBonePositions.LongLength * 12L;
+        }
+
+        if (gl.StaticSkeletonWorldMatrices != null)
+        {
+            bytes += gl.StaticSkeletonWorldMatrices.LongLength * 64L;
+        }
+
+        if (gl.SourceIndices != null)
+        {
+            bytes += gl.SourceIndices.Count * 4L;
+        }
+
+        if (gl.ReferenceMesh != null)
+        {
+            if (gl.ReferenceMesh.Vertices != null
+                && !ReferenceEquals(gl.ReferenceMesh.Vertices, gl.SourceVertexData)
+                && !ReferenceEquals(gl.ReferenceMesh.Vertices, firstAnimatedVerts))
+            {
+                bytes += gl.ReferenceMesh.Vertices.LongLength * 12L;
+            }
+
+            bytes += (gl.ReferenceMesh.Indices?.LongLength ?? 0L) * 4L;
+            bytes += (gl.ReferenceMesh.SourceVertexIndices?.LongLength ?? 0L) * 4L;
+            bytes += (gl.ReferenceMesh.SubMeshIndexCounts?.LongLength ?? 0L) * 4L;
+        }
+
+        bytes += EstimateBlendShapesBytes(gl.BlendShapes, gl.Mesh ?? outcome.Mesh);
+
+        var seenMeshes = new HashSet<Mesh>(ReferenceEqualityComparer.Instance);
         if (gl.CompositeParts != null)
         {
             for (var i = 0; i < gl.CompositeParts.Count; i++)
             {
                 var part = gl.CompositeParts[i];
-                bytes += (part?.Mesh?.m_VertexCount ?? 0) * 48L;
-                bytes += (part?.Mesh?.m_Indices?.Count ?? 0) * 4L;
+                if (part == null)
+                {
+                    continue;
+                }
+
+                bytes += (part.SourceVertices?.LongLength ?? 0L) * 12L;
+                bytes += (part.SourceNormals?.LongLength ?? 0L) * 12L;
+                bytes += (part.BoneToSkeletonNodeMap?.LongLength ?? 0L) * 4L;
+                if (part.ReferenceMesh != null)
+                {
+                    if (part.ReferenceMesh.Vertices != null
+                        && !ReferenceEquals(part.ReferenceMesh.Vertices, part.SourceVertices))
+                    {
+                        bytes += part.ReferenceMesh.Vertices.LongLength * 12L;
+                    }
+
+                    bytes += (part.ReferenceMesh.Indices?.LongLength ?? 0L) * 4L;
+                    bytes += (part.ReferenceMesh.SourceVertexIndices?.LongLength ?? 0L) * 4L;
+                    bytes += (part.ReferenceMesh.SubMeshIndexCounts?.LongLength ?? 0L) * 4L;
+                }
+
+                if (part.Mesh != null && seenMeshes.Add(part.Mesh))
+                {
+                    bytes += EstimateMeshRetainedBytes(part.Mesh);
+                }
+
+                bytes += EstimateBlendShapesBytes(part.BlendShapes, part.Mesh);
             }
         }
-        else if (outcome.Mesh != null)
+        else if ((gl.Mesh ?? outcome.Mesh) is { } singleMesh && seenMeshes.Add(singleMesh))
         {
-            bytes += outcome.Mesh.m_VertexCount * 48L;
-            bytes += (outcome.Mesh.m_Indices?.Count ?? 0) * 4L;
+            bytes += EstimateMeshRetainedBytes(singleMesh);
+        }
+
+        if (outcome.MaterialParts != null)
+        {
+            for (var i = 0; i < outcome.MaterialParts.Count; i++)
+            {
+                var matPart = outcome.MaterialParts[i];
+                if (matPart == null)
+                {
+                    continue;
+                }
+
+                bytes += 64L;
+                if (matPart.Mesh != null && seenMeshes.Add(matPart.Mesh))
+                {
+                    bytes += EstimateMeshRetainedBytes(matPart.Mesh);
+                }
+            }
         }
 
         return Math.Max(1024L, bytes);
@@ -735,75 +1442,33 @@ public partial class MainWindow
             includeInactiveParts,
             densityPercent,
             boneScale);
-        return _animationTargetPreviewCache.TryGet(key, out outcome) && outcome?.GlData != null;
+        if (_animationTargetPreviewCache.TryGet(key, out var cached) && cached?.GlData != null)
+        {
+            outcome = cached.WithClipReference(clip);
+            return true;
+        }
+
+        outcome = null;
+        return false;
     }
 
     private bool TryGetPreparedCompositePreview(
         string key,
         out PreparedAnimationClipPreviewOutcome? outcome)
     {
-        outcome = null;
-        if (string.IsNullOrWhiteSpace(key))
-        {
-            return false;
-        }
-
-        lock (_preparedCompositePreviewCacheGate)
-        {
-            if (!_preparedCompositePreviewMap.TryGetValue(key, out var node))
-            {
-                return false;
-            }
-
-            _preparedCompositePreviewLru.Remove(node);
-            _preparedCompositePreviewLru.AddFirst(node);
-            outcome = node.Value.Value;
-            return true;
-        }
+        return _preparedCompositePreviewCache.TryGet(key, out outcome);
     }
 
     private void RememberPreparedCompositePreview(
         string key,
         PreparedAnimationClipPreviewOutcome outcome)
     {
-        if (string.IsNullOrWhiteSpace(key) || outcome.GlData == null)
-        {
-            return;
-        }
-
-        lock (_preparedCompositePreviewCacheGate)
-        {
-            if (_preparedCompositePreviewMap.TryGetValue(key, out var existingNode))
-            {
-                _preparedCompositePreviewLru.Remove(existingNode);
-                existingNode.Value = (key, outcome);
-                _preparedCompositePreviewLru.AddFirst(existingNode);
-                return;
-            }
-
-            while (_preparedCompositePreviewMap.Count >= MaxPreparedCompositePreviewEntries
-                && _preparedCompositePreviewLru.Last != null)
-            {
-                var tail = _preparedCompositePreviewLru.Last;
-                _preparedCompositePreviewLru.RemoveLast();
-                _preparedCompositePreviewMap.Remove(tail.Value.Key);
-            }
-
-            var node = new LinkedListNode<(string Key, PreparedAnimationClipPreviewOutcome Value)>(
-                (key, outcome));
-            _preparedCompositePreviewLru.AddFirst(node);
-            _preparedCompositePreviewMap[key] = node;
-        }
+        _preparedCompositePreviewCache.TryRemember(key, outcome);
     }
 
     private void ClearPreparedCompositePreviewCache()
     {
-        lock (_preparedCompositePreviewCacheGate)
-        {
-            _preparedCompositePreviewMap.Clear();
-            _preparedCompositePreviewLru.Clear();
-        }
-
+        _preparedCompositePreviewCache.Clear();
         _animationTargetPreviewCache.InvalidateProject();
     }
 
@@ -875,6 +1540,12 @@ public partial class MainWindow
 
         if (clip.m_PPtrCurves != null && clip.m_PPtrCurves.Length > 0)
         {
+            if (GLPreviewControl != null)
+            {
+                GLPreviewControl.StopAnimation();
+                GLPreviewControl.ClearAvatarCompositeAndMediaBuffers();
+                GLPreviewControl.IsVisible = false;
+            }
             Preview2DAnimationClipAsync(clip, requestId, previewId, token);
             return;
         }
@@ -981,6 +1652,7 @@ public partial class MainWindow
         PreparedAnimationClipPreviewOutcome outcome,
         bool rebuildCandidateControls)
     {
+        outcome = outcome.WithClipReference(clip);
         if (rebuildCandidateControls)
         {
             if (outcome.Candidates != null && outcome.Candidates.Count > 0 && outcome.GlData != null)
@@ -1078,6 +1750,7 @@ public partial class MainWindow
             if (GLPreviewControl != null)
             {
                 GLPreviewControl.StopAnimation();
+                GLPreviewControl.ClearAvatarCompositeAndMediaBuffers();
                 GLPreviewControl.IsVisible = false;
             }
             HidePreviewGeometryControls();
@@ -1346,9 +2019,7 @@ public partial class MainWindow
         if (_animationTargetPreviewCache.TryGet(targetCacheKey, out var cachedTargetOutcome)
             && cachedTargetOutcome?.GlData != null)
         {
-            return candidates != null
-                ? cachedTargetOutcome.WithCandidates(candidates)
-                : cachedTargetOutcome;
+            return cachedTargetOutcome.WithCandidatesAndClip(candidates, clip);
         }
 
         var resolvedCandidate = ResolveAnimationClipPreviewCandidate(activeCandidate);
@@ -1367,20 +2038,31 @@ public partial class MainWindow
             && _animationTargetPreviewCache.TryGet(resolvedTargetCacheKey, out var cachedResolvedOutcome)
             && cachedResolvedOutcome?.GlData != null)
         {
-            _animationTargetPreviewCache.TrySet(targetCacheKey, cachedResolvedOutcome);
-            return candidates != null
-                ? cachedResolvedOutcome.WithCandidates(candidates)
-                : cachedResolvedOutcome;
+            var cacheableResolved = cachedResolvedOutcome.WithoutClipReferences();
+            var resolvedBytes = EstimatePreparedAnimationOutcomeBytes(cacheableResolved);
+            if (_animationTargetPreviewCache.MaxEstimatedBytes <= 0
+                || resolvedBytes <= _animationTargetPreviewCache.MaxEstimatedBytes)
+            {
+                _animationTargetPreviewCache.TrySet(targetCacheKey, cacheableResolved, resolvedBytes);
+            }
+
+            return cachedResolvedOutcome.WithCandidatesAndClip(candidates, clip);
         }
 
         PreparedAnimationClipPreviewOutcome CacheTargetOutcome(PreparedAnimationClipPreviewOutcome outcome)
         {
             if (outcome.GlData != null)
             {
-                _animationTargetPreviewCache.TrySet(targetCacheKey, outcome);
-                if (!resolvedTargetCacheKey.Equals(targetCacheKey))
+                var cacheableOutcome = outcome.WithoutClipReferences();
+                var estimatedBytes = EstimatePreparedAnimationOutcomeBytes(cacheableOutcome);
+                if (_animationTargetPreviewCache.MaxEstimatedBytes <= 0
+                    || estimatedBytes <= _animationTargetPreviewCache.MaxEstimatedBytes)
                 {
-                    _animationTargetPreviewCache.TrySet(resolvedTargetCacheKey, outcome);
+                    _animationTargetPreviewCache.TrySet(targetCacheKey, cacheableOutcome, estimatedBytes);
+                    if (!resolvedTargetCacheKey.Equals(targetCacheKey))
+                    {
+                        _animationTargetPreviewCache.TrySet(resolvedTargetCacheKey, cacheableOutcome, estimatedBytes);
+                    }
                 }
             }
 
@@ -1504,7 +2186,8 @@ public partial class MainWindow
                 out var primaryCompositeMesh,
                 out var resolvedGroupPartCount,
                 out var hiddenInactivePartCount,
-                out var totalInactivePartCount);
+                out var totalInactivePartCount,
+                densityPercent: densityPercent);
             availableGroupPartCount = resolvedGroupPartCount > 0 ? resolvedGroupPartCount : availableGroupPartCount;
             if (primaryCompositeMesh != null)
             {
@@ -1528,7 +2211,7 @@ public partial class MainWindow
                     includeInactiveParts);
                 if (TryGetPreparedCompositePreview(compositeCacheKey, out var cachedCompositeOutcome))
                 {
-                    return CacheTargetOutcome(cachedCompositeOutcome!);
+                    return CacheTargetOutcome(cachedCompositeOutcome!.WithCandidatesAndClip(candidates, clip));
                 }
 
                 var compositeOutcome = PrepareCompositeAvatarAnimationOutcome(
@@ -1885,11 +2568,19 @@ public partial class MainWindow
         IReadOnlyList<MeshPreviewControl.AvatarPreviewPartSpec> effectivePartSpecs = partSpecs;
         if (partSpecs.Count > 0)
         {
+            var batchInputs = new (Mesh Mesh, float[]? BaseWeights, string? RendererPath)[partSpecs.Count];
+            for (var i = 0; i < partSpecs.Count; i++)
+            {
+                var spec = partSpecs[i];
+                batchInputs[i] = (spec.Mesh, null, spec.GameObjectName);
+            }
+
+            var batchBlendShapes = Scene3DBlendShapes.ExtractFromClipBatch(clip, batchInputs);
             List<MeshPreviewControl.AvatarPreviewPartSpec>? enrichedSpecs = null;
             for (var i = 0; i < partSpecs.Count; i++)
             {
                 var spec = partSpecs[i];
-                var partBlendShapes = Scene3DBlendShapes.ExtractFromClip(spec.Mesh, clip, rendererPath: spec.GameObjectName);
+                var partBlendShapes = i < batchBlendShapes.Length ? batchBlendShapes[i] : null;
                 if (partBlendShapes != null)
                 {
                     if (partBlendShapes.HasAnimatedWeights)
@@ -2196,7 +2887,8 @@ public partial class MainWindow
                     out var resolvedGroupPartCount,
                     out var hiddenInactivePartCount,
                     out var totalInactivePartCount,
-                    transformPathIdToNodeIdx);
+                    transformPathIdToNodeIdx,
+                    densityPercent: densityPercent);
                 availableParts = resolvedGroupPartCount > 0 ? resolvedGroupPartCount : availableParts;
 
                 if (partSpecs.Count > 0)
@@ -2214,7 +2906,7 @@ public partial class MainWindow
                         includeInactiveParts: includeInactiveParts);
                     if (TryGetPreparedCompositePreview(compositeCacheKey, out var cachedCompositeOutcome))
                     {
-                        outcome = cachedCompositeOutcome;
+                        outcome = cachedCompositeOutcome!.WithCandidatesAndClip(candidates, clip);
                         return outcome?.FrameCount > 0 && outcome.GlData != null;
                     }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia
 {
@@ -12,10 +13,14 @@ namespace AssetStudio.Avalonia
 
     public partial class MeshPreviewControl
     {
+        internal const long MaxPrecomputedVertexFrames = 2_000_000;
         private const long MaxPrecomputedNormalVertexFrames = 8_000_000;
         internal const int MaxCompositeAvatarParts = 256;
         internal const int MaxCompositeAvatarVertices = 500_000;
         internal const int MaxCompositeAvatarIndices = 2_000_000;
+        private const int BoundsSampleFrameLimit = 16;
+        private const int ParallelCompositeMinParts = 4;
+        private const int ParallelCompositeMinVertices = 16_384;
 
         internal sealed class AvatarPreviewPartSpec
         {
@@ -263,6 +268,9 @@ namespace AssetStudio.Avalonia
                 ref animMax,
                 expandBounds: true,
                 out var localAnimatedMeshNormals,
+                out var initialFrameVerts,
+                out var initialFrameNormals,
+                out var hasAnimatedMeshBounds,
                 blendShapes: blendShapes,
                 fps: safeFps);
 
@@ -275,7 +283,7 @@ namespace AssetStudio.Avalonia
                 }
             }
 
-            if (localAnimatedMeshVerts == null || !IsFinitePoint(animMin) || !IsFinitePoint(animMax) || animMin.X > animMax.X)
+            if (!hasAnimatedMeshBounds || !IsFinitePoint(animMin) || !IsFinitePoint(animMax) || animMin.X > animMax.X)
             {
                 ExpandBounds(sourceMeshMin, ref animMin, ref animMax);
                 ExpandBounds(sourceMeshMax, ref animMin, ref animMax);
@@ -287,9 +295,17 @@ namespace AssetStudio.Avalonia
                 animMax = sourceMeshMax;
             }
 
-            var frame0Vertices = localAnimatedMeshVerts != null && localAnimatedMeshVerts.Length > 0
-                ? localAnimatedMeshVerts[0]
-                : referenceMesh.Vertices;
+            var frame0Vertices = initialFrameVerts
+                ?? (localAnimatedMeshVerts != null && localAnimatedMeshVerts.Length > 0
+                    ? localAnimatedMeshVerts[0]
+                    : referenceMesh.Vertices);
+            var effectiveReferenceMesh = ReferenceEquals(frame0Vertices, referenceMesh.Vertices)
+                ? referenceMesh
+                : new PreviewMeshGeometry(
+                    frame0Vertices,
+                    referenceMesh.Indices,
+                    referenceMesh.SourceVertexIndices,
+                    referenceMesh.SubMeshIndexCounts);
             BuildReferenceSurfaceAttributes(
                 m_Mesh,
                 referenceMesh,
@@ -300,14 +316,20 @@ namespace AssetStudio.Avalonia
                 out var colors,
                 out var uvs);
 
-            Vector3[]? initialSkinnedNormals = null;
-            if (localAnimatedMeshNormals != null && localAnimatedMeshNormals.Length > 0)
+            Vector3[]? initialSkinnedNormals = initialFrameNormals;
+            if (initialSkinnedNormals == null && localAnimatedMeshNormals != null && localAnimatedMeshNormals.Length > 0)
             {
                 initialSkinnedNormals = localAnimatedMeshNormals[0];
             }
-            else if (sourceNormals != null && boneMatrices.Length > 0 && localAnimatedMeshVerts != null)
+            else if (initialSkinnedNormals == null && sourceNormals != null && boneMatrices.Length > 0 && localAnimatedMeshVerts != null)
             {
-                initialSkinnedNormals = SkinFrameNormals(m_Mesh, sourceNormals, referenceMesh.SourceVertexIndices, boneMatrices[0]);
+                initialSkinnedNormals = SkinFrameNormals(
+                    m_Mesh,
+                    sourceNormals,
+                    referenceMesh.SourceVertexIndices,
+                    boneMatrices[0],
+                    blendShapes: blendShapes,
+                    frameTime: 0f);
             }
 
             var skeletonVerts = BuildSkeletonVerticesStatic(firstFrameBones, parentIndices, boneScale, out int boneLines, out int jointPoints);
@@ -321,13 +343,13 @@ namespace AssetStudio.Avalonia
                 SourceIndices = m_Indices,
                 SourceMeshMin = sourceMeshMin,
                 SourceMeshMax = sourceMeshMax,
-                ReferenceMesh = referenceMesh,
+                ReferenceMesh = effectiveReferenceMesh,
                 SourceNormals = sourceNormals,
                 Normals = initialSkinnedNormals ?? remappedNormals,
                 CalculatedNormals = calculatedNormals,
                 Colors = colors,
                 Uvs = uvs,
-                SubMeshIndexCounts = referenceMesh.SubMeshIndexCounts ?? subMeshIndexCounts,
+                SubMeshIndexCounts = effectiveReferenceMesh.SubMeshIndexCounts ?? subMeshIndexCounts,
                 SkeletonVertices = skeletonVerts,
                 BoneLinesCount = boneLines,
                 JointPointsCount = jointPoints,
@@ -339,7 +361,7 @@ namespace AssetStudio.Avalonia
                 AnimatedMeshVertices = localAnimatedMeshVerts,
                 AnimatedMeshNormals = localAnimatedMeshNormals,
                 BlendShapes = blendShapes,
-                Fps = fps > 0 ? fps : 30f
+                Fps = safeFps
             };
         }
 
@@ -432,6 +454,7 @@ namespace AssetStudio.Avalonia
             }
 
             var seenPartKeys = new HashSet<string>(StringComparer.Ordinal);
+            var partIndicesList = new List<int[]>();
             var partUvsList = new List<Vector2[]?>();
             var partColorsList = new List<Vector4[]>();
             var subMeshCounts = new List<int>();
@@ -510,6 +533,12 @@ namespace AssetStudio.Avalonia
                     && mesh.m_Skin is { Length: > 0 }
                     && mesh.m_Skin.Length >= sourceVerts.Length;
 
+                var compactedPartReference = new PreviewMeshGeometry(
+                    Array.Empty<Vector3>(),
+                    Array.Empty<int>(),
+                    referenceMesh.SourceVertexIndices,
+                    effectiveSubMeshCounts);
+
                 var runtime = new PreparedAvatarPartRuntime
                 {
                     Mesh = mesh,
@@ -521,7 +550,7 @@ namespace AssetStudio.Avalonia
                     SourceIndices = mIndices,
                     SourceMin = partMin,
                     SourceMax = partMax,
-                    ReferenceMesh = referenceMesh,
+                    ReferenceMesh = compactedPartReference,
                     BoneToSkeletonNodeMap = isSkinned ? spec.BoneToSkeletonNodeMap : null,
                     RigidAttachNodeIndex = isSkinned ? -1 : spec.RigidAttachNodeIndex,
                     RigidLocalOffset = spec.RigidLocalOffset,
@@ -535,6 +564,7 @@ namespace AssetStudio.Avalonia
                 };
 
                 parts.Add(runtime);
+                partIndicesList.Add(referenceMesh.Indices);
                 partColorsList.Add(remappedColors);
                 partUvsList.Add(remappedUvs);
                 subMeshCounts.AddRange(effectiveSubMeshCounts);
@@ -561,7 +591,7 @@ namespace AssetStudio.Avalonia
                     Array.Copy(partUvsList[p]!, 0, combinedUvs, part.VertexOffset, part.VertexCount);
                 }
 
-                var srcIndices = part.ReferenceMesh.Indices;
+                var srcIndices = partIndicesList[p];
                 var vOff = part.VertexOffset;
                 var iOff = part.IndexOffset;
                 for (var i = 0; i < srcIndices.Length; i++)
@@ -768,11 +798,161 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        internal static int[] SelectBoundsSampleFrames(int frameCount, int maxSamples = BoundsSampleFrameLimit)
+        {
+            if (frameCount <= 0)
+            {
+                return Array.Empty<int>();
+            }
+
+            int limit = Math.Max(2, maxSamples);
+            if (frameCount <= limit)
+            {
+                var all = new int[frameCount];
+                for (int i = 0; i < frameCount; i++)
+                {
+                    all[i] = i;
+                }
+
+                return all;
+            }
+
+            var sampled = new int[limit];
+            for (int i = 0; i < limit; i++)
+            {
+                sampled[i] = (int)((long)i * (frameCount - 1) / (limit - 1));
+            }
+
+            return sampled;
+        }
+
+        private static void AllocateCompositeMorphScratch(
+            IReadOnlyList<PreparedAvatarPartRuntime> parts,
+            bool needNormals,
+            out Vector3[]?[]? morphPosScratch,
+            out Vector3[]?[]? morphNormScratch)
+        {
+            morphPosScratch = null;
+            morphNormScratch = null;
+            for (var p = 0; p < parts.Count; p++)
+            {
+                var bs = parts[p].BlendShapes;
+                if (bs == null || (!bs.HasAnimatedWeights && !bs.HasBaseWeights))
+                {
+                    continue;
+                }
+
+                morphPosScratch ??= new Vector3[]?[parts.Count];
+                morphPosScratch[p] = new Vector3[parts[p].SourceVertices.Length];
+                if (needNormals && parts[p].SourceNormals != null)
+                {
+                    morphNormScratch ??= new Vector3[]?[parts.Count];
+                    morphNormScratch[p] = new Vector3[parts[p].SourceNormals!.Length];
+                }
+            }
+        }
+
+        internal static void SkinCompositeFrame(
+            IReadOnlyList<PreparedAvatarPartRuntime> parts,
+            Matrix4[]? frameSkeletonWorldMatrices,
+            float frameTime,
+            Vector3[] destVertices,
+            Vector3[]? destNormals,
+            Vector3[]?[]? partMorphPosScratch,
+            Vector3[]?[]? partMorphNormScratch,
+            ref Vector3 min,
+            ref Vector3 max,
+            bool expandBounds)
+        {
+            if (parts == null || parts.Count == 0 || destVertices.Length == 0)
+            {
+                return;
+            }
+
+            bool useParallel = parts.Count >= ParallelCompositeMinParts
+                && destVertices.Length >= ParallelCompositeMinVertices;
+
+            if (!useParallel)
+            {
+                for (var p = 0; p < parts.Count; p++)
+                {
+                    TransformCompositePartPose(
+                        parts[p],
+                        frameSkeletonWorldMatrices,
+                        destVertices,
+                        destNormals,
+                        ref min,
+                        ref max,
+                        expandBounds: expandBounds,
+                        frameTime: frameTime,
+                        morphPosScratch: partMorphPosScratch != null && p < partMorphPosScratch.Length ? partMorphPosScratch[p] : null,
+                        morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null);
+                }
+
+                return;
+            }
+
+            if (!expandBounds)
+            {
+                Parallel.For(0, parts.Count, p =>
+                {
+                    var unusedMin = Vector3.Zero;
+                    var unusedMax = Vector3.Zero;
+                    TransformCompositePartPose(
+                        parts[p],
+                        frameSkeletonWorldMatrices,
+                        destVertices,
+                        destNormals,
+                        ref unusedMin,
+                        ref unusedMax,
+                        expandBounds: false,
+                        frameTime: frameTime,
+                        morphPosScratch: partMorphPosScratch != null && p < partMorphPosScratch.Length ? partMorphPosScratch[p] : null,
+                        morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null);
+                });
+
+                return;
+            }
+
+            var partMins = new Vector3[parts.Count];
+            var partMaxs = new Vector3[parts.Count];
+            Parallel.For(0, parts.Count, p =>
+            {
+                var pMin = new Vector3(float.MaxValue);
+                var pMax = new Vector3(float.MinValue);
+                TransformCompositePartPose(
+                    parts[p],
+                    frameSkeletonWorldMatrices,
+                    destVertices,
+                    destNormals,
+                    ref pMin,
+                    ref pMax,
+                    expandBounds: true,
+                    frameTime: frameTime,
+                    morphPosScratch: partMorphPosScratch != null && p < partMorphPosScratch.Length ? partMorphPosScratch[p] : null,
+                    morphNormScratch: partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null);
+                partMins[p] = pMin;
+                partMaxs[p] = pMax;
+            });
+
+            for (var p = 0; p < parts.Count; p++)
+            {
+                if (partMins[p].X <= partMaxs[p].X)
+                {
+                    ExpandBounds(partMins[p], ref min, ref max);
+                    ExpandBounds(partMaxs[p], ref min, ref max);
+                }
+            }
+        }
+
         internal static Vector3[]? SkinCompositeFrameNormals(
             IReadOnlyList<PreparedAvatarPartRuntime> parts,
             int totalVertexCount,
             Matrix4[]? frameSkeletonWorldMatrices,
-            Vector3[]? destination = null)
+            Vector3[]? destination = null,
+            float frameTime = 0f,
+            Vector3[]?[]? partMorphPosScratch = null,
+            Vector3[]?[]? partMorphNormScratch = null)
         {
             if (parts == null || parts.Count == 0 || totalVertexCount <= 0)
             {
@@ -788,6 +968,23 @@ namespace AssetStudio.Avalonia
                 var part = parts[p];
                 var refSourceIndices = part.ReferenceMesh.SourceVertexIndices;
                 var sourceNorms = part.SourceNormals;
+                if (sourceNorms != null
+                    && part.BlendShapes != null
+                    && (part.BlendShapes.HasAnimatedWeights || part.BlendShapes.HasBaseWeights))
+                {
+                    var posScratch = partMorphPosScratch != null && p < partMorphPosScratch.Length ? partMorphPosScratch[p] : null;
+                    var morphedPos = posScratch != null && posScratch.Length == part.SourceVertices.Length
+                        ? posScratch
+                        : new Vector3[part.SourceVertices.Length];
+                    var normScratch = partMorphNormScratch != null && p < partMorphNormScratch.Length ? partMorphNormScratch[p] : null;
+                    var morphedNorm = normScratch != null && normScratch.Length == sourceNorms.Length
+                        ? normScratch
+                        : new Vector3[sourceNorms.Length];
+                    Array.Copy(sourceNorms, morphedNorm, sourceNorms.Length);
+                    part.BlendShapes.ApplyAtTimeToVector3(frameTime, morphedPos, morphedNorm);
+                    sourceNorms = morphedNorm;
+                }
+
                 var vOff = part.VertexOffset;
 
                 if (part.IsSkinned
@@ -1034,58 +1231,96 @@ namespace AssetStudio.Avalonia
             if (hasParts)
             {
                 var safeFps = fps > 0f && float.IsFinite(fps) ? fps : 30f;
-                var precomputeNormals = (long)frameCount * totalVertexCount <= MaxPrecomputedNormalVertexFrames;
-                localAnimatedVerts = new Vector3[frameCount][];
-                localAnimatedNormals = precomputeNormals ? new Vector3[frameCount][] : null;
+                var precomputeVertices = (long)frameCount * totalVertexCount <= MaxPrecomputedVertexFrames;
+                var precomputeNormals = precomputeVertices && (long)frameCount * totalVertexCount <= MaxPrecomputedNormalVertexFrames;
 
-                Vector3[]?[]? partMorphPosScratch = null;
-                Vector3[]?[]? partMorphNormScratch = null;
-                for (var p = 0; p < parts.Count; p++)
+                if (precomputeVertices)
                 {
-                    if (parts[p].BlendShapes != null)
+                    localAnimatedVerts = new Vector3[frameCount][];
+                    localAnimatedNormals = precomputeNormals ? new Vector3[frameCount][] : null;
+                    AllocateCompositeMorphScratch(parts, needNormals: precomputeNormals, out var partMorphPosScratch, out var partMorphNormScratch);
+
+                    for (var f = 0; f < frameCount; f++)
                     {
-                        partMorphPosScratch ??= new Vector3[]?[parts.Count];
-                        partMorphPosScratch[p] = new Vector3[parts[p].SourceVertices.Length];
-                        if (precomputeNormals && parts[p].SourceNormals != null)
+                        var frameVerts = new Vector3[totalVertexCount];
+                        var frameNormals = precomputeNormals ? new Vector3[totalVertexCount] : null;
+                        SkinCompositeFrame(
+                            parts,
+                            skeletonWorldMatrices[f],
+                            f / safeFps,
+                            frameVerts,
+                            frameNormals,
+                            partMorphPosScratch,
+                            partMorphNormScratch,
+                            ref animMin,
+                            ref animMax,
+                            expandBounds: true);
+
+                        localAnimatedVerts[f] = frameVerts;
+                        if (localAnimatedNormals != null && frameNormals != null)
                         {
-                            partMorphNormScratch ??= new Vector3[]?[parts.Count];
-                            partMorphNormScratch[p] = new Vector3[parts[p].SourceNormals!.Length];
+                            localAnimatedNormals[f] = frameNormals;
+                        }
+                    }
+
+                    initialVerts = localAnimatedVerts[0];
+                    initialNormals = localAnimatedNormals != null
+                        ? localAnimatedNormals[0]
+                        : SkinCompositeFrameNormals(
+                            parts,
+                            totalVertexCount,
+                            skeletonWorldMatrices[0],
+                            frameTime: 0f,
+                            partMorphPosScratch: partMorphPosScratch,
+                            partMorphNormScratch: partMorphNormScratch);
+                }
+                else
+                {
+                    // On-demand skinning mode: do NOT pre-bake Vector3[frameCount][].
+                    // Compute frame 0 (positions + normals including BlendShapes) and sample up to 16 evenly spaced
+                    // frames into a single reusable scratch buffer for accurate camera bounds.
+                    initialVerts = new Vector3[totalVertexCount];
+                    initialNormals = new Vector3[totalVertexCount];
+                    AllocateCompositeMorphScratch(parts, needNormals: true, out var partMorphPosScratch, out var partMorphNormScratch);
+
+                    SkinCompositeFrame(
+                        parts,
+                        skeletonWorldMatrices[0],
+                        0f,
+                        initialVerts,
+                        initialNormals,
+                        partMorphPosScratch,
+                        partMorphNormScratch,
+                        ref animMin,
+                        ref animMax,
+                        expandBounds: true);
+
+                    if (frameCount > 1)
+                    {
+                        var boundsVertsScratch = new Vector3[totalVertexCount];
+                        var sampleFrames = SelectBoundsSampleFrames(frameCount, BoundsSampleFrameLimit);
+                        for (var s = 0; s < sampleFrames.Length; s++)
+                        {
+                            var sampleFrame = sampleFrames[s];
+                            if (sampleFrame == 0)
+                            {
+                                continue;
+                            }
+
+                            SkinCompositeFrame(
+                                parts,
+                                skeletonWorldMatrices[sampleFrame],
+                                sampleFrame / safeFps,
+                                boundsVertsScratch,
+                                destNormals: null,
+                                partMorphPosScratch,
+                                partMorphNormScratch: null,
+                                ref animMin,
+                                ref animMax,
+                                expandBounds: true);
                         }
                     }
                 }
-
-                for (var f = 0; f < frameCount; f++)
-                {
-                    var frameVerts = new Vector3[totalVertexCount];
-                    var frameNormals = precomputeNormals ? new Vector3[totalVertexCount] : null;
-                    var frameMats = skeletonWorldMatrices[f];
-                    var frameTime = f / safeFps;
-                    for (var p = 0; p < parts.Count; p++)
-                    {
-                        TransformCompositePartPose(
-                            parts[p],
-                            frameMats,
-                            frameVerts,
-                            frameNormals,
-                            ref animMin,
-                            ref animMax,
-                            expandBounds: true,
-                            frameTime: frameTime,
-                            morphPosScratch: partMorphPosScratch?[p],
-                            morphNormScratch: partMorphNormScratch?[p]);
-                    }
-
-                    localAnimatedVerts[f] = frameVerts;
-                    if (localAnimatedNormals != null && frameNormals != null)
-                    {
-                        localAnimatedNormals[f] = frameNormals;
-                    }
-                }
-
-                initialVerts = localAnimatedVerts[0];
-                initialNormals = localAnimatedNormals != null
-                    ? localAnimatedNormals[0]
-                    : SkinCompositeFrameNormals(parts, totalVertexCount, skeletonWorldMatrices[0]);
             }
 
             var firstFrameBones = frames[0];
@@ -1149,7 +1384,7 @@ namespace AssetStudio.Avalonia
                 AnimatedMeshVertices = localAnimatedVerts,
                 AnimatedMeshNormals = localAnimatedNormals,
                 CompositeParts = hasParts ? parts : null,
-                Fps = fps > 0 ? fps : 30f
+                Fps = fps > 0f && float.IsFinite(fps) ? fps : 30f
             };
         }
 
@@ -1204,7 +1439,7 @@ namespace AssetStudio.Avalonia
                 animJointPointsPerFrame = prepared.JointPointsCount;
                 animatedMeshVertices = prepared.AnimatedMeshVertices;
                 animatedMeshNormals = prepared.AnimatedMeshNormals;
-                dynamicSkinNormalsScratch = null;
+                ClearDynamicSkinScratchBuffers();
 
                 lock (skeletonLock)
                 {
@@ -1224,7 +1459,7 @@ namespace AssetStudio.Avalonia
                 avatarReferenceParentIndices = null;
                 animatedMeshVertices = null;
                 animatedMeshNormals = null;
-                dynamicSkinNormalsScratch = null;
+                ClearDynamicSkinScratchBuffers();
 
                 lock (skeletonLock)
                 {
@@ -1520,6 +1755,139 @@ namespace AssetStudio.Avalonia
             ApplyAnimationFrame(snapshot.CurrentFrame, forceUpdate: true);
         }
 
+        private void ClearDynamicSkinScratchBuffers()
+        {
+            dynamicSkinVerticesBuffers[0] = null;
+            dynamicSkinVerticesBuffers[1] = null;
+            dynamicSkinNormalsBuffers[0] = null;
+            dynamicSkinNormalsBuffers[1] = null;
+            dynamicSkinBufferIndex = 0;
+            dynamicCompositeMorphPosScratch = null;
+            dynamicCompositeMorphNormScratch = null;
+            dynamicSingleMorphPosScratch = null;
+            dynamicSingleMorphNormScratch = null;
+        }
+
+        private Vector3[] AcquireDynamicSkinVerticesBuffer(int bufferIndex, int vertexCount)
+        {
+            var existing = dynamicSkinVerticesBuffers[bufferIndex];
+            if (existing != null && existing.Length == vertexCount)
+            {
+                return existing;
+            }
+
+            var created = new Vector3[vertexCount];
+            dynamicSkinVerticesBuffers[bufferIndex] = created;
+            return created;
+        }
+
+        private Vector3[] AcquireDynamicSkinNormalsBuffer(int bufferIndex, int vertexCount)
+        {
+            var existing = dynamicSkinNormalsBuffers[bufferIndex];
+            if (existing != null && existing.Length == vertexCount)
+            {
+                return existing;
+            }
+
+            var created = new Vector3[vertexCount];
+            dynamicSkinNormalsBuffers[bufferIndex] = created;
+            return created;
+        }
+
+        private void EnsureDynamicCompositeMorphScratch(IReadOnlyList<PreparedAvatarPartRuntime> parts, bool needNormals)
+        {
+            for (var p = 0; p < parts.Count; p++)
+            {
+                var bs = parts[p].BlendShapes;
+                if (bs == null || (!bs.HasAnimatedWeights && !bs.HasBaseWeights))
+                {
+                    continue;
+                }
+
+                if (dynamicCompositeMorphPosScratch == null || dynamicCompositeMorphPosScratch.Length != parts.Count)
+                {
+                    dynamicCompositeMorphPosScratch = new Vector3[]?[parts.Count];
+                }
+
+                if (dynamicCompositeMorphPosScratch[p] == null || dynamicCompositeMorphPosScratch[p]!.Length != parts[p].SourceVertices.Length)
+                {
+                    dynamicCompositeMorphPosScratch[p] = new Vector3[parts[p].SourceVertices.Length];
+                }
+
+                if (needNormals && parts[p].SourceNormals != null)
+                {
+                    if (dynamicCompositeMorphNormScratch == null || dynamicCompositeMorphNormScratch.Length != parts.Count)
+                    {
+                        dynamicCompositeMorphNormScratch = new Vector3[]?[parts.Count];
+                    }
+
+                    if (dynamicCompositeMorphNormScratch[p] == null || dynamicCompositeMorphNormScratch[p]!.Length != parts[p].SourceNormals!.Length)
+                    {
+                        dynamicCompositeMorphNormScratch[p] = new Vector3[parts[p].SourceNormals!.Length];
+                    }
+                }
+            }
+        }
+
+        private void EnsureDynamicSingleMorphScratch(int sourceVertexCount, int sourceNormalCount, bool hasBlendShapes, bool needNormals)
+        {
+            if (!hasBlendShapes)
+            {
+                return;
+            }
+
+            if (dynamicSingleMorphPosScratch == null || dynamicSingleMorphPosScratch.Length != sourceVertexCount)
+            {
+                dynamicSingleMorphPosScratch = new Vector3[sourceVertexCount];
+            }
+
+            if (needNormals && sourceNormalCount > 0)
+            {
+                if (dynamicSingleMorphNormScratch == null || dynamicSingleMorphNormScratch.Length != sourceNormalCount)
+                {
+                    dynamicSingleMorphNormScratch = new Vector3[sourceNormalCount];
+                }
+            }
+        }
+
+        private void PublishAnimatedFrameGeometry(Vector3[] frameVerts, Vector3[]? skinnedNormals)
+        {
+            vertexData = frameVerts;
+            if (skinnedNormals != null)
+            {
+                normalData = skinnedNormals;
+            }
+
+            Vector3[]? frameNormals;
+            if (normalMode == 1 && indiceData != null)
+            {
+                normal2Data = BuildCalculatedNormals(frameVerts, indiceData);
+                frameNormals = normal2Data;
+            }
+            else if (skinnedNormals != null)
+            {
+                frameNormals = skinnedNormals;
+            }
+            else if (indiceData != null)
+            {
+                normal2Data = BuildCalculatedNormals(frameVerts, indiceData);
+                frameNormals = normal2Data;
+            }
+            else
+            {
+                frameNormals = null;
+            }
+
+            lock (meshLock)
+            {
+                pendingMeshVertices = frameVerts;
+                if (frameNormals != null)
+                {
+                    pendingMeshNormals = frameNormals;
+                }
+            }
+        }
+
         public void StopAnimation()
         {
             if (animTimer != null)
@@ -1537,7 +1905,7 @@ namespace AssetStudio.Avalonia
             animPausedByHiddenTab = false;
             animatedMeshVertices = null;
             animatedMeshNormals = null;
-            dynamicSkinNormalsScratch = null;
+            ClearDynamicSkinScratchBuffers();
             staticBonePositions = null;
             staticParentIndices = null;
             avatarReferenceBoneMatrices = null;
@@ -1562,7 +1930,7 @@ namespace AssetStudio.Avalonia
             StopAnimation();
             animatedMeshVertices = null;
             animatedMeshNormals = null;
-            dynamicSkinNormalsScratch = null;
+            ClearDynamicSkinScratchBuffers();
             avatarReferenceMeshSource = null;
             avatarReferenceSourceVertices = null;
             avatarReferenceSourceNormals = null;
@@ -1590,6 +1958,22 @@ namespace AssetStudio.Avalonia
             }
         }
 
+        public void ClearAvatarCompositeAndMediaBuffers()
+        {
+            ++meshLoadCounter;
+            ClearAvatarPreviewState();
+            ClearMeshPreviewSource();
+            vertexData = null;
+            normalData = null;
+            normal2Data = null;
+            colorData = null;
+            uvData = null;
+            indiceData = null;
+            materialTintOverrides = null;
+            previewMaterialMode = false;
+            vao = 0;
+        }
+
         private static Vector3[][]? BuildAnimatedAvatarReferenceVertices(Mesh mesh, Vector3[] sourceVertexData, PreviewMeshGeometry referenceMesh, Matrix4[][] boneMatrices, int[] parentIndices, ref Vector3 min, ref Vector3 max, bool expandBounds)
         {
             return BuildAnimatedAvatarReferenceVerticesAndNormals(
@@ -1602,6 +1986,9 @@ namespace AssetStudio.Avalonia
                 ref min,
                 ref max,
                 expandBounds,
+                out _,
+                out _,
+                out _,
                 out _);
         }
 
@@ -1631,7 +2018,11 @@ namespace AssetStudio.Avalonia
             Vector3[] sourceNormalData,
             int[] sourceVertexIndices,
             Matrix4[] frameMatrices,
-            Vector3[]? destination = null)
+            Vector3[]? destination = null,
+            Services.Scene3DBlendShapes? blendShapes = null,
+            float frameTime = 0f,
+            Vector3[]? morphPosScratch = null,
+            Vector3[]? morphNormScratch = null)
         {
             if (sourceVertexIndices.Length == 0
                 || mesh.m_Skin == null
@@ -1640,6 +2031,21 @@ namespace AssetStudio.Avalonia
                 || frameMatrices.Length == 0)
             {
                 return null;
+            }
+
+            var activeSourceNormals = sourceNormalData;
+            if (blendShapes != null && (blendShapes.HasAnimatedWeights || blendShapes.HasBaseWeights))
+            {
+                int morphVertexCount = Math.Max(sourceNormalData.Length, mesh.m_VertexCount);
+                var morphedPos = morphPosScratch != null && morphPosScratch.Length == morphVertexCount
+                    ? morphPosScratch
+                    : new Vector3[morphVertexCount];
+                var morphedNorm = morphNormScratch != null && morphNormScratch.Length == sourceNormalData.Length
+                    ? morphNormScratch
+                    : new Vector3[sourceNormalData.Length];
+                Array.Copy(sourceNormalData, morphedNorm, sourceNormalData.Length);
+                blendShapes.ApplyAtTimeToVector3(frameTime, morphedPos, morphedNorm);
+                activeSourceNormals = morphedNorm;
             }
 
             var normalMatrices = new Matrix3[frameMatrices.Length];
@@ -1668,8 +2074,8 @@ namespace AssetStudio.Avalonia
             for (int v = 0; v < sourceVertexIndices.Length; v++)
             {
                 int sourceVertexIndex = sourceVertexIndices[v];
-                var sourceNormal = sourceVertexIndex >= 0 && sourceVertexIndex < sourceNormalData.Length
-                    ? sourceNormalData[sourceVertexIndex]
+                var sourceNormal = sourceVertexIndex >= 0 && sourceVertexIndex < activeSourceNormals.Length
+                    ? activeSourceNormals[sourceVertexIndex]
                     : Vector3.UnitY;
                 var skin = mesh.m_Skin[sourceVertexIndex];
                 var skinnedNormal = Vector3.Zero;
@@ -1710,6 +2116,195 @@ namespace AssetStudio.Avalonia
             return result;
         }
 
+        private static bool CanAnimateSingleAvatarMesh(
+            Mesh mesh,
+            Vector3[] sourceVertexData,
+            int[] parentIndices,
+            Services.Scene3DBlendShapes? blendShapes)
+        {
+            bool hasBlendShapes = blendShapes != null && (blendShapes.HasAnimatedWeights || blendShapes.HasBaseWeights);
+            bool canSkin = mesh.m_Skin != null
+                && mesh.m_Skin.Length >= sourceVertexData.Length
+                && mesh.m_BindPose != null
+                && mesh.m_BindPose.Length >= parentIndices.Length;
+            return canSkin || hasBlendShapes;
+        }
+
+        internal static bool SkinSingleFrameVerticesAndNormals(
+            Mesh mesh,
+            Vector3[] sourceVertexData,
+            Vector3[]? sourceNormalData,
+            int[] sourceVertexIndices,
+            Matrix4[] frameMatrices,
+            int[] parentIndices,
+            Services.Scene3DBlendShapes? blendShapes,
+            float frameTime,
+            Vector3[] destVerts,
+            Vector3[]? destNormals,
+            Vector3[]? morphPosScratch,
+            Vector3[]? morphNormScratch,
+            ref Vector3 min,
+            ref Vector3 max,
+            bool expandBounds)
+        {
+            bool hasBlendShapes = blendShapes != null && (blendShapes.HasAnimatedWeights || blendShapes.HasBaseWeights);
+            bool canSkin = mesh.m_Skin != null
+                && mesh.m_Skin.Length >= sourceVertexData.Length
+                && mesh.m_BindPose != null
+                && mesh.m_BindPose.Length >= parentIndices.Length;
+            if (sourceVertexIndices.Length == 0
+                || destVerts.Length < sourceVertexIndices.Length
+                || (!canSkin && !hasBlendShapes))
+            {
+                return false;
+            }
+
+            bool computeNormals = destNormals != null
+                && destNormals.Length >= sourceVertexIndices.Length
+                && sourceNormalData != null
+                && sourceNormalData.Length >= sourceVertexData.Length;
+
+            var activeSourceVerts = sourceVertexData;
+            var activeSourceNormals = sourceNormalData;
+            if (hasBlendShapes)
+            {
+                var morphedPos = morphPosScratch != null && morphPosScratch.Length == sourceVertexData.Length
+                    ? morphPosScratch
+                    : new Vector3[sourceVertexData.Length];
+                Array.Copy(sourceVertexData, morphedPos, sourceVertexData.Length);
+
+                Vector3[]? morphedNorm = null;
+                if (computeNormals && sourceNormalData != null)
+                {
+                    morphedNorm = morphNormScratch != null && morphNormScratch.Length == sourceNormalData.Length
+                        ? morphNormScratch
+                        : new Vector3[sourceNormalData.Length];
+                    Array.Copy(sourceNormalData, morphedNorm, sourceNormalData.Length);
+                }
+
+                blendShapes!.ApplyAtTimeToVector3(frameTime, morphedPos, morphedNorm);
+                activeSourceVerts = morphedPos;
+                if (morphedNorm != null)
+                {
+                    activeSourceNormals = morphedNorm;
+                }
+            }
+
+            if (!canSkin)
+            {
+                for (int v = 0; v < sourceVertexIndices.Length; v++)
+                {
+                    int sourceVertexIndex = sourceVertexIndices[v];
+                    var pos = activeSourceVerts[sourceVertexIndex];
+                    destVerts[v] = pos;
+                    if (computeNormals && activeSourceNormals != null)
+                    {
+                        var n = activeSourceNormals[sourceVertexIndex];
+                        destNormals![v] = IsFinitePoint(n) && n.LengthSquared > 1e-10f ? Vector3.Normalize(n) : Vector3.UnitY;
+                    }
+
+                    if (expandBounds)
+                    {
+                        ExpandBounds(pos, ref min, ref max);
+                    }
+                }
+
+                return true;
+            }
+
+            var skinningMatrices = new Matrix4[frameMatrices.Length];
+            var normalMatrices = computeNormals ? new Matrix3[frameMatrices.Length] : null;
+
+            for (int b = 0; b < frameMatrices.Length; b++)
+            {
+                if (b < mesh.m_BindPose!.Length)
+                {
+                    var bp = mesh.m_BindPose[b];
+                    var otkMat = new Matrix4(
+                        bp.M00, bp.M01, bp.M02, bp.M03,
+                        bp.M10, bp.M11, bp.M12, bp.M13,
+                        bp.M20, bp.M21, bp.M22, bp.M23,
+                        bp.M30, bp.M31, bp.M32, bp.M33);
+                    var skinMat = otkMat * frameMatrices[b];
+                    skinningMatrices[b] = skinMat;
+                    if (normalMatrices != null)
+                    {
+                        normalMatrices[b] = ComputeNormalMatrix(skinMat);
+                    }
+                }
+                else
+                {
+                    skinningMatrices[b] = Matrix4.Identity;
+                    if (normalMatrices != null)
+                    {
+                        normalMatrices[b] = Matrix3.Identity;
+                    }
+                }
+            }
+
+            for (int v = 0; v < sourceVertexIndices.Length; v++)
+            {
+                int sourceVertexIndex = sourceVertexIndices[v];
+                var sourceVertex = activeSourceVerts[sourceVertexIndex];
+                var sourceNormal = computeNormals ? activeSourceNormals![sourceVertexIndex] : Vector3.UnitY;
+                var skin = mesh.m_Skin![sourceVertexIndex];
+                Vector3 skinnedPos = Vector3.Zero;
+                Vector3 skinnedNormal = Vector3.Zero;
+                float totalWeight = 0f;
+
+                var weights = skin?.weight;
+                var boneIndices = skin?.boneIndex;
+                int influenceCount = weights != null && boneIndices != null
+                    ? Math.Min(weights.Length, boneIndices.Length)
+                    : 0;
+                for (int j = 0; j < influenceCount; j++)
+                {
+                    float w = weights![j];
+                    if (w <= 0f)
+                    {
+                        continue;
+                    }
+
+                    int bIdx = boneIndices![j];
+                    if (bIdx >= 0 && bIdx < skinningMatrices.Length)
+                    {
+                        var posB = Vector3.TransformPosition(sourceVertex, skinningMatrices[bIdx]);
+                        skinnedPos += posB * w;
+                        if (normalMatrices != null)
+                        {
+                            skinnedNormal += Vector3.TransformRow(sourceNormal, normalMatrices[bIdx]) * w;
+                        }
+                        totalWeight += w;
+                    }
+                }
+
+                var outPos = totalWeight > 0f ? skinnedPos / totalWeight : sourceVertex;
+                destVerts[v] = outPos;
+                if (computeNormals)
+                {
+                    if (IsFinitePoint(skinnedNormal) && skinnedNormal.LengthSquared > 1e-10f)
+                    {
+                        destNormals![v] = Vector3.Normalize(skinnedNormal);
+                    }
+                    else if (IsFinitePoint(sourceNormal) && sourceNormal.LengthSquared > 1e-10f)
+                    {
+                        destNormals![v] = Vector3.Normalize(sourceNormal);
+                    }
+                    else
+                    {
+                        destNormals![v] = Vector3.UnitY;
+                    }
+                }
+
+                if (expandBounds)
+                {
+                    ExpandBounds(outPos, ref min, ref max);
+                }
+            }
+
+            return true;
+        }
+
         private static Vector3[][]? BuildAnimatedAvatarReferenceVerticesAndNormals(
             Mesh mesh,
             Vector3[] sourceVertexData,
@@ -1721,182 +2316,143 @@ namespace AssetStudio.Avalonia
             ref Vector3 max,
             bool expandBounds,
             out Vector3[][]? animatedNormals,
+            out Vector3[]? initialFrameVertices,
+            out Vector3[]? initialFrameNormals,
+            out bool computedAnimatedBounds,
             Services.Scene3DBlendShapes? blendShapes = null,
-            float fps = 30f)
+            float fps = 30f,
+            int initialFrameIndex = 0)
         {
             animatedNormals = null;
+            initialFrameVertices = null;
+            initialFrameNormals = null;
+            computedAnimatedBounds = false;
+
             bool hasBlendShapes = blendShapes != null && (blendShapes.HasAnimatedWeights || blendShapes.HasBaseWeights);
-            bool canSkin = mesh.m_Skin != null
-                && mesh.m_Skin.Length >= sourceVertexData.Length
-                && mesh.m_BindPose != null
-                && mesh.m_BindPose.Length >= parentIndices.Length;
-            if (referenceMesh.SourceVertexIndices.Length == 0
+            int vertexCount = referenceMesh.SourceVertexIndices.Length;
+            if (vertexCount == 0
                 || boneMatrices.Length == 0
-                || (!canSkin && !hasBlendShapes))
+                || !CanAnimateSingleAvatarMesh(mesh, sourceVertexData, parentIndices, blendShapes))
             {
                 return null;
             }
 
-            bool precomputeNormals = sourceNormalData != null
-                && sourceNormalData.Length >= sourceVertexData.Length
-                && (long)boneMatrices.Length * referenceMesh.SourceVertexIndices.Length <= MaxPrecomputedNormalVertexFrames;
-
-            var localAnimatedMeshVerts = new Vector3[boneMatrices.Length][];
-            var localAnimatedMeshNormals = precomputeNormals ? new Vector3[boneMatrices.Length][] : null;
+            int frameCount = boneMatrices.Length;
             var safeFps = fps > 0f && float.IsFinite(fps) ? fps : 30f;
+            bool canComputeNormals = sourceNormalData != null && sourceNormalData.Length >= sourceVertexData.Length;
+            bool precomputeVertices = (long)frameCount * vertexCount <= MaxPrecomputedVertexFrames;
+            bool precomputeNormals = precomputeVertices
+                && canComputeNormals
+                && (long)frameCount * vertexCount <= MaxPrecomputedNormalVertexFrames;
+
             Vector3[]? morphPosScratch = hasBlendShapes ? new Vector3[sourceVertexData.Length] : null;
-            Vector3[]? morphNormScratch = hasBlendShapes && precomputeNormals ? new Vector3[sourceNormalData!.Length] : null;
+            Vector3[]? morphNormScratch = hasBlendShapes && canComputeNormals ? new Vector3[sourceNormalData!.Length] : null;
 
-            for (int f = 0; f < boneMatrices.Length; f++)
+            if (precomputeVertices)
             {
-                var frameVerts = new Vector3[referenceMesh.SourceVertexIndices.Length];
-                var frameNormals = precomputeNormals ? new Vector3[referenceMesh.SourceVertexIndices.Length] : null;
-                var frameMatrices = boneMatrices[f];
+                var localAnimatedMeshVerts = new Vector3[frameCount][];
+                var localAnimatedMeshNormals = precomputeNormals ? new Vector3[frameCount][] : null;
 
-                var activeSourceVerts = sourceVertexData;
-                var activeSourceNormals = sourceNormalData;
-                if (hasBlendShapes && morphPosScratch != null)
+                for (int f = 0; f < frameCount; f++)
                 {
-                    Array.Copy(sourceVertexData, morphPosScratch, sourceVertexData.Length);
-                    if (morphNormScratch != null && sourceNormalData != null)
-                    {
-                        Array.Copy(sourceNormalData, morphNormScratch, sourceNormalData.Length);
-                    }
-
-                    blendShapes!.ApplyAtTimeToVector3(f / safeFps, morphPosScratch, morphNormScratch);
-                    activeSourceVerts = morphPosScratch;
-                    if (morphNormScratch != null)
-                    {
-                        activeSourceNormals = morphNormScratch;
-                    }
-                }
-
-                if (!canSkin)
-                {
-                    for (int v = 0; v < referenceMesh.SourceVertexIndices.Length; v++)
-                    {
-                        int sourceVertexIndex = referenceMesh.SourceVertexIndices[v];
-                        var pos = activeSourceVerts[sourceVertexIndex];
-                        frameVerts[v] = pos;
-                        if (frameNormals != null && activeSourceNormals != null)
-                        {
-                            var n = activeSourceNormals[sourceVertexIndex];
-                            frameNormals[v] = IsFinitePoint(n) && n.LengthSquared > 1e-10f ? Vector3.Normalize(n) : Vector3.UnitY;
-                        }
-
-                        if (expandBounds)
-                        {
-                            ExpandBounds(pos, ref min, ref max);
-                        }
-                    }
+                    var frameVerts = new Vector3[vertexCount];
+                    var frameNormals = precomputeNormals ? new Vector3[vertexCount] : null;
+                    SkinSingleFrameVerticesAndNormals(
+                        mesh,
+                        sourceVertexData,
+                        precomputeNormals ? sourceNormalData : null,
+                        referenceMesh.SourceVertexIndices,
+                        boneMatrices[f],
+                        parentIndices,
+                        blendShapes,
+                        f / safeFps,
+                        frameVerts,
+                        frameNormals,
+                        morphPosScratch,
+                        precomputeNormals ? morphNormScratch : null,
+                        ref min,
+                        ref max,
+                        expandBounds);
 
                     localAnimatedMeshVerts[f] = frameVerts;
                     if (localAnimatedMeshNormals != null && frameNormals != null)
                     {
                         localAnimatedMeshNormals[f] = frameNormals;
                     }
-                    continue;
                 }
 
-                var skinningMatrices = new Matrix4[frameMatrices.Length];
-                var normalMatrices = precomputeNormals ? new Matrix3[frameMatrices.Length] : null;
+                int clampedInitial = Math.Clamp(initialFrameIndex, 0, frameCount - 1);
+                initialFrameVertices = localAnimatedMeshVerts[clampedInitial];
+                initialFrameNormals = localAnimatedMeshNormals != null ? localAnimatedMeshNormals[clampedInitial] : null;
+                computedAnimatedBounds = expandBounds;
+                animatedNormals = localAnimatedMeshNormals;
+                return localAnimatedMeshVerts;
+            }
 
-                for (int b = 0; b < frameMatrices.Length; b++)
+            // On-demand skinning mode: do NOT pre-bake Vector3[frameCount][].
+            // Compute the initial frame (positions + normals with BlendShapes) and, when bounds are requested,
+            // sample up to 16 evenly spaced frames into a single reusable scratch buffer.
+            int targetInitialFrame = Math.Clamp(initialFrameIndex, 0, frameCount - 1);
+            var initVerts = new Vector3[vertexCount];
+            var initNormals = canComputeNormals ? new Vector3[vertexCount] : null;
+            bool skinnedInitial = SkinSingleFrameVerticesAndNormals(
+                mesh,
+                sourceVertexData,
+                canComputeNormals ? sourceNormalData : null,
+                referenceMesh.SourceVertexIndices,
+                boneMatrices[targetInitialFrame],
+                parentIndices,
+                blendShapes,
+                targetInitialFrame / safeFps,
+                initVerts,
+                initNormals,
+                morphPosScratch,
+                canComputeNormals ? morphNormScratch : null,
+                ref min,
+                ref max,
+                expandBounds);
+
+            if (!skinnedInitial)
+            {
+                return null;
+            }
+
+            initialFrameVertices = initVerts;
+            initialFrameNormals = initNormals;
+            computedAnimatedBounds = expandBounds;
+
+            if (expandBounds && frameCount > 1)
+            {
+                var boundsVertsScratch = new Vector3[vertexCount];
+                var sampleFrames = SelectBoundsSampleFrames(frameCount, BoundsSampleFrameLimit);
+                for (int s = 0; s < sampleFrames.Length; s++)
                 {
-                    if (b < mesh.m_BindPose!.Length)
+                    int sampleFrame = sampleFrames[s];
+                    if (sampleFrame == targetInitialFrame)
                     {
-                        var bp = mesh.m_BindPose[b];
-                        var otkMat = new Matrix4(
-                            bp.M00, bp.M01, bp.M02, bp.M03,
-                            bp.M10, bp.M11, bp.M12, bp.M13,
-                            bp.M20, bp.M21, bp.M22, bp.M23,
-                            bp.M30, bp.M31, bp.M32, bp.M33
-                        );
-                        var skinMat = otkMat * frameMatrices[b];
-                        skinningMatrices[b] = skinMat;
-                        if (normalMatrices != null)
-                        {
-                            normalMatrices[b] = ComputeNormalMatrix(skinMat);
-                        }
-                    }
-                    else
-                    {
-                        skinningMatrices[b] = Matrix4.Identity;
-                        if (normalMatrices != null)
-                        {
-                            normalMatrices[b] = Matrix3.Identity;
-                        }
-                    }
-                }
-
-                for (int v = 0; v < referenceMesh.SourceVertexIndices.Length; v++)
-                {
-                    int sourceVertexIndex = referenceMesh.SourceVertexIndices[v];
-                    var sourceVertex = activeSourceVerts[sourceVertexIndex];
-                    var sourceNormal = frameNormals != null ? activeSourceNormals![sourceVertexIndex] : Vector3.UnitY;
-                    var skin = mesh.m_Skin![sourceVertexIndex];
-                    Vector3 skinnedPos = Vector3.Zero;
-                    Vector3 skinnedNormal = Vector3.Zero;
-                    float totalWeight = 0f;
-
-                    var weights = skin?.weight;
-                    var boneIndices = skin?.boneIndex;
-                    int influenceCount = weights != null && boneIndices != null
-                        ? Math.Min(weights.Length, boneIndices.Length)
-                        : 0;
-                    for (int j = 0; j < influenceCount; j++)
-                    {
-                        float w = weights![j];
-                        if (w <= 0)
-                        {
-                            continue;
-                        }
-
-                        int bIdx = boneIndices![j];
-                        if (bIdx >= 0 && bIdx < skinningMatrices.Length)
-                        {
-                            var posB = Vector3.TransformPosition(sourceVertex, skinningMatrices[bIdx]);
-                            skinnedPos += posB * w;
-                            if (normalMatrices != null)
-                            {
-                                skinnedNormal += Vector3.TransformRow(sourceNormal, normalMatrices[bIdx]) * w;
-                            }
-                            totalWeight += w;
-                        }
+                        continue;
                     }
 
-                    frameVerts[v] = totalWeight > 0f ? skinnedPos / totalWeight : sourceVertex;
-                    if (frameNormals != null)
-                    {
-                        if (IsFinitePoint(skinnedNormal) && skinnedNormal.LengthSquared > 1e-10f)
-                        {
-                            frameNormals[v] = Vector3.Normalize(skinnedNormal);
-                        }
-                        else if (IsFinitePoint(sourceNormal) && sourceNormal.LengthSquared > 1e-10f)
-                        {
-                            frameNormals[v] = Vector3.Normalize(sourceNormal);
-                        }
-                        else
-                        {
-                            frameNormals[v] = Vector3.UnitY;
-                        }
-                    }
-
-                    if (expandBounds)
-                    {
-                        ExpandBounds(frameVerts[v], ref min, ref max);
-                    }
-                }
-
-                localAnimatedMeshVerts[f] = frameVerts;
-                if (localAnimatedMeshNormals != null && frameNormals != null)
-                {
-                    localAnimatedMeshNormals[f] = frameNormals;
+                    SkinSingleFrameVerticesAndNormals(
+                        mesh,
+                        sourceVertexData,
+                        sourceNormalData: null,
+                        referenceMesh.SourceVertexIndices,
+                        boneMatrices[sampleFrame],
+                        parentIndices,
+                        blendShapes,
+                        sampleFrame / safeFps,
+                        boundsVertsScratch,
+                        destNormals: null,
+                        morphPosScratch,
+                        morphNormScratch: null,
+                        ref min,
+                        ref max,
+                        expandBounds: true);
                 }
             }
 
-            animatedNormals = localAnimatedMeshNormals;
-            return localAnimatedMeshVerts;
+            return null;
         }
 
         private void RebuildAvatarReferenceMeshPreview()
@@ -1927,7 +2483,8 @@ namespace AssetStudio.Avalonia
             var boneMatrices = avatarReferenceBoneMatrices;
             var parentIndices = avatarReferenceParentIndices;
             var blendShapes = avatarReferenceBlendShapes;
-            var fps = animFps;
+            var safeFps = animFps > 0f && float.IsFinite(animFps) ? animFps : 30f;
+            var snapshotActiveFrame = animCurrentFrame;
             var min = avatarReferenceMin;
             var max = avatarReferenceMax;
             var densityPercent = previewMeshDensityPercent;
@@ -1940,6 +2497,8 @@ namespace AssetStudio.Avalonia
                 var referenceMesh = PreviewMeshSimplifier.Build(sourceVertices, sourceIndices, min, max, densityPercent, subMeshIndexCounts);
                 Vector3[][]? rebuiltAnimatedVertices = null;
                 Vector3[][]? rebuiltAnimatedNormals = null;
+                Vector3[]? rebuiltInitialVertices = null;
+                Vector3[]? rebuiltInitialNormals = null;
 
                 if (sourceMesh != null && boneMatrices != null && parentIndices != null)
                 {
@@ -1954,10 +2513,14 @@ namespace AssetStudio.Avalonia
                         parentIndices,
                         ref ignoredMin,
                         ref ignoredMax,
-                        false,
+                        expandBounds: false,
                         out rebuiltAnimatedNormals,
+                        out rebuiltInitialVertices,
+                        out rebuiltInitialNormals,
+                        out _,
                         blendShapes: blendShapes,
-                        fps: fps);
+                        fps: safeFps,
+                        initialFrameIndex: snapshotActiveFrame);
                 }
 
                 Vector3[]? rebuiltNormals = null;
@@ -1966,9 +2529,10 @@ namespace AssetStudio.Avalonia
                 Vector2[]? rebuiltUvs = null;
                 if (sourceMesh != null)
                 {
-                    var initialVerts = rebuiltAnimatedVertices != null && rebuiltAnimatedVertices.Length > 0
-                        ? rebuiltAnimatedVertices[0]
-                        : referenceMesh.Vertices;
+                    var initialVerts = rebuiltInitialVertices
+                        ?? (rebuiltAnimatedVertices != null && rebuiltAnimatedVertices.Length > 0
+                            ? rebuiltAnimatedVertices[0]
+                            : referenceMesh.Vertices);
                     BuildReferenceSurfaceAttributes(
                         sourceMesh,
                         referenceMesh,
@@ -1988,14 +2552,80 @@ namespace AssetStudio.Avalonia
                     }
 
                     int activeFrame = animCurrentFrame;
-                    Vector3[] activeVertices = rebuiltAnimatedVertices != null && activeFrame < rebuiltAnimatedVertices.Length
-                        ? rebuiltAnimatedVertices[activeFrame]
-                        : referenceMesh.Vertices;
-                    Vector3[]? activeNormals = rebuiltAnimatedNormals != null && activeFrame < rebuiltAnimatedNormals.Length
-                        ? rebuiltAnimatedNormals[activeFrame]
-                        : (sourceMesh != null && sourceNormals != null && boneMatrices != null && activeFrame < boneMatrices.Length
-                            ? SkinFrameNormals(sourceMesh, sourceNormals, referenceMesh.SourceVertexIndices, boneMatrices[activeFrame])
-                            : rebuiltNormals);
+                    Vector3[] activeVertices;
+                    Vector3[]? activeNormals;
+                    bool hasAnimatedPose = false;
+
+                    if (rebuiltAnimatedVertices != null && activeFrame < rebuiltAnimatedVertices.Length)
+                    {
+                        activeVertices = rebuiltAnimatedVertices[activeFrame];
+                        activeNormals = rebuiltAnimatedNormals != null && activeFrame < rebuiltAnimatedNormals.Length
+                            ? rebuiltAnimatedNormals[activeFrame]
+                            : (sourceMesh != null && sourceNormals != null && boneMatrices != null && activeFrame < boneMatrices.Length
+                                ? SkinFrameNormals(
+                                    sourceMesh,
+                                    sourceNormals,
+                                    referenceMesh.SourceVertexIndices,
+                                    boneMatrices[activeFrame],
+                                    blendShapes: blendShapes,
+                                    frameTime: activeFrame / safeFps)
+                                : rebuiltNormals);
+                        hasAnimatedPose = true;
+                    }
+                    else if (sourceMesh != null
+                        && boneMatrices != null
+                        && boneMatrices.Length > 0
+                        && parentIndices != null
+                        && CanAnimateSingleAvatarMesh(sourceMesh, sourceVertices, parentIndices, blendShapes))
+                    {
+                        int clampedActive = Math.Clamp(activeFrame, 0, boneMatrices.Length - 1);
+                        int clampedSnapshot = Math.Clamp(snapshotActiveFrame, 0, boneMatrices.Length - 1);
+                        if (clampedActive == clampedSnapshot && rebuiltInitialVertices != null)
+                        {
+                            activeVertices = rebuiltInitialVertices;
+                            activeNormals = rebuiltInitialNormals ?? rebuiltNormals;
+                            hasAnimatedPose = true;
+                        }
+                        else
+                        {
+                            var evaluatedVerts = new Vector3[referenceMesh.SourceVertexIndices.Length];
+                            bool canComputeNormals = sourceNormals != null && sourceNormals.Length >= sourceVertices.Length;
+                            var evaluatedNormals = canComputeNormals ? new Vector3[referenceMesh.SourceVertexIndices.Length] : null;
+                            var unusedMin = Vector3.Zero;
+                            var unusedMax = Vector3.Zero;
+                            if (SkinSingleFrameVerticesAndNormals(
+                                sourceMesh,
+                                sourceVertices,
+                                canComputeNormals ? sourceNormals : null,
+                                referenceMesh.SourceVertexIndices,
+                                boneMatrices[clampedActive],
+                                parentIndices,
+                                blendShapes,
+                                clampedActive / safeFps,
+                                evaluatedVerts,
+                                evaluatedNormals,
+                                morphPosScratch: null,
+                                morphNormScratch: null,
+                                ref unusedMin,
+                                ref unusedMax,
+                                expandBounds: false))
+                            {
+                                activeVertices = evaluatedVerts;
+                                activeNormals = evaluatedNormals ?? rebuiltNormals;
+                                hasAnimatedPose = true;
+                            }
+                            else
+                            {
+                                activeVertices = referenceMesh.Vertices;
+                                activeNormals = rebuiltNormals;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        activeVertices = referenceMesh.Vertices;
+                        activeNormals = rebuiltNormals;
+                    }
 
                     keepExistingTextures = true;
                     avatarReferenceSourceVertexIndices = referenceMesh.SourceVertexIndices;
@@ -2009,13 +2639,11 @@ namespace AssetStudio.Avalonia
                     previewSubMeshIndexCounts = referenceMesh.SubMeshIndexCounts ?? subMeshIndexCounts;
                     animatedMeshVertices = rebuiltAnimatedVertices;
                     animatedMeshNormals = rebuiltAnimatedNormals;
-                    dynamicSkinNormalsScratch = null;
+                    ClearDynamicSkinScratchBuffers();
 
                     lock (meshLock)
                     {
-                        pendingMeshVertices = rebuiltAnimatedVertices != null && activeFrame < rebuiltAnimatedVertices.Length
-                            ? rebuiltAnimatedVertices[activeFrame]
-                            : null;
+                        pendingMeshVertices = hasAnimatedPose ? activeVertices : null;
                         pendingMeshNormals = normalMode == 0
                             ? (normalData ?? normal2Data)
                             : (normal2Data ?? normalData);
@@ -2040,6 +2668,7 @@ namespace AssetStudio.Avalonia
             var staticWorldMatrices = avatarStaticSkeletonWorldMatrices;
             var densityPercent = previewMeshDensityPercent;
             var safeFps = animFps > 0f && float.IsFinite(animFps) ? animFps : 30f;
+            var snapshotActiveFrame = animCurrentFrame;
 
             var specs = new List<AvatarPreviewPartSpec>(existingParts.Count);
             for (var i = 0; i < existingParts.Count; i++)
@@ -2082,50 +2711,73 @@ namespace AssetStudio.Avalonia
 
                 if (boneMatrices != null && boneMatrices.Length > 0)
                 {
-                    var precomputeNormals = (long)boneMatrices.Length * totalVertexCount <= MaxPrecomputedNormalVertexFrames;
-                    rebuiltAnimatedVertices = new Vector3[boneMatrices.Length][];
-                    rebuiltAnimatedNormals = precomputeNormals ? new Vector3[boneMatrices.Length][] : null;
-                    for (var f = 0; f < boneMatrices.Length; f++)
+                    var precomputeVertices = (long)boneMatrices.Length * totalVertexCount <= MaxPrecomputedVertexFrames;
+                    var precomputeNormals = precomputeVertices
+                        && (long)boneMatrices.Length * totalVertexCount <= MaxPrecomputedNormalVertexFrames;
+
+                    if (precomputeVertices)
                     {
-                        var frameVerts = new Vector3[totalVertexCount];
-                        var frameNormals = precomputeNormals ? new Vector3[totalVertexCount] : null;
-                        var frameMats = boneMatrices[f];
-                        var frameTime = f / safeFps;
-                        for (var p = 0; p < rebuiltParts.Count; p++)
+                        rebuiltAnimatedVertices = new Vector3[boneMatrices.Length][];
+                        rebuiltAnimatedNormals = precomputeNormals ? new Vector3[boneMatrices.Length][] : null;
+                        AllocateCompositeMorphScratch(rebuiltParts, needNormals: precomputeNormals, out var partMorphPosScratch, out var partMorphNormScratch);
+
+                        for (var f = 0; f < boneMatrices.Length; f++)
                         {
-                            TransformCompositePartPose(
-                                rebuiltParts[p],
-                                frameMats,
+                            var frameVerts = new Vector3[totalVertexCount];
+                            var frameNormals = precomputeNormals ? new Vector3[totalVertexCount] : null;
+                            SkinCompositeFrame(
+                                rebuiltParts,
+                                boneMatrices[f],
+                                f / safeFps,
                                 frameVerts,
                                 frameNormals,
+                                partMorphPosScratch,
+                                partMorphNormScratch,
                                 ref ignoredMin,
                                 ref ignoredMax,
-                                expandBounds: false,
-                                frameTime: frameTime);
-                        }
+                                expandBounds: false);
 
-                        rebuiltAnimatedVertices[f] = frameVerts;
-                        if (rebuiltAnimatedNormals != null && frameNormals != null)
-                        {
-                            rebuiltAnimatedNormals[f] = frameNormals;
+                            rebuiltAnimatedVertices[f] = frameVerts;
+                            if (rebuiltAnimatedNormals != null && frameNormals != null)
+                            {
+                                rebuiltAnimatedNormals[f] = frameNormals;
+                            }
                         }
+                    }
+                    else
+                    {
+                        var clampedSnapshot = Math.Clamp(snapshotActiveFrame, 0, boneMatrices.Length - 1);
+                        staticVerts = new Vector3[totalVertexCount];
+                        staticNormals = new Vector3[totalVertexCount];
+                        AllocateCompositeMorphScratch(rebuiltParts, needNormals: true, out var partMorphPosScratch, out var partMorphNormScratch);
+                        SkinCompositeFrame(
+                            rebuiltParts,
+                            boneMatrices[clampedSnapshot],
+                            clampedSnapshot / safeFps,
+                            staticVerts,
+                            staticNormals,
+                            partMorphPosScratch,
+                            partMorphNormScratch,
+                            ref ignoredMin,
+                            ref ignoredMax,
+                            expandBounds: false);
                     }
                 }
                 else
                 {
                     staticVerts = new Vector3[totalVertexCount];
                     staticNormals = new Vector3[totalVertexCount];
-                    for (var p = 0; p < rebuiltParts.Count; p++)
-                    {
-                        TransformCompositePartPose(
-                            rebuiltParts[p],
-                            staticWorldMatrices,
-                            staticVerts,
-                            staticNormals,
-                            ref ignoredMin,
-                            ref ignoredMax,
-                            expandBounds: false);
-                    }
+                    SkinCompositeFrame(
+                        rebuiltParts,
+                        staticWorldMatrices,
+                        0f,
+                        staticVerts,
+                        staticNormals,
+                        partMorphPosScratch: null,
+                        partMorphNormScratch: null,
+                        ref ignoredMin,
+                        ref ignoredMax,
+                        expandBounds: false);
                 }
 
                 global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -2136,14 +2788,51 @@ namespace AssetStudio.Avalonia
                     }
 
                     int activeFrame = animCurrentFrame;
-                    Vector3[] activeVertices = rebuiltAnimatedVertices != null && activeFrame < rebuiltAnimatedVertices.Length
-                        ? rebuiltAnimatedVertices[activeFrame]
-                        : (staticVerts ?? Array.Empty<Vector3>());
-                    Vector3[]? activeNormals = rebuiltAnimatedNormals != null && activeFrame < rebuiltAnimatedNormals.Length
-                        ? rebuiltAnimatedNormals[activeFrame]
-                        : (boneMatrices != null && activeFrame < boneMatrices.Length
-                            ? SkinCompositeFrameNormals(rebuiltParts, totalVertexCount, boneMatrices[activeFrame])
-                            : staticNormals);
+                    Vector3[] activeVertices;
+                    Vector3[]? activeNormals;
+                    bool hasAnimatedPose = boneMatrices != null && boneMatrices.Length > 0;
+
+                    if (rebuiltAnimatedVertices != null && activeFrame < rebuiltAnimatedVertices.Length)
+                    {
+                        activeVertices = rebuiltAnimatedVertices[activeFrame];
+                        activeNormals = rebuiltAnimatedNormals != null && activeFrame < rebuiltAnimatedNormals.Length
+                            ? rebuiltAnimatedNormals[activeFrame]
+                            : (boneMatrices != null && activeFrame < boneMatrices.Length
+                                ? SkinCompositeFrameNormals(rebuiltParts, totalVertexCount, boneMatrices[activeFrame], frameTime: activeFrame / safeFps)
+                                : staticNormals);
+                    }
+                    else if (hasAnimatedPose && boneMatrices != null)
+                    {
+                        int clampedActive = Math.Clamp(activeFrame, 0, boneMatrices.Length - 1);
+                        int clampedSnapshot = Math.Clamp(snapshotActiveFrame, 0, boneMatrices.Length - 1);
+                        if (clampedActive != clampedSnapshot || staticVerts == null || staticNormals == null)
+                        {
+                            staticVerts = new Vector3[totalVertexCount];
+                            staticNormals = new Vector3[totalVertexCount];
+                            AllocateCompositeMorphScratch(rebuiltParts, needNormals: true, out var partMorphPosScratch, out var partMorphNormScratch);
+                            var unusedMin = Vector3.Zero;
+                            var unusedMax = Vector3.Zero;
+                            SkinCompositeFrame(
+                                rebuiltParts,
+                                boneMatrices[clampedActive],
+                                clampedActive / safeFps,
+                                staticVerts,
+                                staticNormals,
+                                partMorphPosScratch,
+                                partMorphNormScratch,
+                                ref unusedMin,
+                                ref unusedMax,
+                                expandBounds: false);
+                        }
+
+                        activeVertices = staticVerts;
+                        activeNormals = staticNormals;
+                    }
+                    else
+                    {
+                        activeVertices = staticVerts ?? Array.Empty<Vector3>();
+                        activeNormals = staticNormals;
+                    }
 
                     keepExistingTextures = true;
                     avatarCompositeParts = rebuiltParts;
@@ -2157,13 +2846,11 @@ namespace AssetStudio.Avalonia
                     previewSubMeshIndexCounts = combinedSubMeshCounts;
                     animatedMeshVertices = rebuiltAnimatedVertices;
                     animatedMeshNormals = rebuiltAnimatedNormals;
-                    dynamicSkinNormalsScratch = null;
+                    ClearDynamicSkinScratchBuffers();
 
                     lock (meshLock)
                     {
-                        pendingMeshVertices = rebuiltAnimatedVertices != null && activeFrame < rebuiltAnimatedVertices.Length
-                            ? rebuiltAnimatedVertices[activeFrame]
-                            : null;
+                        pendingMeshVertices = hasAnimatedPose ? activeVertices : null;
                         pendingMeshNormals = normalMode == 0
                             ? (normalData ?? normal2Data)
                             : (normal2Data ?? normalData);
@@ -2193,7 +2880,7 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private void ApplyAnimationFrame(int targetFrame, bool forceUpdate)
+        internal void ApplyAnimationFrame(int targetFrame, bool forceUpdate)
         {
             if (materialShaderFrameCount > 0)
             {
@@ -2231,75 +2918,155 @@ namespace AssetStudio.Avalonia
                 pendingSkeletonVertices = skeletonVerts;
             }
 
+            var safeFps = animFps > 0f && float.IsFinite(animFps) ? animFps : 30f;
+            var frameTime = animCurrentFrame / safeFps;
+
             if (animatedMeshVertices != null && animCurrentFrame < animatedMeshVertices.Length)
             {
                 var frameVerts = animatedMeshVertices[animCurrentFrame];
-                vertexData = frameVerts;
-
                 Vector3[]? skinnedNormals = null;
+
                 if (animatedMeshNormals != null && animCurrentFrame < animatedMeshNormals.Length)
                 {
                     skinnedNormals = animatedMeshNormals[animCurrentFrame];
                 }
-                else if (avatarCompositeParts != null
-                    && avatarCompositeParts.Count > 0
-                    && avatarReferenceBoneMatrices != null
-                    && animCurrentFrame < avatarReferenceBoneMatrices.Length)
+                else if (normalMode != 1)
                 {
-                    dynamicSkinNormalsScratch = SkinCompositeFrameNormals(
-                        avatarCompositeParts,
-                        frameVerts.Length,
-                        avatarReferenceBoneMatrices[animCurrentFrame],
-                        dynamicSkinNormalsScratch);
-                    skinnedNormals = dynamicSkinNormalsScratch;
-                }
-                else if (avatarReferenceMeshSource != null
-                    && avatarReferenceSourceNormals != null
-                    && avatarReferenceSourceVertexIndices != null
-                    && avatarReferenceBoneMatrices != null
-                    && animCurrentFrame < avatarReferenceBoneMatrices.Length)
-                {
-                    dynamicSkinNormalsScratch = SkinFrameNormals(
-                        avatarReferenceMeshSource,
-                        avatarReferenceSourceNormals,
-                        avatarReferenceSourceVertexIndices,
-                        avatarReferenceBoneMatrices[animCurrentFrame],
-                        dynamicSkinNormalsScratch);
-                    skinnedNormals = dynamicSkinNormalsScratch;
-                }
-
-                if (skinnedNormals != null)
-                {
-                    normalData = skinnedNormals;
-                }
-
-                Vector3[]? frameNormals;
-                if (normalMode == 1 && indiceData != null)
-                {
-                    normal2Data = BuildCalculatedNormals(frameVerts, indiceData);
-                    frameNormals = normal2Data;
-                }
-                else if (skinnedNormals != null)
-                {
-                    frameNormals = skinnedNormals;
-                }
-                else if (indiceData != null)
-                {
-                    normal2Data = BuildCalculatedNormals(frameVerts, indiceData);
-                    frameNormals = normal2Data;
-                }
-                else
-                {
-                    frameNormals = null;
-                }
-
-                lock (meshLock)
-                {
-                    pendingMeshVertices = frameVerts;
-                    if (frameNormals != null)
+                    if (avatarCompositeParts != null
+                        && avatarCompositeParts.Count > 0
+                        && avatarReferenceBoneMatrices != null
+                        && animCurrentFrame < avatarReferenceBoneMatrices.Length)
                     {
-                        pendingMeshNormals = frameNormals;
+                        var bufIdx = dynamicSkinBufferIndex;
+                        dynamicSkinBufferIndex ^= 1;
+                        var normalsBuf = AcquireDynamicSkinNormalsBuffer(bufIdx, frameVerts.Length);
+                        EnsureDynamicCompositeMorphScratch(avatarCompositeParts, needNormals: true);
+                        skinnedNormals = SkinCompositeFrameNormals(
+                            avatarCompositeParts,
+                            frameVerts.Length,
+                            avatarReferenceBoneMatrices[animCurrentFrame],
+                            normalsBuf,
+                            frameTime: frameTime,
+                            partMorphPosScratch: dynamicCompositeMorphPosScratch,
+                            partMorphNormScratch: dynamicCompositeMorphNormScratch);
                     }
+                    else if (avatarReferenceMeshSource != null
+                        && avatarReferenceSourceNormals != null
+                        && avatarReferenceSourceVertexIndices != null
+                        && avatarReferenceBoneMatrices != null
+                        && animCurrentFrame < avatarReferenceBoneMatrices.Length)
+                    {
+                        var bufIdx = dynamicSkinBufferIndex;
+                        dynamicSkinBufferIndex ^= 1;
+                        var normalsBuf = AcquireDynamicSkinNormalsBuffer(bufIdx, avatarReferenceSourceVertexIndices.Length);
+                        bool hasBlendShapes = avatarReferenceBlendShapes != null
+                            && (avatarReferenceBlendShapes.HasAnimatedWeights || avatarReferenceBlendShapes.HasBaseWeights);
+                        EnsureDynamicSingleMorphScratch(
+                            avatarReferenceSourceVertices?.Length ?? avatarReferenceSourceNormals.Length,
+                            avatarReferenceSourceNormals.Length,
+                            hasBlendShapes,
+                            needNormals: true);
+                        skinnedNormals = SkinFrameNormals(
+                            avatarReferenceMeshSource,
+                            avatarReferenceSourceNormals,
+                            avatarReferenceSourceVertexIndices,
+                            avatarReferenceBoneMatrices[animCurrentFrame],
+                            normalsBuf,
+                            blendShapes: avatarReferenceBlendShapes,
+                            frameTime: frameTime,
+                            morphPosScratch: dynamicSingleMorphPosScratch,
+                            morphNormScratch: dynamicSingleMorphNormScratch);
+                    }
+                }
+
+                PublishAnimatedFrameGeometry(frameVerts, skinnedNormals);
+            }
+            else if (avatarCompositeParts != null
+                && avatarCompositeParts.Count > 0
+                && avatarReferenceBoneMatrices != null
+                && animCurrentFrame < avatarReferenceBoneMatrices.Length)
+            {
+                int totalVertexCount = 0;
+                for (int p = 0; p < avatarCompositeParts.Count; p++)
+                {
+                    totalVertexCount += avatarCompositeParts[p].VertexCount;
+                }
+
+                if (totalVertexCount > 0)
+                {
+                    var bufIdx = dynamicSkinBufferIndex;
+                    dynamicSkinBufferIndex ^= 1;
+                    var frameVerts = AcquireDynamicSkinVerticesBuffer(bufIdx, totalVertexCount);
+                    bool needSkinnedNormals = normalMode != 1;
+                    var skinnedNormals = needSkinnedNormals ? AcquireDynamicSkinNormalsBuffer(bufIdx, totalVertexCount) : null;
+                    EnsureDynamicCompositeMorphScratch(avatarCompositeParts, needNormals: needSkinnedNormals);
+
+                    var unusedMin = Vector3.Zero;
+                    var unusedMax = Vector3.Zero;
+                    SkinCompositeFrame(
+                        avatarCompositeParts,
+                        avatarReferenceBoneMatrices[animCurrentFrame],
+                        frameTime,
+                        frameVerts,
+                        skinnedNormals,
+                        dynamicCompositeMorphPosScratch,
+                        needSkinnedNormals ? dynamicCompositeMorphNormScratch : null,
+                        ref unusedMin,
+                        ref unusedMax,
+                        expandBounds: false);
+
+                    PublishAnimatedFrameGeometry(frameVerts, skinnedNormals);
+                }
+            }
+            else if (avatarReferenceMeshSource != null
+                && avatarReferenceSourceVertices != null
+                && avatarReferenceSourceVertexIndices != null
+                && avatarReferenceSourceVertexIndices.Length > 0
+                && avatarReferenceBoneMatrices != null
+                && avatarReferenceParentIndices != null
+                && animCurrentFrame < avatarReferenceBoneMatrices.Length
+                && CanAnimateSingleAvatarMesh(
+                    avatarReferenceMeshSource,
+                    avatarReferenceSourceVertices,
+                    avatarReferenceParentIndices,
+                    avatarReferenceBlendShapes))
+            {
+                int vertexCount = avatarReferenceSourceVertexIndices.Length;
+                var bufIdx = dynamicSkinBufferIndex;
+                var frameVerts = AcquireDynamicSkinVerticesBuffer(bufIdx, vertexCount);
+                bool canComputeNormals = normalMode != 1
+                    && avatarReferenceSourceNormals != null
+                    && avatarReferenceSourceNormals.Length >= avatarReferenceSourceVertices.Length;
+                var skinnedNormals = canComputeNormals ? AcquireDynamicSkinNormalsBuffer(bufIdx, vertexCount) : null;
+                bool hasBlendShapes = avatarReferenceBlendShapes != null
+                    && (avatarReferenceBlendShapes.HasAnimatedWeights || avatarReferenceBlendShapes.HasBaseWeights);
+                EnsureDynamicSingleMorphScratch(
+                    avatarReferenceSourceVertices.Length,
+                    avatarReferenceSourceNormals?.Length ?? 0,
+                    hasBlendShapes,
+                    needNormals: canComputeNormals);
+
+                var unusedMin = Vector3.Zero;
+                var unusedMax = Vector3.Zero;
+                if (SkinSingleFrameVerticesAndNormals(
+                    avatarReferenceMeshSource,
+                    avatarReferenceSourceVertices,
+                    canComputeNormals ? avatarReferenceSourceNormals : null,
+                    avatarReferenceSourceVertexIndices,
+                    avatarReferenceBoneMatrices[animCurrentFrame],
+                    avatarReferenceParentIndices,
+                    avatarReferenceBlendShapes,
+                    frameTime,
+                    frameVerts,
+                    skinnedNormals,
+                    dynamicSingleMorphPosScratch,
+                    canComputeNormals ? dynamicSingleMorphNormScratch : null,
+                    ref unusedMin,
+                    ref unusedMax,
+                    expandBounds: false))
+                {
+                    dynamicSkinBufferIndex ^= 1;
+                    PublishAnimatedFrameGeometry(frameVerts, skinnedNormals);
                 }
             }
 

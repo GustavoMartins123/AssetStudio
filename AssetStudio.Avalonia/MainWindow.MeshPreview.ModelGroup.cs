@@ -2061,7 +2061,8 @@ public partial class MainWindow
         CancellationToken token,
         out Mesh? primaryMesh,
         out int availableGroupPartCount,
-        IReadOnlyDictionary<long, int>? transformPathIdToNodeIdx = null)
+        IReadOnlyDictionary<long, int>? transformPathIdToNodeIdx = null,
+        float densityPercent = PreviewMeshSimplifier.DefaultDensityPercent)
     {
         return BuildCompositeAvatarPartSpecsForCandidate(
             avatar,
@@ -2075,7 +2076,125 @@ public partial class MainWindow
             out availableGroupPartCount,
             out _,
             out _,
-            transformPathIdToNodeIdx);
+            transformPathIdToNodeIdx,
+            densityPercent);
+    }
+
+    internal static bool ShouldSkipCompositePartBeforeProcessing(
+        int includedPartCount,
+        int accumulatedVertices,
+        int declaredVertexCount,
+        bool enforceFullDensityBudget)
+    {
+        return enforceFullDensityBudget
+            && includedPartCount > 0
+            && declaredVertexCount > 0
+            && (long)accumulatedVertices + declaredVertexCount > MeshPreviewControl.MaxCompositeAvatarVertices;
+    }
+
+    internal static void CountCompactedFullDensityMeshMetrics(
+        Mesh mesh,
+        out int usedVertexCount,
+        out int validIndexCount)
+    {
+        usedVertexCount = 0;
+        validIndexCount = 0;
+        if (mesh == null
+            || mesh.m_VertexCount <= 0
+            || mesh.m_Vertices == null
+            || mesh.m_Vertices.Length < 3
+            || mesh.m_Indices == null
+            || mesh.m_Indices.Count < 3)
+        {
+            return;
+        }
+
+        var rawVerts = mesh.m_Vertices;
+        var componentCount = rawVerts.Length == mesh.m_VertexCount * 4 ? 4 : 3;
+        var vertexCount = Math.Min(mesh.m_VertexCount, rawVerts.Length / componentCount);
+        if (vertexCount <= 0)
+        {
+            return;
+        }
+
+        var indices = mesh.m_Indices;
+        var subMeshCounts = MeshPreviewControl.BuildSubMeshIndexCounts(mesh, indices.Count);
+        var usedVertices = new bool[vertexCount];
+        uint vertexLimit = (uint)vertexCount;
+        int localUsedVertices = 0;
+        int localValidIndices = 0;
+
+        void ScanRange(int start, int end)
+        {
+            for (int offset = start; offset + 2 < end; offset += 3)
+            {
+                uint u0 = indices[offset];
+                uint u1 = indices[offset + 1];
+                uint u2 = indices[offset + 2];
+                if (u0 >= vertexLimit || u1 >= vertexLimit || u2 >= vertexLimit || u0 == u1 || u1 == u2 || u2 == u0)
+                {
+                    continue;
+                }
+
+                int i0 = (int)u0;
+                int i1 = (int)u1;
+                int i2 = (int)u2;
+                int o0 = i0 * componentCount;
+                int o1 = i1 * componentCount;
+                int o2 = i2 * componentCount;
+
+                var a = new global::OpenTK.Mathematics.Vector3(rawVerts[o0], rawVerts[o0 + 1], rawVerts[o0 + 2]);
+                var b = new global::OpenTK.Mathematics.Vector3(rawVerts[o1], rawVerts[o1 + 1], rawVerts[o1 + 2]);
+                var c = new global::OpenTK.Mathematics.Vector3(rawVerts[o2], rawVerts[o2 + 1], rawVerts[o2 + 2]);
+                var cross = global::OpenTK.Mathematics.Vector3.Cross(b - a, c - a);
+                var area = float.IsFinite(cross.X) && float.IsFinite(cross.Y) && float.IsFinite(cross.Z)
+                    ? cross.Length * 0.5f
+                    : 0f;
+                if (area <= 1e-12f)
+                {
+                    continue;
+                }
+
+                if (!usedVertices[i0])
+                {
+                    usedVertices[i0] = true;
+                    localUsedVertices++;
+                }
+
+                if (!usedVertices[i1])
+                {
+                    usedVertices[i1] = true;
+                    localUsedVertices++;
+                }
+
+                if (!usedVertices[i2])
+                {
+                    usedVertices[i2] = true;
+                    localUsedVertices++;
+                }
+
+                localValidIndices += 3;
+            }
+        }
+
+        if (subMeshCounts == null || subMeshCounts.Length == 0)
+        {
+            ScanRange(0, indices.Count);
+        }
+        else
+        {
+            int rangeStart = 0;
+            for (int section = 0; section < subMeshCounts.Length && rangeStart < indices.Count; section++)
+            {
+                int sectionIndexCount = Math.Max(0, subMeshCounts[section]);
+                int rangeEnd = Math.Min(indices.Count, rangeStart + sectionIndexCount);
+                ScanRange(rangeStart, rangeEnd);
+                rangeStart = rangeEnd;
+            }
+        }
+
+        usedVertexCount = localUsedVertices;
+        validIndexCount = localValidIndices;
     }
 
     private List<MeshPreviewControl.AvatarPreviewPartSpec> BuildCompositeAvatarPartSpecsForCandidate(
@@ -2090,7 +2209,8 @@ public partial class MainWindow
         out int availableGroupPartCount,
         out int hiddenInactivePartCount,
         out int totalInactivePartCount,
-        IReadOnlyDictionary<long, int>? transformPathIdToNodeIdx = null)
+        IReadOnlyDictionary<long, int>? transformPathIdToNodeIdx = null,
+        float densityPercent = PreviewMeshSimplifier.DefaultDensityPercent)
     {
         primaryMesh = fallbackMesh;
         availableGroupPartCount = 0;
@@ -2240,14 +2360,67 @@ public partial class MainWindow
             }
         }
 
-        // Order skinned parts first (largest vertex count first) so primaryMesh is deterministic.
+        // Match BuildCompositePartRuntimes inclusion & budget checks before calling EnsureProcessed()
+        // so discarded parts beyond MaxCompositeAvatarVertices never hydrate unused vertex/index/skin buffers.
+        var enforceFullDensityBudget = densityPercent >= PreviewMeshSimplifier.MaxDensityPercent - 0.01f;
+        var seenPartKeys = new HashSet<string>(StringComparer.Ordinal);
+        var accumulatedVertices = 0;
+        var accumulatedIndices = 0;
         Mesh? bestPrimarySkinned = null;
         Mesh? bestPrimaryAny = null;
         foreach (var pair in resolvedPairs)
         {
             token.ThrowIfCancellationRequested();
+            if (specs.Count >= MeshPreviewControl.MaxCompositeAvatarParts)
+            {
+                break;
+            }
+
+            if (enforceFullDensityBudget
+                && specs.Count > 0
+                && (accumulatedVertices >= MeshPreviewControl.MaxCompositeAvatarVertices
+                    || accumulatedIndices >= MeshPreviewControl.MaxCompositeAvatarIndices))
+            {
+                break;
+            }
+
             var mesh = pair.Mesh;
             var info = pair.Info;
+            if (mesh == null)
+            {
+                continue;
+            }
+
+            var meshAssetId = !string.IsNullOrWhiteSpace(info?.MeshAssetId)
+                ? info!.MeshAssetId
+                : GetPreviewObjectKey(mesh);
+
+            if (!string.IsNullOrWhiteSpace(info?.RendererAssetId))
+            {
+                var meshIdKey = !string.IsNullOrWhiteSpace(meshAssetId)
+                    ? meshAssetId
+                    : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(mesh).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var dedupKey = $"{meshIdKey}\u001f{info!.RendererAssetId}";
+                if (!seenPartKeys.Add(dedupKey))
+                {
+                    continue;
+                }
+            }
+
+            if (mesh.m_VertexCount <= 0 && !mesh.HasDeclaredVertexData)
+            {
+                continue;
+            }
+
+            if (ShouldSkipCompositePartBeforeProcessing(
+                    specs.Count,
+                    accumulatedVertices,
+                    mesh.m_VertexCount,
+                    enforceFullDensityBudget))
+            {
+                continue;
+            }
+
             mesh.EnsureProcessed();
             if (mesh.m_VertexCount <= 0
                 || mesh.m_Vertices == null
@@ -2258,13 +2431,28 @@ public partial class MainWindow
                 continue;
             }
 
+            if (enforceFullDensityBudget
+                && specs.Count > 0
+                && ((long)accumulatedVertices + mesh.m_VertexCount > MeshPreviewControl.MaxCompositeAvatarVertices
+                    || (long)accumulatedIndices + mesh.m_Indices.Count > MeshPreviewControl.MaxCompositeAvatarIndices))
+            {
+                continue;
+            }
+
+            int partCompactedVertices = mesh.m_VertexCount;
+            int partCompactedIndices = mesh.m_Indices.Count;
+            if (enforceFullDensityBudget)
+            {
+                CountCompactedFullDensityMeshMetrics(mesh, out partCompactedVertices, out partCompactedIndices);
+                if (partCompactedVertices <= 0 || partCompactedIndices <= 0)
+                {
+                    continue;
+                }
+            }
+
             var isSkinned = mesh.m_BindPose is { Length: > 0 }
                 && mesh.m_Skin is { Length: > 0 }
                 && mesh.m_Skin.Length >= mesh.m_VertexCount;
-
-            var meshAssetId = !string.IsNullOrWhiteSpace(info?.MeshAssetId)
-                ? info!.MeshAssetId
-                : GetPreviewObjectKey(mesh);
 
             if (isSkinned)
             {
@@ -2365,6 +2553,12 @@ public partial class MainWindow
                     RigidAttachNodeIndex = attachNodeIdx,
                     RigidLocalOffset = rigidLocalOffset
                 });
+            }
+
+            if (enforceFullDensityBudget)
+            {
+                accumulatedVertices += partCompactedVertices;
+                accumulatedIndices += partCompactedIndices;
             }
 
             bool isOverlayAny = IsOverlayOrAuxiliaryMeshName(mesh.m_Name) || IsOverlayOrAuxiliaryMeshName(info?.GameObjectName);

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace AssetStudio
 {
@@ -119,6 +121,17 @@ namespace AssetStudio
                 public readonly float C3;
                 public readonly bool IsStepped;
 
+                public Key(float time, float c0, float c1, float c2, float c3)
+                {
+                    Time = time;
+                    Value = c3;
+                    C0 = c0;
+                    C1 = c1;
+                    C2 = c2;
+                    C3 = c3;
+                    IsStepped = c0 == 0f && c1 == 0f && c2 == 0f;
+                }
+
                 public Key(float time, StreamedClip.StreamedCurveKey raw)
                 {
                     Time = time;
@@ -153,11 +166,147 @@ namespace AssetStudio
                 }
             }
 
+            public sealed class SingleCurveEvaluator
+            {
+                private readonly Key[] _keys;
+                private readonly float _defaultValue;
+
+                public SingleCurveEvaluator(Key[] keys, float defaultValue = 0f)
+                {
+                    _keys = keys ?? Array.Empty<Key>();
+                    _defaultValue = defaultValue;
+                }
+
+                public int KeyCount => _keys.Length;
+                public float EndTime => _keys.Length > 0 ? _keys[^1].Time : 0f;
+                public long EstimatedBytes => 32L + (long)_keys.Length * Unsafe.SizeOf<Key>();
+
+                public float Evaluate(float time)
+                {
+                    var keys = _keys;
+                    if (keys.Length == 0)
+                    {
+                        return _defaultValue;
+                    }
+
+                    if (keys.Length == 1 || time <= keys[0].Time)
+                    {
+                        return keys[0].Value;
+                    }
+
+                    if (time >= keys[^1].Time)
+                    {
+                        return keys[^1].Value;
+                    }
+
+                    int seg = FindSegment(keys.AsSpan(), time);
+                    var k0 = keys[seg];
+                    return k0.Evaluate(time - k0.Time);
+                }
+            }
+
             private readonly Dictionary<int, List<Key>> _curves = new();
             private readonly List<float> _interiorTimes = new();
 
             public IReadOnlyList<float> InteriorTimes => _interiorTimes;
             public bool HasAnyKeys => _curves.Count > 0;
+            public int CurveCount => _curves.Count;
+
+            public StreamedCurveEvaluator(StreamedClip? streamedClip, Func<int, bool>? curveIndexFilter = null)
+            {
+                var data = streamedClip?.data;
+                if (data == null || data.Length < 6)
+                {
+                    return;
+                }
+
+                int len = data.Length;
+                int pos = 0;
+                int frameIndex = 0;
+
+                // Direct zero-copy decode over StreamedClip.data (uint[]).
+                // Layout per frame: [float time, int numKeys, numKeys * (int curveIndex, float c0, float c1, float c2, float c3)].
+                // Strictly skips sentinel frame 0 (-3.4e38) and final sentinel frame (+Infinity, ending at len).
+                while (pos < len)
+                {
+                    if (len - pos < 2)
+                    {
+                        _curves.Clear();
+                        _interiorTimes.Clear();
+                        return;
+                    }
+
+                    float frameTime = BitConverter.UInt32BitsToSingle(data[pos]);
+                    int numKeys = unchecked((int)data[pos + 1]);
+                    if (numKeys < 0)
+                    {
+                        _curves.Clear();
+                        _interiorTimes.Clear();
+                        return;
+                    }
+
+                    long nextPosLong = (long)pos + 2L + (long)numKeys * 5L;
+                    if (nextPosLong > len)
+                    {
+                        _curves.Clear();
+                        _interiorTimes.Clear();
+                        return;
+                    }
+
+                    int nextPos = (int)nextPosLong;
+                    bool isFirstFrame = frameIndex == 0;
+                    bool isLastFrame = nextPos == len;
+                    frameIndex++;
+
+                    if (!isFirstFrame && !isLastFrame
+                        && float.IsFinite(frameTime) && frameTime >= -1e6f && frameTime <= 1e6f)
+                    {
+                        float t = frameTime < 0f ? 0f : frameTime;
+                        if (_interiorTimes.Count == 0 || Math.Abs(t - _interiorTimes[^1]) > 1e-6f)
+                        {
+                            _interiorTimes.Add(t);
+                        }
+
+                        int keyPos = pos + 2;
+                        for (int k = 0; k < numKeys; k++, keyPos += 5)
+                        {
+                            int curveIndex = unchecked((int)data[keyPos]);
+                            if (curveIndexFilter != null && !curveIndexFilter(curveIndex))
+                            {
+                                continue;
+                            }
+
+                            float c3 = BitConverter.UInt32BitsToSingle(data[keyPos + 4]);
+                            if (!float.IsFinite(c3))
+                            {
+                                continue;
+                            }
+
+                            float c0 = BitConverter.UInt32BitsToSingle(data[keyPos + 1]);
+                            float c1 = BitConverter.UInt32BitsToSingle(data[keyPos + 2]);
+                            float c2 = BitConverter.UInt32BitsToSingle(data[keyPos + 3]);
+
+                            if (!_curves.TryGetValue(curveIndex, out var list))
+                            {
+                                list = new List<Key>();
+                                _curves[curveIndex] = list;
+                            }
+
+                            var entry = new Key(t, c0, c1, c2, c3);
+                            if (list.Count > 0 && Math.Abs(list[^1].Time - t) <= 1e-6f)
+                            {
+                                list[^1] = entry;
+                            }
+                            else
+                            {
+                                list.Add(entry);
+                            }
+                        }
+                    }
+
+                    pos = nextPos;
+                }
+            }
 
             public StreamedCurveEvaluator(List<StreamedClip.StreamedFrame>? frames)
             {
@@ -244,7 +393,7 @@ namespace AssetStudio
                     return true;
                 }
 
-                int seg = FindSegment(keys, time);
+                int seg = FindSegment(CollectionsMarshal.AsSpan(keys), time);
                 var k0 = keys[seg];
                 isStepped = k0.IsStepped;
                 value = k0.Evaluate(time - k0.Time);
@@ -256,10 +405,24 @@ namespace AssetStudio
                 return TryEvaluate(curveIndex, time, out var v, out _) ? v : defaultValue;
             }
 
-            private static int FindSegment(List<Key> keys, float time)
+            /// <summary>
+            /// Creates a standalone single-curve evaluator backed ONLY by a compact copy of this curve's keys,
+            /// retaining zero reference to this <see cref="StreamedCurveEvaluator"/> or any other curves.
+            /// </summary>
+            public Func<float, float>? CreateSingleCurveEvaluator(int curveIndex, float defaultValue = 0f)
+            {
+                if (!_curves.TryGetValue(curveIndex, out var keys) || keys.Count == 0)
+                {
+                    return null;
+                }
+
+                return new SingleCurveEvaluator(keys.ToArray(), defaultValue).Evaluate;
+            }
+
+            private static int FindSegment(ReadOnlySpan<Key> keys, float time)
             {
                 int lo = 0;
-                int hi = keys.Count - 2;
+                int hi = keys.Length - 2;
                 while (lo <= hi)
                 {
                     int mid = (lo + hi) >>> 1;
@@ -276,7 +439,7 @@ namespace AssetStudio
                         return mid;
                     }
                 }
-                return Math.Clamp(lo, 0, keys.Count - 2);
+                return Math.Clamp(lo, 0, keys.Length - 2);
             }
         }
 
@@ -458,14 +621,53 @@ namespace AssetStudio
             StreamedCurveEvaluator? streamedEval = null;
             if (streamedClip != null && streamCount > 0 && streamedClip.data != null && streamedClip.data.Length > 0)
             {
-                try
+                int maxNeededCurve = -1;
+                for (int slot = 0; slot < indexArray.Length; slot++)
                 {
-                    streamedEval = new StreamedCurveEvaluator(streamedClip.ReadData());
+                    int cIdx = indexArray[slot];
+                    if (cIdx >= 0 && (uint)cIdx < streamCount && cIdx > maxNeededCurve)
+                    {
+                        maxNeededCurve = cIdx;
+                    }
                 }
-                catch
+
+                bool[]? neededMask = null;
+                HashSet<int>? neededSet = null;
+                if (maxNeededCurve >= 0)
                 {
-                    streamedEval = null;
+                    if (maxNeededCurve < 65_536)
+                    {
+                        neededMask = new bool[maxNeededCurve + 1];
+                        for (int slot = 0; slot < indexArray.Length; slot++)
+                        {
+                            int cIdx = indexArray[slot];
+                            if (cIdx >= 0 && cIdx <= maxNeededCurve)
+                            {
+                                neededMask[cIdx] = true;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        neededSet = new HashSet<int>();
+                        for (int slot = 0; slot < indexArray.Length; slot++)
+                        {
+                            int cIdx = indexArray[slot];
+                            if (cIdx >= 0 && (uint)cIdx < streamCount)
+                            {
+                                neededSet.Add(cIdx);
+                            }
+                        }
+                    }
                 }
+
+                Func<int, bool> curveFilter = neededMask != null
+                    ? idx => (uint)idx < (uint)neededMask.Length && neededMask[idx]
+                    : (neededSet != null
+                        ? neededSet.Contains
+                        : static _ => false);
+
+                streamedEval = new StreamedCurveEvaluator(streamedClip, curveFilter);
             }
 
             bool hasDense = denseClip != null && denseClip.m_FrameCount > 0 && denseCount > 0 && denseClip.m_SampleArray != null && denseClip.m_SampleArray.Length > 0;

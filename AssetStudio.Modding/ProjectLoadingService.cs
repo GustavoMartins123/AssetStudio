@@ -19,6 +19,8 @@ namespace AssetStudio.Modding
     public sealed class ProjectLoadingService
     {
         public const int AssetPreloadWindowSize = 50;
+        public const long DefaultMaxPreloadWindowBytes = 64L * 1024 * 1024;
+        public const long DefaultMaxSinglePreloadItemBytes = 16L * 1024 * 1024;
         public const int ParallelFbxContainerThreshold = 8192;
 
         public delegate bool PreviewImageLimiter(ref SKBitmap image, int maxDimension);
@@ -4503,7 +4505,9 @@ namespace AssetStudio.Modding
             IEnumerable<AssetItem> visibleAssetItems,
             AssetItem currentItem,
             HashSet<string> preloadedUniqueIds,
-            int maxWindowSize = AssetPreloadWindowSize)
+            int maxWindowSize = AssetPreloadWindowSize,
+            long maxTotalPreloadBytes = DefaultMaxPreloadWindowBytes,
+            long maxSingleItemPreloadBytes = DefaultMaxSinglePreloadItemBytes)
         {
             if (visibleAssetItems == null || currentItem == null || maxWindowSize <= 0)
             {
@@ -4527,19 +4531,47 @@ namespace AssetStudio.Modding
             if (start + windowSize > total) start = total - windowSize;
             int end = start + windowSize - 1;
 
-            var itemsToKeep = new HashSet<string>();
-            var itemsToLoad = new List<AssetItem>();
-
+            var windowIndices = new List<int>(windowSize);
             for (int i = start; i <= end; i++)
             {
-                var item = preloadItems[i];
-                if (item.Handle != null && !string.IsNullOrEmpty(item.Handle.UniqueID))
+                windowIndices.Add(i);
+            }
+
+            windowIndices.Sort((a, b) =>
+            {
+                int distCmp = Math.Abs(a - currentIdx).CompareTo(Math.Abs(b - currentIdx));
+                return distCmp != 0 ? distCmp : a.CompareTo(b);
+            });
+
+            var itemsToKeep = new HashSet<string>(StringComparer.Ordinal);
+            var sortedItemsToLoad = new List<AssetItem>();
+            long cumulativeBytes = 0;
+
+            for (int n = 0; n < windowIndices.Count; n++)
+            {
+                var item = preloadItems[windowIndices[n]];
+                if (item.Handle == null || string.IsNullOrEmpty(item.Handle.UniqueID))
                 {
-                    itemsToKeep.Add(item.Handle.UniqueID);
-                    if (item.Handle.RealObject == null)
-                    {
-                        itemsToLoad.Add(item);
-                    }
+                    continue;
+                }
+
+                long itemBytes = item.Handle.ByteSize > 0 ? item.Handle.ByteSize : 0L;
+                if (maxSingleItemPreloadBytes > 0 && itemBytes > maxSingleItemPreloadBytes)
+                {
+                    continue;
+                }
+
+                if (maxTotalPreloadBytes > 0
+                    && (cumulativeBytes >= maxTotalPreloadBytes || cumulativeBytes + itemBytes > maxTotalPreloadBytes))
+                {
+                    break;
+                }
+
+                cumulativeBytes += itemBytes;
+                itemsToKeep.Add(item.Handle.UniqueID);
+                if (item.Handle.RealObject == null)
+                {
+                    sortedItemsToLoad.Add(item);
                 }
             }
 
@@ -4555,14 +4587,6 @@ namespace AssetStudio.Modding
                 }
             }
 
-            var sortedItemsToLoad = itemsToLoad
-                .OrderBy(item =>
-                {
-                    var idx = preloadItems.IndexOf(item);
-                    return idx >= 0 ? Math.Abs(idx - currentIdx) : int.MaxValue;
-                })
-                .ToList();
-
             return (sortedItemsToLoad, toUnload);
         }
 
@@ -4577,7 +4601,9 @@ namespace AssetStudio.Modding
             Action<AssetItem> ensureLazyAssetReadyForPreview,
             int maxWindowSize = AssetPreloadWindowSize,
             int delayMilliseconds = 15,
-            Func<bool>? shouldPausePreload = null)
+            Func<bool>? shouldPausePreload = null,
+            long maxTotalPreloadBytes = DefaultMaxPreloadWindowBytes,
+            long maxSingleItemPreloadBytes = DefaultMaxSinglePreloadItemBytes)
         {
             if (assetsManager == null || !assetsManager.LazyLoading || isProgressiveIndexingActive || currentItem == null)
             {
@@ -4601,7 +4627,9 @@ namespace AssetStudio.Modding
                     visibleAssetItems,
                     currentItem,
                     preloadedUniqueIds,
-                    maxWindowSize);
+                    maxWindowSize,
+                    maxTotalPreloadBytes,
+                    maxSingleItemPreloadBytes);
 
                 if (sortedItemsToLoad.Count == 0 && toUnload.Count == 0)
                 {

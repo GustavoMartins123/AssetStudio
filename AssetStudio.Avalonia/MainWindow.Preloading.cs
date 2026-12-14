@@ -11,6 +11,8 @@ public partial class MainWindow
     private readonly object preloaderLock = new();
     private readonly HashSet<string> preloadedUniqueIds = new();
     private const int AssetPreloadWindowSize = ProjectLoadingService.AssetPreloadWindowSize;
+    private const long MaxPreloadWindowBytes = ProjectLoadingService.DefaultMaxPreloadWindowBytes;
+    private const long MaxSinglePreloadItemBytes = ProjectLoadingService.DefaultMaxSinglePreloadItemBytes;
 
     private void PreprocessPreloadedAssetForPreview(AssetItem item, CancellationToken token) =>
         ProjectLoadingService.PreprocessPreloadedAssetForPreview(item, token);
@@ -43,6 +45,8 @@ public partial class MainWindow
                 || Volatile.Read(ref foregroundLazyLoadCount) > 0
                 || _activeMeshMaterialsLoading
                 || IsVideoPreviewBusyForPreload()
-                || ShouldPauseBackgroundWork());
+                || ShouldPauseBackgroundWork(),
+            maxTotalPreloadBytes: MaxPreloadWindowBytes,
+            maxSingleItemPreloadBytes: MaxSinglePreloadItemBytes);
     }
 }

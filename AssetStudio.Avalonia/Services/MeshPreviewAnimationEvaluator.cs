@@ -173,6 +173,7 @@ internal sealed class AnimationScalarTrack
 {
     private readonly List<(float time, float value)> _samples = new();
     private Func<float, float>? _evaluateCurve;
+    private long _estimatedCurveBytes;
 
     public bool HasSamples => _evaluateCurve != null || _samples.Count > 0;
     public float EndTime { get; private set; }
@@ -186,11 +187,29 @@ internal sealed class AnimationScalarTrack
         }
     }
 
-    public void SetCurve(float endTime, Func<float, float> evaluateCurve)
+    public void SetCurve(float endTime, Func<float, float> evaluateCurve) =>
+        SetCurve(endTime, evaluateCurve, 0L);
+
+    public void SetCurve(float endTime, Func<float, float> evaluateCurve, long estimatedCurveBytes)
     {
         _evaluateCurve = evaluateCurve;
         EndTime = endTime;
+        if (estimatedCurveBytes > 0)
+        {
+            _estimatedCurveBytes = estimatedCurveBytes;
+        }
+        else if (evaluateCurve?.Target is HumanoidMuscleDecoder.StreamedCurveEvaluator.SingleCurveEvaluator single)
+        {
+            _estimatedCurveBytes = single.EstimatedBytes;
+        }
+        else
+        {
+            _estimatedCurveBytes = 64L;
+        }
     }
+
+    public long EstimateMemoryBytes() =>
+        48L + (long)_samples.Capacity * 8L + _estimatedCurveBytes;
 
     public void SetKeyframes(Keyframe<float>[] keyframes)
     {
@@ -252,7 +271,7 @@ internal sealed class AnimationScalarTrack
             float rightTangent = right.inSlope * span;
             return left.value + t * (leftTangent + t * (3f * delta - 2f * leftTangent - rightTangent
                 + t * (leftTangent + rightTangent - 2f * delta)));
-        });
+        }, estimatedCurveBytes: 64L + (long)keys.Length * 60L);
     }
 
     public float Sample(float time) => _evaluateCurve != null
@@ -557,139 +576,168 @@ internal static class MeshPreviewAnimationEvaluator
             && innerClip.m_StreamedClip.data != null
             && innerClip.m_StreamedClip.data.Length > 0)
         {
-            List<StreamedClip.StreamedFrame>? streamedFrames = null;
-            try
+            var streamLimit = (int)Math.Min(innerClip.m_StreamedClip.curveCount, (uint)totalCurveSlots);
+            if (streamLimit > 0)
             {
-                streamedFrames = innerClip.m_StreamedClip.ReadData();
-            }
-            catch
-            {
-                streamedFrames = null;
-            }
-
-            if (streamedFrames != null && streamedFrames.Count >= 3)
-            {
-                var streamedEval = new HumanoidMuscleDecoder.StreamedCurveEvaluator(streamedFrames);
-                if (streamedEval.HasAnyKeys)
+                var neededStreamCurves = new bool[streamLimit];
+                var anyNeeded = false;
+                for (var bIdx = 0; bIdx < bindingCount; bIdx++)
                 {
-                    var streamLimit = (int)Math.Min(innerClip.m_StreamedClip.curveCount, (uint)totalCurveSlots);
-                    var tempValues = new float[4];
-                    var bindingTimes = new List<float>();
-                    const float dtStep = 1f / 30f;
-
-                    for (var bIdx = 0; bIdx < bindingCount; bIdx++)
+                    var start = bindingStartIndices[bIdx];
+                    if (start >= streamLimit)
                     {
-                        var start = bindingStartIndices[bIdx];
-                        if (start >= streamLimit)
-                        {
-                            break;
-                        }
+                        break;
+                    }
 
-                        if (scalarTracks?[bIdx] is { } scalarTrack
-                            && streamedEval.TryGetCurveKeys(start, out var scalarKeys) && scalarKeys.Count > 0)
-                        {
-                            scalarTrack.SetCurve(scalarKeys[^1].Time, time => streamedEval.EvaluateOrDefault(start, time));
-                            continue;
-                        }
+                    if (scalarTracks?[bIdx] != null)
+                    {
+                        neededStreamCurves[start] = true;
+                        anyNeeded = true;
+                        continue;
+                    }
 
-                        if (!bindingIsValidTransform[bIdx])
-                        {
-                            continue;
-                        }
+                    if (!bindingIsValidTransform[bIdx])
+                    {
+                        continue;
+                    }
 
-                        var width = bindingWidths[bIdx];
-                        var attr = bindingAttributes[bIdx];
-                        var boneIdx = bindingMeshBones[bIdx];
-                        bindingTimes.Clear();
-                        for (var c = 0; c < width && start + c < streamLimit; c++)
+                    var end = Math.Min(start + bindingWidths[bIdx], streamLimit);
+                    for (var c = start; c < end; c++)
+                    {
+                        neededStreamCurves[c] = true;
+                        anyNeeded = true;
+                    }
+                }
+
+                if (anyNeeded)
+                {
+                    var streamedEval = new HumanoidMuscleDecoder.StreamedCurveEvaluator(
+                        innerClip.m_StreamedClip,
+                        idx => (uint)idx < (uint)neededStreamCurves.Length && neededStreamCurves[idx]);
+                    if (streamedEval.HasAnyKeys)
+                    {
+                        var tempValues = new float[4];
+                        var bindingTimes = new List<float>();
+                        const float dtStep = 1f / 30f;
+
+                        for (var bIdx = 0; bIdx < bindingCount; bIdx++)
                         {
-                            if (streamedEval.TryGetCurveKeys(start + c, out var keys) && keys.Count > 0)
+                            var start = bindingStartIndices[bIdx];
+                            if (start >= streamLimit)
                             {
-                                for (var k = 0; k < keys.Count; k++)
+                                break;
+                            }
+
+                            if (scalarTracks?[bIdx] is { } scalarTrack
+                                && streamedEval.TryGetCurveKeys(start, out var scalarKeys) && scalarKeys.Count > 0)
+                            {
+                                var singleCurveEval = streamedEval.CreateSingleCurveEvaluator(start);
+                                if (singleCurveEval != null)
                                 {
-                                    bindingTimes.Add(keys[k].Time);
+                                    scalarTrack.SetCurve(scalarKeys[^1].Time, singleCurveEval);
                                 }
+                                continue;
                             }
-                        }
 
-                        if (bindingTimes.Count == 0)
-                        {
-                            continue;
-                        }
-
-                        bindingTimes.Sort();
-                        var uniqueCount = 0;
-                        for (var i = 0; i < bindingTimes.Count; i++)
-                        {
-                            if (uniqueCount == 0 || bindingTimes[i] - bindingTimes[uniqueCount - 1] > 1e-6f)
+                            if (!bindingIsValidTransform[bIdx])
                             {
-                                bindingTimes[uniqueCount++] = bindingTimes[i];
-                            }
-                        }
-
-                        var curvatureTol = attr == 4 ? 0.05f : 1e-3f;
-                        void EmitStreamedSample(float sampleTime)
-                        {
-                            for (var c = 0; c < width; c++)
-                            {
-                                var fallback = attr == 3
-                                    ? 1f
-                                    : (attr == 2 && c == 3 ? 1f : 0f);
-                                tempValues[c] = start + c < streamLimit
-                                    ? streamedEval.EvaluateOrDefault(start + c, sampleTime, fallback)
-                                    : fallback;
+                                continue;
                             }
 
-                            tracks.AddGenericKeyframe(
-                                boneIdx,
-                                attr,
-                                sampleTime,
-                                tempValues,
-                                0,
-                                updateMaxTimeBeforeBoundsCheck);
-                        }
-
-                        for (var i = 0; i < uniqueCount; i++)
-                        {
-                            var t0 = bindingTimes[i];
-                            var segStepped = true;
+                            var width = bindingWidths[bIdx];
+                            var attr = bindingAttributes[bIdx];
+                            var boneIdx = bindingMeshBones[bIdx];
+                            bindingTimes.Clear();
                             for (var c = 0; c < width && start + c < streamLimit; c++)
                             {
-                                if (streamedEval.TryEvaluate(start + c, t0, out _, out var compStepped) && !compStepped)
+                                if (streamedEval.TryGetCurveKeys(start + c, out var keys) && keys.Count > 0)
                                 {
-                                    segStepped = false;
-                                    break;
+                                    for (var k = 0; k < keys.Count; k++)
+                                    {
+                                        bindingTimes.Add(keys[k].Time);
+                                    }
                                 }
                             }
 
-                            EmitStreamedSample(t0);
-
-                            if (!segStepped && i + 1 < uniqueCount)
+                            if (bindingTimes.Count == 0)
                             {
-                                var t1 = bindingTimes[i + 1];
-                                var span = t1 - t0;
-                                if (span > dtStep * 1.25f)
-                                {
-                                    var tMid = 0.5f * (t0 + t1);
-                                    var needsSubdivision = false;
-                                    for (var c = 0; c < width && start + c < streamLimit; c++)
-                                    {
-                                        var v0 = streamedEval.EvaluateOrDefault(start + c, t0, 0f);
-                                        var v1 = streamedEval.EvaluateOrDefault(start + c, t1, 0f);
-                                        var vMid = streamedEval.EvaluateOrDefault(start + c, tMid, 0f);
-                                        if (MathF.Abs(vMid - 0.5f * (v0 + v1)) > curvatureTol)
-                                        {
-                                            needsSubdivision = true;
-                                            break;
-                                        }
-                                    }
+                                continue;
+                            }
 
-                                    if (needsSubdivision)
+                            bindingTimes.Sort();
+                            var uniqueCount = 0;
+                            for (var i = 0; i < bindingTimes.Count; i++)
+                            {
+                                if (uniqueCount == 0 || bindingTimes[i] - bindingTimes[uniqueCount - 1] > 1e-6f)
+                                {
+                                    bindingTimes[uniqueCount++] = bindingTimes[i];
+                                }
+                            }
+
+                            var curvatureTol = attr == 4 ? 0.05f : 1e-3f;
+                            void EmitStreamedSample(float sampleTime)
+                            {
+                                for (var c = 0; c < width; c++)
+                                {
+                                    var fallback = attr == 3
+                                        ? 1f
+                                        : (attr == 2 && c == 3 ? 1f : 0f);
+                                    tempValues[c] = start + c < streamLimit
+                                        ? streamedEval.EvaluateOrDefault(start + c, sampleTime, fallback)
+                                        : fallback;
+                                }
+
+                                tracks.AddGenericKeyframe(
+                                    boneIdx,
+                                    attr,
+                                    sampleTime,
+                                    tempValues,
+                                    0,
+                                    updateMaxTimeBeforeBoundsCheck);
+                            }
+
+                            for (var i = 0; i < uniqueCount; i++)
+                            {
+                                var t0 = bindingTimes[i];
+                                var segStepped = true;
+                                for (var c = 0; c < width && start + c < streamLimit; c++)
+                                {
+                                    if (streamedEval.TryEvaluate(start + c, t0, out _, out var compStepped) && !compStepped)
                                     {
-                                        var subSteps = Math.Clamp((int)MathF.Ceiling(span / dtStep), 2, 120);
-                                        for (var s = 1; s < subSteps; s++)
+                                        segStepped = false;
+                                        break;
+                                    }
+                                }
+
+                                EmitStreamedSample(t0);
+
+                                if (!segStepped && i + 1 < uniqueCount)
+                                {
+                                    var t1 = bindingTimes[i + 1];
+                                    var span = t1 - t0;
+                                    if (span > dtStep * 1.25f)
+                                    {
+                                        var tMid = 0.5f * (t0 + t1);
+                                        var needsSubdivision = false;
+                                        for (var c = 0; c < width && start + c < streamLimit; c++)
                                         {
-                                            EmitStreamedSample(t0 + span * s / subSteps);
+                                            var v0 = streamedEval.EvaluateOrDefault(start + c, t0, 0f);
+                                            var v1 = streamedEval.EvaluateOrDefault(start + c, t1, 0f);
+                                            var vMid = streamedEval.EvaluateOrDefault(start + c, tMid, 0f);
+                                            if (MathF.Abs(vMid - 0.5f * (v0 + v1)) > curvatureTol)
+                                            {
+                                                needsSubdivision = true;
+                                                break;
+                                            }
+                                        }
+
+                                        if (needsSubdivision)
+                                        {
+                                            var subSteps = Math.Clamp((int)MathF.Ceiling(span / dtStep), 2, 120);
+                                            for (var s = 1; s < subSteps; s++)
+                                            {
+                                                EmitStreamedSample(t0 + span * s / subSteps);
+                                            }
                                         }
                                     }
                                 }

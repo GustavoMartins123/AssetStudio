@@ -5950,6 +5950,51 @@ namespace AssetStudio
                 }
             }
 
+            public int EvictOversizedEntriesExcept(string? protectedUniqueId)
+            {
+                lock (cacheLock)
+                {
+                    if (evictionSuspendCount != 0 || maxByteBudget <= 0)
+                    {
+                        return 0;
+                    }
+
+                    RecomputeEstimatedBytesUnlocked();
+                    if (currentEstimatedBytes <= maxByteBudget)
+                    {
+                        return 0;
+                    }
+
+                    int evicted = 0;
+                    var node = list.Last;
+                    while (node != null && currentEstimatedBytes > maxByteBudget)
+                    {
+                        var prev = node.Previous;
+                        var entry = node.Value;
+                        if (!string.IsNullOrEmpty(protectedUniqueId)
+                            && string.Equals(entry.Handle.UniqueID, protectedUniqueId, StringComparison.Ordinal))
+                        {
+                            node = prev;
+                            continue;
+                        }
+
+                        EvictHandle(entry.Handle);
+                        list.Remove(node);
+                        map.Remove(entry.Handle.UniqueID);
+                        currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
+                        evicted++;
+                        node = prev;
+                    }
+
+                    if (evicted >= 4096 || (evicted > 0 && map.Count == 0))
+                    {
+                        map.TrimExcess();
+                    }
+
+                    return evicted;
+                }
+            }
+
             public IDisposable SuspendEviction()
             {
                 lock (cacheLock)

@@ -146,6 +146,10 @@ public partial class MainWindow : Window
             {
                 ClearPreview("Preview Panel");
             }
+            else if (!ViewModel.Scene3DPreview.IsLoading)
+            {
+                ScheduleLazyLruEviction(keepAtLeastOne: false);
+            }
             lock (preloaderLock)
             {
                 preloaderCts?.Cancel();
@@ -850,7 +854,19 @@ public partial class MainWindow : Window
                 EnsureLazyAssetReadyForPreview(assetItem);
             }
 
-            return assetItem.Asset;
+            var resolved = assetItem.Asset;
+            if (assetsManager.LazyLoading)
+            {
+                var activeUniqueId = assetItem.Handle?.UniqueID;
+                if (assetItem.Handle != null && assetItem.Handle.RealObject != null)
+                {
+                    assetsManager.LruCache.RecordAccess(assetItem.Handle);
+                }
+
+                assetsManager.LruCache.EvictOversizedEntriesExcept(activeUniqueId);
+            }
+
+            return resolved;
         }
         catch (Exception ex)
         {
@@ -1429,6 +1445,12 @@ public partial class MainWindow : Window
         Stop2DAnimation();
         HideAnimationPlayback();
         GLPreviewControl?.StopAnimation();
+        if (GLPreviewControl != null
+            && asset is not (Mesh or Avatar or AnimationClip or GameObject or Material)
+            && asset.type != ClassIDType.PrefabInstance)
+        {
+            GLPreviewControl.ClearAvatarCompositeAndMediaBuffers();
+        }
         currentPreviewMesh = null;
         currentPreviewAvatar = null;
         currentPreviewAnimationClip = null;
