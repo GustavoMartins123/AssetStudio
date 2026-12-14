@@ -322,7 +322,11 @@ internal static partial class ShaderPreviewService
                 return prepared;
         }
 
-        throw new NotSupportedException($"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.", lastError);
+        throw new NotSupportedException(
+            lastError != null
+                ? $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant. {lastError.Message}"
+                : $"Pass '{pass.DisplayName}' has no compatible Direct3D 11 Universal variant.",
+            lastError);
 
         LegacyShaderPreviewPass? TryPrepare(IReadOnlySet<string> enabled)
         {
@@ -331,6 +335,12 @@ internal static partial class ShaderPreviewService
                 var prepared = reader.PreparePass(subShader, pass, enabled, values);
                 if (isPassCompatible == null || isPassCompatible(prepared))
                     return prepared;
+            }
+            catch (System.IO.InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
+            {
+                throw new NotSupportedException(
+                    $"Pass '{pass.DisplayName}' cannot decode its Direct3D 11 program blob. {ex.Message}",
+                    ex);
             }
             catch (Exception ex) when (ex is NotSupportedException or System.IO.InvalidDataException)
             {
@@ -753,12 +763,18 @@ internal static partial class ShaderPreviewService
         {
             if (IsRuntimeRenderTextureReference(slot.m_Texture, material.assetsFile, loadExternalSources, cancellationToken))
             {
-                // Runtime RenderTexture slots have no baked pixels on disk; fall through to declared/neutral fallback.
+                // Runtime RenderTexture slots have no baked pixels on disk. In Unity, an unrendered
+                // 2D RenderTexture starts cleared to black rather than full-white; returning a black
+                // opaque 2D fallback prevents high-gain emissive/display shaders from blowing out.
                 fallbackNotes ??= new List<string>(2);
                 var note = $"Substituted neutral fallback texture for runtime RenderTexture slot '{name}'";
                 if (!fallbackNotes.Contains(note, StringComparer.Ordinal))
                 {
                     fallbackNotes.Add(note);
+                }
+                if (dimension == ShaderPreviewTextureDimension.Texture2D)
+                {
+                    return CreateSolidTexture([0, 0, 0, 255], 1);
                 }
             }
             else
@@ -911,9 +927,9 @@ internal static partial class ShaderPreviewService
             "unity_SHAb" => UrpRenderPipelineProvider.ComputeHemisphereSh(scene.AmbientLinear, light).ShAb,
             "unity_RenderingLayer" => new NumericsVector4(
                 UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
-                UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
-                UrpRenderPipelineProvider.AllRenderingLayerBitsFloat,
-                UrpRenderPipelineProvider.AllRenderingLayerBitsFloat),
+                0f,
+                0f,
+                0f),
             "_MainLightLayerMask" or "_DecalLayerMaskFromDecal" => new NumericsVector4(UrpRenderPipelineProvider.AllLightLayerMaskFloat, 0, 0, 0),
             "unity_WorldTransformParams" => new NumericsVector4(0f, 0f, 0f, UrpRenderPipelineProvider.ComputeWorldTransformSign(draw.Matrices)),
             "_ProjectionParams" => new NumericsVector4(-1f, ShaderPreviewCamera.Near, ShaderPreviewCamera.Far, 1f / ShaderPreviewCamera.Far),

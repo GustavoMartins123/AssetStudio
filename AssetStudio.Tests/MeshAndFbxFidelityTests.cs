@@ -142,7 +142,7 @@ namespace AssetStudio.Tests
                 Assert.Contains("Total1", binInfo.ClusterModes);
                 Assert.DoesNotContain("TotalOne", binInfo.ClusterModes);
                 Assert.Contains("AssetStudio", binInfo.AllStrings);
-                Assert.DoesNotContain("ModelExtractor - Neon Divide", binInfo.AllStrings);
+                Assert.DoesNotContain(binInfo.AllStrings, s => s.Contains("ModelExtractor", StringComparison.OrdinalIgnoreCase));
 
                 // 7. BlendShape Shape writes pure deltas (+0.2m, NOT +2.0m absolute target!)
                 Assert.NotEmpty(binInfo.ShapeVertices);

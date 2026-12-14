@@ -412,7 +412,7 @@ namespace AssetStudio
         }
 
         /// <summary>
-        /// Fast O(N) folder revalidation against a prior <see cref="ProjectScanResult"/> snapshot (PERF-11).
+        /// Fast O(N) folder revalidation against a prior <see cref="ProjectScanResult"/> snapshot.
         /// Checks file additions, deletions, (Length, LastWriteTimeUtc.Ticks) drift, known in-flight dirty paths,
         /// racy-clean recent writes (bounded &lt;= 12 KiB xxHash64 sample), and active decryption context changes.
         /// Re-probes only added or modified files when constructing <see cref="ProjectRevalidationResult.CurrentScanResult"/>.

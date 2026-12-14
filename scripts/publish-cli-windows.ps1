@@ -11,7 +11,7 @@ param(
 
     [string]$Version = "",
 
-    [string]$OutputDir = "dist-cli/AssetStudio.CLI-win-x64",
+    [string]$OutputDir = "",
 
     [string]$DistDir = "dist",
 
@@ -64,27 +64,77 @@ function Find-MSBuild {
     throw "msbuild was not found via vswhere, PATH, or Visual Studio installation paths. Build Texture2DDecoderNative first or rerun with -SkipNative."
 }
 
+function Get-DefaultReleaseVersion {
+    param([string]$RepoRootPath)
+
+    $propsPath = Join-Path $RepoRootPath "Directory.Build.props"
+    if (-not (Test-Path -LiteralPath $propsPath)) {
+        return ""
+    }
+
+    try {
+        [xml]$propsXml = Get-Content -LiteralPath $propsPath
+        $candidate = $propsXml.Project.PropertyGroup.DefaultReleaseVersion |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($candidate)) {
+            return ""
+        }
+        return ($candidate.Trim() -replace '^[vV]+(?=[0-9])', '')
+    }
+    catch {
+        return ""
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $OutputDir = "dist-cli/AssetStudio.CLI-$Runtime"
+}
+
+$NativeArchFolder = if ($Runtime -match '(^|-)x86$') {
+    "x86"
+}
+elseif ($Runtime -match '(^|-)arm64$') {
+    "arm64"
+}
+else {
+    "x64"
+}
+$NativePlatform = switch ($NativeArchFolder) {
+    "x86"   { "Win32" }
+    "arm64" { "ARM64" }
+    default { "x64" }
+}
+
 $ResolvedOutputDir = if ([System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $RepoRoot $OutputDir }
 $ResolvedDistDir = if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $RepoRoot $DistDir }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    $Version = if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_VERSION)) { $env:RELEASE_VERSION.Trim() } else { "dev" }
+    if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_VERSION)) {
+        $Version = $env:RELEASE_VERSION.Trim()
+    }
+    else {
+        $defaultVersion = Get-DefaultReleaseVersion -RepoRootPath $RepoRoot
+        $Version = if (-not [string]::IsNullOrWhiteSpace($defaultVersion)) { $defaultVersion } else { "dev" }
+    }
 }
 $Version = ($Version.Trim() -replace '^[vV]+(?=[0-9])', '')
 
 if (-not $SkipNative) {
     $msbuildExe = Find-MSBuild
-    & $msbuildExe (Join-Path $RepoRoot "Texture2DDecoderNative\Texture2DDecoderNative.vcxproj") "/p:Configuration=$Configuration" "/p:Platform=x64" "/m" "/nr:false" "/verbosity:minimal"
+    & $msbuildExe (Join-Path $RepoRoot "Texture2DDecoderNative\Texture2DDecoderNative.vcxproj") "/p:Configuration=$Configuration" "/p:Platform=$NativePlatform" "/m" "/nr:false" "/verbosity:minimal"
     if ($LASTEXITCODE -ne 0) { throw "MSBuild Texture2DDecoderNative failed with exit code $LASTEXITCODE." }
 }
 
-$NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\$Configuration\Texture2DDecoderNative.dll"
-if (-not (Test-Path -LiteralPath $NativeDll)) {
-    $NativeDll = Join-Path $RepoRoot "Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll"
-}
-
-if (-not (Test-Path -LiteralPath $NativeDll)) {
-    throw "Required native decoder not found: '$NativeDll'."
+$nativeCandidates = @(
+    (Join-Path $RepoRoot "Texture2DDecoderNative\bin\$NativePlatform\$Configuration\Texture2DDecoderNative.dll"),
+    (Join-Path $RepoRoot "Texture2DDecoderNative\bin\$NativePlatform\Release\Texture2DDecoderNative.dll"),
+    (Join-Path $RepoRoot "Texture2DDecoderNative\bin\$NativeArchFolder\$Configuration\Texture2DDecoderNative.dll"),
+    (Join-Path $RepoRoot "Texture2DDecoderNative\bin\$NativeArchFolder\Release\Texture2DDecoderNative.dll")
+)
+$NativeDll = $nativeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ([string]::IsNullOrWhiteSpace($NativeDll)) {
+    throw "Required native decoder not found for runtime '$Runtime' ($NativePlatform): '$($nativeCandidates[0])'."
 }
 
 if (Test-Path -LiteralPath $ResolvedOutputDir) {
@@ -114,7 +164,7 @@ if ($Version -ne "dev") {
 & dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish AssetStudio.CLI failed with exit code $LASTEXITCODE." }
 
-$nativeTargetDir = Join-Path $ResolvedOutputDir "x64"
+$nativeTargetDir = Join-Path $ResolvedOutputDir $NativeArchFolder
 New-Item -ItemType Directory -Force -Path $nativeTargetDir | Out-Null
 Copy-Item -LiteralPath $NativeDll -Destination (Join-Path $nativeTargetDir "Texture2DDecoderNative.dll") -Force
 

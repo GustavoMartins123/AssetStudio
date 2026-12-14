@@ -402,7 +402,7 @@ namespace AssetStudio.Tests
             double etc2a8Mpix = Measure(() => TextureDecoder.DecodeETC2A8((ReadOnlySpan<byte>)data16, width, height, output));
             double astc4x4Mpix = Measure(() => TextureDecoder.DecodeASTC((ReadOnlySpan<byte>)astc16, width, height, 4, 4, output));
 
-            _output.WriteLine($"[SOTA-05 Benchmark 512x512 x{iterations}] " +
+            _output.WriteLine($"[Native SIMD Benchmark 512x512 x{iterations}] " +
                 $"DXT1={dxt1Mpix:F1} MPix/s | DXT3(NativeSIMD)={dxt3NativeMpix:F1} MPix/s vs DXT3(ManagedScalar)={dxt3ManagedMpix:F1} MPix/s ({dxt3NativeMpix / Math.Max(0.1, dxt3ManagedMpix):F1}x) | " +
                 $"DXT5={dxt5Mpix:F1} MPix/s | BC4={bc4Mpix:F1} MPix/s | BC5={bc5Mpix:F1} MPix/s | BC6H={bc6Mpix:F1} MPix/s | BC7={bc7Mpix:F1} MPix/s | " +
                 $"ETC1={etc1Mpix:F1} MPix/s | ETC2={etc2Mpix:F1} MPix/s | ETC2A8={etc2a8Mpix:F1} MPix/s | ASTC_4x4={astc4x4Mpix:F1} MPix/s");

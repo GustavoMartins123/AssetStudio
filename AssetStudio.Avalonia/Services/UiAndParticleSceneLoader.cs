@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace AssetStudio.Avalonia.Services;
@@ -29,6 +30,213 @@ public static class UiAndParticleSceneLoader
     private const int MaxAncestorHops = 64;
 
     private static readonly object ExternalLoadGate = new();
+    private static readonly ConditionalWeakTable<AssetsManager, ConcurrentDictionary<string, Lazy<AssemblyLoader?>>> AutoAssemblyLoadersByManager = new();
+
+    /// <summary>
+    /// Locates the Unity Mono <c>Managed</c> assembly directory associated with <paramref name="sf"/>
+    /// (checking the file's directory hierarchy, <c>AssetsManager.ProjectRoot</c>, <c>*_Data/Managed</c>,
+    /// and <c>Data/Managed</c>). Returns <see langword="null"/> for IL2CPP builds or in-memory files.
+    /// </summary>
+    public static string? TryDiscoverManagedDirectory(SerializedFile? sf)
+    {
+        if (sf == null)
+        {
+            return null;
+        }
+
+        var searchRoots = new List<string>(6);
+        var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddDirAndParents(string? startPath, bool isFilePath)
+        {
+            if (string.IsNullOrWhiteSpace(startPath))
+            {
+                return;
+            }
+
+            try
+            {
+                string? dir = isFilePath ? Path.GetDirectoryName(startPath) : startPath;
+                for (int depth = 0; depth < 4 && !string.IsNullOrWhiteSpace(dir); depth++)
+                {
+                    string full = Path.GetFullPath(dir);
+                    if (seenDirs.Add(full) && Directory.Exists(full))
+                    {
+                        searchRoots.Add(full);
+                    }
+
+                    var parent = Directory.GetParent(full);
+                    if (parent == null || string.Equals(parent.FullName, full, StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                    dir = parent.FullName;
+                }
+            }
+            catch
+            {
+                // Ignore invalid/virtual paths
+            }
+        }
+
+        AddDirAndParents(sf.originalPath, isFilePath: true);
+        AddDirAndParents(sf.assetsManager?.ProjectRoot, isFilePath: false);
+
+        for (int i = 0; i < searchRoots.Count; i++)
+        {
+            string root = searchRoots[i];
+            if (IsValidManagedAssemblyDirectory(root))
+            {
+                return root;
+            }
+
+            string directManaged = Path.Combine(root, "Managed");
+            if (IsValidManagedAssemblyDirectory(directManaged))
+            {
+                return directManaged;
+            }
+
+            string dataManaged = Path.Combine(root, "Data", "Managed");
+            if (IsValidManagedAssemblyDirectory(dataManaged))
+            {
+                return dataManaged;
+            }
+
+            try
+            {
+                foreach (var subDir in Directory.EnumerateDirectories(root, "*_Data"))
+                {
+                    string candidate = Path.Combine(subDir, "Managed");
+                    if (IsValidManagedAssemblyDirectory(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible directories
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Automatically discovers and caches a Mono <see cref="AssemblyLoader"/> scoped to the owning
+    /// <see cref="AssetsManager"/> so Mono builds deserialize stripped <see cref="MonoBehaviour"/>
+    /// components without manual wiring. Negative lookups (e.g. IL2CPP builds) are cached once per root.
+    /// </summary>
+    public static AssemblyLoader? TryGetOrLoadAutoAssemblyLoader(SerializedFile? sf)
+    {
+        if (sf == null)
+        {
+            return null;
+        }
+
+        string cacheKey = BuildManagedDiscoveryCacheKey(sf);
+        if (sf.assetsManager is { } am)
+        {
+            var perManager = AutoAssemblyLoadersByManager.GetOrCreateValue(am);
+            var lazy = perManager.GetOrAdd(cacheKey, _ => new Lazy<AssemblyLoader?>(() => LoadAutoAssemblyLoaderCore(sf), LazyThreadSafetyMode.ExecutionAndPublication));
+            return lazy.Value;
+        }
+
+        return LoadAutoAssemblyLoaderCore(sf);
+    }
+
+    private static string BuildManagedDiscoveryCacheKey(SerializedFile sf)
+    {
+        if (!string.IsNullOrWhiteSpace(sf.assetsManager?.ProjectRoot))
+        {
+            try
+            {
+                return "root:" + Path.GetFullPath(sf.assetsManager.ProjectRoot);
+            }
+            catch
+            {
+                // Fall through to originalPath
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(sf.originalPath))
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(sf.originalPath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    return "dir:" + Path.GetFullPath(dir);
+                }
+            }
+            catch
+            {
+                // Fall through to fileName
+            }
+        }
+
+        return "file:" + (sf.fileName ?? string.Empty);
+    }
+
+    private static AssemblyLoader? LoadAutoAssemblyLoaderCore(SerializedFile sf)
+    {
+        string? managedDir = TryDiscoverManagedDirectory(sf);
+        if (string.IsNullOrEmpty(managedDir))
+        {
+            return null;
+        }
+
+        try
+        {
+            var loader = new AssemblyLoader();
+            loader.Load(managedDir);
+            return loader.Loaded ? loader : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsValidManagedAssemblyDirectory(string directoryPath)
+    {
+        try
+        {
+            if (!Directory.Exists(directoryPath))
+            {
+                return false;
+            }
+
+            // Require at least one managed DLL and verify this is actually a Managed/ folder
+            // (not an arbitrary game root containing native DLLs like UnityPlayer.dll).
+            string dirName = Path.GetFileName(directoryPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!dirName.Equals("Managed", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            foreach (var dll in Directory.EnumerateFiles(directoryPath, "*.dll"))
+            {
+                if (!string.IsNullOrEmpty(dll))
+                {
+                    return true;
+                }
+            }
+            foreach (var dll in Directory.EnumerateFiles(directoryPath, "*.DLL"))
+            {
+                if (!string.IsNullOrEmpty(dll))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable directories
+        }
+
+        return false;
+    }
 
     private sealed class ReaderScope : IDisposable
     {

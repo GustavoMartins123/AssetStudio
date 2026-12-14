@@ -280,7 +280,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _scriptClassName = string.Empty;
         private IReadOnlyList<ScriptMethodSymbol> _scriptMethodSymbols = Array.Empty<ScriptMethodSymbol>();
 
-        // Block 1: Lazy Assembly Explorer (SCRIPT-01) & Script Used By (SCRIPT-04)
+        // Lazy Assembly Explorer & Script Used By
         private AssemblyCatalogSnapshot _assemblyCatalog = AssemblyCatalogSnapshot.Empty;
         private bool _isAssemblyExplorerVisible;
         private bool _userToggledAssemblyExplorer;
@@ -1284,7 +1284,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public IReadOnlyList<ScriptMethodSymbol> ScriptMethodSymbols => _scriptMethodSymbols;
 
-        // Block 1: Lazy Assembly Explorer (SCRIPT-01) & Script Used By (SCRIPT-04) properties
+        // Lazy Assembly Explorer & Script Used By properties
 
         public bool IsAssemblyExplorerVisible
         {
@@ -2264,7 +2264,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ClearScriptUsagesCore();
         }
 
-        // Block 1: Lazy Assembly Explorer (SCRIPT-01) operations
+        // Lazy Assembly Explorer operations
 
         public bool ToggleAssemblyExplorer()
         {
@@ -2493,7 +2493,7 @@ namespace AssetStudio.Avalonia.ViewModels
             return false;
         }
 
-        // Block 1: Script Used By (SCRIPT-04) operations
+        // Script Used By operations
 
         public CancellationToken BeginScriptUsageRequest(out long requestId)
         {

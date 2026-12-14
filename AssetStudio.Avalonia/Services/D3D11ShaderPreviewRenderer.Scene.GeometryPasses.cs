@@ -1388,6 +1388,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     frameCtx.HdrpExposureMultiplier = 1f;
                     frameCtx.HdrpInverseExposureMultiplier = 1f;
                     frameCtx.HasHdrpSky = false;
+                    frameCtx.HasHdrpLightingIbl = false;
                     frameCtx.HdrpDeferredIblCube = default;
                     frameCtx.HdrpDeferredIblIntensity = 0f;
                 }

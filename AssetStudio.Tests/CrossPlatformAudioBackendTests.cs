@@ -812,7 +812,7 @@ namespace AssetStudio.Tests
             var dir = new DirectoryInfo(AppContext.BaseDirectory);
             while (dir != null)
             {
-                if (Directory.Exists(Path.Combine(dir.FullName, "AssetStudio.Avalonia")))
+                if (File.Exists(Path.Combine(dir.FullName, "AssetStudio.sln")))
                 {
                     return dir.FullName;
                 }

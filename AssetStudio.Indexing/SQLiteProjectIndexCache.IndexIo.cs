@@ -1333,7 +1333,7 @@ namespace AssetStudio.Indexing
                 return existingProjectId.Value;
             }
 
-            // PERF-03: Preserve the existing Projects row (and its ProjectId + valid PreviewCacheEntries)
+            // Preserve the existing Projects row (and its ProjectId + valid PreviewCacheEntries)
             // in-place on signature mismatch instead of cascading DELETE FROM Projects.
             var previousProjectId = FindLatestProjectId(conn, transaction, folderPath, caseSensitivePaths);
             if (previousProjectId != null)

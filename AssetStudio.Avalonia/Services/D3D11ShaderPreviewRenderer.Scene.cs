@@ -1578,6 +1578,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public float HdrpExposureMultiplier = 1f;
             public float HdrpInverseExposureMultiplier = 1f;
             public bool HasHdrpSky;
+            public bool HasHdrpLightingIbl;
             public GpuTextureHandle HdrpSkyCube;
             public GpuTextureHandle HdrpSkyCubeArray;
             public GpuTextureHandle HdrpDeferredIblCube;
@@ -2045,6 +2046,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ctx.HdrpExposureMultiplier = 1f;
                 ctx.HdrpInverseExposureMultiplier = 1f;
                 ctx.HasHdrpSky = false;
+                ctx.HasHdrpLightingIbl = false;
                 ctx.HdrpDeferredIblCube = default;
                 ctx.HdrpDeferredIblIntensity = 0f;
             }
@@ -2293,6 +2295,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             continue;
                         }
 
+                        if (mat.IsUnconfiguredVolumetricFogProxy)
+                        {
+                            continue;
+                        }
+
                         if (d.HeightFog != null)
                         {
                             if (!options.EnableFog)
@@ -2303,6 +2310,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             {
                                 d = PlaceHeightFog(in d, fogBasis, eye, far);
                             }
+                        }
+                        else if (mat.RequiresHeightFogController)
+                        {
+                            continue;
                         }
 
                         _visibleScratch.Add(d);

@@ -88,7 +88,7 @@ Use these quick checks to verify exported files independently:
 
 1. **Images / HDR (`Texture2D`, `Sprite`):**
    - Expected files: `Texture2D/<name>.png` (8-bit RGBA) or `<name>.exr` / `<name>.tif` (float32 HDR).
-   - Verify: confirm image dimensions and alpha channel in any viewer; for `.exr`, inspect pixel values `> 1.0` in Blender / `oiiotool` or check the `hdr` unit tests (`Block5SpritesHdrMipmapsTests`).
+   - Verify: confirm image dimensions and alpha channel in any viewer; for `.exr`, inspect pixel values `> 1.0` in Blender / `oiiotool` or check the `hdr` unit tests (`SpritesHdrMipmapsTests`).
 2. **Audio (`AudioClip`):**
    - Expected files: `AudioClip/<name>.wav` (PCM/ADPCM) or `<name>.ogg` (FSB5 Vorbis without re-encoding).
    - Verify: header begins with `RIFF....WAVE` (`.wav`) or `OggS` (`.ogg`); check duration/sample rate with `ffprobe` or playback in VLC.

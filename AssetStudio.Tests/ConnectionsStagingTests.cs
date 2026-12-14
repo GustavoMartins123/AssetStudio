@@ -348,9 +348,9 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void RealWorldOthercideOrSampleBundles_StreamingStagingSession_MatchesSaveSemanticRelationsWithFlatBuffers()
+        public void MultiBatchSyntheticBundles_StreamingStagingSession_MatchesSaveSemanticRelationsWithFlatBuffers()
         {
-            var tempRoot = CreateTempDirectory("connections_staging_othercide");
+            var tempRoot = CreateTempDirectory("connections_staging_multibatch");
             try
             {
                 const int fallbackGroups = 40;

@@ -11,7 +11,29 @@ namespace AssetStudio
 {
     public abstract class ShaderPreviewReader
     {
-        protected const int MaxBlobBytes = 64 * 1024 * 1024;
+        // Matches .NET Array.MaxLength (0x7FFFFFC7) so valid monolithic shader blobs are never blocked
+        // by an artificial low ceiling while structural stream/LZ4 bounds still guard against corrupt headers.
+        protected const int MaxBlobBytes = 0x7FFFFFC7;
+        private const string FatalProgramBlobDataKey = "AssetStudio.FatalShaderProgramBlob";
+
+        public static InvalidDataException CreateFatalProgramBlobException(string message)
+        {
+            var ex = new InvalidDataException(message);
+            ex.Data[FatalProgramBlobDataKey] = true;
+            return ex;
+        }
+
+        public static bool IsFatalProgramBlobException(Exception? ex)
+        {
+            for (var current = ex; current != null; current = current.InnerException)
+            {
+                if (current is InvalidDataException && current.Data.Contains(FatalProgramBlobDataKey))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
         protected static readonly UTF8Encoding StrictUtf8 = new(false, true);
         private readonly ConditionalWeakTable<ShaderPreviewPassDefinition, FrozenSet<string>> declaredKeywords = new();
 
@@ -116,7 +138,7 @@ namespace AssetStudio
         {
             int count = ReadCount(reader, maximum);
             int padding = (4 - count % 4) % 4;
-            if (count + padding > reader.BaseStream.Length - reader.BaseStream.Position)
+            if ((long)count + padding > reader.BaseStream.Length - reader.BaseStream.Position)
             {
                 throw new EndOfStreamException("The Unity shader program ended inside an aligned field.");
             }

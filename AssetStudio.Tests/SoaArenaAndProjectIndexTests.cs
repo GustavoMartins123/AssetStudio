@@ -503,7 +503,7 @@ namespace AssetStudio.Tests
 
                 // Simulate fresh string allocations as produced by SQLiteDataReader / ObjectReader during project load
                 string serializedFileName = string.Create(CultureInfo.InvariantCulture, $"CAB-{bundleIdx:x8}00112233445566778899aabb");
-                string originalPath = string.Create(CultureInfo.InvariantCulture, $@"C:\Games\StarRail\Game_Data\StreamingAssets\Asb\Windows\bundle_{bundleIdx:D4}.unity3d");
+                string originalPath = string.Create(CultureInfo.InvariantCulture, $@"C:\Projects\SampleTitle\Game_Data\StreamingAssets\Asb\Windows\bundle_{bundleIdx:D4}.unity3d");
                 string sourceHash = AssetHandle.BuildSourceHash(serializedFileName, originalPath);
                 string uniqueId = string.Create(CultureInfo.InvariantCulture, $"{serializedFileName}#{sourceHash}#{pathId}");
                 string name = string.Create(CultureInfo.InvariantCulture, $"Chr_Avatar_{dirIdx:D3}_MeshPart_{i % 64:D2}");
@@ -560,7 +560,7 @@ namespace AssetStudio.Tests
                 long pathId = 100_000L + i;
 
                 string serializedFileName = string.Create(CultureInfo.InvariantCulture, $"CAB-{bundleIdx:x8}00112233445566778899aabb");
-                string originalPath = string.Create(CultureInfo.InvariantCulture, $@"C:\Games\StarRail\Game_Data\StreamingAssets\Asb\Windows\bundle_{bundleIdx:D4}.unity3d");
+                string originalPath = string.Create(CultureInfo.InvariantCulture, $@"C:\Projects\SampleTitle\Game_Data\StreamingAssets\Asb\Windows\bundle_{bundleIdx:D4}.unity3d");
                 string sourceHash = AssetHandle.BuildSourceHash(serializedFileName, originalPath);
                 string uniqueId = string.Create(CultureInfo.InvariantCulture, $"{serializedFileName}#{sourceHash}#{pathId}");
                 string name = string.Create(CultureInfo.InvariantCulture, $"Chr_Avatar_{dirIdx:D3}_MeshPart_{i % 64:D2}");
@@ -590,7 +590,7 @@ namespace AssetStudio.Tests
             int bundleIdx = sampleIdx % bundleCount;
             long pathId = 100_000L + sampleIdx;
             string serializedFileName = $"CAB-{bundleIdx:x8}00112233445566778899aabb";
-            string originalPath = $@"C:\Games\StarRail\Game_Data\StreamingAssets\Asb\Windows\bundle_{bundleIdx:D4}.unity3d";
+            string originalPath = $@"C:\Projects\SampleTitle\Game_Data\StreamingAssets\Asb\Windows\bundle_{bundleIdx:D4}.unity3d";
             string uid = AssetHandle.BuildUniqueID(serializedFileName, originalPath, pathId);
 
             AssetHandle? resolved = projectIndex.GetHandle(uid);

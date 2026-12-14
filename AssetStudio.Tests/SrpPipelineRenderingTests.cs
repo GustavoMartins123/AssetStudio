@@ -924,8 +924,9 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(camera.ComputeViewMatrix(), camera.ComputeProjectionMatrix(1), camera.Position);
         var light = new Scene3DLightInfo("Point", LightType.Point, new(0, 0, 1), NumericsVector3.One, 4, 2, true);
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([light], true, env, camera.Position);
+        var renderOptions = Scene3DShaderRenderOptions.UnifiedDefault with { EnableSkybox = false };
         byte Green(int material) => renderer.Render([new(0, material, 1, System.Numerics.Matrix4x4.Identity, 3)],
-            view, projection, eye, 64, 64, 0, default, Scene3DShaderRenderOptions.UnifiedDefault, lighting,
+            view, projection, eye, 64, 64, 0, default, renderOptions, lighting,
             camera.NearPlane, camera.FarPlane).RgbaPixels[(32 * 64 + 32) * 4 + 1];
         Assert.True(Green(1) > 100);
         Assert.Equal(0, Green(2));

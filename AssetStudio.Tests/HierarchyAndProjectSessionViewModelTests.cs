@@ -291,29 +291,29 @@ namespace AssetStudio.Tests
 
             // 2) Load first project in Eager mode
             vm.SetLoadedProject(
-                projectFolderPath: @"C:\Games\StarRail\StarRail_Data",
-                displayName: "Honkai: Star Rail",
+                projectFolderPath: @"C:\Projects\SampleTitle\SampleTitle_Data",
+                displayName: "Sample Title: Alpha",
                 isLazyMode: false,
                 unityVersion: "2019.4.40f1",
                 scriptingBackend: UnityScriptingBackend.Il2Cpp,
                 cacheStatusSummary: "Eager load (no SQLite index)");
 
             Assert.True(vm.HasLoadedProject);
-            Assert.Equal(@"C:\Games\StarRail\StarRail_Data", vm.ProjectFolderPath);
-            Assert.Equal("Honkai: Star Rail", vm.ProjectDisplayName);
+            Assert.Equal(@"C:\Projects\SampleTitle\SampleTitle_Data", vm.ProjectFolderPath);
+            Assert.Equal("Sample Title: Alpha", vm.ProjectDisplayName);
             Assert.False(vm.IsLazyMode);
             Assert.Equal("2019.4.40f1", vm.UnityVersion);
             Assert.Equal(UnityScriptingBackend.Il2Cpp, vm.ScriptingBackend);
             Assert.Equal("Eager load (no SQLite index)", vm.CacheStatusSummary);
-            Assert.Equal($"AssetStudio {expectedVersion} - Honkai: Star Rail", vm.WindowTitle);
+            Assert.Equal($"AssetStudio {expectedVersion} - Sample Title: Alpha", vm.WindowTitle);
 
             // Update window title after SerializedFile header load (productName + unityVersion + platform)
             var file = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
             file.unityVersion = "2019.4.40f1";
             file.m_TargetPlatform = BuildTarget.StandaloneWindows64;
 
-            var loadedTitle = vm.UpdateWindowTitle("StarRail", file);
-            Assert.Equal($"AssetStudio {expectedVersion} - StarRail - 2019.4.40f1 - StandaloneWindows64", loadedTitle);
+            var loadedTitle = vm.UpdateWindowTitle("SampleTitle", file);
+            Assert.Equal($"AssetStudio {expectedVersion} - SampleTitle - 2019.4.40f1 - StandaloneWindows64", loadedTitle);
             Assert.Equal(loadedTitle, vm.WindowTitle);
 
             // Null/empty productName falls back to "no productName" matching legacy MainWindow.WindowSettings.cs
@@ -322,7 +322,7 @@ namespace AssetStudio.Tests
 
             // 3) Switch to a second project in Lazy mode (auto-deriving displayName from folder path)
             vm.SetLoadedProject(
-                projectFolderPath: @"D:\UnityProjects\ZenlessZoneZero",
+                projectFolderPath: @"C:\UnityProjects\SyntheticGameTwo",
                 displayName: null,
                 isLazyMode: true,
                 unityVersion: "2022.3.20f1",
@@ -330,15 +330,15 @@ namespace AssetStudio.Tests
                 cacheStatusSummary: "Loaded from mmap sidecar (.idx)");
 
             Assert.True(vm.HasLoadedProject);
-            Assert.Equal(@"D:\UnityProjects\ZenlessZoneZero", vm.ProjectFolderPath);
-            Assert.Equal("ZenlessZoneZero", vm.ProjectDisplayName);
+            Assert.Equal(@"C:\UnityProjects\SyntheticGameTwo", vm.ProjectFolderPath);
+            Assert.Equal("SyntheticGameTwo", vm.ProjectDisplayName);
             Assert.True(vm.IsLazyMode);
             Assert.Equal("2022.3.20f1", vm.UnityVersion);
             Assert.Equal("Loaded from mmap sidecar (.idx)", vm.CacheStatusSummary);
 
             // Verify POSIX & trailing-slash folder display name extraction works identically across Windows and Linux CI
             vm.SetLoadedProject(
-                projectFolderPath: "/opt/games/WutheringWaves/Client/",
+                projectFolderPath: "/opt/projects/SyntheticGameThree/Client/",
                 displayName: null,
                 isLazyMode: true);
             Assert.Equal("Client", vm.ProjectDisplayName);

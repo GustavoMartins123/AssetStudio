@@ -13,8 +13,7 @@ namespace AssetStudio.Tests;
 
 public sealed class IntermediateMaterialModelTests
 {
-    private static string RepoRoot =>
-        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+    private static string RepoRoot => SyntheticSerializedFile.LocateRepositoryRoot();
 
     private static Texture2D CreateSyntheticTexture2D(
         string name,

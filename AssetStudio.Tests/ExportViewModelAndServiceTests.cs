@@ -793,7 +793,7 @@ namespace AssetStudio.Tests
                 Assert.Equal(workers, dirOutputs.Distinct(StringComparer.OrdinalIgnoreCase).Count());
                 Assert.DoesNotContain(Path.GetFullPath(baseDir), dirOutputs, StringComparer.OrdinalIgnoreCase);
 
-                // SEC-01: TryBuildSafeChildPath blocks traversal and rooted entries, allows clean nested paths
+                // TryBuildSafeChildPath blocks traversal and rooted entries, allows clean nested paths
                 var extractRoot = Path.Combine(tempRoot, "extract_root");
                 Assert.False(AssetExportService.TryBuildSafeChildPath(extractRoot, "../../escape.bin", out _, out var reason1));
                 Assert.False(string.IsNullOrEmpty(reason1));
@@ -811,7 +811,7 @@ namespace AssetStudio.Tests
                 Assert.False(AssetExportService.IsPathWithinRoot(extractRoot + "_evil", extractRoot));
                 Assert.True(AssetExportService.IsPathWithinRoot(extractRoot, extractRoot));
 
-                // SEC-02: SanitizeExtension strips dangerous characters and falls back cleanly
+                // SanitizeExtension strips dangerous characters and falls back cleanly
                 Assert.Equal(".mp4", AssetExportService.SanitizeExtension(null, ".mp4"));
                 Assert.Equal(".mp4", AssetExportService.SanitizeExtension("...///", ".mp4"));
                 Assert.Equal(".ogg", AssetExportService.SanitizeExtension(".ogg", ".mp4"));
@@ -964,7 +964,7 @@ namespace AssetStudio.Tests
                 var eagerDoc = XDocument.Load(eagerXmlPath);
                 Assert.Equal(2, eagerDoc.Root!.Elements("Asset").Count());
 
-                // REL-07: Cancelled XML write cleans up partial output file
+                // Cancelled XML write cleans up partial output file
                 var cancelledXmlPath = Path.Combine(tempRoot, "cancelled_assets.xml");
                 using var cts = new CancellationTokenSource();
                 cts.Cancel();

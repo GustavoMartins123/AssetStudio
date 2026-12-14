@@ -46,6 +46,12 @@ namespace AssetStudio
         public static long LowMemoryThreshold { get; set; } = 200L * 1024 * 1024;
         public static string TemporaryDirectory { get; set; } = "";
         public static string CacheDirectory { get; set; } = "";
+        internal static int MaxPooledLazyFileHandles
+        {
+            get => PooledFileHandleStream.MaxOpenHandles;
+            set => PooledFileHandleStream.MaxOpenHandles = value;
+        }
+        internal static int ActivePooledFileHandleCount => PooledFileHandleStream.OpenHandleCount;
         private static readonly System.Threading.AsyncLocal<Func<string, long?>?> availableDiskSpaceOverride = new();
         internal static Func<string, long?>? AvailableDiskSpaceOverride
         {
@@ -372,7 +378,7 @@ namespace AssetStudio
                         {
                             break;
                         }
-                        if (lazyBlockDecompression && TryReadFilesLazyBlocks(reader, serializedFilesOnly))
+                        if (lazyBlockDecompression && TryReadFilesLazyBlocks(reader, serializedFilesOnly, allowLazyLzmaBlocks: true))
                         {
                             break;
                         }
@@ -1337,8 +1343,11 @@ namespace AssetStudio
             using var metadataLease = budgeted ? memoryBudget?.Acquire(
                 Math.Min(metadataBudget, reservedBufferBytes + maxMaterializationBytes), MemoryBudgetCategory.Decompression) : null;
             // Small tables share one pooled buffer. The lease already accounts for the full bucket.
-            using var compressedBuffer = usePooledBuffer ? PooledByteBuffer.Rent(pooledBufferBytes)
-                : budgeted ? null : RentScratchBuffer(compressedSize, MemoryBudgetCategory.ReadBufferPool);
+            using var compressedBuffer = usePooledBuffer
+                ? PooledByteBuffer.Rent(pooledBufferBytes)
+                : budgeted
+                    ? PooledByteBuffer.Rent(compressedSize, tracker: null, category: MemoryBudgetCategory.ReadBufferPool)
+                    : RentScratchBuffer(compressedSize, MemoryBudgetCategory.ReadBufferPool);
             var compressedBytes = compressedBuffer?.Array ?? GC.AllocateUninitializedArray<byte>(compressedSize);
             reader.Position = blocksInfoOffset;
             ReadExact(reader, compressedBytes, compressedSize);
@@ -1347,6 +1356,9 @@ namespace AssetStudio
                 reader.Position = headerEnd;
             }
 
+            PooledByteBuffer? decodedBuffer = null;
+            try
+            {
             using (var infoStream = DecodeBlocksInfo())
             using (var infoReader = new EndianBinaryReader(infoStream))
             {
@@ -1368,8 +1380,10 @@ namespace AssetStudio
                 }
 
                 // Include array references, per-entry objects and the UTF-16 path strings.
-                long tableWorkingBytes = compressedBytes.LongLength
-                    + (stored || usePooledBuffer ? 0 : infoStream.Capacity) + tableOverheadBytes
+                long compressedWorkingBytes = usePooledBuffer ? compressedBytes.LongLength : compressedSize;
+                long decodedWorkingBytes = stored || usePooledBuffer ? 0 : (lz4 ? uncompressedSize : infoStream.Capacity);
+                long tableWorkingBytes = compressedWorkingBytes
+                    + decodedWorkingBytes + tableOverheadBytes
                     + (long)blockEntryMemoryBytes * blockCount + (long)nodeEntryMemoryBytes * nodeCount + 2 * pathBytes;
                 long reservedBytes = metadataLease?.ReservedBytes ?? metadataBudget;
                 if (tableWorkingBytes > reservedBytes)
@@ -1405,6 +1419,11 @@ namespace AssetStudio
                 if ((m_Header.version == 9 || editSizeLimit.HasValue) && infoReader.Position != infoStream.Length)
                     throw new NotSupportedException("Unknown trailing UnityFS directory metadata.");
             }
+            }
+            finally
+            {
+                decodedBuffer?.Dispose();
+            }
 
             if ((m_Header.flags & ArchiveFlags.BlockInfoNeedPaddingAtStart) != 0)
             {
@@ -1432,7 +1451,16 @@ namespace AssetStudio
                     var encoded = compressedBytes.AsSpan(0, compressedSize);
                     if (!Lz4BlockValidator.IsValid(encoded, uncompressedSize))
                         throw new IOException("Invalid LZ4 block sequence in UnityFS blocks info.");
-                    var decodedBytes = usePooledBuffer ? compressedBytes : GC.AllocateUninitializedArray<byte>(uncompressedSize);
+                    byte[] decodedBytes;
+                    if (usePooledBuffer)
+                    {
+                        decodedBytes = compressedBytes;
+                    }
+                    else
+                    {
+                        decodedBuffer = PooledByteBuffer.Rent(uncompressedSize, tracker: null, category: MemoryBudgetCategory.Decompression);
+                        decodedBytes = decodedBuffer.Array;
+                    }
                     int decodedOffset = usePooledBuffer ? compressedSize : 0;
                     int written = LZ4Codec.Decode(encoded, decodedBytes.AsSpan(decodedOffset, uncompressedSize));
                     if (written != uncompressedSize)
@@ -1774,7 +1802,7 @@ namespace AssetStudio
             return true;
         }
 
-        private bool TryReadFilesLazyBlocks(FileReader reader, bool serializedFilesOnly = false)
+        private bool TryReadFilesLazyBlocks(FileReader reader, bool serializedFilesOnly = false, bool allowLazyLzmaBlocks = false)
         {
             if (m_DirectoryInfo == null || m_DirectoryInfo.Length == 0 || m_BlocksInfo == null || m_BlocksInfo.Length == 0)
             {
@@ -1792,7 +1820,8 @@ namespace AssetStudio
                 out var uncompressedOffsets,
                 out var totalCompressedSize,
                 out var totalUncompressedSize,
-                allowUncompressedBlocksOver2GiB: true))
+                allowUncompressedBlocksOver2GiB: true,
+                allowLazyLzmaBlocks: allowLazyLzmaBlocks))
             {
                 return false;
             }
@@ -1829,6 +1858,16 @@ namespace AssetStudio
                 {
                     ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
                 }
+                else if (compressionType == CompressionType.Lzma)
+                {
+                    if (!allowLazyLzmaBlocks
+                        || block.compressedSize < 5
+                        || block.compressedSize > int.MaxValue
+                        || block.uncompressedSize > UnityFsBlockStream.MaxLazyLzmaBlockBytes)
+                    {
+                        return false;
+                    }
+                }
             }
 
             var nodesToWrap = serializedFilesOnly ? SelectSerializedDirectoryNodes() : m_DirectoryInfo;
@@ -1846,11 +1885,12 @@ namespace AssetStudio
             UnityFsBlockStream lazyStream;
             if (reader.BaseStream is FileStream fs && !string.IsNullOrEmpty(fs.Name))
             {
-                var sharedHandle = SharedFileHandle.Acquire(fs.Name);
+                var pooledStream = new PooledFileHandleStream(fs.Name, fs.Length);
                 try
                 {
                     lazyStream = new UnityFsBlockStream(
-                        sharedHandle,
+                        pooledStream,
+                        ownedDisposable: null,
                         baseCompressedOffset,
                         m_BlocksInfo,
                         compressedOffsets,
@@ -1859,18 +1899,60 @@ namespace AssetStudio
                 }
                 catch
                 {
-                    sharedHandle.Release();
+                    pooledStream.Dispose();
                     throw;
                 }
             }
             else if (reader.BaseStream is SubStream ss && ss.SharedHandle != null)
             {
-                var sharedHandle = ss.SharedHandle.AddRef();
+                if (!string.IsNullOrEmpty(ss.FilePath))
+                {
+                    var pooledStream = new PooledFileHandleStream(ss.FilePath);
+                    try
+                    {
+                        lazyStream = new UnityFsBlockStream(
+                            pooledStream,
+                            ownedDisposable: null,
+                            ss.Offset + baseCompressedOffset,
+                            m_BlocksInfo,
+                            compressedOffsets,
+                            uncompressedOffsets,
+                            totalUncompressedSize);
+                    }
+                    catch
+                    {
+                        pooledStream.Dispose();
+                        throw;
+                    }
+                }
+                else
+                {
+                    var sharedHandle = ss.SharedHandle.AddRef();
+                    try
+                    {
+                        lazyStream = new UnityFsBlockStream(
+                            sharedHandle,
+                            ss.Offset + baseCompressedOffset,
+                            m_BlocksInfo,
+                            compressedOffsets,
+                            uncompressedOffsets,
+                            totalUncompressedSize);
+                    }
+                    catch
+                    {
+                        sharedHandle.Release();
+                        throw;
+                    }
+                }
+            }
+            else if (TryCloneWithPooledFileHandle(reader.BaseStream, out var pooledWrappedStream))
+            {
                 try
                 {
                     lazyStream = new UnityFsBlockStream(
-                        sharedHandle,
-                        ss.Offset + baseCompressedOffset,
+                        pooledWrappedStream,
+                        ownedDisposable: null,
+                        baseCompressedOffset,
                         m_BlocksInfo,
                         compressedOffsets,
                         uncompressedOffsets,
@@ -1878,7 +1960,7 @@ namespace AssetStudio
                 }
                 catch
                 {
-                    sharedHandle.Release();
+                    pooledWrappedStream.Dispose();
                     throw;
                 }
             }
@@ -2019,6 +2101,25 @@ namespace AssetStudio
             out long totalUncompressedSize,
             bool allowUncompressedBlocksOver2GiB)
         {
+            return TryBuildBlockOffsets(
+                blocksInfo,
+                out compressedOffsets,
+                out uncompressedOffsets,
+                out totalCompressedSize,
+                out totalUncompressedSize,
+                allowUncompressedBlocksOver2GiB,
+                allowLazyLzmaBlocks: false);
+        }
+
+        internal static bool TryBuildBlockOffsets(
+            StorageBlock[] blocksInfo,
+            out long[] compressedOffsets,
+            out long[] uncompressedOffsets,
+            out long totalCompressedSize,
+            out long totalUncompressedSize,
+            bool allowUncompressedBlocksOver2GiB,
+            bool allowLazyLzmaBlocks)
+        {
             compressedOffsets = Array.Empty<long>();
             uncompressedOffsets = Array.Empty<long>();
             totalCompressedSize = 0;
@@ -2038,9 +2139,15 @@ namespace AssetStudio
             {
                 var block = blocksInfo[i];
                 var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+                bool isLzmaAllowed = allowLazyLzmaBlocks
+                    && compressionType == CompressionType.Lzma
+                    && block.compressedSize >= 5
+                    && block.compressedSize <= int.MaxValue
+                    && block.uncompressedSize <= UnityFsBlockStream.MaxLazyLzmaBlockBytes;
                 if (compressionType != CompressionType.None
                     && compressionType != CompressionType.Lz4
-                    && compressionType != CompressionType.Lz4HC)
+                    && compressionType != CompressionType.Lz4HC
+                    && !isLzmaAllowed)
                 {
                     return false;
                 }
@@ -2794,8 +2901,8 @@ namespace AssetStudio
         private static readonly byte[] UnityFsSignatureBytes = "UnityFS\0"u8.ToArray();
 
         /// <summary>
-        /// Finds UnityFS bundles stored back to back after <paramref name="firstBundle"/> in the same stream
-        /// (BUNDLE-02). A normal bundle declares its own length in the header, so nothing is read unless bytes
+        /// Finds UnityFS bundles stored back to back after <paramref name="firstBundle"/> in the same stream.
+        /// A normal bundle declares its own length in the header, so nothing is read unless bytes
         /// remain after it; only the gap right after each bundle is searched, and only bundle headers are read.
         /// </summary>
         public static IReadOnlyList<BundleSegment> FindFollowingSegments(Stream source, BundleFile firstBundle) =>
@@ -3083,6 +3190,64 @@ namespace AssetStudio
             }
         }
 
+        private static bool TryCloneWithPooledFileHandle(Stream source, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Stream? pooledClone)
+        {
+            if (source is FileStream fs && !string.IsNullOrEmpty(fs.Name))
+            {
+                pooledClone = new PooledFileHandleStream(fs.Name, fs.Length);
+                return true;
+            }
+
+            if (source is SubStream ss)
+            {
+                if (ss.SharedHandle != null && !string.IsNullOrEmpty(ss.FilePath))
+                {
+                    pooledClone = new SubStream(new PooledFileHandleStream(ss.FilePath), ss.Offset, ss.Length, syncRoot: null, leaveOpen: false);
+                    return true;
+                }
+                if (ss.BaseStream != null && TryCloneWithPooledFileHandle(ss.BaseStream, out var innerSub))
+                {
+                    pooledClone = new SubStream(innerSub, ss.Offset, ss.Length, syncRoot: null, leaveOpen: false);
+                    return true;
+                }
+                pooledClone = null;
+                return false;
+            }
+
+            if (source is DecryptedStream decStream && TryCloneWithPooledFileHandle(decStream.BaseStream, out var innerDec))
+            {
+                pooledClone = new DecryptedStream(innerDec, decStream.Token);
+                return true;
+            }
+
+            if (source is XorTransformStream xorStream && TryCloneWithPooledFileHandle(xorStream.BaseStream, out var innerXor))
+            {
+                pooledClone = xorStream.Clone(innerXor);
+                return true;
+            }
+
+            if (source is CipherTransformStream cipherStream && TryCloneWithPooledFileHandle(cipherStream.BaseStream, out var innerCipher))
+            {
+                pooledClone = cipherStream.Clone(innerCipher);
+                return true;
+            }
+
+            if (source is RijndaelCbcTransformStream rijndaelStream && TryCloneWithPooledFileHandle(rijndaelStream.BaseStream, out var innerRijndael))
+            {
+                pooledClone = rijndaelStream.Clone(innerRijndael);
+                return true;
+            }
+
+            if (source is HeaderMaskStream maskStream && TryCloneWithPooledFileHandle(maskStream.InnerStream, out var innerMask))
+            {
+                pooledClone = maskStream.Clone(innerMask);
+                return true;
+            }
+
+            pooledClone = null;
+            return false;
+        }
+
         public void Dispose()
         {
             if (fileList != null)
@@ -3094,6 +3259,372 @@ namespace AssetStudio
             }
             BlocksStream?.Dispose();
             BlocksStream = null;
+        }
+
+        /// <summary>
+        /// Seekable read-only stream backed by a process-wide bounded LRU pool of OS <see cref="SafeFileHandle"/>s.
+        /// Allows thousands of lazy bundles to stay indexed without exhausting OS file descriptors; evicted handles
+        /// are reopened transparently on demand and closed immediately once all owners dispose.
+        /// </summary>
+        private sealed class PooledFileHandleStream : Stream
+        {
+            private const int DefaultMaxOpenHandles = 192;
+
+            private sealed class PoolEntry
+            {
+                public readonly string Key;
+                public readonly string FilePath;
+                public SafeFileHandle? Handle;
+                public LinkedListNode<PoolEntry>? LruNode;
+                public int OwnerCount;
+                public int ActiveReads;
+
+                public PoolEntry(string key, string filePath)
+                {
+                    Key = key;
+                    FilePath = filePath;
+                }
+            }
+
+            private static readonly object PoolLock = new();
+            private static readonly Dictionary<string, PoolEntry> Entries = new(
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            private static readonly LinkedList<PoolEntry> OpenLru = new();
+            private static int s_maxOpenHandles = DefaultMaxOpenHandles;
+            private static int s_openHandleCount;
+
+            public static int MaxOpenHandles
+            {
+                get => Volatile.Read(ref s_maxOpenHandles);
+                set => Volatile.Write(ref s_maxOpenHandles, Math.Max(4, value));
+            }
+
+            public static int OpenHandleCount => Volatile.Read(ref s_openHandleCount);
+
+            private readonly PoolEntry _entry;
+            private long _knownLength;
+            private long _position;
+            private int _disposed;
+
+            public PooledFileHandleStream(string filePath, long knownLength = -1)
+            {
+                if (string.IsNullOrWhiteSpace(filePath))
+                {
+                    throw new ArgumentException("File path must not be empty.", nameof(filePath));
+                }
+
+                string key = NormalizePathKey(filePath);
+                _knownLength = knownLength;
+                lock (PoolLock)
+                {
+                    if (!Entries.TryGetValue(key, out var existing))
+                    {
+                        existing = new PoolEntry(key, filePath);
+                        Entries[key] = existing;
+                    }
+                    existing.OwnerCount++;
+                    _entry = existing;
+                }
+            }
+
+            public override bool CanRead => Volatile.Read(ref _disposed) == 0;
+            public override bool CanSeek => Volatile.Read(ref _disposed) == 0;
+            public override bool CanWrite => false;
+
+            public override long Length
+            {
+                get
+                {
+                    ThrowIfDisposed();
+                    long len = Volatile.Read(ref _knownLength);
+                    if (len >= 0)
+                    {
+                        return len;
+                    }
+
+                    var handle = AcquireHandle();
+                    try
+                    {
+                        len = RandomAccess.GetLength(handle);
+                        Volatile.Write(ref _knownLength, len);
+                        return len;
+                    }
+                    finally
+                    {
+                        ReleaseRead();
+                    }
+                }
+            }
+
+            public override long Position
+            {
+                get => Volatile.Read(ref _position);
+                set
+                {
+                    ThrowIfDisposed();
+                    if (value < 0)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(value));
+                    }
+                    Volatile.Write(ref _position, value);
+                }
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+                if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
+                if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+                if (buffer.Length - offset < count) throw new ArgumentException("Invalid offset and count for buffer length.");
+                return Read(buffer.AsSpan(offset, count));
+            }
+
+            public override int Read(Span<byte> buffer)
+            {
+                ThrowIfDisposed();
+                if (buffer.IsEmpty)
+                {
+                    return 0;
+                }
+
+                long pos = Volatile.Read(ref _position);
+                var handle = AcquireHandle();
+                try
+                {
+                    int read = RandomAccess.Read(handle, buffer, pos);
+                    if (read > 0)
+                    {
+                        Volatile.Write(ref _position, pos + read);
+                    }
+                    return read;
+                }
+                finally
+                {
+                    ReleaseRead();
+                }
+            }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                ThrowIfDisposed();
+                long target = origin switch
+                {
+                    SeekOrigin.Begin => offset,
+                    SeekOrigin.Current => Volatile.Read(ref _position) + offset,
+                    SeekOrigin.End => Length + offset,
+                    _ => throw new ArgumentOutOfRangeException(nameof(origin))
+                };
+                if (target < 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(offset));
+                }
+                Volatile.Write(ref _position, target);
+                return target;
+            }
+
+            public override void Flush() { }
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            private SafeFileHandle AcquireHandle()
+            {
+                lock (PoolLock)
+                {
+                    ThrowIfDisposed();
+                    if (_entry.Handle != null && !_entry.Handle.IsClosed && !_entry.Handle.IsInvalid)
+                    {
+                        _entry.ActiveReads++;
+                        if (_entry.LruNode != null && _entry.LruNode.List == OpenLru && !ReferenceEquals(OpenLru.First, _entry.LruNode))
+                        {
+                            OpenLru.Remove(_entry.LruNode);
+                            OpenLru.AddFirst(_entry.LruNode);
+                        }
+                        return _entry.Handle;
+                    }
+                }
+
+                var opened = File.OpenHandle(
+                    _entry.FilePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    FileOptions.RandomAccess);
+
+                List<SafeFileHandle>? handlesToDispose = null;
+                SafeFileHandle? result = null;
+                bool disposedBeforeAssign = false;
+
+                lock (PoolLock)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || _entry.OwnerCount <= 0)
+                    {
+                        handlesToDispose = new List<SafeFileHandle>(1) { opened };
+                        disposedBeforeAssign = true;
+                    }
+                    else if (_entry.Handle != null && !_entry.Handle.IsClosed && !_entry.Handle.IsInvalid)
+                    {
+                        handlesToDispose = new List<SafeFileHandle>(1) { opened };
+                        _entry.ActiveReads++;
+                        if (_entry.LruNode != null && _entry.LruNode.List == OpenLru && !ReferenceEquals(OpenLru.First, _entry.LruNode))
+                        {
+                            OpenLru.Remove(_entry.LruNode);
+                            OpenLru.AddFirst(_entry.LruNode);
+                        }
+                        result = _entry.Handle;
+                    }
+                    else
+                    {
+                        if (_entry.LruNode != null && _entry.LruNode.List == OpenLru)
+                        {
+                            OpenLru.Remove(_entry.LruNode);
+                            _entry.LruNode = null;
+                            Interlocked.Decrement(ref s_openHandleCount);
+                        }
+                        if (_entry.Handle != null)
+                        {
+                            handlesToDispose ??= new List<SafeFileHandle>(1);
+                            handlesToDispose.Add(_entry.Handle);
+                        }
+
+                        _entry.Handle = opened;
+                        _entry.LruNode = OpenLru.AddFirst(_entry);
+                        Interlocked.Increment(ref s_openHandleCount);
+                        _entry.ActiveReads++;
+                        result = opened;
+
+                        int limit = Volatile.Read(ref s_maxOpenHandles);
+                        var node = OpenLru.Last;
+                        while (Volatile.Read(ref s_openHandleCount) > limit && node != null)
+                        {
+                            var prev = node.Previous;
+                            var candidate = node.Value;
+                            if (!ReferenceEquals(candidate, _entry) && candidate.ActiveReads == 0 && candidate.Handle != null)
+                            {
+                                OpenLru.Remove(node);
+                                candidate.LruNode = null;
+                                var evicted = candidate.Handle;
+                                candidate.Handle = null;
+                                Interlocked.Decrement(ref s_openHandleCount);
+                                handlesToDispose ??= new List<SafeFileHandle>(4);
+                                handlesToDispose.Add(evicted);
+                            }
+                            node = prev;
+                        }
+                    }
+                }
+
+                if (handlesToDispose != null)
+                {
+                    for (int i = 0; i < handlesToDispose.Count; i++)
+                    {
+                        try { handlesToDispose[i].Dispose(); } catch { }
+                    }
+                }
+
+                if (disposedBeforeAssign || result == null)
+                {
+                    throw new ObjectDisposedException(nameof(PooledFileHandleStream));
+                }
+
+                return result;
+            }
+
+            private void ReleaseRead()
+            {
+                SafeFileHandle? handleToDispose = null;
+                lock (PoolLock)
+                {
+                    if (_entry.ActiveReads > 0)
+                    {
+                        _entry.ActiveReads--;
+                    }
+
+                    if (_entry.ActiveReads == 0)
+                    {
+                        bool shouldClose = _entry.OwnerCount <= 0
+                            || Volatile.Read(ref s_openHandleCount) > Volatile.Read(ref s_maxOpenHandles);
+                        if (shouldClose && _entry.Handle != null)
+                        {
+                            handleToDispose = _entry.Handle;
+                            _entry.Handle = null;
+                            if (_entry.LruNode != null && _entry.LruNode.List == OpenLru)
+                            {
+                                OpenLru.Remove(_entry.LruNode);
+                            }
+                            _entry.LruNode = null;
+                            Interlocked.Decrement(ref s_openHandleCount);
+                        }
+
+                        if (_entry.OwnerCount <= 0
+                            && Entries.TryGetValue(_entry.Key, out var current)
+                            && ReferenceEquals(current, _entry))
+                        {
+                            Entries.Remove(_entry.Key);
+                        }
+                    }
+                }
+
+                handleToDispose?.Dispose();
+            }
+
+            private void ThrowIfDisposed()
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    throw new ObjectDisposedException(nameof(PooledFileHandleStream));
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0 && disposing)
+                {
+                    SafeFileHandle? handleToDispose = null;
+                    lock (PoolLock)
+                    {
+                        if (_entry.OwnerCount > 0)
+                        {
+                            _entry.OwnerCount--;
+                        }
+
+                        if (_entry.OwnerCount <= 0 && _entry.ActiveReads == 0)
+                        {
+                            if (_entry.Handle != null)
+                            {
+                                handleToDispose = _entry.Handle;
+                                _entry.Handle = null;
+                                if (_entry.LruNode != null && _entry.LruNode.List == OpenLru)
+                                {
+                                    OpenLru.Remove(_entry.LruNode);
+                                }
+                                _entry.LruNode = null;
+                                Interlocked.Decrement(ref s_openHandleCount);
+                            }
+
+                            if (Entries.TryGetValue(_entry.Key, out var current) && ReferenceEquals(current, _entry))
+                            {
+                                Entries.Remove(_entry.Key);
+                            }
+                        }
+                    }
+
+                    handleToDispose?.Dispose();
+                }
+
+                base.Dispose(disposing);
+            }
+
+            private static string NormalizePathKey(string path)
+            {
+                try
+                {
+                    return Path.GetFullPath(path);
+                }
+                catch
+                {
+                    return path;
+                }
+            }
         }
     }
 }

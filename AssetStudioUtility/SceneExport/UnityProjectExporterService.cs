@@ -560,6 +560,7 @@ public sealed partial class UnityProjectExporterService
             {
                 progressCallback?.Invoke(35, 100, $"Exporting {state.SpritesToExport.Count:N0} sprite(s)...");
                 ExportSprites(state, assetsDir, cancellationToken);
+                SkiaSharp.SKGraphics.PurgeAllCaches();
             }
             if (options.ExportUiComponents && state.FontsToExport.Count > 0)
             {
@@ -579,6 +580,7 @@ public sealed partial class UnityProjectExporterService
             {
                 progressCallback?.Invoke(58, 100, $"Exporting {state.TerrainAssets.Count:N0} terrain(s)...");
                 ExportTerrains(state, meshesDir, texturesDir, materialsDir, cancellationToken);
+                SkiaSharp.SKGraphics.PurgeAllCaches();
             }
 
             // Pass 2e: Export unique Materials (.mat + .mat.meta).
@@ -1182,6 +1184,33 @@ public sealed partial class UnityProjectExporterService
         public int ColliderMeshesExported;
         public int LodGroupsFiltered;
         public int RenderersSkippedByLodFilter;
+
+        private AssetsManager? _cachedAssetsManager;
+        private int _cachedAssetsFileCount = -1;
+        private SerializedFile[] _cachedAssetsFilesSnapshot = Array.Empty<SerializedFile>();
+
+        public SerializedFile[] GetAssetsFilesSnapshot(AssetsManager? manager)
+        {
+            if (manager == null)
+            {
+                return Array.Empty<SerializedFile>();
+            }
+
+            lock (manager.loadLock)
+            {
+                int count = manager.assetsFileList.Count;
+                if (ReferenceEquals(_cachedAssetsManager, manager) && _cachedAssetsFileCount == count)
+                {
+                    return _cachedAssetsFilesSnapshot;
+                }
+
+                var snapshot = manager.assetsFileList.ToArray();
+                _cachedAssetsManager = manager;
+                _cachedAssetsFileCount = count;
+                _cachedAssetsFilesSnapshot = snapshot;
+                return snapshot;
+            }
+        }
 
         public ExportState(
             string rootDirWithSep,
@@ -1966,7 +1995,7 @@ public sealed partial class UnityProjectExporterService
                             }
                             else
                             {
-                                foreach (var sf in SnapshotAssetsFiles(compObj.assetsFile?.assetsManager))
+                                foreach (var sf in state.GetAssetsFilesSnapshot(compObj.assetsFile?.assetsManager))
                                 {
                                     if (sf.TryGetObject(colProps.MeshPathId, out var foundObj) && foundObj is Mesh foundColMesh)
                                     {
@@ -2430,30 +2459,28 @@ public sealed partial class UnityProjectExporterService
 
     private static void WriteDecodedTextureItem((ExportedTextureAsset Asset, string PngPath, string MetaPath, SkiaSharp.SKBitmap Bitmap) item, ExportState state)
     {
-        using (item.Bitmap)
+        try
         {
-            try
+            using (var fs = new FileStream(item.PngPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize))
             {
-                using (var fs = new FileStream(item.PngPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize))
-                {
-                    item.Bitmap.WriteToStream(fs, ImageFormat.Png);
-                }
+                item.Bitmap.WriteToStream(fs, ImageFormat.Png);
+            }
 
-                WriteTextureMetaFile(item.MetaPath, item.Asset.Guid, item.Asset.IsNormalMap);
-                item.Asset.Exported = true;
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"UnityProjectExporter: failed to write texture '{item.Asset.SafeName}': {ex.Message}");
-                state.RecordAssetFailure(
-                    "Texture2D",
-                    item.Asset.Texture.m_Name ?? item.Asset.SafeName,
-                    item.Asset.Texture.assetsFile?.fileName,
-                    item.Asset.Texture.m_PathID,
-                    "TextureWriteError",
-                    item.Asset.SafeName + ".png",
-                    $"Failed to write texture '{item.Asset.SafeName}': {ex.Message}");
-            }
+            WriteTextureMetaFile(item.MetaPath, item.Asset.Guid, item.Asset.IsNormalMap);
+            item.Asset.Exported = true;
+        }
+        catch (Exception ex)
+        {
+            AssetExportHelper.TryDeletePartialExport(item.PngPath);
+            Logger.Warning($"UnityProjectExporter: failed to write texture '{item.Asset.SafeName}': {ex.Message}");
+            state.RecordAssetFailure(
+                "Texture2D",
+                item.Asset.Texture.m_Name ?? item.Asset.SafeName,
+                item.Asset.Texture.assetsFile?.fileName,
+                item.Asset.Texture.m_PathID,
+                "TextureWriteError",
+                item.Asset.SafeName + ".png",
+                $"Failed to write texture '{item.Asset.SafeName}': {ex.Message}");
         }
     }
 
@@ -2574,19 +2601,23 @@ public sealed partial class UnityProjectExporterService
                     return;
                 }
 
-                ModelExporter.ExportFbx(
-                    item.FbxPath,
-                    converted,
-                    skins: includeSkin,
-                    animation: false,
-                    blendShape: true,
-                    castToBone: false,
-                    boneSize: 10f,
+                var fbxExporter = new FbxSharpieExporter(
+                    Path.GetFileName(item.FbxPath),
                     scaleFactor: 1f,
                     versionIndex: 4,
                     isAscii: false,
-                    combineMeshes: false,
-                    writeExportReport: false);
+                    is60Fps: false,
+                    exportSkins: includeSkin,
+                    exportAnimations: false,
+                    exportBlendShape: true,
+                    castToBone: false,
+                    boneSize: 10f,
+                    exportMeshes: true,
+                    writeExportReport: false)
+                {
+                    ReleaseImportedBuffersAfterEncode = true
+                };
+                fbxExporter.Export(converted, item.FbxPath);
                 WriteModelImporterMetaFile(item.MetaPath, item.Asset.Guid, item.MeshNodeName);
                 item.Asset.Exported = true;
             }
@@ -2976,7 +3007,7 @@ public sealed partial class UnityProjectExporterService
                 }
                 else if (!meshPtr.IsNull)
                 {
-                    foreach (var sf in SnapshotAssetsFiles(target.ColliderObject.assetsFile?.assetsManager))
+                    foreach (var sf in state.GetAssetsFilesSnapshot(target.ColliderObject.assetsFile?.assetsManager))
                     {
                         if (sf.TryGetObject(meshPtr.m_PathID, out var found) && found is Mesh foundMesh)
                         {
@@ -3663,7 +3694,10 @@ public sealed partial class UnityProjectExporterService
             return comp;
         }
 
-        foreach (var sf in SnapshotAssetsFiles(owner.assetsFile?.assetsManager))
+        var files = state != null
+            ? state.GetAssetsFilesSnapshot(owner.assetsFile?.assetsManager)
+            : SnapshotAssetsFiles(owner.assetsFile?.assetsManager);
+        foreach (var sf in files)
         {
             if (sf.TryGetObject(compPtr.m_PathID, out var found))
             {
@@ -3728,7 +3762,7 @@ public sealed partial class UnityProjectExporterService
 
         if (mf.m_Mesh != null && !mf.m_Mesh.IsNull)
         {
-            foreach (var sf in SnapshotAssetsFiles(mf.assetsFile?.assetsManager))
+            foreach (var sf in state.GetAssetsFilesSnapshot(mf.assetsFile?.assetsManager))
             {
                 if (sf.TryGetObject(mf.m_Mesh.m_PathID, out var found) && found is Mesh foundMesh)
                 {
@@ -3905,7 +3939,10 @@ public sealed partial class UnityProjectExporterService
             return script;
         }
 
-        foreach (var sf in SnapshotAssetsFiles(mb.assetsFile?.assetsManager))
+        var scriptFiles = state != null
+            ? state.GetAssetsFilesSnapshot(mb.assetsFile?.assetsManager)
+            : SnapshotAssetsFiles(mb.assetsFile?.assetsManager);
+        foreach (var sf in scriptFiles)
         {
             if (sf.TryGetObject(mb.m_Script.m_PathID, out var found) && found is MonoScript foundScript)
             {

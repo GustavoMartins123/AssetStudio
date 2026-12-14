@@ -18,7 +18,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public class Block3AnalysisAndBuildDiffTests
+    public class AnalysisAndBuildDiffTests
     {
         private static readonly Regex AvaloniaUsingRegex = new(
             @"^\s*using\s+(?:global::)?Avalonia(?:\.[A-Za-z0-9_]+)?\s*;",
@@ -29,7 +29,7 @@ namespace AssetStudio.Tests
             RegexOptions.CultureInvariant);
 
         // =========================================================================
-        // 1. BuildDiffService Tests (ANALYSIS-02)
+        // 1. BuildDiffService Tests
         // =========================================================================
 
         [Fact]
@@ -295,7 +295,7 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 2. SQLiteProjectIndexCache.AnalysisQueries Tests (ANALYSIS-04)
+        // 2. SQLiteProjectIndexCache.AnalysisQueries Tests
         // =========================================================================
 
         [Fact]
@@ -536,7 +536,7 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 3. GlobalProjectQueryService Tests (ANALYSIS-01 & ANALYSIS-04)
+        // 3. GlobalProjectQueryService Tests
         // =========================================================================
 
         [Fact]
@@ -921,7 +921,7 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
-        public void Block3_PureMvvmAudit_ZeroAvaloniaImportsZeroClickHandlersAndCompiledBindings()
+        public void AnalysisAndBuildDiff_PureMvvmAudit_ZeroAvaloniaImportsZeroClickHandlersAndCompiledBindings()
         {
             var repoRoot = LocateRepositoryRoot();
             var pureCsFiles = new[]
@@ -935,7 +935,7 @@ namespace AssetStudio.Tests
 
             foreach (var file in pureCsFiles)
             {
-                Assert.True(File.Exists(file), $"Expected Block 3 file not found: {file}");
+                Assert.True(File.Exists(file), $"Expected analysis file not found: {file}");
                 var content = File.ReadAllText(file);
                 Assert.False(AvaloniaUsingRegex.IsMatch(content), $"Pure service/ViewModel must not import Avalonia: {file}");
             }
@@ -948,14 +948,14 @@ namespace AssetStudio.Tests
 
             foreach (var file in axamlFiles)
             {
-                Assert.True(File.Exists(file), $"Expected Block 3 AXAML file not found: {file}");
+                Assert.True(File.Exists(file), $"Expected analysis AXAML file not found: {file}");
                 var content = File.ReadAllText(file);
                 Assert.Contains("x:CompileBindings=\"True\"", content, StringComparison.Ordinal);
                 Assert.Contains("x:DataType=", content, StringComparison.Ordinal);
                 Assert.False(AxamlClickAttributeRegex.IsMatch(content), $"AXAML dialog must not contain Click= handlers: {file}");
             }
 
-            // Verify reflection check on Block 3 ViewModel types
+            // Verify reflection check on analysis ViewModel types
             foreach (var type in new[] { typeof(BuildDiffDialogViewModel), typeof(BuildDiffResultRow), typeof(GlobalSearchDialogViewModel), typeof(GlobalSearchResultItem) })
             {
                 foreach (var prop in type.GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
@@ -1020,7 +1020,7 @@ namespace AssetStudio.Tests
 
         private static string CreateTempDirectory(string prefix)
         {
-            var dir = Path.Combine(Path.GetTempPath(), $"AssetStudio_Block3_{prefix}_{Guid.NewGuid():N}");
+            var dir = Path.Combine(Path.GetTempPath(), $"AssetStudio_Analysis_{prefix}_{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
             return dir;
         }

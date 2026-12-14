@@ -191,7 +191,6 @@ public static class ObjectExportService
         int cancelledCount = 0;
         bool wasCancelled = false;
 
-        using var suspension = manager.LruCache.SuspendEviction();
         for (int i = 0; i < primaries.Count; i++)
         {
             var item = primaries[i];
@@ -214,7 +213,15 @@ public static class ObjectExportService
 
             var itemDirName = string.Create(CultureInfo.InvariantCulture, $"{i + 1:D4}_{AssetExportHelper.SanitizeExportFileName(item.File?.fileName ?? "file")}_{item.PathID}");
             var itemDest = Path.Combine(fullDestination, itemDirName);
-            var itemReport = ExportWithReport(manager, item, mode, itemDest, effectiveOptions, token);
+            ExportReport itemReport;
+            using (var itemSuspension = manager.LruCache.SuspendEviction())
+            {
+                itemReport = ExportWithReport(manager, item, mode, itemDest, effectiveOptions, token);
+            }
+
+            // Release transient decoded buffers and evict LRU between batch items so memory stays bounded.
+            manager.LruCache.EvictToBudget();
+            SkiaSharp.SKGraphics.PurgeAllCaches();
 
             for (int d = 0; d < itemReport.Diagnostics.Count; d++)
             {
@@ -403,14 +410,21 @@ public static class ObjectExportService
         {
             case "dump":
                 AssemblyLoader? loader = null;
-                if (options.Assemblies != null)
+                try
                 {
-                    if (!Directory.Exists(options.Assemblies)) throw new DirectoryNotFoundException(options.Assemblies);
-                    loader = new AssemblyLoader();
-                    loader.Load(options.Assemblies);
+                    if (options.Assemblies != null)
+                    {
+                        if (!Directory.Exists(options.Assemblies)) throw new DirectoryNotFoundException(options.Assemblies);
+                        loader = new AssemblyLoader();
+                        loader.Load(options.Assemblies);
+                    }
+                    AssetExportHelper.WriteTextExport(Path.Combine(directory, "object.txt"), AssetExportHelper.DumpAsset(asset, loader));
+                    return BuildSingleObjectSuccessReport(primary, mode, finalDestination, 0, exportedCount: 1);
                 }
-                AssetExportHelper.WriteTextExport(Path.Combine(directory, "object.txt"), AssetExportHelper.DumpAsset(asset, loader));
-                return BuildSingleObjectSuccessReport(primary, mode, finalDestination, 0, exportedCount: 1);
+                finally
+                {
+                    loader?.Clear();
+                }
             case "mipmaps" when asset is Texture2D texture:
             {
                 var chain = TextureMipmapService.ExportMipChain(texture, directory, ct: token);
@@ -534,9 +548,7 @@ public static class ObjectExportService
         var dependencies = closure.ResolvedDependencies.Concat(options.Dependencies.Select(f => f.fileName))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var types = SceneGlbExporter.GetRequiredSceneObjectTypes(clips.Length > 0, true, prefab);
-        types.Add(ClassIDType.Texture2D);
-        foreach (var file in closure.AllLoadedFiles)
-            SceneGlbExporter.MaterializeSceneObjectsForFile(manager, file, types, token);
+        MaterializeHierarchySubtrees(manager, roots, materials, types, includeAllSubtreeComponents: prefab, includeAnimations: clips.Length > 0 || prefab, token);
         foreach (var root in roots)
             SceneGlbExporter.EnsureGameObjectComponentsLinked(root);
 
@@ -545,171 +557,552 @@ public static class ObjectExportService
 
         var lazyResolvers = new LazyExportResolverContext(manager);
         using var textureResolverScope = ModelConverter.PushTextureResolver(lazyResolvers.ResolveTexture);
-
-        if (mode == "scene-glb")
+        try
         {
-            var result = new SceneGlbExporter().ExportScene(roots, new SceneGlbExportOptions
+            if (mode == "scene-glb")
             {
-                OutputPath = Path.Combine(directory, "scene.glb"),
-                RelativeManifestPaths = true,
-                SceneName = primary.m_Name,
-                IncludeInactive = true,
-                SceneSerializedFiles = closure.AllLoadedFiles,
-                SelectedMaterials = materials,
-                SelectedTextures = textures,
-                ResolvedDependencies = dependencies,
-                MissingDependencies = closure.MissingDependencies,
-                ThrowOnCancellation = true
-            },
-                textureResolver: lazyResolvers.ResolveTexture,
-                cancellationToken: token,
-                meshResolver: lazyResolvers.ResolveMesh,
-                materialResolver: lazyResolvers.ResolveMaterial);
-            if (!result.Success)
-                throw new ObjectExportFailureException(
-                    result.ErrorMessage ?? "Scene GLB export failed.",
-                    result.Report?.Diagnostics,
-                    result.Report?.MissingDependencies);
-            return result.Report ?? BuildSingleObjectSuccessReport(primaryRef, mode, finalDestination, 0, exportedCount: roots.Count);
-        }
-        if (prefab)
-        {
-            var result = new UnityProjectExporterService().ExportPrefabToUnityProject(primary, new UnityProjectExportOptions
+                var result = new SceneGlbExporter().ExportScene(roots, new SceneGlbExportOptions
+                {
+                    OutputPath = Path.Combine(directory, "scene.glb"),
+                    RelativeManifestPaths = true,
+                    SceneName = primary.m_Name,
+                    IncludeInactive = true,
+                    SceneSerializedFiles = closure.AllLoadedFiles,
+                    SelectedMaterials = materials,
+                    SelectedTextures = textures,
+                    ResolvedDependencies = dependencies,
+                    MissingDependencies = closure.MissingDependencies,
+                    OnConversionCompleted = lazyResolvers.Clear,
+                    ThrowOnCancellation = true
+                },
+                    textureResolver: lazyResolvers.ResolveTexture,
+                    cancellationToken: token,
+                    meshResolver: lazyResolvers.ResolveMesh,
+                    materialResolver: lazyResolvers.ResolveMaterial);
+                if (!result.Success)
+                    throw new ObjectExportFailureException(
+                        result.ErrorMessage ?? "Scene GLB export failed.",
+                        result.Report?.Diagnostics,
+                        result.Report?.MissingDependencies);
+                return result.Report ?? BuildSingleObjectSuccessReport(primaryRef, mode, finalDestination, 0, exportedCount: roots.Count);
+            }
+            if (prefab)
             {
-                OutputDirectory = directory,
-                RelativeManifestPaths = true,
-                SceneName = primary.m_Name,
-                UnityVersion = primary.assetsFile.unityVersion,
-                SelectedMaterials = materials,
-                SelectedTextures = textures,
-                ResolvedDependencies = dependencies,
-                MissingDependencies = closure.MissingDependencies,
-                MeshResolver = lazyResolvers.ResolveMesh,
-                MaterialResolver = lazyResolvers.ResolveMaterial,
-                TextureResolver = lazyResolvers.ResolveTexture,
-                AlsoBuildUnityPackage = mode == "unitypackage",
-                UnityPackageOutputPath = Path.Combine(directory, "prefab.unitypackage"),
-                ThrowOnCancellation = true
-            }, cancellationToken: token);
-            if (!result.Success)
-                throw new ObjectExportFailureException(
-                    result.ErrorMessage ?? "Prefab export failed.",
-                    result.Report?.Diagnostics,
-                    result.Report?.MissingDependencies);
-            return result.Report ?? BuildSingleObjectSuccessReport(primaryRef, mode, finalDestination, 0, exportedCount: 1);
-        }
+                var result = new UnityProjectExporterService().ExportPrefabToUnityProject(primary, new UnityProjectExportOptions
+                {
+                    OutputDirectory = directory,
+                    RelativeManifestPaths = true,
+                    SceneName = primary.m_Name,
+                    UnityVersion = primary.assetsFile.unityVersion,
+                    SelectedMaterials = materials,
+                    SelectedTextures = textures,
+                    ResolvedDependencies = dependencies,
+                    MissingDependencies = closure.MissingDependencies,
+                    MeshResolver = lazyResolvers.ResolveMesh,
+                    MaterialResolver = lazyResolvers.ResolveMaterial,
+                    TextureResolver = lazyResolvers.ResolveTexture,
+                    AlsoBuildUnityPackage = mode == "unitypackage",
+                    UnityPackageOutputPath = Path.Combine(directory, "prefab.unitypackage"),
+                    ThrowOnCancellation = true
+                }, cancellationToken: token);
+                if (!result.Success)
+                    throw new ObjectExportFailureException(
+                        result.ErrorMessage ?? "Prefab export failed.",
+                        result.Report?.Diagnostics,
+                        result.Report?.MissingDependencies);
+                return result.Report ?? BuildSingleObjectSuccessReport(primaryRef, mode, finalDestination, 0, exportedCount: 1);
+            }
 
-        void WriteGlb(string name, ModelConverter model)
-        {
-            token.ThrowIfCancellationRequested();
-            model.IncludeSelectedAssets(materials, textures, token);
-            ModelExporter.ExportModel(Path.Combine(directory, name), model, ModelExportFormat.Glb,
-                skins: true, animation: clips.Length > 0, blendShape: true, castToBone: false,
-                boneSize: 10f, scaleFactor: 1f, versionIndex: 3, isAscii: false);
-        }
-
-        var hierarchyDiagnostics = new List<ExportDiagnostic>();
-        for (int i = 0; i < closure.MissingDependencies.Count; i++)
-        {
-            var dep = closure.MissingDependencies[i];
-            hierarchyDiagnostics.Add(new ExportDiagnostic
-            {
-                Severity = ExportDiagnosticSeverity.Warning,
-                Outcome = ExportItemOutcome.Partial,
-                Code = "MissingSceneDependency",
-                AssetType = "SerializedFile",
-                AssetName = dep,
-                SourceFile = dep,
-                Message = $"External dependency '{dep}' referenced by hierarchy '{primary.m_Name}' could not be loaded."
-            });
-        }
-
-        if (mode == "merge-glb")
-        {
-            using var model = new ModelConverter(primary.m_Name, roots, ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture);
-            WriteGlb("merged.glb", model);
-            int partialCount = hierarchyDiagnostics.Count;
-            var status = ExportReport.ComputeOutcomeStatus(roots.Count, 0, partialCount, 0);
-            return BuildSingleObjectReport(
-                primaryRef,
-                mode,
-                finalDestination,
-                status,
-                elapsedMs: 0,
-                exportedCount: roots.Count,
-                skippedCount: 0,
-                partialCount: partialCount,
-                failedCount: 0,
-                diagnostics: hierarchyDiagnostics,
-                missingDependencies: closure.MissingDependencies);
-        }
-        else
-        {
-            int exportedRoots = 0;
-            int failedRoots = 0;
-            for (int i = 0; i < roots.Count; i++)
+            void WriteGlb(string name, ModelConverter model)
             {
                 token.ThrowIfCancellationRequested();
-                var root = roots[i];
-                var name = AssetExportHelper.SanitizeExportFileName(root.m_Name);
-                try
+                model.IncludeSelectedAssets(materials, textures, token);
+                SceneGlbExporter.ReleaseProcessedSceneMeshes(roots, closure.AllLoadedFiles);
+                var gltfExporter = new GltfExporter(
+                    binary: true,
+                    scaleFactor: 1f,
+                    exportSkins: true,
+                    exportAnimations: clips.Length > 0,
+                    exportBlendShape: true)
                 {
-                    using var model = new ModelConverter(root, ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture);
-                    WriteGlb($"{i + 1}-{name}.glb", model);
-                    exportedRoots++;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                    ReleaseImportedBuffersAfterEncode = true
+                };
+                gltfExporter.Export(model, Path.Combine(directory, name));
+            }
+
+            var hierarchyDiagnostics = new List<ExportDiagnostic>();
+            for (int i = 0; i < closure.MissingDependencies.Count; i++)
+            {
+                var dep = closure.MissingDependencies[i];
+                hierarchyDiagnostics.Add(new ExportDiagnostic
                 {
-                    failedRoots++;
-                    hierarchyDiagnostics.Add(new ExportDiagnostic
+                    Severity = ExportDiagnosticSeverity.Warning,
+                    Outcome = ExportItemOutcome.Partial,
+                    Code = "MissingSceneDependency",
+                    AssetType = "SerializedFile",
+                    AssetName = dep,
+                    SourceFile = dep,
+                    Message = $"External dependency '{dep}' referenced by hierarchy '{primary.m_Name}' could not be loaded."
+                });
+            }
+
+            if (mode == "merge-glb")
+            {
+                using var model = new ModelConverter(primary.m_Name, roots, ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture);
+                WriteGlb("merged.glb", model);
+                int partialCount = hierarchyDiagnostics.Count;
+                var status = ExportReport.ComputeOutcomeStatus(roots.Count, 0, partialCount, 0);
+                return BuildSingleObjectReport(
+                    primaryRef,
+                    mode,
+                    finalDestination,
+                    status,
+                    elapsedMs: 0,
+                    exportedCount: roots.Count,
+                    skippedCount: 0,
+                    partialCount: partialCount,
+                    failedCount: 0,
+                    diagnostics: hierarchyDiagnostics,
+                    missingDependencies: closure.MissingDependencies);
+            }
+            else
+            {
+                int exportedRoots = 0;
+                int failedRoots = 0;
+                for (int i = 0; i < roots.Count; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var root = roots[i];
+                    var name = AssetExportHelper.SanitizeExportFileName(root.m_Name);
+                    try
                     {
-                        Severity = ExportDiagnosticSeverity.Error,
-                        Outcome = ExportItemOutcome.Failed,
-                        Code = "SplitGlbExportError",
-                        AssetType = "GameObject",
-                        AssetName = root.m_Name ?? string.Empty,
-                        SourceFile = root.assetsFile?.fileName ?? string.Empty,
-                        PathId = root.m_PathID,
-                        Message = $"Failed to export root '{root.m_Name}' (PathID={root.m_PathID}) in split-glb mode: {ex.Message}"
-                    });
+                        using var model = new ModelConverter(root, ImageFormat.Png, clips, textureResolver: lazyResolvers.ResolveTexture);
+                        WriteGlb($"{i + 1}-{name}.glb", model);
+                        exportedRoots++;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        failedRoots++;
+                        hierarchyDiagnostics.Add(new ExportDiagnostic
+                        {
+                            Severity = ExportDiagnosticSeverity.Error,
+                            Outcome = ExportItemOutcome.Failed,
+                            Code = "SplitGlbExportError",
+                            AssetType = "GameObject",
+                            AssetName = root.m_Name ?? string.Empty,
+                            SourceFile = root.assetsFile?.fileName ?? string.Empty,
+                            PathId = root.m_PathID,
+                            Message = $"Failed to export root '{root.m_Name}' (PathID={root.m_PathID}) in split-glb mode: {ex.Message}"
+                        });
+                    }
                 }
-            }
 
-            if (exportedRoots == 0)
-            {
-                throw new ObjectExportFailureException(
-                    $"Failed to export all {roots.Count} root GameObject(s) in split-glb mode.",
-                    hierarchyDiagnostics,
-                    closure.MissingDependencies);
-            }
-
-            int partialCount = 0;
-            for (int i = 0; i < hierarchyDiagnostics.Count; i++)
-            {
-                if (hierarchyDiagnostics[i].Outcome == ExportItemOutcome.Partial)
+                if (exportedRoots == 0)
                 {
-                    partialCount++;
+                    throw new ObjectExportFailureException(
+                        $"Failed to export all {roots.Count} root GameObject(s) in split-glb mode.",
+                        hierarchyDiagnostics,
+                        closure.MissingDependencies);
+                }
+
+                int partialCount = 0;
+                for (int i = 0; i < hierarchyDiagnostics.Count; i++)
+                {
+                    if (hierarchyDiagnostics[i].Outcome == ExportItemOutcome.Partial)
+                    {
+                        partialCount++;
+                    }
+                }
+
+                var status = ExportReport.ComputeOutcomeStatus(
+                    exportedCount: exportedRoots,
+                    skippedCount: 0,
+                    partialCount: partialCount,
+                    failedCount: failedRoots);
+
+                return BuildSingleObjectReport(
+                    primaryRef,
+                    mode,
+                    finalDestination,
+                    status,
+                    elapsedMs: 0,
+                    exportedCount: exportedRoots,
+                    skippedCount: 0,
+                    partialCount: partialCount,
+                    failedCount: failedRoots,
+                    diagnostics: hierarchyDiagnostics,
+                    missingDependencies: closure.MissingDependencies);
+            }
+        }
+        finally
+        {
+            lazyResolvers.Clear();
+            SkiaSharp.SKGraphics.PurgeAllCaches();
+        }
+    }
+
+    /// <summary>
+    /// Demand-driven subtree materialization for single/batch object hierarchy exports.
+    /// Materializes only the selected GameObject subtrees, their ancestor transform chains,
+    /// skeleton bone chains, and directly referenced structural/render assets without scanning
+    /// or materializing unrelated objects in loaded scene files.
+    /// </summary>
+    internal static void MaterializeHierarchySubtrees(
+        AssetsManager manager,
+        IReadOnlyList<GameObject> roots,
+        IReadOnlyList<Material> explicitMaterials,
+        HashSet<ClassIDType> requiredTypes,
+        bool includeAllSubtreeComponents,
+        bool includeAnimations,
+        CancellationToken cancellationToken)
+    {
+        if (roots == null || roots.Count == 0)
+        {
+            return;
+        }
+
+        var readersByFile = new Dictionary<SerializedFile, FileReader>(ReferenceEqualityComparer.Instance);
+        var originsByFile = new Dictionary<SerializedFile, AssetHandleOrigin>(ReferenceEqualityComparer.Instance);
+        var visitedGameObjects = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+        var visitedAncestors = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+        var visitedMaterials = new HashSet<Material>(ReferenceEqualityComparer.Instance);
+        var queue = new Queue<GameObject>(roots.Count * 4);
+        var projectIndex = manager?.ProjectIndex;
+        int steps = 0;
+
+        Object? MaterializeFromFile(SerializedFile? file, long pathId)
+        {
+            if (file == null || pathId == 0)
+            {
+                return null;
+            }
+
+            if (file.TryGetObject(pathId, out var existing) && existing != null)
+            {
+                return existing;
+            }
+
+            if (file.reader == null || file.ObjectInfoDic == null
+                || !file.ObjectInfoDic.TryGetValue(pathId, out var info) || info == null)
+            {
+                return null;
+            }
+
+            if (!readersByFile.TryGetValue(file, out var localReader))
+            {
+                localReader = file.reader.Clone();
+                readersByFile[file] = localReader;
+            }
+
+            try
+            {
+                var objReader = new ObjectReader(localReader, file, info);
+                var created = AssetsManager.CreateObjectFromReader(objReader);
+                created.DetachTemporaryReader();
+                file.AddObject(created);
+
+                if (projectIndex != null)
+                {
+                    if (!originsByFile.TryGetValue(file, out var origin))
+                    {
+                        origin = AssetHandleOrigin.Intern(file);
+                        originsByFile[file] = origin;
+                    }
+
+                    var handle = projectIndex.GetHandle(new AssetHandleKey(origin.KeyOriginId, info.m_PathID));
+                    if (handle != null)
+                    {
+                        handle.RealObject = created;
+                        if (manager!.LazyLoading)
+                        {
+                            manager.LruCache.RecordAccess(handle);
+                        }
+                    }
+                }
+
+                return created;
+            }
+            catch (Exception ex)
+            {
+                var classId = ClassIDTypeHelper.FromClassId(info.classID);
+                Logger.Warning($"Object hierarchy export skipped {classId} PathID={info.m_PathID} in '{file.fileName}': {ex.Message}");
+                return null;
+            }
+        }
+
+        T? MaterializePtr<T>(PPtr<T>? ptr) where T : Object
+        {
+            if (ptr == null || ptr.IsNull)
+            {
+                return null;
+            }
+
+            if (ptr.TryGet(out var loaded) && loaded != null)
+            {
+                return loaded;
+            }
+
+            if (ptr.TryGetAssetsFile(out var targetFile) && targetFile != null)
+            {
+                return MaterializeFromFile(targetFile, ptr.m_PathID) as T;
+            }
+
+            return null;
+        }
+
+        void MaterializeMaterialDependencies(Material? mat)
+        {
+            if (mat == null || !visitedMaterials.Add(mat))
+            {
+                return;
+            }
+
+            MaterializePtr(mat.m_Shader);
+        }
+
+        void MaterializeAncestorChain(Transform? start)
+        {
+            var current = start;
+            while (current != null && visitedAncestors.Add(current))
+            {
+                var ownerGo = MaterializePtr(current.m_GameObject);
+                if (ownerGo != null && ownerGo.m_Transform == null)
+                {
+                    ownerGo.m_Transform = current;
+                }
+
+                current = MaterializePtr(current.m_Father);
+            }
+        }
+
+        try
+        {
+            if (explicitMaterials != null)
+            {
+                for (int i = 0; i < explicitMaterials.Count; i++)
+                {
+                    MaterializeMaterialDependencies(explicitMaterials[i]);
                 }
             }
 
-            var status = ExportReport.ComputeOutcomeStatus(
-                exportedCount: exportedRoots,
-                skippedCount: 0,
-                partialCount: partialCount,
-                failedCount: failedRoots);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                if (roots[i] != null)
+                {
+                    queue.Enqueue(roots[i]);
+                }
+            }
 
-            return BuildSingleObjectReport(
-                primaryRef,
-                mode,
-                finalDestination,
-                status,
-                elapsedMs: 0,
-                exportedCount: exportedRoots,
-                skippedCount: 0,
-                partialCount: partialCount,
-                failedCount: failedRoots,
-                diagnostics: hierarchyDiagnostics,
-                missingDependencies: closure.MissingDependencies);
+            while (queue.Count > 0)
+            {
+                if ((steps++ & 63) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                var go = queue.Dequeue();
+                if (!visitedGameObjects.Add(go))
+                {
+                    continue;
+                }
+
+                var components = go.m_Components;
+                List<Component>? materializedComponents = null;
+                if (components != null && components.Length > 0)
+                {
+                    for (int i = 0; i < components.Length; i++)
+                    {
+                        var compPtr = components[i];
+                        if (compPtr == null || compPtr.IsNull)
+                        {
+                            continue;
+                        }
+
+                        if (!includeAllSubtreeComponents)
+                        {
+                            if (compPtr.TryGetAssetsFile(out var compFile)
+                                && compFile?.ObjectInfoDic != null
+                                && compFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                                && compInfo != null)
+                            {
+                                var compType = ClassIDTypeHelper.FromClassId(compInfo.classID);
+                                if (!requiredTypes.Contains(compType) && compType != ClassIDType.SpriteRenderer)
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        var comp = MaterializePtr(compPtr);
+                        if (comp != null)
+                        {
+                            materializedComponents ??= new List<Component>(components.Length);
+                            materializedComponents.Add(comp);
+                        }
+                    }
+                }
+
+                SceneGlbExporter.EnsureGameObjectComponentsLinked(go);
+
+                var tr = go.m_Transform;
+                if (tr != null)
+                {
+                    MaterializeAncestorChain(tr);
+
+                    if (tr.m_Children != null)
+                    {
+                        for (int i = 0; i < tr.m_Children.Length; i++)
+                        {
+                            var childTr = MaterializePtr(tr.m_Children[i]);
+                            if (childTr == null)
+                            {
+                                continue;
+                            }
+
+                            var childGo = MaterializePtr(childTr.m_GameObject);
+                            if (childGo != null)
+                            {
+                                if (childGo.m_Transform == null)
+                                {
+                                    childGo.m_Transform = childTr;
+                                }
+                                if (!visitedGameObjects.Contains(childGo))
+                                {
+                                    queue.Enqueue(childGo);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (materializedComponents == null)
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < materializedComponents.Count; i++)
+                {
+                    switch (materializedComponents[i])
+                    {
+                        case MeshFilter mf:
+                            MaterializePtr(mf.m_Mesh);
+                            break;
+
+                        case MeshRenderer mr:
+                            if (mr.m_Materials != null)
+                            {
+                                for (int m = 0; m < mr.m_Materials.Length; m++)
+                                {
+                                    MaterializeMaterialDependencies(MaterializePtr(mr.m_Materials[m]));
+                                }
+                            }
+                            break;
+
+                        case SkinnedMeshRenderer smr:
+                            MaterializePtr(smr.m_Mesh);
+                            if (smr.m_Materials != null)
+                            {
+                                for (int m = 0; m < smr.m_Materials.Length; m++)
+                                {
+                                    MaterializeMaterialDependencies(MaterializePtr(smr.m_Materials[m]));
+                                }
+                            }
+                            if (smr.m_RootBone != null)
+                            {
+                                var rootBoneTr = MaterializePtr(smr.m_RootBone);
+                                if (rootBoneTr != null)
+                                {
+                                    MaterializeAncestorChain(rootBoneTr);
+                                    var rootBoneGo = MaterializePtr(rootBoneTr.m_GameObject);
+                                    if (rootBoneGo != null && !visitedGameObjects.Contains(rootBoneGo))
+                                    {
+                                        queue.Enqueue(rootBoneGo);
+                                    }
+                                }
+                            }
+                            if (smr.m_Bones != null)
+                            {
+                                for (int b = 0; b < smr.m_Bones.Length; b++)
+                                {
+                                    var boneTr = MaterializePtr(smr.m_Bones[b]);
+                                    if (boneTr != null)
+                                    {
+                                        MaterializeAncestorChain(boneTr);
+                                    }
+                                }
+                            }
+                            break;
+
+                        case SpriteRenderer sr:
+                            MaterializePtr(sr.m_Sprite);
+                            if (sr.m_Materials != null)
+                            {
+                                for (int m = 0; m < sr.m_Materials.Length; m++)
+                                {
+                                    MaterializeMaterialDependencies(MaterializePtr(sr.m_Materials[m]));
+                                }
+                            }
+                            break;
+
+                        case Animator animator:
+                            MaterializePtr(animator.m_Avatar);
+                            if (includeAnimations)
+                            {
+                                MaterializePtr(animator.m_Controller);
+                            }
+                            break;
+
+                        case Animation legacyAnim when includeAnimations:
+                            if (legacyAnim.m_Animations != null)
+                            {
+                                for (int a = 0; a < legacyAnim.m_Animations.Length; a++)
+                                {
+                                    MaterializePtr(legacyAnim.m_Animations[a]);
+                                }
+                            }
+                            break;
+
+                        case LODGroup lodGroup when lodGroup.m_LODs != null:
+                            for (int l = 0; l < lodGroup.m_LODs.Length; l++)
+                            {
+                                var lodRenderers = lodGroup.m_LODs[l]?.renderers;
+                                if (lodRenderers == null)
+                                {
+                                    continue;
+                                }
+                                for (int r = 0; r < lodRenderers.Length; r++)
+                                {
+                                    MaterializePtr(lodRenderers[r]);
+                                }
+                            }
+                            break;
+
+                        case Terrain terrain:
+                            var terrainData = MaterializePtr(terrain.m_TerrainData);
+                            if (terrainData?.m_SplatDatabase?.m_TerrainLayers != null)
+                            {
+                                for (int tl = 0; tl < terrainData.m_SplatDatabase.m_TerrainLayers.Count; tl++)
+                                {
+                                    MaterializePtr(terrainData.m_SplatDatabase.m_TerrainLayers[tl]);
+                                }
+                            }
+                            MaterializeMaterialDependencies(MaterializePtr(terrain.m_MaterialTemplate));
+                            break;
+
+                        case MonoBehaviour mb when includeAllSubtreeComponents:
+                            MaterializePtr(mb.m_Script);
+                            break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            foreach (var reader in readersByFile.Values)
+            {
+                try { reader.Dispose(); } catch { }
+            }
+            readersByFile.Clear();
         }
     }
 
@@ -1047,6 +1440,13 @@ public static class ObjectExportService
         public LazyExportResolverContext(AssetsManager manager)
         {
             _manager = manager;
+        }
+
+        public void Clear()
+        {
+            _meshCache.Clear();
+            _materialCache.Clear();
+            _textureCache.Clear();
         }
 
         public Mesh? ResolveMesh(Renderer renderer)

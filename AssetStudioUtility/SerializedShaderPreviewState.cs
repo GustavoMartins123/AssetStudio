@@ -43,9 +43,9 @@ namespace AssetStudio
             {
                 Cull = (ShaderPreviewCull)(1 + Integer(state.culling, "Cull", 0, 2)),
                 ZTest = Depth(state.zTest, "ZTest"),
-                ZWrite = Integer(state.zWrite, "ZWrite", 0, 1) == 1,
+                ZWrite = Boolean(state.zWrite, "ZWrite"),
                 // Unity introduced SerializedShaderState.zClip in 2017.2; pre-2017.2 passes always enable depth clipping.
-                ZClip = state.zClip == null || Integer(state.zClip, "ZClip", 0, 1) == 1,
+                ZClip = state.zClip == null || Boolean(state.zClip, "ZClip"),
                 Blend = primary.Blend, Source = primary.Source, Destination = primary.Destination,
                 SourceAlpha = primary.SourceAlpha, DestinationAlpha = primary.DestinationAlpha,
                 Operation = primary.Operation, AlphaOperation = primary.AlphaOperation, ColorMask = primary.ColorMask,
@@ -53,7 +53,7 @@ namespace AssetStudio
                 OffsetFactor = Value(state.offsetFactor, "Offset factor"),
                 OffsetUnits = Integer(state.offsetUnits, "Offset units", int.MinValue, int.MaxValue),
                 Stencil = stencil,
-                AlphaToMask = Integer(state.alphaToMask, "AlphaToMask", 0, 1) == 1
+                AlphaToMask = Boolean(state.alphaToMask, "AlphaToMask")
             };
 
             PreviewRenderTargetBlendDesc ReadBlend(SerializedShaderRTBlendState blend)
@@ -100,6 +100,24 @@ namespace AssetStudio
                 10 => ShaderPreviewBlend.OneMinusSrcAlpha,
                 _ => throw new InvalidDataException($"Invalid ShaderLab blend factor for '{command}'.")
             };
+
+            bool Boolean(SerializedShaderFloatValue field, string command)
+            {
+                float raw = Value(field, command);
+                if (!HasProperty(field))
+                {
+                    double value = raw;
+                    double rounded = Math.Round(value, MidpointRounding.AwayFromZero);
+                    if (Math.Abs(value - rounded) >= 1e-4 || rounded < 0 || rounded > 1)
+                    {
+                        throw new InvalidDataException($"Invalid ShaderLab value {raw} for '{command}'.");
+                    }
+                    return rounded >= 0.5;
+                }
+                // Unity evaluates property-driven ShaderLab boolean commands (AlphaToMask, ZWrite, ZClip)
+                // as enabled for any finite non-zero float (treating tiny noise near 0 as disabled).
+                return MathF.Abs(raw) >= 0.5f;
+            }
 
             int Integer(SerializedShaderFloatValue field, string command, int min, int max)
             {

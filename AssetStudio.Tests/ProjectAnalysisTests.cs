@@ -196,7 +196,7 @@ namespace AssetStudio.Tests
                     hash: "a1b2c3d4e5f60708090a0b0c0d0e0f10",
                     crc: 987654321u), Encoding.UTF8);
 
-                // 2. Second catalog in parent aa/ directory (like Eternights duplicate catalogs)
+                // 2. Second catalog in parent aa/ directory (duplicate Addressables catalogs layout)
                 var parentCatalogPath = Path.Combine(aaDir, "catalog_extra.json");
                 File.WriteAllText(parentCatalogPath, """
                 {

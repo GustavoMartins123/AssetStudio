@@ -3125,7 +3125,7 @@
                             </Border>
 
                             <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="8">
-                                <!-- Collapsible Assembly / Type Explorer (SCRIPT-01) -->
+                                <!-- Collapsible Assembly / Type Explorer -->
                                 <Border x:Name="AssemblyExplorerPanel"
                                         Grid.Column="0"
                                         Width="260"
@@ -3224,7 +3224,7 @@
                                     </Grid>
                                 </Border>
 
-                                <!-- Main C# Viewer + Bidirectional Used By Panel (SCRIPT-04) -->
+                                <!-- Main C# Viewer + Bidirectional Used By Panel -->
                                 <Grid Grid.Column="1" RowDefinitions="Auto,*,Auto" RowSpacing="8">
                                     <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
                                         <TextBox x:Name="ScriptSearchTextBox"

@@ -1089,6 +1089,28 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_MainLightColor":
                 value = new NumericsVector4(mainLight.Color, 1);
                 return true;
+            case "_SunColor":
+            case "_SunColor1":
+            {
+                var sunColor = ctx.Draw.TryGetVector("_MainLightColor", 1, 0, out var liveMain)
+                    ? new NumericsVector3(liveMain.X, liveMain.Y, liveMain.Z)
+                    : mainLight.Color;
+                if (sunColor.LengthSquared() <= 1e-6f)
+                {
+                    sunColor = NumericsVector3.One;
+                }
+                value = new NumericsVector4(sunColor, 1f);
+                return true;
+            }
+            case "_SunDir":
+            case "_SunDirection":
+            {
+                var sunDir = ctx.Draw.TryGetVector("_MainLightPosition", 1, 0, out var livePos)
+                    ? new NumericsVector3(livePos.X, livePos.Y, livePos.Z)
+                    : mainLight.Direction;
+                value = new NumericsVector4(sunDir, 0f);
+                return true;
+            }
             case "_MainLightOcclusionProbes":
             case "_MainLightOcclusionProbesChannel":
                 value = DefaultOcclusionProbeChannel;
@@ -1211,7 +1233,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(0f, 0f, 0f, ComputeWorldTransformSign(ctx.Draw.Matrices));
                 return true;
             case "unity_RenderingLayer":
-                value = new NumericsVector4(AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat, AllRenderingLayerBitsFloat);
+                value = new NumericsVector4(AllRenderingLayerBitsFloat, 0f, 0f, 0f);
                 return true;
             case "unity_LightData":
                 value = new NumericsVector4(0, additionalCount, 1, 0);

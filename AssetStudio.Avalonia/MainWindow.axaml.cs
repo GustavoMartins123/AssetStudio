@@ -1665,7 +1665,7 @@ public partial class MainWindow : Window
 
                         if (!wasCancelled)
                         {
-                            // PERF-11: Semantic commit guard — only build/commit semantic relations when the
+                            // Semantic commit guard — only build/commit semantic relations when the
                             // index cache was validly committed under the current scan signature.
                             var expectedSig = Volatile.Read(ref committedIndexSignature);
                             var hasDirectoryTarget = paths.Length == 1 && Directory.Exists(paths[0]);

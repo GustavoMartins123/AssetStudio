@@ -133,24 +133,25 @@ namespace AssetStudio
                         ? animationClip.m_SampleRate
                         : 30f;
 
-                    // 1. StreamedClip: evaluate per-binding via cubic Hermite evaluator (handles sparse partial frames,
-                    //    skips sentinels 0 and Count-1, preserves stepped segments, and subdivides curved Hermite spans).
+                    // 1. StreamedClip: decode directly from StreamedClip.data with curve pre-filtering
+                    //    (zero ReadData()/StreamedCurveKey/float[4] intermediate allocations), skipping sentinels
+                    //    0 and Count-1, preserving stepped segments, and subdividing curved Hermite spans.
                     uint streamCount = m_Clip.m_StreamedClip?.curveCount ?? 0;
-                    if (m_Clip.m_StreamedClip != null && streamCount > 0 && m_Clip.m_StreamedClip.data != null && m_Clip.m_StreamedClip.data.Length > 0)
+                    if (m_Clip.m_StreamedClip != null
+                        && streamCount > 0
+                        && m_Clip.m_StreamedClip.data != null
+                        && m_Clip.m_StreamedClip.data.Length > 0
+                        && m_ClipBindingConstant.genericBindings != null)
                     {
-                        List<StreamedClip.StreamedFrame>? streamedFrames = null;
-                        try
+                        int streamLimit = (int)Math.Min(streamCount, int.MaxValue);
+                        var curveFilter = BuildNeededStreamedCurveFilter(m_ClipBindingConstant.genericBindings, streamLimit);
+                        if (curveFilter != null)
                         {
-                            streamedFrames = m_Clip.m_StreamedClip.ReadData();
-                        }
-                        catch
-                        {
-                            streamedFrames = null;
-                        }
-                        if (streamedFrames != null && streamedFrames.Count >= 3)
-                        {
-                            var streamedEval = new HumanoidMuscleDecoder.StreamedCurveEvaluator(streamedFrames);
-                            ReadStreamedClipCurves(iAnim, animationClip, m_ClipBindingConstant, streamedEval, (int)streamCount, clipSampleRate);
+                            var streamedEval = new HumanoidMuscleDecoder.StreamedCurveEvaluator(m_Clip.m_StreamedClip, curveFilter);
+                            if (streamedEval.HasAnyKeys)
+                            {
+                                ReadStreamedClipCurves(iAnim, animationClip, m_ClipBindingConstant, streamedEval, streamLimit, clipSampleRate);
+                            }
                         }
                     }
 
@@ -405,6 +406,119 @@ namespace AssetStudio
                     }
                 }
             }
+        }
+
+        private Func<int, bool>? BuildNeededStreamedCurveFilter(GenericBinding[] bindings, int streamCount)
+        {
+            if (bindings.Length == 0 || streamCount <= 0)
+            {
+                return null;
+            }
+
+            int maxNeededSlot = -1;
+            int slotCursor = 0;
+            for (int bIdx = 0; bIdx < bindings.Length; bIdx++)
+            {
+                var binding = bindings[bIdx];
+                int width = GetGenericBindingCurveWidth(binding);
+                int startSlot = slotCursor;
+                slotCursor += width;
+
+                if (startSlot >= streamCount)
+                {
+                    break;
+                }
+
+                if (!IsSupportedStreamedBinding(binding))
+                {
+                    continue;
+                }
+
+                int endSlot = Math.Min(startSlot + width, streamCount) - 1;
+                if (endSlot > maxNeededSlot)
+                {
+                    maxNeededSlot = endSlot;
+                }
+            }
+
+            if (maxNeededSlot < 0)
+            {
+                return null;
+            }
+
+            if (maxNeededSlot < 131_072)
+            {
+                var mask = new bool[maxNeededSlot + 1];
+                slotCursor = 0;
+                for (int bIdx = 0; bIdx < bindings.Length; bIdx++)
+                {
+                    var binding = bindings[bIdx];
+                    int width = GetGenericBindingCurveWidth(binding);
+                    int startSlot = slotCursor;
+                    slotCursor += width;
+
+                    if (startSlot >= streamCount)
+                    {
+                        break;
+                    }
+
+                    if (!IsSupportedStreamedBinding(binding))
+                    {
+                        continue;
+                    }
+
+                    int endSlot = Math.Min(startSlot + width, streamCount);
+                    for (int s = startSlot; s < endSlot; s++)
+                    {
+                        mask[s] = true;
+                    }
+                }
+
+                return idx => (uint)idx < (uint)mask.Length && mask[idx];
+            }
+
+            var neededSet = new HashSet<int>();
+            slotCursor = 0;
+            for (int bIdx = 0; bIdx < bindings.Length; bIdx++)
+            {
+                var binding = bindings[bIdx];
+                int width = GetGenericBindingCurveWidth(binding);
+                int startSlot = slotCursor;
+                slotCursor += width;
+
+                if (startSlot >= streamCount)
+                {
+                    break;
+                }
+
+                if (!IsSupportedStreamedBinding(binding))
+                {
+                    continue;
+                }
+
+                int endSlot = Math.Min(startSlot + width, streamCount);
+                for (int s = startSlot; s < endSlot; s++)
+                {
+                    neededSet.Add(s);
+                }
+            }
+
+            return neededSet.Contains;
+        }
+
+        private bool IsSupportedStreamedBinding(GenericBinding binding)
+        {
+            if (binding.typeID == ClassIDType.Transform && binding.attribute is 1 or 2 or 3 or 4)
+            {
+                return true;
+            }
+
+            if (binding.typeID == ClassIDType.SkinnedMeshRenderer)
+            {
+                return !string.IsNullOrEmpty(GetChannelNameFromHash(binding.attribute));
+            }
+
+            return binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974;
         }
 
         private static int GetGenericBindingCurveWidth(GenericBinding binding)

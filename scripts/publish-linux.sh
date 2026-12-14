@@ -9,6 +9,7 @@ SELF_CONTAINED="true"
 OUTPUT_DIR=""
 VERSION="${RELEASE_VERSION:-}"
 SKIP_NATIVE="false"
+NO_RESTORE="false"
 SKIP_FFMPEG="false"
 SKIP_FFMPEG_DOWNLOAD="${SKIP_FFMPEG_DOWNLOAD:-0}"
 STAGE_FFMPEG_ONLY="false"
@@ -50,7 +51,7 @@ is_truthy() {
 
 print_usage() {
     cat <<EOF
-Usage: $0 [-c Release|Debug] [-f net10.0] [-r linux-x64] [--self-contained true|false] [-o output-dir] [--version VER] [--skip-native] [--skip-ffmpeg] [--skip-ffmpeg-download] [--stage-ffmpeg-only] [--ffmpeg-dir DIR]
+Usage: $0 [-c Release|Debug] [-f net10.0] [-r linux-x64] [--self-contained true|false] [-o output-dir] [--version VER] [--skip-native] [--no-restore] [--skip-ffmpeg] [--skip-ffmpeg-download] [--stage-ffmpeg-only] [--ffmpeg-dir DIR]
 
 Options:
   -c, --configuration CFG   Build configuration (default: Release)
@@ -60,6 +61,7 @@ Options:
   -o, --output DIR          Custom publish output directory
   --version VER             Release version to stamp into the binary (default: RELEASE_VERSION, git release tag, or DefaultReleaseVersion)
   --skip-native             Skip building/copying Texture2DDecoderNative
+  --no-restore              Skip dotnet restore before dotnet publish (use pre-restored obj/project.assets.json)
   --skip-ffmpeg             Do not bundle FFmpeg shared libraries (rely on system FFmpeg)
   --skip-ffmpeg-download    Skip automatic FFmpeg download (use pre-staged libs or system FFmpeg)
   --stage-ffmpeg-only       Only download/stage Linux FFmpeg shared libraries into AssetStudio.Avalonia/Libraries/x64/ffmpeg and exit
@@ -116,6 +118,10 @@ while [[ $# -gt 0 ]]; do
             SKIP_NATIVE="true"
             shift
             ;;
+        --no-restore)
+            NO_RESTORE="true"
+            shift
+            ;;
         --skip-ffmpeg)
             SKIP_FFMPEG="true"
             shift
@@ -146,7 +152,11 @@ done
 REPO_ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
 DEFAULT_PUBLISH_DIR="$REPO_ROOT/AssetStudio.Avalonia/bin/$CONFIGURATION/$FRAMEWORK/$RUNTIME/publish"
 PUBLISH_DIR="${OUTPUT_DIR:-$DEFAULT_PUBLISH_DIR}"
-RUNTIME_FOLDER="x64"
+case "$RUNTIME" in
+    *-x86) RUNTIME_FOLDER="x86" ;;
+    *-arm64) RUNTIME_FOLDER="arm64" ;;
+    *) RUNTIME_FOLDER="x64" ;;
+esac
 NATIVE_TARGET_DIR="$PUBLISH_DIR/$RUNTIME_FOLDER"
 NATIVE_BUILD_DIR="$REPO_ROOT/Texture2DDecoderNative/build"
 FFMPEG_TARGET_DIR="$NATIVE_TARGET_DIR/ffmpeg"
@@ -269,12 +279,18 @@ if [[ "$STAGE_FFMPEG_ONLY" != "true" ]]; then
         cmake --build "$NATIVE_BUILD_DIR"
     fi
 
+    AVALONIA_PROJECT="$REPO_ROOT/AssetStudio.Avalonia/AssetStudio.Avalonia.csproj"
+    if [[ "$NO_RESTORE" != "true" ]]; then
+        dotnet restore "$AVALONIA_PROJECT" -p:RuntimeIdentifier="$RUNTIME" --locked-mode
+    fi
+
     PUBLISH_ARGS=(
-        "$REPO_ROOT/AssetStudio.Avalonia/AssetStudio.Avalonia.csproj"
+        "$AVALONIA_PROJECT"
         -c "$CONFIGURATION"
         -f "$FRAMEWORK"
-        -r "$RUNTIME"
+        -p:RuntimeIdentifier="$RUNTIME"
         --self-contained "$SELF_CONTAINED"
+        --no-restore
         -m:1
         -o "$PUBLISH_DIR"
     )

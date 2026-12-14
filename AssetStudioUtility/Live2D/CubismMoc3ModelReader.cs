@@ -66,6 +66,8 @@ public sealed class CubismMoc3ModelData
 public static class CubismMoc3ModelReader
 {
     private const int SectionTableOffset = 64;
+    private const int FlatSectionTableMinSlots = 80;
+    private const int LegacySectionTableMinSlots = 21;
     private const int IdStringStride = 64;
 
     public static bool TryReadModel(ReadOnlySpan<byte> data, out CubismMoc3ModelData? model, out string? error)
@@ -84,8 +86,7 @@ public static class CubismMoc3ModelReader
 
         var defaultCanvas = new CubismCanvasInfo(100f, 0.5f, 0.5f, 10f, 10f);
 
-        // Need section offset table (>= 21 uint32 pointers = 84 bytes at offset 64 => 148 bytes minimum)
-        if (data.Length < SectionTableOffset + 21 * 4)
+        if (data.Length < SectionTableOffset + LegacySectionTableMinSlots * 4)
         {
             diagnostics.Add("MOC3 payload contains header only (no section offset table); using texture preview fallback.");
             model = new CubismMoc3ModelData { Header = header, Canvas = defaultCanvas, Diagnostics = diagnostics };
@@ -95,6 +96,383 @@ public static class CubismMoc3ModelReader
         bool be = header.IsBigEndian;
         uint countInfoOff = ReadUInt32(data, SectionTableOffset + 0 * 4, be);
         uint canvasInfoOff = ReadUInt32(data, SectionTableOffset + 1 * 4, be);
+
+        if (countInfoOff == 0 || countInfoOff > (uint)data.Length - 20 * 4)
+        {
+            diagnostics.Add("MOC3 CountInfoTable offset is zero or out of bounds; using texture preview fallback.");
+            model = new CubismMoc3ModelData { Header = header, Canvas = defaultCanvas, Diagnostics = diagnostics };
+            return true;
+        }
+
+        // Real Cubism 3/4/5 .moc3 binaries store a flat SectionOffsetTable (102..480+ uint32 field pointers at offset 64).
+        // Compact synthetic layouts with countInfoOff < 64 + 80*4 fall back to the legacy nested-section reader.
+        if (countInfoOff >= SectionTableOffset + FlatSectionTableMinSlots * 4
+            && data.Length >= SectionTableOffset + FlatSectionTableMinSlots * 4)
+        {
+            model = ReadFlatSectionTableModel(data, header, countInfoOff, canvasInfoOff, defaultCanvas, diagnostics, be);
+            return true;
+        }
+
+        model = ReadLegacyNestedSectionModel(data, header, countInfoOff, canvasInfoOff, defaultCanvas, diagnostics, be);
+        return true;
+    }
+
+    private static CubismMoc3ModelData ReadFlatSectionTableModel(
+        ReadOnlySpan<byte> data,
+        CubismMoc3Header header,
+        uint countInfoOff,
+        uint canvasInfoOff,
+        CubismCanvasInfo defaultCanvas,
+        List<string> diagnostics,
+        bool be)
+    {
+        // CountInfoTable (uint32 counts):
+        //  [0]=Parts, [4]=ArtMeshes, [5]=Parameters, [6]=PartKeyforms, [9]=ArtMeshKeyforms,
+        //  [10]=KeyformPositions (float count), [11]=ParameterBindingIndices, [12]=KeyformBindings,
+        //  [13]=ParameterBindings, [14]=Keys, [15]=Uvs (float count), [16]=VertexIndices (uint16 count)
+        int partCount = ReadBoundedCount(data, (int)countInfoOff + 0 * 4, IdStringStride, be);
+        int artMeshCount = ReadBoundedCount(data, (int)countInfoOff + 4 * 4, IdStringStride, be);
+        int paramCount = ReadBoundedCount(data, (int)countInfoOff + 5 * 4, IdStringStride, be);
+        int artMeshKeyformCount = ReadBoundedCount(data, (int)countInfoOff + 9 * 4, 4, be);
+        int keyformPosFloatCount = ReadBoundedCount(data, (int)countInfoOff + 10 * 4, 4, be);
+        int paramBindingIdxCount = ReadBoundedCount(data, (int)countInfoOff + 11 * 4, 4, be);
+        int keyformBindingCount = ReadBoundedCount(data, (int)countInfoOff + 12 * 4, 4, be);
+        int paramBindingCount = ReadBoundedCount(data, (int)countInfoOff + 13 * 4, 4, be);
+        int keysCount = ReadBoundedCount(data, (int)countInfoOff + 14 * 4, 4, be);
+        int uvFloatCount = ReadBoundedCount(data, (int)countInfoOff + 15 * 4, 4, be);
+        int vertexIndexCount = ReadBoundedCount(data, (int)countInfoOff + 16 * 4, 2, be);
+
+        // Flat SectionOffsetTable field offsets (Cubism 3/4/5 binary specification):
+        //  Parts:        [3]=Ids, [9]=ParentPartIndices
+        //  ArtMeshes:    [33]=Ids, [34]=KeyformBindingSourcesIndices, [35]=KeyformSourcesBeginIndices,
+        //                [36]=KeyformSourcesCounts, [37]=IsVisible, [38]=IsEnabled, [39]=ParentPartIndices,
+        //                [41]=TextureNos, [42]=DrawableFlags(byte), [43]=VertexCounts,
+        //                [44]=UvSourcesBeginIndices(float idx), [45]=PositionIndexSourcesBeginIndices,
+        //                [46]=PositionIndexSourcesCounts
+        //  Parameters:   [50]=Ids, [51]=MaxValues, [52]=MinValues, [53]=DefaultValues
+        //  ArtMeshKf:    [68]=Opacities, [69]=DrawOrders, [70]=KeyformPositionSourcesBeginIndices(float idx)
+        //  Geometry:     [71]=KeyformPositions(float), [78]=Uvs(float), [79]=VertexIndices(ushort)
+        //  Bindings:     [72]=ParamBindingIndices, [73]=KfBindParamBegin, [74]=KfBindParamCount,
+        //                [75]=ParamBindKeysBegin, [76]=ParamBindKeysCount, [77]=KeyValues
+        uint partIdsOff = ReadUInt32(data, SectionTableOffset + 3 * 4, be);
+        uint partParentOff = ReadUInt32(data, SectionTableOffset + 9 * 4, be);
+
+        uint amIdsOff = ReadUInt32(data, SectionTableOffset + 33 * 4, be);
+        uint amKfBindOff = ReadUInt32(data, SectionTableOffset + 34 * 4, be);
+        uint amKfBeginOff = ReadUInt32(data, SectionTableOffset + 35 * 4, be);
+        uint amKfCountOff = ReadUInt32(data, SectionTableOffset + 36 * 4, be);
+        uint amParentPartOff = ReadUInt32(data, SectionTableOffset + 39 * 4, be);
+        uint amTexNoOff = ReadUInt32(data, SectionTableOffset + 41 * 4, be);
+        uint amFlagsOff = ReadUInt32(data, SectionTableOffset + 42 * 4, be);
+        uint amVCountOff = ReadUInt32(data, SectionTableOffset + 43 * 4, be);
+        uint amUvBeginOff = ReadUInt32(data, SectionTableOffset + 44 * 4, be);
+        uint amIdxBeginOff = ReadUInt32(data, SectionTableOffset + 45 * 4, be);
+        uint amIdxCountOff = ReadUInt32(data, SectionTableOffset + 46 * 4, be);
+
+        uint pIdsOff = ReadUInt32(data, SectionTableOffset + 50 * 4, be);
+        uint pMaxOff = ReadUInt32(data, SectionTableOffset + 51 * 4, be);
+        uint pMinOff = ReadUInt32(data, SectionTableOffset + 52 * 4, be);
+        uint pDefOff = ReadUInt32(data, SectionTableOffset + 53 * 4, be);
+
+        uint amKfOpOff = ReadUInt32(data, SectionTableOffset + 68 * 4, be);
+        uint amKfDoOff = ReadUInt32(data, SectionTableOffset + 69 * 4, be);
+        uint amKfPosBeginOff = ReadUInt32(data, SectionTableOffset + 70 * 4, be);
+
+        uint keyformPositionsOff = ReadUInt32(data, SectionTableOffset + 71 * 4, be);
+        uint paramBindingIdxOff = ReadUInt32(data, SectionTableOffset + 72 * 4, be);
+        uint kfBindBeginOff = ReadUInt32(data, SectionTableOffset + 73 * 4, be);
+        uint kfBindCountOff = ReadUInt32(data, SectionTableOffset + 74 * 4, be);
+        uint paramBindKeysBeginOff = ReadUInt32(data, SectionTableOffset + 75 * 4, be);
+        uint paramBindKeysCountOff = ReadUInt32(data, SectionTableOffset + 76 * 4, be);
+        uint keysOff = ReadUInt32(data, SectionTableOffset + 77 * 4, be);
+        uint uvsOff = ReadUInt32(data, SectionTableOffset + 78 * 4, be);
+        uint vertexIndicesOff = ReadUInt32(data, SectionTableOffset + 79 * 4, be);
+
+        // CanvasInfo (pixels): normalize to Cubism canvas units by dividing pixel dimensions and vertex coords by PPU.
+        var canvas = defaultCanvas;
+        float posScale = 1f;
+        if (canvasInfoOff > 0 && canvasInfoOff <= (uint)data.Length - 20)
+        {
+            float ppu = ReadFloat(data, (int)canvasInfoOff + 0, be);
+            float ox = ReadFloat(data, (int)canvasInfoOff + 4, be);
+            float oy = ReadFloat(data, (int)canvasInfoOff + 8, be);
+            float cw = ReadFloat(data, (int)canvasInfoOff + 12, be);
+            float ch = ReadFloat(data, (int)canvasInfoOff + 16, be);
+            if (float.IsFinite(ppu) && ppu > 0f && float.IsFinite(cw) && cw > 0f && float.IsFinite(ch) && ch > 0f)
+            {
+                posScale = 1f / ppu;
+                canvas = new CubismCanvasInfo(ppu, ox * posScale, oy * posScale, cw * posScale, ch * posScale);
+            }
+        }
+
+        // Parameters
+        var parameters = new List<CubismParameterSpec>(paramCount);
+        if (paramCount > 0
+            && IsRangeValid(data, pIdsOff, (long)paramCount * IdStringStride)
+            && IsRangeValid(data, pMaxOff, (long)paramCount * 4)
+            && IsRangeValid(data, pMinOff, (long)paramCount * 4)
+            && IsRangeValid(data, pDefOff, (long)paramCount * 4))
+        {
+            for (int i = 0; i < paramCount; i++)
+            {
+                string id = ReadFixedString(data, (int)pIdsOff + i * IdStringStride, IdStringStride);
+                if (string.IsNullOrWhiteSpace(id)) id = $"Param_{i}";
+                float maxV = ReadFloat(data, (int)pMaxOff + i * 4, be);
+                float minV = ReadFloat(data, (int)pMinOff + i * 4, be);
+                float defV = ReadFloat(data, (int)pDefOff + i * 4, be);
+                if (!float.IsFinite(minV)) minV = 0f;
+                if (!float.IsFinite(maxV) || maxV < minV) maxV = Math.Max(minV, 1f);
+                if (!float.IsFinite(defV)) defV = minV;
+                parameters.Add(new CubismParameterSpec(id, minV, maxV, Math.Clamp(defV, minV, maxV)));
+            }
+        }
+
+        // Parts (note: PartKeyforms slot [58] stores draw orders, not opacity; default part opacity is 1.0)
+        var parts = new List<CubismPartSpec>(partCount);
+        if (partCount > 0 && IsRangeValid(data, partIdsOff, (long)partCount * IdStringStride))
+        {
+            bool hasParents = IsRangeValid(data, partParentOff, (long)partCount * 4);
+            for (int i = 0; i < partCount; i++)
+            {
+                string id = ReadFixedString(data, (int)partIdsOff + i * IdStringStride, IdStringStride);
+                if (string.IsNullOrWhiteSpace(id)) id = $"Part_{i}";
+                int parentIdx = hasParents ? ReadInt32(data, (int)partParentOff + i * 4, be) : -1;
+                parts.Add(new CubismPartSpec(id, parentIdx, 1f));
+            }
+        }
+
+        // Global geometry buffers (direct offsets in flat table)
+        float[] allPositions = ReadFloatArrayDirect(data, keyformPositionsOff, keyformPosFloatCount, be);
+        float[] allUvs = ReadFloatArrayDirect(data, uvsOff, uvFloatCount, be);
+        ushort[] allIndices = ReadUInt16ArrayDirect(data, vertexIndicesOff, vertexIndexCount, be);
+
+        // ArtMeshKeyforms (direct offsets in flat table)
+        float[] amKfOpacities = ReadFloatArrayDirect(data, amKfOpOff, artMeshKeyformCount, be);
+        float[] amKfDrawOrders = ReadFloatArrayDirect(data, amKfDoOff, artMeshKeyformCount, be);
+        int[] amKfPosBegins = ReadInt32ArrayDirect(data, amKfPosBeginOff, artMeshKeyformCount, be);
+
+        // Optional binding tables to pick the default-pose keyform when an ArtMesh has multiple keyforms
+        int[] paramBindingIndices = ReadInt32ArrayDirect(data, paramBindingIdxOff, paramBindingIdxCount, be);
+        int[] kfBindBegins = ReadInt32ArrayDirect(data, kfBindBeginOff, keyformBindingCount, be);
+        int[] kfBindCounts = ReadInt32ArrayDirect(data, kfBindCountOff, keyformBindingCount, be);
+        int[] paramBindKeysBegins = ReadInt32ArrayDirect(data, paramBindKeysBeginOff, paramBindingCount, be);
+        int[] paramBindKeysCounts = ReadInt32ArrayDirect(data, paramBindKeysCountOff, paramBindingCount, be);
+        float[] keyValues = ReadFloatArrayDirect(data, keysOff, keysCount, be);
+        int[] paramBindingParamIndices = BuildParameterBindingOwnerMap(data, paramCount, paramBindingCount, be);
+
+        var drawables = new List<CubismDrawableSpec>(artMeshCount);
+        if (artMeshCount > 0
+            && IsRangeValid(data, amIdsOff, (long)artMeshCount * IdStringStride)
+            && IsRangeValid(data, amVCountOff, (long)artMeshCount * 4)
+            && IsRangeValid(data, amUvBeginOff, (long)artMeshCount * 4)
+            && IsRangeValid(data, amIdxBeginOff, (long)artMeshCount * 4)
+            && IsRangeValid(data, amIdxCountOff, (long)artMeshCount * 4))
+        {
+            bool hasKfBind = IsRangeValid(data, amKfBindOff, (long)artMeshCount * 4);
+            bool hasKfBegin = IsRangeValid(data, amKfBeginOff, (long)artMeshCount * 4);
+            bool hasKfCount = IsRangeValid(data, amKfCountOff, (long)artMeshCount * 4);
+            bool hasTexNo = IsRangeValid(data, amTexNoOff, (long)artMeshCount * 4);
+            bool hasParentPart = IsRangeValid(data, amParentPartOff, (long)artMeshCount * 4);
+            bool hasFlags = IsRangeValid(data, amFlagsOff, artMeshCount);
+
+            for (int i = 0; i < artMeshCount; i++)
+            {
+                string id = ReadFixedString(data, (int)amIdsOff + i * IdStringStride, IdStringStride);
+                if (string.IsNullOrWhiteSpace(id)) id = $"ArtMesh_{i}";
+
+                int vCount = ReadInt32(data, (int)amVCountOff + i * 4, be);
+                int uvFloatStart = ReadInt32(data, (int)amUvBeginOff + i * 4, be);
+                int idxBegin = ReadInt32(data, (int)amIdxBeginOff + i * 4, be);
+                int idxCount = ReadInt32(data, (int)amIdxCountOff + i * 4, be);
+                int texNo = hasTexNo ? ReadInt32(data, (int)amTexNoOff + i * 4, be) : 0;
+                int parentPart = hasParentPart ? ReadInt32(data, (int)amParentPartOff + i * 4, be) : -1;
+                byte flags = hasFlags ? data[(int)amFlagsOff + i] : (byte)0;
+
+                if (vCount <= 0 || idxCount < 3 || idxCount % 3 != 0) continue;
+
+                int kfBegin = hasKfBegin ? ReadInt32(data, (int)amKfBeginOff + i * 4, be) : i;
+                int kfCount = hasKfCount ? ReadInt32(data, (int)amKfCountOff + i * 4, be) : 1;
+                int kfBindIdx = hasKfBind ? ReadInt32(data, (int)amKfBindOff + i * 4, be) : -1;
+
+                int kfOffset = SelectDefaultKeyformOffset(
+                    kfBindIdx,
+                    kfCount,
+                    parameters,
+                    paramBindingIndices,
+                    kfBindBegins,
+                    kfBindCounts,
+                    paramBindKeysBegins,
+                    paramBindKeysCounts,
+                    keyValues,
+                    paramBindingParamIndices);
+                int kfIdx = kfBegin + kfOffset;
+
+                float opacity = (uint)kfIdx < (uint)amKfOpacities.Length && float.IsFinite(amKfOpacities[kfIdx])
+                    ? Math.Clamp(amKfOpacities[kfIdx], 0f, 1f)
+                    : 1f;
+                int drawOrder = (uint)kfIdx < (uint)amKfDrawOrders.Length && float.IsFinite(amKfDrawOrders[kfIdx])
+                    ? (int)MathF.Round(amKfDrawOrders[kfIdx])
+                    : i;
+                int posFloatStart = (uint)kfIdx < (uint)amKfPosBegins.Length ? amKfPosBegins[kfIdx] : -1;
+
+                int coordFloats = vCount * 2;
+                if (posFloatStart < 0 || uvFloatStart < 0 || idxBegin < 0
+                    || (long)posFloatStart + coordFloats > allPositions.Length
+                    || (long)uvFloatStart + coordFloats > allUvs.Length
+                    || (long)idxBegin + idxCount > allIndices.Length)
+                {
+                    continue;
+                }
+
+                var positions = new float[coordFloats];
+                var uvs = new float[coordFloats];
+                var indices = new ushort[idxCount];
+                for (int p = 0; p < coordFloats; p++)
+                {
+                    positions[p] = allPositions[posFloatStart + p] * posScale;
+                }
+                Array.Copy(allUvs, uvFloatStart, uvs, 0, coordFloats);
+                Array.Copy(allIndices, idxBegin, indices, 0, idxCount);
+
+                CubismBlendMode blendMode = (flags & 0x01) != 0
+                    ? CubismBlendMode.Additive
+                    : ((flags & 0x02) != 0 ? CubismBlendMode.Multiply : CubismBlendMode.Normal);
+                bool doubleSided = (flags & 0x04) != 0;
+
+                drawables.Add(new CubismDrawableSpec
+                {
+                    Id = id,
+                    TextureIndex = Math.Max(0, texNo),
+                    ParentPartIndex = parentPart,
+                    DrawOrder = drawOrder,
+                    RenderOrder = drawOrder,
+                    DefaultOpacity = opacity,
+                    BlendMode = blendMode,
+                    IsDoubleSided = doubleSided,
+                    Positions = positions,
+                    Uvs = uvs,
+                    Indices = indices
+                });
+            }
+        }
+
+        return new CubismMoc3ModelData
+        {
+            Header = header,
+            Canvas = canvas,
+            Parameters = parameters,
+            Parts = parts,
+            Drawables = drawables,
+            Diagnostics = diagnostics
+        };
+    }
+
+    private static int[] BuildParameterBindingOwnerMap(ReadOnlySpan<byte> data, int paramCount, int paramBindingCount, bool be)
+    {
+        if (paramCount <= 0 || paramBindingCount <= 0)
+        {
+            return Array.Empty<int>();
+        }
+
+        uint pBindBeginOff = ReadUInt32(data, SectionTableOffset + 56 * 4, be);
+        uint pBindCountOff = ReadUInt32(data, SectionTableOffset + 57 * 4, be);
+        if (!IsRangeValid(data, pBindBeginOff, (long)paramCount * 4)
+            || !IsRangeValid(data, pBindCountOff, (long)paramCount * 4))
+        {
+            return Array.Empty<int>();
+        }
+
+        var owner = new int[paramBindingCount];
+        Array.Fill(owner, -1);
+        for (int p = 0; p < paramCount; p++)
+        {
+            int begin = ReadInt32(data, (int)pBindBeginOff + p * 4, be);
+            int count = ReadInt32(data, (int)pBindCountOff + p * 4, be);
+            if (begin < 0 || count <= 0) continue;
+            int end = Math.Min(paramBindingCount, begin + count);
+            for (int b = begin; b < end; b++)
+            {
+                owner[b] = p;
+            }
+        }
+        return owner;
+    }
+
+    private static int SelectDefaultKeyformOffset(
+        int keyformBindingIdx,
+        int keyformCount,
+        IReadOnlyList<CubismParameterSpec> parameters,
+        int[] paramBindingIndices,
+        int[] kfBindBegins,
+        int[] kfBindCounts,
+        int[] paramBindKeysBegins,
+        int[] paramBindKeysCounts,
+        float[] keyValues,
+        int[] paramBindingParamIndices)
+    {
+        if (keyformCount <= 1
+            || (uint)keyformBindingIdx >= (uint)kfBindBegins.Length
+            || (uint)keyformBindingIdx >= (uint)kfBindCounts.Length)
+        {
+            return 0;
+        }
+
+        int bindBegin = kfBindBegins[keyformBindingIdx];
+        int bindCount = kfBindCounts[keyformBindingIdx];
+        if (bindBegin < 0 || bindCount <= 0 || bindBegin + bindCount > paramBindingIndices.Length)
+        {
+            return 0;
+        }
+
+        int combinedOffset = 0;
+        int stride = 1;
+        for (int b = 0; b < bindCount; b++)
+        {
+            int pbIdx = paramBindingIndices[bindBegin + b];
+            if ((uint)pbIdx >= (uint)paramBindKeysBegins.Length
+                || (uint)pbIdx >= (uint)paramBindKeysCounts.Length
+                || (uint)pbIdx >= (uint)paramBindingParamIndices.Length)
+            {
+                return 0;
+            }
+
+            int kBegin = paramBindKeysBegins[pbIdx];
+            int kCount = paramBindKeysCounts[pbIdx];
+            int pIdx = paramBindingParamIndices[pbIdx];
+            if (kBegin < 0 || kCount <= 0 || kBegin + kCount > keyValues.Length || (uint)pIdx >= (uint)parameters.Count)
+            {
+                return 0;
+            }
+
+            float target = parameters[pIdx].DefaultValue;
+            int bestKey = 0;
+            float bestDist = float.MaxValue;
+            for (int k = 0; k < kCount; k++)
+            {
+                float dist = MathF.Abs(keyValues[kBegin + k] - target);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestKey = k;
+                }
+            }
+
+            combinedOffset += bestKey * stride;
+            stride *= kCount;
+        }
+
+        return (uint)combinedOffset < (uint)keyformCount ? combinedOffset : 0;
+    }
+
+    private static CubismMoc3ModelData ReadLegacyNestedSectionModel(
+        ReadOnlySpan<byte> data,
+        CubismMoc3Header header,
+        uint countInfoOff,
+        uint canvasInfoOff,
+        CubismCanvasInfo defaultCanvas,
+        List<string> diagnostics,
+        bool be)
+    {
         uint partsOff = ReadUInt32(data, SectionTableOffset + 2 * 4, be);
         uint artMeshesOff = ReadUInt32(data, SectionTableOffset + 8 * 4, be);
         uint parametersOff = ReadUInt32(data, SectionTableOffset + 9 * 4, be);
@@ -104,26 +482,15 @@ public static class CubismMoc3ModelReader
         uint uvsOff = ReadUInt32(data, SectionTableOffset + 19 * 4, be);
         uint vertexIndicesOff = ReadUInt32(data, SectionTableOffset + 20 * 4, be);
 
-        if (countInfoOff == 0 || countInfoOff > (uint)data.Length - 21 * 4)
-        {
-            diagnostics.Add("MOC3 CountInfoTable offset is zero or out of bounds; using texture preview fallback.");
-            model = new CubismMoc3ModelData { Header = header, Canvas = defaultCanvas, Diagnostics = diagnostics };
-            return true;
-        }
+        int partCount = ReadBoundedCount(data, (int)countInfoOff + 0 * 4, IdStringStride, be);
+        int artMeshCount = ReadBoundedCount(data, (int)countInfoOff + 4 * 4, IdStringStride, be);
+        int paramCount = ReadBoundedCount(data, (int)countInfoOff + 5 * 4, IdStringStride, be);
+        int partKeyformCount = ReadBoundedCount(data, (int)countInfoOff + 6 * 4, 4, be);
+        int artMeshKeyformCount = ReadBoundedCount(data, (int)countInfoOff + 9 * 4, 4, be);
+        int keyformPosFloatCount = ReadBoundedCount(data, (int)countInfoOff + 10 * 4, 4, be);
+        int uvFloatCount = ReadBoundedCount(data, (int)countInfoOff + 15 * 4, 4, be);
+        int vertexIndexCount = ReadBoundedCount(data, (int)countInfoOff + 16 * 4, 2, be);
 
-        // CountInfoTable (uint32 counts):
-        //  [0]=Parts, [4]=ArtMeshes, [5]=Parameters, [6]=PartKeyforms, [9]=ArtMeshKeyforms,
-        //  [10]=KeyformPositions (float count), [15]=Uvs (float count), [16]=VertexIndices (uint16 count)
-        int partCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 0 * 4, be), 4096);
-        int artMeshCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 4 * 4, be), 8192);
-        int paramCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 5 * 4, be), 4096);
-        int partKeyformCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 6 * 4, be), 65536);
-        int artMeshKeyformCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 9 * 4, be), 262144);
-        int keyformPosFloatCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 10 * 4, be), 8_000_000);
-        int uvFloatCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 15 * 4, be), 8_000_000);
-        int vertexIndexCount = ClampCount(ReadUInt32(data, (int)countInfoOff + 16 * 4, be), 8_000_000);
-
-        // CanvasInfo (20 bytes: ppu, originX, originY, width, height)
         var canvas = defaultCanvas;
         if (canvasInfoOff > 0 && canvasInfoOff <= (uint)data.Length - 20)
         {
@@ -138,7 +505,6 @@ public static class CubismMoc3ModelReader
             }
         }
 
-        // Parameters table: pointer array [0]=runtime, [1]=Ids(64B*n), [2]=MaxValues, [3]=MinValues, [4]=DefaultValues
         var parameters = new List<CubismParameterSpec>(paramCount);
         if (paramCount > 0 && parametersOff > 0 && parametersOff <= (uint)data.Length - 5 * 4)
         {
@@ -167,7 +533,6 @@ public static class CubismMoc3ModelReader
             }
         }
 
-        // Part keyform default opacities
         float[] partKeyformOpacities = Array.Empty<float>();
         if (partKeyformCount > 0 && partKeyformsOff > 0 && partKeyformsOff <= (uint)data.Length - 4)
         {
@@ -180,7 +545,6 @@ public static class CubismMoc3ModelReader
             }
         }
 
-        // Parts table: [0]=runtime, [1]=Ids, [2]=KeyformBindingSources, [3]=KeyformSourcesBegin, [4]=KeyformSourcesCount, [5]=Visible, [6]=Enabled, [7]=ParentPartIndex
         var parts = new List<CubismPartSpec>(partCount);
         if (partCount > 0 && partsOff > 0 && partsOff <= (uint)data.Length - 8 * 4)
         {
@@ -210,12 +574,10 @@ public static class CubismMoc3ModelReader
             }
         }
 
-        // Global geometry buffers: KeyformPositions (float[]), Uvs (float[]), VertexIndices (ushort[])
         float[] allPositions = ReadFloatArraySection(data, keyformPositionsOff, keyformPosFloatCount, be);
         float[] allUvs = ReadFloatArraySection(data, uvsOff, uvFloatCount, be);
         ushort[] allIndices = ReadUInt16ArraySection(data, vertexIndicesOff, vertexIndexCount, be);
 
-        // ArtMeshKeyforms table: [0]=Opacities(float), [1]=DrawOrders(float), [2]=KeyformPositionSourcesBeginIndices(int)
         float[] amKfOpacities = Array.Empty<float>();
         float[] amKfDrawOrders = Array.Empty<float>();
         int[] amKfPosBegins = Array.Empty<int>();
@@ -229,11 +591,6 @@ public static class CubismMoc3ModelReader
             amKfPosBegins = ReadInt32ArrayDirect(data, pbOff, artMeshKeyformCount, be);
         }
 
-        // ArtMeshes table (documented Cubism 3/4/5 pointer layout):
-        //  [0]=runtime, [1]=Ids(64B*n), [2]=KeyformBindingSources, [3]=KeyformSourcesBegin,
-        //  [4]=KeyformSourcesCount, [5]=IsVisible, [6]=IsEnabled, [7]=ParentPartIndices,
-        //  [8]=ParentDeformerIndices, [9]=TextureNos, [10]=DrawableFlags, [11]=VertexCounts,
-        //  [12]=UvSourcesBeginIndices, [13]=PositionIndexSourcesBeginIndices, [14]=PositionIndexSourcesCounts
         var drawables = new List<CubismDrawableSpec>(artMeshCount);
         if (artMeshCount > 0 && artMeshesOff > 0 && artMeshesOff <= (uint)data.Length - 15 * 4)
         {
@@ -320,7 +677,7 @@ public static class CubismMoc3ModelReader
             }
         }
 
-        model = new CubismMoc3ModelData
+        return new CubismMoc3ModelData
         {
             Header = header,
             Canvas = canvas,
@@ -329,7 +686,6 @@ public static class CubismMoc3ModelReader
             Drawables = drawables,
             Diagnostics = diagnostics
         };
-        return true;
     }
 
     private static float[] ReadFloatArraySection(ReadOnlySpan<byte> data, uint sectionOff, int floatCount, bool be)
@@ -361,7 +717,12 @@ public static class CubismMoc3ModelReader
     {
         if (sectionOff == 0 || count <= 0 || sectionOff > (uint)data.Length - 4) return Array.Empty<ushort>();
         uint dataOff = ReadUInt32(data, (int)sectionOff, be);
-        if (dataOff == 0 || !IsRangeValid(data, dataOff, (long)count * 2)) return Array.Empty<ushort>();
+        return ReadUInt16ArrayDirect(data, dataOff, count, be);
+    }
+
+    private static ushort[] ReadUInt16ArrayDirect(ReadOnlySpan<byte> data, uint dataOff, int count, bool be)
+    {
+        if (dataOff == 0 || count <= 0 || !IsRangeValid(data, dataOff, (long)count * 2)) return Array.Empty<ushort>();
         var arr = new ushort[count];
         for (int i = 0; i < count; i++)
             arr[i] = be
@@ -373,7 +734,17 @@ public static class CubismMoc3ModelReader
     private static bool IsRangeValid(ReadOnlySpan<byte> data, uint offset, long length)
         => offset > 0 && length >= 0 && (long)offset + length <= data.Length;
 
-    private static int ClampCount(uint raw, int max) => raw <= (uint)max ? (int)raw : 0;
+    private static int ReadBoundedCount(ReadOnlySpan<byte> data, int offset, int minElementSize, bool be)
+    {
+        if (offset < 0 || offset > data.Length - 4 || minElementSize <= 0)
+        {
+            return 0;
+        }
+
+        uint raw = ReadUInt32(data, offset, be);
+        long maxByFile = data.Length / minElementSize;
+        return raw <= (ulong)maxByFile && raw <= int.MaxValue ? (int)raw : 0;
+    }
 
     private static uint ReadUInt32(ReadOnlySpan<byte> data, int offset, bool be)
         => be ? BinaryPrimitives.ReadUInt32BigEndian(data.Slice(offset, 4)) : BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4));

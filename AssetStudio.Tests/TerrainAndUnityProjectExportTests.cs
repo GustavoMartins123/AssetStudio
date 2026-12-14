@@ -1461,7 +1461,7 @@ namespace AssetStudio.Tests
                 Assert.Contains("regionTitle: \"Harbor: North #2\"", sceneText); // YAML-escaped string!
                 Assert.Contains("spawnPoint: {x: 4, y: 1, z: -2}", sceneText);
 
-                // 4) Exact deterministic MonoScript GUID parity with shared Block 1 contract!
+                // 4) Exact deterministic MonoScript GUID parity with shared scripting contract!
                 var expectedScriptGuid = Convert.ToHexString(
                     SHA256.HashData(Encoding.UTF8.GetBytes("unity-script|assembly-csharp|Game.World|RegionController")).AsSpan(0, 16))
                     .ToLowerInvariant();

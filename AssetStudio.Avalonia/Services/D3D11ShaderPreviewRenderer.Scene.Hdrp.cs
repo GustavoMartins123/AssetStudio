@@ -1327,8 +1327,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (light.Hdrp is { } hd)
                 {
                     fadeDist = hd.FadeDistance;
-                    if (!(fadeDist > 0f)) continue;
-                    if (float.IsFinite(fadeDist))
+                    if (fadeDist > 0f && float.IsFinite(fadeDist))
                     {
                         hasFade = true;
                         if (fadeDist < 1e18f)
@@ -1661,6 +1660,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private HdrpSkyCacheKey _hdrpSkyCacheKey;
         private bool _hdrpSkyBaked;
         private UnityShaderShVectors _hdrpSkySh;
+        private GpuTextureHandle _hdrpFallbackStudioCube;
+        private GpuTextureHandle _hdrpFallbackStudioCubeArray;
+        private UnityShaderShVectors _hdrpFallbackStudioSh;
+        private bool _hdrpFallbackStudioBaked;
         private Half[]? _hdrpSkyCpuFaceScratch;
         private readonly Dictionary<GpuTextureHandle, GpuTextureHandle> _hdrpPrefilteredProbes = new();
 
@@ -1983,6 +1986,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             PrepareHdrpAutoExposureFrame(frameCtx);
 
             frameCtx.HasHdrpSky = false;
+            frameCtx.HasHdrpLightingIbl = false;
             frameCtx.HdrpSkyCube = default;
             frameCtx.HdrpSkyCubeArray = default;
             frameCtx.HdrpDeferredIblCube = default;
@@ -2009,18 +2013,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (_hdrpSkyBaked)
                 {
                     frameCtx.HasHdrpSky = true;
+                    frameCtx.HasHdrpLightingIbl = true;
                     frameCtx.HdrpSkyCube = _hdrpSkyCube;
                     frameCtx.HdrpSkyCubeArray = _hdrpSkyCubeArray;
                     frameCtx.AmbientSh = _hdrpSkySh;
                 }
-                else
-                {
-                    frameCtx.AmbientSh = default;
-                }
-            }
-            else if (frameCtx.HasHdrpVolumeState)
-            {
-                frameCtx.AmbientSh = default;
             }
 
             float reflectionMult = frameCtx.HasHdrpVolumeState
@@ -2042,9 +2039,159 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
                 frameCtx.DefaultSpecCubeHdrFallback = new Vec4(reflectionMult, 0f, 0f, 0f);
             }
+            else if (ShouldUseHdrpStudioIblFallback(env?.HdrpVolumes, frameCtx.SceneLighting, frameCtx.Options.EnableSkybox, out bool subtleFill))
+            {
+                // Provide neutral HDRP studio hemisphere SH + prefiltered IBL when no sky volume is present
+                // (e.g., additive subscenes or unconfigured HDRP scenes) so deferred/forward geometry is lit
+                // cleanly instead of collapsing to zero radiance. Keep HasHdrpSky=false so no synthetic sky
+                // backdrop is painted when SkyType==None.
+                EnsureHdrpFallbackStudioIblBaked(token);
+                float invExp = float.IsFinite(frameCtx.HdrpInverseExposureMultiplier) && frameCtx.HdrpInverseExposureMultiplier > 0f
+                    ? frameCtx.HdrpInverseExposureMultiplier
+                    : 1f;
+                float fallbackScale = subtleFill
+                    ? 0.35f * Math.Clamp(invExp, 0.1f, 64f)
+                    : Math.Clamp(invExp, 0.2f, 4096f);
+                float iblIntensity = reflectionMult * fallbackScale;
+
+                frameCtx.HasHdrpLightingIbl = true;
+                frameCtx.AmbientSh = ScaleShVectors(_hdrpFallbackStudioSh, fallbackScale);
+                frameCtx.HdrpSkyCube = _hdrpFallbackStudioCube;
+                frameCtx.HdrpSkyCubeArray = _hdrpFallbackStudioCubeArray;
+                frameCtx.HdrpDeferredIblCube = _hdrpFallbackStudioCube;
+                frameCtx.HdrpDeferredIblMaxMip = SkyboxCubemapMips - 1;
+                frameCtx.HdrpDeferredIblIntensity = iblIntensity;
+                frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(_hdrpFallbackStudioCube, _cubemapLinearClampSampler);
+                frameCtx.DefaultSpecCubeHdrLinear = new Vec4(iblIntensity, 1f, 0f, 0f);
+                frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
+                frameCtx.DefaultSpecCubeHdrFallback = new Vec4(iblIntensity, 0f, 0f, 0f);
+            }
+            else if (frameCtx.HasHdrpVolumeState)
+            {
+                frameCtx.AmbientSh = default;
+            }
 
             // Frustum-cull & upload up to 8 active HDRP ReflectionProbes into the persistent 8-slot LRU TextureCubeArray.
             UpdateHdrpActiveReflectionProbes(frameCtx, reflectionMult, probeMult, probeLayerMask, token);
+        }
+
+        internal static bool HasExplicitHdrpSkyNoneOverride(Scene3DHdrpVolumeStack? stack)
+        {
+            if (stack == null)
+            {
+                return false;
+            }
+            if (stack.DefaultProfile?.VisualEnvironment?.SkyType == Scene3DHdrpSkyType.None)
+            {
+                return true;
+            }
+            if (stack.Volumes is { Count: > 0 } volumes)
+            {
+                for (int i = 0; i < volumes.Count; i++)
+                {
+                    if (volumes[i].VisualEnvironment?.SkyType == Scene3DHdrpSkyType.None)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        internal static bool ShouldUseHdrpStudioIblFallback(
+            Scene3DHdrpVolumeStack? volumeStack,
+            Scene3DEffectiveLighting? lighting,
+            bool enableSkybox,
+            out bool subtleFill)
+        {
+            bool studioMode = lighting is { UseSceneLights: false };
+            bool hasExplicitSkyNone = HasExplicitHdrpSkyNoneOverride(volumeStack);
+            if (studioMode || !hasExplicitSkyNone)
+            {
+                subtleFill = false;
+                return true;
+            }
+            if (enableSkybox)
+            {
+                subtleFill = true;
+                return true;
+            }
+            subtleFill = false;
+            return false;
+        }
+
+        private static UnityShaderShVectors ScaleShVectors(in UnityShaderShVectors sh, float scale) => new(
+            sh.ShAr * scale,
+            sh.ShAg * scale,
+            sh.ShAb * scale,
+            sh.ShBr * scale,
+            sh.ShBg * scale,
+            sh.ShBb * scale,
+            sh.ShC * scale);
+
+        private void EnsureHdrpFallbackStudioIblBaked(CancellationToken token)
+        {
+            if (_hdrpFallbackStudioBaked && _hdrpFallbackStudioCube.IsValid && _hdrpFallbackStudioCubeArray.IsValid)
+            {
+                return;
+            }
+
+            EnsureHdrpSkyResources();
+            if (!_hdrpFallbackStudioCube.IsValid)
+            {
+                _hdrpFallbackStudioCube = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: SkyboxCubemapSize,
+                    Height: SkyboxCubemapSize,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                    Dimension: ShaderPreviewTextureDimension.Cube,
+                    MipLevels: SkyboxCubemapMips,
+                    ArraySize: 6));
+            }
+            if (!_hdrpFallbackStudioCubeArray.IsValid)
+            {
+                _hdrpFallbackStudioCubeArray = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: SkyboxCubemapSize,
+                    Height: SkyboxCubemapSize,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                    Dimension: ShaderPreviewTextureDimension.TextureCubeArray,
+                    MipLevels: SkyboxCubemapMips,
+                    ArraySize: 6));
+            }
+
+            var studioSkyBase = new EvaluatedHdrpSkyBase(
+                Rotation: 0f,
+                IntensityMode: Scene3DHdrpSkyIntensityMode.Multiplier,
+                Exposure: 0f,
+                Multiplier: 1f,
+                UpperHemisphereLuxValue: 1f,
+                DesiredLuxValue: 1f,
+                IntensityMultiplier: 1f);
+            var studioState = new EvaluatedHdrpVolumeState(
+                SkyType: Scene3DHdrpSkyType.Gradient,
+                SkyAmbientMode: Scene3DHdrpSkyAmbientMode.Dynamic,
+                HdriSky: default,
+                PhysicallyBasedSky: default,
+                GradientSky: new EvaluatedHdrpGradientSky(
+                    Sky: studioSkyBase,
+                    Top: new Vec3(0.62f, 0.70f, 0.82f),
+                    Middle: new Vec3(0.48f, 0.50f, 0.54f),
+                    Bottom: new Vec3(0.20f, 0.20f, 0.22f),
+                    GradientDiffusion: 1.0f),
+                IndirectLighting: default,
+                Exposure: default,
+                TonemappingMode: Scene3DHdrpTonemappingMode.Neutral,
+                ColorAdjustments: default,
+                Shadows: default);
+
+            _hdrpSkyCpuFaceScratch ??= new Half[HdrpProcSkySize * HdrpProcSkySize * 4];
+            _hdrpFallbackStudioSh = BuildProceduralHdrpSkyCubemapAndSh(studioState, default, default, _hdrpSkyCpuFaceScratch);
+
+            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpFallbackStudioCube, SkyboxCubemapSize, token);
+            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpFallbackStudioCubeArray, SkyboxCubemapSize, token);
+            _device.ClearBindings();
+            _hdrpFallbackStudioBaked = true;
         }
 
         private void UpdateHdrpDiffusionProfiles(
@@ -3025,7 +3172,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuTextureHandle depthTarget,
             SceneFrameContext frameCtx)
         {
-            if (!frameCtx.Options.EnableSkybox || !frameCtx.HasHdrpVolumeState)
+            if (!frameCtx.Options.EnableSkybox)
             {
                 return false;
             }
@@ -3038,13 +3185,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool solidColor = clearMode == Scene3DHdrpClearColorMode.Color;
-            if (!solidColor && !frameCtx.HasHdrpSky)
+            bool fallbackStudioBackdrop = !solidColor
+                && !frameCtx.HasHdrpSky
+                && frameCtx.HasHdrpLightingIbl
+                && !HasExplicitHdrpSkyNoneOverride(frameCtx.SceneLighting?.Environment?.HdrpVolumes);
+            if (!frameCtx.HasHdrpVolumeState && !fallbackStudioBackdrop)
+            {
+                return false;
+            }
+            if (!solidColor && !frameCtx.HasHdrpSky && !fallbackStudioBackdrop)
             {
                 return false;
             }
 
             EnsureHdrpSkyResources();
-            if (frameCtx.Options.EnableFog && frameCtx.HdrpFog.Enabled && _depthTexture.IsValid)
+            if (!fallbackStudioBackdrop && frameCtx.Options.EnableFog && frameCtx.HdrpFog.Enabled && _depthTexture.IsValid)
             {
                 DrawHdrpSkyWithFog(colorTarget, solidColor, camHdrp?.BackgroundColorHdr ?? Vec4.Zero, frameCtx);
                 return true;
@@ -3057,10 +3212,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var viewForward = HdrpDeferredLighting.ViewForward(frameCtx.View, frameCtx.RenderProjection);
+            float skyExposure = fallbackStudioBackdrop ? 1f : frameCtx.HdrpExposureMultiplier;
+            float skyAutoExposure = !fallbackStudioBackdrop && frameCtx.HdrpAutoExposureActive ? 1f : 0f;
             var cb = new HdrpSkyBackdropCb
             {
                 InvViewProj = invVp,
-                SkyParams = new Vec4(frameCtx.HdrpExposureMultiplier, solidColor ? 1f : 0f, viewForward.W, frameCtx.HdrpAutoExposureActive ? 1f : 0f),
+                SkyParams = new Vec4(skyExposure, solidColor ? 1f : 0f, viewForward.W, skyAutoExposure),
                 BackgroundColorHdr = camHdrp?.BackgroundColorHdr ?? Vec4.Zero,
                 OrthoForward = new Vec4(-viewForward.X, -viewForward.Y, -viewForward.Z, 0f)
             };
@@ -3674,6 +3831,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_hdrpSkyHdriRawCube);
             ReleaseTexture(_hdrpSkyCube);
             ReleaseTexture(_hdrpSkyCubeArray);
+            ReleaseTexture(_hdrpFallbackStudioCube);
+            ReleaseTexture(_hdrpFallbackStudioCubeArray);
             ReleaseTexture(_hdrpSkyStripTarget);
             ReleaseBuffer(_hdrpSkyCopyCb);
             ReleaseBuffer(_hdrpSkyStripCb);
@@ -3703,6 +3862,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpSkyHdriRawCube = default;
             _hdrpSkyCube = default;
             _hdrpSkyCubeArray = default;
+            _hdrpFallbackStudioCube = default;
+            _hdrpFallbackStudioCubeArray = default;
+            _hdrpFallbackStudioSh = default;
+            _hdrpFallbackStudioBaked = false;
             _hdrpSkyStripTarget = default;
             _hdrpSkyCopyPipeline = default;
             _hdrpSkyStripPipeline = default;

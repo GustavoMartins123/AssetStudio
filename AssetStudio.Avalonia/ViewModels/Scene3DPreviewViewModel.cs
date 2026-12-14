@@ -77,6 +77,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private bool _showColliders;
     private bool _showTriggers = true;
     private bool _showInactiveObjects;
+    private bool _showInactiveAutoEnabled;
     private double _cameraMoveSpeed = 8.0;
     private int _totalItemCount;
     private int _visibleItemCount;
@@ -920,6 +921,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         get => _showInactiveObjects;
         set
         {
+            _showInactiveAutoEnabled = false;
             if (SetProperty(ref _showInactiveObjects, value))
             {
                 FiltersChanged?.Invoke();
@@ -1349,9 +1351,18 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             .Select(l => new SceneLayerFilterItem(l.Layer, l.Name, l.ItemCount, () => FiltersChanged?.Invoke()))
             .ToList();
         LayerFilters.ReplaceAll(layerItems);
-        if (snapshot.Items.Count > 0 && !ShowInactiveObjects && snapshot.Items.All(static it => !it.IsActive))
+        if (snapshot.Items.Count > 0 && snapshot.Items.All(static it => !it.IsActive))
         {
-            ShowInactiveObjects = true;
+            if (!_showInactiveObjects)
+            {
+                _showInactiveAutoEnabled = true;
+                SetProperty(ref _showInactiveObjects, true, nameof(ShowInactiveObjects));
+            }
+        }
+        else if (_showInactiveAutoEnabled)
+        {
+            _showInactiveAutoEnabled = false;
+            SetProperty(ref _showInactiveObjects, false, nameof(ShowInactiveObjects));
         }
         IsLoading = false;
         LoadingStatusText = string.Empty;
@@ -1377,6 +1388,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         CulledByFilterCount = 0;
         CulledByLodCount = 0;
         LayerFilters.Clear();
+        _showInactiveAutoEnabled = false;
+        SetProperty(ref _showInactiveObjects, false, nameof(ShowInactiveObjects));
         IsLoading = false;
         LoadingTitle = string.Empty;
         LoadingStatusText = string.Empty;

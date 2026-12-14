@@ -17,16 +17,16 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public sealed class Block4UnityPackageAndPrefabTests
+    public sealed class UnityPackageAndPrefabTests
     {
         // =====================================================================
-        // 1. UnityPackageExporterService (SCENE-13)
+        // 1. UnityPackageExporterService
         // =====================================================================
 
         [Fact]
         public void UnityPackageExporter_FullProjectWithScripts_PacksExactTarGzLayoutAndPassesRawTarInspection()
         {
-            var tempRoot = CreateTempDirectory("block4_pkg_full");
+            var tempRoot = CreateTempDirectory("unitypkg_full");
             try
             {
                 var projectDir = Path.Combine(tempRoot, "SampleProject");
@@ -162,7 +162,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void UnityPackageExporter_IncludeScriptsFalse_OverwriteFalse_AndDirectAssetsDirectory_WorkCleanly()
         {
-            var tempRoot = CreateTempDirectory("block4_pkg_opts");
+            var tempRoot = CreateTempDirectory("unitypkg_opts");
             try
             {
                 var assetsOnlyDir = Path.Combine(tempRoot, "LooseAssets");
@@ -213,7 +213,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void UnityPackageInspector_DetectsCorruptArchive_TraversalPathname_AndDuplicateGuid()
         {
-            var tempRoot = CreateTempDirectory("block4_pkg_invalid");
+            var tempRoot = CreateTempDirectory("unitypkg_invalid");
             try
             {
                 // 1. Corrupt non-gzip file
@@ -247,13 +247,13 @@ namespace AssetStudio.Tests
         }
 
         // =====================================================================
-        // 2. Standalone Prefab Export + MonoScript Parity + .unitypackage (SCENE-03 & SCENE-13)
+        // 2. Standalone Prefab Export + MonoScript Parity + .unitypackage
         // =====================================================================
 
         [Fact]
         public void ExportPrefabToUnityProject_WritesValidPrefabYamlMetaScriptsAndUnityPackage()
         {
-            var tempRoot = CreateTempDirectory("block4_prefab_e2e");
+            var tempRoot = CreateTempDirectory("prefab_e2e");
             try
             {
                 using var am = new AssetsManager();
@@ -430,7 +430,7 @@ namespace AssetStudio.Tests
         }
 
         // =====================================================================
-        // 3. ColliderMeshConverter (MESH-10)
+        // 3. ColliderMeshConverter
         // =====================================================================
 
         [Fact]
@@ -474,7 +474,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void ColliderMeshConverter_BoxSphereCapsuleAllDirectionsAndMeshCollider_ProduceValidGeometryAndObj()
         {
-            var tempRoot = CreateTempDirectory("block4_colliders");
+            var tempRoot = CreateTempDirectory("colliders");
             try
             {
                 using var am = new AssetsManager();
@@ -661,13 +661,13 @@ namespace AssetStudio.Tests
         }
 
         // =====================================================================
-        // 4. LODGroup Filtering (TargetLodLevel) & Scene Collider Auxiliary Meshes (MESH-11 & MESH-10)
+        // 4. LODGroup Filtering (TargetLodLevel) & Scene Collider Auxiliary Meshes
         // =====================================================================
 
         [Fact]
         public void UnityProjectExporter_LodGroupFiltering_TargetLod0SkipsLowerLodsAndKeepsSharedAndNonLodRenderers()
         {
-            var tempRoot = CreateTempDirectory("block4_lod_filter");
+            var tempRoot = CreateTempDirectory("lod_filter");
             try
             {
                 using var am = new AssetsManager();
@@ -949,11 +949,11 @@ namespace AssetStudio.Tests
         }
 
         // =====================================================================
-        // 5. Pure-MVVM Audit (ZERO Avalonia references in Block 4 Services)
+        // 5. Pure-MVVM Audit (ZERO Avalonia references in Scene Export Services)
         // =====================================================================
 
         [Fact]
-        public void Block4Services_ContainZeroAvaloniaUsings()
+        public void UnityPackageAndSceneExportServices_ContainZeroAvaloniaUsings()
         {
             var repoRoot = FindRepoRoot();
             var serviceFiles = new[]

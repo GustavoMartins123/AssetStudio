@@ -87,10 +87,21 @@ public sealed class RendererOptimizationCoherenceTests
         Assert.False(set.Contains(50000));
         Assert.False(set.Contains(-1));
 
-        for (int i = 0; i < 4096; i += 3)
+        // Warm up the exact Reset + Add loop before measuring so steady-state capacity and JIT are settled.
+        for (int warm = 0; warm < 2; warm++)
         {
-            set.Add(i);
+            set.Reset();
+            for (int i = 0; i < 4096; i += 3)
+            {
+                set.Add(i);
+            }
         }
+
+        // Flush this thread's open TLAB allocation quantum from setup allocations above so a
+        // concurrent GC triggered by parallel xUnit tests cannot fold the unused ~8 KiB TLAB tail
+        // into GC.GetAllocatedBytesForCurrentThread() during the zero-alloc measurement window.
+        GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+
         long before = GC.GetAllocatedBytesForCurrentThread();
         for (int iter = 0; iter < 16; iter++)
         {

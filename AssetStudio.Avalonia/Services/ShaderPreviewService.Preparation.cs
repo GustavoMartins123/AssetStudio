@@ -1128,12 +1128,14 @@ internal static partial class ShaderPreviewService
             {
                 if (IsRuntimeRenderTextureReference(slot.m_Texture, material.assetsFile, loadExternalSources, cancellationToken))
                 {
-                    // Runtime RenderTexture slots (ClassID 84/86) carry no static pixel data on disk;
-                    // bind a safe neutral fallback texture matching the shader's declared default instead of failing the material.
-                    texture = reader.TextureDefaults.TryGetValue(name, out string? rtDeclared)
-                        ? CreateDeclaredTexture(name, rtDeclared, dimension, linearColorSpace, pipelineProvider, sceneCameraTextures)
-                        : (dimension == ShaderPreviewTextureDimension.Texture2D
-                            ? CreateSolidTexture([128, 128, 128, 255], 1)
+                    // Runtime RenderTexture slots (ClassID 84/86) carry no static pixel data on disk.
+                    // In Unity, an unrendered RenderTexture starts cleared to black rather than full-white;
+                    // using a black opaque 2D fallback prevents emissive/display shaders from saturating
+                    // high-gain HDR multipliers into harsh primary-color stripes while keeping the slot bound.
+                    texture = dimension == ShaderPreviewTextureDimension.Texture2D
+                        ? CreateSolidTexture([0, 0, 0, 255], 1)
+                        : (reader.TextureDefaults.TryGetValue(name, out string? rtDeclared)
+                            ? CreateDeclaredTexture(name, rtDeclared, dimension, linearColorSpace, pipelineProvider, sceneCameraTextures)
                             : SoftUniformDefaults.CreateDefaultTexture(name, dimension, PreviewAmbientLinear, sceneCameraTextures));
                     RecordFallbackNote($"Substituted neutral fallback texture for runtime RenderTexture slot '{name}'");
                 }

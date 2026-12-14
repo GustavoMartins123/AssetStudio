@@ -16,6 +16,8 @@ param(
 
     [switch]$SkipNative,
 
+    [switch]$NoRestore,
+
     [switch]$KeepBuildServers
 )
 
@@ -315,13 +317,24 @@ try {
         )
     }
 
+    $avaloniaProject = Join-Path $RepoRoot "AssetStudio.Avalonia\AssetStudio.Avalonia.csproj"
+    if (-not $NoRestore) {
+        Invoke-Checked "dotnet" @(
+            "restore",
+            $avaloniaProject,
+            "-p:RuntimeIdentifier=$Runtime",
+            "--locked-mode"
+        )
+    }
+
     $publishArgs = @(
         "publish",
-        (Join-Path $RepoRoot "AssetStudio.Avalonia\AssetStudio.Avalonia.csproj"),
+        $avaloniaProject,
         "-c", $Configuration,
         "-f", $Framework,
-        "-r", $Runtime,
+        "-p:RuntimeIdentifier=$Runtime",
         "--self-contained", $SelfContained.ToString().ToLowerInvariant(),
+        "--no-restore",
         "-m:1",
         "--disable-build-servers",
         "/p:UseSharedCompilation=false"

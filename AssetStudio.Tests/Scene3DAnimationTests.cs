@@ -394,6 +394,251 @@ public sealed class Scene3DAnimationTests
         Assert.Equal(new System.Numerics.Vector3(4, 4, 5), System.Numerics.Vector3.Transform(new System.Numerics.Vector3(1, 0, 0), converted));
     }
 
+    [Fact]
+    public void Rig_Build_SupportsOver20000NodesWithoutArtificialCap_AndPreservesCycleProtection()
+    {
+        var sf = CreateSerializedFile("anim_22k_nodes.assets");
+        var rootGo = CreateGameObjectFast(sf, 1, "Root", out var rootTr, null);
+
+        // Build 22,500 total nodes: 1 root + 225 groups + (225 * 99) + 249 = 22,500? Use 225 groups x 99 children = 22,275 + 225 + 1 = 22,501 nodes.
+        const int groupCount = 225;
+        const int childrenPerGroup = 99;
+        var groupPtrs = new PPtr<Transform>[groupCount];
+        long nextId = 2;
+        GameObject? lastLeafGo = null;
+        Transform? lastLeafTr = null;
+        for (int g = 0; g < groupCount; g++)
+        {
+            CreateGameObjectFast(sf, nextId++, $"Group{g}", out var groupTr, rootTr);
+            groupPtrs[g] = new PPtr<Transform>(0, groupTr.m_PathID, sf);
+            var childPtrs = new PPtr<Transform>[childrenPerGroup];
+            for (int c = 0; c < childrenPerGroup; c++)
+            {
+                var leafGo = CreateGameObjectFast(sf, nextId++, $"Leaf{c}", out var leafTr, groupTr);
+                childPtrs[c] = new PPtr<Transform>(0, leafTr.m_PathID, sf);
+                lastLeafGo = leafGo;
+                lastLeafTr = leafTr;
+            }
+            groupTr.m_Children = childPtrs;
+        }
+        rootTr.m_Children = groupPtrs;
+
+        // Inject a cycle from the final leaf back to rootTr to verify HashSet<Transform> cycle protection stays intact
+        lastLeafTr!.m_Children = new[] { new PPtr<Transform>(0, rootTr.m_PathID, sf) };
+
+        var rig = Scene3DAnimationRig.Build(rootTr);
+        Assert.Equal(1 + groupCount + groupCount * childrenPerGroup, rig.Count);
+        Assert.True(rig.Count > 20_000);
+        Assert.True(rig.TryResolvePath($"Group{groupCount - 1}/Leaf{childrenPerGroup - 1}", out int lastIdx));
+        Assert.Equal(rig.Count - 1, lastIdx);
+
+        // Animate the final node past index 20,000 and verify playback evaluates it accurately
+        var clip = CreateClip(sf, 999999, "MoveDeepLeaf",
+            CreatePositionCurve($"Group{groupCount - 1}/Leaf{childrenPerGroup - 1}", (0f, Vector3.Zero), (1f, new Vector3(6f, 3f, 0f))));
+        var snapshot = CreateSnapshot(
+            CreateItem(0, rootGo, meshIndex: 0),
+            CreateItem(1, lastLeafGo!, meshIndex: 0));
+
+        var playback = Scene3DAnimationPlayback.Create(rig, clip, null, snapshot, out string reason);
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+        var frame = playback!.Evaluate(0.5f);
+        var moved = Assert.Single(frame.Transforms);
+        Assert.Equal(lastLeafGo!.m_PathID, moved.GameObjectPathId);
+        Assert.Equal(-3f, moved.WorldMatrix.Translation.X, 4);
+        Assert.Equal(1.5f, moved.WorldMatrix.Translation.Y, 4);
+    }
+
+    [Fact]
+    public void Playback_DoesNotPinAnimationClipOrStreamedClipDataAfterGc()
+    {
+        var (playback, weakClip, weakData) = BuildPlaybackFrom500CurveStreamedClip();
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.False(weakClip.IsAlive, "Scene3DAnimationPlayback must NOT keep AnimationClip alive.");
+        Assert.False(weakData.IsAlive, "Scene3DAnimationPlayback must NOT keep StreamedClip.data alive.");
+
+        // Playback still evaluates accurately after GC collects the clip and streamed data
+        var frame = playback.Evaluate(0.5f);
+        var meshFrame = Assert.Single(frame.Meshes).Value;
+        // Bone moves +2 Y at t=0.5 (from 0..4), and Smile weight is 50 => +1 X delta on vertex 2 (at rest x=0, y=1)
+        Assert.Equal(1.0f, meshFrame.UnityPositions![6], 3);
+        Assert.Equal(3.0f, meshFrame.UnityPositions[7], 3);
+    }
+
+    [Fact]
+    public void Playback_DeformedFrames_HaveDistinctThreadSafeBuffersAndBitExactParityWithGeometryBuilder()
+    {
+        var sf = CreateSerializedFile("anim_skin_parity.assets");
+        CreateGameObject(sf, 10, "Character", out var root, null);
+        CreateGameObject(sf, 20, "Bone", out var bone, root);
+        var body = CreateGameObject(sf, 30, "Body", out _, root);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        mesh.m_Shapes = CreateFaceShapes();
+        AttachFaceRenderer(body, mesh, bone, 0f, 0f);
+
+        var clip = CreateClip(sf, 910, "SkinAndMorph",
+            CreatePositionCurve("Bone", (0f, Vector3.Zero), (1f, new Vector3(2f, 4f, 0f))));
+        clip.m_FloatCurves = new[] { CreateFaceCurve("Body", "Expression.Smile", (0f, 0f), (1f, 100f)) };
+
+        var snapshot = CreateSnapshot(CreateItem(0, body, 0));
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null, snapshot, out string reason);
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+
+        var frameA = playback!.Evaluate(0.25f);
+        var vertsACopy = (float[])frameA.Meshes[0].Vertices.Clone();
+        var posACopy = (float[])frameA.Meshes[0].UnityPositions!.Clone();
+        var normACopy = (float[])frameA.Meshes[0].UnityNormals!.Clone();
+
+        var frameB = playback.Evaluate(0.75f);
+
+        // Distinct buffers per frame (required by MeshPreviewControl.SceneAnimation ReferenceEquals check & thread safety)
+        Assert.NotSame(frameA.Meshes[0].Vertices, frameB.Meshes[0].Vertices);
+        Assert.NotSame(frameA.Meshes[0].UnityPositions, frameB.Meshes[0].UnityPositions);
+        Assert.NotSame(frameA.Meshes[0].UnityNormals, frameB.Meshes[0].UnityNormals);
+
+        // Evaluating frameB must NOT mutate frameA buffers
+        Assert.Equal(vertsACopy, frameA.Meshes[0].Vertices);
+        Assert.Equal(posACopy, frameA.Meshes[0].UnityPositions);
+        Assert.Equal(normACopy, frameA.Meshes[0].UnityNormals);
+
+        // Packed interleaved Vertices must match Scene3DMeshGeometryBuilder.BuildFromMesh(..., deformedFrame: true) bit-for-bit
+        foreach (var frame in new[] { frameA, frameB })
+        {
+            var m = frame.Meshes[0];
+            var refPayload = Scene3DMeshGeometryBuilder.BuildFromMesh(
+                m.SourceMesh, m.FirstSubMesh, m.SubMeshCount, m.UnityPositions, m.UnityNormals, deformedFrame: true);
+            Assert.Equal(refPayload.InterleavedPosNormUv.Length, m.Vertices.Length);
+            for (int i = 0; i < refPayload.InterleavedPosNormUv.Length; i++)
+            {
+                Assert.Equal(
+                    BitConverter.SingleToInt32Bits(refPayload.InterleavedPosNormUv[i]),
+                    BitConverter.SingleToInt32Bits(m.Vertices[i]));
+            }
+        }
+
+        // Also verify no-normals mesh fallback matches BuildFromMesh bit-for-bit
+        var noNormMesh = CreateSkinnedTriangle(sf, 505);
+        noNormMesh.m_Normals = null;
+        var body2 = CreateGameObject(sf, 40, "BodyNoNorm", out _, root);
+        AttachFaceRenderer(body2, noNormMesh, bone);
+        var playbackNoNorm = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null,
+            CreateSnapshot(CreateItem(0, body2, 0)), out string reason2);
+        Assert.NotNull(playbackNoNorm);
+        Assert.Equal(string.Empty, reason2);
+        var noNormFrame = playbackNoNorm!.Evaluate(0.5f).Meshes[0];
+        var refNoNorm = Scene3DMeshGeometryBuilder.BuildFromMesh(
+            noNormFrame.SourceMesh, noNormFrame.FirstSubMesh, noNormFrame.SubMeshCount,
+            noNormFrame.UnityPositions, noNormFrame.UnityNormals, deformedFrame: true);
+        Assert.Equal(refNoNorm.InterleavedPosNormUv.Length, noNormFrame.Vertices.Length);
+        for (int i = 0; i < refNoNorm.InterleavedPosNormUv.Length; i++)
+        {
+            Assert.Equal(
+                BitConverter.SingleToInt32Bits(refNoNorm.InterleavedPosNormUv[i]),
+                BitConverter.SingleToInt32Bits(noNormFrame.Vertices[i]));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (Scene3DAnimationPlayback Playback, WeakReference WeakClip, WeakReference WeakData)
+        BuildPlaybackFrom500CurveStreamedClip()
+    {
+        const int unrelatedCount = 500;
+        var sf = CreateSerializedFile("anim_gc_pin.assets");
+        CreateGameObject(sf, 10, "Character", out var root, null);
+        CreateGameObject(sf, 20, "Bone", out var bone, root);
+        var face = CreateGameObject(sf, 30, "Face", out _, root);
+        var mesh = CreateSkinnedTriangle(sf, 500);
+        mesh.m_Shapes = CreateFaceShapes();
+        AttachFaceRenderer(face, mesh, bone, 0f, 0f);
+
+        var bindings = new GenericBinding[unrelatedCount + 2];
+        for (int i = 0; i < unrelatedCount; i++)
+        {
+            bindings[i] = new GenericBinding { path = (uint)(6000 + i), attribute = 100u + (uint)i, typeID = ClassIDType.MonoBehaviour };
+        }
+        int bonePosSlot = unrelatedCount;
+        int smileSlot = unrelatedCount + 3;
+        bindings[unrelatedCount] = new GenericBinding { path = Hash("Bone"), attribute = 1u, typeID = ClassIDType.Transform };
+        bindings[unrelatedCount + 1] = new GenericBinding { path = Hash("Face"), attribute = Hash("Expression.Smile"), typeID = ClassIDType.SkinnedMeshRenderer, customType = 20 };
+
+        int totalSlots = unrelatedCount + 4;
+        var words = new List<uint>();
+        void AppendFrame(float time, float boneY, float smileWeight)
+        {
+            words.Add(BitConverter.SingleToUInt32Bits(time));
+            words.Add((uint)totalSlots);
+            for (int i = 0; i < unrelatedCount; i++)
+            {
+                words.Add((uint)i);
+                words.Add(0u); words.Add(0u); words.Add(0u);
+                words.Add(BitConverter.SingleToUInt32Bits(i * 0.01f));
+            }
+            // Bone position X, Y, Z (linear slope 4 on Y over [0,1])
+            words.Add((uint)bonePosSlot); words.Add(0u); words.Add(0u); words.Add(0u); words.Add(0u);
+            words.Add((uint)(bonePosSlot + 1)); words.Add(0u); words.Add(0u); words.Add(BitConverter.SingleToUInt32Bits(4f)); words.Add(BitConverter.SingleToUInt32Bits(boneY));
+            words.Add((uint)(bonePosSlot + 2)); words.Add(0u); words.Add(0u); words.Add(0u); words.Add(0u);
+            // Smile weight (linear slope 100 over [0,1])
+            words.Add((uint)smileSlot); words.Add(0u); words.Add(0u); words.Add(BitConverter.SingleToUInt32Bits(100f)); words.Add(BitConverter.SingleToUInt32Bits(smileWeight));
+        }
+
+        AppendFrame(-3.4e38f, 0f, 0f);
+        AppendFrame(0f, 0f, 0f);
+        AppendFrame(1f, 4f, 100f);
+        AppendFrame(float.PositiveInfinity, 4f, 100f);
+
+        var rawData = words.ToArray();
+        var streamed = (StreamedClip)RuntimeHelpers.GetUninitializedObject(typeof(StreamedClip));
+        streamed.curveCount = (uint)totalSlots;
+        streamed.data = rawData;
+
+        var inner = (Clip)RuntimeHelpers.GetUninitializedObject(typeof(Clip));
+        inner.m_StreamedClip = streamed;
+        var muscle = (ClipMuscleConstant)RuntimeHelpers.GetUninitializedObject(typeof(ClipMuscleConstant));
+        muscle.m_Clip = inner;
+        muscle.m_StopTime = 1f;
+
+        var clip = CreateClip(sf, 999, "LargeStreamedGcTest");
+        clip.m_MuscleClip = muscle;
+        clip.m_ClipBindingConstant = new AnimationClipBindingConstant { genericBindings = bindings };
+
+        var playback = Scene3DAnimationPlayback.Create(Scene3DAnimationRig.Build(root), clip, null,
+            CreateSnapshot(CreateItem(0, face, 0)), out string reason);
+        Assert.NotNull(playback);
+        Assert.Equal(string.Empty, reason);
+
+        return (playback!, new WeakReference(clip), new WeakReference(rawData));
+    }
+
+    private static GameObject CreateGameObjectFast(SerializedFile sf, long pathId, string name, out Transform tr, Transform? parent)
+    {
+        var go = (GameObject)RuntimeHelpers.GetUninitializedObject(typeof(GameObject));
+        go.assetsFile = sf;
+        go.m_PathID = pathId;
+        go.m_Name = name;
+        go.m_IsActive = true;
+
+        tr = (Transform)RuntimeHelpers.GetUninitializedObject(typeof(Transform));
+        tr.assetsFile = sf;
+        tr.m_PathID = pathId + 1_000_000L;
+        tr.m_GameObject = new PPtr<GameObject>(0, pathId, sf);
+        tr.m_LocalPosition = Vector3.Zero;
+        tr.m_LocalRotation = new Quaternion(0, 0, 0, 1);
+        tr.m_LocalScale = Vector3.One;
+        tr.m_Father = parent != null ? new PPtr<Transform>(0, parent.m_PathID, sf) : new PPtr<Transform>(0, 0, sf);
+        tr.m_Children = Array.Empty<PPtr<Transform>>();
+        go.m_Transform = tr;
+        go.m_Components = new[] { new PPtr<Component>(0, tr.m_PathID, sf) };
+        sf.AddObject(go);
+        sf.AddObject(tr);
+        return go;
+    }
+
     private static SerializedFile CreateSerializedFile(string name)
     {
         var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));

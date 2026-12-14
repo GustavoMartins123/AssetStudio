@@ -16,7 +16,7 @@ namespace AssetStudio.Tests
     public class CacheIntegrityAndTypeTreeFallbackTests
     {
         // =========================================================================
-        // 1. PERF-01 — Deterministic folder signature (same-size replacement, order
+        // 1. Deterministic folder signature (same-size replacement, order
         //    independence, and cached warm performance)
         // =========================================================================
 
@@ -94,7 +94,7 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 2. PERF-02 — Case-sensitivity correctness on Linux vs Windows
+        // 2. Case-sensitivity correctness on Linux vs Windows
         // =========================================================================
 
         [Fact]
@@ -227,7 +227,7 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 3. PERF-03 — Incremental per-bundle invalidation preserves unchanged bundles
+        // 3. Incremental per-bundle invalidation preserves unchanged bundles
         //    and invalidates only modified/dependent relations
         // =========================================================================
 
@@ -381,7 +381,7 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 4. UNITY-04 / UNITY-06 / UNITY-09 — MeshRenderer & SkinnedMeshRenderer
+        // 4. MeshRenderer & SkinnedMeshRenderer
         //    binary fast path, TypeTree fallback on drifted layouts, and graceful
         //    degradation on truncated/corrupt payloads without TypeTree
         // =========================================================================

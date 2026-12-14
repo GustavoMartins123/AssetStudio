@@ -1577,6 +1577,7 @@ public class SceneGlbExporter
                 sceneOptions: conversionOptions);
             converted.IncludeSelectedAssets(options.SelectedMaterials, options.SelectedTextures, cancellationToken);
 
+            ReleaseProcessedSceneMeshes(rootGameObjects, options.SceneSerializedFiles);
             options.OnConversionCompleted?.Invoke();
             if (conversionOptions.EnableTempSpillStorage)
             {
@@ -1631,8 +1632,22 @@ public class SceneGlbExporter
                 progressCallback?.Invoke(94, 100, "Writing scene reconstruction manifest (.manifest.json)...");
                 manifest = computedManifest;
                 var manifestPath = GetManifestPathForOutput(fullOutputPath);
-                var manifestJson = JsonSerializer.Serialize(manifest, ManifestJsonOptions);
-                File.WriteAllText(manifestPath, manifestJson);
+                try
+                {
+                    using var manifestStream = new FileStream(
+                        manifestPath,
+                        FileMode.Create,
+                        FileAccess.Write,
+                        FileShare.None,
+                        bufferSize: 64 * 1024,
+                        FileOptions.SequentialScan);
+                    JsonSerializer.Serialize(manifestStream, manifest, ManifestJsonOptions);
+                }
+                catch
+                {
+                    TryDeletePartialFile(manifestPath);
+                    throw;
+                }
                 writtenManifestPath = manifestPath;
             }
 
@@ -2351,11 +2366,16 @@ public class SceneGlbExporter
     {
         var visited = new HashSet<GameObject>();
         var stack = new Stack<(GameObject Go, bool AncestorInactive)>();
+        SerializedFile[]? cachedAssetsFiles = null;
         for (var i = rootGameObjects.Count - 1; i >= 0; i--)
         {
             var root = rootGameObjects[i];
             if (root != null)
             {
+                if (cachedAssetsFiles == null && root.assetsFile?.assetsManager != null)
+                {
+                    cachedAssetsFiles = SnapshotAssetsFiles(root.assetsFile.assetsManager);
+                }
                 stack.Push((root, false));
             }
         }
@@ -2376,7 +2396,7 @@ public class SceneGlbExporter
             {
                 skippedInactiveObjects++;
                 // Continue walking children only to count inactive subtree members if already linked.
-                PushTransformChildren(go.m_Transform, ancestorInactive: true, stack);
+                PushTransformChildren(go.m_Transform, ancestorInactive: true, stack, ref cachedAssetsFiles);
                 continue;
             }
 
@@ -2407,14 +2427,15 @@ public class SceneGlbExporter
                 }
             }
 
-            PushTransformChildren(go.m_Transform, ancestorInactive: false, stack);
+            PushTransformChildren(go.m_Transform, ancestorInactive: false, stack, ref cachedAssetsFiles);
         }
     }
 
     private static void PushTransformChildren(
         Transform? transform,
         bool ancestorInactive,
-        Stack<(GameObject Go, bool AncestorInactive)> stack)
+        Stack<(GameObject Go, bool AncestorInactive)> stack,
+        ref SerializedFile[]? cachedAssetsFiles)
     {
         var children = transform?.m_Children;
         if (children == null || children.Length == 0)
@@ -2434,7 +2455,8 @@ public class SceneGlbExporter
             {
                 if (transform?.assetsFile?.assetsManager != null)
                 {
-                    foreach (var sf in SnapshotAssetsFiles(transform.assetsFile.assetsManager))
+                    cachedAssetsFiles ??= SnapshotAssetsFiles(transform.assetsFile.assetsManager);
+                    foreach (var sf in cachedAssetsFiles)
                     {
                         if (sf.TryGetObject(childPtr.m_PathID, out var obj) && obj is Transform foundTr)
                         {
@@ -2457,11 +2479,6 @@ public class SceneGlbExporter
 
     private static ClassIDType ResolveComponentClassType(GameObject owner, PPtr<Component> compPtr)
     {
-        if (compPtr.TryGet(out var comp) && comp != null)
-        {
-            return comp.type;
-        }
-
         SerializedFile? targetFile = null;
         if (compPtr.m_FileID == 0)
         {
@@ -2472,11 +2489,21 @@ public class SceneGlbExporter
             compPtr.TryGetAssetsFile(out targetFile);
         }
 
-        if (targetFile?.ObjectInfoDic != null
-            && targetFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var info)
-            && info != null)
+        // Fast metadata-only lookup: avoid lazily materializing unsupported components
+        // (MonoBehaviour, Collider, AudioSource, ParticleSystem, etc.) just to read their ClassID.
+        if (targetFile != null)
         {
-            return ClassIDTypeHelper.FromClassId(info.classID);
+            if (targetFile.TryGetObject(compPtr.m_PathID, out var materializedObj) && materializedObj != null)
+            {
+                return materializedObj.type;
+            }
+
+            if (targetFile.ObjectInfoDic != null
+                && targetFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var info)
+                && info != null)
+            {
+                return ClassIDTypeHelper.FromClassId(info.classID);
+            }
         }
 
         var manager = owner.assetsFile?.assetsManager;
@@ -2490,7 +2517,65 @@ public class SceneGlbExporter
             }
         }
 
+        if (compPtr.TryGet(out var comp) && comp != null)
+        {
+            return comp.type;
+        }
+
         return ClassIDType.UnknownType;
+    }
+
+    public static void ReleaseProcessedSceneMeshes(
+        IReadOnlyList<GameObject>? rootGameObjects,
+        IReadOnlyList<SerializedFile>? sceneSerializedFiles)
+    {
+        var filesToScan = new HashSet<SerializedFile>(ReferenceEqualityComparer.Instance);
+        if (sceneSerializedFiles != null)
+        {
+            for (int i = 0; i < sceneSerializedFiles.Count; i++)
+            {
+                var sf = sceneSerializedFiles[i];
+                if (sf != null)
+                {
+                    filesToScan.Add(sf);
+                }
+            }
+        }
+
+        if (rootGameObjects != null)
+        {
+            for (int i = 0; i < rootGameObjects.Count; i++)
+            {
+                var sf = rootGameObjects[i]?.assetsFile;
+                if (sf != null)
+                {
+                    filesToScan.Add(sf);
+                    if (sf.assetsManager != null)
+                    {
+                        var allLoaded = SnapshotAssetsFiles(sf.assetsManager);
+                        for (int j = 0; j < allLoaded.Length; j++)
+                        {
+                            if (allLoaded[j] != null)
+                            {
+                                filesToScan.Add(allLoaded[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (var sf in filesToScan)
+        {
+            var objs = sf.SnapshotObjects();
+            for (int i = 0; i < objs.Length; i++)
+            {
+                if (objs[i] is Mesh mesh)
+                {
+                    mesh.ReleaseProcessedData();
+                }
+            }
+        }
     }
 
     private static void RecordMissingMeshIfNeeded(Renderer renderer, MissingAssetTracker tracker)

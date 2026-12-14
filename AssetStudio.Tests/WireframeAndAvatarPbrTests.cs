@@ -48,7 +48,7 @@ public sealed class WireframeAndAvatarPbrTests
     [Fact]
     public void LegacySingleSpherePbrShaderAndPass_AreRemovedAndReplacedByUnifiedAndSkinnedPbr()
     {
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
         var openGlSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MeshPreviewControl.OpenGL.cs"));
         var renderingSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MeshPreviewControl.Rendering.cs"));
         var scene3DSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MeshPreviewControl.Scene3D.cs"));

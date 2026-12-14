@@ -682,7 +682,7 @@ public partial class MainWindow
                 var exportFile = ResolveExportFilePath(baseName);
                 HydrateAnimatorHierarchyMaterialsForExport(animator, selectedTopGameObjects);
                 reportStage?.Invoke(65, $"Converting {baseName} with {clips.Length} animation(s)...");
-                IImported convert = selectedTopGameObjects.Count > 0
+                using var convert = selectedTopGameObjects.Count > 0
                     ? new ModelConverter(baseName, selectedTopGameObjects, effectiveOptions.ConvertTextureFormat, clips)
                     : new ModelConverter(animator, effectiveOptions.ConvertTextureFormat, clips);
 
@@ -841,7 +841,7 @@ public partial class MainWindow
                 }
 
                 var fallbackGoFile = ResolveExportFilePath(baseName);
-                IImported goConvert = selectedTopGameObjects.Count > 1
+                using var goConvert = selectedTopGameObjects.Count > 1
                     ? new ModelConverter(baseName, selectedTopGameObjects, effectiveOptions.ConvertTextureFormat, clips)
                     : new ModelConverter(rootGo, effectiveOptions.ConvertTextureFormat, clips);
                 if (goConvert.MeshList.Count > 0)
@@ -1099,7 +1099,7 @@ public partial class MainWindow
         }
 
         reportStage?.Invoke(65, $"Converting {meshes.Count} part(s) & {clips?.Length ?? 0} animation(s)...");
-        var convert = ModelConverter.CreateFromModelGroup(
+        using var convert = ModelConverter.CreateFromModelGroup(
             groupName,
             eagerRoot,
             meshes,
@@ -1312,28 +1312,38 @@ public partial class MainWindow
                 }
 
                 var resolverContext = new SceneExportResolverContext();
-                IImported convert = clips != null
-                    ? (gameObjects.Count == 1
-                        ? CreateModelConverter(
-                            gameObjects[0],
-                            clips,
-                            meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
-                            materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext))
-                        : CreateModelConverter(
+                try
+                {
+                    using var convert = clips != null
+                        ? (gameObjects.Count == 1
+                            ? CreateModelConverter(
+                                gameObjects[0],
+                                clips,
+                                meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
+                                materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext))
+                            : CreateModelConverter(
+                                Path.GetFileNameWithoutExtension(exportFile),
+                                gameObjects,
+                                clips,
+                                meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
+                                materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext)))
+                        : BuildMergedObjectsSceneModelConverter(
                             Path.GetFileNameWithoutExtension(exportFile),
                             gameObjects,
-                            clips,
-                            meshResolver: r => ResolveSceneMeshForRenderer(r, resolverContext),
-                            materialResolver: (r, m, slot) => ResolveSceneMaterialForSubmesh(r, m, slot, resolverContext)))
-                    : BuildMergedObjectsSceneModelConverter(
-                        Path.GetFileNameWithoutExtension(exportFile),
-                        gameObjects,
-                        ctsToken,
-                        resolverContext);
-                ExportFbx(convert, exportFile);
-                resolverContext.Clear();
-                exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
-                success = true;
+                            ctsToken,
+                            resolverContext);
+                    SceneGlbExporter.ReleaseProcessedSceneMeshes(gameObjects, seedFiles);
+                    resolverContext.Clear();
+                    SkiaSharp.SKGraphics.PurgeAllCaches();
+                    ExportFbx(convert, exportFile);
+                    success = true;
+                }
+                finally
+                {
+                    resolverContext.Clear();
+                    exportMemoryScope.ReleaseExportOnlyDependencyFiles(seedFiles);
+                    SkiaSharp.SKGraphics.PurgeAllCaches();
+                }
             }
             catch (Exception ex)
             {
@@ -1463,7 +1473,8 @@ public partial class MainWindow
             IncludeCamerasAndLights = _lastSceneExportOptions.ExportCamerasAndLights,
             SkipDisabledCamerasAndLights = true,
             IncludeNodeProvenanceExtras = true,
-            HideAuxiliaryAndShadowOnlyRenderers = _lastSceneExportOptions.HideAuxiliaryAndShadowOnlyRenderers
+            HideAuxiliaryAndShadowOnlyRenderers = _lastSceneExportOptions.HideAuxiliaryAndShadowOnlyRenderers,
+            EnableTempSpillStorage = true
         };
 
         var sceneName = gameObjects.Count == 1 && !string.IsNullOrWhiteSpace(gameObjects[0].m_Name)
@@ -3010,7 +3021,7 @@ public partial class MainWindow
                 : Path.GetFileNameWithoutExtension(exportFile);
 
             reportStage?.Invoke(65, $"Converting {candidateMeshes.Count} part(s) & textures...");
-            var convert = ModelConverter.CreateFromModelGroup(
+            using var convert = ModelConverter.CreateFromModelGroup(
                 groupName,
                 rootGameObject: null,
                 candidateMeshes,
@@ -3103,7 +3114,7 @@ public partial class MainWindow
                 }
 
                 reportStage?.Invoke(65, $"Converting rig & textures ({subMeshes.Count} parts)...");
-                var directConvert = new ModelConverter(animator, effectiveOptions.ConvertTextureFormat, animationClips, ResolveTextureForModelConverter);
+                using var directConvert = new ModelConverter(animator, effectiveOptions.ConvertTextureFormat, animationClips, ResolveTextureForModelConverter);
                 if (directConvert.MeshList.Count >= Math.Max(1, groupMeshes.Count))
                 {
                     reportStage?.Invoke(85, $"Writing {Path.GetFileName(exportFile)}...");
@@ -3190,7 +3201,7 @@ public partial class MainWindow
                 : Path.GetFileNameWithoutExtension(exportFile);
 
         reportStage?.Invoke(65, $"Converting {resolvedMeshes.Count} part(s) & textures...");
-        var convert = ModelConverter.CreateFromModelGroup(
+        using var convert = ModelConverter.CreateFromModelGroup(
             groupName,
             rootGameObject,
             resolvedMeshes,
@@ -3298,7 +3309,7 @@ public partial class MainWindow
         if (!string.Equals(Path.GetExtension(exportFile), ".obj", StringComparison.OrdinalIgnoreCase))
         {
             reportStage?.Invoke(65, $"Converting {meshName} & textures...");
-            var convert = ModelConverter.CreateFromModelGroup(
+            using var convert = ModelConverter.CreateFromModelGroup(
                 meshName,
                 rootGameObject: null,
                 new[] { mesh },
@@ -3371,7 +3382,7 @@ public partial class MainWindow
                     && AreSamePreviewObject(animAvatar, avatar))
                 {
                     reportStage?.Invoke(65, $"Converting Animator for {avatar.m_Name}...");
-                    var convert = new ModelConverter(animator, effectiveOptions.ConvertTextureFormat, clipArg);
+                    using var convert = new ModelConverter(animator, effectiveOptions.ConvertTextureFormat, clipArg);
                     if (convert.MeshList.Count > 0)
                     {
                         reportStage?.Invoke(85, $"Writing {Path.GetFileName(exportFile)}...");
@@ -3704,7 +3715,7 @@ public partial class MainWindow
                         else if (primaryAsset.TreeNode?.GameObject != null)
                         {
                             var animator = FindAnimatorForModelExport(primaryAsset);
-                            var convert = animator != null
+                            using var convert = animator != null
                                 ? new ModelConverter(animator, exportOptions.ConvertTextureFormat, clipArg)
                                 : new ModelConverter(primaryAsset.TreeNode.GameObject, exportOptions.ConvertTextureFormat, clipArg);
                             if (convert.MeshList.Count > 0)
@@ -3742,7 +3753,7 @@ public partial class MainWindow
                         }
                         else
                         {
-                            var convert = new ModelConverter(animator, exportOptions.ConvertTextureFormat, clipArg);
+                            using var convert = new ModelConverter(animator, exportOptions.ConvertTextureFormat, clipArg);
                             if (convert.MeshList.Count > 0)
                             {
                                 ExportFbx(convert, exportFile);
@@ -3805,7 +3816,7 @@ public partial class MainWindow
             return false;
         }
 
-        var convert = ContextualModelExport.CreateGroupModel(resolved, Path.GetFileNameWithoutExtension(exportFile),
+        using var convert = ContextualModelExport.CreateGroupModel(resolved, Path.GetFileNameWithoutExtension(exportFile),
             exportOptions, animationClips, ResolveTextureForModelConverter);
         if (convert.MeshList.Count == 0)
         {
@@ -3922,7 +3933,7 @@ public partial class MainWindow
 
         var group = new ModelExportGroup(groupName, rootGameObject, meshes ?? Array.Empty<Mesh>(),
             renderers, avatar, partTransforms, partMaterials, partNames);
-        var convert = ContextualModelExport.CreateGroupModel(group, fileName: null, exportOptions, animationClips);
+        using var convert = ContextualModelExport.CreateGroupModel(group, fileName: null, exportOptions, animationClips);
 
         if (convert.MeshList.Count == 0)
         {

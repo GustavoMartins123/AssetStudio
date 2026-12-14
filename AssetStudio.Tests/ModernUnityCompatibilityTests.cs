@@ -219,7 +219,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void BinaryReaderExtensions_ObjectReader_AllowsValidOver512MiBArrayWithoutAllocatingInTest_WhileGuardingCorruptAndUnboundedStreams()
         {
-            // Mirrors Homura Hime sharedassets74.assets AnimationClip PathID 738:
+            // Mirrors a large Unity 6000.0 sharedassets AnimationClip (>512 MiB StreamedClip.data):
             // byteSize = 756,744,572 (~721.7 MiB), StreamedClip.data = 189,052,886 uint32s (756,211,544 bytes)
             const uint objectByteSize = 756_744_572u;
             const int validUintCount = 189_052_886;

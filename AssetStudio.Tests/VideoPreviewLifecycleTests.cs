@@ -397,7 +397,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void VideoPreviewService_IsPureServiceWithZeroAvaloniaUiImports()
         {
-            var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+            var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
             var servicePath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "VideoPreviewService.cs");
             Assert.True(File.Exists(servicePath), $"Expected service file at {servicePath}");
 

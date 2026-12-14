@@ -39,7 +39,7 @@
         <Grid Grid.Row="3" ColumnDefinitions="130,*,Auto" ColumnSpacing="10">
             <TextBlock Text="Project root" VerticalAlignment="Center" FontWeight="SemiBold" />
             <TextBox Grid.Column="1"
-                     PlaceholderText="Example: D:\Games\GameName"
+                     PlaceholderText="Path to Unity project or build folder"
                      Text="{Binding ProjectRoot, Mode=TwoWay}" />
             <Button Grid.Column="2"
                     Content="Browse..."

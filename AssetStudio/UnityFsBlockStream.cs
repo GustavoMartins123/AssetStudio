@@ -1,6 +1,7 @@
 #nullable enable
 using K4os.Compression.LZ4;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 
@@ -9,14 +10,30 @@ namespace AssetStudio
     /// <summary>
     /// Seekable, read-only, block-on-demand stream over a UnityFS bundle's uncompressed payload
     /// (supporting None / LZ4 / LZ4HC storage blocks). Decompresses only the exact blocks touched
-    /// by callers and bounds resident RAM to a tiny pooled LRU block window (default 8 blocks ~= 1 MiB)
-    /// regardless of total bundle size.
+    /// by callers and bounds resident RAM with both a per-stream pooled LRU window and a
+    /// process-wide byte-bounded LRU cache across all active lazy bundle streams.
     /// </summary>
     public sealed class UnityFsBlockStream : Stream
     {
         public const int DefaultMaxCachedBlocks = 8;
+        public const long DefaultGlobalMaxCachedBytes = 64L * 1024 * 1024;
+        public const int MaxLazyLzmaBlockBytes = 64 * 1024 * 1024;
         private const int UncompressedSegmentBytes = 128 * 1024;
         internal const int DirectZeroCopyReadThresholdBytes = 32 * 1024;
+
+        private static readonly object s_globalCacheLock = new();
+        private static readonly LinkedList<UnityFsBlockStream> s_globalLru = new();
+        private static long s_globalMaxCachedBytes = DefaultGlobalMaxCachedBytes;
+        private static long s_globalCachedBytes;
+        private static UnityFsBlockStream? s_lastTouchedStream;
+
+        public static long GlobalMaxCachedBytes
+        {
+            get => Volatile.Read(ref s_globalMaxCachedBytes);
+            set => Volatile.Write(ref s_globalMaxCachedBytes, Math.Max(128L * 1024L, value));
+        }
+
+        internal static long GlobalCachedBytes => Volatile.Read(ref s_globalCachedBytes);
 
         private struct CachedBlockSlot
         {
@@ -38,7 +55,8 @@ namespace AssetStudio
         private SharedFileHandle? _sharedHandle;
         private Stream? _ownedSourceStream;
         private IDisposable? _ownedDisposable;
-        private byte[]? _compressedScratch;
+        private LinkedListNode<UnityFsBlockStream>? _globalLruNode;
+        private long _residentBytes;
         private long _position;
         private long _lruTick;
         private int _lastBlockIndex = -1;
@@ -138,6 +156,8 @@ namespace AssetStudio
                 return 0;
             }
 
+            int copied = 0;
+            bool touchedCache = false;
             lock (_syncRoot)
             {
                 ThrowIfDisposed();
@@ -148,7 +168,6 @@ namespace AssetStudio
                 }
 
                 int toRead = (int)Math.Min(buffer.Length, _totalUncompressedSize - pos);
-                int copied = 0;
 
                 while (copied < toRead)
                 {
@@ -198,6 +217,7 @@ namespace AssetStudio
                         ? offsetInBlock - (offsetInBlock % UncompressedSegmentBytes)
                         : 0;
                     var segmentData = GetOrLoadSegmentLocked(blockIdx, segmentStart, out int segmentLength);
+                    touchedCache = true;
                     int offsetInSegment = (int)(offsetInBlock - segmentStart);
                     if (offsetInSegment >= segmentLength)
                     {
@@ -211,8 +231,14 @@ namespace AssetStudio
                 }
 
                 _position = pos;
-                return copied;
             }
+
+            if (touchedCache && Volatile.Read(ref s_globalCachedBytes) > Volatile.Read(ref s_globalMaxCachedBytes))
+            {
+                TrimGlobalCacheIfNeeded(exclude: this);
+            }
+
+            return copied;
         }
 
         public override long Seek(long offset, SeekOrigin origin)
@@ -300,6 +326,7 @@ namespace AssetStudio
                 if (_cache[i].BlockIndex == blockIndex && _cache[i].SegmentStart == segmentStart && _cache[i].Buffer != null)
                 {
                     _cache[i].LastUsedTick = ++_lruTick;
+                    TouchGlobalLruLocked();
                     segmentLength = _cache[i].Length;
                     return _cache[i].Buffer!;
                 }
@@ -332,12 +359,20 @@ namespace AssetStudio
             {
                 if (dstBuffer != null)
                 {
+                    long oldLength = dstBuffer.Length;
                     _cache[slotIndex].Buffer = null;
                     _cache[slotIndex].BlockIndex = -1;
+                    _cache[slotIndex].Length = 0;
                     BigArrayPool<byte>.Shared.Return(dstBuffer);
+                    AdjustResidentBytesLocked(-oldLength);
                 }
                 dstBuffer = BigArrayPool<byte>.Shared.Rent(Math.Max(1, uncompressedSize));
                 _cache[slotIndex].Buffer = dstBuffer;
+                AdjustResidentBytesLocked(dstBuffer.Length);
+            }
+            else
+            {
+                TouchGlobalLruLocked();
             }
 
             // Mark slot invalid while populating so a read/decode exception never leaves stale bytes mapped.
@@ -355,22 +390,43 @@ namespace AssetStudio
                 case CompressionType.Lz4HC:
                     BundleFile.ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
                     int compressedSize = (int)block.compressedSize;
-                    if (_compressedScratch == null || _compressedScratch.Length < compressedSize)
+                    byte[] compressedScratch = BigArrayPool<byte>.Shared.Rent(Math.Max(1, compressedSize));
+                    try
                     {
-                        if (_compressedScratch != null)
+                        ReadExactFromSourceLocked(compressedScratch.AsSpan(0, compressedSize), readOffset);
+                        int written = LZ4Codec.Decode(compressedScratch, 0, compressedSize, dstBuffer, 0, uncompressedSize);
+                        if (written != uncompressedSize)
                         {
-                            var old = _compressedScratch;
-                            _compressedScratch = null;
-                            BigArrayPool<byte>.Shared.Return(old);
+                            throw new IOException($"LZ4 block decompression error at block {blockIndex}: wrote {written} bytes, expected {uncompressedSize} bytes.");
                         }
-                        _compressedScratch = BigArrayPool<byte>.Shared.Rent(Math.Max(1, compressedSize));
                     }
-
-                    ReadExactFromSourceLocked(_compressedScratch.AsSpan(0, compressedSize), readOffset);
-                    int written = LZ4Codec.Decode(_compressedScratch, 0, compressedSize, dstBuffer, 0, uncompressedSize);
-                    if (written != uncompressedSize)
+                    finally
                     {
-                        throw new IOException($"LZ4 block decompression error at block {blockIndex}: wrote {written} bytes, expected {uncompressedSize} bytes.");
+                        BigArrayPool<byte>.Shared.Return(compressedScratch);
+                    }
+                    break;
+
+                case CompressionType.Lzma:
+                    if (block.compressedSize < 5 || block.compressedSize > int.MaxValue || uncompressedSize > MaxLazyLzmaBlockBytes)
+                    {
+                        throw new InvalidDataException($"Invalid lazy LZMA block sizes (compressed {block.compressedSize}, uncompressed {block.uncompressedSize}).");
+                    }
+                    int lzmaCompressedSize = (int)block.compressedSize;
+                    byte[] lzmaScratch = BigArrayPool<byte>.Shared.Rent(Math.Max(1, lzmaCompressedSize));
+                    try
+                    {
+                        ReadExactFromSourceLocked(lzmaScratch.AsSpan(0, lzmaCompressedSize), readOffset);
+                        using var lzmaInput = new MemoryStream(lzmaScratch, 0, lzmaCompressedSize, writable: false);
+                        using var lzmaOutput = new MemoryStream(dstBuffer, 0, uncompressedSize, writable: true);
+                        SevenZipHelper.StreamDecompress(lzmaInput, lzmaOutput, lzmaCompressedSize, uncompressedSize);
+                        if (lzmaOutput.Position != uncompressedSize)
+                        {
+                            throw new IOException($"LZMA block decompression error at block {blockIndex}: wrote {lzmaOutput.Position} bytes, expected {uncompressedSize} bytes.");
+                        }
+                    }
+                    finally
+                    {
+                        BigArrayPool<byte>.Shared.Return(lzmaScratch);
                     }
                     break;
 
@@ -433,6 +489,198 @@ namespace AssetStudio
             throw new ObjectDisposedException(nameof(UnityFsBlockStream));
         }
 
+        private void TouchGlobalLruLocked()
+        {
+            if (_residentBytes <= 0 || ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), this))
+            {
+                return;
+            }
+
+            lock (s_globalCacheLock)
+            {
+                if (_globalLruNode == null)
+                {
+                    _globalLruNode = s_globalLru.AddFirst(this);
+                }
+                else if (_globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, _globalLruNode))
+                {
+                    s_globalLru.Remove(_globalLruNode);
+                    s_globalLru.AddFirst(_globalLruNode);
+                }
+                Volatile.Write(ref s_lastTouchedStream, this);
+            }
+        }
+
+        private void AdjustResidentBytesLocked(long deltaBytes)
+        {
+            if (deltaBytes == 0)
+            {
+                return;
+            }
+
+            _residentBytes = Math.Max(0, _residentBytes + deltaBytes);
+            lock (s_globalCacheLock)
+            {
+                long updated = s_globalCachedBytes + deltaBytes;
+                Volatile.Write(ref s_globalCachedBytes, updated < 0 ? 0 : updated);
+                if (_residentBytes > 0)
+                {
+                    if (_globalLruNode == null)
+                    {
+                        _globalLruNode = s_globalLru.AddFirst(this);
+                    }
+                    else if (_globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, _globalLruNode))
+                    {
+                        s_globalLru.Remove(_globalLruNode);
+                        s_globalLru.AddFirst(_globalLruNode);
+                    }
+                    Volatile.Write(ref s_lastTouchedStream, this);
+                }
+                else if (_globalLruNode != null)
+                {
+                    if (_globalLruNode.List == s_globalLru)
+                    {
+                        s_globalLru.Remove(_globalLruNode);
+                    }
+                    _globalLruNode = null;
+                    if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), this))
+                    {
+                        Volatile.Write(ref s_lastTouchedStream, null);
+                    }
+                }
+            }
+        }
+
+        private long ReleaseAllCachedBuffersLocked()
+        {
+            for (int i = 0; i < _cache.Length; i++)
+            {
+                var buf = _cache[i].Buffer;
+                _cache[i].Buffer = null;
+                _cache[i].BlockIndex = -1;
+                _cache[i].SegmentStart = 0;
+                _cache[i].Length = 0;
+                _cache[i].LastUsedTick = 0;
+                if (buf != null)
+                {
+                    BigArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+
+            long freed = _residentBytes;
+            _residentBytes = 0;
+            if (freed > 0 || _globalLruNode != null)
+            {
+                lock (s_globalCacheLock)
+                {
+                    if (freed > 0)
+                    {
+                        long updated = s_globalCachedBytes - freed;
+                        Volatile.Write(ref s_globalCachedBytes, updated < 0 ? 0 : updated);
+                    }
+                    if (_globalLruNode != null)
+                    {
+                        if (_globalLruNode.List == s_globalLru)
+                        {
+                            s_globalLru.Remove(_globalLruNode);
+                        }
+                        _globalLruNode = null;
+                    }
+                    if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), this))
+                    {
+                        Volatile.Write(ref s_lastTouchedStream, null);
+                    }
+                }
+            }
+
+            return freed;
+        }
+
+        internal long TryEvictCachedBlocks()
+        {
+            if (!Monitor.TryEnter(_syncRoot))
+            {
+                return 0;
+            }
+
+            try
+            {
+                return ReleaseAllCachedBuffersLocked();
+            }
+            finally
+            {
+                Monitor.Exit(_syncRoot);
+            }
+        }
+
+        internal long EvictCachedBlocks()
+        {
+            lock (_syncRoot)
+            {
+                return ReleaseAllCachedBuffersLocked();
+            }
+        }
+
+        internal static void TrimGlobalCache(long? maxBytes = null)
+        {
+            TrimGlobalCacheIfNeeded(exclude: null, targetLimit: maxBytes);
+        }
+
+        private static void TrimGlobalCacheIfNeeded(UnityFsBlockStream? exclude, long? targetLimit = null)
+        {
+            long limit = targetLimit.HasValue ? Math.Max(0, targetLimit.Value) : Volatile.Read(ref s_globalMaxCachedBytes);
+            if (Volatile.Read(ref s_globalCachedBytes) <= limit)
+            {
+                return;
+            }
+
+            var victims = new UnityFsBlockStream[32];
+            while (Volatile.Read(ref s_globalCachedBytes) > limit)
+            {
+                int count = 0;
+                lock (s_globalCacheLock)
+                {
+                    var node = s_globalLru.Last;
+                    while (node != null && count < victims.Length)
+                    {
+                        var candidate = node.Value;
+                        node = node.Previous;
+                        if (exclude != null && ReferenceEquals(candidate, exclude))
+                        {
+                            continue;
+                        }
+                        victims[count++] = candidate;
+                    }
+                }
+
+                if (count == 0)
+                {
+                    break;
+                }
+
+                long freedThisPass = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    var victim = victims[i];
+                    victims[i] = null!;
+                    freedThisPass += victim.TryEvictCachedBlocks();
+                    if (Volatile.Read(ref s_globalCachedBytes) <= limit)
+                    {
+                        for (int j = i + 1; j < count; j++)
+                        {
+                            victims[j] = null!;
+                        }
+                        return;
+                    }
+                }
+
+                if (freedThisPass == 0)
+                {
+                    break;
+                }
+            }
+        }
+
         private void ThrowIfDisposed()
         {
             if (Volatile.Read(ref _disposed) != 0)
@@ -447,24 +695,7 @@ namespace AssetStudio
             {
                 lock (_syncRoot)
                 {
-                    for (int i = 0; i < _cache.Length; i++)
-                    {
-                        var buf = _cache[i].Buffer;
-                        _cache[i].Buffer = null;
-                        _cache[i].BlockIndex = -1;
-                        _cache[i].Length = 0;
-                        if (buf != null)
-                        {
-                            BigArrayPool<byte>.Shared.Return(buf);
-                        }
-                    }
-
-                    if (_compressedScratch != null)
-                    {
-                        var scratch = _compressedScratch;
-                        _compressedScratch = null;
-                        BigArrayPool<byte>.Shared.Return(scratch);
-                    }
+                    ReleaseAllCachedBuffersLocked();
 
                     var handle = Interlocked.Exchange(ref _sharedHandle, null);
                     handle?.Release();

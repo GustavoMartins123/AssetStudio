@@ -1,12 +1,16 @@
 using SkiaSharp;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using Texture2DDecoder;
 
 namespace AssetStudio
 {
     public sealed class Texture2DArrayConverter
     {
+        private const ushort CrunchHeaderSignature = ('H' << 8) | 'x';
+        private const int CrunchMinHeaderStructSize = 74;
         private readonly Texture source;
         private readonly ResourceReader data;
         private readonly long dataSize;
@@ -45,10 +49,15 @@ namespace AssetStudio
             MipCount = image.m_MipCount;
             Format = image.m_TextureFormat;
             IsFormatSupported = Texture2DConverter.IsSupportedFormat(Format);
-            long faceBytes = ComputeMipChainSize(Format, Width, Height, Math.Max(1, MipCount));
+            bool isCrunched = IsCrunchedFormat(Format);
+            TextureFormat layoutFormat = isCrunched ? GetUncrunchedFormat(Format) : Format;
+            long faceBytes = ComputeMipChainSize(layoutFormat, Width, Height, Math.Max(1, MipCount));
             bool overflow = faceBytes <= 0 || faceBytes > long.MaxValue / SliceCount;
             dataSize = overflow ? 0 : faceBytes * SliceCount;
-            IsTruncated = overflow || image.m_ImageCount != SliceCount || Width != Height || data.Size != dataSize;
+            IsTruncated = overflow
+                || image.m_ImageCount != SliceCount
+                || Width != Height
+                || (isCrunched ? data.LongSize < TextureDecoder.MinCrunchHeaderSize : data.Size != dataSize);
         }
 
         public static Texture2DArrayConverter FromCubemap(Cubemap cubemap) => new(cubemap);
@@ -73,6 +82,11 @@ namespace AssetStudio
 
             try
             {
+                if (IsCrunchedFormat(Format))
+                {
+                    return DecodeCrunchedSlice(sliceIndex, (int)mip0Bytes, (int)outputSize, flip);
+                }
+
                 using var session = data.OpenReadSession();
                 return DecodeSingleSlice(session, sliceIndex, totalBytes, sliceStride, mip0Bytes, outputSize, flip);
             }
@@ -93,6 +107,11 @@ namespace AssetStudio
 
             try
             {
+                if (IsCrunchedFormat(Format))
+                {
+                    return DecodeAllCrunchedSlices((int)mip0Bytes, (int)outputSize, flip);
+                }
+
                 int maxAvailableSlices = sliceStride > 0
                     ? (int)Math.Min(SliceCount, totalBytes / sliceStride)
                     : 0;
@@ -148,10 +167,28 @@ namespace AssetStudio
                 return false;
             }
 
-            totalBytes = data?.Size ?? 0;
+            totalBytes = data?.LongSize ?? 0;
             if (totalBytes <= 0)
             {
                 return false;
+            }
+
+            if (IsCrunchedFormat(Format))
+            {
+                if (totalBytes < TextureDecoder.MinCrunchHeaderSize || totalBytes > int.MaxValue)
+                {
+                    return false;
+                }
+
+                TextureFormat uncrunched = GetUncrunchedFormat(Format);
+                mip0Bytes = Texture2DConverter.GetMinimumDataSize(uncrunched, Width, Height);
+                if (mip0Bytes <= 0 || mip0Bytes > int.MaxValue)
+                {
+                    return false;
+                }
+
+                sliceStride = mip0Bytes;
+                return true;
             }
 
             mip0Bytes = Texture2DConverter.GetMinimumDataSize(Format, Width, Height);
@@ -230,13 +267,287 @@ namespace AssetStudio
             int bytesToRead = (int)bytesToReadLong;
             var sliceBytes = new byte[bytesToRead];
             session.ReadSegment(sliceOffset, sliceBytes, 0, bytesToRead);
+            return DecodeRawSliceBytes(sliceBytes, Format, (int)outputSize, flip);
+        }
 
+        private SKBitmap? DecodeCrunchedSlice(int sliceIndex, int faceMip0Bytes, int outputSize, bool flip)
+        {
+            var rawPayload = data.GetData();
+            if (rawPayload == null || rawPayload.Length < CrunchMinHeaderStructSize)
+            {
+                return null;
+            }
+
+            TextureFormat uncrunchedFormat = GetUncrunchedFormat(Format);
+            if (!TryUnpackCrunchedSlice(rawPayload, sliceIndex, SliceCount, faceMip0Bytes, out var sliceBytes)
+                || sliceBytes == null)
+            {
+                return null;
+            }
+
+            return DecodeRawSliceBytes(sliceBytes, uncrunchedFormat, outputSize, flip);
+        }
+
+        private List<SKBitmap> DecodeAllCrunchedSlices(int faceMip0Bytes, int outputSize, bool flip)
+        {
+            var results = new List<SKBitmap>();
+            var rawPayload = data.GetData();
+            if (rawPayload == null || rawPayload.Length < CrunchMinHeaderStructSize)
+            {
+                return results;
+            }
+
+            TextureFormat uncrunchedFormat = GetUncrunchedFormat(Format);
+            if (TryUnpackMultiFaceCrunch(rawPayload, SliceCount, faceMip0Bytes, out var allFaces) && allFaces != null)
+            {
+                int available = Math.Min(SliceCount, allFaces.Length / faceMip0Bytes);
+                results.EnsureCapacity(available);
+                for (int slice = 0; slice < available; slice++)
+                {
+                    var sliceBytes = new byte[faceMip0Bytes];
+                    Buffer.BlockCopy(allFaces, slice * faceMip0Bytes, sliceBytes, 0, faceMip0Bytes);
+                    var bmp = DecodeRawSliceBytes(sliceBytes, uncrunchedFormat, outputSize, flip);
+                    if (bmp != null)
+                    {
+                        results.Add(bmp);
+                    }
+                }
+                return results;
+            }
+
+            int pos = 0;
+            for (int slice = 0; slice < SliceCount && pos + CrunchMinHeaderStructSize <= rawPayload.Length; slice++)
+            {
+                if (!TryReadCrunchHeader(rawPayload.AsSpan(pos), out _, out uint crnDataSize, out _, out _, out byte faces)
+                    || faces != 1
+                    || crnDataSize == 0
+                    || (long)pos + crnDataSize > rawPayload.Length)
+                {
+                    break;
+                }
+
+                var unpacked = UnpackCrunchContainer(rawPayload.AsSpan(pos, (int)crnDataSize));
+                if (unpacked != null && unpacked.Length >= faceMip0Bytes)
+                {
+                    var bmp = DecodeRawSliceBytes(unpacked, uncrunchedFormat, outputSize, flip);
+                    if (bmp != null)
+                    {
+                        results.Add(bmp);
+                    }
+                }
+                pos += (int)crnDataSize;
+            }
+
+            return results;
+        }
+
+        private bool TryUnpackCrunchedSlice(
+            byte[] rawPayload,
+            int sliceIndex,
+            int expectedSlices,
+            int faceMip0Bytes,
+            out byte[]? sliceBytes)
+        {
+            sliceBytes = null;
+            if (TryUnpackMultiFaceCrunch(rawPayload, expectedSlices, faceMip0Bytes, out var allFaces) && allFaces != null)
+            {
+                long offset = (long)sliceIndex * faceMip0Bytes;
+                if (offset < 0 || offset + faceMip0Bytes > allFaces.Length)
+                {
+                    return false;
+                }
+
+                sliceBytes = new byte[faceMip0Bytes];
+                Buffer.BlockCopy(allFaces, (int)offset, sliceBytes, 0, faceMip0Bytes);
+                return true;
+            }
+
+            int pos = 0;
+            for (int i = 0; i <= sliceIndex && pos + CrunchMinHeaderStructSize <= rawPayload.Length; i++)
+            {
+                if (!TryReadCrunchHeader(rawPayload.AsSpan(pos), out _, out uint crnDataSize, out _, out _, out byte faces)
+                    || faces != 1
+                    || crnDataSize == 0
+                    || (long)pos + crnDataSize > rawPayload.Length)
+                {
+                    return false;
+                }
+
+                if (i == sliceIndex)
+                {
+                    var unpacked = UnpackCrunchContainer(rawPayload.AsSpan(pos, (int)crnDataSize));
+                    if (unpacked == null || unpacked.Length < faceMip0Bytes)
+                    {
+                        return false;
+                    }
+                    sliceBytes = unpacked;
+                    return true;
+                }
+
+                pos += (int)crnDataSize;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Unpacks a multi-face Crunch container (such as a 6-face Cubemap where <c>m_faces == 6</c>).
+        /// Both Unity Crunch and legacy Crunch encode all faces sequentially in level 0 without resetting
+        /// block-prediction state between faces, so for standard even-block-height cubemaps rewriting the
+        /// in-memory header to <c>faces = 1</c> and <c>height = faceHeight * faces</c> (with updated header CRC-16)
+        /// decodes all faces identically into a contiguous <c>faces * faceMip0Bytes</c> buffer.
+        /// </summary>
+        private bool TryUnpackMultiFaceCrunch(
+            byte[] rawPayload,
+            int expectedSlices,
+            int faceMip0Bytes,
+            out byte[]? unpackedAllFaces)
+        {
+            unpackedAllFaces = null;
+            if (!TryReadCrunchHeader(rawPayload, out ushort headerSize, out uint crnDataSize, out ushort crnWidth, out ushort crnHeight, out byte faces))
+            {
+                return false;
+            }
+
+            if (faces <= 1 || faces != expectedSlices)
+            {
+                return false;
+            }
+
+            if (headerSize < CrunchMinHeaderStructSize || crnDataSize < headerSize || crnDataSize > (uint)rawPayload.Length)
+            {
+                return false;
+            }
+
+            if (crnWidth != Width || crnHeight != Height)
+            {
+                return false;
+            }
+
+            int blocksY = (crnHeight + 3) >> 2;
+            uint stackedHeight = (uint)crnHeight * faces;
+            if ((blocksY & 1) != 0 || stackedHeight > ushort.MaxValue)
+            {
+                return false;
+            }
+
+            // Copy only the exact Crunch container bytes (some Unity builds pad image_data to faces * crnDataSize).
+            var patched = new byte[crnDataSize];
+            Buffer.BlockCopy(rawPayload, 0, patched, 0, (int)crnDataSize);
+            BinaryPrimitives.WriteUInt16BigEndian(patched.AsSpan(14, 2), (ushort)stackedHeight);
+            patched[17] = 1;
+            ushort newHeaderCrc = ComputeCrunchCrc16(patched.AsSpan(6, headerSize - 6));
+            BinaryPrimitives.WriteUInt16BigEndian(patched.AsSpan(4, 2), newHeaderCrc);
+
+            var unpacked = UnpackCrunchContainer(patched);
+            long requiredBytes = (long)faceMip0Bytes * faces;
+            if (unpacked == null || unpacked.Length < requiredBytes)
+            {
+                return false;
+            }
+
+            unpackedAllFaces = unpacked;
+            return true;
+        }
+
+        private byte[]? UnpackCrunchContainer(ReadOnlySpan<byte> container)
+        {
+            var version = source.version ?? Array.Empty<int>();
+            bool preferUnityCrunch = (version.Length > 0 && version[0] > 2017)
+                || (version.Length >= 2 && version[0] == 2017 && version[1] >= 3)
+                || Format == TextureFormat.ETC_RGB4Crunched
+                || Format == TextureFormat.ETC2_RGBA8Crunched;
+
+            byte[]? result = preferUnityCrunch
+                ? TextureDecoder.UnpackUnityCrunch(container)
+                : TextureDecoder.UnpackCrunch(container);
+            if (result != null)
+            {
+                return result;
+            }
+
+            if (Format is TextureFormat.DXT1Crunched or TextureFormat.DXT5Crunched)
+            {
+                return preferUnityCrunch
+                    ? TextureDecoder.UnpackCrunch(container)
+                    : TextureDecoder.UnpackUnityCrunch(container);
+            }
+
+            return null;
+        }
+
+        private static bool TryReadCrunchHeader(
+            ReadOnlySpan<byte> data,
+            out ushort headerSize,
+            out uint dataSize,
+            out ushort width,
+            out ushort height,
+            out byte faces)
+        {
+            headerSize = 0;
+            dataSize = 0;
+            width = 0;
+            height = 0;
+            faces = 0;
+
+            if (data.Length < CrunchMinHeaderStructSize)
+            {
+                return false;
+            }
+
+            if (BinaryPrimitives.ReadUInt16BigEndian(data.Slice(0, 2)) != CrunchHeaderSignature)
+            {
+                return false;
+            }
+
+            headerSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(2, 2));
+            dataSize = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(6, 4));
+            width = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(12, 2));
+            height = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(14, 2));
+            faces = data[17];
+            return true;
+        }
+
+        private static ushort ComputeCrunchCrc16(ReadOnlySpan<byte> data)
+        {
+            ushort crc = 0xFFFF;
+            for (int i = 0; i < data.Length; i++)
+            {
+                ushort q = (ushort)(data[i] ^ (crc >> 8));
+                crc = (ushort)(crc << 8);
+                ushort r = (ushort)((q >> 4) ^ q);
+                crc ^= r;
+                r = (ushort)(r << 5);
+                crc ^= r;
+                r = (ushort)(r << 7);
+                crc ^= r;
+            }
+            return (ushort)~crc;
+        }
+
+        private static bool IsCrunchedFormat(TextureFormat format) => format is
+            TextureFormat.DXT1Crunched
+            or TextureFormat.DXT5Crunched
+            or TextureFormat.ETC_RGB4Crunched
+            or TextureFormat.ETC2_RGBA8Crunched;
+
+        private static TextureFormat GetUncrunchedFormat(TextureFormat format) => format switch
+        {
+            TextureFormat.DXT1Crunched => TextureFormat.DXT1,
+            TextureFormat.DXT5Crunched => TextureFormat.DXT5,
+            TextureFormat.ETC_RGB4Crunched => TextureFormat.ETC_RGB4,
+            TextureFormat.ETC2_RGBA8Crunched => TextureFormat.ETC2_RGBA8,
+            _ => format
+        };
+
+        private SKBitmap? DecodeRawSliceBytes(byte[] sliceBytes, TextureFormat decodeFormat, int outputSize, bool flip)
+        {
             var sliceReader = new ResourceReader(sliceBytes);
             var converter = new Texture2DConverter(
                 sliceReader,
                 Width,
                 Height,
-                Format,
+                decodeFormat,
                 source.version,
                 source.platform);
 
@@ -251,9 +562,9 @@ namespace AssetStudio
             {
                 var dstSpan = bitmap.GetWritablePixelSpan();
                 int expectedRowBytes = checked(Width * 4);
-                if (bitmap.RowBytes == expectedRowBytes && dstSpan.Length >= (int)outputSize)
+                if (bitmap.RowBytes == expectedRowBytes && dstSpan.Length >= outputSize)
                 {
-                    var pixelSpan = dstSpan.Slice(0, (int)outputSize);
+                    var pixelSpan = dstSpan.Slice(0, outputSize);
                     if (!converter.DecodeTexture2D(pixelSpan))
                     {
                         bitmap.Dispose();
@@ -268,7 +579,7 @@ namespace AssetStudio
                 }
 
                 bitmap.Dispose();
-                var pixels = new byte[(int)outputSize];
+                var pixels = new byte[outputSize];
                 if (!converter.DecodeTexture2D(pixels))
                 {
                     return null;

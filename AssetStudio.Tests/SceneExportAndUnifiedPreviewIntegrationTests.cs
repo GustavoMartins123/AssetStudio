@@ -141,7 +141,7 @@ public sealed class SceneExportAndUnifiedPreviewIntegrationTests
     [Fact]
     public void MainWindowAxaml_WiresAllDockedEditorPanelsAndScene3DActions()
     {
-        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        string repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
         string axamlPath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.axaml");
         string axaml = File.ReadAllText(axamlPath);
 

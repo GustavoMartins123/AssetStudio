@@ -1219,7 +1219,7 @@ namespace AssetStudio.Tests
         {
             // Regression guard: using TabControl around Preview/Dump detached OpenGlControlBase controls
             // on every Dump switch and permanently killed preview rendering on Windows.
-            var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+            var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
             var axamlPath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.axaml");
             var axaml = File.ReadAllText(axamlPath);
 
@@ -1504,7 +1504,7 @@ namespace AssetStudio.Tests
             }
 
             // 7. Source-level guards for PreviewRouting cleanup & fsTexSource sqrt(lightColor) & NormalMode default
-            var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+            var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
             var routingSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.PreviewRouting.cs"));
             Assert.DoesNotContain("if (asset is not AnimationClip)", routingSrc, StringComparison.Ordinal);
 

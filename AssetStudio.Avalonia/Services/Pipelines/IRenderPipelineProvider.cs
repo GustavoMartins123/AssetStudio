@@ -709,7 +709,7 @@ internal static class RenderPipelineKeywordMatcher
         catch (NotSupportedException) when (allowRelaxed)
         {
         }
-        catch (InvalidDataException) when (allowRelaxed)
+        catch (InvalidDataException ex) when (allowRelaxed && !ShaderPreviewReader.IsFatalProgramBlobException(ex))
         {
         }
 
@@ -907,6 +907,14 @@ internal static class RenderPipelineKeywordMatcher
                 }
                 compiledFallback ??= prepared;
             }
+            catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
+            {
+                // Fatal program-blob / segment corruption is keyword-independent: abort immediately
+                // instead of spinning through thousands of relaxed keyword pairs.
+                throw new NotSupportedException(
+                    $"Pass '{pass.DisplayName}' cannot decode its D3D11 program blob. {ex.Message}",
+                    ex);
+            }
             catch (NotSupportedException ex)
             {
                 lastError = ex;
@@ -1005,6 +1013,14 @@ internal static class RenderPipelineKeywordMatcher
                     return prepared;
                 }
                 compiledFallback ??= prepared;
+            }
+            catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
+            {
+                // Fatal program-blob / segment corruption is keyword-independent: abort immediately
+                // instead of spinning through thousands of relaxed keyword pairs.
+                throw new NotSupportedException(
+                    $"Pass '{pass.DisplayName}' cannot decode its D3D11 program blob. {ex.Message}",
+                    ex);
             }
             catch (NotSupportedException ex)
             {

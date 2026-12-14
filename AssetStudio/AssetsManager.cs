@@ -202,6 +202,9 @@ namespace AssetStudio
         private static int nextFileListRevision;
         internal int FileListRevision { get; private set; } = System.Threading.Interlocked.Increment(ref nextFileListRevision);
         internal ConcurrentDictionary<string, BinaryReader> resourceFileReaders = new ConcurrentDictionary<string, BinaryReader>(StringComparer.OrdinalIgnoreCase);
+        internal ConcurrentDictionary<string, ConcurrentDictionary<string, BinaryReader>> bundleResourceFileReaders =
+            new ConcurrentDictionary<string, ConcurrentDictionary<string, BinaryReader>>(
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         // Tracks every registered resource BinaryReader so Clear() disposes overwritten duplicates too.
         private readonly ConcurrentBag<BinaryReader> ownedResourceReaders = new ConcurrentBag<BinaryReader>();
         private readonly ConcurrentQueue<AssetContainerReference> pendingAssetContainers = new();
@@ -303,6 +306,9 @@ namespace AssetStudio
             public int LoadedTypeTreeArchivesCount;
             private long _nestedExtractedBytes;
             private long _inMemoryExtractedBytes;
+            private const int MaxDetailedLogsPerErrorSignature = 64;
+            private const int MaxDiagnosticsPerErrorSignature = 256;
+            private readonly ConcurrentDictionary<(string Code, AssetOperationStage Stage, string Message), int> _errorSignatureCounts = new();
 
             public long NestedExtractedBytes => Interlocked.Read(ref _nestedExtractedBytes);
 
@@ -355,14 +361,39 @@ namespace AssetStudio
                 string? engineVersion = null,
                 long? byteOffset = null)
             {
-                Logger.Error(message, error);
                 var diagnostic = CreateDiagnosticFromException(
                     error,
                     filePath,
                     defaultStage,
                     engineVersion: engineVersion,
                     byteOffset: byteOffset);
-                AddDiagnostic(diagnostic);
+                var signature = (diagnostic.Code, diagnostic.Stage, diagnostic.Message);
+                int occurrence = _errorSignatureCounts.AddOrUpdate(signature, 1, static (_, count) => count + 1);
+
+                if (occurrence <= MaxDetailedLogsPerErrorSignature)
+                {
+                    Logger.Error(message, error);
+                }
+                else if (occurrence == MaxDetailedLogsPerErrorSignature + 1)
+                {
+                    Logger.Warning($"Suppressing detailed stack traces for repeated load error [{diagnostic.Code}] ({diagnostic.Message}).");
+                }
+
+                if (occurrence <= MaxDiagnosticsPerErrorSignature)
+                {
+                    AddDiagnostic(diagnostic);
+                }
+                else if (occurrence == MaxDiagnosticsPerErrorSignature + 1)
+                {
+                    AddDiagnostic(new AssetDiagnostic(
+                        diagnostic.Code,
+                        diagnostic.Stage,
+                        AssetDiagnosticSeverity.Warning,
+                        $"Additional repeated load errors suppressed for [{diagnostic.Code}]: {diagnostic.Message}",
+                        FilePath: filePath,
+                        EngineVersion: engineVersion));
+                }
+
                 OnLoadError?.Invoke(diagnostic);
                 if (ReportFailures)
                     Interlocked.CompareExchange(ref FirstLoadError,
@@ -596,12 +627,57 @@ namespace AssetStudio
             }
         }
 
-        public void RegisterResourceFileReader(BinaryReader? reader, params string?[] keys)
+        private static string? NormalizeBundleOwnerKey(string? bundleOriginalPath)
         {
-            RegisterResourceFileReader(reader, context: null, keys);
+            if (string.IsNullOrWhiteSpace(bundleOriginalPath))
+            {
+                return null;
+            }
+
+            try
+            {
+                return Path.GetFullPath(bundleOriginalPath);
+            }
+            catch
+            {
+                return NormalizeResourceKey(bundleOriginalPath);
+            }
         }
 
-        private void RegisterResourceFileReader(BinaryReader? reader, LoadContext? context, params string?[] keys)
+        internal bool TryGetBundleScopedResourceReader(
+            string? bundleOriginalPath,
+            string normalizedPath,
+            string resourceFileName,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BinaryReader? reader)
+        {
+            reader = null;
+            var ownerKey = NormalizeBundleOwnerKey(bundleOriginalPath);
+            if (ownerKey == null || !bundleResourceFileReaders.TryGetValue(ownerKey, out var scopedReaders))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(normalizedPath) && scopedReaders.TryGetValue(normalizedPath, out var directReader))
+            {
+                reader = directReader;
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(resourceFileName) && scopedReaders.TryGetValue(resourceFileName, out var namedReader))
+            {
+                reader = namedReader;
+                return true;
+            }
+
+            return false;
+        }
+
+        public void RegisterResourceFileReader(BinaryReader? reader, params string?[] keys)
+        {
+            RegisterResourceFileReader(reader, context: null, bundleOwnerPath: null, keys);
+        }
+
+        private void RegisterResourceFileReader(BinaryReader? reader, LoadContext? context, string? bundleOwnerPath, params string?[] keys)
         {
             if (reader == null)
             {
@@ -612,6 +688,37 @@ namespace AssetStudio
             {
                 context.IsolatedResourceReaders.Add(reader);
                 return;
+            }
+
+            void StoreKeys()
+            {
+                var ownerKey = NormalizeBundleOwnerKey(bundleOwnerPath);
+                ConcurrentDictionary<string, BinaryReader>? scopedReaders = ownerKey != null
+                    ? bundleResourceFileReaders.GetOrAdd(ownerKey, static _ => new ConcurrentDictionary<string, BinaryReader>(StringComparer.OrdinalIgnoreCase))
+                    : null;
+
+                foreach (var key in keys)
+                {
+                    if (string.IsNullOrEmpty(key))
+                    {
+                        continue;
+                    }
+
+                    resourceFileReaders[key] = reader;
+                    var normalizedKey = NormalizeResourceKey(key);
+                    resourceFileReaders[normalizedKey] = reader;
+
+                    if (scopedReaders != null)
+                    {
+                        scopedReaders[key] = reader;
+                        scopedReaders[normalizedKey] = reader;
+                        var leafName = Path.GetFileName(normalizedKey);
+                        if (!string.IsNullOrEmpty(leafName))
+                        {
+                            scopedReaders[leafName] = reader;
+                        }
+                    }
+                }
             }
 
             if (context != null)
@@ -626,33 +733,13 @@ namespace AssetStudio
 
                     context.TrackedResourceReaders.Add(reader);
                     ownedResourceReaders.Add(reader);
-                    foreach (var key in keys)
-                    {
-                        if (string.IsNullOrEmpty(key))
-                        {
-                            continue;
-                        }
-
-                        resourceFileReaders[key] = reader;
-                        var normalizedKey = NormalizeResourceKey(key);
-                        resourceFileReaders[normalizedKey] = reader;
-                    }
+                    StoreKeys();
                 }
                 return;
             }
 
             ownedResourceReaders.Add(reader);
-            foreach (var key in keys)
-            {
-                if (string.IsNullOrEmpty(key))
-                {
-                    continue;
-                }
-
-                resourceFileReaders[key] = reader;
-                var normalizedKey = NormalizeResourceKey(key);
-                resourceFileReaders[normalizedKey] = reader;
-            }
+            StoreKeys();
         }
 
         private void DisposeResourceReaders()
@@ -674,7 +761,19 @@ namespace AssetStudio
                 }
             }
 
+            foreach (var scoped in bundleResourceFileReaders)
+            {
+                foreach (var entry in scoped.Value)
+                {
+                    if (entry.Value != null && disposed.Add(entry.Value))
+                    {
+                        entry.Value.Close();
+                    }
+                }
+            }
+
             resourceFileReaders.Clear();
+            bundleResourceFileReaders.Clear();
         }
 
         private System.Threading.ManualResetEventSlim GetAssetsFileLoadEvent(string? fileName)
@@ -865,7 +964,8 @@ namespace AssetStudio
                 allowCompanionResourceFiles: toReadFile.Length > 1,
                 explicitInputPaths: explicitPaths,
                 startGeneration: startGeneration,
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken,
+                lazyBlockDecompression: LazyLoading);
         }
 
         public async System.Threading.Tasks.Task LoadFilesForConnectionsAsync(params string?[] files)
@@ -907,7 +1007,8 @@ namespace AssetStudio
                 allowAutoDependencies: false,
                 allowExternalCascadeGuard: false,
                 serializedFilesOnly: true,
-                skipDecompressionCache: true);
+                skipDecompressionCache: true,
+                lazyBlockDecompression: LazyLoading);
         }
 
         public void LoadFilesForPreview(params string?[] files)
@@ -930,7 +1031,7 @@ namespace AssetStudio
             string?[] files,
             CancellationToken cancellationToken = default,
             bool includeCatalogDependenciesWhenLazy = false,
-            bool lazyBlockDecompression = false)
+            bool? lazyBlockDecompression = null)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -997,7 +1098,7 @@ namespace AssetStudio
                 explicitInput: toReadFile.Length == 1 ? toReadFile[0] : null,
                 cancellationToken: cancellationToken,
                 startGeneration: startGeneration,
-                lazyBlockDecompression: lazyBlockDecompression);
+                lazyBlockDecompression: lazyBlockDecompression ?? LazyLoading);
         }
 
         public void LoadFolder(string path)
@@ -1058,7 +1159,8 @@ namespace AssetStudio
                 allowAutoDependencies: false,
                 allowExternalCascadeGuard: false,
                 cancellationToken: cancellationToken,
-                startGeneration: startGeneration);
+                startGeneration: startGeneration,
+                lazyBlockDecompression: LazyLoading);
         }
 
         public AssetOperationResult<int> LoadFolderWithResult(string path, CancellationToken cancellationToken = default)
@@ -1135,7 +1237,8 @@ namespace AssetStudio
                 allowCompanionResourceFiles: true,
                 explicitInputPaths: null,
                 startGeneration: startGeneration,
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken,
+                lazyBlockDecompression: LazyLoading);
         }
 
         private async System.Threading.Tasks.Task YieldForUserInteractionIfNeededAsync(bool highPriority = false, CancellationToken cancellationToken = default)
@@ -1327,7 +1430,8 @@ namespace AssetStudio
             bool allowCompanionResourceFiles,
             HashSet<string>? explicitInputPaths,
             long startGeneration,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool lazyBlockDecompression = false)
         {
             LastSkippedExternalDependencyCount = 0;
             LoadContext? contextRef = null;
@@ -1337,6 +1441,7 @@ namespace AssetStudio
                 allowExternalCascadeGuard: allowExternalCascadeGuard,
                 serializedFilesOnly: serializedFilesOnly,
                 skipDecompressionCache: skipDecompressionCache,
+                lazyBlockDecompression: lazyBlockDecompression,
                 limits: ReaderLimits,
                 cancellationToken: cancellationToken,
                 sessionGeneration: startGeneration,
@@ -2201,7 +2306,7 @@ namespace AssetStudio
             }
         }
 
-        private void LoadAssetsFromMemory(FileReader reader, LoadContext context, string? originalPath, string? unityVersion = null)
+        private bool LoadAssetsFromMemory(FileReader reader, LoadContext context, string? originalPath, string? unityVersion = null)
         {
             var eventHandle = GetAssetsFileLoadEvent(reader.FileName);
             bool alreadyLoaded = !assetsFileListHash.TryAdd(reader.FileName, 0);
@@ -2227,6 +2332,13 @@ namespace AssetStudio
                         CheckStrippedVersion(assetsFile);
                     parsedVersion = assetsFile.unityVersion;
 
+                    if (context.LazyBlockDecompression && assetsFile.reader?.BaseStream is SubStream { BaseStream: UnityFsBlockStream })
+                    {
+                        var coldReader = assetsFile.reader.Clone();
+                        assetsFile.reader.Dispose();
+                        assetsFile.reader = coldReader;
+                    }
+
                     lock (loadLock)
                     {
                         if (IsCanceledOrSuperseded(context))
@@ -2240,6 +2352,7 @@ namespace AssetStudio
                     assetsFileListHash.TryAdd(assetsFile.fileName, 0);
                     GetAssetsFileLoadEvent(assetsFile.fileName).Set();
                     eventHandle.Set();
+                    return true;
                 }
                 catch (OperationCanceledException)
                 {
@@ -2262,6 +2375,7 @@ namespace AssetStudio
                         byteOffset: byteOffset);
                     reader.Dispose();
                     if (context.StrictInput) throw;
+                    return false;
                 }
             }
             else
@@ -2270,6 +2384,7 @@ namespace AssetStudio
                 reader.Dispose();
                 if (context.StrictInput)
                     throw new InvalidDataException($"Duplicate serialized file name '{reader.FileName}' in the input.");
+                return false;
             }
         }
 
@@ -2312,13 +2427,15 @@ namespace AssetStudio
 
                 try
                 {
+                    bool useDecompressionCache = !skipDecompressionCache && DecompressionCache != null;
+                    bool useLazyBlockDecompression = context.LazyBlockDecompression && !useDecompressionCache;
                     bundleFile = new BundleFile(
                         reader,
-                        decompressionCache: (skipDecompressionCache || context.LazyBlockDecompression) ? null : DecompressionCache,
+                        decompressionCache: useDecompressionCache ? DecompressionCache : null,
                         allowParallelDecompression: true,
                         lowMemoryThresholdOverride: null,
                         serializedFilesOnly: serializedFilesOnly,
-                        lazyBlockDecompression: context.LazyBlockDecompression,
+                        lazyBlockDecompression: useLazyBlockDecompression,
                         limits: bundleLimits,
                         memoryBudget: MemoryBudget,
                         readLargeBundlesInPlace: true);
@@ -2373,11 +2490,14 @@ namespace AssetStudio
                     }
                 }
                 var baseDir = Path.GetDirectoryName(reader.FullPath);
+                bool retainedAnyEntry = false;
                 for (int i = 0; i < bundleFile.fileList.Length; i++)
                 {
                     ThrowIfCanceledOrSuperseded(context);
                     var file = bundleFile.fileList[i];
-                    if (serializedFilesOnly && IsKnownResourceFileName(file.fileName ?? file.path))
+                    var nodeFlags = i < bundleFile.DirectoryNodes.Count ? bundleFile.DirectoryNodes[i].flags : 0u;
+                    bool isKnownResource = IsKnownResourceFileName(file.fileName ?? file.path);
+                    if (serializedFilesOnly && isKnownResource)
                     {
                         file.stream.Dispose();
                         handedOffCount = i + 1;
@@ -2385,6 +2505,21 @@ namespace AssetStudio
                     }
 
                     var dummyPath = BuildSafeContainerPath(baseDir, file.path);
+                    if (context.LazyBlockDecompression
+                        && !context.StrictInput
+                        && !serializedFilesOnly
+                        && (nodeFlags & 4) == 0
+                        && isKnownResource
+                        && file.stream is SubStream { BaseStream: UnityFsBlockStream })
+                    {
+                        // Avoid reading/decompressing the first block of .resS/.resource files during folder scan.
+                        var lazyResourceReader = new BinaryReader(file.stream);
+                        handedOffCount = i + 1;
+                        RegisterResourceFileReader(lazyResourceReader, context, effectivePath, file.fileName, file.path, dummyPath);
+                        retainedAnyEntry = true;
+                        continue;
+                    }
+
                     FileReader subReader;
                     try
                     {
@@ -2399,21 +2534,27 @@ namespace AssetStudio
                     handedOffCount = i + 1;
                     if (subReader.FileType == FileType.AssetsFile)
                     {
-                        LoadAssetsFromMemory(subReader, context, effectivePath, bundleFile.m_Header.unityRevision);
+                        if (LoadAssetsFromMemory(subReader, context, effectivePath, bundleFile.m_Header.unityRevision))
+                        {
+                            retainedAnyEntry = true;
+                        }
                     }
-                    else if (!context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) == 0 && subReader.FileType == FileType.BundleFile)
+                    else if (!context.StrictInput && (nodeFlags & 4) == 0 && subReader.FileType == FileType.BundleFile)
                     {
+                        retainedAnyEntry = true;
                         LoadBundleFile(subReader, context, effectivePath, containerDepth + 1);
                     }
-                    else if (!context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) == 0 && subReader.FileType == FileType.ZipFile)
+                    else if (!context.StrictInput && (nodeFlags & 4) == 0 && subReader.FileType == FileType.ZipFile)
                     {
+                        retainedAnyEntry = true;
                         LoadZipFile(subReader, context, containerDepth + 1);
                     }
-                    else if (!context.StrictInput && (bundleFile.DirectoryNodes[i].flags & 4) == 0 && subReader.FileType == FileType.WebFile)
+                    else if (!context.StrictInput && (nodeFlags & 4) == 0 && subReader.FileType == FileType.WebFile)
                     {
+                        retainedAnyEntry = true;
                         LoadWebFile(subReader, context, containerDepth + 1);
                     }
-                    else if ((context.StrictInput || context.ReportFailures) && (bundleFile.DirectoryNodes[i].flags & 4) != 0)
+                    else if ((context.StrictInput || context.ReportFailures) && (nodeFlags & 4) != 0)
                     {
                         subReader.Dispose();
                         throw new InvalidDataException($"Unrecognized serialized bundle entry '{file.path}'.");
@@ -2424,8 +2565,20 @@ namespace AssetStudio
                     }
                     else
                     {
-                        RegisterResourceFileReader(subReader, context, file.fileName, file.path, subReader.FullPath);
+                        if (context.LazyBlockDecompression && subReader.BaseStream is SubStream { BaseStream: UnityFsBlockStream })
+                        {
+                            var coldResourceReader = subReader.Clone();
+                            subReader.Dispose();
+                            subReader = coldResourceReader;
+                        }
+                        RegisterResourceFileReader(subReader, context, effectivePath, file.fileName, file.path, subReader.FullPath);
+                        retainedAnyEntry = true;
                     }
+                }
+
+                if (!retainedAnyEntry && bundleFile.BlocksStream != null)
+                {
+                    try { bundleFile.BlocksStream.Dispose(); } catch { }
                 }
 
                 LoadFollowingBundleSegments(reader, bundleFile, context, effectivePath, containerDepth);
@@ -2553,7 +2706,7 @@ namespace AssetStudio
                             LoadZipFile(subReader, context, containerDepth + 1);
                             break;
                         case FileType.ResourceFile:
-                            RegisterResourceFileReader(subReader, context, file.fileName, file.path, subReader.FullPath);
+                            RegisterResourceFileReader(subReader, context, reader.FullPath, file.fileName, file.path, subReader.FullPath);
                             break;
                         default:
                             subReader.Dispose();
@@ -2855,7 +3008,7 @@ namespace AssetStudio
             if (reader.FileType == FileType.ResourceFile)
             {
                 reader.Position = 0;
-                RegisterResourceFileReader(reader, context, entryName, entryPath, reader.FullPath);
+                RegisterResourceFileReader(reader, context, bundleOwnerPath: null, entryName, entryPath, reader.FullPath);
             }
             else
             {
@@ -4035,6 +4188,23 @@ namespace AssetStudio
                         if (resourceReadersToClose.Contains(pair.Value))
                         {
                             ((ICollection<KeyValuePair<string, BinaryReader>>)resourceFileReaders).Remove(pair);
+                        }
+                    }
+
+                    foreach (var ownerPair in bundleResourceFileReaders.ToArray())
+                    {
+                        var scoped = ownerPair.Value;
+                        foreach (var entry in scoped.ToArray())
+                        {
+                            if (resourceReadersToClose.Contains(entry.Value))
+                            {
+                                ((ICollection<KeyValuePair<string, BinaryReader>>)scoped).Remove(entry);
+                            }
+                        }
+
+                        if (scoped.IsEmpty)
+                        {
+                            bundleResourceFileReaders.TryRemove(ownerPair.Key, out _);
                         }
                     }
                 }
@@ -5543,6 +5713,7 @@ namespace AssetStudio
                 System.Threading.Interlocked.CompareExchange(ref lastGCCollectTime, currentTime, prevTime) == prevTime)
             {
                 EvictLruCachesAcrossAllManagers(150);
+                UnityFsBlockStream.TrimGlobalCache(0);
                 GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             }
 

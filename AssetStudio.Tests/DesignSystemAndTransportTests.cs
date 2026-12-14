@@ -16,7 +16,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void DesignSystemAxaml_DefinesLightAndDarkThemeDictionaries_AndIsIncludedInAppAxaml()
         {
-            var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+            var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
             var designSystemPath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Themes", "DesignSystem.axaml");
             var appAxamlPath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "App.axaml");
 

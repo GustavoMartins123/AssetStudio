@@ -56,6 +56,8 @@ namespace AssetStudio
         private long _selectionCacheBytes;
         private long _selectionCacheHits;
         private long _selectionCacheMisses;
+        private int _lastLargeSegmentIndex = -1;
+        private WeakReference<byte[]>? _lastLargeSegmentData;
 
         private readonly record struct SegmentCacheKey(long ReaderId, int SegmentIndex);
         private readonly record struct SegmentCacheEntry(SegmentCacheKey Key, byte[] Bytes);
@@ -937,7 +939,7 @@ namespace AssetStudio
             {
                 firstStage = ReadStage(definition, ShaderPreviewProgramKind.Vertex, uniquePrograms[0]);
             }
-            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !IsFatalProgramBlobException(ex))
             {
                 return false;
             }
@@ -949,7 +951,7 @@ namespace AssetStudio
                 {
                     otherStage = ReadStage(definition, ShaderPreviewProgramKind.Vertex, uniquePrograms[i]);
                 }
-                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !IsFatalProgramBlobException(ex))
                 {
                     return false;
                 }
@@ -1032,7 +1034,7 @@ namespace AssetStudio
         {
             if (!_hasProgramBlobData || _compressedBlob is not { })
             {
-                throw new InvalidDataException("Missing serialized Direct3D 11 program data.");
+                throw CreateFatalProgramBlobException("Missing serialized Direct3D 11 program data.");
             }
             int entrySize = ShaderSubProgramEntry.SerializedSize(_version);
             if (_segmentOffsets.Length == 0
@@ -1040,7 +1042,7 @@ namespace AssetStudio
                 || _segmentDecompressedLengths.Length != _segmentOffsets.Length
                 || (entrySize == 2 * sizeof(int) && _segmentOffsets.Length != 1))
             {
-                throw new InvalidDataException("Invalid serialized Direct3D 11 program segment table.");
+                throw CreateFatalProgramBlobException("Invalid serialized Direct3D 11 program segment table.");
             }
 
             ReadSegment(0, out byte[] tableBytes, out int tableLength, out bool rented);
@@ -1048,12 +1050,12 @@ namespace AssetStudio
             {
                 if (tableLength < sizeof(int))
                 {
-                    throw new InvalidDataException("Truncated serialized Direct3D 11 program table.");
+                    throw CreateFatalProgramBlobException("Truncated serialized Direct3D 11 program table.");
                 }
                 int count = BinaryPrimitives.ReadInt32LittleEndian(tableBytes.AsSpan(0, tableLength));
                 if (count < 0 || count > (tableLength - sizeof(int)) / entrySize)
                 {
-                    throw new InvalidDataException("Invalid serialized shader program table size.");
+                    throw CreateFatalProgramBlobException("Invalid serialized shader program table size.");
                 }
                 int tableByteLength = count * entrySize;
                 var entryTable = tableByteLength == 0 ? Array.Empty<byte>() : new byte[tableByteLength];
@@ -1076,15 +1078,21 @@ namespace AssetStudio
         {
             if (_compressedBlob is not { } compressed)
             {
-                throw new InvalidDataException("Missing serialized Direct3D 11 program data.");
+                throw CreateFatalProgramBlobException("Missing serialized Direct3D 11 program data.");
             }
 
             uint offset = _segmentOffsets[segment];
             uint compressedLength = _segmentCompressedLengths[segment];
             uint size = _segmentDecompressedLengths[segment];
-            if (size is 0 or > MaxBlobBytes || compressedLength == 0 || (ulong)offset + compressedLength > (ulong)compressed.Length)
+            // Validate structural bounds without imposing an artificial size ceiling on valid monolithic
+            // pre-2019.3 shader blobs, while rejecting impossible LZ4 expansion ratios from corrupt headers.
+            if (size == 0
+                || size > (uint)Array.MaxLength
+                || compressedLength == 0
+                || (ulong)offset + compressedLength > (ulong)compressed.Length
+                || (ulong)size > (ulong)compressedLength * 256UL + 64UL)
             {
-                throw new InvalidDataException($"Invalid bounds for serialized Direct3D 11 program segment {segment}.");
+                throw CreateFatalProgramBlobException($"Invalid bounds for serialized Direct3D 11 program segment {segment}.");
             }
 
             var cacheKey = new SegmentCacheKey(_readerId, segment);
@@ -1106,7 +1114,7 @@ namespace AssetStudio
                 var decoded = new byte[expectedSize];
                 if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), decoded) != decoded.Length)
                 {
-                    throw new InvalidDataException($"Serialized Direct3D 11 program segment {segment} could not be decompressed.");
+                    throw CreateFatalProgramBlobException($"Serialized Direct3D 11 program segment {segment} could not be decompressed.");
                 }
 
                 lock (s_segmentCacheLock)
@@ -1140,22 +1148,38 @@ namespace AssetStudio
                 return;
             }
 
-            var pooled = BigArrayPool<byte>.Shared.Rent(expectedSize);
-            try
+            // Large segments (> SharedSegmentCacheMaxBytes, e.g., monolithic Unity 5.5-2018.x blobs) bypass the
+            // strong shared LRU to keep its byte budget bounded, while using a per-reader WeakReference so
+            // consecutive stage/table reads on the same shader avoid repeated full-segment LZ4 decodes.
+            lock (_memoLock)
             {
-                if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), pooled.AsSpan(0, expectedSize)) != expectedSize)
+                if (_lastLargeSegmentIndex == segment
+                    && _lastLargeSegmentData != null
+                    && _lastLargeSegmentData.TryGetTarget(out var cachedLarge)
+                    && cachedLarge.Length == expectedSize)
                 {
-                    throw new InvalidDataException($"Serialized Direct3D 11 program segment {segment} could not be decompressed.");
+                    buffer = cachedLarge;
+                    length = expectedSize;
+                    rented = false;
+                    return;
                 }
-                buffer = pooled;
-                length = expectedSize;
-                rented = true;
             }
-            catch
+
+            var decodedLarge = new byte[expectedSize];
+            if (LZ4Codec.Decode(compressed.AsSpan((int)offset, (int)compressedLength), decodedLarge) != expectedSize)
             {
-                BigArrayPool<byte>.Shared.Return(pooled);
-                throw;
+                throw CreateFatalProgramBlobException($"Serialized Direct3D 11 program segment {segment} could not be decompressed.");
             }
+
+            lock (_memoLock)
+            {
+                _lastLargeSegmentIndex = segment;
+                _lastLargeSegmentData = new WeakReference<byte[]>(decodedLarge);
+            }
+
+            buffer = decodedLarge;
+            length = expectedSize;
+            rented = false;
         }
 
         private T ReadEntry<T>(uint index, Func<BinaryReader, T> read)

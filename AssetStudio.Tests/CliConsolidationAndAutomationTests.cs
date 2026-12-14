@@ -42,7 +42,7 @@ public sealed class CliConsolidationAndAutomationTests : IDisposable
     }
 
     // =========================================================================
-    // CLI-01: Unified GUI & CLI Export Services Parity
+    // Unified GUI & CLI Export Services Parity
     // =========================================================================
 
     [Fact]
@@ -339,7 +339,7 @@ public sealed class CliConsolidationAndAutomationTests : IDisposable
     }
 
     // =========================================================================
-    // CLI-03: Stable Automation Contract (SchemaVersion, Stdout Purity, Exit Codes)
+    // Stable Automation Contract (SchemaVersion, Stdout Purity, Exit Codes)
     // =========================================================================
 
     [Fact]
@@ -517,7 +517,7 @@ public sealed class CliConsolidationAndAutomationTests : IDisposable
     }
 
     // =========================================================================
-    // CLI-02: Release Packaging & Smoke Test Verification
+    // Release Packaging & Smoke Test Verification
     // =========================================================================
 
     [Fact]

@@ -1042,14 +1042,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     case FramePatchKind.HdrpEnvLightSkyEnabled:
                     {
-                        uint enabled = frameCtx.HasHdrpSky ? 1u : 0u;
+                        uint enabled = frameCtx.HasHdrpLightingIbl ? 1u : 0u;
                         if (p.ParamType is 0 or 3) WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(enabled, 0f, 0f, 0f));
                         else WriteUInt32VectorRaw(dest, p.Offset, p.Columns, enabled);
                         break;
                     }
                     case FramePatchKind.HdrpEnableSkyReflection:
                     {
-                        uint enabled = frameCtx.HasHdrpSky ? 1u : 0u;
+                        uint enabled = frameCtx.HasHdrpLightingIbl ? 1u : 0u;
                         if (p.ParamType is 0 or 3) WriteVectorRaw(dest, p.Offset, p.Columns, new NumericsVector4(enabled, 0f, 0f, 0f));
                         else WriteUInt32VectorRaw(dest, p.Offset, p.Columns, enabled);
                         break;

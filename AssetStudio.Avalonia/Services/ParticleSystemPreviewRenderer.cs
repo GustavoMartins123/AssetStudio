@@ -26,10 +26,10 @@ public sealed class ParticleCameraState
         Target = center;
         YawDeg = 35f;
         PitchDeg = 20f;
-        float safeRadius = Math.Clamp(radius, 0.75f, 5000f);
+        float safeRadius = Math.Clamp(radius, 0.12f, 5000f);
         float halfFovRad = Math.Clamp(FovDeg, 15f, 120f) * 0.5f * Deg2Rad;
         float fitDistance = safeRadius / MathF.Sin(halfFovRad);
-        Distance = Math.Clamp(fitDistance * 0.95f, 2.5f, 15000f);
+        Distance = Math.Clamp(fitDistance * 0.95f, 0.45f, 15000f);
     }
 
     public void OrbitDelta(float dx, float dy)
@@ -52,7 +52,7 @@ public sealed class ParticleCameraState
             return;
         }
         float factor = MathF.Pow(0.88f, Math.Clamp(wheelDelta, -10f, 10f));
-        Distance = Math.Clamp(Distance * factor, 0.5f, 25000f);
+        Distance = Math.Clamp(Distance * factor, 0.15f, 25000f);
     }
 
     public void GetBasis(out Vector3 camPos, out Vector3 right, out Vector3 up, out Vector3 forward)
@@ -359,7 +359,14 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                 _ => SKBlendMode.SrcOver
             };
 
-            var combinedColor = part.CurrentColor * spec.MaterialTint;
+            var particleColor = part.CurrentColor;
+            if (spec.IsDistortionOnly && particleColor.W > 0.002f)
+            {
+                // Distortion shaders store UV offset strength (often 0.02..0.08) in vertex alpha rather than opacity;
+                // remap non-zero distortion strength to a visible translucent refraction response.
+                particleColor.W = Math.Clamp(MathF.Sqrt(Math.Clamp(particleColor.W, 0f, 1f)), 0.40f, 1f);
+            }
+            var combinedColor = particleColor * spec.MaterialTint;
             float alpha = Math.Clamp(combinedColor.W, 0f, 1f);
             if (alpha <= 0.002f)
             {
@@ -795,7 +802,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ParticleBlendMode effectiveBlend)
     {
         float pxPerUnit = focal / viewZ;
-        float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
+        float minPx = MathF.Max(3.0f, spec.MinParticleSize * viewportHeight);
         float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.90f, spec.MaxParticleSize * viewportHeight));
 
         float drawW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
@@ -851,7 +858,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ParticleBlendMode effectiveBlend)
     {
         float pxPerUnit = focal / viewZ;
-        float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
+        float minPx = MathF.Max(3.0f, spec.MinParticleSize * viewportHeight);
         float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.85f, spec.MaxParticleSize * viewportHeight));
         float baseW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
         float baseH = Math.Clamp(MathF.Abs(part.Size.Y) * pxPerUnit, minPx, maxPx);
@@ -1187,12 +1194,28 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         // Back-to-front painter's sort so overlapping 3D mesh particle faces compose cleanly
         sortedTris.Sort(static (a, b) => b.AvgZ.CompareTo(a.AvgZ));
         var colors = new SKColor[sortedTris.Count * 3];
+        float minSx = float.PositiveInfinity;
+        float maxSx = float.NegativeInfinity;
+        float minSy = float.PositiveInfinity;
+        float maxSy = float.NegativeInfinity;
         for (int t = 0; t < sortedTris.Count; t++)
         {
             var tri = sortedTris[t];
             outPositions.Add(tri.P0);
             outPositions.Add(tri.P1);
             outPositions.Add(tri.P2);
+            if (tri.P0.X < minSx) minSx = tri.P0.X;
+            if (tri.P0.X > maxSx) maxSx = tri.P0.X;
+            if (tri.P0.Y < minSy) minSy = tri.P0.Y;
+            if (tri.P0.Y > maxSy) maxSy = tri.P0.Y;
+            if (tri.P1.X < minSx) minSx = tri.P1.X;
+            if (tri.P1.X > maxSx) maxSx = tri.P1.X;
+            if (tri.P1.Y < minSy) minSy = tri.P1.Y;
+            if (tri.P1.Y > maxSy) maxSy = tri.P1.Y;
+            if (tri.P2.X < minSx) minSx = tri.P2.X;
+            if (tri.P2.X > maxSx) maxSx = tri.P2.X;
+            if (tri.P2.Y < minSy) minSy = tri.P2.Y;
+            if (tri.P2.Y > maxSy) maxSy = tri.P2.Y;
             outTexCoords.Add(tri.T0);
             outTexCoords.Add(tri.T1);
             outTexCoords.Add(tri.T2);
@@ -1200,6 +1223,22 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             colors[ci] = baseColor;
             colors[ci + 1] = baseColor;
             colors[ci + 2] = baseColor;
+        }
+
+        // Keep sub-pixel 3D mesh particles (e.g. tiny splashes scattered across large fields) visible
+        // instead of vanishing between pixel centers during triangle rasterization.
+        float projectedSpan = MathF.Max(maxSx - minSx, maxSy - minSy);
+        const float minMeshSpanPx = 4.0f;
+        if (projectedSpan > 1e-4f && projectedSpan < minMeshSpanPx && outPositions.Count > 0)
+        {
+            float cx = (minSx + maxSx) * 0.5f;
+            float cy = (minSy + maxSy) * 0.5f;
+            float expand = minMeshSpanPx / projectedSpan;
+            for (int i = 0; i < outPositions.Count; i++)
+            {
+                var p = outPositions[i];
+                outPositions[i] = new SKPoint(cx + (p.X - cx) * expand, cy + (p.Y - cy) * expand);
+            }
         }
 
         using var skVerts = SKVertices.CreateCopy(
@@ -1283,7 +1322,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ParticleBlendMode effectiveBlend)
     {
         float pxPerUnit = focal / viewZ;
-        float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
+        float minPx = MathF.Max(3.0f, spec.MinParticleSize * viewportHeight);
         float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.90f, spec.MaxParticleSize * viewportHeight));
 
         float drawW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
@@ -1328,7 +1367,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ParticleBlendMode effectiveBlend)
     {
         float pxPerUnit = focal / viewZ;
-        float minPx = MathF.Max(1.5f, spec.MinParticleSize * viewportHeight);
+        float minPx = MathF.Max(3.0f, spec.MinParticleSize * viewportHeight);
         float maxPx = MathF.Max(minPx, MathF.Min(viewportHeight * 0.85f, spec.MaxParticleSize * viewportHeight));
         float baseW = Math.Clamp(MathF.Abs(part.Size.X) * pxPerUnit, minPx, maxPx);
         float baseH = Math.Clamp(MathF.Abs(part.Size.Y) * pxPerUnit, minPx, maxPx);
@@ -1727,6 +1766,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         }
 
         Span<SimulatedTrailVertex> trailVerts = stackalloc SimulatedTrailVertex[64];
+        Span<Vector4> ribbonVertexColors = stackalloc Vector4[64];
+        Span<int> ribbonIndices = stackalloc int[64];
         Span<SKPoint> projectedScreen = stackalloc SKPoint[64];
         Span<float> projectedZ = stackalloc float[64];
         Span<float> arcLengths = stackalloc float[64];
@@ -1806,6 +1847,44 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                     continue;
                 }
 
+                // In Ribbon mode (Mode == 1), each ribbon vertex corresponds to a live particle sorted oldest->newest.
+                // Sample per-vertex particle colors directly so an age=0 head particle with ColorOverLifetime(0).A == 0
+                // never wipes out the entire ribbon.
+                bool hasPerVertexColors = false;
+                if (trails.Mode == 1 && trails.InheritParticleColor)
+                {
+                    int ribbonCount = Math.Clamp(trails.RibbonCount, 1, 64);
+                    var emitterParticles = simulator.GetEmitterParticles(e);
+                    int found = 0;
+                    for (int p = 0; p < emitterParticles.Length && found < count; p++)
+                    {
+                        if (emitterParticles[p].Alive && (p % ribbonCount) == t)
+                        {
+                            ribbonIndices[found++] = p;
+                        }
+                    }
+                    if (found == count)
+                    {
+                        for (int a = 1; a < found; a++)
+                        {
+                            int key = ribbonIndices[a];
+                            float keyAge = emitterParticles[key].Age;
+                            int b = a - 1;
+                            while (b >= 0 && emitterParticles[ribbonIndices[b]].Age < keyAge)
+                            {
+                                ribbonIndices[b + 1] = ribbonIndices[b];
+                                b--;
+                            }
+                            ribbonIndices[b + 1] = key;
+                        }
+                        for (int k = 0; k < found; k++)
+                        {
+                            ribbonVertexColors[k] = emitterParticles[ribbonIndices[k]].CurrentColor;
+                        }
+                        hasPerVertexColors = true;
+                    }
+                }
+
                 // Split into contiguous in-front-of-camera runs so points behind NearClip never create screen spikes
                 int runStart = 0;
                 while (runStart < count)
@@ -1848,6 +1927,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                             trails,
                             in meta,
                             trailVerts.Slice(runStart, runLen),
+                            hasPerVertexColors ? ribbonVertexColors.Slice(runStart, runLen) : ReadOnlySpan<Vector4>.Empty,
                             projectedScreen.Slice(0, runLen),
                             projectedZ.Slice(0, runLen),
                             arcLengths.Slice(0, runLen),
@@ -1876,6 +1956,7 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         ParticleTrailModule trails,
         in SimulatedTrailMetadata meta,
         ReadOnlySpan<SimulatedTrailVertex> runVerts,
+        ReadOnlySpan<Vector4> perVertexParticleColors,
         ReadOnlySpan<SKPoint> screenPts,
         ReadOnlySpan<float> viewZs,
         ReadOnlySpan<float> arcLengths,
@@ -1895,8 +1976,9 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
         float totalArc = arcLengths[runLen - 1];
         bool useArcFraction = totalArc > 1e-4f;
+        bool usePerVertexColor = perVertexParticleColors.Length == runLen;
         Vector4 baseLifeColor = trails.ColorOverLifetime.Evaluate(meta.ParticleLifeT, meta.TrailRand) * trailTint;
-        if (trails.InheritParticleColor)
+        if (trails.InheritParticleColor && !usePerVertexColor)
         {
             baseLifeColor *= meta.ParticleColor;
         }
@@ -1961,9 +2043,12 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                 : widthCurve;
             float halfWidthPx = widthCurve <= 1e-4f
                 ? 0f
-                : Math.Clamp((worldWidth * 0.5f) * (focal / viewZs[k]), 0.75f, viewportHeight * 0.35f);
+                : Math.Clamp((worldWidth * 0.5f) * (focal / viewZs[k]), 1.25f, viewportHeight * 0.35f);
 
-            Vector4 vertColor = baseLifeColor * trails.ColorOverTrail.Evaluate(trailT, meta.TrailRand);
+            Vector4 vertBaseColor = usePerVertexColor
+                ? baseLifeColor * perVertexParticleColors[k]
+                : baseLifeColor;
+            Vector4 vertColor = vertBaseColor * trails.ColorOverTrail.Evaluate(trailT, meta.TrailRand);
             // Smooth fade on the oldest 10% of vertex lifetime so expiring tail segments never pop harshly
             if (runVerts[k].Lifetime > 1e-4f)
             {

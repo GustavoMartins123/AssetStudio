@@ -579,7 +579,7 @@ namespace AssetStudio.Tests
                     Assert.DoesNotContain("SM_Tower_LOD1", meshNames);
                 }
 
-                // Verify SCENE-11 Manifest (.manifest.json)
+                // Verify Scene Export Manifest (.manifest.json)
                 var expectedManifestPath = Path.Combine(tempRoot, "TownSquare_LOD0.manifest.json");
                 Assert.Equal(expectedManifestPath, lod0Result.ManifestPath);
                 Assert.True(File.Exists(expectedManifestPath));

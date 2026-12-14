@@ -26,10 +26,11 @@ public sealed class ParticleAssetResolver
 
 public static class ParticleSystemPreviewBuilder
 {
-    public const int MaxCollectedEmitters = 64;
     private const int MaxMeshPreviewTriangles = 1500;
     private const string StrippedFallbackNotice =
         "TypeTree stripped for ParticleSystem \u2014 rendering material preview with default emitter. Load a .tpk TypeTree schema for full module curves.";
+
+    private const int PrimaryColorTextureSlotCount = 46;
 
     private static readonly string[] PriorityTexturePropertyNames =
     {
@@ -40,15 +41,37 @@ public static class ParticleSystemPreviewBuilder
         "_Main",
         "_Main_Tex",
         "_MainTexture",
+        "_Texture2D",
+        "_BaseTex",
+        "_ColorTex",
         "_ParticleTex",
+        "_SpriteTex",
+        "_SpriteMap",
         "_Flipbook",
         "_FlipbookTex",
         "_Diffuse",
+        "_DiffuseTex",
+        "_DiffuseMap",
         "_Albedo",
+        "_AlbedoTex",
+        "_AlbedoMap",
         "_EmissiveColorMap",
+        "_EmissiveTex",
+        "_EmissiveMap",
+        "_GlowTex",
+        "_GlowMap",
+        "_SparkTex",
+        "_SparkMap",
+        "_TrailTex",
+        "_TrailMap",
+        "_RibbonTex",
+        "_RibbonMap",
         "_FireTex",
+        "_FireTexture",
         "_FlameTex",
+        "_FlameTexture",
         "_SmokeTex",
+        "_SmokeTexture",
         "_FoamTex",
         "_FoamMap",
         "_FoamTexture",
@@ -64,6 +87,7 @@ public static class ParticleSystemPreviewBuilder
         "_PatternTex",
         "_PatternMap",
         "_Main02",
+        "_MainTex2",
         "_Tex",
         "_Texture",
         "_NoiseTex",
@@ -378,13 +402,15 @@ public static class ParticleSystemPreviewBuilder
                 if (tr != null)
                 {
                     ExtractTransform(tr, out localPos, out localRot, out localScale);
-                    worldMatrix = BuildLocalMatrix(NumVec3.Zero, localRot, localScale);
+                    var previewScale = SanitizeRootPreviewScale(localScale);
+                    worldMatrix = BuildLocalMatrix(NumVec3.Zero, localRot, previewScale);
                 }
             }
             else if (TryFindTransform(ownerGo, resolver, out var tr) && tr != null)
             {
                 ExtractTransform(tr, out localPos, out localRot, out localScale);
-                worldMatrix = BuildLocalMatrix(NumVec3.Zero, localRot, localScale);
+                var previewScale = SanitizeRootPreviewScale(localScale);
+                worldMatrix = BuildLocalMatrix(NumVec3.Zero, localRot, previewScale);
             }
         }
 
@@ -400,12 +426,13 @@ public static class ParticleSystemPreviewBuilder
             worldMatrix,
             textures,
             meshCache,
-            resolver);
+            resolver,
+            ownerGo);
 
         var emitters = new List<ParticleEmitterSpec> { spec };
         var emitterSourceFiles = new List<SerializedFile?> { particleSystemObj.assetsFile };
         CollectReferencedSubEmitters(emitters, emitterSourceFiles, textures, meshCache, resolver);
-        ResolveSubEmitterLinks(emitters, emitterSourceFiles);
+        ResolveSubEmitterLinks(emitters, emitterSourceFiles, resolver);
         return FinalizeDocument(
             title: name,
             sourceFileName: particleSystemObj.assetsFile?.fileName ?? string.Empty,
@@ -457,7 +484,7 @@ public static class ParticleSystemPreviewBuilder
         var queue = new Queue<(GameObject Go, NumMat4 ParentWorld, bool ParentActive, bool IsRoot)>();
         queue.Enqueue((rootGo, NumMat4.Identity, true, true));
 
-        while (queue.Count > 0 && emitters.Count < MaxCollectedEmitters)
+        while (queue.Count > 0)
         {
             var (go, parentWorld, parentActive, isRoot) = queue.Dequeue();
             if (!visited.Add((go.assetsFile, go.m_PathID)))
@@ -477,8 +504,10 @@ public static class ParticleSystemPreviewBuilder
 
             // Center root at origin so scene-placed VFX appear right on the preview grid,
             // while preserving root rotation/scale and all child relative offsets.
+            // If a scene-placed VFX root is authored at zero scale (animated up at runtime),
+            // promote the root preview scale to unit scale so particles remain inspectable.
             NumMat4 worldMatrix = isRoot
-                ? BuildLocalMatrix(NumVec3.Zero, localRot, localScale)
+                ? BuildLocalMatrix(NumVec3.Zero, localRot, SanitizeRootPreviewScale(localScale))
                 : BuildLocalMatrix(localPos, localRot, localScale) * parentWorld;
 
             bool isActive = parentActive && go.m_IsActive;
@@ -501,13 +530,14 @@ public static class ParticleSystemPreviewBuilder
                     worldMatrix,
                     textures,
                     meshCache,
-                    resolver);
+                    resolver,
+                    go);
                 emitters.Add(spec);
                 emitterSourceFiles.Add(psObj.assetsFile);
             }
             else if (psrObj != null && isRoot)
             {
-                var rInfo = ExtractRendererInfo(psrObj, textures, meshCache, resolver);
+                var rInfo = ExtractRendererInfo(psrObj, textures, meshCache, resolver, go);
                 string emitterName = !string.IsNullOrWhiteSpace(go.m_Name)
                     ? go.m_Name
                     : $"ParticleSystemRenderer_{psrObj.m_PathID}";
@@ -549,7 +579,7 @@ public static class ParticleSystemPreviewBuilder
         }
 
         CollectReferencedSubEmitters(emitters, emitterSourceFiles, textures, meshCache, resolver);
-        ResolveSubEmitterLinks(emitters, emitterSourceFiles);
+        ResolveSubEmitterLinks(emitters, emitterSourceFiles, resolver);
 
         string title = !string.IsNullOrWhiteSpace(rootGo.m_Name)
             ? rootGo.m_Name
@@ -570,10 +600,11 @@ public static class ParticleSystemPreviewBuilder
         NumMat4 worldMatrix,
         Dictionary<string, SKBitmap> textures,
         Dictionary<string, ParticleMeshWireframe?> meshCache,
-        ParticleAssetResolver? resolver)
+        ParticleAssetResolver? resolver,
+        GameObject? ownerGo = null)
     {
         var rendererInfo = rendererObj != null
-            ? ExtractRendererInfo(rendererObj, textures, meshCache, resolver)
+            ? ExtractRendererInfo(rendererObj, textures, meshCache, resolver, ownerGo)
             : new RendererInfo();
 
         var psFields = ReadFieldsWithFallback(psObj, resolver);
@@ -1240,7 +1271,8 @@ public static class ParticleSystemPreviewBuilder
         AsObject rendererObj,
         Dictionary<string, SKBitmap> textures,
         Dictionary<string, ParticleMeshWireframe?> meshCache,
-        ParticleAssetResolver? resolver)
+        ParticleAssetResolver? resolver,
+        GameObject? ownerGo = null)
     {
         var info = new RendererInfo();
         var fields = ReadFieldsWithFallback(rendererObj, resolver);
@@ -1395,7 +1427,7 @@ public static class ParticleSystemPreviewBuilder
 
         if (material != null)
         {
-            var extracted = ExtractMaterialResult(material, textures, resolver);
+            var extracted = ExtractMaterialResult(material, textures, resolver, isTrailMaterial: false);
             info.MaterialName = extracted.MaterialName;
             info.ShaderName = extracted.ShaderName;
             info.DetectedBlendMode = extracted.DetectedBlendMode;
@@ -1408,7 +1440,12 @@ public static class ParticleSystemPreviewBuilder
 
         if (trailMaterial != null)
         {
-            info.TrailMaterial = ExtractMaterialResult(trailMaterial, textures, resolver);
+            info.TrailMaterial = ExtractMaterialResult(trailMaterial, textures, resolver, isTrailMaterial: true);
+        }
+
+        if (mesh == null && info.RenderMode == ParticleRenderMode.Mesh && ownerGo != null)
+        {
+            mesh = TryResolveMeshFromOwnerGameObject(ownerGo, resolver);
         }
 
         if (mesh != null)
@@ -1420,6 +1457,11 @@ public static class ParticleSystemPreviewBuilder
                 meshCache[meshCacheKey] = wireframe;
             }
             info.MeshPreview = wireframe;
+        }
+
+        if (info.RenderMode == ParticleRenderMode.Mesh && (info.MeshPreview == null || info.MeshPreview.TriangleIndices.Length < 3))
+        {
+            info.MeshPreview = CreateFallbackMeshParticleGeometry();
         }
 
         return info;
@@ -1445,7 +1487,8 @@ public static class ParticleSystemPreviewBuilder
     private static MaterialExtractResult ExtractMaterialResult(
         Material material,
         Dictionary<string, SKBitmap> textures,
-        ParticleAssetResolver? resolver)
+        ParticleAssetResolver? resolver,
+        bool isTrailMaterial = false)
     {
         var info = new MaterialExtractResult
         {
@@ -1501,8 +1544,8 @@ public static class ParticleSystemPreviewBuilder
                             mainSlotName = texEnvs[i].Key;
                             mainTexEnv = texEnvs[i].Value;
                             mainTex2D = t2d;
-                            // First 16 slots are dedicated primary diffuse/sprite maps (before noise/flow/detail fallbacks)
-                            mainFromPrimaryColorSlot = p < 30;
+                            // Dedicated primary diffuse/sprite/emissive/foam/trail slots (before noise/flow/detail fallbacks)
+                            mainFromPrimaryColorSlot = p < PrimaryColorTextureSlotCount;
                             break;
                         }
                     }
@@ -1854,6 +1897,70 @@ public static class ParticleSystemPreviewBuilder
                     info.TextureKey = texKey;
                 }
             }
+        }
+
+        // Last-resort Fallback Pass 5: when no 2D texture existed at all in m_TexEnvs,
+        // accept a non-auxiliary thin/1D ramp texture if the material explicitly binds one.
+        if (info.TextureKey == null && props.m_TexEnvs is { Length: > 0 } rampFallbackEnvs)
+        {
+            for (int i = 0; i < rampFallbackEnvs.Length; i++)
+            {
+                string slotKey = rampFallbackEnvs[i].Key;
+                if (IsHardExcludedTextureSlot(slotKey)
+                    && !slotKey.Contains("Gradient", StringComparison.OrdinalIgnoreCase)
+                    && !slotKey.Contains("Ramp", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var env = rampFallbackEnvs[i].Value;
+                if (env?.m_Texture is { IsNull: false } texPtr
+                    && ResolvePPtr(material.assetsFile, texPtr.m_FileID, texPtr.m_PathID, resolver) is Texture2D rampTex
+                    && rampTex.m_Width > 0 && rampTex.m_Height > 0)
+                {
+                    string rampKey = $"{rampTex.assetsFile?.fileName ?? string.Empty}:{rampTex.m_PathID}:ramp";
+                    if (!textures.ContainsKey(rampKey))
+                    {
+                        try
+                        {
+                            using var rawBmp = rampTex.ConvertToImage(flip: true);
+                            if (rawBmp != null)
+                            {
+                                textures[rampKey] = NormalizeParticleTexture(rawBmp, false, info.DetectedBlendMode == ParticleBlendMode.Additive);
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore unreadable ramp texture
+                        }
+                    }
+                    if (textures.ContainsKey(rampKey))
+                    {
+                        info.TextureKey = rampKey;
+                        ExtractSlotTilingOffset(material, slotKey, env, out var rScale, out var rOffset);
+                        info.TextureScale = rScale;
+                        info.TextureOffset = rOffset;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Unity built-in default sprite/line/particle materials (e.g. Sprites-Default, Default-Line,
+        // Default-Particle, Default-ParticleSystem) serialize _MainTex=null and rely on Unity's internal
+        // default sprite/ribbon textures at runtime. Bind a matching procedural built-in texture.
+        if (info.TextureKey == null && IsUnityBuiltInDefaultMaterial(info.MaterialName, info.ShaderName))
+        {
+            bool useRibbon = isTrailMaterial
+                || info.MaterialName.Contains("Line", StringComparison.OrdinalIgnoreCase)
+                || info.MaterialName.Contains("Trail", StringComparison.OrdinalIgnoreCase);
+            string builtinKey = useRibbon ? "builtin:default_ribbon" : "builtin:default_particle";
+            if (!textures.ContainsKey(builtinKey))
+            {
+                textures[builtinKey] = useRibbon
+                    ? CreateBuiltInSoftRibbonBitmap(64, 64)
+                    : CreateBuiltInSoftParticleBitmap(64);
+            }
+            info.TextureKey = builtinKey;
         }
 
         return info;
@@ -3041,6 +3148,160 @@ public static class ParticleSystemPreviewBuilder
         }
     }
 
+    private static Mesh? TryResolveMeshFromOwnerGameObject(GameObject ownerGo, ParticleAssetResolver? resolver)
+    {
+        if (ownerGo.m_MeshFilter?.m_Mesh is { IsNull: false } directMeshPtr)
+        {
+            if (ResolvePPtr(ownerGo.m_MeshFilter.assetsFile ?? ownerGo.assetsFile, directMeshPtr.m_FileID, directMeshPtr.m_PathID, resolver) is Mesh directMesh)
+            {
+                return directMesh;
+            }
+        }
+
+        if (ownerGo.m_Components != null)
+        {
+            for (int i = 0; i < ownerGo.m_Components.Length; i++)
+            {
+                var ptr = ownerGo.m_Components[i];
+                if (ptr == null || ptr.IsNull)
+                {
+                    continue;
+                }
+                if (ResolvePPtr(ownerGo.assetsFile, ptr.m_FileID, ptr.m_PathID, resolver) is MeshFilter mf
+                    && mf.m_Mesh is { IsNull: false } mfPtr
+                    && ResolvePPtr(mf.assetsFile ?? ownerGo.assetsFile, mfPtr.m_FileID, mfPtr.m_PathID, resolver) is Mesh mfMesh)
+                {
+                    return mfMesh;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static ParticleMeshWireframe CreateFallbackMeshParticleGeometry()
+    {
+        // Unit crossed-plane / quad fallback for Mesh-mode emitters whose m_Mesh slot is unset or bound at runtime.
+        return new ParticleMeshWireframe
+        {
+            Vertices = new[]
+            {
+                new NumVec3(-0.5f, -0.5f, 0f),
+                new NumVec3(0.5f, -0.5f, 0f),
+                new NumVec3(0.5f, 0.5f, 0f),
+                new NumVec3(-0.5f, 0.5f, 0f),
+                new NumVec3(0f, -0.5f, -0.5f),
+                new NumVec3(0f, -0.5f, 0.5f),
+                new NumVec3(0f, 0.5f, 0.5f),
+                new NumVec3(0f, 0.5f, -0.5f)
+            },
+            TriangleIndices = new[]
+            {
+                0, 1, 2, 0, 2, 3,
+                4, 5, 6, 4, 6, 7
+            },
+            UVs = new[]
+            {
+                new NumVec2(0f, 0f),
+                new NumVec2(1f, 0f),
+                new NumVec2(1f, 1f),
+                new NumVec2(0f, 1f),
+                new NumVec2(0f, 0f),
+                new NumVec2(1f, 0f),
+                new NumVec2(1f, 1f),
+                new NumVec2(0f, 1f)
+            },
+            BoundsRadius = 0.7071f
+        };
+    }
+
+    private static bool IsUnityBuiltInDefaultMaterial(string? materialName, string? shaderName)
+    {
+        if (!string.IsNullOrWhiteSpace(materialName))
+        {
+            if (materialName.Equals("Sprites-Default", StringComparison.OrdinalIgnoreCase)
+                || materialName.Equals("Default-Line", StringComparison.OrdinalIgnoreCase)
+                || materialName.Equals("Default-Particle", StringComparison.OrdinalIgnoreCase)
+                || materialName.Equals("Default-ParticleSystem", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(shaderName))
+        {
+            if (shaderName.Equals("Sprites/Default", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Equals("Particles/Standard Unlit", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static SKBitmap CreateBuiltInSoftRibbonBitmap(int width, int height)
+    {
+        var bmp = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
+        var span = bmp.GetPixelSpan();
+        int rowBytes = bmp.RowBytes;
+        for (int y = 0; y < height; y++)
+        {
+            float v = (y + 0.5f) / height;
+            float edgeDist = MathF.Abs(v - 0.5f) * 2f;
+            float falloff = Math.Clamp(1f - edgeDist * edgeDist, 0f, 1f);
+            byte a = (byte)Math.Clamp((int)MathF.Round(falloff * 255f), 0, 255);
+            int row = y * rowBytes;
+            for (int x = 0; x < width; x++)
+            {
+                int i = row + x * 4;
+                span[i] = a;
+                span[i + 1] = a;
+                span[i + 2] = a;
+                span[i + 3] = a;
+            }
+        }
+        return bmp;
+    }
+
+    private static SKBitmap CreateBuiltInSoftParticleBitmap(int size)
+    {
+        var bmp = new SKBitmap(new SKImageInfo(size, size, SKColorType.Bgra8888, SKAlphaType.Premul));
+        var span = bmp.GetPixelSpan();
+        int rowBytes = bmp.RowBytes;
+        float half = size * 0.5f;
+        for (int y = 0; y < size; y++)
+        {
+            float dy = (y + 0.5f - half) / half;
+            int row = y * rowBytes;
+            for (int x = 0; x < size; x++)
+            {
+                float dx = (x + 0.5f - half) / half;
+                float r2 = dx * dx + dy * dy;
+                float falloff = r2 >= 1f ? 0f : MathF.Pow(1f - r2, 1.5f);
+                byte a = (byte)Math.Clamp((int)MathF.Round(falloff * 255f), 0, 255);
+                int i = row + x * 4;
+                span[i] = a;
+                span[i + 1] = a;
+                span[i + 2] = a;
+                span[i + 3] = a;
+            }
+        }
+        return bmp;
+    }
+
+    private static NumVec3 SanitizeRootPreviewScale(NumVec3 scale)
+    {
+        float ax = float.IsFinite(scale.X) ? MathF.Abs(scale.X) : 0f;
+        float ay = float.IsFinite(scale.Y) ? MathF.Abs(scale.Y) : 0f;
+        float az = float.IsFinite(scale.Z) ? MathF.Abs(scale.Z) : 0f;
+        if (ax < 1e-4f && ay < 1e-4f && az < 1e-4f)
+        {
+            return NumVec3.One;
+        }
+        return scale;
+    }
+
     private static void CollectReferencedSubEmitters(
         List<ParticleEmitterSpec> emitters,
         List<SerializedFile?> emitterSourceFiles,
@@ -3048,7 +3309,7 @@ public static class ParticleSystemPreviewBuilder
         Dictionary<string, ParticleMeshWireframe?> meshCache,
         ParticleAssetResolver? resolver)
     {
-        if (emitters.Count == 0 || emitters.Count >= MaxCollectedEmitters)
+        if (emitters.Count == 0)
         {
             return;
         }
@@ -3062,8 +3323,8 @@ public static class ParticleSystemPreviewBuilder
             }
         }
 
-        // BFS over newly discovered external/sibling sub-emitter ParticleSystems
-        for (int i = 0; i < emitters.Count && emitters.Count < MaxCollectedEmitters; i++)
+        // BFS over newly discovered external/sibling sub-emitter ParticleSystems (cycle-guarded by existing set)
+        for (int i = 0; i < emitters.Count; i++)
         {
             var spec = emitters[i];
             var ownerFile = emitterSourceFiles[i];
@@ -3072,7 +3333,7 @@ public static class ParticleSystemPreviewBuilder
                 continue;
             }
 
-            for (int s = 0; s < spec.SubEmitters.SubEmitters.Count && emitters.Count < MaxCollectedEmitters; s++)
+            for (int s = 0; s < spec.SubEmitters.SubEmitters.Count; s++)
             {
                 var sub = spec.SubEmitters.SubEmitters[s];
                 if (sub.TargetParticleSystemPathId == 0)
@@ -3113,7 +3374,7 @@ public static class ParticleSystemPreviewBuilder
                     if (subTr != null)
                     {
                         ExtractTransform(subTr, out subLocalPos, out subLocalRot, out subLocalScale);
-                        subWorldMatrix = BuildLocalMatrix(NumVec3.Zero, subLocalRot, subLocalScale);
+                        subWorldMatrix = BuildLocalMatrix(NumVec3.Zero, subLocalRot, SanitizeRootPreviewScale(subLocalScale));
                     }
                 }
 
@@ -3129,7 +3390,8 @@ public static class ParticleSystemPreviewBuilder
                     subWorldMatrix,
                     textures,
                     meshCache,
-                    resolver);
+                    resolver,
+                    subOwnerGo);
 
                 emitters.Add(subSpec);
                 emitterSourceFiles.Add(targetObj.assetsFile);
@@ -3150,11 +3412,14 @@ public static class ParticleSystemPreviewBuilder
         {
             files.Add(null);
         }
-        ResolveSubEmitterLinks(copy, files);
+        ResolveSubEmitterLinks(copy, files, resolver: null);
         return copy;
     }
 
-    private static void ResolveSubEmitterLinks(List<ParticleEmitterSpec> emitters, List<SerializedFile?> emitterSourceFiles)
+    private static void ResolveSubEmitterLinks(
+        List<ParticleEmitterSpec> emitters,
+        List<SerializedFile?> emitterSourceFiles,
+        ParticleAssetResolver? resolver = null)
     {
         int count = emitters.Count;
         if (count == 0)
@@ -3197,9 +3462,24 @@ public static class ParticleSystemPreviewBuilder
                     {
                         targetIdx = exactIdx;
                     }
-                    else if (byPathOnly.TryGetValue(entry.TargetParticleSystemPathId, out int pathIdx))
+                    else
                     {
-                        targetIdx = pathIdx;
+                        SerializedFile? resolvedTargetFile = null;
+                        if (entry.TargetFileId > 0 && emitterSourceFiles[i] != null)
+                        {
+                            var resolvedObj = ResolvePPtr(emitterSourceFiles[i], entry.TargetFileId, entry.TargetParticleSystemPathId, resolver);
+                            resolvedTargetFile = resolvedObj?.assetsFile;
+                        }
+
+                        if (resolvedTargetFile != null
+                            && byFileAndPath.TryGetValue((resolvedTargetFile, entry.TargetParticleSystemPathId), out int extExactIdx))
+                        {
+                            targetIdx = extExactIdx;
+                        }
+                        else if (byPathOnly.TryGetValue(entry.TargetParticleSystemPathId, out int pathIdx))
+                        {
+                            targetIdx = pathIdx;
+                        }
                     }
                 }
 
@@ -3388,7 +3668,7 @@ public static class ParticleSystemPreviewBuilder
         if (emitters.Count > 0 && float.IsFinite(minB.X) && float.IsFinite(maxB.X))
         {
             boundsCenter = (minB + maxB) * 0.5f;
-            boundsRadius = Math.Clamp((maxB - minB).Length() * 0.5f, 1.25f, 5000f);
+            boundsRadius = Math.Clamp((maxB - minB).Length() * 0.5f, 0.25f, 5000f);
         }
 
         float suggestedDuration = maxDuration > 0.05f
@@ -3436,44 +3716,124 @@ public static class ParticleSystemPreviewBuilder
         var sim = new ParticleSystemSimulator(probeDoc) { IsLooping = true };
         var samples = new List<(NumVec3 Pos, float HalfSize)>(256);
 
-        float probeEnd = Math.Clamp(suggestedDuration * 0.45f, 0.5f, 1.8f);
+        static void CollectActiveSamples(
+            ParticleSystemSimulator simulator,
+            IReadOnlyList<ParticleEmitterSpec> specs,
+            List<(NumVec3 Pos, float HalfSize)> dest)
+        {
+            for (int e = 0; e < specs.Count; e++)
+            {
+                if (!simulator.IsEmitterEnabled(e))
+                {
+                    continue;
+                }
+                var parts = simulator.GetEmitterParticles(e);
+                var spec = specs[e];
+                for (int p = 0; p < parts.Length; p++)
+                {
+                    ref readonly var part = ref parts[p];
+                    if (!part.Alive)
+                    {
+                        continue;
+                    }
+                    if (!float.IsFinite(part.Position.X) || !float.IsFinite(part.Position.Y) || !float.IsFinite(part.Position.Z))
+                    {
+                        continue;
+                    }
+                    float hs;
+                    if (spec.RenderMode == ParticleRenderMode.Mesh && spec.MeshPreview != null)
+                    {
+                        float maxDim = MathF.Max(MathF.Abs(part.Size.X), MathF.Max(MathF.Abs(part.Size.Y), MathF.Abs(part.Size.Z)));
+                        hs = maxDim * MathF.Max(0.05f, spec.MeshPreview.BoundsRadius);
+                    }
+                    else
+                    {
+                        hs = MathF.Max(MathF.Abs(part.Size.X), MathF.Abs(part.Size.Y)) * 0.55f;
+                    }
+                    dest.Add((part.Position, float.IsFinite(hs) ? hs : 0.1f));
+                }
+            }
+        }
+
+        // Capture prewarmed or t=0 burst particles before stepping
+        if (sim.ActiveParticleCount > 0)
+        {
+            CollectActiveSamples(sim, emitters, samples);
+        }
+
+        float maxStartLifetime = 0f;
+        for (int e = 0; e < emitters.Count; e++)
+        {
+            if (!sim.IsEmitterEnabled(e))
+            {
+                continue;
+            }
+            float lt = Math.Clamp(emitters[e].StartLifetime.EstimateMaxValue(), 0f, 4f);
+            if (lt > maxStartLifetime) maxStartLifetime = lt;
+        }
+
+        // Probe far enough into the effect (at least 1.0s / 65% of duration or particle lifetime) so low-rate
+        // and grow-over-lifetime emitters produce mature particles for accurate camera framing.
+        float probeEnd = Math.Clamp(MathF.Max(suggestedDuration * 0.65f, maxStartLifetime * 0.65f), 1.0f, 2.6f);
         const int steps = 24;
         float dt = probeEnd / steps;
         for (int s = 0; s < steps; s++)
         {
             sim.Step(dt);
-            if (s == 7 || s == 15 || s == 23)
+            if (s == 3 || s == 7 || s == 11 || s == 15 || s == 19 || s == 23)
             {
-                for (int e = 0; e < emitters.Count; e++)
+                CollectActiveSamples(sim, emitters, samples);
+            }
+        }
+
+        static bool HasMatureSampleExtent(List<(NumVec3 Pos, float HalfSize)> list)
+        {
+            if (list.Count == 0) return false;
+            var p0 = list[0].Pos;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if ((list[i].Pos - p0).Length() + list[i].HalfSize > 1e-3f)
                 {
-                    if (!sim.IsEmitterEnabled(e))
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Delayed / late-burst / slow-growing emitters may not reach visible extent within probeEnd.
+        // Advance through the delay/growth window if the initial probe found zero or near-zero extent samples.
+        if (!HasMatureSampleExtent(samples))
+        {
+            float maxDelay = 0f;
+            for (int e = 0; e < emitters.Count; e++)
+            {
+                if (!sim.IsEmitterEnabled(e))
+                {
+                    continue;
+                }
+                float d = Math.Clamp(emitters[e].StartDelay.EstimateMaxValue(), 0f, 6f);
+                if (d > maxDelay) maxDelay = d;
+                var bursts = emitters[e].Bursts;
+                for (int b = 0; b < bursts.Count; b++)
+                {
+                    float bt = Math.Clamp(bursts[b].Time, 0f, 6f);
+                    if (bt > maxDelay) maxDelay = bt;
+                }
+            }
+
+            float extraTarget = Math.Clamp(MathF.Max(maxDelay + MathF.Max(0.6f, maxStartLifetime * 0.5f), suggestedDuration), probeEnd + 1.0f, 8.0f);
+            float remaining = extraTarget - probeEnd;
+            const int extraSteps = 32;
+            float extraDt = remaining / extraSteps;
+            for (int s = 0; s < extraSteps; s++)
+            {
+                sim.Step(extraDt);
+                if (sim.ActiveParticleCount > 0)
+                {
+                    CollectActiveSamples(sim, emitters, samples);
+                    if (samples.Count >= 96 && HasMatureSampleExtent(samples))
                     {
-                        continue;
-                    }
-                    var parts = sim.GetEmitterParticles(e);
-                    for (int p = 0; p < parts.Length; p++)
-                    {
-                        ref readonly var part = ref parts[p];
-                        if (!part.Alive)
-                        {
-                            continue;
-                        }
-                        if (!float.IsFinite(part.Position.X) || !float.IsFinite(part.Position.Y) || !float.IsFinite(part.Position.Z))
-                        {
-                            continue;
-                        }
-                        var spec = emitters[e];
-                        float hs;
-                        if (spec.RenderMode == ParticleRenderMode.Mesh && spec.MeshPreview != null)
-                        {
-                            float maxDim = MathF.Max(MathF.Abs(part.Size.X), MathF.Max(MathF.Abs(part.Size.Y), MathF.Abs(part.Size.Z)));
-                            hs = maxDim * MathF.Max(0.25f, spec.MeshPreview.BoundsRadius);
-                        }
-                        else
-                        {
-                            hs = MathF.Max(MathF.Abs(part.Size.X), MathF.Abs(part.Size.Y)) * 0.55f;
-                        }
-                        samples.Add((part.Position, float.IsFinite(hs) ? hs : 0.25f));
+                        break;
                     }
                 }
             }
@@ -3489,7 +3849,7 @@ public static class ParticleSystemPreviewBuilder
         double sumWeight = 0.0;
         for (int i = 0; i < samples.Count; i++)
         {
-            float w = MathF.Max(0.1f, samples[i].HalfSize);
+            float w = MathF.Max(0.05f, samples[i].HalfSize);
             sumPos += samples[i].Pos * w;
             sumWeight += w;
         }
@@ -3509,12 +3869,12 @@ public static class ParticleSystemPreviewBuilder
         int p90Index = Math.Clamp((int)MathF.Floor((dists.Length - 1) * 0.90f), 0, dists.Length - 1);
         float p90Radius = dists[p90Index];
 
-        if (!float.IsFinite(p90Radius) || p90Radius <= 0.01f)
+        if (!float.IsFinite(p90Radius) || p90Radius <= 1e-4f)
         {
             return false;
         }
 
-        radius = Math.Clamp(p90Radius * 1.15f, 0.75f, 5000f);
+        radius = Math.Clamp(p90Radius * 1.20f, 0.12f, 5000f);
         return true;
     }
 

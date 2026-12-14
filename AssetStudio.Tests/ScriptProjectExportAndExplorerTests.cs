@@ -648,7 +648,7 @@ public class CombatActor : MonoBehaviour // TypeDefIndex: 101
 
     #endregion
 
-    #region SCRIPT-04 Usage Lookup + ViewModel State Tests
+    #region Usage Lookup + ViewModel State Tests
 
     [Fact]
     public void ScriptUsageLookupService_FindsUsagesViaProjectIndexAndSemanticCache_WithBoundedCap()

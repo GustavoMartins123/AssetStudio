@@ -993,7 +993,7 @@ namespace AssetStudio.CLI
                 var modelHierarchy = modelHandles.Length == 0
                     ? null
                     : ContextualModelExport.PrepareHierarchy(assetsManager, modelHandles, cancellationToken);
-                var context = new ExportConversionContext(assetsManager)
+                using var context = new ExportConversionContext(assetsManager)
                 {
                     CancellationToken = cancellationToken,
                     DryRun = dryRun,
@@ -1010,8 +1010,9 @@ namespace AssetStudio.CLI
                         }
                     }
                 };
-                var exporter = new CliAssetExporter(assembliesDir, stderr, diagnostics, missingDependencies);
+                using var exporter = new CliAssetExporter(assembliesDir, stderr, diagnostics, missingDependencies);
 
+                int processedItems = 0;
                 foreach (var item in items)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1050,10 +1051,22 @@ namespace AssetStudio.CLI
                     }
                     finally
                     {
+                        if (asset is Mesh exportedMesh)
+                        {
+                            exportedMesh.ReleaseProcessedData();
+                        }
+                        LazyAssetResolutionService.UnloadAsset(handle);
                         item.ClearAsset();
+                        processedItems++;
+                        if ((processedItems & 7) == 0)
+                        {
+                            SkiaSharp.SKGraphics.PurgeAllCaches();
+                            assetsManager.LruCache.EvictToBudget();
+                        }
                     }
                     remainingCount--;
                 }
+                SkiaSharp.SKGraphics.PurgeAllCaches();
 
                 sw.Stop();
                 var outcomeStatus = ExportReport.ComputeOutcomeStatus(exportedCount, skippedCount, partialCount, failedCount);

@@ -16,7 +16,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void PlaybackTimelineClock_PureService_HasZeroAvaloniaImports()
         {
-            var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+            var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
             var servicePath = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "PlaybackTimelineClock.cs");
             Assert.True(File.Exists(servicePath), $"Expected service file at {servicePath}");
 

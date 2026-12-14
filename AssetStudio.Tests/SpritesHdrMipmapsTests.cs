@@ -15,13 +15,13 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public class Block5SpritesHdrMipmapsTests
+    public class SpritesHdrMipmapsTests
     {
         private static readonly Regex AvaloniaUsingRegex = new(
             @"^\s*using\s+(?:global::)?Avalonia(?:\.[A-Za-z0-9_]+)?\s*;",
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
 
-        #region TEX-06 Split RGB + Alpha Mask Recovery
+        #region Split RGB + Alpha Mask Recovery
 
         [Fact]
         public void SpriteHelper_SplitAlphaTexture_DirectAlpha8AndRgbMask_RecombinesCleanly()
@@ -178,7 +178,7 @@ namespace AssetStudio.Tests
 
         #endregion
 
-        #region TEX-07 Original Rect Padding & 9-Slice Overlay + TEX-05 Tight/Rotated/Malformed Hardening
+        #region Original Rect Padding & 9-Slice Overlay + Tight/Rotated/Malformed Hardening
 
         [Fact]
         public void SpriteHelper_PreserveOriginalRect_PadsCanvasWithBottomAlignedOffset_AndDrawsNineSliceOverlay()
@@ -353,13 +353,13 @@ namespace AssetStudio.Tests
 
         #endregion
 
-        #region TEX-17 SpriteAtlas Metadata & Batch Export
+        #region SpriteAtlas Metadata & Batch Export
 
         [Fact]
         public void SpriteAtlasMetadataExporter_ExportsBatchImagesManifestJson_AndBlocksPathTraversal()
         {
             SpriteHelper.ClearAtlasCache();
-            var tempRoot = Path.Combine(Path.GetTempPath(), $"as_block5_atlas_{Guid.NewGuid():N}");
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"as_sprite_atlas_{Guid.NewGuid():N}");
             var outDir = Path.Combine(tempRoot, "export");
             try
             {
@@ -487,7 +487,7 @@ namespace AssetStudio.Tests
 
         #endregion
 
-        #region TEX-11 HDR Texture Export (OpenEXR + 32-bit Float TIFF + Linear Float Decoders)
+        #region HDR Texture Export (OpenEXR + 32-bit Float TIFF + Linear Float Decoders)
 
         [Fact]
         public void HdrTextureExporter_IsHdrFormat_IdentifiesHdrAndLdrFormatsCorrectly()
@@ -616,7 +616,7 @@ namespace AssetStudio.Tests
             Assert.Equal(1.0f, decodedLdr[0], precision: 3);
 
             // 7) End-to-end file export helpers (EXR + Float32 TIFF) including mip level 1
-            var tempDir = Path.Combine(Path.GetTempPath(), $"as_block5_hdr_{Guid.NewGuid():N}");
+            var tempDir = Path.Combine(Path.GetTempPath(), $"as_hdr_export_{Guid.NewGuid():N}");
             try
             {
                 var mip0Hdr = new byte[2 * 2 * 16];
@@ -836,7 +836,7 @@ namespace AssetStudio.Tests
 
         #endregion
 
-        #region TEX-12 TextureMipmapService & TextureMipmapViewModel
+        #region TextureMipmapService & TextureMipmapViewModel
 
         [Fact]
         public void TextureMipmapService_Rgba32AndDxt1_ComputesOffsetsDecodesEachMipAndHandlesTruncation()
@@ -958,7 +958,7 @@ namespace AssetStudio.Tests
         [Fact]
         public void TextureMipmapService_ExportMipChain_WritesAllAvailableMipsAndJsonManifest()
         {
-            var tempDir = Path.Combine(Path.GetTempPath(), $"as_block5_mips_{Guid.NewGuid():N}");
+            var tempDir = Path.Combine(Path.GetTempPath(), $"as_tex_mips_{Guid.NewGuid():N}");
             try
             {
                 var allRgba = CreateSolidRgba(4, 4, 200, 100, 50, 255)

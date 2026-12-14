@@ -291,7 +291,7 @@ namespace AssetStudio.Modding
         }
     }
 
-    public class ExportConversionContext
+    public class ExportConversionContext : IDisposable
     {
         internal static StringComparer OutputPathComparer { get; } = OperatingSystem.IsWindows()
             ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -300,13 +300,16 @@ namespace AssetStudio.Modding
         private readonly AssetsManager? _assetsManager;
         private readonly object? _filesLock;
         private readonly Func<AssetItem, ModelExportGroupReference?>? _findIndexedModelGroup;
-        private readonly Action<IReadOnlyList<Material>>? _prepareExportBatch;
         private readonly object _cacheLock = new();
         private readonly ConcurrentDictionary<string, byte> _reservedOutputPaths = new(OutputPathComparer);
         private readonly ConcurrentDictionary<string, int> _collisionCountersByStem = new(OutputPathComparer);
         private readonly ConcurrentDictionary<string, byte> _exportedModelGroupIds = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<(string Directory, string GroupId), byte> _claimedModelGroups = new();
         private readonly ConcurrentDictionary<AssetItem, Lazy<ModelExportGroupReference?>> _indexedModelGroups = new();
+        private readonly SemaphoreSlim _heavyDecodeGate;
+        private readonly SemaphoreSlim _imageDecodeGate;
+        private int _heavyAssetsExportedCount;
+        private int _disposed;
         private Dictionary<uint, string>? _bonePathHash;
         private Dictionary<uint, string>? _morphChannelNames;
         private Dictionary<Mesh, EagerModelGroupEntry>? _eagerModelGroupsByMesh;
@@ -316,6 +319,8 @@ namespace AssetStudio.Modding
         {
             _assetsFiles = assetsFiles ?? new List<SerializedFile>();
             _filesLock = filesLock;
+            _heavyDecodeGate = new SemaphoreSlim(2, 2);
+            _imageDecodeGate = new SemaphoreSlim(4, 4);
         }
 
         public ExportConversionContext(AssetsManager assetsManager)
@@ -330,9 +335,57 @@ namespace AssetStudio.Modding
         {
             _assetsManager = options.AssetsManager;
             _findIndexedModelGroup = options.FindIndexedModelGroup;
-            _prepareExportBatch = options.PrepareExportBatch;
             OutputRoot = outputRoot;
             CancellationToken = cancellationToken;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            _heavyDecodeGate.Dispose();
+            _imageDecodeGate.Dispose();
+        }
+
+        internal IDisposable? AcquireDecodeGate(ClassIDType type, ExportMode mode, ExportOptionsState exportOptions)
+        {
+            if (DryRun || mode != ExportMode.Convert)
+            {
+                return null;
+            }
+
+            SemaphoreSlim? gate = type switch
+            {
+                ClassIDType.Mesh or ClassIDType.Animator or ClassIDType.Avatar => _heavyDecodeGate,
+                ClassIDType.AudioClip when exportOptions.ConvertAudio => _imageDecodeGate,
+                ClassIDType.Texture2D or ClassIDType.Sprite or ClassIDType.Texture2DArray or ClassIDType.Cubemap when exportOptions.ConvertTexture => _imageDecodeGate,
+                _ => null
+            };
+            if (gate == null)
+            {
+                return null;
+            }
+
+            gate.Wait(CancellationToken);
+            return new SemaphoreLease(gate);
+        }
+
+        internal void NotifyHeavyAssetExported()
+        {
+            if ((Interlocked.Increment(ref _heavyAssetsExportedCount) & 7) == 0)
+            {
+                SkiaSharp.SKGraphics.PurgeAllCaches();
+            }
+        }
+
+        private sealed class SemaphoreLease : IDisposable
+        {
+            private SemaphoreSlim? _gate;
+            public SemaphoreLease(SemaphoreSlim gate) => _gate = gate;
+            public void Dispose() => Interlocked.Exchange(ref _gate, null)?.Release();
         }
 
         public CancellationToken CancellationToken { get; init; }
@@ -446,11 +499,34 @@ namespace AssetStudio.Modding
 
             var bonePathHash = new Dictionary<uint, string>();
             var morphChannelNames = new Dictionary<uint, string>();
-            foreach (var obj in ResolveLoadedAssets(_assetsManager,
-                static type => type is ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh))
+            var temporaryHandles = new List<AssetHandle>();
+            try
             {
-                AssetExportHelper.CollectBonePathHash(obj, bonePathHash);
-                AssetExportHelper.CollectMorphChannelNames(obj, morphChannelNames);
+                foreach (var (obj, handle, wasMaterialized) in ResolveLoadedAssetsWithTracking(_assetsManager,
+                    static type => type is ClassIDType.Transform or ClassIDType.RectTransform or ClassIDType.Avatar or ClassIDType.Mesh))
+                {
+                    AssetExportHelper.CollectBonePathHash(obj, bonePathHash);
+                    AssetExportHelper.CollectMorphChannelNames(obj, morphChannelNames);
+                    if (obj is Mesh mesh)
+                    {
+                        mesh.ReleaseProcessedData();
+                        if (!wasMaterialized && handle != null)
+                        {
+                            LazyAssetResolutionService.UnloadAsset(handle);
+                        }
+                    }
+                    else if (!wasMaterialized && handle != null)
+                    {
+                        temporaryHandles.Add(handle);
+                    }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < temporaryHandles.Count; i++)
+                {
+                    LazyAssetResolutionService.UnloadAsset(temporaryHandles[i]);
+                }
             }
 
             _bonePathHash = bonePathHash;
@@ -488,10 +564,9 @@ namespace AssetStudio.Modding
                     cached = _knownNormalMaps;
                     if (cached == null)
                     {
-                        var textures = _assetsManager?.LazyLoading == true
-                            ? BuildLazyNormalMapLookup(_assetsManager)
-                            : AssetExportService.BuildKnownNormalMapLookup(SnapshotAssetsFiles());
-                        cached = _knownNormalMaps = textures.Select(texture => (texture.assetsFile, texture.m_PathID)).ToHashSet();
+                        cached = _knownNormalMaps = _assetsManager?.LazyLoading == true
+                            ? BuildLazyNormalMapKeys(_assetsManager)
+                            : AssetExportHelper.BuildKnownNormalMapKeys(SnapshotAssetsFiles());
                     }
                 }
             }
@@ -499,17 +574,32 @@ namespace AssetStudio.Modding
             return cached.Contains((texture.assetsFile, texture.m_PathID));
         }
 
-        private HashSet<Texture2D> BuildLazyNormalMapLookup(AssetsManager manager)
+        private HashSet<(SerializedFile File, long PathId)> BuildLazyNormalMapKeys(AssetsManager manager)
         {
-            var materials = ResolveLoadedAssets(manager, static type => type == ClassIDType.Material)
-                .OfType<Material>()
-                .Distinct()
-                .ToList();
-            _prepareExportBatch?.Invoke(materials);
-            return AssetExportHelper.BuildKnownNormalMapLookupForMaterials(materials);
+            var keys = new HashSet<(SerializedFile File, long PathId)>();
+            var singleMaterial = new Material[1];
+            foreach (var (obj, handle, wasMaterialized) in ResolveLoadedAssetsWithTracking(manager, static type => type == ClassIDType.Material))
+            {
+                if (obj is Material mat)
+                {
+                    singleMaterial[0] = mat;
+                    foreach (var key in AssetExportHelper.BuildKnownNormalMapKeysForMaterials(singleMaterial))
+                    {
+                        keys.Add(key);
+                    }
+                }
+                if (!wasMaterialized && handle != null)
+                {
+                    LazyAssetResolutionService.UnloadAsset(handle);
+                }
+            }
+
+            return keys;
         }
 
-        private IEnumerable<AssetStudio.Object> ResolveLoadedAssets(AssetsManager manager, Func<ClassIDType, bool> include)
+        private IEnumerable<(AssetStudio.Object Asset, AssetHandle? Handle, bool WasMaterialized)> ResolveLoadedAssetsWithTracking(
+            AssetsManager manager,
+            Func<ClassIDType, bool> include)
         {
             // A persisted index also contains detached handles. Resolve the metadata for sources resident in this batch.
             foreach (var file in SnapshotAssetsFiles().OrderBy(file => file.originalPath ?? file.fullName, StringComparer.Ordinal)
@@ -527,13 +617,14 @@ namespace AssetStudio.Modding
                     var handle = manager.ProjectIndex.GetHandle(new AssetHandleKey(origin.KeyOriginId, info.m_PathID));
                     if (handle != null)
                     {
+                        bool wasMaterialized = handle.RealObject != null;
                         if (handle.SourceFile?.reader == null)
                         {
                             handle.SourceFile = file;
                         }
                         if (manager.ResolveHandle(handle) is { } asset)
                         {
-                            yield return asset;
+                            yield return (asset, handle, wasMaterialized);
                         }
                     }
                 }
@@ -1648,7 +1739,7 @@ namespace AssetStudio.Modding
                 options.CurrentExportWriteIntervalMs,
                 options.UiProgressIntervalMs);
 
-            var conversionContext = new ExportConversionContext(options, savePath, cancellationToken);
+            using var conversionContext = new ExportConversionContext(options, savePath, cancellationToken);
 
             List<LazyExportSourceBatch> batches;
             HashSet<string>? initiallyLoadedFileNames = null;
@@ -1689,13 +1780,18 @@ namespace AssetStudio.Modding
                         conversionContext.InvalidateDynamicCaches();
                     }
 
-                    if (mode == ExportMode.Convert)
+                    if (mode == ExportMode.Convert && options.PrepareExportBatch != null)
                     {
-                        options.PrepareExportBatch?.Invoke(batch.Items
-                            .Select(item => item.Asset)
+                        var batchMaterials = batch.Items
+                            .Where(static item => item.Type == ClassIDType.Material)
+                            .Select(static item => item.Asset)
                             .OfType<Material>()
                             .Distinct()
-                            .ToArray());
+                            .ToArray();
+                        if (batchMaterials.Length > 0)
+                        {
+                            options.PrepareExportBatch(batchMaterials);
+                        }
                     }
 
                     options.OnBatchLoaded?.Invoke(batch, batchIndex);
@@ -1723,8 +1819,10 @@ namespace AssetStudio.Modding
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                             bool forceFlushCurrent = false;
+                            bool wasAlreadyMaterialized = options.IsLazyLoading && asset.Handle?.RealObject != null;
                             try
                             {
+                                using var decodeGate = conversionContext.AcquireDecodeGate(asset.Type, mode, options.ExportOptions);
                                 var exportPath = GetExportDirectory(savePath, asset, options.ExportOptions.AssetGrouping);
                                 if (options.CustomItemExporter != null || options.ConvertAssetExporter != null || mode != ExportMode.Convert)
                                 {
@@ -1795,6 +1893,10 @@ namespace AssetStudio.Modding
                                 exportErrors.Enqueue($"{error}{Environment.NewLine}{ex}");
                                 options.StatusUpdate?.Invoke($"Error exporting {asset.Name}: {ex.Message}");
                             }
+                            finally
+                            {
+                                ReleaseTransientExportItemBuffers(asset, mode, options.IsLazyLoading, wasAlreadyMaterialized, conversionContext);
+                            }
 
                             var currentCompleted = Interlocked.Increment(ref completed);
                             var currentExported = Volatile.Read(ref exported);
@@ -1852,10 +1954,24 @@ namespace AssetStudio.Modding
                         }
                     }
 
-                    if (options.IsLazyLoading && batches.Count > 1)
+                    if (options.IsLazyLoading)
                     {
-                        options.ReleaseLazyBatch?.Invoke(batch, initiallyLoadedFileNames);
+                        if (options.ReleaseLazyBatch != null)
+                        {
+                            options.ReleaseLazyBatch(batch, initiallyLoadedFileNames);
+                        }
+                        else
+                        {
+                            for (int i = 0; i < batch.Items.Count; i++)
+                            {
+                                var item = batch.Items[i];
+                                LazyAssetResolutionService.UnloadAsset(item.Handle);
+                                item.ClearAsset();
+                            }
+                        }
                     }
+
+                    SkiaSharp.SKGraphics.PurgeAllCaches();
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1868,6 +1984,7 @@ namespace AssetStudio.Modding
             }
             finally
             {
+                SkiaSharp.SKGraphics.PurgeAllCaches();
                 ClearCurrentExport(savePath);
             }
 
@@ -1886,6 +2003,66 @@ namespace AssetStudio.Modding
                 errorsArray,
                 wasCancelled,
                 errorReportPath);
+        }
+
+        private static void ReleaseTransientExportItemBuffers(
+            AssetItem asset,
+            ExportMode mode,
+            bool isLazyLoading,
+            bool wasAlreadyMaterialized,
+            ExportConversionContext conversionContext)
+        {
+            if (asset == null)
+            {
+                return;
+            }
+
+            if (asset.Handle?.RealObject is Mesh lazyMesh)
+            {
+                lazyMesh.ReleaseProcessedData();
+            }
+            else if (!isLazyLoading && asset.Type == ClassIDType.Mesh && asset.Asset is Mesh eagerMesh)
+            {
+                eagerMesh.ReleaseProcessedData();
+            }
+
+            if (mode == ExportMode.Convert
+                && asset.Type is ClassIDType.Texture2D or ClassIDType.Sprite or ClassIDType.Texture2DArray
+                    or ClassIDType.Cubemap or ClassIDType.Mesh or ClassIDType.Animator or ClassIDType.Avatar)
+            {
+                conversionContext.NotifyHeavyAssetExported();
+            }
+
+            if (isLazyLoading && !wasAlreadyMaterialized && CanUnloadLazyItemImmediately(asset.Type, mode))
+            {
+                LazyAssetResolutionService.UnloadAsset(asset.Handle);
+                asset.ClearAsset();
+            }
+        }
+
+        private static bool CanUnloadLazyItemImmediately(ClassIDType type, ExportMode mode)
+        {
+            if (mode is ExportMode.Raw or ExportMode.Dump)
+            {
+                return true;
+            }
+
+            return type is ClassIDType.Texture2D
+                or ClassIDType.Texture2DArray
+                or ClassIDType.Cubemap
+                or ClassIDType.Sprite
+                or ClassIDType.AudioClip
+                or ClassIDType.VideoClip
+                or ClassIDType.VideoPlayer
+                or ClassIDType.MovieTexture
+                or ClassIDType.AnimationClip
+                or ClassIDType.TextAsset
+                or ClassIDType.Shader
+                or ClassIDType.Font
+                or ClassIDType.MonoScript
+                or ClassIDType.MonoBehaviour
+                or ClassIDType.AnimatorController
+                or ClassIDType.AnimatorOverrideController;
         }
 
         public static bool ExportStandardConvertedAsset(
@@ -1958,16 +2135,9 @@ namespace AssetStudio.Modding
                 var extension = SanitizeExtension(Path.GetExtension(clip.m_OriginalPath), ".mp4");
                 return ExportFile(fileName, extension, path =>
                 {
-                    try
-                    {
-                        clip.m_VideoData.WriteData(path);
-                        return true;
-                    }
-                    catch
-                    {
-                        TryDeletePartialExport(path);
-                        throw;
-                    }
+                    var budget = clip.assetsFile?.assetsManager?.MemoryBudget;
+                    AssetExportHelper.WriteResourceExport(path, clip.m_VideoData, budget, WorkPriority.Batch, cancellationToken);
+                    return true;
                 });
             }
 
@@ -2000,7 +2170,8 @@ namespace AssetStudio.Modding
                     {
                         return ExportFile(fileName, extension, path =>
                         {
-                            WriteBytesExport(path, m_Texture2D.image_data.GetData());
+                            var budget = m_Texture2D.assetsFile?.assetsManager?.MemoryBudget;
+                            AssetExportHelper.WriteResourceExport(path, m_Texture2D.image_data, budget, WorkPriority.Batch, cancellationToken);
                             return true;
                         }, path => AssetExportHelper.WriteTextureMetaIfMissing(path, m_Texture2D, isKnownNormalMap));
                     }
@@ -2039,7 +2210,8 @@ namespace AssetStudio.Modding
                         return ExportFile(fileName, ".tex", path =>
                         {
                             var resource = array != null ? array.image_data : ((Cubemap)assetObj).Image.image_data;
-                            WriteBytesExport(path, resource.GetData());
+                            var budget = assetObj.assetsFile?.assetsManager?.MemoryBudget;
+                            AssetExportHelper.WriteResourceExport(path, resource, budget, WorkPriority.Batch, cancellationToken);
                             return true;
                         });
                     }
@@ -2069,20 +2241,26 @@ namespace AssetStudio.Modding
                 case AudioClip m_AudioClip:
                 {
                     var mode = exportOptions.ConvertAudio ? Fsb5ExportMode.Wav : Fsb5ExportMode.PreserveEncoding;
-                    var resource = m_AudioClip.m_AudioData;
-                    if (conversionContext.DryRun)
-                    {
-                        var header = new byte[checked((int)Math.Min(28, resource.Size))];
-                        if (header.Length == 0) return false;
-                        resource.ReadSegment(0, header, 0, header.Length);
-                        return ExportBytes(fileName, AssetExportHelper.GetAudioExportExtension(m_AudioClip, header, mode), header);
-                    }
+                    var fileExported = conversionContext.FileExported;
+                    return AssetExportHelper.ExportAudioClipToFile(
+                        m_AudioClip,
+                        extension =>
+                        {
+                            if (!conversionContext.TryGetAssetFilePath(exportPath, fileName, extension, item, out var path))
+                            {
+                                return null;
+                            }
 
-                    var data = resource.GetData();
-                    if (data == null || data.Length == 0) return false;
-                    var audio = AssetExportHelper.PrepareAudioExport(m_AudioClip, data, mode,
-                        cancellationToken: conversionContext.CancellationToken);
-                    return ExportBytes(fileName, audio.Extension, audio.Data);
+                            if (!conversionContext.DryRun)
+                            {
+                                conversionContext.EnsureExportDirectory(exportPath);
+                            }
+                            return path;
+                        },
+                        mode,
+                        dryRun: conversionContext.DryRun,
+                        fileExported: fileExported != null ? path => fileExported(item, path) : null,
+                        cancellationToken: cancellationToken);
                 }
 
                 case Material m_Material:
@@ -2383,9 +2561,12 @@ namespace AssetStudio.Modding
                 DefaultCurrentExportWriteIntervalMs,
                 DefaultExportUiProgressIntervalMs);
 
+            int splitConcurrency = maxDegreeOfParallelism > 0
+                ? Math.Min(GetExportThreadCount(maxDegreeOfParallelism), totalNodes)
+                : Math.Min(Math.Min(GetExportThreadCount(0), 4), totalNodes);
             var parallelOptions = new ParallelOptions
             {
-                MaxDegreeOfParallelism = Math.Min(GetExportThreadCount(maxDegreeOfParallelism), totalNodes),
+                MaxDegreeOfParallelism = Math.Max(1, splitConcurrency),
                 CancellationToken = cancellationToken
             };
 
@@ -2408,9 +2589,10 @@ namespace AssetStudio.Modding
                     statusUpdate?.Invoke($"Exporting {Path.GetFileName(exportFile)}");
 
                     bool forceFlushCurrent = false;
+                    IImported? convert = null;
                     try
                     {
-                        IImported convert = modelConverterFactory != null
+                        convert = modelConverterFactory != null
                             ? modelConverterFactory(gameObject, clips, cancellationToken)
                             : (clips == null
                                 ? new ModelConverter(gameObject, exportOptions.ConvertTextureFormat)
@@ -2431,8 +2613,19 @@ namespace AssetStudio.Modding
                         Logger.Error(error, ex);
                         statusUpdate?.Invoke($"Error exporting {gameObject.m_Name}: {ex.Message}");
                     }
+                    finally
+                    {
+                        if (convert is IDisposable disposableConvert)
+                        {
+                            disposableConvert.Dispose();
+                        }
+                    }
 
                     var currentCompleted = Interlocked.Increment(ref completedNodes);
+                    if ((currentCompleted & 3) == 0)
+                    {
+                        SkiaSharp.SKGraphics.PurgeAllCaches();
+                    }
                     var source = gameObject.assetsFile?.originalPath ?? gameObject.assetsFile?.fullName ?? gameObject.assetsFile?.fileName;
                     progressTracker.ReportCustomProgress(
                         typeString: "GameObject",
@@ -2458,6 +2651,7 @@ namespace AssetStudio.Modding
             }
             finally
             {
+                SkiaSharp.SKGraphics.PurgeAllCaches();
                 ClearCurrentExport(exportRoot);
             }
 

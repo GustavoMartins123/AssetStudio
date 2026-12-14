@@ -15,7 +15,7 @@ using Xunit;
 
 namespace AssetStudio.Tests
 {
-    public class Block5AnimatorGraphAndClipMetaTests
+    public class AnimatorGraphAndClipMetaTests
     {
         private static readonly Regex AvaloniaUsingRegex = new(
             @"^\s*using\s+(?:global::)?Avalonia(?:\.[A-Za-z0-9_]+)?\s*;",
@@ -365,7 +365,7 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 2. AnimationClipMetadataService Tests (ANIM-07)
+        // 2. AnimationClipMetadataService Tests
         // =========================================================================
 
         [Fact]
@@ -699,7 +699,7 @@ namespace AssetStudio.Tests
         // =========================================================================
 
         [Fact]
-        public void Block5B_PureMvvmGuard_ServicesAndViewModelHaveZeroAvaloniaAndDialogHasZeroClickAttributes()
+        public void AnimatorGraph_PureMvvmGuard_ServicesAndViewModelHaveZeroAvaloniaAndDialogHasZeroClickAttributes()
         {
             var repoRoot = LocateRepositoryRoot();
 
@@ -712,7 +712,7 @@ namespace AssetStudio.Tests
 
             foreach (var file in pureFiles)
             {
-                Assert.True(File.Exists(file), $"Expected Block 5B file not found: {file}");
+                Assert.True(File.Exists(file), $"Expected animator graph file not found: {file}");
                 var content = File.ReadAllText(file);
                 Assert.False(AvaloniaUsingRegex.IsMatch(content), $"Pure Service/ViewModel must not import Avalonia: {file}");
             }
@@ -1236,7 +1236,7 @@ namespace AssetStudio.Tests
 
         private static string CreateTempDirectory(string prefix)
         {
-            var dir = Path.Combine(Path.GetTempPath(), $"AssetStudio_Block5B_{prefix}_{Guid.NewGuid():N}");
+            var dir = Path.Combine(Path.GetTempPath(), $"AssetStudio_AnimGraph_{prefix}_{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
             return dir;
         }

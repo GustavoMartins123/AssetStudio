@@ -160,6 +160,13 @@ namespace AssetStudio
 
         public static byte[]? ConvertToOgg(byte[] containerData, int subsoundIndex)
         {
+            if (subsoundIndex == 0 && IsOggContainer(containerData))
+            {
+                var copy = new byte[containerData.Length];
+                Buffer.BlockCopy(containerData, 0, copy, 0, containerData.Length);
+                return copy;
+            }
+
             if (!TryExtractFsb5Sample(containerData, subsoundIndex, out var codec, out var activeSample, out int sampleOffset, out int sampleSize))
             {
                 return null;
@@ -203,6 +210,11 @@ namespace AssetStudio
 
         public static byte[]? ConvertToWav(byte[] containerData, int subsoundIndex)
         {
+            if (subsoundIndex == 0 && IsRiffWaveContainer(containerData))
+            {
+                return DecodeRiffWaveToPcmWav(containerData);
+            }
+
             if (!TryExtractFsb5Sample(containerData, subsoundIndex, out var codec, out var activeSample, out int sampleOffset, out int sampleSize))
             {
                 return null;
@@ -748,6 +760,237 @@ namespace AssetStudio
         private static uint ReadUInt32LE(byte[] data, int offset)
         {
             return (uint)(data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16) | (data[offset + 3] << 24));
+        }
+
+        private static bool IsOggContainer(byte[]? data)
+        {
+            return data != null
+                && data.Length >= 28
+                && data[0] == (byte)'O'
+                && data[1] == (byte)'g'
+                && data[2] == (byte)'g'
+                && data[3] == (byte)'S';
+        }
+
+        private static bool IsRiffWaveContainer(byte[]? data)
+        {
+            return data != null
+                && data.Length >= 44
+                && data[0] == (byte)'R'
+                && data[1] == (byte)'I'
+                && data[2] == (byte)'F'
+                && data[3] == (byte)'F'
+                && data[8] == (byte)'W'
+                && data[9] == (byte)'A'
+                && data[10] == (byte)'V'
+                && data[11] == (byte)'E';
+        }
+
+        private static byte[]? DecodeRiffWaveToPcmWav(byte[] data)
+        {
+            int pos = 12;
+            ushort formatTag = 0;
+            int channels = 0;
+            int sampleRate = 0;
+            int blockAlign = 0;
+            int samplesPerBlock = 0;
+            uint factSampleLength = 0;
+            int dataOffset = -1;
+            int dataLength = 0;
+
+            while (pos + 8 <= data.Length)
+            {
+                uint chunkId = ReadUInt32LE(data, pos);
+                uint chunkSize = ReadUInt32LE(data, pos + 4);
+                int payloadOffset = pos + 8;
+                int available = data.Length - payloadOffset;
+                int effectiveSize = (int)Math.Min(chunkSize, (uint)Math.Max(0, available));
+
+                // "fmt "
+                if (chunkId == 0x20746D66u && effectiveSize >= 16)
+                {
+                    formatTag = ReadUInt16LE(data, payloadOffset);
+                    channels = ReadUInt16LE(data, payloadOffset + 2);
+                    sampleRate = (int)ReadUInt32LE(data, payloadOffset + 4);
+                    blockAlign = ReadUInt16LE(data, payloadOffset + 12);
+                    if (effectiveSize >= 20)
+                    {
+                        ushort cbSize = ReadUInt16LE(data, payloadOffset + 16);
+                        if (cbSize >= 2)
+                        {
+                            samplesPerBlock = ReadUInt16LE(data, payloadOffset + 18);
+                        }
+                    }
+                }
+                // "fact"
+                else if (chunkId == 0x74636166u && effectiveSize >= 4)
+                {
+                    factSampleLength = ReadUInt32LE(data, payloadOffset);
+                }
+                // "data"
+                else if (chunkId == 0x61746164u)
+                {
+                    dataOffset = payloadOffset;
+                    dataLength = effectiveSize;
+                }
+
+                long nextPos = (long)payloadOffset + chunkSize + (chunkSize & 1u);
+                if (nextPos <= pos || nextPos > data.Length)
+                {
+                    break;
+                }
+                pos = (int)nextPos;
+            }
+
+            if (channels <= 0 || channels > 16 || sampleRate <= 0 || dataOffset < 0 || dataLength <= 0)
+            {
+                return null;
+            }
+
+            if (formatTag == 1 || formatTag == 3 || formatTag == 0xFFFE)
+            {
+                var copy = new byte[data.Length];
+                Buffer.BlockCopy(data, 0, copy, 0, data.Length);
+                return copy;
+            }
+
+            if (formatTag == 0x0011)
+            {
+                var pcm = DecodeWavImaAdpcm(data, dataOffset, dataLength, channels, blockAlign, samplesPerBlock, factSampleLength);
+                if (pcm == null || pcm.Length == 0)
+                {
+                    return null;
+                }
+
+                return CreateWavFile(pcm, sampleRate, channels);
+            }
+
+            return null;
+        }
+
+        private static short[]? DecodeWavImaAdpcm(
+            byte[] data,
+            int dataOffset,
+            int dataLength,
+            int channels,
+            int blockAlign,
+            int declaredSamplesPerBlock,
+            uint factSampleLength)
+        {
+            int headerBytes = 4 * channels;
+            if (blockAlign < headerBytes)
+            {
+                return null;
+            }
+
+            int payloadBytesPerBlock = blockAlign - headerBytes;
+            int maxSamplesPerBlock = 1 + (payloadBytesPerBlock * 2) / channels;
+            int samplesPerBlock = declaredSamplesPerBlock > 0 && declaredSamplesPerBlock <= maxSamplesPerBlock
+                ? declaredSamplesPerBlock
+                : maxSamplesPerBlock;
+            if (samplesPerBlock <= 0)
+            {
+                return null;
+            }
+
+            int blockCount = (dataLength + blockAlign - 1) / blockAlign;
+            if (blockCount <= 0)
+            {
+                return null;
+            }
+
+            long totalFrames = (long)blockCount * samplesPerBlock;
+            if (factSampleLength > 0 && factSampleLength < totalFrames)
+            {
+                totalFrames = factSampleLength;
+            }
+
+            long totalSamples = totalFrames * channels;
+            if (totalFrames <= 0 || totalSamples <= 0 || totalSamples > MaxPcmSamples)
+            {
+                return null;
+            }
+
+            var pcm = new short[totalSamples];
+            var predictor = new int[channels];
+            var stepIndex = new int[channels];
+            int dataEnd = dataOffset + dataLength;
+            int targetFrames = (int)totalFrames;
+
+            for (int blockIndex = 0; blockIndex < blockCount; blockIndex++)
+            {
+                int frameBase = blockIndex * samplesPerBlock;
+                if (frameBase >= targetFrames)
+                {
+                    break;
+                }
+
+                int blockStart = dataOffset + blockIndex * blockAlign;
+                int blockEnd = Math.Min(dataEnd, blockStart + blockAlign);
+                if (blockStart + headerBytes > blockEnd)
+                {
+                    break;
+                }
+
+                int framesInBlock = Math.Min(samplesPerBlock, targetFrames - frameBase);
+                for (int ch = 0; ch < channels; ch++)
+                {
+                    int hOff = blockStart + ch * 4;
+                    predictor[ch] = ReadInt16LE(data, hOff);
+                    stepIndex[ch] = Math.Clamp((int)data[hOff + 2], 0, 88);
+                    pcm[frameBase * channels + ch] = (short)predictor[ch];
+                }
+
+                int src = blockStart + headerBytes;
+                int decodedFrames = 1;
+                while (decodedFrames < framesInBlock && src < blockEnd)
+                {
+                    int groupFrames = Math.Min(8, framesInBlock - decodedFrames);
+                    for (int ch = 0; ch < channels; ch++)
+                    {
+                        for (int b = 0; b < 4; b++)
+                        {
+                            if (src >= blockEnd)
+                            {
+                                break;
+                            }
+
+                            byte packed = data[src++];
+                            int sampleInGroup0 = b * 2;
+                            if (sampleInGroup0 < groupFrames)
+                            {
+                                short s0 = StepImaAdpcm(packed & 0xF, ref predictor[ch], ref stepIndex[ch]);
+                                pcm[(frameBase + decodedFrames + sampleInGroup0) * channels + ch] = s0;
+                            }
+
+                            int sampleInGroup1 = sampleInGroup0 + 1;
+                            if (sampleInGroup1 < groupFrames)
+                            {
+                                short s1 = StepImaAdpcm((packed >> 4) & 0xF, ref predictor[ch], ref stepIndex[ch]);
+                                pcm[(frameBase + decodedFrames + sampleInGroup1) * channels + ch] = s1;
+                            }
+                        }
+                    }
+
+                    decodedFrames += 8;
+                }
+            }
+
+            return pcm;
+        }
+
+        private static short StepImaAdpcm(int nibble, ref int predictor, ref int stepIndex)
+        {
+            int step = ADPCMTable[stepIndex];
+            int delta = step >> 3;
+            if ((nibble & 1) != 0) delta += step >> 2;
+            if ((nibble & 2) != 0) delta += step >> 1;
+            if ((nibble & 4) != 0) delta += step;
+            if ((nibble & 8) != 0) delta = -delta;
+
+            predictor = Math.Clamp(predictor + delta, short.MinValue, short.MaxValue);
+            stepIndex = Math.Clamp(stepIndex + IMA_IndexTable[nibble], 0, 88);
+            return (short)predictor;
         }
 
         private static byte[]? CreateWavFile(short[] pcmSamples, int sampleRate, int channels)

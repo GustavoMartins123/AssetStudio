@@ -15,7 +15,7 @@ namespace AssetStudio.Tests
 {
     public class Fsb5VorbisDecoderTests
     {
-        private const uint KnownTwoModeCrc32 = 0xC04A00F0u; // Used in AnimaGateOfMemories_Data (2 modes: 256/2048)
+        private const uint KnownTwoModeCrc32 = 0xC04A00F0u; // Standard FSB5 Vorbis codebook (2 modes: 256/2048)
 
         [Fact]
         public void Fsb5VorbisCodebookTable_LoadsAll161CanonicalHeadersWithMatchingCrc32AndVorbisPrefix()

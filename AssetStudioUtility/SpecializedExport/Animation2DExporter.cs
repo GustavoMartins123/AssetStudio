@@ -600,18 +600,21 @@ namespace AssetStudio.SpecializedExport
                 return;
             }
 
+            var bindingLookup = bindingConstant.BuildBindingLookup();
+            var bindings = bindingConstant.genericBindings;
             var transformMap = new Dictionary<(uint PathHash, uint Attribute), List<Transform2DKeyframeData>>();
             var floatMap = new Dictionary<(uint PathHash, ClassIDType TypeId, uint Attribute), List<Float2DKeyframeData>>();
 
             void ConsumeCurveValues(int bindingIndex, float time, float[] values, int offset, ref int cursor)
             {
-                var binding = bindingConstant.FindBinding(bindingIndex);
-                if (binding == null)
+                int bIdx = bindingLookup.FindBindingIndex(bindingIndex);
+                if (bIdx < 0)
                 {
                     cursor++;
                     return;
                 }
 
+                var binding = bindings[bIdx];
                 if (binding.isPPtrCurve == 1)
                 {
                     cursor++;
@@ -620,12 +623,7 @@ namespace AssetStudio.SpecializedExport
 
                 if (binding.typeID == ClassIDType.Transform)
                 {
-                    int width = binding.attribute switch
-                    {
-                        1 or 3 or 4 => 3,
-                        2 => 4,
-                        _ => 1
-                    };
+                    int width = bindingLookup.GetWidth(bIdx);
 
                     if (width >= 3 && offset + cursor + width <= values.Length)
                     {
@@ -664,28 +662,70 @@ namespace AssetStudio.SpecializedExport
                 }
             }
 
-            if (mClip.m_StreamedClip != null)
+            if (mClip.m_StreamedClip != null
+                && mClip.m_StreamedClip.TryValidateFrameLayout(out int frameCount)
+                && frameCount >= 2)
             {
-                try
+                var raw = mClip.m_StreamedClip.data;
+                int pos = 0;
+                for (int f = 0; f < frameCount - 1; f++)
                 {
-                    var frames = mClip.m_StreamedClip.ReadData();
-                    for (int f = 0; f < frames.Count - 1; f++)
+                    mClip.m_StreamedClip.TryReadNextFrame(ref pos, out var header);
+                    float t = header.Time < 0f ? 0f : header.Time;
+                    int keyOffset = header.KeyOffset;
+                    int numKeys = header.KeyCount;
+                    for (int c = 0; c < numKeys;)
                     {
-                        var frame = frames[f];
-                        var vals = new float[frame.keyList.Length];
-                        for (int i = 0; i < frame.keyList.Length; i++)
+                        int slotIndex = unchecked((int)raw[keyOffset + c * 5]);
+                        int bIdx = bindingLookup.FindBindingIndex(slotIndex);
+                        if (bIdx < 0)
                         {
-                            vals[i] = frame.keyList[i].value;
+                            c++;
+                            continue;
                         }
-                        for (int c = 0; c < frame.keyList.Length;)
+
+                        var binding = bindings[bIdx];
+                        if (binding.isPPtrCurve == 1)
                         {
-                            ConsumeCurveValues(frame.keyList[c].index, frame.time, vals, 0, ref c);
+                            c++;
+                            continue;
+                        }
+
+                        if (binding.typeID == ClassIDType.Transform)
+                        {
+                            int width = bindingLookup.GetWidth(bIdx);
+                            if (width >= 3 && c + width <= numKeys)
+                            {
+                                var key = (binding.path, binding.attribute);
+                                if (!transformMap.TryGetValue(key, out var list))
+                                {
+                                    list = new List<Transform2DKeyframeData>();
+                                    transformMap[key] = list;
+                                }
+
+                                float x = BitConverter.UInt32BitsToSingle(raw[keyOffset + c * 5 + 4]);
+                                float y = BitConverter.UInt32BitsToSingle(raw[keyOffset + (c + 1) * 5 + 4]);
+                                float z = BitConverter.UInt32BitsToSingle(raw[keyOffset + (c + 2) * 5 + 4]);
+                                float? w = width == 4 ? BitConverter.UInt32BitsToSingle(raw[keyOffset + (c + 3) * 5 + 4]) : null;
+                                list.Add(new Transform2DKeyframeData(t, x, y, z, w));
+                            }
+
+                            c += width;
+                        }
+                        else
+                        {
+                            var key = (binding.path, binding.typeID, binding.attribute);
+                            if (!floatMap.TryGetValue(key, out var list))
+                            {
+                                list = new List<Float2DKeyframeData>();
+                                floatMap[key] = list;
+                            }
+
+                            float val = BitConverter.UInt32BitsToSingle(raw[keyOffset + c * 5 + 4]);
+                            list.Add(new Float2DKeyframeData(t, val));
+                            c++;
                         }
                     }
-                }
-                catch
-                {
-                    // Skip malformed streamed clip frames safely
                 }
             }
 

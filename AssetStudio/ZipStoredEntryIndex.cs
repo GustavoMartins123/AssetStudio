@@ -9,7 +9,7 @@ namespace AssetStudio
 {
     /// <summary>
     /// Locates the raw data of entries stored without compression in a ZIP/APK/OBB/AAB package, so they can be
-    /// read in place as a window over the package instead of being copied out (BUNDLE-08). Android builds keep
+    /// read in place as a window over the package instead of being copied out. Android builds keep
     /// Unity bundles, serialized files and .resS/.resource files stored uncompressed, so this covers the bulk of
     /// a game's data. Only the central directory and the local headers of looked-up entries are read; ZIP64 is
     /// supported for packages above 4 GiB. Any unexpected layout yields no index and callers fall back to

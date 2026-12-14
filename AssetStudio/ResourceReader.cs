@@ -104,6 +104,19 @@ namespace AssetStudio
                     }
 
                     if (assetsFile?.assetsManager != null
+                        && assetsFile.assetsManager.TryGetBundleScopedResourceReader(
+                            assetsFile.originalPath,
+                            normalizedPath,
+                            resourceFileName,
+                            out var scopedReader)
+                        && CanReadRange(scopedReader))
+                    {
+                        needSearch = false;
+                        reader = scopedReader;
+                        return CloneIfFileReader(scopedReader, out shouldDispose);
+                    }
+
+                    if (assetsFile?.assetsManager != null
                         && assetsFile.assetsManager.resourceFileReaders.TryGetValue(normalizedPath, out var cachedReader)
                         && CanReadRange(cachedReader))
                     {
@@ -201,6 +214,12 @@ namespace AssetStudio
             {
                 shouldDispose = true;
                 return fileReader.Clone();
+            }
+
+            if (binaryReader.BaseStream is SubStream { BaseStream: UnityFsBlockStream } lazySub)
+            {
+                shouldDispose = true;
+                return new BinaryReader(new SubStream(lazySub.BaseStream, lazySub.Offset, lazySub.Length, lazySub.SyncRoot, leaveOpen: true));
             }
 
             shouldDispose = false;

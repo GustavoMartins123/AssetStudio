@@ -261,6 +261,62 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 PrimaryPipelineSortId = passes.Length > 0 ? passes[0].Gpu.PipelineSortId : 0;
                 PrimaryCull = passes.Length > 0 ? passes[0].Operation.Pass.State.Cull : ShaderPreviewCull.Back;
                 PrimaryTwoSided = PrimaryCull == ShaderPreviewCull.Off;
+                RequiresHeightFogController = DetectRequiresHeightFogController(scene, passes);
+                IsUnconfiguredVolumetricFogProxy = DetectUnconfiguredVolumetricFogProxy(scene, passes, transparent, PrimaryCull);
+            }
+
+            private static bool DetectRequiresHeightFogController(ShaderPreviewScene scene, CompiledPass[] passes)
+            {
+                if (scene.Values.ContainsKey("AHF_FogIntensity") || scene.Values.ContainsKey("AHF_FogColorStart"))
+                {
+                    return false;
+                }
+                if (scene.ShaderName.Contains("BOXOPHOBIC/Atmospherics/Height Fog", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                return FragmentDeclaresParameter(passes, "AHF_FogColorStart")
+                    && FragmentDeclaresParameter(passes, "AHF_FogIntensity");
+            }
+
+            private static bool DetectUnconfiguredVolumetricFogProxy(
+                ShaderPreviewScene scene,
+                CompiledPass[] passes,
+                bool transparent,
+                ShaderPreviewCull primaryCull)
+            {
+                if (scene.Values.ContainsKey("_VFRTSize"))
+                {
+                    return false;
+                }
+                if (scene.ShaderName.StartsWith("VolumetricFog2/", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                return transparent
+                    && primaryCull == ShaderPreviewCull.Front
+                    && FragmentDeclaresParameter(passes, "_VFRTSize")
+                    && FragmentDeclaresParameter(passes, "_RayMarchSettings");
+            }
+
+            private static bool FragmentDeclaresParameter(CompiledPass[] passes, string parameterName)
+            {
+                for (int i = 0; i < passes.Length; i++)
+                {
+                    var buffers = passes[i].Operation.Pass.Fragment.Buffers;
+                    for (int b = 0; b < buffers.Length; b++)
+                    {
+                        var parameters = buffers[b].Parameters;
+                        for (int p = 0; p < parameters.Length; p++)
+                        {
+                            if (string.Equals(parameters[p].Name, parameterName, StringComparison.Ordinal))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
             }
 
             public ShaderPreviewScene Scene { get; }
@@ -293,6 +349,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool UsesUrpScreenSpaceOcclusion { get; }
             public bool UsesUrpDBuffer { get; }
             public bool IsHdrpDistortionOnly { get; }
+            public bool RequiresHeightFogController { get; }
+            public bool IsUnconfiguredVolumetricFogProxy { get; }
             public bool UsesHdrpAmbientOcclusion { get; }
             public Scene3DHdrpFrameSettings? HdrpDBufferSettings { get; }
             public bool RequiresHdrpDepthPrepass { get; }

@@ -417,7 +417,7 @@ namespace AssetStudio.Tests
         }
 
         // =========================================================================
-        // 3. Streaming TypeTree Skip-Table, SEC-05 Bounds, and Texture2D / Material Parity
+        // 3. Streaming TypeTree Skip-Table, Bounds Checks, and Texture2D / Material Parity
         // =========================================================================
 
         [Fact]
@@ -441,7 +441,7 @@ namespace AssetStudio.Tests
             var skip2 = TypeTreeHelper.GetNextSiblingTable(nodes);
             Assert.Equal(new[] { 7, 2, 5, 4, 5, 6, 7 }, skip2);
 
-            // SEC-05: Recursion depth > 64 throws InvalidDataException
+            // Recursion depth > 64 throws InvalidDataException
             var deepNodes = new List<TypeTreeNode>();
             for (int level = 0; level <= 66; level++)
             {
@@ -452,7 +452,7 @@ namespace AssetStudio.Tests
             using var deepReader = new ObjectReader(deepFile.reader, deepFile, deepObjInfo);
             Assert.Throws<InvalidDataException>(() => TypeTreeHelper.ReadType(deepTree, deepReader));
 
-            // SEC-05: TypelessData count exceeding ObjectReader.byteSize throws EndOfStreamException
+            // TypelessData count exceeding ObjectReader.byteSize throws EndOfStreamException
             var blobNodes = new List<TypeTreeNode>
             {
                 new TypeTreeNode("BlobObj", "Base", 0, false),

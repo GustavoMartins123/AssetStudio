@@ -235,6 +235,26 @@ namespace AssetStudio.Live2D
 
         private readonly record struct MotionKey(float Time, float Value, float InSlope, float OutSlope);
 
+        private readonly struct PrevStreamedKey
+        {
+            public readonly float Time;
+            public readonly float C0;
+            public readonly float C1;
+            public readonly float OutSlope;
+            public readonly float Value;
+            public readonly bool HasValue;
+
+            public PrevStreamedKey(float time, float c0, float c1, float outSlope, float value)
+            {
+                Time = time;
+                C0 = c0;
+                C1 = c1;
+                OutSlope = outSlope;
+                Value = value;
+                HasValue = true;
+            }
+        }
+
         private static (double[] Segments, int SegmentCount, int PointCount) BuildSegments(MotionKey[] keys)
         {
             var segs = new List<double>(keys.Length * 4);
@@ -333,32 +353,21 @@ namespace AssetStudio.Live2D
             int denseCount = (int)(denseClip?.m_CurveCount ?? 0);
             int constOffset = streamCount + denseCount;
 
-            Dictionary<int, List<MotionKey>>? streamedByCurve = null;
-            if (streamCount > 0 && streamedClip?.data != null && streamedClip.data.Length > 0)
+            var genericBindings = bindingConstant.genericBindings;
+            if (genericBindings == null || genericBindings.Length == 0)
             {
-                var frames = streamedClip.ReadData();
-                streamedByCurve = new Dictionary<int, List<MotionKey>>();
-                foreach (var frame in frames)
-                {
-                    if (float.IsInfinity(frame.time) || float.IsNaN(frame.time))
-                    {
-                        continue;
-                    }
-                    foreach (var ck in frame.keyList)
-                    {
-                        if (!streamedByCurve.TryGetValue(ck.index, out var list))
-                        {
-                            list = new List<MotionKey>();
-                            streamedByCurve[ck.index] = list;
-                        }
-                        list.Add(new MotionKey(frame.time, ck.value, ck.inSlope, ck.outSlope));
-                    }
-                }
+                return;
             }
 
-            for (int bIdx = 0; bIdx < bindingConstant.genericBindings.Length; bIdx++)
+            // Pre-filter Cubism MonoBehaviour bindings before scanning StreamedClip so non-Cubism curves
+            // (often thousands of Transform/BlendShape curves) are skipped with zero allocations.
+            var resolvedBindings = new List<(int BindingIndex, string Target, string Id, int StreamSlot)>();
+            int maxNeededStreamCurve = -1;
+            int neededStreamCount = 0;
+
+            for (int bIdx = 0; bIdx < genericBindings.Length; bIdx++)
             {
-                var binding = bindingConstant.genericBindings[bIdx];
+                var binding = genericBindings[bIdx];
                 if (binding.typeID != ClassIDType.MonoBehaviour)
                 {
                     continue;
@@ -370,7 +379,155 @@ namespace AssetStudio.Live2D
                     continue;
                 }
 
-                if (bIdx < streamCount && streamedByCurve != null && streamedByCurve.TryGetValue(bIdx, out var streamKeys) && streamKeys.Count > 0)
+                int streamSlot = -1;
+                if (bIdx < streamCount && streamedClip?.data != null && streamedClip.data.Length > 0)
+                {
+                    streamSlot = neededStreamCount++;
+                    if (bIdx > maxNeededStreamCurve)
+                    {
+                        maxNeededStreamCurve = bIdx;
+                    }
+                }
+
+                resolvedBindings.Add((bIdx, target, id, streamSlot));
+            }
+
+            if (resolvedBindings.Count == 0)
+            {
+                return;
+            }
+
+            List<MotionKey>[]? streamedBySlot = null;
+            if (neededStreamCount > 0 && streamedClip != null && streamedClip.TryValidateFrameLayout(out int frameCount))
+            {
+                int[]? curveToSlotArray = null;
+                Dictionary<int, int>? curveToSlotDict = null;
+                if (maxNeededStreamCurve < 131_072)
+                {
+                    curveToSlotArray = new int[maxNeededStreamCurve + 1];
+                    Array.Fill(curveToSlotArray, -1);
+                    for (int i = 0; i < resolvedBindings.Count; i++)
+                    {
+                        var rb = resolvedBindings[i];
+                        if (rb.StreamSlot >= 0)
+                        {
+                            curveToSlotArray[rb.BindingIndex] = rb.StreamSlot;
+                        }
+                    }
+                }
+                else
+                {
+                    curveToSlotDict = new Dictionary<int, int>(neededStreamCount);
+                    for (int i = 0; i < resolvedBindings.Count; i++)
+                    {
+                        var rb = resolvedBindings[i];
+                        if (rb.StreamSlot >= 0)
+                        {
+                            curveToSlotDict[rb.BindingIndex] = rb.StreamSlot;
+                        }
+                    }
+                }
+
+                streamedBySlot = new List<MotionKey>[neededStreamCount];
+                bool computeInSlopes = frameCount > 3;
+                PrevStreamedKey[]? lastKeys = computeInSlopes ? new PrevStreamedKey[neededStreamCount] : null;
+                PrevStreamedKey[]? pendingKeys = computeInSlopes ? new PrevStreamedKey[neededStreamCount] : null;
+                int[]? pendingStamp = null;
+                List<int>? pendingSlots = null;
+                if (computeInSlopes)
+                {
+                    pendingStamp = new int[neededStreamCount];
+                    Array.Fill(pendingStamp, -1);
+                    pendingSlots = new List<int>(neededStreamCount);
+                }
+
+                var raw = streamedClip.data;
+                int pos = 0;
+                for (int frameIndex = 0; frameIndex < frameCount; frameIndex++)
+                {
+                    streamedClip.TryReadNextFrame(ref pos, out var header);
+                    float frameTime = header.Time;
+                    bool isFiniteTime = !float.IsInfinity(frameTime) && !float.IsNaN(frameTime);
+                    bool isSlopeFrame = computeInSlopes && frameIndex >= 2 && frameIndex < frameCount - 1;
+                    bool updatesPrev = computeInSlopes && frameIndex < frameCount - 1;
+
+                    // Skip final sentinel frame (+Infinity) or any non-finite frame that cannot seed prev keys
+                    if (!isFiniteTime && !updatesPrev)
+                    {
+                        continue;
+                    }
+
+                    pendingSlots?.Clear();
+                    int keyPos = header.KeyOffset;
+                    int numKeys = header.KeyCount;
+                    for (int k = 0; k < numKeys; k++, keyPos += 5)
+                    {
+                        int curveIdx = unchecked((int)raw[keyPos]);
+                        int slot;
+                        if (curveToSlotArray != null)
+                        {
+                            if ((uint)curveIdx >= (uint)curveToSlotArray.Length)
+                            {
+                                continue;
+                            }
+                            slot = curveToSlotArray[curveIdx];
+                            if (slot < 0)
+                            {
+                                continue;
+                            }
+                        }
+                        else if (!curveToSlotDict!.TryGetValue(curveIdx, out slot))
+                        {
+                            continue;
+                        }
+
+                        float c2 = BitConverter.UInt32BitsToSingle(raw[keyPos + 3]);
+                        float c3 = BitConverter.UInt32BitsToSingle(raw[keyPos + 4]);
+                        float inSlope = 0f;
+                        if (isSlopeFrame && lastKeys![slot].HasValue)
+                        {
+                            ref readonly var prev = ref lastKeys[slot];
+                            inSlope = StreamedClip.CalculateNextInSlope(prev.C0, prev.C1, prev.OutSlope, prev.Value, frameTime - prev.Time, c3);
+                        }
+
+                        if (isFiniteTime)
+                        {
+                            var list = streamedBySlot[slot];
+                            if (list == null)
+                            {
+                                list = new List<MotionKey>();
+                                streamedBySlot[slot] = list;
+                            }
+                            list.Add(new MotionKey(frameTime, c3, inSlope, c2));
+                        }
+
+                        // Record ONLY the first occurrence of this curve index in this frame (matching ReadData's reverse pass)
+                        if (updatesPrev && pendingStamp![slot] != frameIndex)
+                        {
+                            float c0 = BitConverter.UInt32BitsToSingle(raw[keyPos + 1]);
+                            float c1 = BitConverter.UInt32BitsToSingle(raw[keyPos + 2]);
+                            pendingStamp[slot] = frameIndex;
+                            pendingKeys![slot] = new PrevStreamedKey(frameTime, c0, c1, c2, c3);
+                            pendingSlots!.Add(slot);
+                        }
+                    }
+
+                    if (pendingSlots != null && pendingSlots.Count > 0)
+                    {
+                        for (int p = 0; p < pendingSlots.Count; p++)
+                        {
+                            int s = pendingSlots[p];
+                            lastKeys![s] = pendingKeys![s];
+                        }
+                    }
+                }
+            }
+
+            for (int rIdx = 0; rIdx < resolvedBindings.Count; rIdx++)
+            {
+                var (bIdx, target, id, streamSlot) = resolvedBindings[rIdx];
+
+                if (streamSlot >= 0 && streamedBySlot != null && streamedBySlot[streamSlot] is { Count: > 0 } streamKeys)
                 {
                     var ordered = streamKeys.OrderBy(k => k.Time).ToArray();
                     if (ordered[^1].Time > maxDuration) maxDuration = ordered[^1].Time;

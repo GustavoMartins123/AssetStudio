@@ -4,7 +4,7 @@ set -euo pipefail
 CONFIGURATION="Release"
 RUNTIME="linux-x64"
 VERSION="${RELEASE_VERSION:-}"
-OUTPUT_DIR="dist-cli/AssetStudio.CLI-linux-x64"
+OUTPUT_DIR=""
 DIST_DIR="dist"
 FIXTURE_PATH=""
 SKIP_NATIVE="false"
@@ -66,6 +66,22 @@ CLI_PROJECT="$REPO_ROOT/AssetStudio.CLI/AssetStudio.CLI.csproj"
 NATIVE_BUILD_DIR="$REPO_ROOT/Texture2DDecoderNative/build"
 NATIVE_SO="$NATIVE_BUILD_DIR/libTexture2DDecoderNative.so"
 
+if [[ -z "$OUTPUT_DIR" ]]; then
+  OUTPUT_DIR="dist-cli/AssetStudio.CLI-${RUNTIME}"
+fi
+
+case "$RUNTIME" in
+  *-x86) NATIVE_ARCH_FOLDER="x86" ;;
+  *-arm64) NATIVE_ARCH_FOLDER="arm64" ;;
+  *) NATIVE_ARCH_FOLDER="x64" ;;
+esac
+
+if [[ -z "$VERSION" ]]; then
+  PROPS_FILE="$REPO_ROOT/Directory.Build.props"
+  if [[ -f "$PROPS_FILE" ]]; then
+    VERSION="$(sed -n 's/.*<DefaultReleaseVersion>\([^<]*\)<\/DefaultReleaseVersion>.*/\1/p' "$PROPS_FILE" | head -n 1 | tr -d '[:space:]' || true)"
+  fi
+fi
 if [[ -z "$VERSION" ]]; then
   VERSION="dev"
 fi
@@ -116,8 +132,8 @@ fi
 
 dotnet "${PUBLISH_ARGS[@]}"
 
-mkdir -p "$RESOLVED_OUT/x64"
-cp "$NATIVE_SO" "$RESOLVED_OUT/x64/libTexture2DDecoderNative.so"
+mkdir -p "$RESOLVED_OUT/$NATIVE_ARCH_FOLDER"
+cp "$NATIVE_SO" "$RESOLVED_OUT/$NATIVE_ARCH_FOLDER/libTexture2DDecoderNative.so"
 find "$RESOLVED_OUT" -name '*.pdb' -delete
 
 OUT_PARENT="$(dirname "$RESOLVED_OUT")"

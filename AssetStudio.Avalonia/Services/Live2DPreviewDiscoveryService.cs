@@ -45,7 +45,8 @@ public static class Live2DPreviewDiscoveryService
         }
 
         var containers = BuildContainerMap(assetsFiles);
-        var allObjects = assetsFiles.SelectMany(static f => f.Objects).ToList();
+        EnsureLazyLive2DObjectsMaterialized(assetsFiles, containers);
+        var allObjects = assetsFiles.SelectMany(static f => f.SnapshotObjects()).ToList();
         var pathHashLookup = BuildTransformPathHashLookup(allObjects);
         var results = new List<Live2DLoadedModelBundle>();
 
@@ -182,7 +183,13 @@ public static class Live2DPreviewDiscoveryService
         var map = new Dictionary<Object, string>(ReferenceEqualityComparer.Instance);
         foreach (var sf in assetsFiles)
         {
-            foreach (var ab in sf.Objects.OfType<AssetBundle>())
+            if (sf == null) continue;
+            MaterializeAssetBundlesIfNeeded(sf);
+
+            // Snapshot before calling TryGet: under LazyLoading, TryGet materializes targets
+            // and mutates sf.Objects, which would throw InvalidOperationException if enumerated live.
+            var assetBundles = sf.SnapshotObjects().OfType<AssetBundle>().ToArray();
+            foreach (var ab in assetBundles)
             {
                 if (ab.m_Container == null) continue;
                 foreach (var kv in ab.m_Container)
@@ -195,6 +202,189 @@ public static class Live2DPreviewDiscoveryService
             }
         }
         return map;
+    }
+
+    private static void MaterializeAssetBundlesIfNeeded(SerializedFile sf)
+    {
+        if (sf.m_Objects == null || sf.reader == null || sf.Objects.Count >= sf.m_Objects.Count)
+        {
+            return;
+        }
+
+        FileReader? cloned = null;
+        try
+        {
+            for (int i = 0; i < sf.m_Objects.Count; i++)
+            {
+                var info = sf.m_Objects[i];
+                if (ClassIDTypeHelper.FromClassId(info.classID) != ClassIDType.AssetBundle)
+                {
+                    continue;
+                }
+
+                if (sf.TryGetObject(info.m_PathID, out _))
+                {
+                    continue;
+                }
+
+                cloned ??= sf.reader.Clone();
+                try
+                {
+                    var obj = AssetsManager.CreateObjectFromReader(new ObjectReader(cloned, sf, info));
+                    obj.DetachTemporaryReader();
+                    sf.AddObject(obj);
+                }
+                catch
+                {
+                    // Skip unreadable AssetBundle metadata entries
+                }
+            }
+        }
+        finally
+        {
+            cloned?.Dispose();
+        }
+    }
+
+    private static void EnsureLazyLive2DObjectsMaterialized(
+        IReadOnlyList<SerializedFile> assetsFiles,
+        Dictionary<Object, string> containers)
+    {
+        foreach (var sf in assetsFiles)
+        {
+            if (sf?.m_Objects == null || sf.reader == null || sf.Objects.Count >= sf.m_Objects.Count)
+            {
+                continue;
+            }
+
+            bool hasMoc3InFile = false;
+            var existingSnapshot = sf.SnapshotObjects();
+            for (int i = 0; i < existingSnapshot.Length; i++)
+            {
+                var existing = existingSnapshot[i];
+                if ((existing is TextAsset ta && ta.m_Script != null && CubismMoc3Parser.IsMoc3(ta.m_Script))
+                    || (existing is MonoBehaviour mb && TryExtractMocBytesFromMonoBehaviour(mb) is { } raw && CubismMoc3Parser.IsMoc3(raw)))
+                {
+                    hasMoc3InFile = true;
+                    break;
+                }
+            }
+
+            FileReader? cloned = null;
+            try
+            {
+                if (!hasMoc3InFile)
+                {
+                    for (int i = 0; i < sf.m_Objects.Count; i++)
+                    {
+                        var info = sf.m_Objects[i];
+                        var cid = ClassIDTypeHelper.FromClassId(info.classID);
+                        if (cid is not (ClassIDType.TextAsset or ClassIDType.MonoBehaviour))
+                        {
+                            continue;
+                        }
+
+                        if (info.byteSize < CubismMoc3Parser.MinimumHeaderSize || sf.TryGetObject(info.m_PathID, out _))
+                        {
+                            continue;
+                        }
+
+                        cloned ??= sf.reader.Clone();
+                        if (!ObjectContainsMoc3Magic(cloned, info))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            var obj = AssetsManager.CreateObjectFromReader(new ObjectReader(cloned, sf, info));
+                            obj.DetachTemporaryReader();
+                            sf.AddObject(obj);
+                            hasMoc3InFile = true;
+                        }
+                        catch
+                        {
+                            // Skip unreadable candidate object
+                        }
+                    }
+                }
+
+                if (!hasMoc3InFile)
+                {
+                    continue;
+                }
+
+                // Materialize companion Live2D assets in the same SerializedFile (textures, expressions, motions, transforms).
+                for (int i = 0; i < sf.m_Objects.Count; i++)
+                {
+                    var info = sf.m_Objects[i];
+                    var cid = ClassIDTypeHelper.FromClassId(info.classID);
+                    if (cid is not (ClassIDType.Texture2D or ClassIDType.TextAsset or ClassIDType.MonoBehaviour or ClassIDType.AnimationClip or ClassIDType.GameObject))
+                    {
+                        continue;
+                    }
+
+                    if (sf.TryGetObject(info.m_PathID, out _))
+                    {
+                        continue;
+                    }
+
+                    cloned ??= sf.reader.Clone();
+                    try
+                    {
+                        var obj = AssetsManager.CreateObjectFromReader(new ObjectReader(cloned, sf, info));
+                        obj.DetachTemporaryReader();
+                        sf.AddObject(obj);
+                    }
+                    catch
+                    {
+                        // Skip unreadable companion object
+                    }
+                }
+
+                // Refresh container links for newly materialized companions in this file.
+                var bundles = sf.SnapshotObjects().OfType<AssetBundle>().ToArray();
+                foreach (var ab in bundles)
+                {
+                    if (ab.m_Container == null) continue;
+                    foreach (var kv in ab.m_Container)
+                    {
+                        if (kv.Value.asset.TryGet(out var target) && target != null && !containers.ContainsKey(target))
+                        {
+                            containers[target] = kv.Key;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                cloned?.Dispose();
+            }
+        }
+    }
+
+    private static bool ObjectContainsMoc3Magic(FileReader reader, ObjectInfo info)
+    {
+        if (info.byteStart < 0 || !reader.BaseStream.CanSeek || info.byteStart >= reader.BaseStream.Length)
+        {
+            return false;
+        }
+
+        int peekLen = (int)Math.Min(512L, Math.Min(info.byteSize, reader.BaseStream.Length - info.byteStart));
+        if (peekLen < 4)
+        {
+            return false;
+        }
+
+        reader.Position = info.byteStart;
+        var peek = reader.ReadBytes(peekLen);
+        return FindMoc3Magic(peek) >= 0;
+    }
+
+    private static int FindMoc3Magic(ReadOnlySpan<byte> data)
+    {
+        ReadOnlySpan<byte> magic = "MOC3"u8;
+        return data.IndexOf(magic);
     }
 
     private static Dictionary<uint, string> BuildTransformPathHashLookup(IReadOnlyList<Object> allObjects)
@@ -223,20 +413,98 @@ public static class Live2DPreviewDiscoveryService
         try
         {
             var dict = mb.ToType();
-            if (dict == null) return null;
-            foreach (var key in new[] { "_bytes", "bytes", "m_Bytes", "_mocBytes", "mocBytes" })
+            if (dict != null)
             {
-                if (dict.Contains(key) && dict[key] is byte[] b && b.Length >= CubismMoc3Parser.MinimumHeaderSize)
+                foreach (var key in new[] { "_bytes", "bytes", "m_Bytes", "_mocBytes", "mocBytes" })
                 {
-                    return b;
+                    if (dict.Contains(key) && dict[key] is byte[] b && b.Length >= CubismMoc3Parser.MinimumHeaderSize)
+                    {
+                        return b;
+                    }
                 }
             }
         }
         catch
         {
-            // Ignore unreadable MonoBehaviours
+            // Fall through to raw payload scan when TypeTree is stripped or unreadable.
         }
-        return null;
+
+        return TryExtractRawMoc3FromObjectPayload(mb);
+    }
+
+    private static byte[]? TryExtractRawMoc3FromObjectPayload(MonoBehaviour mb)
+    {
+        if (mb.byteSize < CubismMoc3Parser.MinimumHeaderSize || mb.byteSize > int.MaxValue)
+        {
+            return null;
+        }
+
+        FileReader? cloned = null;
+        try
+        {
+            var sourceReader = mb.assetsFile?.reader;
+            if (sourceReader == null || !sourceReader.BaseStream.CanSeek)
+            {
+                return null;
+            }
+
+            long byteStart = mb.reader?.byteStart ?? -1;
+            if (byteStart < 0 && mb.assetsFile?.m_Objects != null)
+            {
+                for (int i = 0; i < mb.assetsFile.m_Objects.Count; i++)
+                {
+                    if (mb.assetsFile.m_Objects[i].m_PathID == mb.m_PathID)
+                    {
+                        byteStart = mb.assetsFile.m_Objects[i].byteStart;
+                        break;
+                    }
+                }
+            }
+
+            cloned = sourceReader.Clone();
+            if (byteStart < 0 || byteStart > cloned.BaseStream.Length - mb.byteSize)
+            {
+                return null;
+            }
+
+            int peekLen = (int)Math.Min(512L, mb.byteSize);
+            cloned.Position = byteStart;
+            var peek = cloned.ReadBytes(peekLen);
+            int magicIdx = FindMoc3Magic(peek);
+            if (magicIdx < 0)
+            {
+                return null;
+            }
+
+            cloned.Position = byteStart;
+            var full = cloned.ReadBytes((int)mb.byteSize);
+            int remaining = full.Length - magicIdx;
+            if (remaining < CubismMoc3Parser.MinimumHeaderSize)
+            {
+                return null;
+            }
+
+            int sliceLen = remaining;
+            if (magicIdx >= 4)
+            {
+                int prefixedLen = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(full.AsSpan(magicIdx - 4, 4));
+                if (prefixedLen >= CubismMoc3Parser.MinimumHeaderSize && prefixedLen <= remaining)
+                {
+                    sliceLen = prefixedLen;
+                }
+            }
+
+            var slice = full.AsSpan(magicIdx, sliceLen).ToArray();
+            return CubismMoc3Parser.IsMoc3(slice) ? slice : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            cloned?.Dispose();
+        }
     }
 
     private static string StripMoc3Suffix(string name) => StripSuffix(name, ".moc3");

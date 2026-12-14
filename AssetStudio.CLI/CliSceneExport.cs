@@ -543,141 +543,184 @@ namespace AssetStudio.CLI
                 string safeName = UnityProjectExporterService.SanitizeFileName(defaultName, "Scene");
 
                 AssemblyLoader? assemblyLoader = null;
-                if (!string.IsNullOrWhiteSpace(assembliesDir))
+                try
                 {
-                    if (!Directory.Exists(assembliesDir))
+                    if (!string.IsNullOrWhiteSpace(assembliesDir))
                     {
-                        throw new DirectoryNotFoundException($"Assemblies directory does not exist: '{assembliesDir}'.");
-                    }
-                    assemblyLoader = new AssemblyLoader();
-                    assemblyLoader.Load(assembliesDir);
-                }
-
-                using var textureResolverScope = ModelConverter.PushTextureResolver(resolverContext.ResolveTexture);
-
-                ExportReport report;
-                string successTextLine;
-
-                switch (mode)
-                {
-                    case SceneTargetMode.Glb:
-                    case SceneTargetMode.Gltf:
-                    {
-                        bool isBinary = mode == SceneTargetMode.Glb;
-                        string ext = isBinary ? ".glb" : ".gltf";
-                        string resolvedFile = ResolveTargetFilePath(outputPath, safeName + ext, ext);
-                        string? parent = Path.GetDirectoryName(resolvedFile);
-                        if (!string.IsNullOrEmpty(parent))
+                        if (!Directory.Exists(assembliesDir))
                         {
-                            Directory.CreateDirectory(parent);
+                            throw new DirectoryNotFoundException($"Assemblies directory does not exist: '{assembliesDir}'.");
                         }
-
-                        bool includeInactive = includeInactiveOverride
-                            ?? (hasExplicitSelection || !roots.Any(static g => g.m_IsActive));
-
-                        var glbOptions = new SceneGlbExportOptions
-                        {
-                            OutputPath = resolvedFile,
-                            SceneName = defaultName,
-                            ScenePath = Path.GetFullPath(inputPath),
-                            IncludeInactive = includeInactive,
-                            LodMode = lodMode,
-                            ExportCamerasAndLights = exportCamerasAndLights,
-                            WriteManifest = writeManifest,
-                            IncludeAnimations = clips.Length > 0,
-                            ScaleFactor = scaleFactor,
-                            ImageFormat = imageFormat,
-                            Binary = isBinary,
-                            SceneSerializedFiles = closure.AllLoadedFiles,
-                            SelectedMaterials = materials,
-                            SelectedTextures = textures,
-                            ResolvedDependencies = resolvedDeps,
-                            MissingDependencies = missingDeps,
-                            ThrowOnCancellation = true
-                        };
-
-                        var glbResult = new SceneGlbExporter().ExportScene(
-                            roots,
-                            glbOptions,
-                            textureResolver: resolverContext.ResolveTexture,
-                            progressCallback: null,
-                            cancellationToken: cancellationToken,
-                            meshResolver: resolverContext.ResolveMesh,
-                            materialResolver: resolverContext.ResolveMaterial);
-
-                        if (!glbResult.Success)
-                        {
-                            report = glbResult.Report ?? CliExportAutomation.BuildFailureReport(
-                                operation,
-                                inputPath,
-                                resolvedFile,
-                                "SceneGlbExportFailed",
-                                glbResult.ErrorMessage ?? "Scene GLB export failed.",
-                                sw.ElapsedMilliseconds,
-                                reportOptions,
-                                missingDependencies: missingDeps);
-                        }
-                        else
-                        {
-                            report = glbResult.Report ?? BuildSuccessReport(
-                                operation,
-                                inputPath,
-                                resolvedFile,
-                                sw.ElapsedMilliseconds,
-                                reportOptions,
-                                exportedCount: Math.Max(1, glbResult.Stats.TotalNodes),
-                                missingDeps);
-                        }
-                        successTextLine = $"Exported scene to {resolvedFile}";
-                        break;
+                        assemblyLoader = new AssemblyLoader();
+                        assemblyLoader.Load(assembliesDir);
                     }
 
-                    case SceneTargetMode.Fbx:
+                    using var textureResolverScope = ModelConverter.PushTextureResolver(resolverContext.ResolveTexture);
+
+                    ExportReport report;
+                    string successTextLine;
+
+                    switch (mode)
                     {
-                        string resolvedFile = ResolveTargetFilePath(outputPath, safeName + ".fbx", ".fbx");
-                        string? parent = Path.GetDirectoryName(resolvedFile);
-                        if (!string.IsNullOrEmpty(parent))
+                        case SceneTargetMode.Glb:
+                        case SceneTargetMode.Gltf:
                         {
-                            Directory.CreateDirectory(parent);
+                            bool isBinary = mode == SceneTargetMode.Glb;
+                            string ext = isBinary ? ".glb" : ".gltf";
+                            string resolvedFile = ResolveTargetFilePath(outputPath, safeName + ext, ext);
+                            string? parent = Path.GetDirectoryName(resolvedFile);
+                            if (!string.IsNullOrEmpty(parent))
+                            {
+                                Directory.CreateDirectory(parent);
+                            }
+
+                            bool includeInactive = includeInactiveOverride
+                                ?? (hasExplicitSelection || !roots.Any(static g => g.m_IsActive));
+
+                            var glbOptions = new SceneGlbExportOptions
+                            {
+                                OutputPath = resolvedFile,
+                                SceneName = defaultName,
+                                ScenePath = Path.GetFullPath(inputPath),
+                                IncludeInactive = includeInactive,
+                                LodMode = lodMode,
+                                ExportCamerasAndLights = exportCamerasAndLights,
+                                WriteManifest = writeManifest,
+                                IncludeAnimations = clips.Length > 0,
+                                ScaleFactor = scaleFactor,
+                                ImageFormat = imageFormat,
+                                Binary = isBinary,
+                                SceneSerializedFiles = closure.AllLoadedFiles,
+                                SelectedMaterials = materials,
+                                SelectedTextures = textures,
+                                ResolvedDependencies = resolvedDeps,
+                                MissingDependencies = missingDeps,
+                                OnConversionCompleted = resolverContext.Clear,
+                                ThrowOnCancellation = true
+                            };
+
+                            var glbResult = new SceneGlbExporter().ExportScene(
+                                roots,
+                                glbOptions,
+                                textureResolver: resolverContext.ResolveTexture,
+                                progressCallback: null,
+                                cancellationToken: cancellationToken,
+                                meshResolver: resolverContext.ResolveMesh,
+                                materialResolver: resolverContext.ResolveMaterial);
+
+                            if (!glbResult.Success)
+                            {
+                                report = glbResult.Report ?? CliExportAutomation.BuildFailureReport(
+                                    operation,
+                                    inputPath,
+                                    resolvedFile,
+                                    "SceneGlbExportFailed",
+                                    glbResult.ErrorMessage ?? "Scene GLB export failed.",
+                                    sw.ElapsedMilliseconds,
+                                    reportOptions,
+                                    missingDependencies: missingDeps);
+                            }
+                            else
+                            {
+                                report = glbResult.Report ?? BuildSuccessReport(
+                                    operation,
+                                    inputPath,
+                                    resolvedFile,
+                                    sw.ElapsedMilliseconds,
+                                    reportOptions,
+                                    exportedCount: Math.Max(1, glbResult.Stats.TotalNodes),
+                                    missingDeps);
+                            }
+                            successTextLine = $"Exported scene to {resolvedFile}";
+                            break;
                         }
 
-                        using var model = new ModelConverter(
-                            defaultName,
-                            roots,
-                            imageFormat,
-                            clips,
-                            textureResolver: resolverContext.ResolveTexture);
-
-                        ModelExporter.ExportFbx(
-                            resolvedFile,
-                            model,
-                            skins: true,
-                            animation: clips.Length > 0,
-                            blendShape: true,
-                            castToBone: false,
-                            boneSize: 10f,
-                            scaleFactor: scaleFactor,
-                            versionIndex: 3,
-                            isAscii: asciiFbx,
-                            combineMeshes: combineMeshes,
-                            writeExportReport: writeManifest);
-
-                        var fbxDiags = BuildMissingDependencyDiagnostics(missingDeps, defaultName);
-                        int partialCount = fbxDiags.Count;
-                        var status = ExportReport.ComputeOutcomeStatus(
-                            exportedCount: Math.Max(1, roots.Count),
-                            skippedCount: 0,
-                            partialCount: partialCount,
-                            failedCount: 0);
-
-                        sw.Stop();
-                        var identity = ExportBuildIdentity.Resolve(typeof(CliRunner).Assembly);
-                        report = new ExportReport
+                        case SceneTargetMode.Fbx:
                         {
-                            SchemaVersion = CliExportAutomation.CurrentExportReportSchemaVersion,
-                            Operation = operation,
-                            Status = status,
-                            ExporterVersion = identity.DisplayVersion,
+                            string resolvedFile = ResolveTargetFilePath(outputPath, safeName + ".fbx", ".fbx");
+                            string? parent = Path.GetDirectoryName(resolvedFile);
+                            if (!string.IsNullOrEmpty(parent))
+                            {
+                                Directory.CreateDirectory(parent);
+                            }
+
+                            bool includeInactive = includeInactiveOverride
+                                ?? (hasExplicitSelection || !roots.Any(static g => g.m_IsActive));
+
+                            using var model = clips.Length > 0
+                                ? new ModelConverter(
+                                    defaultName,
+                                    roots,
+                                    imageFormat,
+                                    clips,
+                                    textureResolver: resolverContext.ResolveTexture,
+                                    meshResolver: resolverContext.ResolveMesh,
+                                    materialResolver: resolverContext.ResolveMaterial)
+                                : ModelConverter.CreateForScene(
+                                    sceneName: defaultName,
+                                    rootGameObjects: roots,
+                                    imageFormat: imageFormat,
+                                    includeInactive: includeInactive,
+                                    includeAnimations: false,
+                                    textureResolver: resolverContext.ResolveTexture,
+                                    progressCallback: null,
+                                    cancellationToken: cancellationToken,
+                                    meshResolver: resolverContext.ResolveMesh,
+                                    materialResolver: resolverContext.ResolveMaterial,
+                                    skipDisabledRenderers: true,
+                                    sceneOptions: new SceneConversionOptions
+                                    {
+                                        LodExportMode = lodMode,
+                                        IncludeCamerasAndLights = exportCamerasAndLights,
+                                        SkipDisabledCamerasAndLights = true,
+                                        HideAuxiliaryAndShadowOnlyRenderers = true,
+                                        EnableTempSpillStorage = true
+                                    });
+
+                            SceneGlbExporter.ReleaseProcessedSceneMeshes(roots, closure.AllLoadedFiles);
+                            resolverContext.Clear();
+                            SkiaSharp.SKGraphics.PurgeAllCaches();
+                            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+                            IImported fbxSource = combineMeshes && model.MeshList?.Count > 1
+                                ? ModelConverter.CreateCombinedView(model) ?? (IImported)model
+                                : model;
+
+                            var fbxExporter = new FbxSharpieExporter(
+                                Path.GetFileName(resolvedFile),
+                                scaleFactor: scaleFactor,
+                                versionIndex: 4,
+                                isAscii: asciiFbx,
+                                is60Fps: false,
+                                exportSkins: true,
+                                exportAnimations: clips.Length > 0,
+                                exportBlendShape: true,
+                                castToBone: false,
+                                boneSize: 10f,
+                                exportMeshes: true,
+                                writeExportReport: writeManifest)
+                            {
+                                ReleaseImportedBuffersAfterEncode = true
+                            };
+                            fbxExporter.Export(fbxSource, resolvedFile);
+
+                            var fbxDiags = BuildMissingDependencyDiagnostics(missingDeps, defaultName);
+                            int partialCount = fbxDiags.Count;
+                            var status = ExportReport.ComputeOutcomeStatus(
+                                exportedCount: Math.Max(1, roots.Count),
+                                skippedCount: 0,
+                                partialCount: partialCount,
+                                failedCount: 0);
+
+                            sw.Stop();
+                            var identity = ExportBuildIdentity.Resolve(typeof(CliRunner).Assembly);
+                            report = new ExportReport
+                            {
+                                SchemaVersion = CliExportAutomation.CurrentExportReportSchemaVersion,
+                                Operation = operation,
+                                Status = status,
+                                ExporterVersion = identity.DisplayVersion,
                             CommitHash = identity.CommitHash,
                             BuildChannel = identity.BuildChannel,
                             ElapsedMs = sw.ElapsedMilliseconds,
@@ -869,14 +912,21 @@ namespace AssetStudio.CLI
                     fallbackOutputDir: CliExportAutomation.SafeFullPath(outputPath),
                     extraOptions: reportOptions);
 
-                return CliExportAutomation.EmitExportReportAndExit(
-                    normalized,
-                    reportPath,
-                    jsonStdout,
-                    stdout,
-                    stderr,
-                    textSuccessLine: successTextLine,
-                    emitDiagnosticSummaryToStderr: true);
+                    return CliExportAutomation.EmitExportReportAndExit(
+                        normalized,
+                        reportPath,
+                        jsonStdout,
+                        stdout,
+                        stderr,
+                        textSuccessLine: successTextLine,
+                        emitDiagnosticSummaryToStderr: true);
+                }
+                finally
+                {
+                    assemblyLoader?.Clear();
+                    resolverContext.Clear();
+                    SkiaSharp.SKGraphics.PurgeAllCaches();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -1126,7 +1176,6 @@ namespace AssetStudio.CLI
                 includeAnimations: includeAnimations,
                 exportCamerasAndLights: includeCamerasAndLights,
                 resolveStaticScriptSpawns: includeUnityProjectExtras);
-            types.Add(ClassIDType.Texture2D);
 
             if (includeUnityProjectExtras)
             {
@@ -1355,6 +1404,13 @@ namespace AssetStudio.CLI
             public HeadlessSceneResolverContext(AssetsManager manager)
             {
                 _manager = manager;
+            }
+
+            public void Clear()
+            {
+                _meshCache.Clear();
+                _materialCache.Clear();
+                _textureCache.Clear();
             }
 
             public Object? ResolveObject(SerializedFile sourceFile, int fileId, long pathId)

@@ -691,10 +691,16 @@ TextureImporter:
             public List<CustomKeyframe<T>> Keyframes = new List<CustomKeyframe<T>>();
         }
 
-        private class CustomKeyframe<T>
+        private readonly struct CustomKeyframe<T>
         {
-            public float Time;
-            public required T Value;
+            public readonly float Time;
+            public readonly T Value;
+
+            public CustomKeyframe(float time, T value)
+            {
+                Time = time;
+                Value = value;
+            }
         }
 
         public static Dictionary<uint, string> BuildBonePathHash(List<SerializedFile> assetsFileList)
@@ -874,17 +880,28 @@ TextureImporter:
             Dictionary<uint, string> morphChannelNames)
         {
             EnsureParentDirectory(targetFilePath);
-            WriteTextFileAtomic(targetFilePath, BuildUnityAnimationClip(clip, bonePathHash, morphChannelNames));
+            WriteStreamedTextFileAtomic(
+                targetFilePath,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                writer => WriteUnityAnimationClip(writer, clip, bonePathHash, morphChannelNames));
             return true;
         }
 
         private static void WriteTextFileAtomic(string filePath, string content)
         {
+            WriteStreamedTextFileAtomic(
+                filePath,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                writer => writer.Write(content));
+        }
+
+        private static void WriteStreamedTextFileAtomic(string filePath, Encoding encoding, Action<StreamWriter> writeAction)
+        {
             try
             {
                 using var file = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
-                using var writer = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                writer.Write(content);
+                using var writer = new StreamWriter(file, encoding, 64 * 1024);
+                writeAction(writer);
             }
             catch
             {
@@ -902,22 +919,72 @@ TextureImporter:
             }
         }
 
-        private static string BuildUnityAnimationClip(AnimationClip clip, Dictionary<uint, string> bonePathHash, Dictionary<uint, string> morphChannelNames)
+        private static void WriteFloat(TextWriter writer, float value)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("%YAML 1.1");
-            sb.AppendLine("%TAG !u! tag:unity3d.com,2011:");
-            sb.AppendLine("--- !u!74 &7400000");
-            sb.AppendLine("AnimationClip:");
-            sb.AppendLine("  m_ObjectHideFlags: 0");
-            sb.AppendLine("  m_CorrespondingSourceObject: {fileID: 0}");
-            sb.AppendLine("  m_PrefabInstance: {fileID: 0}");
-            sb.AppendLine("  m_PrefabAsset: {fileID: 0}");
-            sb.AppendLine($"  m_Name: {YamlString(clip.m_Name)}");
-            sb.AppendLine("  serializedVersion: 6");
-            sb.AppendLine($"  m_Legacy: {(clip.m_Legacy ? 1 : 0)}");
-            sb.AppendLine($"  m_Compressed: {(clip.m_Compressed ? 1 : 0)}");
-            sb.AppendLine($"  m_UseHighQualityCurve: {(clip.m_UseHighQualityCurve ? 1 : 0)}");
+            Span<char> buffer = stackalloc char[64];
+            if (value.TryFormat(buffer, out int written, "0.########", CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer.Slice(0, written));
+            }
+            else
+            {
+                writer.Write(value.ToString("0.########", CultureInfo.InvariantCulture));
+            }
+        }
+
+        private static void WriteFloat6(TextWriter writer, float value)
+        {
+            Span<char> buffer = stackalloc char[64];
+            if (value.TryFormat(buffer, out int written, "0.######", CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer.Slice(0, written));
+            }
+            else
+            {
+                writer.Write(value.ToString("0.######", CultureInfo.InvariantCulture));
+            }
+        }
+
+        private static void WriteVector3ValueLine(TextWriter writer, Vector3 v)
+        {
+            writer.Write("        value: {x: ");
+            WriteFloat(writer, v.X);
+            writer.Write(", y: ");
+            WriteFloat(writer, v.Y);
+            writer.Write(", z: ");
+            WriteFloat(writer, v.Z);
+            writer.WriteLine("}");
+        }
+
+        private static void WriteQuaternionValueLine(TextWriter writer, Quaternion q)
+        {
+            writer.Write("        value: {x: ");
+            WriteFloat(writer, q.X);
+            writer.Write(", y: ");
+            WriteFloat(writer, q.Y);
+            writer.Write(", z: ");
+            WriteFloat(writer, q.Z);
+            writer.Write(", w: ");
+            WriteFloat(writer, q.W);
+            writer.WriteLine("}");
+        }
+
+        private static void WriteUnityAnimationClip(TextWriter writer, AnimationClip clip, Dictionary<uint, string> bonePathHash, Dictionary<uint, string> morphChannelNames)
+        {
+            writer.WriteLine("%YAML 1.1");
+            writer.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+            writer.WriteLine("--- !u!74 &7400000");
+            writer.WriteLine("AnimationClip:");
+            writer.WriteLine("  m_ObjectHideFlags: 0");
+            writer.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+            writer.WriteLine("  m_PrefabInstance: {fileID: 0}");
+            writer.WriteLine("  m_PrefabAsset: {fileID: 0}");
+            writer.Write("  m_Name: ");
+            writer.WriteLine(YamlString(clip.m_Name));
+            writer.WriteLine("  serializedVersion: 6");
+            writer.WriteLine(clip.m_Legacy ? "  m_Legacy: 1" : "  m_Legacy: 0");
+            writer.WriteLine(clip.m_Compressed ? "  m_Compressed: 1" : "  m_Compressed: 0");
+            writer.WriteLine(clip.m_UseHighQualityCurve ? "  m_UseHighQualityCurve: 1" : "  m_UseHighQualityCurve: 0");
 
             var posCurves = new List<CustomCurve<Vector3>>();
             var rotCurves = new List<CustomCurve<Quaternion>>();
@@ -929,10 +996,10 @@ TextureImporter:
             {
                 foreach (var c in clip.m_PositionCurves)
                 {
-                    var curve = new CustomCurve<Vector3> { Path = c.path };
+                    var curve = new CustomCurve<Vector3> { Path = c.path, Keyframes = new List<CustomKeyframe<Vector3>>(c.curve.m_Curve.Length) };
                     foreach (var k in c.curve.m_Curve)
                     {
-                        curve.Keyframes.Add(new CustomKeyframe<Vector3> { Time = k.time, Value = k.value });
+                        curve.Keyframes.Add(new CustomKeyframe<Vector3>(k.time, k.value));
                     }
                     posCurves.Add(curve);
                 }
@@ -942,10 +1009,10 @@ TextureImporter:
             {
                 foreach (var c in clip.m_RotationCurves)
                 {
-                    var curve = new CustomCurve<Quaternion> { Path = c.path };
+                    var curve = new CustomCurve<Quaternion> { Path = c.path, Keyframes = new List<CustomKeyframe<Quaternion>>(c.curve.m_Curve.Length) };
                     foreach (var k in c.curve.m_Curve)
                     {
-                        curve.Keyframes.Add(new CustomKeyframe<Quaternion> { Time = k.time, Value = k.value });
+                        curve.Keyframes.Add(new CustomKeyframe<Quaternion>(k.time, k.value));
                     }
                     rotCurves.Add(curve);
                 }
@@ -955,7 +1022,7 @@ TextureImporter:
             {
                 foreach (var crc in clip.m_CompressedRotationCurves)
                 {
-                    var curve = new CustomCurve<Quaternion> { Path = crc.m_Path };
+                    var curve = new CustomCurve<Quaternion> { Path = crc.m_Path, Keyframes = new List<CustomKeyframe<Quaternion>>((int)crc.m_Times.m_NumItems) };
                     var numKeys = crc.m_Times.m_NumItems;
                     var timeData = crc.m_Times.UnpackInts();
                     var quats = crc.m_Values.UnpackQuats();
@@ -964,7 +1031,7 @@ TextureImporter:
                     {
                         t += timeData[i];
                         float time = t * 0.01f;
-                        curve.Keyframes.Add(new CustomKeyframe<Quaternion> { Time = time, Value = quats[i] });
+                        curve.Keyframes.Add(new CustomKeyframe<Quaternion>(time, quats[i]));
                     }
                     rotCurves.Add(curve);
                 }
@@ -974,10 +1041,10 @@ TextureImporter:
             {
                 foreach (var c in clip.m_EulerCurves)
                 {
-                    var curve = new CustomCurve<Vector3> { Path = c.path };
+                    var curve = new CustomCurve<Vector3> { Path = c.path, Keyframes = new List<CustomKeyframe<Vector3>>(c.curve.m_Curve.Length) };
                     foreach (var k in c.curve.m_Curve)
                     {
-                        curve.Keyframes.Add(new CustomKeyframe<Vector3> { Time = k.time, Value = k.value });
+                        curve.Keyframes.Add(new CustomKeyframe<Vector3>(k.time, k.value));
                     }
                     eulerCurves.Add(curve);
                 }
@@ -987,10 +1054,10 @@ TextureImporter:
             {
                 foreach (var c in clip.m_ScaleCurves)
                 {
-                    var curve = new CustomCurve<Vector3> { Path = c.path };
+                    var curve = new CustomCurve<Vector3> { Path = c.path, Keyframes = new List<CustomKeyframe<Vector3>>(c.curve.m_Curve.Length) };
                     foreach (var k in c.curve.m_Curve)
                     {
-                        curve.Keyframes.Add(new CustomKeyframe<Vector3> { Time = k.time, Value = k.value });
+                        curve.Keyframes.Add(new CustomKeyframe<Vector3>(k.time, k.value));
                     }
                     scaleCurves.Add(curve);
                 }
@@ -1000,10 +1067,10 @@ TextureImporter:
             {
                 foreach (var c in clip.m_FloatCurves)
                 {
-                    var curve = new CustomCurve<float> { Path = c.path, Attribute = c.attribute };
+                    var curve = new CustomCurve<float> { Path = c.path, Attribute = c.attribute, Keyframes = new List<CustomKeyframe<float>>(c.curve.m_Curve.Length) };
                     foreach (var k in c.curve.m_Curve)
                     {
-                        curve.Keyframes.Add(new CustomKeyframe<float> { Time = k.time, Value = k.value });
+                        curve.Keyframes.Add(new CustomKeyframe<float>(k.time, k.value));
                     }
                     floatCurves.Add(curve);
                 }
@@ -1013,6 +1080,8 @@ TextureImporter:
             {
                 var m_Clip = clip.m_MuscleClip.m_Clip;
                 var m_ClipBindingConstant = clip.m_ClipBindingConstant ?? m_Clip.ConvertValueArrayToGenericBinding();
+                var bindingLookup = m_ClipBindingConstant.BuildBindingLookup();
+                var bindings = m_ClipBindingConstant.genericBindings;
 
                 string GetPath(uint hash)
                 {
@@ -1048,126 +1117,135 @@ TextureImporter:
                     return t;
                 }
 
+                // Cache target keyframe list per binding index lazily on first visit so we preserve exact
+                // trackDict insertion order while eliminating millions of per-frame string/dictionary lookups.
+                int bindingCount = bindings.Length;
+                var cachedV3List = new List<CustomKeyframe<Vector3>>?[bindingCount];
+                var cachedQuatList = new List<CustomKeyframe<Quaternion>>?[bindingCount];
+                var cachedFloatList = new List<CustomKeyframe<float>>?[bindingCount];
+
+                List<CustomKeyframe<Vector3>> ResolveVector3List(int bIdx, GenericBinding binding)
+                {
+                    var list = cachedV3List[bIdx];
+                    if (list != null)
+                    {
+                        return list;
+                    }
+
+                    var track = GetTrack(GetPath(binding.path));
+                    list = binding.attribute switch
+                    {
+                        1 => track.pos,
+                        3 => track.scale,
+                        4 => track.euler,
+                        _ => track.pos
+                    };
+                    cachedV3List[bIdx] = list;
+                    return list;
+                }
+
+                List<CustomKeyframe<Quaternion>> ResolveQuatList(int bIdx, GenericBinding binding)
+                {
+                    var list = cachedQuatList[bIdx];
+                    if (list != null)
+                    {
+                        return list;
+                    }
+
+                    var track = GetTrack(GetPath(binding.path));
+                    list = track.rot;
+                    cachedQuatList[bIdx] = list;
+                    return list;
+                }
+
+                List<CustomKeyframe<float>> ResolveFloatList(int bIdx, GenericBinding binding, bool isVisibility)
+                {
+                    var list = cachedFloatList[bIdx];
+                    if (list != null)
+                    {
+                        return list;
+                    }
+
+                    var track = GetTrack(GetPath(binding.path));
+                    var attribute = isVisibility ? "m_IsActive" : GetMorphChannelName(binding.attribute);
+                    if (!track.floats.TryGetValue(attribute, out list))
+                    {
+                        list = new List<CustomKeyframe<float>>();
+                        track.floats[attribute] = list;
+                    }
+                    cachedFloatList[bIdx] = list;
+                    return list;
+                }
+
                 void AddCurveData(int index, float time, float[] data, int offset, ref int curveIndex)
                 {
-                    var binding = m_ClipBindingConstant.FindBinding(index);
-                    if (binding == null)
+                    int bIdx = bindingLookup.FindBindingIndex(index);
+                    if (bIdx < 0)
                     {
                         curveIndex++;
                         return;
                     }
 
+                    var binding = bindings[bIdx];
                     if (binding.typeID == ClassIDType.Transform)
                     {
-                        var path = GetPath(binding.path);
-                        var track = GetTrack(path);
-
                         switch (binding.attribute)
                         {
                             case 1:
+                            case 3:
+                            case 4:
+                            {
+                                var list = ResolveVector3List(bIdx, binding);
                                 if ((uint)(curveIndex + 2 + offset) < (uint)data.Length)
                                 {
-                                    track.pos.Add(new CustomKeyframe<Vector3>
-                                    {
-                                        Time = time,
-                                        Value = new Vector3(
+                                    list.Add(new CustomKeyframe<Vector3>(
+                                        time,
+                                        new Vector3(
                                             data[curveIndex + offset],
                                             data[curveIndex + 1 + offset],
-                                            data[curveIndex + 2 + offset]
-                                        )
-                                    });
+                                            data[curveIndex + 2 + offset])));
                                 }
                                 curveIndex += 3;
                                 break;
+                            }
                             case 2:
+                            {
+                                var list = ResolveQuatList(bIdx, binding);
                                 if ((uint)(curveIndex + 3 + offset) < (uint)data.Length)
                                 {
-                                    track.rot.Add(new CustomKeyframe<Quaternion>
-                                    {
-                                        Time = time,
-                                        Value = new Quaternion(
+                                    list.Add(new CustomKeyframe<Quaternion>(
+                                        time,
+                                        new Quaternion(
                                             data[curveIndex + offset],
                                             data[curveIndex + 1 + offset],
                                             data[curveIndex + 2 + offset],
-                                            data[curveIndex + 3 + offset]
-                                        )
-                                    });
+                                            data[curveIndex + 3 + offset])));
                                 }
                                 curveIndex += 4;
                                 break;
-                            case 3:
-                                if ((uint)(curveIndex + 2 + offset) < (uint)data.Length)
-                                {
-                                    track.scale.Add(new CustomKeyframe<Vector3>
-                                    {
-                                        Time = time,
-                                        Value = new Vector3(
-                                            data[curveIndex + offset],
-                                            data[curveIndex + 1 + offset],
-                                            data[curveIndex + 2 + offset]
-                                        )
-                                    });
-                                }
-                                curveIndex += 3;
-                                break;
-                            case 4:
-                                if ((uint)(curveIndex + 2 + offset) < (uint)data.Length)
-                                {
-                                    track.euler.Add(new CustomKeyframe<Vector3>
-                                    {
-                                        Time = time,
-                                        Value = new Vector3(
-                                            data[curveIndex + offset],
-                                            data[curveIndex + 1 + offset],
-                                            data[curveIndex + 2 + offset]
-                                        )
-                                    });
-                                }
-                                curveIndex += 3;
-                                break;
+                            }
                             default:
+                                _ = GetTrack(GetPath(binding.path));
                                 curveIndex++;
                                 break;
                         }
                     }
                     else if (binding.typeID == ClassIDType.SkinnedMeshRenderer)
                     {
-                        var path = GetPath(binding.path);
-                        var track = GetTrack(path);
-                        var attribute = GetMorphChannelName(binding.attribute);
-                        if (!track.floats.TryGetValue(attribute, out var list))
-                        {
-                            list = new List<CustomKeyframe<float>>();
-                            track.floats[attribute] = list;
-                        }
+                        var list = ResolveFloatList(bIdx, binding, isVisibility: false);
                         int valIdx = curveIndex++ + offset;
                         if ((uint)valIdx < (uint)data.Length)
                         {
-                            list.Add(new CustomKeyframe<float>
-                            {
-                                Time = time,
-                                Value = data[valIdx]
-                            });
+                            list.Add(new CustomKeyframe<float>(time, data[valIdx]));
                         }
                     }
                     else if (binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974)
                     {
-                        var path = GetPath(binding.path);
-                        var track = GetTrack(path);
-                        const string visAttr = "m_IsActive";
-                        if (!track.floats.TryGetValue(visAttr, out var list))
-                        {
-                            list = new List<CustomKeyframe<float>>();
-                            track.floats[visAttr] = list;
-                        }
+                        var list = ResolveFloatList(bIdx, binding, isVisibility: true);
                         int valIdx = curveIndex++ + offset;
                         if ((uint)valIdx < (uint)data.Length)
                         {
-                            list.Add(new CustomKeyframe<float>
-                            {
-                                Time = time,
-                                Value = data[valIdx] >= 0.5f ? 1f : 0f
-                            });
+                            list.Add(new CustomKeyframe<float>(time, data[valIdx] >= 0.5f ? 1f : 0f));
                         }
                     }
                     else
@@ -1176,16 +1254,92 @@ TextureImporter:
                     }
                 }
 
-                if (m_Clip.m_StreamedClip != null)
+                // Direct zero-copy streaming decode of StreamedClip.data (skips sentinel frame 0 and final frameCount-1)
+                if (m_Clip.m_StreamedClip != null
+                    && m_Clip.m_StreamedClip.TryValidateFrameLayout(out int frameCount)
+                    && frameCount >= 3)
                 {
-                    var streamedFrames = m_Clip.m_StreamedClip.ReadData();
-                    for (int frameIndex = 1; frameIndex < streamedFrames.Count - 1; frameIndex++)
+                    var raw = m_Clip.m_StreamedClip.data;
+                    int pos = 0;
+                    // Skip frame 0 sentinel
+                    m_Clip.m_StreamedClip.TryReadNextFrame(ref pos, out _);
+                    for (int frameIndex = 1; frameIndex < frameCount - 1; frameIndex++)
                     {
-                        var frame = streamedFrames[frameIndex];
-                        var streamedValues = frame.keyList.Select(x => x.value).ToArray();
-                        for (int curveIndex = 0; curveIndex < frame.keyList.Length;)
+                        m_Clip.m_StreamedClip.TryReadNextFrame(ref pos, out var header);
+                        float time = header.Time;
+                        int keyOffset = header.KeyOffset;
+                        int numKeys = header.KeyCount;
+                        for (int k = 0; k < numKeys;)
                         {
-                            AddCurveData(frame.keyList[curveIndex].index, frame.time, streamedValues, 0, ref curveIndex);
+                            int slotIndex = unchecked((int)raw[keyOffset + k * 5]);
+                            int bIdx = bindingLookup.FindBindingIndex(slotIndex);
+                            if (bIdx < 0)
+                            {
+                                k++;
+                                continue;
+                            }
+
+                            var binding = bindings[bIdx];
+                            if (binding.typeID == ClassIDType.Transform)
+                            {
+                                switch (binding.attribute)
+                                {
+                                    case 1:
+                                    case 3:
+                                    case 4:
+                                    {
+                                        var list = ResolveVector3List(bIdx, binding);
+                                        if (k + 2 < numKeys)
+                                        {
+                                            list.Add(new CustomKeyframe<Vector3>(
+                                                time,
+                                                new Vector3(
+                                                    BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4]),
+                                                    BitConverter.UInt32BitsToSingle(raw[keyOffset + (k + 1) * 5 + 4]),
+                                                    BitConverter.UInt32BitsToSingle(raw[keyOffset + (k + 2) * 5 + 4]))));
+                                        }
+                                        k += 3;
+                                        break;
+                                    }
+                                    case 2:
+                                    {
+                                        var list = ResolveQuatList(bIdx, binding);
+                                        if (k + 3 < numKeys)
+                                        {
+                                            list.Add(new CustomKeyframe<Quaternion>(
+                                                time,
+                                                new Quaternion(
+                                                    BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4]),
+                                                    BitConverter.UInt32BitsToSingle(raw[keyOffset + (k + 1) * 5 + 4]),
+                                                    BitConverter.UInt32BitsToSingle(raw[keyOffset + (k + 2) * 5 + 4]),
+                                                    BitConverter.UInt32BitsToSingle(raw[keyOffset + (k + 3) * 5 + 4]))));
+                                        }
+                                        k += 4;
+                                        break;
+                                    }
+                                    default:
+                                        _ = GetTrack(GetPath(binding.path));
+                                        k++;
+                                        break;
+                                }
+                            }
+                            else if (binding.typeID == ClassIDType.SkinnedMeshRenderer)
+                            {
+                                var list = ResolveFloatList(bIdx, binding, isVisibility: false);
+                                list.Add(new CustomKeyframe<float>(time, BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4])));
+                                k++;
+                            }
+                            else if (binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974)
+                            {
+                                var list = ResolveFloatList(bIdx, binding, isVisibility: true);
+                                float val = BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4]);
+                                list.Add(new CustomKeyframe<float>(time, val >= 0.5f ? 1f : 0f));
+                                k++;
+                            }
+                            else
+                            {
+                                k++;
+                            }
                         }
                     }
                 }
@@ -1258,186 +1412,229 @@ TextureImporter:
                         floatCurves.Add(new CustomCurve<float> { Path = path, Attribute = fKvp.Key, Keyframes = fKvp.Value });
                     }
                 }
+
+                trackDict.Clear();
             }
 
             if (rotCurves.Count == 0)
             {
-                sb.AppendLine("  m_RotationCurves: []");
+                writer.WriteLine("  m_RotationCurves: []");
             }
             else
             {
-                sb.AppendLine("  m_RotationCurves:");
-                foreach (var c in rotCurves)
+                writer.WriteLine("  m_RotationCurves:");
+                for (int cIdx = 0; cIdx < rotCurves.Count; cIdx++)
                 {
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in c.Keyframes)
+                    var c = rotCurves[cIdx];
+                    writer.WriteLine("  - curve:");
+                    writer.WriteLine("      serializedVersion: 2");
+                    writer.WriteLine("      m_Curve:");
+                    var kfs = c.Keyframes;
+                    for (int kIdx = 0; kIdx < kfs.Count; kIdx++)
                     {
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {F(k.Time)}");
-                        sb.AppendLine($"        value: {{x: {F(k.Value.X)}, y: {F(k.Value.Y)}, z: {F(k.Value.Z)}, w: {F(k.Value.W)}}}");
-                        sb.AppendLine($"        inSlope: {{x: 0, y: 0, z: 0, w: 0}}");
-                        sb.AppendLine($"        outSlope: {{x: 0, y: 0, z: 0, w: 0}}");
-                        sb.AppendLine($"        tangentMode: 0");
-                        sb.AppendLine($"        weightedMode: 0");
-                        sb.AppendLine($"        inWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}}");
-                        sb.AppendLine($"        outWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}}");
+                        var k = kfs[kIdx];
+                        writer.WriteLine("      - serializedVersion: 3");
+                        writer.Write("        time: ");
+                        WriteFloat(writer, k.Time);
+                        writer.WriteLine();
+                        WriteQuaternionValueLine(writer, k.Value);
+                        writer.WriteLine("        inSlope: {x: 0, y: 0, z: 0, w: 0}");
+                        writer.WriteLine("        outSlope: {x: 0, y: 0, z: 0, w: 0}");
+                        writer.WriteLine("        tangentMode: 0");
+                        writer.WriteLine("        weightedMode: 0");
+                        writer.WriteLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}");
+                        writer.WriteLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}");
                     }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    path: {YamlString(c.Path)}");
+                    writer.WriteLine("      m_PreInfinity: 2");
+                    writer.WriteLine("      m_PostInfinity: 2");
+                    writer.WriteLine("      m_RotationOrder: 4");
+                    writer.Write("    path: ");
+                    writer.WriteLine(YamlString(c.Path));
+                    // Release keyframe buffer once streamed; genericBindings only needs c.Path
+                    c.Keyframes = new List<CustomKeyframe<Quaternion>>(0);
                 }
             }
 
-            sb.AppendLine("  m_CompressedRotationCurves: []");
+            writer.WriteLine("  m_CompressedRotationCurves: []");
 
             if (eulerCurves.Count == 0)
             {
-                sb.AppendLine("  m_EulerCurves: []");
+                writer.WriteLine("  m_EulerCurves: []");
             }
             else
             {
-                sb.AppendLine("  m_EulerCurves:");
-                foreach (var c in eulerCurves)
+                writer.WriteLine("  m_EulerCurves:");
+                for (int cIdx = 0; cIdx < eulerCurves.Count; cIdx++)
                 {
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in c.Keyframes)
+                    var c = eulerCurves[cIdx];
+                    writer.WriteLine("  - curve:");
+                    writer.WriteLine("      serializedVersion: 2");
+                    writer.WriteLine("      m_Curve:");
+                    var kfs = c.Keyframes;
+                    for (int kIdx = 0; kIdx < kfs.Count; kIdx++)
                     {
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {F(k.Time)}");
-                        sb.AppendLine($"        value: {{x: {F(k.Value.X)}, y: {F(k.Value.Y)}, z: {F(k.Value.Z)}}}");
-                        sb.AppendLine($"        inSlope: {{x: 0, y: 0, z: 0}}");
-                        sb.AppendLine($"        outSlope: {{x: 0, y: 0, z: 0}}");
-                        sb.AppendLine($"        tangentMode: 0");
-                        sb.AppendLine($"        weightedMode: 0");
-                        sb.AppendLine($"        inWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334}}");
-                        sb.AppendLine($"        outWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334}}");
+                        var k = kfs[kIdx];
+                        writer.WriteLine("      - serializedVersion: 3");
+                        writer.Write("        time: ");
+                        WriteFloat(writer, k.Time);
+                        writer.WriteLine();
+                        WriteVector3ValueLine(writer, k.Value);
+                        writer.WriteLine("        inSlope: {x: 0, y: 0, z: 0}");
+                        writer.WriteLine("        outSlope: {x: 0, y: 0, z: 0}");
+                        writer.WriteLine("        tangentMode: 0");
+                        writer.WriteLine("        weightedMode: 0");
+                        writer.WriteLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
+                        writer.WriteLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
                     }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    path: {YamlString(c.Path)}");
+                    writer.WriteLine("      m_PreInfinity: 2");
+                    writer.WriteLine("      m_PostInfinity: 2");
+                    writer.WriteLine("      m_RotationOrder: 4");
+                    writer.Write("    path: ");
+                    writer.WriteLine(YamlString(c.Path));
+                    c.Keyframes = new List<CustomKeyframe<Vector3>>(0);
                 }
             }
 
             if (posCurves.Count == 0)
             {
-                sb.AppendLine("  m_PositionCurves: []");
+                writer.WriteLine("  m_PositionCurves: []");
             }
             else
             {
-                sb.AppendLine("  m_PositionCurves:");
-                foreach (var c in posCurves)
+                writer.WriteLine("  m_PositionCurves:");
+                for (int cIdx = 0; cIdx < posCurves.Count; cIdx++)
                 {
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in c.Keyframes)
+                    var c = posCurves[cIdx];
+                    writer.WriteLine("  - curve:");
+                    writer.WriteLine("      serializedVersion: 2");
+                    writer.WriteLine("      m_Curve:");
+                    var kfs = c.Keyframes;
+                    for (int kIdx = 0; kIdx < kfs.Count; kIdx++)
                     {
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {F(k.Time)}");
-                        sb.AppendLine($"        value: {{x: {F(k.Value.X)}, y: {F(k.Value.Y)}, z: {F(k.Value.Z)}}}");
-                        sb.AppendLine($"        inSlope: {{x: 0, y: 0, z: 0}}");
-                        sb.AppendLine($"        outSlope: {{x: 0, y: 0, z: 0}}");
-                        sb.AppendLine($"        tangentMode: 0");
-                        sb.AppendLine($"        weightedMode: 0");
-                        sb.AppendLine($"        inWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334}}");
-                        sb.AppendLine($"        outWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334}}");
+                        var k = kfs[kIdx];
+                        writer.WriteLine("      - serializedVersion: 3");
+                        writer.Write("        time: ");
+                        WriteFloat(writer, k.Time);
+                        writer.WriteLine();
+                        WriteVector3ValueLine(writer, k.Value);
+                        writer.WriteLine("        inSlope: {x: 0, y: 0, z: 0}");
+                        writer.WriteLine("        outSlope: {x: 0, y: 0, z: 0}");
+                        writer.WriteLine("        tangentMode: 0");
+                        writer.WriteLine("        weightedMode: 0");
+                        writer.WriteLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
+                        writer.WriteLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
                     }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    path: {YamlString(c.Path)}");
+                    writer.WriteLine("      m_PreInfinity: 2");
+                    writer.WriteLine("      m_PostInfinity: 2");
+                    writer.WriteLine("      m_RotationOrder: 4");
+                    writer.Write("    path: ");
+                    writer.WriteLine(YamlString(c.Path));
+                    c.Keyframes = new List<CustomKeyframe<Vector3>>(0);
                 }
             }
 
             if (scaleCurves.Count == 0)
             {
-                sb.AppendLine("  m_ScaleCurves: []");
+                writer.WriteLine("  m_ScaleCurves: []");
             }
             else
             {
-                sb.AppendLine("  m_ScaleCurves:");
-                foreach (var c in scaleCurves)
+                writer.WriteLine("  m_ScaleCurves:");
+                for (int cIdx = 0; cIdx < scaleCurves.Count; cIdx++)
                 {
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in c.Keyframes)
+                    var c = scaleCurves[cIdx];
+                    writer.WriteLine("  - curve:");
+                    writer.WriteLine("      serializedVersion: 2");
+                    writer.WriteLine("      m_Curve:");
+                    var kfs = c.Keyframes;
+                    for (int kIdx = 0; kIdx < kfs.Count; kIdx++)
                     {
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {F(k.Time)}");
-                        sb.AppendLine($"        value: {{x: {F(k.Value.X)}, y: {F(k.Value.Y)}, z: {F(k.Value.Z)}}}");
-                        sb.AppendLine($"        inSlope: {{x: 0, y: 0, z: 0}}");
-                        sb.AppendLine($"        outSlope: {{x: 0, y: 0, z: 0}}");
-                        sb.AppendLine($"        tangentMode: 0");
-                        sb.AppendLine($"        weightedMode: 0");
-                        sb.AppendLine($"        inWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334}}");
-                        sb.AppendLine($"        outWeight: {{x: 0.33333334, y: 0.33333334, z: 0.33333334}}");
+                        var k = kfs[kIdx];
+                        writer.WriteLine("      - serializedVersion: 3");
+                        writer.Write("        time: ");
+                        WriteFloat(writer, k.Time);
+                        writer.WriteLine();
+                        WriteVector3ValueLine(writer, k.Value);
+                        writer.WriteLine("        inSlope: {x: 0, y: 0, z: 0}");
+                        writer.WriteLine("        outSlope: {x: 0, y: 0, z: 0}");
+                        writer.WriteLine("        tangentMode: 0");
+                        writer.WriteLine("        weightedMode: 0");
+                        writer.WriteLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
+                        writer.WriteLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
                     }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    path: {YamlString(c.Path)}");
+                    writer.WriteLine("      m_PreInfinity: 2");
+                    writer.WriteLine("      m_PostInfinity: 2");
+                    writer.WriteLine("      m_RotationOrder: 4");
+                    writer.Write("    path: ");
+                    writer.WriteLine(YamlString(c.Path));
+                    c.Keyframes = new List<CustomKeyframe<Vector3>>(0);
                 }
             }
 
             if (floatCurves.Count == 0)
             {
-                sb.AppendLine("  m_FloatCurves: []");
+                writer.WriteLine("  m_FloatCurves: []");
             }
             else
             {
-                sb.AppendLine("  m_FloatCurves:");
-                foreach (var c in floatCurves)
+                writer.WriteLine("  m_FloatCurves:");
+                for (int cIdx = 0; cIdx < floatCurves.Count; cIdx++)
                 {
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in c.Keyframes)
+                    var c = floatCurves[cIdx];
+                    writer.WriteLine("  - curve:");
+                    writer.WriteLine("      serializedVersion: 2");
+                    writer.WriteLine("      m_Curve:");
+                    var kfs = c.Keyframes;
+                    for (int kIdx = 0; kIdx < kfs.Count; kIdx++)
                     {
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {F(k.Time)}");
-                        sb.AppendLine($"        value: {F(k.Value)}");
-                        sb.AppendLine($"        inSlope: 0");
-                        sb.AppendLine($"        outSlope: 0");
-                        sb.AppendLine($"        tangentMode: 0");
-                        sb.AppendLine($"        weightedMode: 0");
-                        sb.AppendLine($"        inWeight: 0.33333334");
-                        sb.AppendLine($"        outWeight: 0.33333334");
+                        var k = kfs[kIdx];
+                        writer.WriteLine("      - serializedVersion: 3");
+                        writer.Write("        time: ");
+                        WriteFloat(writer, k.Time);
+                        writer.WriteLine();
+                        writer.Write("        value: ");
+                        WriteFloat(writer, k.Value);
+                        writer.WriteLine();
+                        writer.WriteLine("        inSlope: 0");
+                        writer.WriteLine("        outSlope: 0");
+                        writer.WriteLine("        tangentMode: 0");
+                        writer.WriteLine("        weightedMode: 0");
+                        writer.WriteLine("        inWeight: 0.33333334");
+                        writer.WriteLine("        outWeight: 0.33333334");
                     }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    attribute: {YamlString(c.Attribute)}");
-                    sb.AppendLine($"    path: {YamlString(c.Path)}");
-                    sb.AppendLine("    classID: 137");
-                    sb.AppendLine("    script: {fileID: 0}");
+                    writer.WriteLine("      m_PreInfinity: 2");
+                    writer.WriteLine("      m_PostInfinity: 2");
+                    writer.WriteLine("      m_RotationOrder: 4");
+                    writer.Write("    attribute: ");
+                    writer.WriteLine(YamlString(c.Attribute));
+                    writer.Write("    path: ");
+                    writer.WriteLine(YamlString(c.Path));
+                    writer.WriteLine("    classID: 137");
+                    writer.WriteLine("    script: {fileID: 0}");
+                    c.Keyframes = new List<CustomKeyframe<float>>(0);
                 }
             }
 
             if (clip.m_PPtrCurves == null || clip.m_PPtrCurves.Length == 0)
             {
-                sb.AppendLine("  m_PPtrCurves: []");
+                writer.WriteLine("  m_PPtrCurves: []");
             }
             else
             {
-                sb.AppendLine("  m_PPtrCurves:");
+                writer.WriteLine("  m_PPtrCurves:");
                 foreach (var pptrCurve in clip.m_PPtrCurves)
                 {
-                    sb.AppendLine("  - serializedVersion: 2");
-                    sb.AppendLine("    curve:");
+                    writer.WriteLine("  - serializedVersion: 2");
+                    writer.WriteLine("    curve:");
                     if (pptrCurve.curve != null)
                     {
                         foreach (var kf in pptrCurve.curve)
                         {
-                            sb.AppendLine("    - serializedVersion: 2");
-                            sb.AppendLine($"      time: {F(kf.time)}");
-                            
+                            writer.WriteLine("    - serializedVersion: 2");
+                            writer.Write("      time: ");
+                            WriteFloat(writer, kf.time);
+                            writer.WriteLine();
+
                             string valStr = "{fileID: 0}";
                             if (kf.value != null && !kf.value.IsNull)
                             {
@@ -1448,106 +1645,142 @@ TextureImporter:
                                     valStr = $"{{fileID: {fileID}, guid: {targetGuid}, type: 3}}";
                                 }
                             }
-                            sb.AppendLine($"      value: {valStr}");
+                            writer.Write("      value: ");
+                            writer.WriteLine(valStr);
                         }
                     }
-                    sb.AppendLine($"    attribute: {pptrCurve.attribute}");
-                    sb.AppendLine($"    path: {YamlString(pptrCurve.path)}");
-                    sb.AppendLine($"    classID: {pptrCurve.classID}");
-                    sb.AppendLine("    script: {fileID: 0}");
+                    writer.Write("    attribute: ");
+                    writer.WriteLine(pptrCurve.attribute);
+                    writer.Write("    path: ");
+                    writer.WriteLine(YamlString(pptrCurve.path));
+                    writer.Write("    classID: ");
+                    writer.WriteLine(pptrCurve.classID);
+                    writer.WriteLine("    script: {fileID: 0}");
                 }
             }
-            if (clip.assetsFile?.header.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            if (clip.assetsFile?.header?.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
             {
-                sb.AppendLine(clip.m_DiscreteCurves.Length == 0 ? "  m_DiscreteCurves: []" : "  m_DiscreteCurves:");
+                writer.WriteLine(clip.m_DiscreteCurves.Length == 0 ? "  m_DiscreteCurves: []" : "  m_DiscreteCurves:");
                 foreach (var discrete in clip.m_DiscreteCurves)
                 {
-                    sb.AppendLine(discrete.Keys.Length == 0 ? "  - curve: []" : "  - curve:");
+                    writer.WriteLine(discrete.Keys.Length == 0 ? "  - curve: []" : "  - curve:");
                     foreach (var key in discrete.Keys)
                     {
-                        sb.AppendLine($"    - time: {F(key.Time)}");
-                        sb.AppendLine($"      value: {key.Value}");
+                        writer.Write("    - time: ");
+                        WriteFloat(writer, key.Time);
+                        writer.WriteLine();
+                        writer.Write("      value: ");
+                        writer.WriteLine(key.Value);
                     }
-                    sb.AppendLine($"    attribute: {YamlString(discrete.Attribute)}");
-                    sb.AppendLine($"    path: {YamlString(discrete.Path)}");
-                    sb.AppendLine($"    classID: {(int)discrete.ClassId}");
+                    writer.Write("    attribute: ");
+                    writer.WriteLine(YamlString(discrete.Attribute));
+                    writer.Write("    path: ");
+                    writer.WriteLine(YamlString(discrete.Path));
+                    writer.Write("    classID: ");
+                    writer.WriteLine((int)discrete.ClassId);
                     if (!discrete.Script.IsNull && discrete.Script.TryGet(out var script))
-                        sb.AppendLine($"    script: {{fileID: 11500000, guid: {GenerateStableGuid(script)}, type: 3}}");
+                    {
+                        writer.Write("    script: {fileID: 11500000, guid: ");
+                        writer.Write(GenerateStableGuid(script));
+                        writer.WriteLine(", type: 3}");
+                    }
                     else if (!discrete.Script.IsNull)
                         throw new InvalidDataException($"Unresolved script for discrete animation curve '{discrete.Attribute}'.");
                     else
-                        sb.AppendLine("    script: {fileID: 0}");
-                    sb.AppendLine($"    flags: {discrete.Flags}");
+                        writer.WriteLine("    script: {fileID: 0}");
+                    writer.Write("    flags: ");
+                    writer.WriteLine(discrete.Flags);
                 }
             }
-            sb.AppendLine($"  m_SampleRate: {F(clip.m_SampleRate)}");
-            sb.AppendLine($"  m_WrapMode: {clip.m_WrapMode}");
+            writer.Write("  m_SampleRate: ");
+            WriteFloat(writer, clip.m_SampleRate);
+            writer.WriteLine();
+            writer.Write("  m_WrapMode: ");
+            writer.WriteLine(clip.m_WrapMode);
 
             var boundsCenter = clip.m_Bounds?.m_Center ?? Vector3.Zero;
             var boundsExtent = clip.m_Bounds?.m_Extent ?? Vector3.Zero;
-            sb.AppendLine("  m_Bounds:");
-            sb.AppendLine($"    m_Center: {{x: {F(boundsCenter.X)}, y: {F(boundsCenter.Y)}, z: {F(boundsCenter.Z)}}}");
-            sb.AppendLine($"    m_Extent: {{x: {F(boundsExtent.X)}, y: {F(boundsExtent.Y)}, z: {F(boundsExtent.Z)}}}");
+            writer.WriteLine("  m_Bounds:");
+            writer.Write("    m_Center: {x: ");
+            WriteFloat(writer, boundsCenter.X);
+            writer.Write(", y: ");
+            WriteFloat(writer, boundsCenter.Y);
+            writer.Write(", z: ");
+            WriteFloat(writer, boundsCenter.Z);
+            writer.WriteLine("}");
+            writer.Write("    m_Extent: {x: ");
+            WriteFloat(writer, boundsExtent.X);
+            writer.Write(", y: ");
+            WriteFloat(writer, boundsExtent.Y);
+            writer.Write(", z: ");
+            WriteFloat(writer, boundsExtent.Z);
+            writer.WriteLine("}");
 
-            sb.AppendLine("  m_ClipBindingConstant:");
+            writer.WriteLine("  m_ClipBindingConstant:");
             var pptrCurvesCount = clip.m_PPtrCurves?.Length ?? 0;
             var totalBindings = posCurves.Count + rotCurves.Count + eulerCurves.Count + scaleCurves.Count + floatCurves.Count + pptrCurvesCount;
             if (totalBindings == 0)
             {
-                sb.AppendLine("    genericBindings: []");
+                writer.WriteLine("    genericBindings: []");
             }
             else
             {
-                sb.AppendLine("    genericBindings:");
+                writer.WriteLine("    genericBindings:");
                 foreach (var c in posCurves)
                 {
-                    sb.AppendLine("    - serializedVersion: 2");
-                    sb.AppendLine($"      path: {GetCrc(c.Path)}");
-                    sb.AppendLine("      attribute: 1");
-                    sb.AppendLine("      script: {fileID: 0}");
-                    sb.AppendLine("      typeID: 4");
-                    sb.AppendLine("      customType: 0");
-                    sb.AppendLine("      isPPtrCurve: 0");
+                    writer.WriteLine("    - serializedVersion: 2");
+                    writer.Write("      path: ");
+                    writer.WriteLine(GetCrc(c.Path));
+                    writer.WriteLine("      attribute: 1");
+                    writer.WriteLine("      script: {fileID: 0}");
+                    writer.WriteLine("      typeID: 4");
+                    writer.WriteLine("      customType: 0");
+                    writer.WriteLine("      isPPtrCurve: 0");
                 }
                 foreach (var c in rotCurves)
                 {
-                    sb.AppendLine("    - serializedVersion: 2");
-                    sb.AppendLine($"      path: {GetCrc(c.Path)}");
-                    sb.AppendLine("      attribute: 2");
-                    sb.AppendLine("      script: {fileID: 0}");
-                    sb.AppendLine("      typeID: 4");
-                    sb.AppendLine("      customType: 0");
-                    sb.AppendLine("      isPPtrCurve: 0");
+                    writer.WriteLine("    - serializedVersion: 2");
+                    writer.Write("      path: ");
+                    writer.WriteLine(GetCrc(c.Path));
+                    writer.WriteLine("      attribute: 2");
+                    writer.WriteLine("      script: {fileID: 0}");
+                    writer.WriteLine("      typeID: 4");
+                    writer.WriteLine("      customType: 0");
+                    writer.WriteLine("      isPPtrCurve: 0");
                 }
                 foreach (var c in eulerCurves)
                 {
-                    sb.AppendLine("    - serializedVersion: 2");
-                    sb.AppendLine($"      path: {GetCrc(c.Path)}");
-                    sb.AppendLine("      attribute: 4");
-                    sb.AppendLine("      script: {fileID: 0}");
-                    sb.AppendLine("      typeID: 4");
-                    sb.AppendLine("      customType: 4");
-                    sb.AppendLine("      isPPtrCurve: 0");
+                    writer.WriteLine("    - serializedVersion: 2");
+                    writer.Write("      path: ");
+                    writer.WriteLine(GetCrc(c.Path));
+                    writer.WriteLine("      attribute: 4");
+                    writer.WriteLine("      script: {fileID: 0}");
+                    writer.WriteLine("      typeID: 4");
+                    writer.WriteLine("      customType: 4");
+                    writer.WriteLine("      isPPtrCurve: 0");
                 }
                 foreach (var c in scaleCurves)
                 {
-                    sb.AppendLine("    - serializedVersion: 2");
-                    sb.AppendLine($"      path: {GetCrc(c.Path)}");
-                    sb.AppendLine("      attribute: 3");
-                    sb.AppendLine("      script: {fileID: 0}");
-                    sb.AppendLine("      typeID: 4");
-                    sb.AppendLine("      customType: 0");
-                    sb.AppendLine("      isPPtrCurve: 0");
+                    writer.WriteLine("    - serializedVersion: 2");
+                    writer.Write("      path: ");
+                    writer.WriteLine(GetCrc(c.Path));
+                    writer.WriteLine("      attribute: 3");
+                    writer.WriteLine("      script: {fileID: 0}");
+                    writer.WriteLine("      typeID: 4");
+                    writer.WriteLine("      customType: 0");
+                    writer.WriteLine("      isPPtrCurve: 0");
                 }
                 foreach (var c in floatCurves)
                 {
-                    sb.AppendLine("    - serializedVersion: 2");
-                    sb.AppendLine($"      path: {GetCrc(c.Path)}");
-                    sb.AppendLine($"      attribute: {GetCrc(c.Attribute)}");
-                    sb.AppendLine("      script: {fileID: 0}");
-                    sb.AppendLine("      typeID: 137");
-                    sb.AppendLine("      customType: 0");
-                    sb.AppendLine("      isPPtrCurve: 0");
+                    writer.WriteLine("    - serializedVersion: 2");
+                    writer.Write("      path: ");
+                    writer.WriteLine(GetCrc(c.Path));
+                    writer.Write("      attribute: ");
+                    writer.WriteLine(GetCrc(c.Attribute));
+                    writer.WriteLine("      script: {fileID: 0}");
+                    writer.WriteLine("      typeID: 137");
+                    writer.WriteLine("      customType: 0");
+                    writer.WriteLine("      isPPtrCurve: 0");
                 }
                 if (clip.m_PPtrCurves != null)
                 {
@@ -1555,34 +1788,38 @@ TextureImporter:
                     {
                         var pathHash = GetCrc(pptrCurve.path);
                         var attrHash = GetCrc(pptrCurve.attribute);
-                        
+
                         GenericBinding? match = null;
                         if (clip.m_ClipBindingConstant?.genericBindings != null)
                         {
                             match = clip.m_ClipBindingConstant.genericBindings.FirstOrDefault(b => b.path == pathHash && b.isPPtrCurve == 1);
                         }
-                        
+
                         var typeID = match != null ? (int)match.typeID : pptrCurve.classID;
                         var customType = match != null ? match.customType : 0;
                         var attribute = match != null ? match.attribute : attrHash;
-                        
-                        sb.AppendLine("    - serializedVersion: 2");
-                        sb.AppendLine($"      path: {pathHash}");
-                        sb.AppendLine($"      attribute: {attribute}");
-                        sb.AppendLine("      script: {fileID: 0}");
-                        sb.AppendLine($"      typeID: {typeID}");
-                        sb.AppendLine($"      customType: {customType}");
-                        sb.AppendLine("      isPPtrCurve: 1");
+
+                        writer.WriteLine("    - serializedVersion: 2");
+                        writer.Write("      path: ");
+                        writer.WriteLine(pathHash);
+                        writer.Write("      attribute: ");
+                        writer.WriteLine(attribute);
+                        writer.WriteLine("      script: {fileID: 0}");
+                        writer.Write("      typeID: ");
+                        writer.WriteLine(typeID);
+                        writer.Write("      customType: ");
+                        writer.WriteLine(customType);
+                        writer.WriteLine("      isPPtrCurve: 1");
                     }
                 }
             }
             if (clip.m_ClipBindingConstant?.pptrCurveMapping == null || clip.m_ClipBindingConstant.pptrCurveMapping.Length == 0)
             {
-                sb.AppendLine("    pptrCurveMapping: []");
+                writer.WriteLine("    pptrCurveMapping: []");
             }
             else
             {
-                sb.AppendLine("    pptrCurveMapping:");
+                writer.WriteLine("    pptrCurveMapping:");
                 foreach (var pptr in clip.m_ClipBindingConstant.pptrCurveMapping)
                 {
                     string valStr = "{fileID: 0}";
@@ -1595,7 +1832,8 @@ TextureImporter:
                             valStr = $"{{fileID: {fileID}, guid: {targetGuid}, type: 3}}";
                         }
                     }
-                    sb.AppendLine($"    - {valStr}");
+                    writer.Write("    - ");
+                    writer.WriteLine(valStr);
                 }
             }
 
@@ -1615,52 +1853,78 @@ TextureImporter:
             var heightFromFeet = clip.m_MuscleClip != null && clip.m_MuscleClip.m_HeightFromFeet ? 1 : 0;
             var mirror = clip.m_MuscleClip != null && clip.m_MuscleClip.m_Mirror ? 1 : 0;
 
-            sb.AppendLine("  m_AnimationClipSettings:");
-            sb.AppendLine("    serializedVersion: 2");
-            sb.AppendLine("    m_AdditiveReferencePoseClip: {fileID: 0}");
-            sb.AppendLine("    m_AdditiveReferencePoseTime: 0");
-            sb.AppendLine($"    m_StartTime: {F(startTime)}");
-            sb.AppendLine($"    m_StopTime: {F(stopTime)}");
-            sb.AppendLine($"    m_OrientationOffsetY: {F(orientationOffset)}");
-            sb.AppendLine($"    m_Level: {F(level)}");
-            sb.AppendLine($"    m_CycleOffset: {F(cycleOffset)}");
-            sb.AppendLine("    m_HasAdditiveReferencePose: 0");
-            sb.AppendLine($"    m_LoopTime: {loopTime}");
-            sb.AppendLine($"    m_LoopBlend: {loopBlend}");
-            sb.AppendLine($"    m_LoopBlendOrientation: {loopBlendOri}");
-            sb.AppendLine($"    m_LoopBlendPositionY: {loopBlendPosY}");
-            sb.AppendLine($"    m_LoopBlendPositionXZ: {loopBlendPosXZ}");
-            sb.AppendLine($"    m_KeepOriginalOrientation: {keepOri}");
-            sb.AppendLine($"    m_KeepOriginalPositionY: {keepPosY}");
-            sb.AppendLine($"    m_KeepOriginalPositionXZ: {keepPosXZ}");
-            sb.AppendLine($"    m_HeightFromFeet: {heightFromFeet}");
-            sb.AppendLine($"    m_Mirror: {mirror}");
+            writer.WriteLine("  m_AnimationClipSettings:");
+            writer.WriteLine("    serializedVersion: 2");
+            writer.WriteLine("    m_AdditiveReferencePoseClip: {fileID: 0}");
+            writer.WriteLine("    m_AdditiveReferencePoseTime: 0");
+            writer.Write("    m_StartTime: ");
+            WriteFloat(writer, startTime);
+            writer.WriteLine();
+            writer.Write("    m_StopTime: ");
+            WriteFloat(writer, stopTime);
+            writer.WriteLine();
+            writer.Write("    m_OrientationOffsetY: ");
+            WriteFloat(writer, orientationOffset);
+            writer.WriteLine();
+            writer.Write("    m_Level: ");
+            WriteFloat(writer, level);
+            writer.WriteLine();
+            writer.Write("    m_CycleOffset: ");
+            WriteFloat(writer, cycleOffset);
+            writer.WriteLine();
+            writer.WriteLine("    m_HasAdditiveReferencePose: 0");
+            writer.Write("    m_LoopTime: ");
+            writer.WriteLine(loopTime);
+            writer.Write("    m_LoopBlend: ");
+            writer.WriteLine(loopBlend);
+            writer.Write("    m_LoopBlendOrientation: ");
+            writer.WriteLine(loopBlendOri);
+            writer.Write("    m_LoopBlendPositionY: ");
+            writer.WriteLine(loopBlendPosY);
+            writer.Write("    m_LoopBlendPositionXZ: ");
+            writer.WriteLine(loopBlendPosXZ);
+            writer.Write("    m_KeepOriginalOrientation: ");
+            writer.WriteLine(keepOri);
+            writer.Write("    m_KeepOriginalPositionY: ");
+            writer.WriteLine(keepPosY);
+            writer.Write("    m_KeepOriginalPositionXZ: ");
+            writer.WriteLine(keepPosXZ);
+            writer.Write("    m_HeightFromFeet: ");
+            writer.WriteLine(heightFromFeet);
+            writer.Write("    m_Mirror: ");
+            writer.WriteLine(mirror);
 
-            sb.AppendLine("  m_EditorCurves: []");
-            sb.AppendLine("  m_EulerEditorCurves: []");
-            sb.AppendLine("  m_HasGenericRootTransform: 0");
-            sb.AppendLine("  m_HasMotionFloatCurves: 0");
+            writer.WriteLine("  m_EditorCurves: []");
+            writer.WriteLine("  m_EulerEditorCurves: []");
+            writer.WriteLine("  m_HasGenericRootTransform: 0");
+            writer.WriteLine("  m_HasMotionFloatCurves: 0");
 
             if (clip.m_Events == null || clip.m_Events.Length == 0)
             {
-                sb.AppendLine("  m_Events: []");
+                writer.WriteLine("  m_Events: []");
             }
             else
             {
-                sb.AppendLine("  m_Events:");
+                writer.WriteLine("  m_Events:");
                 foreach (var ev in clip.m_Events)
                 {
-                    sb.AppendLine("  - time: " + F(ev.time));
-                    sb.AppendLine("    functionName: " + YamlString(ev.functionName));
-                    sb.AppendLine("    data: " + YamlString(ev.data));
-                    sb.AppendLine("    objectReferenceParameter: {fileID: 0}");
-                    sb.AppendLine("    floatParameter: " + F(ev.floatParameter));
-                    sb.AppendLine("    intParameter: " + ev.intParameter);
-                    sb.AppendLine("    messageOptions: " + ev.messageOptions);
+                    writer.Write("  - time: ");
+                    WriteFloat(writer, ev.time);
+                    writer.WriteLine();
+                    writer.Write("    functionName: ");
+                    writer.WriteLine(YamlString(ev.functionName));
+                    writer.Write("    data: ");
+                    writer.WriteLine(YamlString(ev.data));
+                    writer.WriteLine("    objectReferenceParameter: {fileID: 0}");
+                    writer.Write("    floatParameter: ");
+                    WriteFloat(writer, ev.floatParameter);
+                    writer.WriteLine();
+                    writer.Write("    intParameter: ");
+                    writer.WriteLine(ev.intParameter);
+                    writer.Write("    messageOptions: ");
+                    writer.WriteLine(ev.messageOptions);
                 }
             }
-
-            return sb.ToString();
         }
 
         private static uint GetCrc(string value)
@@ -2522,306 +2786,358 @@ TextureImporter:
 
         public static void ExportUnityAnimationClip(ImportedKeyframedAnimation anim, string outputPath, string? rootFrameName)
         {
-            var inv = CultureInfo.InvariantCulture;
-            var sb = new StringBuilder();
-
-            string? effectiveRootPrefix = !string.IsNullOrWhiteSpace(rootFrameName)
-                ? rootFrameName.Replace('\\', '/').Trim('/')
-                : InferCommonRootPrefix(anim.TrackList);
-
-            string ToUnityRelativePath(string? rawPath)
+            EnsureParentDirectory(outputPath);
+            WriteStreamedTextFileAtomic(outputPath, Encoding.UTF8, writer =>
             {
-                var p = (rawPath ?? string.Empty).Replace('\\', '/').Trim('/');
-                if (string.IsNullOrEmpty(p) || string.IsNullOrEmpty(effectiveRootPrefix))
+                string? effectiveRootPrefix = !string.IsNullOrWhiteSpace(rootFrameName)
+                    ? rootFrameName.Replace('\\', '/').Trim('/')
+                    : InferCommonRootPrefix(anim.TrackList);
+
+                string ToUnityRelativePath(string? rawPath)
                 {
+                    var p = (rawPath ?? string.Empty).Replace('\\', '/').Trim('/');
+                    if (string.IsNullOrEmpty(p) || string.IsNullOrEmpty(effectiveRootPrefix))
+                    {
+                        return p;
+                    }
+                    if (string.Equals(p, effectiveRootPrefix, StringComparison.Ordinal))
+                    {
+                        return string.Empty;
+                    }
+                    if (p.StartsWith(effectiveRootPrefix + "/", StringComparison.Ordinal))
+                    {
+                        return p.Substring(effectiveRootPrefix.Length + 1);
+                    }
                     return p;
                 }
-                if (string.Equals(p, effectiveRootPrefix, StringComparison.Ordinal))
+
+                var genericBindings = new List<(uint PathHash, uint Attribute, int TypeId, int CustomType)>();
+                bool hasGenericRootTransform = false;
+                float maxStopTime = 0f;
+
+                writer.WriteLine("%YAML 1.1");
+                writer.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+                writer.WriteLine("--- !u!74 &7400000");
+                writer.WriteLine("AnimationClip:");
+                writer.WriteLine("  m_ObjectHideFlags: 0");
+                writer.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+                writer.WriteLine("  m_PrefabInstance: {fileID: 0}");
+                writer.WriteLine("  m_PrefabAsset: {fileID: 0}");
+                writer.Write("  m_Name: ");
+                writer.WriteLine(YamlString(anim.Name));
+                writer.WriteLine("  serializedVersion: 7");
+                writer.WriteLine("  m_Legacy: 0");
+                writer.WriteLine("  m_Compressed: 0");
+                writer.WriteLine("  m_UseHighQualityCurve: 1");
+
+                // Convert FBX right-handed eEulerXYZ rotations back into Unity left-handed quaternion m_RotationCurves
+                // (eliminates Euler-order and gimbal ambiguity completely in Unity!)
+                var rotTracks = anim.TrackList?.Where(t => t?.Rotations != null && t.Rotations.Count > 0).ToList();
+                if (rotTracks == null || rotTracks.Count == 0)
                 {
-                    return string.Empty;
+                    writer.WriteLine("  m_RotationCurves: []");
                 }
-                if (p.StartsWith(effectiveRootPrefix + "/", StringComparison.Ordinal))
+                else
                 {
-                    return p.Substring(effectiveRootPrefix.Length + 1);
-                }
-                return p;
-            }
-
-            var genericBindings = new List<(uint PathHash, uint Attribute, int TypeId, int CustomType)>();
-            bool hasGenericRootTransform = false;
-            float maxStopTime = 0f;
-
-            sb.AppendLine("%YAML 1.1");
-            sb.AppendLine("%TAG !u! tag:unity3d.com,2011:");
-            sb.AppendLine("--- !u!74 &7400000");
-            sb.AppendLine("AnimationClip:");
-            sb.AppendLine("  m_ObjectHideFlags: 0");
-            sb.AppendLine("  m_CorrespondingSourceObject: {fileID: 0}");
-            sb.AppendLine("  m_PrefabInstance: {fileID: 0}");
-            sb.AppendLine("  m_PrefabAsset: {fileID: 0}");
-            sb.AppendLine($"  m_Name: {YamlString(anim.Name)}");
-            sb.AppendLine("  serializedVersion: 7");
-            sb.AppendLine("  m_Legacy: 0");
-            sb.AppendLine("  m_Compressed: 0");
-            sb.AppendLine("  m_UseHighQualityCurve: 1");
-
-            // Convert FBX right-handed eEulerXYZ rotations back into Unity left-handed quaternion m_RotationCurves
-            // (eliminates Euler-order and gimbal ambiguity completely in Unity!)
-            var rotTracks = anim.TrackList?.Where(t => t?.Rotations != null && t.Rotations.Count > 0).ToList();
-            if (rotTracks == null || rotTracks.Count == 0)
-            {
-                sb.AppendLine("  m_RotationCurves: []");
-            }
-            else
-            {
-                sb.AppendLine("  m_RotationCurves:");
-                foreach (var track in rotTracks)
-                {
-                    var relPath = ToUnityRelativePath(track.Path);
-                    if (string.IsNullOrEmpty(relPath)) hasGenericRootTransform = true;
-                    genericBindings.Add((ComputeUnityCrc32(relPath), 2u, 4, 0));
-
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    Quaternion? prevQ = null;
-                    foreach (var k in track.Rotations)
+                    writer.WriteLine("  m_RotationCurves:");
+                    foreach (var track in rotTracks)
                     {
-                        if (k.time > maxStopTime) maxStopTime = k.time;
-                        var qU = HumanoidMuscleDecoder.FbxEulerXYZDegreesToUnityQuaternion(k.value);
-                        // Keep quaternion hemisphere continuous for smooth Unity SLERP/cubic interpolation
-                        if (prevQ.HasValue)
+                        var relPath = ToUnityRelativePath(track.Path);
+                        if (string.IsNullOrEmpty(relPath)) hasGenericRootTransform = true;
+                        genericBindings.Add((ComputeUnityCrc32(relPath), 2u, 4, 0));
+
+                        writer.WriteLine("  - curve:");
+                        writer.WriteLine("      serializedVersion: 2");
+                        writer.WriteLine("      m_Curve:");
+                        Quaternion? prevQ = null;
+                        foreach (var k in track.Rotations)
                         {
-                            float dot = prevQ.Value.X * qU.X + prevQ.Value.Y * qU.Y + prevQ.Value.Z * qU.Z + prevQ.Value.W * qU.W;
-                            if (dot < 0f)
+                            if (k.time > maxStopTime) maxStopTime = k.time;
+                            var qU = HumanoidMuscleDecoder.FbxEulerXYZDegreesToUnityQuaternion(k.value);
+                            // Keep quaternion hemisphere continuous for smooth Unity SLERP/cubic interpolation
+                            if (prevQ.HasValue)
                             {
-                                qU = new Quaternion(-qU.X, -qU.Y, -qU.Z, -qU.W);
+                                float dot = prevQ.Value.X * qU.X + prevQ.Value.Y * qU.Y + prevQ.Value.Z * qU.Z + prevQ.Value.W * qU.W;
+                                if (dot < 0f)
+                                {
+                                    qU = new Quaternion(-qU.X, -qU.Y, -qU.Z, -qU.W);
+                                }
+                            }
+                            prevQ = qU;
+                            writer.WriteLine("      - serializedVersion: 3");
+                            writer.Write("        time: ");
+                            WriteFloat6(writer, k.time);
+                            writer.WriteLine();
+                            writer.Write("        value: {x: ");
+                            WriteFloat6(writer, qU.X);
+                            writer.Write(", y: ");
+                            WriteFloat6(writer, qU.Y);
+                            writer.Write(", z: ");
+                            WriteFloat6(writer, qU.Z);
+                            writer.Write(", w: ");
+                            WriteFloat6(writer, qU.W);
+                            writer.WriteLine("}");
+                            writer.WriteLine("        inSlope: {x: 0, y: 0, z: 0, w: 0}");
+                            writer.WriteLine("        outSlope: {x: 0, y: 0, z: 0, w: 0}");
+                            writer.WriteLine("        tangentMode: 0");
+                            writer.WriteLine("        weightedMode: 0");
+                            writer.WriteLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}");
+                            writer.WriteLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}");
+                        }
+                        writer.WriteLine("      m_PreInfinity: 2");
+                        writer.WriteLine("      m_PostInfinity: 2");
+                        writer.WriteLine("      m_RotationOrder: 4");
+                        writer.Write("    path: ");
+                        writer.WriteLine(YamlString(relPath));
+                    }
+                }
+
+                writer.WriteLine("  m_CompressedRotationCurves: []");
+                writer.WriteLine("  m_EulerCurves: []");
+
+                // Convert FBX RH positions back to Unity LH by negating X
+                var posTracks = anim.TrackList?.Where(t => t?.Translations != null && t.Translations.Count > 0).ToList();
+                if (posTracks == null || posTracks.Count == 0)
+                {
+                    writer.WriteLine("  m_PositionCurves: []");
+                }
+                else
+                {
+                    writer.WriteLine("  m_PositionCurves:");
+                    foreach (var track in posTracks)
+                    {
+                        var relPath = ToUnityRelativePath(track.Path);
+                        if (string.IsNullOrEmpty(relPath)) hasGenericRootTransform = true;
+                        genericBindings.Add((ComputeUnityCrc32(relPath), 1u, 4, 0));
+
+                        writer.WriteLine("  - curve:");
+                        writer.WriteLine("      serializedVersion: 2");
+                        writer.WriteLine("      m_Curve:");
+                        foreach (var k in track.Translations)
+                        {
+                            if (k.time > maxStopTime) maxStopTime = k.time;
+                            float ux = -k.value.X;
+                            if (MathF.Abs(ux) < 1e-12f) ux = 0f;
+                            writer.WriteLine("      - serializedVersion: 3");
+                            writer.Write("        time: ");
+                            WriteFloat6(writer, k.time);
+                            writer.WriteLine();
+                            writer.Write("        value: {x: ");
+                            WriteFloat6(writer, ux);
+                            writer.Write(", y: ");
+                            WriteFloat6(writer, k.value.Y);
+                            writer.Write(", z: ");
+                            WriteFloat6(writer, k.value.Z);
+                            writer.WriteLine("}");
+                            writer.WriteLine("        inSlope: {x: 0, y: 0, z: 0}");
+                            writer.WriteLine("        outSlope: {x: 0, y: 0, z: 0}");
+                            writer.WriteLine("        tangentMode: 0");
+                            writer.WriteLine("        weightedMode: 0");
+                            writer.WriteLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
+                            writer.WriteLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
+                        }
+                        writer.WriteLine("      m_PreInfinity: 2");
+                        writer.WriteLine("      m_PostInfinity: 2");
+                        writer.WriteLine("      m_RotationOrder: 4");
+                        writer.Write("    path: ");
+                        writer.WriteLine(YamlString(relPath));
+                    }
+                }
+
+                var scaleTracks = anim.TrackList?.Where(t => t?.Scalings != null && t.Scalings.Count > 0).ToList();
+                if (scaleTracks == null || scaleTracks.Count == 0)
+                {
+                    writer.WriteLine("  m_ScaleCurves: []");
+                }
+                else
+                {
+                    writer.WriteLine("  m_ScaleCurves:");
+                    foreach (var track in scaleTracks)
+                    {
+                        var relPath = ToUnityRelativePath(track.Path);
+                        if (string.IsNullOrEmpty(relPath)) hasGenericRootTransform = true;
+                        genericBindings.Add((ComputeUnityCrc32(relPath), 3u, 4, 0));
+
+                        writer.WriteLine("  - curve:");
+                        writer.WriteLine("      serializedVersion: 2");
+                        writer.WriteLine("      m_Curve:");
+                        foreach (var k in track.Scalings)
+                        {
+                            if (k.time > maxStopTime) maxStopTime = k.time;
+                            writer.WriteLine("      - serializedVersion: 3");
+                            writer.Write("        time: ");
+                            WriteFloat6(writer, k.time);
+                            writer.WriteLine();
+                            writer.Write("        value: {x: ");
+                            WriteFloat6(writer, k.value.X);
+                            writer.Write(", y: ");
+                            WriteFloat6(writer, k.value.Y);
+                            writer.Write(", z: ");
+                            WriteFloat6(writer, k.value.Z);
+                            writer.WriteLine("}");
+                            writer.WriteLine("        inSlope: {x: 0, y: 0, z: 0}");
+                            writer.WriteLine("        outSlope: {x: 0, y: 0, z: 0}");
+                            writer.WriteLine("        tangentMode: 0");
+                            writer.WriteLine("        weightedMode: 0");
+                            writer.WriteLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
+                            writer.WriteLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
+                        }
+                        writer.WriteLine("      m_PreInfinity: 2");
+                        writer.WriteLine("      m_PostInfinity: 2");
+                        writer.WriteLine("      m_RotationOrder: 4");
+                        writer.Write("    path: ");
+                        writer.WriteLine(YamlString(relPath));
+                    }
+                }
+
+                // Export BlendShape & Visibility m_FloatCurves
+                var floatEntries = new List<(string RelPath, string Attribute, int ClassId, uint AttrHash, int CustomType, List<ImportedKeyframe<float>> Keys)>();
+                if (anim.TrackList != null)
+                {
+                    foreach (var track in anim.TrackList)
+                    {
+                        if (track == null) continue;
+                        var relPath = ToUnityRelativePath(track.Path);
+                        if (track.BlendShapes != null)
+                        {
+                            foreach (var bs in track.BlendShapes)
+                            {
+                                if (bs == null || bs.Keyframes == null || bs.Keyframes.Count == 0 || string.IsNullOrEmpty(bs.ChannelName))
+                                {
+                                    continue;
+                                }
+                                const string bsPrefix = "blendShape.";
+                                string cleanChannel = bs.ChannelName.StartsWith(bsPrefix, StringComparison.OrdinalIgnoreCase)
+                                    ? bs.ChannelName.Substring(bsPrefix.Length)
+                                    : bs.ChannelName;
+                                floatEntries.Add((relPath, bsPrefix + cleanChannel, (int)ClassIDType.SkinnedMeshRenderer, ComputeUnityCrc32(cleanChannel), 20, bs.Keyframes));
                             }
                         }
-                        prevQ = qU;
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {k.time.ToString("0.######", inv)}");
-                        sb.AppendLine($"        value: {{x: {qU.X.ToString("0.######", inv)}, y: {qU.Y.ToString("0.######", inv)}, z: {qU.Z.ToString("0.######", inv)}, w: {qU.W.ToString("0.######", inv)}}}");
-                        sb.AppendLine("        inSlope: {x: 0, y: 0, z: 0, w: 0}");
-                        sb.AppendLine("        outSlope: {x: 0, y: 0, z: 0, w: 0}");
-                        sb.AppendLine("        tangentMode: 0");
-                        sb.AppendLine("        weightedMode: 0");
-                        sb.AppendLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}");
-                        sb.AppendLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334, w: 0.33333334}");
-                    }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    path: {YamlString(relPath)}");
-                }
-            }
-
-            sb.AppendLine("  m_CompressedRotationCurves: []");
-            sb.AppendLine("  m_EulerCurves: []");
-
-            // Convert FBX RH positions back to Unity LH by negating X
-            var posTracks = anim.TrackList?.Where(t => t?.Translations != null && t.Translations.Count > 0).ToList();
-            if (posTracks == null || posTracks.Count == 0)
-            {
-                sb.AppendLine("  m_PositionCurves: []");
-            }
-            else
-            {
-                sb.AppendLine("  m_PositionCurves:");
-                foreach (var track in posTracks)
-                {
-                    var relPath = ToUnityRelativePath(track.Path);
-                    if (string.IsNullOrEmpty(relPath)) hasGenericRootTransform = true;
-                    genericBindings.Add((ComputeUnityCrc32(relPath), 1u, 4, 0));
-
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in track.Translations)
-                    {
-                        if (k.time > maxStopTime) maxStopTime = k.time;
-                        float ux = -k.value.X;
-                        if (MathF.Abs(ux) < 1e-12f) ux = 0f;
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {k.time.ToString("0.######", inv)}");
-                        sb.AppendLine($"        value: {{x: {ux.ToString("0.######", inv)}, y: {k.value.Y.ToString("0.######", inv)}, z: {k.value.Z.ToString("0.######", inv)}}}");
-                        sb.AppendLine("        inSlope: {x: 0, y: 0, z: 0}");
-                        sb.AppendLine("        outSlope: {x: 0, y: 0, z: 0}");
-                        sb.AppendLine("        tangentMode: 0");
-                        sb.AppendLine("        weightedMode: 0");
-                        sb.AppendLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
-                        sb.AppendLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
-                    }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    path: {YamlString(relPath)}");
-                }
-            }
-
-            var scaleTracks = anim.TrackList?.Where(t => t?.Scalings != null && t.Scalings.Count > 0).ToList();
-            if (scaleTracks == null || scaleTracks.Count == 0)
-            {
-                sb.AppendLine("  m_ScaleCurves: []");
-            }
-            else
-            {
-                sb.AppendLine("  m_ScaleCurves:");
-                foreach (var track in scaleTracks)
-                {
-                    var relPath = ToUnityRelativePath(track.Path);
-                    if (string.IsNullOrEmpty(relPath)) hasGenericRootTransform = true;
-                    genericBindings.Add((ComputeUnityCrc32(relPath), 3u, 4, 0));
-
-                    sb.AppendLine("  - curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in track.Scalings)
-                    {
-                        if (k.time > maxStopTime) maxStopTime = k.time;
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {k.time.ToString("0.######", inv)}");
-                        sb.AppendLine($"        value: {{x: {k.value.X.ToString("0.######", inv)}, y: {k.value.Y.ToString("0.######", inv)}, z: {k.value.Z.ToString("0.######", inv)}}}");
-                        sb.AppendLine("        inSlope: {x: 0, y: 0, z: 0}");
-                        sb.AppendLine("        outSlope: {x: 0, y: 0, z: 0}");
-                        sb.AppendLine("        tangentMode: 0");
-                        sb.AppendLine("        weightedMode: 0");
-                        sb.AppendLine("        inWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
-                        sb.AppendLine("        outWeight: {x: 0.33333334, y: 0.33333334, z: 0.33333334}");
-                    }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    path: {YamlString(relPath)}");
-                }
-            }
-
-            // Export BlendShape & Visibility m_FloatCurves
-            var floatEntries = new List<(string RelPath, string Attribute, int ClassId, uint AttrHash, int CustomType, List<ImportedKeyframe<float>> Keys)>();
-            if (anim.TrackList != null)
-            {
-                foreach (var track in anim.TrackList)
-                {
-                    if (track == null) continue;
-                    var relPath = ToUnityRelativePath(track.Path);
-                    if (track.BlendShapes != null)
-                    {
-                        foreach (var bs in track.BlendShapes)
+                        if (track.Visibilities != null && track.Visibilities.Count > 0)
                         {
-                            if (bs == null || bs.Keyframes == null || bs.Keyframes.Count == 0 || string.IsNullOrEmpty(bs.ChannelName))
-                            {
-                                continue;
-                            }
-                            const string bsPrefix = "blendShape.";
-                            string cleanChannel = bs.ChannelName.StartsWith(bsPrefix, StringComparison.OrdinalIgnoreCase)
-                                ? bs.ChannelName.Substring(bsPrefix.Length)
-                                : bs.ChannelName;
-                            floatEntries.Add((relPath, bsPrefix + cleanChannel, (int)ClassIDType.SkinnedMeshRenderer, ComputeUnityCrc32(cleanChannel), 20, bs.Keyframes));
+                            floatEntries.Add((relPath, "m_IsActive", (int)ClassIDType.GameObject, 2086281974u, 0, track.Visibilities));
                         }
                     }
-                    if (track.Visibilities != null && track.Visibilities.Count > 0)
+                }
+
+                if (floatEntries.Count == 0)
+                {
+                    writer.WriteLine("  m_FloatCurves: []");
+                }
+                else
+                {
+                    writer.WriteLine("  m_FloatCurves:");
+                    foreach (var fe in floatEntries)
                     {
-                        floatEntries.Add((relPath, "m_IsActive", (int)ClassIDType.GameObject, 2086281974u, 0, track.Visibilities));
+                        genericBindings.Add((ComputeUnityCrc32(fe.RelPath), fe.AttrHash, fe.ClassId, fe.CustomType));
+                        writer.WriteLine("  - serializedVersion: 2");
+                        writer.WriteLine("    curve:");
+                        writer.WriteLine("      serializedVersion: 2");
+                        writer.WriteLine("      m_Curve:");
+                        foreach (var k in fe.Keys)
+                        {
+                            if (k.time > maxStopTime) maxStopTime = k.time;
+                            string slopeStr = k.isStepped ? "Infinity" : "0";
+                            writer.WriteLine("      - serializedVersion: 3");
+                            writer.Write("        time: ");
+                            WriteFloat6(writer, k.time);
+                            writer.WriteLine();
+                            writer.Write("        value: ");
+                            WriteFloat6(writer, k.value);
+                            writer.WriteLine();
+                            writer.Write("        inSlope: ");
+                            writer.WriteLine(slopeStr);
+                            writer.Write("        outSlope: ");
+                            writer.WriteLine(slopeStr);
+                            writer.WriteLine("        tangentMode: 0");
+                            writer.WriteLine("        weightedMode: 0");
+                            writer.WriteLine("        inWeight: 0.33333334");
+                            writer.WriteLine("        outWeight: 0.33333334");
+                        }
+                        writer.WriteLine("      m_PreInfinity: 2");
+                        writer.WriteLine("      m_PostInfinity: 2");
+                        writer.WriteLine("      m_RotationOrder: 4");
+                        writer.Write("    attribute: ");
+                        writer.WriteLine(YamlString(fe.Attribute));
+                        writer.Write("    path: ");
+                        writer.WriteLine(YamlString(fe.RelPath));
+                        writer.Write("    classID: ");
+                        writer.WriteLine(fe.ClassId);
+                        writer.WriteLine("    script: {fileID: 0}");
+                        writer.WriteLine("    flags: 0");
                     }
                 }
-            }
 
-            if (floatEntries.Count == 0)
-            {
-                sb.AppendLine("  m_FloatCurves: []");
-            }
-            else
-            {
-                sb.AppendLine("  m_FloatCurves:");
-                foreach (var fe in floatEntries)
+                writer.WriteLine("  m_PPtrCurves: []");
+                writer.Write("  m_SampleRate: ");
+                if (anim.SampleRate > 0)
                 {
-                    genericBindings.Add((ComputeUnityCrc32(fe.RelPath), fe.AttrHash, fe.ClassId, fe.CustomType));
-                    sb.AppendLine("  - serializedVersion: 2");
-                    sb.AppendLine("    curve:");
-                    sb.AppendLine("      serializedVersion: 2");
-                    sb.AppendLine("      m_Curve:");
-                    foreach (var k in fe.Keys)
+                    WriteFloat6(writer, anim.SampleRate);
+                    writer.WriteLine();
+                }
+                else
+                {
+                    writer.WriteLine("30");
+                }
+                writer.WriteLine("  m_WrapMode: 0");
+                writer.WriteLine("  m_Bounds:");
+                writer.WriteLine("    m_Center: {x: 0, y: 0, z: 0}");
+                writer.WriteLine("    m_Extent: {x: 0, y: 0, z: 0}");
+                writer.WriteLine("  m_ClipBindingConstant:");
+                if (genericBindings.Count == 0)
+                {
+                    writer.WriteLine("    genericBindings: []");
+                }
+                else
+                {
+                    writer.WriteLine("    genericBindings:");
+                    foreach (var gb in genericBindings)
                     {
-                        if (k.time > maxStopTime) maxStopTime = k.time;
-                        string slopeStr = k.isStepped ? "Infinity" : "0";
-                        sb.AppendLine("      - serializedVersion: 3");
-                        sb.AppendLine($"        time: {k.time.ToString("0.######", inv)}");
-                        sb.AppendLine($"        value: {k.value.ToString("0.######", inv)}");
-                        sb.AppendLine($"        inSlope: {slopeStr}");
-                        sb.AppendLine($"        outSlope: {slopeStr}");
-                        sb.AppendLine("        tangentMode: 0");
-                        sb.AppendLine("        weightedMode: 0");
-                        sb.AppendLine("        inWeight: 0.33333334");
-                        sb.AppendLine("        outWeight: 0.33333334");
+                        writer.WriteLine("    - serializedVersion: 2");
+                        writer.Write("      path: ");
+                        writer.WriteLine(gb.PathHash);
+                        writer.Write("      attribute: ");
+                        writer.WriteLine(gb.Attribute);
+                        writer.WriteLine("      script: {fileID: 0}");
+                        writer.Write("      typeID: ");
+                        writer.WriteLine(gb.TypeId);
+                        writer.Write("      customType: ");
+                        writer.WriteLine(gb.CustomType);
+                        writer.WriteLine("      isPPtrCurve: 0");
+                        writer.WriteLine("      isIntCurve: 0");
+                        writer.WriteLine("      isSerializeReferenceCurve: 0");
                     }
-                    sb.AppendLine("      m_PreInfinity: 2");
-                    sb.AppendLine("      m_PostInfinity: 2");
-                    sb.AppendLine("      m_RotationOrder: 4");
-                    sb.AppendLine($"    attribute: {YamlString(fe.Attribute)}");
-                    sb.AppendLine($"    path: {YamlString(fe.RelPath)}");
-                    sb.AppendLine($"    classID: {fe.ClassId}");
-                    sb.AppendLine("    script: {fileID: 0}");
-                    sb.AppendLine("    flags: 0");
                 }
-            }
+                writer.WriteLine("    pptrCurveMapping: []");
 
-            sb.AppendLine("  m_PPtrCurves: []");
-            sb.AppendLine($"  m_SampleRate: {(anim.SampleRate > 0 ? anim.SampleRate.ToString("0.######", inv) : "30")}");
-            sb.AppendLine("  m_WrapMode: 0");
-            sb.AppendLine("  m_Bounds:");
-            sb.AppendLine("    m_Center: {x: 0, y: 0, z: 0}");
-            sb.AppendLine("    m_Extent: {x: 0, y: 0, z: 0}");
-            sb.AppendLine("  m_ClipBindingConstant:");
-            if (genericBindings.Count == 0)
-            {
-                sb.AppendLine("    genericBindings: []");
-            }
-            else
-            {
-                sb.AppendLine("    genericBindings:");
-                foreach (var gb in genericBindings)
-                {
-                    sb.AppendLine("    - serializedVersion: 2");
-                    sb.AppendLine($"      path: {gb.PathHash}");
-                    sb.AppendLine($"      attribute: {gb.Attribute}");
-                    sb.AppendLine("      script: {fileID: 0}");
-                    sb.AppendLine($"      typeID: {gb.TypeId}");
-                    sb.AppendLine($"      customType: {gb.CustomType}");
-                    sb.AppendLine("      isPPtrCurve: 0");
-                    sb.AppendLine("      isIntCurve: 0");
-                    sb.AppendLine("      isSerializeReferenceCurve: 0");
-                }
-            }
-            sb.AppendLine("    pptrCurveMapping: []");
-
-            sb.AppendLine("  m_AnimationClipSettings:");
-            sb.AppendLine("    serializedVersion: 2");
-            sb.AppendLine("    m_AdditiveReferencePoseClip: {fileID: 0}");
-            sb.AppendLine("    m_AdditiveReferencePoseTime: 0");
-            sb.AppendLine("    m_StartTime: 0");
-            sb.AppendLine($"    m_StopTime: {maxStopTime.ToString("0.######", inv)}");
-            sb.AppendLine("    m_OrientationOffsetY: 0");
-            sb.AppendLine("    m_Level: 0");
-            sb.AppendLine("    m_CycleOffset: 0");
-            sb.AppendLine("    m_HasAdditiveReferencePose: 0");
-            sb.AppendLine("    m_LoopTime: 1");
-            sb.AppendLine("    m_LoopBlend: 0");
-            sb.AppendLine("    m_LoopBlendOrientation: 0");
-            sb.AppendLine("    m_LoopBlendPositionY: 0");
-            sb.AppendLine("    m_LoopBlendPositionXZ: 0");
-            sb.AppendLine("    m_KeepOriginalOrientation: 0");
-            sb.AppendLine("    m_KeepOriginalPositionY: 1");
-            sb.AppendLine("    m_KeepOriginalPositionXZ: 0");
-            sb.AppendLine("    m_HeightFromFeet: 0");
-            sb.AppendLine("    m_Mirror: 0");
-            sb.AppendLine("  m_EditorCurves: []");
-            sb.AppendLine("  m_EulerEditorCurves: []");
-            sb.AppendLine($"  m_HasGenericRootTransform: {(hasGenericRootTransform ? 1 : 0)}");
-            sb.AppendLine("  m_HasMotionFloatCurves: 0");
-            sb.AppendLine("  m_Events: []");
-
-            Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
-            File.WriteAllText(outputPath, sb.ToString(), Encoding.UTF8);
+                writer.WriteLine("  m_AnimationClipSettings:");
+                writer.WriteLine("    serializedVersion: 2");
+                writer.WriteLine("    m_AdditiveReferencePoseClip: {fileID: 0}");
+                writer.WriteLine("    m_AdditiveReferencePoseTime: 0");
+                writer.WriteLine("    m_StartTime: 0");
+                writer.Write("    m_StopTime: ");
+                WriteFloat6(writer, maxStopTime);
+                writer.WriteLine();
+                writer.WriteLine("    m_OrientationOffsetY: 0");
+                writer.WriteLine("    m_Level: 0");
+                writer.WriteLine("    m_CycleOffset: 0");
+                writer.WriteLine("    m_HasAdditiveReferencePose: 0");
+                writer.WriteLine("    m_LoopTime: 1");
+                writer.WriteLine("    m_LoopBlend: 0");
+                writer.WriteLine("    m_LoopBlendOrientation: 0");
+                writer.WriteLine("    m_LoopBlendPositionY: 0");
+                writer.WriteLine("    m_LoopBlendPositionXZ: 0");
+                writer.WriteLine("    m_KeepOriginalOrientation: 0");
+                writer.WriteLine("    m_KeepOriginalPositionY: 1");
+                writer.WriteLine("    m_KeepOriginalPositionXZ: 0");
+                writer.WriteLine("    m_HeightFromFeet: 0");
+                writer.WriteLine("    m_Mirror: 0");
+                writer.WriteLine("  m_EditorCurves: []");
+                writer.WriteLine("  m_EulerEditorCurves: []");
+                writer.WriteLine(hasGenericRootTransform ? "  m_HasGenericRootTransform: 1" : "  m_HasGenericRootTransform: 0");
+                writer.WriteLine("  m_HasMotionFloatCurves: 0");
+                writer.WriteLine("  m_Events: []");
+            });
         }
 
         private static string? InferCommonRootPrefix(List<ImportedAnimationKeyframedTrack>? tracks)

@@ -36,7 +36,7 @@ namespace AssetStudio.Tests
             return child;
         }
 
-        /// <summary>Verbatim copy of the pre-PERF-ACT-06 algorithm (recursive DFS per asset).</summary>
+        /// <summary>Verbatim copy of the legacy recursive DFS algorithm per asset.</summary>
         private static class Legacy
         {
             public static string? GetFbxContainerPath(string container)

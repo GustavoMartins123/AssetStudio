@@ -669,7 +669,7 @@ public sealed class CSharpProjectExportResult
 }
 
 /// <summary>
-/// Coherent C# Script Project Exporter (SCRIPT-12).
+/// Coherent C# Script Project Exporter.
 /// Reconstructs clean SDK-style .sln/.csproj solutions or Unity Assets/Scripts (.asmdef + .cs.meta)
 /// from Mono Managed DLLs, IL2CPP backup Managed DLLs, DummyDlls, dump.cs, or global-metadata.dat.
 /// </summary>

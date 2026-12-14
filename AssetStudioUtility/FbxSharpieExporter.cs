@@ -93,6 +93,11 @@ namespace AssetStudio
         private readonly List<FbxConnection> _connections = new List<FbxConnection>();
         private readonly Dictionary<long, System.Numerics.Matrix4x4> _bindPoseMatrixByModelId = new Dictionary<long, System.Numerics.Matrix4x4>();
         private readonly List<long> _extraMeshModelIds = new List<long>();
+        private readonly List<long> _exportedFrameModelIds = new List<long>();
+        private readonly Dictionary<ImportedFrame, long> _frameRefIdMap = new Dictionary<ImportedFrame, long>(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<ImportedFrame, System.Numerics.Matrix4x4> _frameGlobalMatrixByRef = new Dictionary<ImportedFrame, System.Numerics.Matrix4x4>(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<ImportedFrame> _meshFrameSet = new HashSet<ImportedFrame>(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<long> _attachedGeometryModelIds = new HashSet<long>();
         private readonly Dictionary<string, long> _frameIdMap = new Dictionary<string, long>();
         private readonly Dictionary<string, string?> _frameUniqueSuffixMap = new Dictionary<string, string?>();
         private readonly Dictionary<string, ImportedFrame> _frameByPathMap = new Dictionary<string, ImportedFrame>();
@@ -236,6 +241,8 @@ namespace AssetStudio
             string? asciiTempObjectsPath = null;
             FbxStreamWriter? binaryWriter = null;
             FbxStreamWriter? asciiObjectsWriter = null;
+            string? createdOutputPath = null;
+            bool exportSucceeded = false;
 
             try
             {
@@ -298,6 +305,7 @@ namespace AssetStudio
                         FileShare.Read,
                         bufferSize: 4096,
                         FileOptions.SequentialScan);
+                    createdOutputPath = outputPath;
                     binaryWriter = FbxStreamWriter.CreateBinary(outFs, fbxVersion, use64Bit, leaveOpen: false);
                     binaryWriter.WriteFileHeader();
                     WriteHeaderNodes(binaryWriter, fbxVersion, now);
@@ -413,6 +421,7 @@ namespace AssetStudio
                         FileShare.Read,
                         bufferSize: 4096,
                         FileOptions.SequentialScan);
+                    createdOutputPath = outputPath;
                     using var finalWriter = FbxStreamWriter.CreateAscii(outFs, fbxVersion, baseIndent: 0, leaveOpen: true);
                     finalWriter.WriteFileHeader();
                     WriteHeaderNodes(finalWriter, fbxVersion, now);
@@ -461,6 +470,8 @@ namespace AssetStudio
                     binaryWriter.WriteBinaryFooter();
                     binaryWriter.Flush();
                 }
+
+                exportSucceeded = true;
             }
             finally
             {
@@ -491,6 +502,11 @@ namespace AssetStudio
                 if (binaryWriter != null)
                 {
                     try { binaryWriter.Dispose(); } catch { }
+                }
+
+                if (!exportSucceeded && StageOutputPath == null && !string.IsNullOrEmpty(createdOutputPath))
+                {
+                    AssetExportHelper.TryDeletePartialExport(createdOutputPath);
                 }
 
                 ClearTransientState();
@@ -527,6 +543,11 @@ namespace AssetStudio
             _connections.Clear();
             _bindPoseMatrixByModelId.Clear();
             _extraMeshModelIds.Clear();
+            _exportedFrameModelIds.Clear();
+            _frameRefIdMap.Clear();
+            _frameGlobalMatrixByRef.Clear();
+            _meshFrameSet.Clear();
+            _attachedGeometryModelIds.Clear();
             _frameIdMap.Clear();
             _frameUniqueSuffixMap.Clear();
             _frameByPathMap.Clear();
@@ -542,6 +563,7 @@ namespace AssetStudio
             _bonePathSet.Clear();
             _skinBonePathSet.Clear();
             _meshPathSet.Clear();
+            _meshFrameSet.Clear();
             _takes.Clear();
             _rleFlagsScratch.Clear();
             _rleDataScratch.Clear();
@@ -719,14 +741,18 @@ namespace AssetStudio
         {
             var id = GenId();
             _exportedFrameCount++;
+            _exportedFrameModelIds.Add(id);
+            _frameRefIdMap[frame] = id;
             var normalizedPath = NormalizeFramePath(frame.Path);
-            _frameIdMap[normalizedPath] = id;
+            _frameIdMap.TryAdd(normalizedPath, id);
             var globalMatrix = BuildLocalMatrix(frame) * parentGlobal;
-            _frameGlobalMatrixMap[normalizedPath] = globalMatrix;
+            _frameGlobalMatrixByRef[frame] = globalMatrix;
+            _frameGlobalMatrixMap.TryAdd(normalizedPath, globalMatrix);
             _bindPoseMatrixByModelId[id] = globalMatrix;
             var isBone = IsBonePath(normalizedPath);
             var zeroTransform = ShouldZeroBoneTransform(normalizedPath);
-            var modelType = (_exportMeshes && _meshPathSet.Contains(normalizedPath)) ? "Mesh" : isBone ? "LimbNode" : "Null";
+            var isMeshFrame = _exportMeshes && (_meshFrameSet.Contains(frame) || _meshPathSet.Contains(normalizedPath));
+            var modelType = isMeshFrame ? "Mesh" : isBone ? "LimbNode" : "Null";
             var fbxName = GetUniqueFbxName(frame.Name);
 
             var w = _objectsWriter!;
@@ -776,11 +802,20 @@ namespace AssetStudio
 
         private void ExportBindPose()
         {
-            if (_frameIdMap.Count == 0 && _extraMeshModelIds.Count == 0)
+            if (_exportedFrameModelIds.Count == 0 && _frameIdMap.Count == 0 && _extraMeshModelIds.Count == 0)
                 return;
 
-            var poseNodes = new List<(long NodeId, System.Numerics.Matrix4x4 Matrix)>(_frameIdMap.Count + _extraMeshModelIds.Count);
+            var poseNodes = new List<(long NodeId, System.Numerics.Matrix4x4 Matrix)>(_exportedFrameModelIds.Count + _extraMeshModelIds.Count);
             var includedIds = new HashSet<long>();
+
+            for (int i = 0; i < _exportedFrameModelIds.Count; i++)
+            {
+                long frameModelId = _exportedFrameModelIds[i];
+                if (includedIds.Add(frameModelId) && _bindPoseMatrixByModelId.TryGetValue(frameModelId, out var bindMat))
+                {
+                    poseNodes.Add((frameModelId, bindMat));
+                }
+            }
 
             foreach (var item in _frameIdMap)
             {
@@ -857,16 +892,23 @@ namespace AssetStudio
             }
 
             long modelId = 0;
-            if (mesh.Path != null && TryGetFrameId(mesh.Path, out var meshModelId))
+            if (mesh.TargetFrame != null && _frameRefIdMap.TryGetValue(mesh.TargetFrame, out var exactFrameModelId))
+                modelId = exactFrameModelId;
+            else if (mesh.Path != null && TryGetFrameId(mesh.Path, out var meshModelId))
                 modelId = meshModelId;
+
+            var meshGlobalMatrix = (mesh.TargetFrame != null && _frameGlobalMatrixByRef.TryGetValue(mesh.TargetFrame, out var exactGlobalMatrix))
+                ? exactGlobalMatrix
+                : GetFrameMatrix(mesh.Path, System.Numerics.Matrix4x4.Identity);
 
             bool isSkinned = _exportSkins && mesh.BoneList != null && mesh.BoneList.Count > 0;
             var normalizedMeshPath = NormalizeFramePath(mesh.Path);
             var w = _objectsWriter!;
 
             // If this is a skinned mesh whose path points to an ancestor of its own bones (e.g. RootFrame),
-            // create a dedicated child Model node of type "Mesh" under that ancestor so the FBX hierarchy is strictly acyclic!
-            if (modelId != 0 && isSkinned && IsAncestorOfAnyBone(normalizedMeshPath))
+            // or if this Model node already has a Geometry attached (e.g. duplicate sibling paths or multi-renderer nodes),
+            // create a dedicated child Model node of type "Mesh" so the FBX hierarchy stays acyclic and no Geometry overwrites another.
+            if (modelId != 0 && ((isSkinned && IsAncestorOfAnyBone(normalizedMeshPath)) || _attachedGeometryModelIds.Contains(modelId)))
             {
                 long parentModelId = modelId;
                 modelId = GenId();
@@ -886,7 +928,7 @@ namespace AssetStudio
 
                 Connect(modelId, parentModelId);
                 _extraMeshModelIds.Add(modelId);
-                _bindPoseMatrixByModelId[modelId] = GetFrameMatrix(mesh.Path, System.Numerics.Matrix4x4.Identity);
+                _bindPoseMatrixByModelId[modelId] = meshGlobalMatrix;
             }
             else if (modelId == 0)
             {
@@ -909,6 +951,8 @@ namespace AssetStudio
                 _extraMeshModelIds.Add(modelId);
                 _bindPoseMatrixByModelId[modelId] = System.Numerics.Matrix4x4.Identity;
             }
+
+            _attachedGeometryModelIds.Add(modelId);
 
             var geoId = GenId();
             _exportedMeshCount++;
@@ -958,7 +1002,7 @@ namespace AssetStudio
             ConnectMaterialsToModel(materialOrder, modelId, convert);
 
             if (_exportSkins && mesh.BoneList != null && mesh.BoneList.Count > 0)
-                ExportSkin(mesh, flatData, legacyVerts, vertexCount, geoId);
+                ExportSkin(mesh, flatData, legacyVerts, vertexCount, geoId, modelId, meshGlobalMatrix);
         }
 
         private readonly struct MeshFaceSummary
@@ -1746,7 +1790,14 @@ namespace AssetStudio
             return active;
         }
 
-        private void ExportSkin(ImportedMesh mesh, ImportedFlatMeshData? flatData, List<ImportedVertex>? legacyVerts, int vertexCount, long geoId)
+        private void ExportSkin(
+            ImportedMesh mesh,
+            ImportedFlatMeshData? flatData,
+            List<ImportedVertex>? legacyVerts,
+            int vertexCount,
+            long geoId,
+            long meshModelId,
+            System.Numerics.Matrix4x4 meshBindMatrix)
         {
             var skinId = GenId();
             _exportedSkinCount++;
@@ -1757,10 +1808,9 @@ namespace AssetStudio
             w.EndNode(); // Skin Deformer
             Connect(skinId, geoId);
 
-            var meshBindMatrix = GetFrameMatrix(mesh.Path, System.Numerics.Matrix4x4.Identity);
-            if (mesh.Path != null && TryGetFrameId(mesh.Path, out var meshFrameId))
+            if (meshModelId != 0)
             {
-                _bindPoseMatrixByModelId[meshFrameId] = meshBindMatrix;
+                _bindPoseMatrixByModelId[meshModelId] = meshBindMatrix;
             }
 
             var boneList = mesh.BoneList;
@@ -2153,6 +2203,11 @@ namespace AssetStudio
                     StreamBufferSize,
                     FileOptions.SequentialScan);
                 texture.CopyDataTo(texFs);
+
+                if (ReleaseImportedBuffersAfterEncode)
+                {
+                    texture.ReleaseData();
+                }
             }
 
             var w = _objectsWriter!;
@@ -2617,6 +2672,7 @@ namespace AssetStudio
             _bonePathSet.Clear();
             _skinBonePathSet.Clear();
             _meshPathSet.Clear();
+            _meshFrameSet.Clear();
 
             if (convert.MeshList == null)
                 return;
@@ -2656,7 +2712,14 @@ namespace AssetStudio
                     continue;
                 }
 
-                _meshPathSet.Add(meshPath);
+                if (mesh.TargetFrame != null)
+                {
+                    _meshFrameSet.Add(mesh.TargetFrame);
+                }
+                else
+                {
+                    _meshPathSet.Add(meshPath);
+                }
             }
         }
 
@@ -5208,13 +5271,15 @@ namespace AssetStudio
                         ArrayPool<byte>.Shared.Return(_chunkBuf);
                         _chunkBuf = null;
                     }
+                    if (_compressed && _deflate != null)
+                    {
+                        _deflate.Dispose();
+                        _deflate = null;
+                    }
                 }
 
                 if (_compressed)
                 {
-                    _deflate?.Dispose();
-                    _deflate = null;
-
                     uint checksum = (_adlerB << 16) | _adlerA;
                     Span<byte> adlerBytes = stackalloc byte[4];
                     BinaryPrimitives.WriteUInt32BigEndian(adlerBytes, checksum);

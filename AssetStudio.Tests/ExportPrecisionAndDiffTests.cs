@@ -18,7 +18,7 @@ namespace AssetStudio.Tests
     public sealed class ExportPrecisionAndDiffTests
     {
         // =====================================================================
-        // COR-01: Zero silent loss in MonoBehaviour / UI / Particle YAML export
+        // Zero silent loss in MonoBehaviour / UI / Particle YAML export
         // =====================================================================
 
         [Fact]
@@ -428,7 +428,7 @@ namespace AssetStudio.Tests
         }
 
         // =====================================================================
-        // COR-02: Build Diff & Snapshot Comparison content verification
+        // Build Diff & Snapshot Comparison content verification
         // =====================================================================
 
         [Fact]
@@ -638,7 +638,7 @@ namespace AssetStudio.Tests
         }
 
         // =====================================================================
-        // EXP-02: Standardized ExportReport across ALL exporters
+        // Standardized ExportReport across ALL exporters
         // =====================================================================
 
         [Fact]

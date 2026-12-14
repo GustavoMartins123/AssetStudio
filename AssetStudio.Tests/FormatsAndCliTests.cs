@@ -18,7 +18,7 @@ namespace AssetStudio.Tests
     {
         private delegate int CliRunDelegate(string[] args, TextWriter stdout, TextWriter stderr);
 
-        #region 1. TEX-02 WebP Export & Alpha Preservation
+        #region 1. WebP Export & Alpha Preservation
 
         [Fact]
         public void ImageExtensions_Webp_EncodesValidRiffWebpAndPreservesAlpha()
@@ -131,7 +131,7 @@ namespace AssetStudio.Tests
 
         #endregion
 
-        #region 2. TEX-01 Texture2DArray Parsing, Multi-Slice Decode & Truncation Safety
+        #region 2. Texture2DArray Parsing, Multi-Slice Decode & Truncation Safety
 
         [Fact]
         public void Texture2DArrayConverter_DecodesAllSlicesAndSingleSlices_IncludingMipStrideAndAlpha()
@@ -336,7 +336,7 @@ namespace AssetStudio.Tests
 
         #endregion
 
-        #region 3. CLI-01 & CLI-02 AssetStudio.CLI End-to-End Tests
+        #region 3. AssetStudio.CLI End-to-End Tests
 
         [Fact]
         public void Cli_HelpScanListInspectExportAndInvalidArgs_WorkDeterministically()

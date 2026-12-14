@@ -213,7 +213,7 @@ namespace AssetStudio
             }
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_7)
             {
-                unityVersion = reader.ReadStringToNull();
+                unityVersion = SanitizeUnityVersion(reader.ReadStringToNull());
                 SetVersion(unityVersion);
             }
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_8)
@@ -566,28 +566,65 @@ namespace AssetStudio
 
         public void SetVersion(string? stringVersion)
         {
-            if (stringVersion != null && stringVersion != strippedVersion)
+            if (stringVersion != null)
             {
-                if (!ParsedVersionCache.TryGetValue(stringVersion, out var parsed))
+                string sanitized = SanitizeUnityVersion(stringVersion);
+                if (sanitized != strippedVersion)
                 {
-                    parsed = ParseUnityVersionNoRegex(stringVersion);
-                    if (ParsedVersionCache.Count >= 512)
+                    if (!ParsedVersionCache.TryGetValue(sanitized, out var parsed))
                     {
-                        ParsedVersionCache.Clear();
+                        parsed = ParseUnityVersionNoRegex(sanitized);
+                        if (ParsedVersionCache.Count >= 512)
+                        {
+                            ParsedVersionCache.Clear();
+                        }
+
+                        ParsedVersionCache.TryAdd(sanitized, parsed);
                     }
 
-                    ParsedVersionCache.TryAdd(stringVersion, parsed);
+                    unityVersion = parsed.CanonicalVersion;
+                    buildType = parsed.BuildType;
+                    version = (int[])parsed.VersionComponents.Clone();
+                    EngineVariant = parsed.Variant;
                 }
-
-                unityVersion = parsed.CanonicalVersion;
-                buildType = parsed.BuildType;
-                version = (int[])parsed.VersionComponents.Clone();
-                EngineVariant = parsed.Variant;
             }
+        }
+
+        private static string SanitizeUnityVersion(string? raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+            {
+                return string.Empty;
+            }
+
+            int start = 0;
+            while (start < raw.Length && (char.IsWhiteSpace(raw[start]) || char.IsControl(raw[start])))
+            {
+                start++;
+            }
+
+            int end = start;
+            while (end < raw.Length && !char.IsControl(raw[end]))
+            {
+                end++;
+            }
+
+            while (end > start && char.IsWhiteSpace(raw[end - 1]))
+            {
+                end--;
+            }
+
+            if (start == 0 && end == raw.Length)
+            {
+                return raw;
+            }
+
+            return end > start ? raw.Substring(start, end - start) : string.Empty;
         }
 
         private static ParsedUnityVersionInfo ParseUnityVersionNoRegex(string stringVersion)
         {
+            stringVersion = SanitizeUnityVersion(stringVersion);
             // Match exact behavior of Regex.Replace(stringVersion, @"\d", "").Split(".", RemoveEmptyEntries)[0]
             string firstBuildToken = string.Empty;
             var tokenChars = new List<char>(8);
@@ -1218,16 +1255,34 @@ namespace AssetStudio
         /// </summary>
         public int ClearMaterializedObjects()
         {
+            if (objectCollectionLock == null)
+            {
+                return ClearMaterializedObjectsCore();
+            }
+
             lock (objectCollectionLock)
             {
-                int cleared = Math.Max(Objects.Count, ObjectsDic.Count);
+                return ClearMaterializedObjectsCore();
+            }
+        }
+
+        private int ClearMaterializedObjectsCore()
+        {
+            int objectsCount = Objects?.Count ?? 0;
+            int objectsDicCount = ObjectsDic?.Count ?? 0;
+            int cleared = Math.Max(objectsCount, objectsDicCount);
+            if (Objects != null)
+            {
                 Objects.Clear();
                 Objects.TrimExcess();
+            }
+            if (ObjectsDic != null)
+            {
                 ObjectsDic.Clear();
                 ObjectsDic.TrimExcess();
-                _objectListIndexByPathId = null;
-                return cleared;
             }
+            _objectListIndexByPathId = null;
+            return cleared;
         }
 
         public Object[] SnapshotObjects()

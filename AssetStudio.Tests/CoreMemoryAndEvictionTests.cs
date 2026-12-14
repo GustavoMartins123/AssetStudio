@@ -620,4 +620,29 @@ public sealed class CoreMemoryAndEvictionTests
         Assert.Equal(200, px0.Blue);
         Assert.Equal(255, px0.Alpha);
     }
+
+    [Fact]
+    public void AssetsManager_Clear_DoesNotThrowOnUninitializedSerializedFile()
+    {
+        var uninitializedEmpty = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        Assert.Equal(0, uninitializedEmpty.ClearMaterializedObjects());
+
+        var uninitializedPopulated = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        uninitializedPopulated.fileName = "synthetic_uninit.assets";
+        uninitializedPopulated.Objects = new List<Object>();
+        uninitializedPopulated.ObjectsDic = new Dictionary<long, Object>();
+        var obj = CreateSyntheticObject(uninitializedPopulated, pathId: 42);
+        uninitializedPopulated.Objects.Add(obj);
+        uninitializedPopulated.ObjectsDic[obj.m_PathID] = obj;
+
+        var manager = new AssetsManager();
+        manager.assetsFileList.Add(uninitializedEmpty);
+        manager.assetsFileList.Add(uninitializedPopulated);
+
+        var ex = Record.Exception(() => manager.Clear());
+        Assert.Null(ex);
+        Assert.Empty(manager.assetsFileList);
+        Assert.Empty(uninitializedPopulated.Objects);
+        Assert.Empty(uninitializedPopulated.ObjectsDic);
+    }
 }

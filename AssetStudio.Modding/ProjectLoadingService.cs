@@ -1475,7 +1475,7 @@ namespace AssetStudio.Modding
                         showProgressPanel);
                 }
 
-                // PERF-05: Fold the terminal "completed" state into the same ACID SQLite commit transaction.
+                // Fold the terminal "completed" state into the same ACID SQLite commit transaction.
                 var saved = sqliteCache.SaveIndexCache(
                     folderPath,
                     signature,
@@ -2145,7 +2145,7 @@ namespace AssetStudio.Modding
         }
 
         /// <summary>
-        /// PERF-03 selective cold-index planner: when an existing v16 cache has unchanged bundles,
+        /// Selective cold-index planner: when an existing v16 cache has unchanged bundles,
         /// hydrates unchanged handles directly from SQLite into <paramref name="targetIndex"/> and returns
         /// ONLY added/modified files to parse. Falls back to full <see cref="ResolveColdIndexFiles"/> otherwise.
         /// </summary>
@@ -2532,7 +2532,7 @@ namespace AssetStudio.Modding
 
                     CollectFromBundleNodes(bundleFile);
 
-                    // Further bundles stored back to back in the same file (BUNDLE-02) belong to the same source file.
+                    // Further bundles stored back to back in the same file belong to the same source file.
                     foreach (var segment in BundleFile.FindFollowingSegments(reader.BaseStream, bundleFile))
                     {
                         using var segmentReader = BundleFile.OpenSegmentReader(reader, segment);

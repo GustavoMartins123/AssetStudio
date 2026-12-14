@@ -677,6 +677,126 @@ namespace AssetStudio
             }
         }
 
+        public readonly struct StreamedFrameHeader
+        {
+            public readonly float Time;
+            public readonly int KeyOffset;
+            public readonly int KeyCount;
+
+            public StreamedFrameHeader(float time, int keyOffset, int keyCount)
+            {
+                Time = time;
+                KeyOffset = keyOffset;
+                KeyCount = keyCount;
+            }
+        }
+
+        /// <summary>
+        /// Validates the raw uint[] frame layout in a single O(frameCount) header-jump pass with zero allocations.
+        /// Returns false if data is null, empty, truncated, or contains negative key counts.
+        /// </summary>
+        public bool TryValidateFrameLayout(out int frameCount)
+        {
+            frameCount = 0;
+            var raw = data;
+            if (raw == null || raw.Length == 0)
+            {
+                return false;
+            }
+
+            int len = raw.Length;
+            int pos = 0;
+            int count = 0;
+            while (pos < len)
+            {
+                if (len - pos < 2)
+                {
+                    frameCount = 0;
+                    return false;
+                }
+
+                int numKeys = unchecked((int)raw[pos + 1]);
+                if (numKeys < 0)
+                {
+                    frameCount = 0;
+                    return false;
+                }
+
+                long nextPosLong = (long)pos + 2L + (long)numKeys * 5L;
+                if (nextPosLong > len)
+                {
+                    frameCount = 0;
+                    return false;
+                }
+
+                pos = (int)nextPosLong;
+                count++;
+            }
+
+            frameCount = count;
+            return count > 0;
+        }
+
+        /// <summary>
+        /// Reads the next frame header directly from raw uint[] data with zero heap allocations.
+        /// Each key k in [0, header.KeyCount) lives at raw[header.KeyOffset + k * 5 .. +4]:
+        /// (int curveIndex, float c0, float c1, float c2/outSlope, float c3/value).
+        /// </summary>
+        public bool TryReadNextFrame(ref int pos, out StreamedFrameHeader header)
+        {
+            var raw = data;
+            if (raw == null || (uint)pos >= (uint)raw.Length || raw.Length - pos < 2)
+            {
+                header = default;
+                return false;
+            }
+
+            float time = BitConverter.UInt32BitsToSingle(raw[pos]);
+            int numKeys = unchecked((int)raw[pos + 1]);
+            if (numKeys < 0)
+            {
+                header = default;
+                return false;
+            }
+
+            long nextPosLong = (long)pos + 2L + (long)numKeys * 5L;
+            if (nextPosLong > raw.Length)
+            {
+                header = default;
+                return false;
+            }
+
+            header = new StreamedFrameHeader(time, pos + 2, numKeys);
+            pos = (int)nextPosLong;
+            return true;
+        }
+
+        /// <summary>
+        /// Computes the inSlope of the next keyframe directly from the previous key's cubic coefficients
+        /// without allocating StreamedCurveKey or float[4]. Bit-exact parity with StreamedCurveKey.CalculateNextInSlope.
+        /// </summary>
+        public static float CalculateNextInSlope(
+            float prevC0,
+            float prevC1,
+            float prevOutSlope,
+            float prevValue,
+            float dx,
+            float nextValue)
+        {
+            // Stepped
+            if (prevC0 == 0f && prevC1 == 0f && prevOutSlope == 0f)
+            {
+                return float.PositiveInfinity;
+            }
+
+            dx = Math.Max(dx, 0.0001f);
+            var dy = nextValue - prevValue;
+            var length = 1.0f / (dx * dx);
+            var d1 = prevOutSlope * dx;
+            var d2 = dy + dy + dy - d1 - d1 - prevC1 / length;
+            return d2 / dx;
+        }
+
         public class StreamedCurveKey
         {
             public int index;
@@ -697,18 +817,7 @@ namespace AssetStudio
 
             public float CalculateNextInSlope(float dx, StreamedCurveKey rhs)
             {
-                //Stepped
-                if (coeff[0] == 0f && coeff[1] == 0f && coeff[2] == 0f)
-                {
-                    return float.PositiveInfinity;
-                }
-
-                dx = Math.Max(dx, 0.0001f);
-                var dy = rhs.value - value;
-                var length = 1.0f / (dx * dx);
-                var d1 = outSlope * dx;
-                var d2 = dy + dy + dy - d1 - d1 - coeff[1] / length;
-                return d2 / dx;
+                return StreamedClip.CalculateNextInSlope(coeff[0], coeff[1], outSlope, value, dx, rhs.value);
             }
         }
 
@@ -1215,6 +1324,117 @@ namespace AssetStudio
     {
         public GenericBinding[] genericBindings = Array.Empty<GenericBinding>();
         public PPtr<Object>[] pptrCurveMapping = Array.Empty<PPtr<Object>>();
+        private volatile BindingLookupTable? _lookupCache;
+
+        public sealed class BindingLookupTable
+        {
+            private const int DirectTableMaxSlots = 262_144;
+            internal readonly GenericBinding[] Source;
+            private readonly int[] _startSlots;
+            private readonly byte[] _widths;
+            private readonly int[]? _slotToBindingIndex;
+
+            public int BindingCount => Source.Length;
+            public int TotalSlots { get; }
+
+            internal BindingLookupTable(GenericBinding[] bindings)
+            {
+                Source = bindings;
+                int count = bindings.Length;
+                _startSlots = new int[count];
+                _widths = new byte[count];
+                int slotCursor = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    _startSlots[i] = slotCursor;
+                    byte width = (byte)GetBindingCurveWidth(bindings[i]);
+                    _widths[i] = width;
+                    slotCursor += width;
+                }
+
+                TotalSlots = slotCursor;
+                if (slotCursor > 0 && slotCursor <= DirectTableMaxSlots)
+                {
+                    var map = new int[slotCursor];
+                    for (int i = 0; i < count; i++)
+                    {
+                        int start = _startSlots[i];
+                        int width = _widths[i];
+                        for (int c = 0; c < width; c++)
+                        {
+                            map[start + c] = i;
+                        }
+                    }
+
+                    _slotToBindingIndex = map;
+                }
+            }
+
+            public int GetStartSlot(int bindingIndex) => _startSlots[bindingIndex];
+
+            public int GetWidth(int bindingIndex) => _widths[bindingIndex];
+
+            public GenericBinding GetBinding(int bindingIndex) => Source[bindingIndex];
+
+            public int FindBindingIndex(int curveSlot)
+            {
+                if ((uint)curveSlot >= (uint)TotalSlots)
+                {
+                    return -1;
+                }
+
+                var direct = _slotToBindingIndex;
+                if (direct != null)
+                {
+                    return direct[curveSlot];
+                }
+
+                int lo = 0;
+                int hi = Source.Length - 1;
+                while (lo <= hi)
+                {
+                    int mid = (lo + hi) >>> 1;
+                    int start = _startSlots[mid];
+                    if (curveSlot < start)
+                    {
+                        hi = mid - 1;
+                    }
+                    else if (curveSlot >= start + _widths[mid])
+                    {
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        return mid;
+                    }
+                }
+
+                return -1;
+            }
+
+            public GenericBinding? FindBinding(int curveSlot)
+            {
+                int idx = FindBindingIndex(curveSlot);
+                return idx >= 0 ? Source[idx] : null;
+            }
+        }
+
+        public static int GetBindingCurveWidth(GenericBinding? binding)
+        {
+            if (binding == null || binding.typeID != ClassIDType.Transform)
+            {
+                return 1;
+            }
+
+            return binding.attribute switch
+            {
+                1 => 3, // kBindTransformPosition
+                2 => 4, // kBindTransformRotation
+                3 => 3, // kBindTransformScale
+                4 => 3, // kBindTransformEuler
+                _ => 1
+            };
+        }
 
         public AnimationClipBindingConstant() { }
 
@@ -1237,39 +1457,30 @@ namespace AssetStudio
             }
         }
 
+        public BindingLookupTable BuildBindingLookup()
+        {
+            var bindings = genericBindings ?? Array.Empty<GenericBinding>();
+            var table = new BindingLookupTable(bindings);
+            _lookupCache = table;
+            return table;
+        }
+
         public GenericBinding? FindBinding(int index)
         {
-            int curves = 0;
-            foreach (var b in genericBindings)
+            var bindings = genericBindings;
+            if (bindings == null || bindings.Length == 0)
             {
-                if (b.typeID == ClassIDType.Transform)
-                {
-                    switch (b.attribute)
-                    {
-                        case 1: //kBindTransformPosition
-                        case 3: //kBindTransformScale
-                        case 4: //kBindTransformEuler
-                            curves += 3;
-                            break;
-                        case 2: //kBindTransformRotation
-                            curves += 4;
-                            break;
-                        default:
-                            curves += 1;
-                            break;
-                    }
-                }
-                else
-                {
-                    curves += 1;
-                }
-                if (curves > index)
-                {
-                    return b;
-                }
+                return null;
             }
 
-            return null;
+            var cache = _lookupCache;
+            if (cache == null || !ReferenceEquals(cache.Source, bindings))
+            {
+                cache = new BindingLookupTable(bindings);
+                _lookupCache = cache;
+            }
+
+            return cache.FindBinding(index);
         }
     }
 
@@ -1604,130 +1815,194 @@ namespace AssetStudio
             }
 
             // Skip expensive StreamedClip/DenseClip decoding when the clip has no PPtr curves
-            if (m_ClipBindingConstant.pptrCurveMapping == null
-                || m_ClipBindingConstant.pptrCurveMapping.Length == 0
-                || m_ClipBindingConstant.genericBindings == null
-                || !m_ClipBindingConstant.genericBindings.Any(b => b.isPPtrCurve == 1))
+            var mappings = m_ClipBindingConstant.pptrCurveMapping;
+            var bindings = m_ClipBindingConstant.genericBindings;
+            if (mappings == null || mappings.Length == 0 || bindings == null || bindings.Length == 0)
             {
                 return;
             }
 
             var m_Clip = m_MuscleClip.m_Clip;
-            
-            // We want to find all generic bindings where isPPtrCurve == 1
-            // Let's create a dictionary to collect keyframes for each PPtr curve binding
-            var curveDict = new Dictionary<GenericBinding, List<PPtrKeyframe>>();
+            var bindingLookup = m_ClipBindingConstant.BuildBindingLookup();
+            long streamCount = m_Clip.m_StreamedClip?.curveCount ?? 0;
+            long denseCount = m_Clip.m_DenseClip?.m_CurveCount ?? 0;
+            long denseEnd = streamCount + denseCount;
 
-            // Helper to add a keyframe
-            void AddPPtrKeyframe(int index, float time, float[] data, int offset, ref int curveIndex)
+            bool hasStreamedPPtr = false;
+            bool hasDensePPtr = false;
+            bool hasConstPPtr = false;
+            for (int bIdx = 0; bIdx < bindings.Length; bIdx++)
             {
-                var binding = m_ClipBindingConstant.FindBinding(index);
-                if (binding == null)
+                if (bindings[bIdx].isPPtrCurve != 1)
                 {
-                    curveIndex++;
-                    return;
+                    continue;
                 }
 
-                if (binding.isPPtrCurve == 1)
+                int startSlot = bindingLookup.GetStartSlot(bIdx);
+                if (startSlot < streamCount)
                 {
-                    if (!curveDict.TryGetValue(binding, out var list))
-                    {
-                        list = new List<PPtrKeyframe>();
-                        curveDict[binding] = list;
-                    }
-
-                    var val = data[curveIndex + offset];
-                    int pptrIndex = (int)Math.Round(val);
-                    if (m_ClipBindingConstant.pptrCurveMapping != null && pptrIndex >= 0 && pptrIndex < m_ClipBindingConstant.pptrCurveMapping.Length)
-                    {
-                        var pptr = m_ClipBindingConstant.pptrCurveMapping[pptrIndex];
-                        var kf = new PPtrKeyframe(time < 0f ? 0f : time, pptr);
-                        list.Add(kf);
-                    }
-                    curveIndex++;
+                    hasStreamedPPtr = true;
+                }
+                else if (startSlot < denseEnd)
+                {
+                    hasDensePPtr = true;
                 }
                 else
                 {
-                    // Skip other curve types
-                    if (binding.typeID == ClassIDType.Transform)
+                    hasConstPPtr = true;
+                }
+            }
+
+            if (!hasStreamedPPtr && !hasDensePPtr && !hasConstPPtr)
+            {
+                return;
+            }
+
+            var curveDict = new Dictionary<GenericBinding, List<PPtrKeyframe>>();
+
+            void RecordPPtrSample(GenericBinding binding, float time, float val)
+            {
+                if (!curveDict.TryGetValue(binding, out var list))
+                {
+                    list = new List<PPtrKeyframe>();
+                    curveDict[binding] = list;
+                }
+
+                int pptrIndex = (int)Math.Round(val);
+                if ((uint)pptrIndex < (uint)mappings.Length)
+                {
+                    list.Add(new PPtrKeyframe(time < 0f ? 0f : time, mappings[pptrIndex]));
+                }
+            }
+
+            // Read StreamedClip directly from uint[] data with zero intermediate ReadData() allocations
+            if (hasStreamedPPtr
+                && m_Clip.m_StreamedClip != null
+                && m_Clip.m_StreamedClip.TryValidateFrameLayout(out int frameCount)
+                && frameCount >= 2)
+            {
+                var raw = m_Clip.m_StreamedClip.data;
+                int pos = 0;
+                for (int frameIndex = 0; frameIndex < frameCount - 1; frameIndex++)
+                {
+                    m_Clip.m_StreamedClip.TryReadNextFrame(ref pos, out var header);
+                    float frameTime = header.Time;
+                    int keyOffset = header.KeyOffset;
+                    int numKeys = header.KeyCount;
+                    for (int k = 0; k < numKeys;)
                     {
-                        switch (binding.attribute)
+                        int slotIndex = unchecked((int)raw[keyOffset + k * 5]);
+                        int bIdx = bindingLookup.FindBindingIndex(slotIndex);
+                        if (bIdx < 0)
                         {
-                            case 1: // Position
-                            case 3: // Scale
-                            case 4: // Euler
-                                curveIndex += 3;
-                                break;
-                            case 2: // Rotation
-                                curveIndex += 4;
-                                break;
-                            default:
-                                curveIndex += 1;
-                                break;
+                            k++;
+                            continue;
                         }
+
+                        var binding = bindings[bIdx];
+                        if (binding.isPPtrCurve == 1)
+                        {
+                            float val = BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4]);
+                            RecordPPtrSample(binding, frameTime, val);
+                            k++;
+                        }
+                        else
+                        {
+                            k += bindingLookup.GetWidth(bIdx);
+                        }
+                    }
+                }
+            }
+
+            // Read DenseClip using precomputed PPtr slot offsets
+            if (hasDensePPtr
+                && m_Clip.m_DenseClip != null
+                && m_Clip.m_DenseClip.m_FrameCount > 0
+                && m_Clip.m_DenseClip.m_CurveCount > 0
+                && m_Clip.m_DenseClip.m_SampleArray != null)
+            {
+                var m_DenseClip = m_Clip.m_DenseClip;
+                var densePPtrSlots = new List<(int CurveOffset, GenericBinding Binding)>();
+                for (int curveIndex = 0; curveIndex < m_DenseClip.m_CurveCount;)
+                {
+                    int bIdx = bindingLookup.FindBindingIndex((int)(streamCount + curveIndex));
+                    if (bIdx < 0)
+                    {
+                        curveIndex++;
+                        continue;
+                    }
+
+                    var binding = bindings[bIdx];
+                    if (binding.isPPtrCurve == 1)
+                    {
+                        densePPtrSlots.Add((curveIndex, binding));
+                        curveIndex++;
                     }
                     else
                     {
-                        curveIndex += 1;
+                        curveIndex += bindingLookup.GetWidth(bIdx);
                     }
                 }
-            }
 
-            // Read StreamedClip
-            if (m_Clip.m_StreamedClip != null)
-            {
-                try
+                if (densePPtrSlots.Count > 0)
                 {
-                    var streamedFrames = m_Clip.m_StreamedClip.ReadData();
-                    for (int frameIndex = 0; frameIndex < streamedFrames.Count - 1; frameIndex++)
+                    var samples = m_DenseClip.m_SampleArray;
+                    for (int frameIndex = 0; frameIndex < m_DenseClip.m_FrameCount; frameIndex++)
                     {
-                        var frame = streamedFrames[frameIndex];
-                        var streamedValues = frame.keyList.Select(x => x.value).ToArray();
-                        for (int curveIndex = 0; curveIndex < frame.keyList.Length;)
+                        var time = m_DenseClip.m_BeginTime + frameIndex / m_DenseClip.m_SampleRate;
+                        int frameOffset = (int)(frameIndex * m_DenseClip.m_CurveCount);
+                        for (int s = 0; s < densePPtrSlots.Count; s++)
                         {
-                            AddPPtrKeyframe(frame.keyList[curveIndex].index, frame.time, streamedValues, 0, ref curveIndex);
+                            var (curveOffset, binding) = densePPtrSlots[s];
+                            int sampleIdx = frameOffset + curveOffset;
+                            if ((uint)sampleIdx < (uint)samples.Length)
+                            {
+                                RecordPPtrSample(binding, time, samples[sampleIdx]);
+                            }
                         }
                     }
                 }
-                catch
-                {
-                    // Ignore decoding errors
-                }
             }
 
-            // Read DenseClip
-            if (m_Clip.m_DenseClip != null)
+            // Read ConstantClip using precomputed PPtr slot offsets
+            if (hasConstPPtr && m_Clip.m_ConstantClip?.data != null && m_Clip.m_ConstantClip.data.Length > 0)
             {
-                var m_DenseClip = m_Clip.m_DenseClip;
-                var streamCount = m_Clip.m_StreamedClip?.curveCount ?? 0;
-                for (int frameIndex = 0; frameIndex < m_DenseClip.m_FrameCount; frameIndex++)
+                var constData = m_Clip.m_ConstantClip.data;
+                var constPPtrSlots = new List<(int CurveOffset, GenericBinding Binding)>();
+                for (int curveIndex = 0; curveIndex < constData.Length;)
                 {
-                    var time = m_DenseClip.m_BeginTime + frameIndex / m_DenseClip.m_SampleRate;
-                    var frameOffset = frameIndex * m_DenseClip.m_CurveCount;
-                    for (int curveIndex = 0; curveIndex < m_DenseClip.m_CurveCount;)
+                    int bIdx = bindingLookup.FindBindingIndex((int)(denseEnd + curveIndex));
+                    if (bIdx < 0)
                     {
-                        var index = streamCount + curveIndex;
-                        AddPPtrKeyframe((int)index, time, m_DenseClip.m_SampleArray, (int)frameOffset, ref curveIndex);
+                        curveIndex++;
+                        continue;
+                    }
+
+                    var binding = bindings[bIdx];
+                    if (binding.isPPtrCurve == 1)
+                    {
+                        constPPtrSlots.Add((curveIndex, binding));
+                        curveIndex++;
+                    }
+                    else
+                    {
+                        curveIndex += bindingLookup.GetWidth(bIdx);
                     }
                 }
-            }
 
-            // Read ConstantClip
-            if (m_Clip.m_ConstantClip != null)
-            {
-                var m_ConstantClip = m_Clip.m_ConstantClip;
-                var denseCount = m_Clip.m_DenseClip?.m_CurveCount ?? 0;
-                var streamCount = m_Clip.m_StreamedClip?.curveCount ?? 0;
-                var time2 = 0.0f;
-                for (int i = 0; i < 2; i++)
+                if (constPPtrSlots.Count > 0)
                 {
-                    for (int curveIndex = 0; curveIndex < m_ConstantClip.data.Length;)
+                    float time2 = 0.0f;
+                    for (int i = 0; i < 2; i++)
                     {
-                        var index = streamCount + denseCount + curveIndex;
-                        AddPPtrKeyframe((int)index, time2, m_ConstantClip.data, 0, ref curveIndex);
+                        for (int s = 0; s < constPPtrSlots.Count; s++)
+                        {
+                            var (curveOffset, binding) = constPPtrSlots[s];
+                            RecordPPtrSample(binding, time2, constData[curveOffset]);
+                        }
+                        if (m_MuscleClip != null)
+                            time2 = m_MuscleClip.m_StopTime;
                     }
-                    if (m_MuscleClip != null)
-                        time2 = m_MuscleClip.m_StopTime;
                 }
             }
 

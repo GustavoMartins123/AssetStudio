@@ -6,7 +6,7 @@ using System.Linq;
 
 namespace AssetStudio.CLI
 {
-    internal sealed class CliAssetExporter
+    internal sealed class CliAssetExporter : IDisposable
     {
         public static IReadOnlyList<ClassIDType> AllTypes { get; } = Enum.GetValues<ClassIDType>()
             .Where(ProjectLoadingService.IsLazyExportableType)
@@ -71,6 +71,12 @@ namespace AssetStudio.CLI
             }
 
             return _assemblyLoader;
+        }
+
+        public void Dispose()
+        {
+            _assemblyLoader?.Clear();
+            _assemblyLoader = null;
         }
 
         public void RecordSkipped(AssetItem item, Object? asset, Exception? resourceError = null)

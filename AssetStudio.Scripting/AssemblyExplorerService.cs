@@ -176,7 +176,7 @@ public sealed class AssemblyCatalogSnapshot
 }
 
 /// <summary>
-/// Metadata-only fast assembly/type catalog scanner (SCRIPT-01).
+/// Metadata-only fast assembly/type catalog scanner.
 /// Uses System.Reflection.PortableExecutable.PEReader + System.Reflection.Metadata.MetadataReader
 /// exclusively during scanning (never instantiates CSharpDecompiler) so 100+ DLLs scan in &lt; 100 ms.
 /// </summary>
@@ -1585,7 +1585,7 @@ internal static class Il2CppMetadataCatalogHelper
 
 #endregion
 
-#region SCRIPT-04: Bidirectional Script Usage Lookup (MonoScript <-> MonoBehaviour <-> GameObject)
+#region Bidirectional Script Usage Lookup (MonoScript <-> MonoBehaviour <-> GameObject)
 
 public sealed class ScriptUsageItem
 {

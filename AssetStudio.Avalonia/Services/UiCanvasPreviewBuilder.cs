@@ -4,6 +4,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading;
 using SkiaSharp;
 
@@ -512,13 +514,29 @@ public static class UiCanvasPreviewBuilder
         }
     }
 
+    private sealed class DefaultTmpFontDiscoveryCache
+    {
+        public readonly object SyncRoot = new();
+        public bool Probed;
+        public List<(SerializedFile File, long PathId)> Candidates = new();
+    }
+
+    private readonly record struct MonoScriptIdentity(
+        string ClassName,
+        string Namespace,
+        string AssemblyName,
+        MonoScript? Script);
+
+    private static readonly ConditionalWeakTable<AssetsManager, DefaultTmpFontDiscoveryCache> DefaultTmpFontCacheByManager = new();
+
     private sealed class BuildContext : IDisposable
     {
         private readonly Dictionary<SerializedFile, FileReader> _sharedReaders = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<(SerializedFile Source, int FileId), SerializedFile> _externalFileCache = new();
         private readonly Dictionary<(SerializedFile File, long PathId), AssetStudio.Object> _sharedAssetCache = new();
         private readonly Dictionary<(SerializedFile Source, int FileId, long PathId), AssetStudio.Object?> _fallbackPPtrCache = new();
-        private readonly Dictionary<(SerializedFile? Source, int FileId, long PathId), string> _monoScriptClassNameCache = new();
+        private readonly Dictionary<(SerializedFile? Source, int FileId, long PathId), MonoScriptIdentity> _monoScriptIdentityCache = new();
+        private readonly Dictionary<SerializedFile, AssemblyLoader?> _localAutoAssemblyLoaders = new(ReferenceEqualityComparer.Instance);
 
         public BuildContext(UiAssetResolver resolver, CancellationToken cancellationToken)
         {
@@ -534,6 +552,11 @@ public static class UiCanvasPreviewBuilder
         public HashSet<string> FailedResourceKeys { get; } = new(StringComparer.Ordinal);
         public UiPreviewCanvasSettings? RootCanvasSettings { get; set; }
         public UiPreviewScalerSettings? RootScalerSettings { get; set; }
+        public string? PrimaryResolvedTmpFontKey { get; set; }
+        public string PrimaryResolvedTmpFontName { get; set; } = string.Empty;
+        public bool ProbedFallbackTmpFont { get; set; }
+        public string? FallbackTmpFontKey { get; set; }
+        public string FallbackTmpFontName { get; set; } = string.Empty;
 
         public int TotalNodeCount { get; set; }
         public int ImageCount { get; set; }
@@ -545,7 +568,29 @@ public static class UiCanvasPreviewBuilder
 
         public Dictionary<(SerializedFile File, long PathId), AssetStudio.Object> SharedAssetCache => _sharedAssetCache;
         public Dictionary<(SerializedFile Source, int FileId, long PathId), AssetStudio.Object?> FallbackPPtrCache => _fallbackPPtrCache;
-        public Dictionary<(SerializedFile? Source, int FileId, long PathId), string> MonoScriptClassNameCache => _monoScriptClassNameCache;
+        public Dictionary<(SerializedFile? Source, int FileId, long PathId), MonoScriptIdentity> MonoScriptIdentityCache => _monoScriptIdentityCache;
+
+        public AssemblyLoader? GetOrLoadAutoAssemblyLoader(SerializedFile? sf)
+        {
+            if (sf == null)
+            {
+                return null;
+            }
+
+            if (sf.assetsManager != null)
+            {
+                return UiAndParticleSceneLoader.TryGetOrLoadAutoAssemblyLoader(sf);
+            }
+
+            if (_localAutoAssemblyLoaders.TryGetValue(sf, out var cached))
+            {
+                return cached;
+            }
+
+            var loaded = UiAndParticleSceneLoader.TryGetOrLoadAutoAssemblyLoader(sf);
+            _localAutoAssemblyLoaders[sf] = loaded;
+            return loaded;
+        }
 
         public FileReader? GetSharedReader(SerializedFile? sf)
         {
@@ -633,7 +678,18 @@ public static class UiCanvasPreviewBuilder
             _externalFileCache.Clear();
             _sharedAssetCache.Clear();
             _fallbackPPtrCache.Clear();
-            _monoScriptClassNameCache.Clear();
+            _monoScriptIdentityCache.Clear();
+            foreach (var loader in _localAutoAssemblyLoaders.Values)
+            {
+                try
+                {
+                    loader?.Clear();
+                }
+                catch
+                {
+                }
+            }
+            _localAutoAssemblyLoaders.Clear();
         }
     }
 
@@ -1601,7 +1657,26 @@ public static class UiCanvasPreviewBuilder
             {
                 tmpFontKey = EnsureTmpFontAssetLoaded(fontAssetMb, ctx, out fontName);
             }
-            else
+        }
+
+        // In Unity TextMeshPro, a null/unresolved m_fontAsset automatically binds TMP_Settings.defaultFontAsset
+        // (or falls back to an available renderable TMP_FontAsset in the project/canvas).
+        bool hasRenderableFont = !string.IsNullOrEmpty(tmpFontKey)
+            && ctx.Resources.TryGetTmpFont(tmpFontKey, out var resolvedTmpEntry)
+            && resolvedTmpEntry is { HasRenderableAtlas: true };
+
+        if (!hasRenderableFont)
+        {
+            var fallbackKey = ResolveFallbackTmpFontAsset(mb.assetsFile, ctx, out var fallbackName);
+            if (!string.IsNullOrEmpty(fallbackKey))
+            {
+                tmpFontKey = fallbackKey;
+                if (string.IsNullOrWhiteSpace(fontName))
+                {
+                    fontName = fallbackName;
+                }
+            }
+            else if (string.IsNullOrEmpty(tmpFontKey))
             {
                 ctx.UnresolvedFontCount++;
             }
@@ -1992,10 +2067,19 @@ public static class UiCanvasPreviewBuilder
 
         ctx.Resources.AddTmpFont(key, entry);
         resolvedName = !string.IsNullOrWhiteSpace(familyName) ? familyName : assetName;
+        if (entry.HasRenderableAtlas && string.IsNullOrEmpty(ctx.PrimaryResolvedTmpFontKey))
+        {
+            ctx.PrimaryResolvedTmpFontKey = key;
+            ctx.PrimaryResolvedTmpFontName = resolvedName;
+        }
         return key;
     }
 
-    private static Texture2D? ResolvePrimaryTmpAtlasTexture(SerializedFile? sourceFile, IDictionary fields, BuildContext ctx)
+    private static Texture2D? ResolvePrimaryTmpAtlasTexture(
+        SerializedFile? sourceFile,
+        IDictionary fields,
+        BuildContext ctx,
+        int fallbackDepth = 0)
     {
         foreach (var item in EnumerateCollection(fields, "m_AtlasTextures"))
         {
@@ -2020,7 +2104,405 @@ public static class UiCanvasPreviewBuilder
             return legTex;
         }
 
+        // Some TMP font assets store the SDF atlas only on their assigned Material (_MainTex).
+        foreach (var matKey in new[] { "material", "m_Material" })
+        {
+            if (TryReadPPtr(fields, matKey, out int matF, out long matP) && matP != 0 &&
+                ResolveObjectByPPtr(sourceFile, matF, matP, ctx, cacheInBuildScope: true) is Material mat &&
+                mat.m_SavedProperties?.m_TexEnvs is { Length: > 0 } texEnvs)
+            {
+                Texture2D? anyTex = null;
+                for (int i = 0; i < texEnvs.Length; i++)
+                {
+                    var tp = texEnvs[i].Value?.m_Texture;
+                    if (tp == null || tp.IsNull)
+                    {
+                        continue;
+                    }
+                    if (ResolveObjectByPPtr(mat.assetsFile ?? sourceFile, tp.m_FileID, tp.m_PathID, ctx, cacheInBuildScope: true) is Texture2D matTex)
+                    {
+                        if (string.Equals(texEnvs[i].Key, "_MainTex", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return matTex;
+                        }
+                        anyTex ??= matTex;
+                    }
+                }
+                if (anyTex != null)
+                {
+                    return anyTex;
+                }
+            }
+        }
+
+        // Consult fallback font asset table (1 hop max) if primary font asset carries no packed atlas.
+        if (fallbackDepth < 1)
+        {
+            foreach (var fbKey in new[] { "m_FallbackFontAssetTable", "fallbackFontAssets", "fallbackFontAssetTable" })
+            {
+                foreach (var item in EnumerateCollection(fields, fbKey))
+                {
+                    if (item is IDictionary ptrDict && TryParsePPtrDictionary(ptrDict, out int fbF, out long fbP) && fbP != 0 &&
+                        ResolveObjectByPPtr(sourceFile, fbF, fbP, ctx, cacheInBuildScope: true) is MonoBehaviour fbMb)
+                    {
+                        var fbFields = ReadMonoBehaviourFieldsSafe(fbMb, ctx);
+                        if (fbFields != null)
+                        {
+                            var fbAtlas = ResolvePrimaryTmpAtlasTexture(fbMb.assetsFile, fbFields, ctx, fallbackDepth + 1);
+                            if (fbAtlas != null)
+                            {
+                                return fbAtlas;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         return null;
+    }
+
+    private static string? ResolveFallbackTmpFontAsset(SerializedFile? sourceFile, BuildContext ctx, out string resolvedName)
+    {
+        resolvedName = string.Empty;
+
+        if (ctx.ProbedFallbackTmpFont)
+        {
+            if (!string.IsNullOrEmpty(ctx.FallbackTmpFontKey))
+            {
+                resolvedName = ctx.FallbackTmpFontName;
+                return ctx.FallbackTmpFontKey;
+            }
+            if (!string.IsNullOrEmpty(ctx.PrimaryResolvedTmpFontKey))
+            {
+                resolvedName = ctx.PrimaryResolvedTmpFontName;
+                return ctx.PrimaryResolvedTmpFontKey;
+            }
+            return null;
+        }
+
+        ctx.ProbedFallbackTmpFont = true;
+
+        var candidates = GetOrDiscoverDefaultTmpFontCandidates(sourceFile, ctx);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var (sf, pathId) = candidates[i];
+            if (ResolveObjectByPPtr(sf, 0, pathId, ctx, cacheInBuildScope: true) is MonoBehaviour candidateMb)
+            {
+                var key = EnsureTmpFontAssetLoaded(candidateMb, ctx, out var candName);
+                if (!string.IsNullOrEmpty(key)
+                    && ctx.Resources.TryGetTmpFont(key, out var entry)
+                    && entry is { HasRenderableAtlas: true })
+                {
+                    ctx.FallbackTmpFontKey = key;
+                    ctx.FallbackTmpFontName = candName;
+                    resolvedName = candName;
+                    return key;
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(ctx.PrimaryResolvedTmpFontKey))
+        {
+            ctx.FallbackTmpFontKey = ctx.PrimaryResolvedTmpFontKey;
+            ctx.FallbackTmpFontName = ctx.PrimaryResolvedTmpFontName;
+            resolvedName = ctx.PrimaryResolvedTmpFontName;
+            return ctx.PrimaryResolvedTmpFontKey;
+        }
+
+        return null;
+    }
+
+    private static List<(SerializedFile File, long PathId)> GetOrDiscoverDefaultTmpFontCandidates(
+        SerializedFile? sourceFile,
+        BuildContext ctx)
+    {
+        var am = sourceFile?.assetsManager;
+        if (am != null)
+        {
+            var cache = DefaultTmpFontCacheByManager.GetOrCreateValue(am);
+            lock (cache.SyncRoot)
+            {
+                if (cache.Probed)
+                {
+                    return cache.Candidates;
+                }
+
+                cache.Candidates = DiscoverDefaultTmpFontCandidatesCore(am.assetsFileList, ctx);
+                cache.Probed = true;
+                return cache.Candidates;
+            }
+        }
+
+        if (sourceFile != null)
+        {
+            return DiscoverDefaultTmpFontCandidatesCore(new[] { sourceFile }, ctx);
+        }
+
+        return new List<(SerializedFile, long)>(0);
+    }
+
+    private static List<(SerializedFile File, long PathId)> DiscoverDefaultTmpFontCandidatesCore(
+        IReadOnlyList<SerializedFile>? loadedFiles,
+        BuildContext ctx)
+    {
+        var ordered = new List<(SerializedFile File, long PathId)>();
+        var seen = new HashSet<(SerializedFile, long)>();
+        if (loadedFiles == null || loadedFiles.Count == 0)
+        {
+            return ordered;
+        }
+
+        void AddCandidate(SerializedFile? sf, long pid)
+        {
+            if (sf != null && pid != 0 && seen.Add((sf, pid)))
+            {
+                ordered.Add((sf, pid));
+            }
+        }
+
+        // Snapshot list defensively in case another thread modifies assetsFileList
+        var files = new List<SerializedFile>(loadedFiles.Count);
+        for (int i = 0; i < loadedFiles.Count; i++)
+        {
+            var sf = loadedFiles[i];
+            if (sf != null)
+            {
+                files.Add(sf);
+            }
+        }
+
+        // 1. Collect MonoScript PathIDs for TMP_Settings and TMP_FontAsset (fast: only ClassID 115)
+        var settingsScripts = new HashSet<(SerializedFile, long)>();
+        var fontAssetScripts = new HashSet<(SerializedFile, long)>();
+        for (int f = 0; f < files.Count; f++)
+        {
+            var sf = files[f];
+            var objects = sf.m_Objects;
+            if (objects == null) continue;
+            for (int i = 0; i < objects.Count; i++)
+            {
+                if (objects[i].classID != (int)ClassIDType.MonoScript)
+                {
+                    continue;
+                }
+                if (ResolveObjectByPPtr(sf, 0, objects[i].m_PathID, ctx, cacheInBuildScope: true) is MonoScript ms)
+                {
+                    string shortName = ShortClassName(ms.m_ClassName ?? string.Empty);
+                    if (shortName.Equals("TMP_Settings", StringComparison.OrdinalIgnoreCase))
+                    {
+                        settingsScripts.Add((sf, objects[i].m_PathID));
+                    }
+                    else if (shortName.Equals("TMP_FontAsset", StringComparison.OrdinalIgnoreCase))
+                    {
+                        fontAssetScripts.Add((sf, objects[i].m_PathID));
+                    }
+                }
+            }
+        }
+
+        var rawFontAssets = new List<(SerializedFile File, long PathId, int Priority)>();
+
+        for (int f = 0; f < files.Count; f++)
+        {
+            var sf = files[f];
+            var objects = sf.m_Objects;
+            if (objects == null || objects.Count == 0)
+            {
+                continue;
+            }
+
+            // Fast map of local (fileId, pathId) script PPtrs for this file
+            var localSettingsPtrs = BuildLocalScriptPPtrSet(sf, settingsScripts);
+            var localFontPtrs = BuildLocalScriptPPtrSet(sf, fontAssetScripts);
+            var sharedReader = ctx.GetSharedReader(sf);
+            // Deduplicate per SerializedType (0=other, 1=TMP_Settings, 2=TMP_FontAsset) so huge files
+            // probe at most ONE MonoBehaviour header per unique script type instead of scanning every instance.
+            var kindByType = new Dictionary<SerializedType, byte>(ReferenceEqualityComparer.Instance);
+
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var info = objects[i];
+                if (info.classID != (int)ClassIDType.MonoBehaviour)
+                {
+                    continue;
+                }
+
+                byte kind = 0;
+                var st = info.serializedType;
+                if (st != null && kindByType.TryGetValue(st, out kind))
+                {
+                    if (kind == 0)
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    // Fast TypeTree check when embedded TypeTrees exist (zero disk reads!)
+                    var nodes = st?.m_Type?.m_Nodes;
+                    if (nodes is { Count: > 0 })
+                    {
+                        for (int n = 0; n < nodes.Count; n++)
+                        {
+                            string nodeName = nodes[n].m_Name;
+                            if (nodeName == "m_defaultFontAsset")
+                            {
+                                kind = 1;
+                                break;
+                            }
+                            if (nodeName == "m_AtlasTextures" || nodeName == "m_glyphInfoList")
+                            {
+                                kind = 2;
+                                break;
+                            }
+                        }
+                    }
+                    else if (sharedReader != null && info.byteSize >= 28 && (localSettingsPtrs.Count > 0 || localFontPtrs.Count > 0))
+                    {
+                        // Stripped TypeTree: read ONLY the 12-byte m_Script PPtr once per unique SerializedType
+                        try
+                        {
+                            var objReader = new ObjectReader(sharedReader, sf, info);
+                            objReader.Reset();
+                            SkipObjectAndEditorExtensionHeader(objReader);
+                            _ = new PPtr<GameObject>(objReader);
+                            _ = objReader.ReadByte();
+                            objReader.AlignStream();
+                            var scriptPtr = new PPtr<MonoScript>(objReader);
+                            var key = (scriptPtr.m_FileID, scriptPtr.m_PathID);
+                            if (localSettingsPtrs.Contains(key))
+                            {
+                                kind = 1;
+                            }
+                            else if (localFontPtrs.Contains(key))
+                            {
+                                kind = 2;
+                            }
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+                    }
+                    else if (sf.TryGetObject(info.m_PathID, out var matObj) && matObj is MonoBehaviour matMb)
+                    {
+                        var id = TryGetMonoScriptIdentityFast(matMb, ctx);
+                        string sn = ShortClassName(id.ClassName);
+                        if (sn.Equals("TMP_Settings", StringComparison.OrdinalIgnoreCase))
+                        {
+                            kind = 1;
+                        }
+                        else if (sn.Equals("TMP_FontAsset", StringComparison.OrdinalIgnoreCase))
+                        {
+                            kind = 2;
+                        }
+                    }
+
+                    if (st != null)
+                    {
+                        kindByType[st] = kind;
+                    }
+                }
+
+                bool isSettings = kind == 1;
+                bool isFontAsset = kind == 2;
+
+                if (isSettings)
+                {
+                    if (ResolveObjectByPPtr(sf, 0, info.m_PathID, ctx, cacheInBuildScope: true) is MonoBehaviour settingsMb)
+                    {
+                        var settingsFields = ReadMonoBehaviourFieldsSafe(settingsMb, ctx);
+                        if (settingsFields != null)
+                        {
+                            if (TryReadPPtr(settingsFields, "m_defaultFontAsset", out int dfid, out long dpid) && dpid != 0)
+                            {
+                                var resolvedDefault = ResolveObjectByPPtr(settingsMb.assetsFile, dfid, dpid, ctx, cacheInBuildScope: true);
+                                if (resolvedDefault is MonoBehaviour defaultFontMb)
+                                {
+                                    AddCandidate(defaultFontMb.assetsFile, defaultFontMb.m_PathID);
+                                }
+                            }
+
+                            foreach (var fbItem in EnumerateCollection(settingsFields, "m_fallbackFontAssets"))
+                            {
+                                if (fbItem is IDictionary fbd && TryParsePPtrDictionary(fbd, out int ffid, out long fpid) && fpid != 0)
+                                {
+                                    var resolvedFb = ResolveObjectByPPtr(settingsMb.assetsFile, ffid, fpid, ctx, cacheInBuildScope: true);
+                                    if (resolvedFb is MonoBehaviour fbFontMb)
+                                    {
+                                        AddCandidate(fbFontMb.assetsFile, fbFontMb.m_PathID);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (isFontAsset && rawFontAssets.Count < 64)
+                {
+                    int prio = 0;
+                    if (ResolveObjectByPPtr(sf, 0, info.m_PathID, ctx, cacheInBuildScope: true) is MonoBehaviour faMb)
+                    {
+                        string faName = faMb.m_Name ?? string.Empty;
+                        if (faName.Contains("LiberationSans", StringComparison.OrdinalIgnoreCase)
+                            || faName.Contains("ARIAL", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prio = 20;
+                        }
+                        else if (faName.Contains("SDF", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prio = 10;
+                        }
+                        if (faName.Contains("Fallback", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prio -= 5;
+                        }
+                    }
+                    rawFontAssets.Add((sf, info.m_PathID, prio));
+                }
+            }
+        }
+
+        rawFontAssets.Sort(static (a, b) => b.Priority.CompareTo(a.Priority));
+        for (int i = 0; i < rawFontAssets.Count; i++)
+        {
+            AddCandidate(rawFontAssets[i].File, rawFontAssets[i].PathId);
+        }
+
+        return ordered;
+    }
+
+    private static HashSet<(int FileId, long PathId)> BuildLocalScriptPPtrSet(
+        SerializedFile sf,
+        HashSet<(SerializedFile File, long PathId)> globalScripts)
+    {
+        var result = new HashSet<(int, long)>();
+        if (globalScripts.Count == 0)
+        {
+            return result;
+        }
+
+        foreach (var (scriptSf, pid) in globalScripts)
+        {
+            if (ReferenceEquals(scriptSf, sf))
+            {
+                result.Add((0, pid));
+                continue;
+            }
+
+            if (sf.m_Externals != null)
+            {
+                for (int ei = 0; ei < sf.m_Externals.Count; ei++)
+                {
+                    if (string.Equals(sf.m_Externals[ei].fileName, scriptSf.fileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.Add((ei + 1, pid));
+                    }
+                }
+            }
+        }
+
+        return result;
     }
 
     private static Dictionary<uint, UiPreviewTmpGlyphMetric> ParseTmpGlyphTable(IDictionary fields)
@@ -2675,30 +3157,43 @@ public static class UiCanvasPreviewBuilder
 
     private static string TryGetMonoScriptClassNameFast(MonoBehaviour mb, BuildContext ctx)
     {
+        return TryGetMonoScriptIdentityFast(mb, ctx).ClassName;
+    }
+
+    private static MonoScriptIdentity TryGetMonoScriptIdentityFast(MonoBehaviour mb, BuildContext ctx)
+    {
         if (mb.m_Script != null && !mb.m_Script.IsNull)
         {
             (SerializedFile? Source, int FileId, long PathId) scriptKey = (mb.assetsFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID);
-            if (ctx.MonoScriptClassNameCache.TryGetValue(scriptKey, out var cachedName))
+            if (ctx.MonoScriptIdentityCache.TryGetValue(scriptKey, out var cachedIdentity))
             {
-                return cachedName;
+                return cachedIdentity;
             }
 
-            string resolvedName = string.Empty;
+            MonoScriptIdentity resolvedIdentity;
             if (ResolveObjectByPPtr(mb.assetsFile, mb.m_Script.m_FileID, mb.m_Script.m_PathID, ctx, cacheInBuildScope: true) is MonoScript resolvedScript &&
                 !string.IsNullOrWhiteSpace(resolvedScript.m_ClassName))
             {
-                resolvedName = resolvedScript.m_ClassName;
+                resolvedIdentity = new MonoScriptIdentity(
+                    resolvedScript.m_ClassName,
+                    resolvedScript.m_Namespace ?? string.Empty,
+                    resolvedScript.m_AssemblyName ?? string.Empty,
+                    resolvedScript);
             }
-            else if (!string.IsNullOrWhiteSpace(mb.m_Name))
+            else
             {
-                resolvedName = mb.m_Name;
+                resolvedIdentity = new MonoScriptIdentity(
+                    mb.m_Name ?? string.Empty,
+                    string.Empty,
+                    string.Empty,
+                    null);
             }
 
-            ctx.MonoScriptClassNameCache[scriptKey] = resolvedName;
-            return resolvedName;
+            ctx.MonoScriptIdentityCache[scriptKey] = resolvedIdentity;
+            return resolvedIdentity;
         }
 
-        return mb.m_Name ?? string.Empty;
+        return new MonoScriptIdentity(mb.m_Name ?? string.Empty, string.Empty, string.Empty, null);
     }
 
     private static OrderedDictionary? ReadMonoBehaviourFieldsSafe(MonoBehaviour mb, BuildContext ctx)
@@ -2724,7 +3219,7 @@ public static class UiCanvasPreviewBuilder
             }
             catch
             {
-                // Fall back to obj.ToType()
+                // Fall back to subsequent deserializers
             }
         }
 
@@ -2740,11 +3235,1598 @@ public static class UiCanvasPreviewBuilder
             }
             catch
             {
-                // Fall back to obj.ToType()
+                // Fall back to subsequent deserializers
             }
         }
 
-        return TryReadTypeTreeWithSharedReader(mb, mb.serializedType?.m_Type, ctx);
+        var embeddedFallback = TryReadTypeTreeWithSharedReader(mb, mb.serializedType?.m_Type, ctx);
+        if (embeddedFallback != null)
+        {
+            return embeddedFallback;
+        }
+
+        var identity = TryGetMonoScriptIdentityFast(mb, ctx);
+
+        // Auto-discover Mono Managed/ assemblies when TypeTrees are stripped and the host did not wire an AssemblyLoader.
+        var autoLoader = ctx.GetOrLoadAutoAssemblyLoader(mb.assetsFile);
+        if (autoLoader is { Loaded: true })
+        {
+            try
+            {
+                var tt = identity.Script != null
+                    ? mb.ConvertToTypeTree(identity.Script, autoLoader)
+                    : mb.ConvertToTypeTree(autoLoader);
+                if (tt?.m_Nodes is { Count: > 0 })
+                {
+                    var autoRead = TryReadTypeTreeWithSharedReader(mb, tt, ctx);
+                    if (autoRead != null)
+                    {
+                        return autoRead;
+                    }
+                }
+            }
+            catch
+            {
+                // Fall through to stripped-TypeTree binary fallback
+            }
+        }
+
+        // IL2CPP / stripped-TypeTree safe binary fallback for core UnityEngine.UI and TMPro MonoBehaviours.
+        return TryReadKnownUiMonoBehaviourBinaryFallback(mb, identity, ctx);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stripped-TypeTree Binary Fallback Readers for UnityEngine.UI & TMPro
+    // -------------------------------------------------------------------------
+
+    private static bool IsAllowedUnityUiNamespace(string ns, string asm)
+    {
+        if (string.IsNullOrWhiteSpace(ns))
+        {
+            return string.IsNullOrWhiteSpace(asm)
+                || asm.Contains("UnityEngine.UI", StringComparison.OrdinalIgnoreCase)
+                || asm.Equals("UnityEngine.dll", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return ns.Equals("UnityEngine.UI", StringComparison.OrdinalIgnoreCase)
+            || ns.StartsWith("UnityEngine.UI.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsAllowedTmpNamespace(string ns, string asm)
+    {
+        if (string.IsNullOrWhiteSpace(ns))
+        {
+            return string.IsNullOrWhiteSpace(asm)
+                || asm.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
+                || asm.Contains("TMPro", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return ns.Equals("TMPro", StringComparison.OrdinalIgnoreCase)
+            || ns.StartsWith("TMPro.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static OrderedDictionary? TryReadKnownUiMonoBehaviourBinaryFallback(
+        MonoBehaviour mb,
+        MonoScriptIdentity identity,
+        BuildContext ctx)
+    {
+        string shortName = ShortClassName(identity.ClassName);
+        if (string.IsNullOrEmpty(shortName))
+        {
+            return null;
+        }
+
+        bool isUiClass = shortName.Equals("Image", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("RawImage", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Text", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("CanvasScaler", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Mask", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("RectMask2D", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("LayoutElement", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("HorizontalLayoutGroup", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("VerticalLayoutGroup", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("GridLayoutGroup", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Shadow", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("Outline", StringComparison.OrdinalIgnoreCase);
+
+        bool isTmpClass = shortName.Equals("TextMeshProUGUI", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("TextMeshPro", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("TMP_FontAsset", StringComparison.OrdinalIgnoreCase)
+            || shortName.Equals("TMP_Settings", StringComparison.OrdinalIgnoreCase);
+
+        if (isUiClass && !IsAllowedUnityUiNamespace(identity.Namespace, identity.AssemblyName))
+        {
+            return null;
+        }
+        if (isTmpClass && !IsAllowedTmpNamespace(identity.Namespace, identity.AssemblyName))
+        {
+            return null;
+        }
+        if (!isUiClass && !isTmpClass)
+        {
+            return null;
+        }
+
+        var fileReader = ctx.GetSharedReader(mb.assetsFile);
+        ObjectReader? objReader = null;
+        if (fileReader != null)
+        {
+            objReader = CreateFreshObjectReader(fileReader, mb);
+        }
+        else if (mb.reader != null && mb.byteSize > 0)
+        {
+            objReader = mb.reader;
+        }
+
+        if (objReader == null)
+        {
+            return null;
+        }
+
+        return TryReadKnownUiMonoBehaviourBinaryFallback(objReader, shortName, identity.Namespace, identity.AssemblyName);
+    }
+
+    internal static OrderedDictionary? TryReadKnownUiMonoBehaviourBinaryFallback(
+        ObjectReader reader,
+        string className,
+        string? scriptNamespace = null,
+        string? assemblyName = null)
+    {
+        if (reader == null || string.IsNullOrWhiteSpace(className))
+        {
+            return null;
+        }
+
+        string shortName = ShortClassName(className);
+        string ns = scriptNamespace ?? string.Empty;
+        string asm = assemblyName ?? string.Empty;
+
+        try
+        {
+            reader.Reset();
+            if (!TrySkipMonoBehaviourHeader(reader, out byte enabled, out string name))
+            {
+                return null;
+            }
+
+            int major = reader.version is { Length: > 0 } ? reader.version[0] : 0;
+            int minor = reader.version is { Length: > 1 } ? reader.version[1] : 0;
+
+            if (shortName.Equals("Image", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseImageBinary(reader, enabled, name, major, minor);
+            }
+            if (shortName.Equals("RawImage", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseRawImageBinary(reader, enabled, name, major, minor);
+            }
+            if (shortName.Equals("Text", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseLegacyTextBinary(reader, enabled, name, major, minor);
+            }
+            if (shortName.Equals("CanvasScaler", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseCanvasScalerBinary(reader, enabled, name);
+            }
+            if (shortName.Equals("Mask", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseMaskBinary(reader, enabled, name);
+            }
+            if (shortName.Equals("RectMask2D", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseRectMask2DBinary(reader, enabled, name);
+            }
+            if (shortName.Equals("LayoutElement", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseLayoutElementBinary(reader, enabled, name);
+            }
+            if (shortName.Equals("HorizontalLayoutGroup", StringComparison.OrdinalIgnoreCase)
+                || shortName.Equals("VerticalLayoutGroup", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseHorizontalOrVerticalLayoutGroupBinary(reader, enabled, name);
+            }
+            if (shortName.Equals("GridLayoutGroup", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseGridLayoutGroupBinary(reader, enabled, name);
+            }
+            if (shortName.Equals("Shadow", StringComparison.OrdinalIgnoreCase)
+                || shortName.Equals("Outline", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedUnityUiNamespace(ns, asm)) return null;
+                return TryParseShadowOrOutlineBinary(reader, enabled, name);
+            }
+            if (shortName.Equals("TextMeshProUGUI", StringComparison.OrdinalIgnoreCase)
+                || shortName.Equals("TextMeshPro", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedTmpNamespace(ns, asm)) return null;
+                bool hasGraphicBase = shortName.Equals("TextMeshProUGUI", StringComparison.OrdinalIgnoreCase);
+                return TryParseTmpTextBinary(reader, enabled, name, major, minor, hasGraphicBase);
+            }
+            if (shortName.Equals("TMP_FontAsset", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedTmpNamespace(ns, asm)) return null;
+                return TryParseTmpFontAssetBinary(reader, enabled, name, major, minor);
+            }
+            if (shortName.Equals("TMP_Settings", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsAllowedTmpNamespace(ns, asm)) return null;
+                return TryParseTmpSettingsBinary(reader, enabled, name);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        return null;
+    }
+
+    private static int GetPPtrByteSize(ObjectReader reader) =>
+        reader.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
+
+    private static bool TrySkipMonoBehaviourHeader(ObjectReader reader, out byte enabled, out string name)
+    {
+        enabled = 1;
+        name = string.Empty;
+
+        int pptrSize = GetPPtrByteSize(reader);
+        SkipObjectAndEditorExtensionHeader(reader);
+        if (reader.RemainingBytes < pptrSize + 4 + pptrSize + 4)
+        {
+            return false;
+        }
+
+        _ = new PPtr<GameObject>(reader);
+        enabled = reader.ReadByte();
+        reader.AlignStream();
+        _ = new PPtr<MonoScript>(reader);
+        return TryReadAlignedString(reader, 16384, out name);
+    }
+
+    private static bool TryReadAlignedString(ObjectReader reader, int maxBytes, out string value)
+    {
+        value = string.Empty;
+        if (reader.RemainingBytes < 4)
+        {
+            return false;
+        }
+
+        int len = reader.ReadInt32();
+        if (len < 0 || len > maxBytes || len > reader.RemainingBytes)
+        {
+            return false;
+        }
+
+        if (len == 0)
+        {
+            return true;
+        }
+
+        var bytes = reader.ReadBytes(len);
+        reader.AlignStream();
+        value = Encoding.UTF8.GetString(bytes);
+        return true;
+    }
+
+    private static bool TryReadAlignedBool(ObjectReader reader, out bool value)
+    {
+        value = false;
+        if (reader.RemainingBytes < 1)
+        {
+            return false;
+        }
+
+        byte raw = reader.ReadByte();
+        if (reader.RemainingBytes >= 3)
+        {
+            reader.AlignStream();
+        }
+        else if (reader.RemainingBytes > 0)
+        {
+            long alignRem = (reader.Position - reader.byteStart) & 3L;
+            if (alignRem != 0 && (4 - alignRem) <= reader.RemainingBytes)
+            {
+                reader.AlignStream();
+            }
+        }
+        value = raw != 0;
+        return true;
+    }
+
+    private static bool TryReadPPtrDict(ObjectReader reader, out OrderedDictionary pptrDict)
+    {
+        pptrDict = new OrderedDictionary();
+        int size = GetPPtrByteSize(reader);
+        if (reader.RemainingBytes < size)
+        {
+            return false;
+        }
+
+        int fid = reader.ReadInt32();
+        long pid = size == 8 ? reader.ReadInt32() : reader.ReadInt64();
+        pptrDict["m_FileID"] = fid;
+        pptrDict["m_PathID"] = pid;
+        return true;
+    }
+
+    private static bool TryReadPPtrArray(ObjectReader reader, int maxCount, out List<object> items)
+    {
+        items = new List<object>();
+        if (reader.RemainingBytes < 4)
+        {
+            return false;
+        }
+
+        int count = reader.ReadInt32();
+        int elemSize = GetPPtrByteSize(reader);
+        if (count < 0 || count > maxCount || (long)count * elemSize > reader.RemainingBytes)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (!TryReadPPtrDict(reader, out var d))
+            {
+                return false;
+            }
+            items.Add(d);
+        }
+        return true;
+    }
+
+    private static bool TryReadColorRgba(ObjectReader reader, out OrderedDictionary colorDict)
+    {
+        colorDict = new OrderedDictionary();
+        if (reader.RemainingBytes < 16)
+        {
+            return false;
+        }
+
+        colorDict["r"] = reader.ReadSingle();
+        colorDict["g"] = reader.ReadSingle();
+        colorDict["b"] = reader.ReadSingle();
+        colorDict["a"] = reader.ReadSingle();
+        return true;
+    }
+
+    private static bool TryReadVector2Dict(ObjectReader reader, out OrderedDictionary vec)
+    {
+        vec = new OrderedDictionary();
+        if (reader.RemainingBytes < 8)
+        {
+            return false;
+        }
+
+        vec["x"] = reader.ReadSingle();
+        vec["y"] = reader.ReadSingle();
+        return true;
+    }
+
+    private static bool TryReadVector4Dict(ObjectReader reader, out OrderedDictionary vec)
+    {
+        vec = new OrderedDictionary();
+        if (reader.RemainingBytes < 16)
+        {
+            return false;
+        }
+
+        vec["x"] = reader.ReadSingle();
+        vec["y"] = reader.ReadSingle();
+        vec["z"] = reader.ReadSingle();
+        vec["w"] = reader.ReadSingle();
+        return true;
+    }
+
+    private static bool TryReadRectOffsetDict(ObjectReader reader, out OrderedDictionary rectOffset)
+    {
+        rectOffset = new OrderedDictionary();
+        if (reader.RemainingBytes < 16)
+        {
+            return false;
+        }
+
+        rectOffset["m_Left"] = reader.ReadInt32();
+        rectOffset["m_Right"] = reader.ReadInt32();
+        rectOffset["m_Top"] = reader.ReadInt32();
+        rectOffset["m_Bottom"] = reader.ReadInt32();
+        return true;
+    }
+
+    private static bool TrySkipUnityEvent(ObjectReader reader, int major, int minor)
+    {
+        if (reader.RemainingBytes < 4)
+        {
+            return false;
+        }
+
+        int callCount = reader.ReadInt32();
+        if (callCount < 0 || callCount > 1024)
+        {
+            return false;
+        }
+
+        int pptrSize = GetPPtrByteSize(reader);
+        bool hasTargetAssemblyTypeName = major >= 2020;
+
+        for (int i = 0; i < callCount; i++)
+        {
+            if (reader.RemainingBytes < pptrSize) return false;
+            _ = new PPtr<AssetStudio.Object>(reader); // m_Target
+
+            if (hasTargetAssemblyTypeName)
+            {
+                if (!TryReadAlignedString(reader, 4096, out _)) return false;
+            }
+
+            if (!TryReadAlignedString(reader, 4096, out _)) return false; // m_MethodName
+            if (reader.RemainingBytes < 4) return false;
+            _ = reader.ReadInt32(); // m_Mode
+
+            // ArgumentCache
+            if (reader.RemainingBytes < pptrSize) return false;
+            _ = new PPtr<AssetStudio.Object>(reader); // m_ObjectArgument
+            if (!TryReadAlignedString(reader, 4096, out _)) return false; // m_ObjectArgumentAssemblyTypeName
+            if (reader.RemainingBytes < 8) return false;
+            _ = reader.ReadInt32(); // m_IntArgument
+            _ = reader.ReadSingle(); // m_FloatArgument
+            if (!TryReadAlignedString(reader, 65536, out _)) return false; // m_StringArgument
+            if (!TryReadAlignedBool(reader, out _)) return false; // m_BoolArgument
+
+            if (reader.RemainingBytes < 4) return false;
+            _ = reader.ReadInt32(); // m_CallState
+        }
+
+        // Unity < 2019.1 includes string m_TypeName after m_PersistentCalls.
+        if (major > 0 && major < 2019)
+        {
+            if (!TryReadAlignedString(reader, 4096, out _))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryReadGraphicBase(
+        ObjectReader reader,
+        byte enabled,
+        string name,
+        int major,
+        int minor,
+        out OrderedDictionary fields)
+    {
+        fields = new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name
+        };
+
+        if (!TryReadPPtrDict(reader, out var mat)) return false;
+        if (!TryReadColorRgba(reader, out var color)) return false;
+        if (!TryReadAlignedBool(reader, out bool raycastTarget)) return false;
+
+        fields["m_Material"] = mat;
+        fields["m_Color"] = color;
+        fields["m_RaycastTarget"] = raycastTarget;
+
+        // Unity 2020.1+ added Vector4 m_RaycastPadding + bool m_Maskable to Graphic/MaskableGraphic.
+        bool hasRaycastPaddingAndMaskable = major >= 2020;
+        if (hasRaycastPaddingAndMaskable)
+        {
+            if (!TryReadVector4Dict(reader, out var raycastPadding)) return false;
+            if (!TryReadAlignedBool(reader, out bool maskable)) return false;
+            fields["m_RaycastPadding"] = raycastPadding;
+            fields["m_Maskable"] = maskable;
+        }
+
+        if (!TrySkipUnityEvent(reader, major, minor))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static OrderedDictionary? TryParseImageBinary(ObjectReader reader, byte enabled, string name, int major, int minor)
+    {
+        if (!TryReadGraphicBase(reader, enabled, name, major, minor, out var fields))
+        {
+            return null;
+        }
+
+        if (!TryReadPPtrDict(reader, out var sprite)) return null;
+        if (reader.RemainingBytes < 4) return null;
+        int imageType = reader.ReadInt32();
+        if (!TryReadAlignedBool(reader, out bool preserveAspect)) return null;
+        if (!TryReadAlignedBool(reader, out bool fillCenter)) return null;
+        if (reader.RemainingBytes < 8) return null;
+        int fillMethod = reader.ReadInt32();
+        float fillAmount = reader.ReadSingle();
+        if (!TryReadAlignedBool(reader, out bool fillClockwise)) return null;
+        if (reader.RemainingBytes < 4) return null;
+        int fillOrigin = reader.ReadInt32();
+
+        bool useSpriteMesh = false;
+        float ppuMult = 1f;
+        if (reader.RemainingBytes >= 8)
+        {
+            _ = TryReadAlignedBool(reader, out useSpriteMesh);
+            if (reader.RemainingBytes >= 4)
+            {
+                ppuMult = reader.ReadSingle();
+            }
+        }
+
+        fields["m_Sprite"] = sprite;
+        fields["m_Type"] = imageType;
+        fields["m_PreserveAspect"] = preserveAspect;
+        fields["m_FillCenter"] = fillCenter;
+        fields["m_FillMethod"] = fillMethod;
+        fields["m_FillAmount"] = fillAmount;
+        fields["m_FillClockwise"] = fillClockwise;
+        fields["m_FillOrigin"] = fillOrigin;
+        fields["m_UseSpriteMesh"] = useSpriteMesh;
+        fields["m_PixelsPerUnitMultiplier"] = float.IsFinite(ppuMult) && ppuMult > 0f ? ppuMult : 1f;
+        return fields;
+    }
+
+    private static OrderedDictionary? TryParseRawImageBinary(ObjectReader reader, byte enabled, string name, int major, int minor)
+    {
+        if (!TryReadGraphicBase(reader, enabled, name, major, minor, out var fields))
+        {
+            return null;
+        }
+
+        if (!TryReadPPtrDict(reader, out var tex)) return null;
+        if (reader.RemainingBytes < 16) return null;
+
+        var uvRect = new OrderedDictionary
+        {
+            ["x"] = reader.ReadSingle(),
+            ["y"] = reader.ReadSingle(),
+            ["width"] = reader.ReadSingle(),
+            ["height"] = reader.ReadSingle()
+        };
+
+        fields["m_Texture"] = tex;
+        fields["m_UVRect"] = uvRect;
+        return fields;
+    }
+
+    private static OrderedDictionary? TryParseLegacyTextBinary(ObjectReader reader, byte enabled, string name, int major, int minor)
+    {
+        if (!TryReadGraphicBase(reader, enabled, name, major, minor, out var fields))
+        {
+            return null;
+        }
+
+        if (!TryReadPPtrDict(reader, out var font)) return null;
+        if (reader.RemainingBytes < 8) return null;
+        int fontSize = reader.ReadInt32();
+        int fontStyle = reader.ReadInt32();
+        if (!TryReadAlignedBool(reader, out bool bestFit)) return null;
+        if (reader.RemainingBytes < 12) return null;
+        int minSize = reader.ReadInt32();
+        int maxSize = reader.ReadInt32();
+        int alignment = reader.ReadInt32();
+        if (!TryReadAlignedBool(reader, out bool alignByGeometry)) return null;
+        if (!TryReadAlignedBool(reader, out bool richText)) return null;
+        if (reader.RemainingBytes < 12) return null;
+        int horizOverflow = reader.ReadInt32();
+        int vertOverflow = reader.ReadInt32();
+        float lineSpacing = reader.ReadSingle();
+        if (!TryReadAlignedString(reader, 1_048_576, out string text)) return null;
+
+        fields["m_FontData"] = new OrderedDictionary
+        {
+            ["m_Font"] = font,
+            ["m_FontSize"] = fontSize,
+            ["m_FontStyle"] = fontStyle,
+            ["m_BestFit"] = bestFit,
+            ["m_MinSize"] = minSize,
+            ["m_MaxSize"] = maxSize,
+            ["m_Alignment"] = alignment,
+            ["m_AlignByGeometry"] = alignByGeometry,
+            ["m_RichText"] = richText,
+            ["m_HorizontalOverflow"] = horizOverflow,
+            ["m_VerticalOverflow"] = vertOverflow,
+            ["m_LineSpacing"] = lineSpacing
+        };
+        fields["m_Text"] = text;
+        return fields;
+    }
+
+    private static OrderedDictionary? TryParseCanvasScalerBinary(ObjectReader reader, byte enabled, string name)
+    {
+        if (reader.RemainingBytes < 44)
+        {
+            return null;
+        }
+
+        int uiScaleMode = reader.ReadInt32();
+        float refPpu = reader.ReadSingle();
+        float scaleFactor = reader.ReadSingle();
+        if (!TryReadVector2Dict(reader, out var refRes)) return null;
+        int screenMatchMode = reader.ReadInt32();
+        float match = reader.ReadSingle();
+        int physicalUnit = reader.ReadInt32();
+        float fallbackDpi = reader.ReadSingle();
+        float defaultSpriteDpi = reader.ReadSingle();
+        float dynamicPpu = reader.ReadSingle();
+        bool presetIsWorld = false;
+        if (reader.RemainingBytes >= 1)
+        {
+            _ = TryReadAlignedBool(reader, out presetIsWorld);
+        }
+
+        return new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name,
+            ["m_UiScaleMode"] = uiScaleMode,
+            ["m_ReferencePixelsPerUnit"] = refPpu,
+            ["m_ScaleFactor"] = scaleFactor,
+            ["m_ReferenceResolution"] = refRes,
+            ["m_ScreenMatchMode"] = screenMatchMode,
+            ["m_MatchWidthOrHeight"] = match,
+            ["m_PhysicalUnit"] = physicalUnit,
+            ["m_FallbackScreenDPI"] = fallbackDpi,
+            ["m_DefaultSpriteDPI"] = defaultSpriteDpi,
+            ["m_DynamicPixelsPerUnit"] = dynamicPpu,
+            ["m_PresetInfoIsWorld"] = presetIsWorld
+        };
+    }
+
+    private static OrderedDictionary? TryParseMaskBinary(ObjectReader reader, byte enabled, string name)
+    {
+        bool showMaskGraphic = true;
+        if (reader.RemainingBytes >= 1 && !TryReadAlignedBool(reader, out showMaskGraphic))
+        {
+            return null;
+        }
+
+        return new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name,
+            ["m_ShowMaskGraphic"] = showMaskGraphic
+        };
+    }
+
+    private static OrderedDictionary? TryParseRectMask2DBinary(ObjectReader reader, byte enabled, string name)
+    {
+        var fields = new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name
+        };
+
+        if (reader.RemainingBytes >= 16 && TryReadVector4Dict(reader, out var padding))
+        {
+            fields["m_Padding"] = padding;
+        }
+        if (reader.RemainingBytes >= 8)
+        {
+            int sx = reader.ReadInt32();
+            int sy = reader.ReadInt32();
+            fields["m_Softness"] = new OrderedDictionary { ["x"] = (float)sx, ["y"] = (float)sy };
+        }
+
+        return fields;
+    }
+
+    private static OrderedDictionary? TryParseLayoutElementBinary(ObjectReader reader, byte enabled, string name)
+    {
+        if (!TryReadAlignedBool(reader, out bool ignoreLayout)) return null;
+        if (reader.RemainingBytes < 24) return null;
+
+        float minW = reader.ReadSingle();
+        float minH = reader.ReadSingle();
+        float prefW = reader.ReadSingle();
+        float prefH = reader.ReadSingle();
+        float flexW = reader.ReadSingle();
+        float flexH = reader.ReadSingle();
+        int priority = reader.RemainingBytes >= 4 ? reader.ReadInt32() : 1;
+
+        return new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name,
+            ["m_IgnoreLayout"] = ignoreLayout,
+            ["m_MinWidth"] = minW,
+            ["m_MinHeight"] = minH,
+            ["m_PreferredWidth"] = prefW,
+            ["m_PreferredHeight"] = prefH,
+            ["m_FlexibleWidth"] = flexW,
+            ["m_FlexibleHeight"] = flexH,
+            ["m_LayoutPriority"] = priority
+        };
+    }
+
+    private static OrderedDictionary? TryParseHorizontalOrVerticalLayoutGroupBinary(ObjectReader reader, byte enabled, string name)
+    {
+        if (!TryReadRectOffsetDict(reader, out var padding)) return null;
+        if (reader.RemainingBytes < 8) return null;
+        int childAlign = reader.ReadInt32();
+        float spacing = reader.ReadSingle();
+        if (!TryReadAlignedBool(reader, out bool expandW)) return null;
+        if (!TryReadAlignedBool(reader, out bool expandH)) return null;
+        if (!TryReadAlignedBool(reader, out bool controlW)) return null;
+        if (!TryReadAlignedBool(reader, out bool controlH)) return null;
+
+        bool scaleW = false;
+        bool scaleH = false;
+        bool reverse = false;
+        if (reader.RemainingBytes >= 8)
+        {
+            _ = TryReadAlignedBool(reader, out scaleW);
+            _ = TryReadAlignedBool(reader, out scaleH);
+        }
+        if (reader.RemainingBytes >= 1)
+        {
+            _ = TryReadAlignedBool(reader, out reverse);
+        }
+
+        return new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name,
+            ["m_Padding"] = padding,
+            ["m_ChildAlignment"] = childAlign,
+            ["m_Spacing"] = spacing,
+            ["m_ChildForceExpandWidth"] = expandW,
+            ["m_ChildForceExpandHeight"] = expandH,
+            ["m_ChildControlWidth"] = controlW,
+            ["m_ChildControlHeight"] = controlH,
+            ["m_ChildScaleWidth"] = scaleW,
+            ["m_ChildScaleHeight"] = scaleH,
+            ["m_ReverseArrangement"] = reverse
+        };
+    }
+
+    private static OrderedDictionary? TryParseGridLayoutGroupBinary(ObjectReader reader, byte enabled, string name)
+    {
+        if (!TryReadRectOffsetDict(reader, out var padding)) return null;
+        if (reader.RemainingBytes < 36) return null;
+        int childAlign = reader.ReadInt32();
+        int startCorner = reader.ReadInt32();
+        int startAxis = reader.ReadInt32();
+        if (!TryReadVector2Dict(reader, out var cellSize)) return null;
+        if (!TryReadVector2Dict(reader, out var spacing)) return null;
+        int constraint = reader.ReadInt32();
+        int constraintCount = reader.ReadInt32();
+
+        return new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name,
+            ["m_Padding"] = padding,
+            ["m_ChildAlignment"] = childAlign,
+            ["m_StartCorner"] = startCorner,
+            ["m_StartAxis"] = startAxis,
+            ["m_CellSize"] = cellSize,
+            ["m_Spacing"] = spacing,
+            ["m_Constraint"] = constraint,
+            ["m_ConstraintCount"] = constraintCount
+        };
+    }
+
+    private static OrderedDictionary? TryParseShadowOrOutlineBinary(ObjectReader reader, byte enabled, string name)
+    {
+        if (!TryReadColorRgba(reader, out var effectColor)) return null;
+        if (!TryReadVector2Dict(reader, out var effectDistance)) return null;
+        bool useGraphicAlpha = true;
+        if (reader.RemainingBytes >= 1)
+        {
+            _ = TryReadAlignedBool(reader, out useGraphicAlpha);
+        }
+
+        return new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name,
+            ["m_EffectColor"] = effectColor,
+            ["m_EffectDistance"] = effectDistance,
+            ["m_UseGraphicAlpha"] = useGraphicAlpha
+        };
+    }
+
+    private static OrderedDictionary? TryParseTmpTextBinary(
+        ObjectReader reader,
+        byte enabled,
+        string name,
+        int major,
+        int minor,
+        bool hasGraphicBase)
+    {
+        OrderedDictionary fields;
+        if (hasGraphicBase)
+        {
+            if (!TryReadGraphicBase(reader, enabled, name, major, minor, out fields))
+            {
+                return null;
+            }
+        }
+        else
+        {
+            fields = new OrderedDictionary
+            {
+                ["m_Enabled"] = enabled,
+                ["m_Name"] = name
+            };
+        }
+
+        if (!TryReadAlignedString(reader, 1_048_576, out string text)) return null;
+        if (!TryReadAlignedBool(reader, out bool isRtl)) return null;
+        if (!TryReadPPtrDict(reader, out var fontAsset)) return null;
+        if (!TryReadPPtrDict(reader, out var sharedMat)) return null;
+        if (!TryReadPPtrArray(reader, 4096, out var fontSharedMats)) return null;
+        if (!TryReadPPtrDict(reader, out var fontMat)) return null;
+        if (!TryReadPPtrArray(reader, 4096, out var fontMats)) return null;
+
+        if (reader.RemainingBytes < 4) return null;
+        uint fontColor32 = reader.ReadUInt32();
+        if (!TryReadColorRgba(reader, out var fontColor)) return null;
+        if (!TryReadAlignedBool(reader, out bool enableGrad)) return null;
+        if (reader.RemainingBytes < 4) return null;
+        int colorMode = reader.ReadInt32();
+        if (!TryReadColorRgba(reader, out var tl)) return null;
+        if (!TryReadColorRgba(reader, out var tr)) return null;
+        if (!TryReadColorRgba(reader, out var bl)) return null;
+        if (!TryReadColorRgba(reader, out var br)) return null;
+        if (!TryReadPPtrDict(reader, out _)) return null; // m_fontColorGradientPreset
+        if (!TryReadPPtrDict(reader, out _)) return null; // m_spriteAsset
+        if (!TryReadAlignedBool(reader, out _)) return null; // m_tintAllSprites
+
+        fields["m_text"] = text;
+        fields["m_isRightToLeft"] = isRtl;
+        fields["m_fontAsset"] = fontAsset;
+        fields["m_sharedMaterial"] = sharedMat;
+        fields["m_fontSharedMaterials"] = fontSharedMats;
+        fields["m_fontMaterial"] = fontMat;
+        fields["m_fontMaterials"] = fontMats;
+        fields["m_fontColor32"] = new OrderedDictionary { ["rgba"] = fontColor32 };
+        fields["m_fontColor"] = fontColor;
+        fields["m_enableVertexGradient"] = enableGrad;
+        fields["m_colorMode"] = colorMode;
+        fields["m_fontColorGradient"] = new OrderedDictionary
+        {
+            ["topLeft"] = tl,
+            ["topRight"] = tr,
+            ["bottomLeft"] = bl,
+            ["bottomRight"] = br
+        };
+
+        // Bridge between m_tintAllSprites and m_fontSize differs between TMP 2.0 (Unity 2019) and TMP 3.x/4.x (Unity 2020+).
+        // Probe TMP 3.x/4.x layout first when major >= 2020 (or by validating fontSize/fontWeight signature), then TMP 2.0.
+        int pptrSize = GetPPtrByteSize(reader);
+        long bridgePos = reader.Position;
+        bool isModernTmp = false;
+
+        bool MatchesFontSizeHeader(long offsetFromBridge)
+        {
+            long target = bridgePos + offsetFromBridge;
+            if (target + 12 > reader.byteStart + reader.byteSize)
+            {
+                return false;
+            }
+            reader.Position = target;
+            float fs = reader.ReadSingle();
+            float fsBase = reader.ReadSingle();
+            int weight = reader.ReadInt32();
+            return float.IsFinite(fs) && fs >= 0.5f && fs <= 4096f
+                && float.IsFinite(fsBase) && fsBase >= 0.5f && fsBase <= 4096f
+                && (weight == 0 || (weight >= 100 && weight <= 900 && (weight % 100) == 0));
+        }
+
+        int modernSkip = pptrSize + 4 + 4 + 4; // m_StyleSheet + m_TextStyleHashCode + m_overrideHtmlColors + m_faceColor
+        int legacySkip = 4 + 4 + 4;            // m_overrideHtmlColors + m_faceColor + m_outlineColor
+
+        if (major >= 2020 && MatchesFontSizeHeader(modernSkip))
+        {
+            isModernTmp = true;
+            reader.Position = bridgePos + modernSkip;
+        }
+        else if (MatchesFontSizeHeader(legacySkip))
+        {
+            isModernTmp = false;
+            reader.Position = bridgePos + legacySkip;
+        }
+        else if (MatchesFontSizeHeader(modernSkip))
+        {
+            isModernTmp = true;
+            reader.Position = bridgePos + modernSkip;
+        }
+        else
+        {
+            // Return basic text + fontAsset + color even if an exotic TMP fork altered trailing fields
+            return fields;
+        }
+
+        if (reader.RemainingBytes < 28)
+        {
+            return fields;
+        }
+
+        float fontSize = reader.ReadSingle();
+        _ = reader.ReadSingle(); // m_fontSizeBase
+        _ = reader.ReadInt32();  // m_fontWeight
+        if (!TryReadAlignedBool(reader, out bool autoSize)) return fields;
+        if (reader.RemainingBytes < 12) return fields;
+        float fontSizeMin = reader.ReadSingle();
+        float fontSizeMax = reader.ReadSingle();
+        int fontStyle = reader.ReadInt32();
+
+        fields["m_fontSize"] = fontSize;
+        fields["m_enableAutoSizing"] = autoSize;
+        fields["m_fontSizeMin"] = fontSizeMin;
+        fields["m_fontSizeMax"] = fontSizeMax;
+        fields["m_fontStyle"] = fontStyle;
+
+        if (isModernTmp)
+        {
+            if (reader.RemainingBytes >= 12)
+            {
+                int hAlign = reader.ReadInt32();
+                int vAlign = reader.ReadInt32();
+                int textAlign = reader.ReadInt32();
+                fields["m_HorizontalAlignment"] = hAlign;
+                fields["m_VerticalAlignment"] = vAlign;
+                fields["m_textAlignment"] = textAlign;
+            }
+            if (reader.RemainingBytes >= 28)
+            {
+                float charSpacing = reader.ReadSingle();
+                _ = reader.ReadSingle(); // m_characterHorizontalScale
+                _ = reader.ReadSingle(); // m_wordSpacing
+                float lineSpacing = reader.ReadSingle();
+                _ = reader.ReadSingle(); // m_lineSpacingMax
+                _ = reader.ReadSingle(); // m_paragraphSpacing
+                _ = reader.ReadSingle(); // m_charWidthMaxAdj
+                fields["m_characterSpacing"] = charSpacing;
+                fields["m_lineSpacing"] = lineSpacing;
+            }
+        }
+        else
+        {
+            if (reader.RemainingBytes >= 4)
+            {
+                fields["m_textAlignment"] = reader.ReadInt32();
+            }
+            if (reader.RemainingBytes >= 24)
+            {
+                float charSpacing = reader.ReadSingle();
+                _ = reader.ReadSingle(); // m_wordSpacing
+                float lineSpacing = reader.ReadSingle();
+                _ = reader.ReadSingle(); // m_lineSpacingMax
+                _ = reader.ReadSingle(); // m_paragraphSpacing
+                _ = reader.ReadSingle(); // m_charWidthMaxAdj
+                fields["m_characterSpacing"] = charSpacing;
+                fields["m_lineSpacing"] = lineSpacing;
+            }
+        }
+
+        if (reader.RemainingBytes >= 12)
+        {
+            int wrapRaw = reader.ReadInt32(); // bool m_enableWordWrapping (0/1) or int m_TextWrappingMode (0=NoWrap,1=Normal,2=PreserveWhitespace)
+            _ = reader.ReadSingle();          // m_wordWrappingRatios
+            int overflowMode = reader.ReadInt32();
+            fields["m_enableWordWrapping"] = wrapRaw != 0;
+            fields["m_overflowMode"] = overflowMode;
+        }
+
+        // Attempt to read m_margin from the known tail structure of TextMeshProUGUI:
+        // ... Vector4 m_margin (16B) + bool m_isUsingLegacyAnimationComponent (4B) + bool m_isVolumetricText (4B)
+        //     + bool m_hasFontAssetChanged (4B) + PPtr m_baseMaterial (12B) + Vector4 m_maskOffset (16B) = 56B tail (TMP 3.x/4.x)
+        if (hasGraphicBase && isModernTmp)
+        {
+            long tailStart = reader.byteStart + reader.byteSize - (16 + 4 + 4 + 4 + pptrSize + 16);
+            if (tailStart >= reader.Position)
+            {
+                reader.Position = tailStart;
+                if (TryReadVector4Dict(reader, out var margin))
+                {
+                    float mx = Convert.ToSingle(margin["x"]);
+                    float my = Convert.ToSingle(margin["y"]);
+                    float mz = Convert.ToSingle(margin["z"]);
+                    float mw = Convert.ToSingle(margin["w"]);
+                    if (float.IsFinite(mx) && float.IsFinite(my) && float.IsFinite(mz) && float.IsFinite(mw)
+                        && MathF.Abs(mx) < 10000f && MathF.Abs(my) < 10000f && MathF.Abs(mz) < 10000f && MathF.Abs(mw) < 10000f)
+                    {
+                        fields["m_margin"] = margin;
+                    }
+                }
+            }
+        }
+
+        return fields;
+    }
+
+    private static bool PeekIsAsciiVersionString(ObjectReader reader)
+    {
+        long saved = reader.Position;
+        try
+        {
+            if (reader.RemainingBytes < 8) return false;
+            int len = reader.ReadInt32();
+            if (len < 1 || len > 16 || len > reader.RemainingBytes) return false;
+            var bytes = reader.ReadBytes(len);
+            bool hasDigit = false;
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                byte b = bytes[i];
+                if (b >= (byte)'0' && b <= (byte)'9')
+                {
+                    hasDigit = true;
+                    continue;
+                }
+                if (b == (byte)'.' || b == (byte)'-' || (b >= (byte)'a' && b <= (byte)'z') || (b >= (byte)'A' && b <= (byte)'Z'))
+                {
+                    continue;
+                }
+                return false;
+            }
+            return hasDigit;
+        }
+        finally
+        {
+            reader.Position = saved;
+        }
+    }
+
+    private static bool PeekIsPlausibleAlignedString(ObjectReader reader, int maxLen)
+    {
+        long saved = reader.Position;
+        try
+        {
+            if (reader.RemainingBytes < 4) return false;
+            int len = reader.ReadInt32();
+            if (len < 0 || len > maxLen || len > reader.RemainingBytes) return false;
+            if (len == 0) return true;
+            var bytes = reader.ReadBytes(Math.Min(len, 64));
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                if (bytes[i] == 0) return false;
+            }
+            return true;
+        }
+        finally
+        {
+            reader.Position = saved;
+        }
+    }
+
+    private static OrderedDictionary? TryParseTmpFontAssetBinary(
+        ObjectReader reader,
+        byte enabled,
+        string name,
+        int major,
+        int minor)
+    {
+        var fields = new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name
+        };
+
+        // Detect Era B (TMP 4.x / Unity 2023.2–6000.x: m_Version string immediately follows m_Name)
+        // vs Era A (TMP 2.x/3.x / Unity 2019–2022: hashCode + material + materialHashCode + m_Version).
+        bool isEraB = PeekIsAsciiVersionString(reader);
+
+        if (isEraB)
+        {
+            if (!TryReadAlignedString(reader, 64, out _)) return null; // m_Version
+            if (!TryReadTmpFaceInfo(reader, major, out var faceInfo)) return null;
+            fields["m_FaceInfo"] = faceInfo;
+
+            if (!TryReadPPtrDict(reader, out var matPtr)) return null;
+            fields["material"] = matPtr;
+            fields["m_Material"] = matPtr;
+
+            if (!TryReadAlignedString(reader, 256, out _)) return null; // m_SourceFontFileGUID
+            if (!TrySkipTmpCreationSettings(reader, major)) return null;
+            if (!TryReadPPtrDict(reader, out var srcFont)) return null;
+            fields["m_SourceFontFile"] = srcFont;
+
+            // Unity 2023.2 / 6000.x includes string m_SourceFontFilePath before m_AtlasPopulationMode
+            if (PeekIsPlausibleAlignedString(reader, 1024))
+            {
+                long savedBeforePath = reader.Position;
+                if (!TryReadAlignedString(reader, 1024, out _))
+                {
+                    reader.Position = savedBeforePath;
+                }
+            }
+
+            if (reader.RemainingBytes < 4) return fields;
+            _ = reader.ReadInt32(); // m_AtlasPopulationMode
+            if (reader.RemainingBytes >= 4)
+            {
+                // InternalDynamicOS (bool aligned4) present in TMP 4.x / 6000.x
+                long savedDyn = reader.Position;
+                int maybeDyn = reader.ReadInt32();
+                if (maybeDyn != 0 && maybeDyn != 1)
+                {
+                    reader.Position = savedDyn;
+                }
+            }
+
+            if (TryReadTmpGlyphAndAtlasSection(reader, fields))
+            {
+                // Era B places m_AtlasWidth/Height/Padding/RenderMode right after m_ClearDynamicDataOnBuild
+                // (after m_AtlasTextureIndex + 2 or 3 bools)
+                if (reader.RemainingBytes >= 4) _ = reader.ReadInt32(); // m_AtlasTextureIndex
+                for (int b = 0; b < 4 && reader.RemainingBytes >= 20; b++)
+                {
+                    long savedPos = reader.Position;
+                    int w = reader.ReadInt32();
+                    int h = reader.ReadInt32();
+                    int pad = reader.ReadInt32();
+                    int rm = reader.ReadInt32();
+                    if (w is >= 64 and <= 16384 && (w & (w - 1)) == 0
+                        && h is >= 64 and <= 16384 && (h & (h - 1)) == 0
+                        && pad is >= 0 and <= 128)
+                    {
+                        fields["m_AtlasWidth"] = w;
+                        fields["m_AtlasHeight"] = h;
+                        fields["m_AtlasPadding"] = pad;
+                        fields["m_AtlasRenderMode"] = rm;
+                        break;
+                    }
+                    reader.Position = savedPos + 4;
+                }
+            }
+
+            return fields;
+        }
+        else
+        {
+            // Era A (TMP 2.x / 3.x — Unity 2019..2022)
+            if (reader.RemainingBytes < 4) return null;
+            _ = reader.ReadInt32(); // hashCode
+            if (!TryReadPPtrDict(reader, out var matPtr)) return null;
+            fields["material"] = matPtr;
+            if (reader.RemainingBytes < 4) return null;
+            _ = reader.ReadInt32(); // materialHashCode
+            if (!TryReadAlignedString(reader, 64, out _)) return null; // m_Version
+            if (!TryReadAlignedString(reader, 256, out _)) return null; // m_SourceFontFileGUID
+            if (!TryReadPPtrDict(reader, out var srcFont)) return null;
+            fields["m_SourceFontFile"] = srcFont;
+            if (reader.RemainingBytes < 4) return null;
+            _ = reader.ReadInt32(); // m_AtlasPopulationMode
+
+            if (!TryReadTmpFaceInfo(reader, major, out var faceInfo)) return null;
+            fields["m_FaceInfo"] = faceInfo;
+
+            if (TryReadTmpGlyphAndAtlasSection(reader, fields))
+            {
+                // Skip m_AtlasTextureIndex + optional bools + m_UsedGlyphRects + m_FreeGlyphRects + m_fontInfo to reach atlas / m_AtlasWidth
+                if (reader.RemainingBytes >= 4) _ = reader.ReadInt32(); // m_AtlasTextureIndex
+                // Scan optional bools (0..2) until a valid GlyphRect array pair appears
+                for (int skipBools = 0; skipBools <= 2 && reader.RemainingBytes >= 8; skipBools++)
+                {
+                    long saved = reader.Position;
+                    if (TrySkipGlyphRectList(reader) && TrySkipGlyphRectList(reader))
+                    {
+                        if (TryReadLegacyFaceInfoAndTail(reader, fields))
+                        {
+                            break;
+                        }
+                    }
+                    reader.Position = saved + 4;
+                }
+            }
+
+            return fields;
+        }
+    }
+
+    private static bool TryReadTmpFaceInfo(ObjectReader reader, int major, out OrderedDictionary faceInfo)
+    {
+        faceInfo = new OrderedDictionary();
+        if (reader.RemainingBytes < 72)
+        {
+            return false;
+        }
+
+        // Detect optional int m_FaceIndex (present in Unity 2020.1+ TMP FaceInfo)
+        long startPos = reader.Position;
+        int firstInt = reader.ReadInt32();
+        bool hasFaceIndex = false;
+        if (firstInt >= 0 && firstInt <= 64 && PeekIsPlausibleAlignedString(reader, 256))
+        {
+            // Verify that interpreting firstInt as string length would NOT be a printable string,
+            // OR that firstInt == 0 followed by a non-empty family name string.
+            long afterFaceIdx = reader.Position;
+            int nextLen = reader.ReadInt32();
+            reader.Position = afterFaceIdx;
+            if (nextLen > 0 && nextLen <= 256)
+            {
+                hasFaceIndex = true;
+            }
+            else if (firstInt == 0 && major >= 2020)
+            {
+                hasFaceIndex = true;
+            }
+        }
+        if (!hasFaceIndex)
+        {
+            reader.Position = startPos;
+        }
+
+        if (!TryReadAlignedString(reader, 256, out string familyName)) return false;
+        if (!TryReadAlignedString(reader, 256, out string styleName)) return false;
+        if (reader.RemainingBytes < 68) return false;
+
+        int rawPointSize = reader.ReadInt32();
+        float pointSize = (major >= 6000 || (uint)rawPointSize >= 0x3F000000u)
+            ? BitConverter.Int32BitsToSingle(rawPointSize)
+            : (float)rawPointSize;
+        if (!float.IsFinite(pointSize) || pointSize <= 0f || pointSize > 4096f)
+        {
+            pointSize = 36f;
+        }
+
+        float scale = reader.ReadSingle();
+
+        // Detect optional int m_UnitsPerEM (present in TMP 3.0.6+ / Unity 2021.3+ / 6000.x):
+        // After m_Scale (usually 1.0f), either m_LineHeight (float >= 1.0f) follows directly,
+        // or int m_UnitsPerEM (0, 256..16384 — whose bit pattern as float is tiny/subnormal < 1e-30!) precedes m_LineHeight.
+        long afterScale = reader.Position;
+        int maybeUnits = reader.ReadInt32();
+        float asFloat = BitConverter.Int32BitsToSingle(maybeUnits);
+        bool hasUnitsPerEm = (maybeUnits == 0) || (maybeUnits > 0 && maybeUnits <= 32768 && (!float.IsFinite(asFloat) || MathF.Abs(asFloat) < 0.01f));
+        if (!hasUnitsPerEm)
+        {
+            reader.Position = afterScale;
+        }
+
+        if (reader.RemainingBytes < 60) // 15 floats: LineHeight .. TabWidth
+        {
+            return false;
+        }
+
+        float lineHeight = reader.ReadSingle();
+        float ascentLine = reader.ReadSingle();
+        _ = reader.ReadSingle(); // m_CapLine
+        _ = reader.ReadSingle(); // m_MeanLine
+        _ = reader.ReadSingle(); // m_Baseline
+        float descentLine = reader.ReadSingle();
+        for (int i = 0; i < 9; i++)
+        {
+            _ = reader.ReadSingle(); // Superscript/Subscript/Underline/Strikethrough/TabWidth
+        }
+
+        faceInfo["m_FamilyName"] = familyName;
+        faceInfo["m_StyleName"] = styleName;
+        faceInfo["m_PointSize"] = pointSize;
+        faceInfo["m_Scale"] = scale;
+        faceInfo["m_LineHeight"] = lineHeight;
+        faceInfo["m_AscentLine"] = ascentLine;
+        faceInfo["m_DescentLine"] = descentLine;
+        return true;
+    }
+
+    private static bool TrySkipTmpCreationSettings(ObjectReader reader, int major)
+    {
+        if (!TryReadAlignedString(reader, 512, out _)) return false; // sourceFontFileName
+        if (!TryReadAlignedString(reader, 256, out _)) return false; // sourceFontFileGUID
+
+        // TMP 4.x (2023.2 / 6000.x) has 9 ints (faceIndex, pointSizeSamplingMode, pointSize, padding, paddingMode,
+        // packingMode, atlasWidth, atlasHeight, characterSetSelectionMode); earlier TMP had 7 ints.
+        long intsStart = reader.Position;
+        int intCount = 9;
+        if (intsStart + 9 * 4 + 4 <= reader.byteStart + reader.byteSize)
+        {
+            reader.Position = intsStart + 9 * 4;
+            if (!PeekIsPlausibleAlignedString(reader, 65536))
+            {
+                reader.Position = intsStart + 7 * 4;
+                if (PeekIsPlausibleAlignedString(reader, 65536))
+                {
+                    intCount = 7;
+                }
+            }
+        }
+        else
+        {
+            intCount = 7;
+        }
+
+        reader.Position = intsStart + intCount * 4;
+        if (reader.RemainingBytes < 16) return false;
+        if (!TryReadAlignedString(reader, 262144, out _)) return false; // characterSequence
+        if (!TryReadAlignedString(reader, 256, out _)) return false;    // referencedFontAssetGUID
+        if (!TryReadAlignedString(reader, 256, out _)) return false;    // referencedTextAssetGUID
+        if (reader.RemainingBytes < 16) return false;
+        _ = reader.ReadInt32();  // fontStyle
+        _ = reader.ReadSingle(); // fontStyleModifier
+        _ = reader.ReadInt32();  // renderMode
+        return TryReadAlignedBool(reader, out _); // includeFontFeatures
+    }
+
+    private static bool TryReadTmpGlyphAndAtlasSection(ObjectReader reader, OrderedDictionary fields)
+    {
+        if (reader.RemainingBytes < 12)
+        {
+            return false;
+        }
+
+        int glyphCount = reader.ReadInt32();
+        if (glyphCount < 0 || glyphCount > 65536)
+        {
+            return false;
+        }
+
+        long glyphsStart = reader.Position;
+        int pptrSize = GetPPtrByteSize(reader);
+
+        // Auto-detect Glyph struct stride: 52 bytes (Unity 2021.3+ with m_ClassDefinitionType) vs 48 bytes (2019-2020).
+        int detectedStride = 52;
+        if (glyphCount > 0)
+        {
+            bool StrideLandsOnValidCharAndAtlas(int stride)
+            {
+                long charCountPos = glyphsStart + (long)glyphCount * stride;
+                if (charCountPos + 4 > reader.byteStart + reader.byteSize) return false;
+                reader.Position = charCountPos;
+                int cCount = reader.ReadInt32();
+                if (cCount < 0 || cCount > 65536) return false;
+                long atlasCountPos = charCountPos + 4 + (long)cCount * 16;
+                if (atlasCountPos + 4 > reader.byteStart + reader.byteSize) return false;
+                if (cCount > 0)
+                {
+                    int elemType = reader.ReadInt32();
+                    if (elemType is not (1 or 2)) return false; // TMP_TextElementType.Character == 1
+                }
+                reader.Position = atlasCountPos;
+                int aCount = reader.ReadInt32();
+                return aCount >= 0 && aCount <= 64 && atlasCountPos + 4 + (long)aCount * pptrSize <= reader.byteStart + reader.byteSize;
+            }
+
+            if (StrideLandsOnValidCharAndAtlas(52))
+            {
+                detectedStride = 52;
+            }
+            else if (StrideLandsOnValidCharAndAtlas(48))
+            {
+                detectedStride = 48;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        reader.Position = glyphsStart;
+        var glyphList = new List<object>(glyphCount);
+        for (int i = 0; i < glyphCount; i++)
+        {
+            uint index = reader.ReadUInt32();
+            float mw = reader.ReadSingle();
+            float mh = reader.ReadSingle();
+            float bx = reader.ReadSingle();
+            float by = reader.ReadSingle();
+            float adv = reader.ReadSingle();
+            int rx = reader.ReadInt32();
+            int ry = reader.ReadInt32();
+            int rw = reader.ReadInt32();
+            int rh = reader.ReadInt32();
+            float scale = reader.ReadSingle();
+            int atlasIdx = reader.ReadInt32();
+            if (detectedStride == 52)
+            {
+                _ = reader.ReadInt32(); // m_ClassDefinitionType
+            }
+
+            glyphList.Add(new OrderedDictionary
+            {
+                ["m_Index"] = index,
+                ["m_Metrics"] = new OrderedDictionary
+                {
+                    ["m_Width"] = mw,
+                    ["m_Height"] = mh,
+                    ["m_HorizontalBearingX"] = bx,
+                    ["m_HorizontalBearingY"] = by,
+                    ["m_HorizontalAdvance"] = adv
+                },
+                ["m_GlyphRect"] = new OrderedDictionary
+                {
+                    ["m_X"] = rx,
+                    ["m_Y"] = ry,
+                    ["m_Width"] = rw,
+                    ["m_Height"] = rh
+                },
+                ["m_Scale"] = scale,
+                ["m_AtlasIndex"] = atlasIdx
+            });
+        }
+
+        if (reader.RemainingBytes < 4) return false;
+        int charCount = reader.ReadInt32();
+        if (charCount < 0 || charCount > 65536 || (long)charCount * 16 > reader.RemainingBytes)
+        {
+            return false;
+        }
+
+        var charList = new List<object>(charCount);
+        for (int i = 0; i < charCount; i++)
+        {
+            _ = reader.ReadInt32(); // m_ElementType (byte aligned4)
+            uint unicode = reader.ReadUInt32();
+            uint glyphIndex = reader.ReadUInt32();
+            float cScale = reader.ReadSingle();
+            charList.Add(new OrderedDictionary
+            {
+                ["m_Unicode"] = unicode,
+                ["m_GlyphIndex"] = glyphIndex,
+                ["m_Scale"] = cScale
+            });
+        }
+
+        if (!TryReadPPtrArray(reader, 64, out var atlasTextures))
+        {
+            return false;
+        }
+
+        fields["m_GlyphTable"] = glyphList;
+        fields["m_CharacterTable"] = charList;
+        fields["m_AtlasTextures"] = atlasTextures;
+        return true;
+    }
+
+    private static bool TrySkipGlyphRectList(ObjectReader reader)
+    {
+        if (reader.RemainingBytes < 4) return false;
+        int count = reader.ReadInt32();
+        if (count < 0 || count > 65536 || (long)count * 16 > reader.RemainingBytes) return false;
+        reader.Position += (long)count * 16;
+        return true;
+    }
+
+    private static bool TryReadLegacyFaceInfoAndTail(ObjectReader reader, OrderedDictionary fields)
+    {
+        if (!TryReadAlignedString(reader, 256, out string legName)) return false;
+        if (reader.RemainingBytes < 80) return false; // 20 floats/ints in FaceInfo_Legacy
+        float ptSz = reader.ReadSingle();
+        float legScale = reader.ReadSingle();
+        _ = reader.ReadInt32(); // CharacterCount
+        float lineH = reader.ReadSingle();
+        _ = reader.ReadSingle(); // Baseline
+        float asc = reader.ReadSingle();
+        _ = reader.ReadSingle(); // CapHeight
+        float desc = reader.ReadSingle();
+        for (int i = 0; i < 9; i++) _ = reader.ReadSingle();
+        float legPad = reader.ReadSingle();
+        float legAw = reader.ReadSingle();
+        float legAh = reader.ReadSingle();
+
+        if (!TryReadPPtrDict(reader, out var legacyAtlas)) return false;
+        if (reader.RemainingBytes < 16) return false;
+        int aw = reader.ReadInt32();
+        int ah = reader.ReadInt32();
+        int apad = reader.ReadInt32();
+        int arm = reader.ReadInt32();
+
+        if (!fields.Contains("m_fontInfo"))
+        {
+            fields["m_fontInfo"] = new OrderedDictionary
+            {
+                ["Name"] = legName,
+                ["PointSize"] = ptSz,
+                ["Scale"] = legScale,
+                ["LineHeight"] = lineH,
+                ["Ascender"] = asc,
+                ["Descender"] = desc,
+                ["Padding"] = legPad,
+                ["AtlasWidth"] = legAw,
+                ["AtlasHeight"] = legAh
+            };
+        }
+        fields["atlas"] = legacyAtlas;
+        if (aw > 0) fields["m_AtlasWidth"] = aw;
+        if (ah > 0) fields["m_AtlasHeight"] = ah;
+        if (apad >= 0) fields["m_AtlasPadding"] = apad;
+        fields["m_AtlasRenderMode"] = arm;
+
+        // Optional legacy m_glyphInfoList (36 bytes per entry: int id + 8 floats)
+        if (reader.RemainingBytes >= 4)
+        {
+            int lgCount = reader.ReadInt32();
+            if (lgCount > 0 && lgCount <= 65536 && (long)lgCount * 36 <= reader.RemainingBytes)
+            {
+                var lgList = new List<object>(lgCount);
+                for (int i = 0; i < lgCount; i++)
+                {
+                    lgList.Add(new OrderedDictionary
+                    {
+                        ["id"] = reader.ReadInt32(),
+                        ["x"] = reader.ReadSingle(),
+                        ["y"] = reader.ReadSingle(),
+                        ["width"] = reader.ReadSingle(),
+                        ["height"] = reader.ReadSingle(),
+                        ["xOffset"] = reader.ReadSingle(),
+                        ["yOffset"] = reader.ReadSingle(),
+                        ["xAdvance"] = reader.ReadSingle(),
+                        ["scale"] = reader.ReadSingle()
+                    });
+                }
+                fields["m_glyphInfoList"] = lgList;
+            }
+        }
+
+        return true;
+    }
+
+    private static OrderedDictionary? TryParseTmpSettingsBinary(ObjectReader reader, byte enabled, string name)
+    {
+        var fields = new OrderedDictionary
+        {
+            ["m_Enabled"] = enabled,
+            ["m_Name"] = name
+        };
+
+        // Era B (TMP 4.x / 2023.2–6000.x): starts with string assetVersion (e.g. "2" / "1")
+        bool isEraB = PeekIsAsciiVersionString(reader);
+        if (isEraB)
+        {
+            if (!TryReadAlignedString(reader, 32, out _)) return null; // assetVersion
+            if (reader.RemainingBytes < 12) return null;
+            _ = reader.ReadInt32(); // m_TextWrappingMode
+            if (!TryReadAlignedBool(reader, out _)) return null; // m_enableKerning
+            if (reader.RemainingBytes < 4) return null;
+            int featCount = reader.ReadInt32();
+            if (featCount < 0 || featCount > 4096 || (long)featCount * 4 > reader.RemainingBytes) return null;
+            reader.Position += (long)featCount * 4;
+            if (reader.RemainingBytes < 32) return null;
+            for (int i = 0; i < 8; i++)
+            {
+                _ = reader.ReadInt32(); // enableExtraPadding, enableTintAllSprites, enableParseEscapeCharacters, EnableRaycastTarget, GetFontFeaturesAtRuntime, missingGlyphCharacter, ClearDynamicDataOnBuild, warningsDisabled
+            }
+        }
+        else
+        {
+            // Era A (TMP 2.x/3.x — Unity 2019–2022): 9 × 4-byte bools/ints before m_defaultFontAsset
+            if (reader.RemainingBytes < 36) return null;
+            for (int i = 0; i < 9; i++)
+            {
+                _ = reader.ReadInt32();
+            }
+        }
+
+        if (!TryReadPPtrDict(reader, out var defaultFont)) return null;
+        fields["m_defaultFontAsset"] = defaultFont;
+
+        // Parse m_fallbackFontAssets right after m_defaultFontAssetPath + default sizes + container sizes + 2 bools
+        if (TryReadAlignedString(reader, 512, out _) && reader.RemainingBytes >= 36)
+        {
+            _ = reader.ReadSingle(); // m_defaultFontSize
+            _ = reader.ReadSingle(); // m_defaultAutoSizeMinRatio
+            _ = reader.ReadSingle(); // m_defaultAutoSizeMaxRatio
+            _ = reader.ReadSingle(); // container1.x
+            _ = reader.ReadSingle(); // container1.y
+            _ = reader.ReadSingle(); // container2.x
+            _ = reader.ReadSingle(); // container2.y
+            _ = reader.ReadInt32();  // m_autoSizeTextContainer (bool a4)
+            _ = reader.ReadInt32();  // m_IsTextObjectScaleStatic (bool a4)
+            if (TryReadPPtrArray(reader, 256, out var fallbacks))
+            {
+                fields["m_fallbackFontAssets"] = fallbacks;
+            }
+        }
+
+        return fields;
     }
 
     private static OrderedDictionary? TryReadTypeTreeWithSharedReader(AssetStudio.Object obj, TypeTree? typeTree, BuildContext ctx)

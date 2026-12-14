@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Collections.Generic;
 using System.IO;
@@ -136,6 +138,189 @@ namespace AssetStudio
             };
         }
 
+        public static bool ExportAudioClipToFile(
+            AudioClip clip,
+            Func<string, string?> reservePath,
+            Fsb5ExportMode mode,
+            bool dryRun = false,
+            Func<AudioClip, byte[], byte[]?>? transcodeCompressedToWav = null,
+            Action<string>? fileExported = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(clip);
+            ArgumentNullException.ThrowIfNull(reservePath);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var resource = clip.m_AudioData;
+            if (resource == null || resource.LongSize <= 0)
+            {
+                return false;
+            }
+
+            int headerLen = (int)Math.Min(64L, resource.LongSize);
+            byte[] header = new byte[headerLen];
+            resource.ReadSegment(0, header, 0, headerLen);
+
+            string extension = GetAudioExportExtension(clip, header, mode);
+            string? path = reservePath(extension);
+            if (string.IsNullOrEmpty(path))
+            {
+                return false;
+            }
+
+            if (dryRun)
+            {
+                fileExported?.Invoke(path);
+                return true;
+            }
+
+            bool isFsb5 = header.AsSpan().StartsWith("FSB5"u8);
+            bool canStreamDirect = !isFsb5
+                || string.Equals(extension, ".fsb", StringComparison.OrdinalIgnoreCase);
+            if (canStreamDirect)
+            {
+                var budget = clip.assetsFile?.assetsManager?.MemoryBudget;
+                WriteResourceExport(path, resource, budget, WorkPriority.Batch, cancellationToken);
+                fileExported?.Invoke(path);
+                return true;
+            }
+
+            var codec = UnityAudioDecoder.DetectFsb5Codec(header);
+            if (string.Equals(extension, ".wav", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IsStreamablePcmCodec(codec))
+                {
+                    if (TryStreamFsb5PcmToWavFile(clip, resource, codec, path, fileExported, cancellationToken))
+                    {
+                        return true;
+                    }
+                }
+                else if (!IsManagedAudioCodec(codec) && transcodeCompressedToWav == null)
+                {
+                    return ExportCompressedFsb5ToWavDirect(clip, resource, codec, path, fileExported, cancellationToken);
+                }
+            }
+
+            byte[]? rawData = resource.GetData();
+            if (rawData == null || rawData.Length == 0)
+            {
+                return false;
+            }
+
+            var audio = PrepareAudioExport(clip, rawData, mode, transcodeCompressedToWav, cancellationToken);
+            rawData = null;
+            WriteBytesExport(path, audio.Data);
+            fileExported?.Invoke(path);
+            return true;
+        }
+
+        private static bool ExportCompressedFsb5ToWavDirect(
+            AudioClip clip,
+            ResourceReader resource,
+            UnityAudioCodec codec,
+            string targetPath,
+            Action<string>? fileExported,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SafePathValidator.ValidateWritableOutputFilePath(targetPath);
+            EnsureParentDirectory(targetPath);
+
+            bool vorbis = codec == UnityAudioCodec.Vorbis;
+            string sourceTemp = Modding.MediaTempFiles.CreateUniquePath(Path.GetTempPath(), "assetstudio_audio_", vorbis ? ".ogg" : ".fsb");
+            try
+            {
+                if (vorbis)
+                {
+                    byte[]? rawData = resource.GetData();
+                    if (rawData == null || rawData.Length == 0)
+                    {
+                        return false;
+                    }
+
+                    byte[]? ogg = UnityAudioDecoder.ConvertToOgg(rawData, clip.m_SubsoundIndex);
+                    rawData = null;
+                    if (ogg == null || ogg.Length == 0)
+                    {
+                        throw new InvalidDataException($"Could not reconstruct Vorbis subsound {clip.m_SubsoundIndex}.");
+                    }
+
+                    using (var tempFs = new FileStream(sourceTemp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+                    {
+                        tempFs.Write(ogg, 0, ogg.Length);
+                    }
+                    ogg = null;
+                }
+                else
+                {
+                    var budget = clip.assetsFile?.assetsManager?.MemoryBudget;
+                    resource.WriteData(sourceTemp, budget, WorkPriority.Batch, cancellationToken);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var selectedTranscoder = Modding.AudioExportTranscoding.DefaultTranscoder;
+                if (selectedTranscoder == null)
+                {
+                    var result = FFmpegAudioTranscoder.TryTranscodeToPcmWav(
+                        sourceTemp,
+                        targetPath,
+                        cancellationToken,
+                        audioStreamIndex: vorbis ? 0 : clip.m_SubsoundIndex);
+                    if (!result.Success)
+                    {
+                        throw new InvalidDataException($"Audio conversion failed: {result.Error}");
+                    }
+                }
+                else if (!selectedTranscoder(sourceTemp, targetPath, cancellationToken) || !File.Exists(targetPath))
+                {
+                    throw new InvalidDataException("The audio transcoder did not produce a WAV file.");
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                ValidateWavFileOnDisk(targetPath);
+                fileExported?.Invoke(targetPath);
+                return true;
+            }
+            catch
+            {
+                TryDeletePartialExport(targetPath);
+                throw;
+            }
+            finally
+            {
+                Modding.MediaTempFiles.TryDeleteNow(sourceTemp);
+            }
+        }
+
+        private static void ValidateWavFileOnDisk(string wavPath)
+        {
+            using var fs = new FileStream(wavPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
+            if (fs.Length <= 44)
+            {
+                throw new InvalidDataException("The audio transcoder produced an invalid WAV file.");
+            }
+
+            Span<byte> riffHeader = stackalloc byte[12];
+            int totalRead = 0;
+            while (totalRead < riffHeader.Length)
+            {
+                int read = fs.Read(riffHeader.Slice(totalRead));
+                if (read <= 0)
+                {
+                    break;
+                }
+                totalRead += read;
+            }
+
+            if (totalRead < 12
+                || !riffHeader.Slice(0, 4).SequenceEqual("RIFF"u8)
+                || !riffHeader.Slice(8, 4).SequenceEqual("WAVE"u8))
+            {
+                throw new InvalidDataException("The audio transcoder produced an invalid WAV file.");
+            }
+        }
+
         public static (string Extension, byte[] Data) PrepareAudioExport(AudioClip clip, byte[] data, Fsb5ExportMode mode,
             Func<AudioClip, byte[], byte[]?>? transcodeCompressedToWav = null, CancellationToken cancellationToken = default)
         {
@@ -155,6 +340,305 @@ namespace AssetStudio
             };
             return converted is { Length: > 0 } ? (extension, converted) :
                 throw new InvalidDataException($"Could not convert FSB5 {codec} subsound {clip.m_SubsoundIndex}.");
+        }
+
+        private static bool IsStreamablePcmCodec(UnityAudioCodec codec) =>
+            codec is UnityAudioCodec.Pcm8 or UnityAudioCodec.Pcm16 or UnityAudioCodec.Pcm24
+                or UnityAudioCodec.Pcm32 or UnityAudioCodec.PcmFloat;
+
+        private static bool TryStreamFsb5PcmToWavFile(
+            AudioClip clip,
+            ResourceReader resource,
+            UnityAudioCodec codec,
+            string targetPath,
+            Action<string>? fileExported,
+            CancellationToken cancellationToken)
+        {
+            // Keep XOR-heuristic edge cases on the legacy full-buffer decoder path.
+            if (ResourceReader.EnableXorInversionHeuristic)
+            {
+                return false;
+            }
+
+            long resourceSize = resource.LongSize;
+            int subsoundIndex = clip.m_SubsoundIndex;
+            if (resourceSize < 60 || subsoundIndex < 0)
+            {
+                return false;
+            }
+
+            using var readSession = resource.OpenReadSession();
+            byte[] fixedHeader = new byte[64];
+            int fixedHeaderLen = (int)Math.Min(64L, resourceSize);
+            readSession.ReadSegment(0, fixedHeader, 0, fixedHeaderLen);
+            if (fixedHeaderLen < 60 || !fixedHeader.AsSpan(0, 4).SequenceEqual("FSB5"u8))
+            {
+                return false;
+            }
+
+            uint version = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(4, 4));
+            uint numSamples = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(8, 4));
+            uint sizeOfSampleHeaders = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(12, 4));
+            uint sizeOfNameTable = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(16, 4));
+            uint sizeOfData = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(20, 4));
+
+            uint headerSize = version == 0 ? 64u : 60u;
+            long sampleHeadersEnd = (long)headerSize + sizeOfSampleHeaders;
+            long audioDataStart = sampleHeadersEnd + sizeOfNameTable;
+            if (resourceSize < headerSize
+                || numSamples == 0
+                || subsoundIndex >= numSamples
+                || (long)numSamples * 8 > sizeOfSampleHeaders
+                || sizeOfSampleHeaders > 16L * 1024L * 1024L
+                || sampleHeadersEnd > resourceSize
+                || audioDataStart > resourceSize)
+            {
+                return false;
+            }
+
+            byte[] sampleHeaderBytes = new byte[sizeOfSampleHeaders];
+            if (sizeOfSampleHeaders > 0)
+            {
+                readSession.ReadSegment(headerSize, sampleHeaderBytes, 0, (int)sizeOfSampleHeaders);
+            }
+
+            var sampleMetadatas = new List<UnityAudioSampleMetadata>((int)numSamples);
+            using (var headerStream = new MemoryStream(sampleHeaderBytes, writable: false))
+            using (var headerReader = new BinaryReader(headerStream))
+            {
+                for (uint i = 0; i < numSamples; i++)
+                {
+                    if (headerStream.Position + 8 > sampleHeaderBytes.Length)
+                    {
+                        return false;
+                    }
+
+                    var meta = new UnityAudioSampleMetadata();
+                    meta.Read(headerReader);
+                    if (meta.HasAnyChunks)
+                    {
+                        bool moreChunks = true;
+                        while (moreChunks)
+                        {
+                            if (headerStream.Position + 4 > sampleHeaderBytes.Length)
+                            {
+                                return false;
+                            }
+
+                            uint rawChunk = headerReader.ReadUInt32();
+                            moreChunks = (rawChunk & 1) == 1;
+                            uint chunkSize = (rawChunk >> 1) & 0xFFFFFF;
+                            uint chunkType = (rawChunk >> 25) & 0x7F;
+                            if (chunkSize > sampleHeaderBytes.Length - headerStream.Position)
+                            {
+                                return false;
+                            }
+
+                            byte[] chunkData = headerReader.ReadBytes((int)chunkSize);
+                            if (chunkData.Length < chunkSize)
+                            {
+                                return false;
+                            }
+
+                            if (chunkType == 2 && chunkData.Length >= 4)
+                            {
+                                meta.FrequencyId = BinaryPrimitives.ReadUInt32LittleEndian(chunkData);
+                            }
+                            else if (chunkType == 1 && chunkData.Length >= 1)
+                            {
+                                meta.NumChannels = chunkData[0];
+                                meta.IsStereo = meta.NumChannels == 2;
+                            }
+                        }
+                    }
+
+                    sampleMetadatas.Add(meta);
+                }
+            }
+
+            var activeSample = sampleMetadatas[subsoundIndex];
+            if (activeSample.NumChannels <= 0 || activeSample.NumChannels > 16 || activeSample.Frequency <= 0)
+            {
+                return false;
+            }
+
+            long sampleOffset64 = audioDataStart + activeSample.DataOffset;
+            long nextDataOffset = (subsoundIndex + 1 < sampleMetadatas.Count)
+                ? sampleMetadatas[subsoundIndex + 1].DataOffset
+                : sizeOfData;
+            long sampleSize64 = nextDataOffset - activeSample.DataOffset;
+            if (sampleOffset64 < 0
+                || sampleSize64 <= 0
+                || sampleOffset64 > resourceSize - sampleSize64)
+            {
+                return false;
+            }
+
+            int bytesPerSample = codec switch
+            {
+                UnityAudioCodec.Pcm8 => 1,
+                UnityAudioCodec.Pcm16 => 2,
+                UnityAudioCodec.Pcm24 => 3,
+                UnityAudioCodec.Pcm32 => 4,
+                UnityAudioCodec.PcmFloat => 4,
+                _ => 0
+            };
+            if (bytesPerSample == 0)
+            {
+                return false;
+            }
+
+            const long MaxPcmSamples = 256L * 1024L * 1024L;
+            long sampleLength64 = (long)activeSample.SampleCount * activeSample.NumChannels;
+            long maxSamplesFromPayload = sampleSize64 / bytesPerSample + 1024;
+            long wavDataBytes64 = sampleLength64 * 2;
+            if (sampleLength64 <= 0
+                || sampleLength64 > MaxPcmSamples
+                || sampleLength64 > maxSamplesFromPayload
+                || wavDataBytes64 <= 0
+                || wavDataBytes64 > int.MaxValue - 44)
+            {
+                return false;
+            }
+
+            int wavDataBytes = (int)wavDataBytes64;
+            int channels = activeSample.NumChannels;
+            int sampleRate = activeSample.Frequency;
+            long readableSamples = Math.Min(sampleLength64, sampleSize64 / bytesPerSample);
+            long trailingZeroSamples = sampleLength64 - readableSamples;
+
+            SafePathValidator.ValidateWritableOutputFilePath(targetPath);
+            EnsureParentDirectory(targetPath);
+
+            // 65,520 is divisible by 1, 2, 3, and 4 so every streamed chunk aligns cleanly to whole PCM samples.
+            const int AlignedChunkBytes = 65520;
+            byte[] srcBuffer = ArrayPool<byte>.Shared.Rent(AlignedChunkBytes);
+            byte[]? outBuffer = codec == UnityAudioCodec.Pcm16
+                ? null
+                : ArrayPool<byte>.Shared.Rent((AlignedChunkBytes / bytesPerSample) * 2);
+
+            try
+            {
+                using (var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+                {
+                    Span<byte> wavHeader = stackalloc byte[44];
+                    "RIFF"u8.CopyTo(wavHeader);
+                    BinaryPrimitives.WriteUInt32LittleEndian(wavHeader.Slice(4, 4), (uint)(wavDataBytes + 36));
+                    "WAVE"u8.CopyTo(wavHeader.Slice(8, 4));
+                    "fmt "u8.CopyTo(wavHeader.Slice(12, 4));
+                    BinaryPrimitives.WriteInt32LittleEndian(wavHeader.Slice(16, 4), 16);
+                    BinaryPrimitives.WriteInt16LittleEndian(wavHeader.Slice(20, 2), 1); // PCM
+                    BinaryPrimitives.WriteInt16LittleEndian(wavHeader.Slice(22, 2), (short)channels);
+                    BinaryPrimitives.WriteInt32LittleEndian(wavHeader.Slice(24, 4), sampleRate);
+                    BinaryPrimitives.WriteInt32LittleEndian(wavHeader.Slice(28, 4), sampleRate * channels * 2);
+                    BinaryPrimitives.WriteInt16LittleEndian(wavHeader.Slice(32, 2), (short)(channels * 2));
+                    BinaryPrimitives.WriteInt16LittleEndian(wavHeader.Slice(34, 2), 16);
+                    "data"u8.CopyTo(wavHeader.Slice(36, 4));
+                    BinaryPrimitives.WriteInt32LittleEndian(wavHeader.Slice(40, 4), wavDataBytes);
+                    outFs.Write(wavHeader);
+
+                    long samplesWritten = 0;
+                    int maxSamplesPerChunk = AlignedChunkBytes / bytesPerSample;
+                    while (samplesWritten < readableSamples)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int chunkSamples = (int)Math.Min(maxSamplesPerChunk, readableSamples - samplesWritten);
+                        int chunkSrcBytes = chunkSamples * bytesPerSample;
+                        readSession.ReadSegment(sampleOffset64 + samplesWritten * bytesPerSample, srcBuffer, 0, chunkSrcBytes);
+
+                        if (codec == UnityAudioCodec.Pcm16)
+                        {
+                            outFs.Write(srcBuffer, 0, chunkSrcBytes);
+                        }
+                        else
+                        {
+                            byte[] dst = outBuffer!;
+                            switch (codec)
+                            {
+                                case UnityAudioCodec.Pcm8:
+                                    for (int i = 0; i < chunkSamples; i++)
+                                    {
+                                        short s = (short)((srcBuffer[i] - 128) * 256);
+                                        dst[i * 2] = (byte)(s & 0xFF);
+                                        dst[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                                    }
+                                    break;
+
+                                case UnityAudioCodec.Pcm24:
+                                    for (int i = 0; i < chunkSamples; i++)
+                                    {
+                                        int srcOff = i * 3;
+                                        dst[i * 2] = srcBuffer[srcOff + 1];
+                                        dst[i * 2 + 1] = srcBuffer[srcOff + 2];
+                                    }
+                                    break;
+
+                                case UnityAudioCodec.Pcm32:
+                                    for (int i = 0; i < chunkSamples; i++)
+                                    {
+                                        int srcOff = i * 4;
+                                        dst[i * 2] = srcBuffer[srcOff + 2];
+                                        dst[i * 2 + 1] = srcBuffer[srcOff + 3];
+                                    }
+                                    break;
+
+                                case UnityAudioCodec.PcmFloat:
+                                    for (int i = 0; i < chunkSamples; i++)
+                                    {
+                                        float f = BinaryPrimitives.ReadSingleLittleEndian(srcBuffer.AsSpan(i * 4, 4));
+                                        short s;
+                                        if (float.IsNaN(f))
+                                        {
+                                            s = 0;
+                                        }
+                                        else
+                                        {
+                                            float clamped = Math.Clamp(f, -1f, 1f);
+                                            float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+                                            s = (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+                                        }
+                                        dst[i * 2] = (byte)(s & 0xFF);
+                                        dst[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                                    }
+                                    break;
+                            }
+
+                            outFs.Write(dst, 0, chunkSamples * 2);
+                        }
+
+                        samplesWritten += chunkSamples;
+                    }
+
+                    if (trailingZeroSamples > 0)
+                    {
+                        long zeroBytesRemaining = trailingZeroSamples * 2;
+                        Array.Clear(srcBuffer, 0, (int)Math.Min(AlignedChunkBytes, zeroBytesRemaining));
+                        while (zeroBytesRemaining > 0)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            int zeroChunk = (int)Math.Min(AlignedChunkBytes, zeroBytesRemaining);
+                            outFs.Write(srcBuffer, 0, zeroChunk);
+                            zeroBytesRemaining -= zeroChunk;
+                        }
+                    }
+                }
+
+                fileExported?.Invoke(targetPath);
+                return true;
+            }
+            catch
+            {
+                TryDeletePartialExport(targetPath);
+                throw;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(srcBuffer);
+                if (outBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(outBuffer);
+                }
+            }
         }
 
         private static bool IsManagedAudioCodec(UnityAudioCodec codec) =>
@@ -296,6 +780,27 @@ namespace AssetStudio
             }
         }
 
+        public static void WriteResourceExport(
+            string filePath,
+            ResourceReader resource,
+            MemoryBudgetTracker? memoryBudget = null,
+            WorkPriority priority = WorkPriority.Batch,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(resource);
+            SafePathValidator.ValidateWritableOutputFilePath(filePath);
+            EnsureParentDirectory(filePath);
+            try
+            {
+                resource.WriteData(filePath, memoryBudget, priority, cancellationToken);
+            }
+            catch
+            {
+                TryDeletePartialExport(filePath);
+                throw;
+            }
+        }
+
         public static string WriteBytesExportUnderRoot(string exportRoot, string relativePath, byte[] data)
         {
             string targetPath = PrepareSafePathUnderRoot(exportRoot, relativePath);
@@ -361,25 +866,33 @@ namespace AssetStudio
                     encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
                     bufferSize: 64 * 1024);
                 var groupName = FixObjGroupName(mesh.m_Name);
-                writer.WriteLine("g " + groupName);
+                writer.Write("g ");
+                writer.WriteLine(groupName);
+
+                Span<char> numBuf = stackalloc char[32];
 
                 for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
                 {
-                    writer.WriteLine(
-                        "v {0} {1} {2}",
-                        CleanFloat(-mesh.m_Vertices[vertex * vertexComponentCount]),
-                        CleanFloat(mesh.m_Vertices[vertex * vertexComponentCount + 1]),
-                        CleanFloat(mesh.m_Vertices[vertex * vertexComponentCount + 2]));
+                    int vBase = vertex * vertexComponentCount;
+                    writer.Write("v ");
+                    WriteCleanFloat(writer, -mesh.m_Vertices[vBase], numBuf);
+                    writer.Write(' ');
+                    WriteCleanFloat(writer, mesh.m_Vertices[vBase + 1], numBuf);
+                    writer.Write(' ');
+                    WriteCleanFloat(writer, mesh.m_Vertices[vBase + 2], numBuf);
+                    writer.WriteLine();
                 }
 
                 if (hasUvs)
                 {
                     for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
                     {
-                        writer.WriteLine(
-                            "vt {0} {1}",
-                            CleanFloat(uvs![vertex * uvComponentCount]),
-                            CleanFloat(uvs[vertex * uvComponentCount + 1]));
+                        int uvBase = vertex * uvComponentCount;
+                        writer.Write("vt ");
+                        WriteCleanFloat(writer, uvs![uvBase], numBuf);
+                        writer.Write(' ');
+                        WriteCleanFloat(writer, uvs[uvBase + 1], numBuf);
+                        writer.WriteLine();
                     }
                 }
 
@@ -387,18 +900,26 @@ namespace AssetStudio
                 {
                     for (int vertex = 0; vertex < mesh.m_VertexCount; vertex++)
                     {
-                        writer.WriteLine(
-                            "vn {0} {1} {2}",
-                            CleanFloat(-normals![vertex * normalComponentCount]),
-                            CleanFloat(normals[vertex * normalComponentCount + 1]),
-                            CleanFloat(normals[vertex * normalComponentCount + 2]));
+                        int nBase = vertex * normalComponentCount;
+                        writer.Write("vn ");
+                        WriteCleanFloat(writer, -normals![nBase], numBuf);
+                        writer.Write(' ');
+                        WriteCleanFloat(writer, normals[nBase + 1], numBuf);
+                        writer.Write(' ');
+                        WriteCleanFloat(writer, normals[nBase + 2], numBuf);
+                        writer.WriteLine();
                     }
                 }
 
                 var firstIndex = 0;
                 for (var subMeshIndex = 0; subMeshIndex < mesh.m_SubMeshes.Length && firstIndex < mesh.m_Indices.Count; subMeshIndex++)
                 {
-                    writer.WriteLine($"g {groupName}_{subMeshIndex.ToString(CultureInfo.InvariantCulture)}");
+                    writer.Write("g ");
+                    writer.Write(groupName);
+                    writer.Write('_');
+                    WriteUInt64(writer, (ulong)subMeshIndex, numBuf);
+                    writer.WriteLine();
+
                     var requestedIndexCount = (long)mesh.m_SubMeshes[subMeshIndex].indexCount;
                     var availableIndexCount = mesh.m_Indices.Count - firstIndex;
                     var indexCount = (int)Math.Min(requestedIndexCount, availableIndexCount);
@@ -414,11 +935,13 @@ namespace AssetStudio
                             continue;
                         }
 
-                        writer.WriteLine(
-                            "f {0} {1} {2}",
-                            FormatObjVertexReference(first, hasUvs, hasNormals),
-                            FormatObjVertexReference(second, hasUvs, hasNormals),
-                            FormatObjVertexReference(third, hasUvs, hasNormals));
+                        writer.Write("f ");
+                        WriteObjVertexReference(writer, first, hasUvs, hasNormals, numBuf);
+                        writer.Write(' ');
+                        WriteObjVertexReference(writer, second, hasUvs, hasNormals, numBuf);
+                        writer.Write(' ');
+                        WriteObjVertexReference(writer, third, hasUvs, hasNormals, numBuf);
+                        writer.WriteLine();
                     }
                     firstIndex += indexCount;
                 }
@@ -432,13 +955,62 @@ namespace AssetStudio
             }
         }
 
-        private static string FormatObjVertexReference(uint zeroBasedIndex, bool hasUvs, bool hasNormals)
+        private static void WriteObjVertexReference(StreamWriter writer, uint zeroBasedIndex, bool hasUvs, bool hasNormals, Span<char> numBuf)
         {
-            var index = ((ulong)zeroBasedIndex + 1UL).ToString(CultureInfo.InvariantCulture);
-            if (hasUvs && hasNormals) return $"{index}/{index}/{index}";
-            if (hasUvs) return $"{index}/{index}";
-            if (hasNormals) return $"{index}//{index}";
-            return index;
+            ulong oneBased = (ulong)zeroBasedIndex + 1UL;
+            if (hasUvs && hasNormals)
+            {
+                WriteUInt64(writer, oneBased, numBuf);
+                writer.Write('/');
+                WriteUInt64(writer, oneBased, numBuf);
+                writer.Write('/');
+                WriteUInt64(writer, oneBased, numBuf);
+                return;
+            }
+            if (hasUvs)
+            {
+                WriteUInt64(writer, oneBased, numBuf);
+                writer.Write('/');
+                WriteUInt64(writer, oneBased, numBuf);
+                return;
+            }
+            if (hasNormals)
+            {
+                WriteUInt64(writer, oneBased, numBuf);
+                writer.Write("//");
+                WriteUInt64(writer, oneBased, numBuf);
+                return;
+            }
+            WriteUInt64(writer, oneBased, numBuf);
+        }
+
+        private static void WriteUInt64(StreamWriter writer, ulong value, Span<char> buffer)
+        {
+            if (value.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer[..written]);
+            }
+            else
+            {
+                writer.Write(value.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        private static void WriteCleanFloat(StreamWriter writer, float value, Span<char> buffer)
+        {
+            if (float.IsNaN(value) || float.IsInfinity(value))
+            {
+                writer.Write('0');
+                return;
+            }
+            if (value.TryFormat(buffer, out int written, default, CultureInfo.InvariantCulture))
+            {
+                writer.Write(buffer[..written]);
+            }
+            else
+            {
+                writer.Write(value.ToString(CultureInfo.InvariantCulture));
+            }
         }
 
         private static string FixObjGroupName(string? name)
@@ -448,17 +1020,55 @@ namespace AssetStudio
                 .Replace('\t', '_');
         }
 
-        private static string CleanFloat(float value)
-        {
-            return float.IsNaN(value) || float.IsInfinity(value)
-                ? "0"
-                : value.ToString(CultureInfo.InvariantCulture);
-        }
-
         public static HashSet<Texture2D> BuildKnownNormalMapLookup(IReadOnlyList<SerializedFile> filesSnapshot)
         {
             return BuildKnownNormalMapLookupForMaterials(
                 filesSnapshot?.SelectMany(file => file.SnapshotObjects()).OfType<Material>() ?? Enumerable.Empty<Material>());
+        }
+
+        public static HashSet<(SerializedFile File, long PathId)> BuildKnownNormalMapKeys(IReadOnlyList<SerializedFile> filesSnapshot)
+        {
+            return BuildKnownNormalMapKeysForMaterials(
+                filesSnapshot?.SelectMany(file => file.SnapshotObjects()).OfType<Material>() ?? Enumerable.Empty<Material>());
+        }
+
+        internal static HashSet<(SerializedFile File, long PathId)> BuildKnownNormalMapKeysForMaterials(IEnumerable<Material> materials)
+        {
+            var result = new HashSet<(SerializedFile File, long PathId)>();
+            foreach (var material in materials)
+            {
+                if (material?.m_SavedProperties?.m_TexEnvs is not { } textures)
+                {
+                    continue;
+                }
+
+                foreach (var entry in textures)
+                {
+                    if (entry.Key == null
+                        || (!entry.Key.Contains("Bump", StringComparison.OrdinalIgnoreCase)
+                            && !entry.Key.Contains("Normal", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    var texPtr = entry.Value?.m_Texture;
+                    if (texPtr == null || texPtr.IsNull)
+                    {
+                        continue;
+                    }
+
+                    if (texPtr.TryGetAssetsFile(out var targetFile) && targetFile != null)
+                    {
+                        result.Add((targetFile, texPtr.m_PathID));
+                    }
+                    else if (texPtr.TryGet<Texture2D>(out var texture) && texture?.assetsFile != null)
+                    {
+                        result.Add((texture.assetsFile, texture.m_PathID));
+                    }
+                }
+            }
+
+            return result;
         }
 
         internal static HashSet<Texture2D> BuildKnownNormalMapLookupForMaterials(IEnumerable<Material> materials)

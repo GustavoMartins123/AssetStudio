@@ -259,7 +259,7 @@ internal static partial class ShaderPreviewService
             }
             firstCompiled = prepared;
         }
-        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !ShaderPreviewReader.IsFatalProgramBlobException(ex))
         {
             firstError = ex;
         }
@@ -280,7 +280,7 @@ internal static partial class ShaderPreviewService
                 }
                 firstCompiled ??= minimalPass;
             }
-            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
                 firstError ??= ex;
             }
@@ -299,7 +299,7 @@ internal static partial class ShaderPreviewService
                 }
                 firstCompiled ??= basePass;
             }
-            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+            catch (Exception ex) when (ex is NotSupportedException or InvalidDataException && !ShaderPreviewReader.IsFatalProgramBlobException(ex))
             {
                 firstError ??= ex;
             }
