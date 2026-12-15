@@ -48,6 +48,20 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public long SampleCount { get; init; }
         public double DurationSeconds => SampleRate > 0 ? (double)SampleCount / SampleRate : 0d;
         public ushort FrameSize { get; init; }
+        public byte MinResolution { get; init; }
+        public byte MaxResolution { get; init; }
+        public byte TrackCount { get; init; }
+        public byte ChannelConfig { get; init; }
+        public int TotalBandCount { get; init; }
+        public int BaseBandCount { get; init; }
+        public int StereoBandCount { get; init; }
+        public byte BandsPerHfrGroup { get; init; }
+        public byte MsStereo { get; init; }
+        public bool UseAthCurve { get; init; }
+        public ushort VbrMaxFrameSize { get; init; }
+        public ushort VbrNoiseLevel { get; init; }
+        public float RvaVolume { get; init; } = 1.0f;
+        public bool HeaderCrcValid { get; init; }
         public bool HasLoop { get; init; }
         public uint LoopStartSample { get; init; }
         public uint LoopEndSample { get; init; }
@@ -491,6 +505,20 @@ namespace AssetStudio.ExternalMiddleware.Criware
             ushort encoderDelay = 0;
             ushort encoderPadding = 0;
             ushort frameSize = 0;
+            byte minResolution = 0;
+            byte maxResolution = 0;
+            byte trackCount = 1;
+            byte channelConfig = 0;
+            int totalBandCount = 0;
+            int baseBandCount = 0;
+            int stereoBandCount = 0;
+            byte bandsPerHfrGroup = 0;
+            byte msStereo = 0;
+            bool sawAth = false;
+            bool useAthCurve = false;
+            ushort vbrMaxFrameSize = 0;
+            ushort vbrNoiseLevel = 0;
+            float rvaVolume = 1.0f;
             bool hasLoop = false;
             uint loopStartFrame = 0;
             uint loopEndFrame = 0;
@@ -499,6 +527,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
             ushort cipherType = 0;
             string? comment = null;
             bool sawFmt = false;
+
+            bool headerCrcValid = CriHcaDecoder.ComputeCrc16(data.Slice(0, headerSize)) == 0;
 
             int pos = 8;
             int headerLimit = Math.Max(8, headerSize - 2); // exclude trailing 2-byte CRC16
@@ -509,8 +539,9 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 byte c1 = (byte)(data[pos + 1] & 0x7F);
                 byte c2 = (byte)(data[pos + 2] & 0x7F);
                 byte c3 = (byte)(data[pos + 3] & 0x7F);
+                bool c3Blank = c3 == 0 || c3 == (byte)' ';
 
-                if (c0 == (byte)'f' && c1 == (byte)'m' && c2 == (byte)'t' && c3 == (byte)' ')
+                if (c0 == (byte)'f' && c1 == (byte)'m' && c2 == (byte)'t' && c3Blank)
                 {
                     if (pos + 16 > headerSize)
                     {
@@ -533,9 +564,18 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     }
 
                     frameSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2));
+                    minResolution = data[pos + 6];
+                    maxResolution = data[pos + 7];
+                    trackCount = data[pos + 8];
+                    channelConfig = data[pos + 9];
+                    totalBandCount = data[pos + 10];
+                    baseBandCount = data[pos + 11];
+                    stereoBandCount = data[pos + 12];
+                    bandsPerHfrGroup = data[pos + 13];
+                    msStereo = data[pos + 14];
                     pos += 16;
                 }
-                else if (c0 == (byte)'d' && c1 == (byte)'e' && c2 == (byte)'c' && c3 == (byte)' ')
+                else if (c0 == (byte)'d' && c1 == (byte)'e' && c2 == (byte)'c' && c3Blank)
                 {
                     if (pos + 12 > headerSize)
                     {
@@ -543,14 +583,46 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     }
 
                     frameSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2));
+                    minResolution = data[pos + 6];
+                    maxResolution = data[pos + 7];
+                    totalBandCount = data[pos + 8] + 1;
+                    baseBandCount = data[pos + 9] + 1;
+                    byte trackAndCfg = data[pos + 10];
+                    trackCount = (byte)((trackAndCfg >> 4) & 0x0F);
+                    channelConfig = (byte)(trackAndCfg & 0x0F);
+                    byte decStereoType = data[pos + 11];
+                    if (decStereoType == 0)
+                    {
+                        baseBandCount = totalBandCount;
+                        stereoBandCount = 0;
+                    }
+                    else
+                    {
+                        stereoBandCount = Math.Max(0, totalBandCount - baseBandCount);
+                    }
+                    bandsPerHfrGroup = 0;
                     pos += 12;
                 }
-                else if (c0 == (byte)'v' && c1 == (byte)'b' && c2 == (byte)'r' && c3 == (byte)' ')
+                else if (c0 == (byte)'v' && c1 == (byte)'b' && c2 == (byte)'r' && c3Blank)
                 {
+                    if (pos + 8 > headerSize)
+                    {
+                        break;
+                    }
+
+                    vbrMaxFrameSize = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2));
+                    vbrNoiseLevel = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 6, 2));
                     pos += 8;
                 }
-                else if (c0 == (byte)'a' && c1 == (byte)'t' && c2 == (byte)'h' && c3 == (byte)' ')
+                else if (c0 == (byte)'a' && c1 == (byte)'t' && c2 == (byte)'h' && c3Blank)
                 {
+                    if (pos + 6 > headerSize)
+                    {
+                        break;
+                    }
+
+                    sawAth = true;
+                    useAthCurve = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2)) == 1;
                     pos += 6;
                 }
                 else if (c0 == (byte)'l' && c1 == (byte)'o' && c2 == (byte)'o' && c3 == (byte)'p')
@@ -577,8 +649,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     cipherType = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 4, 2));
                     pos += 6;
                 }
-                else if (c0 == (byte)'r' && c1 == (byte)'v' && c2 == (byte)'a' && c3 == (byte)' ')
+                else if (c0 == (byte)'r' && c1 == (byte)'v' && c2 == (byte)'a' && c3Blank)
                 {
+                    if (pos + 8 > headerSize)
+                    {
+                        break;
+                    }
+
+                    rvaVolume = BinaryPrimitives.ReadSingleBigEndian(data.Slice(pos + 4, 4));
                     pos += 8;
                 }
                 else if (c0 == (byte)'c' && c1 == (byte)'o' && c2 == (byte)'m' && c3 == (byte)'m')
@@ -608,7 +686,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
                     pos += 5 + len;
                 }
-                else if (c0 == (byte)'p' && c1 == (byte)'a' && c2 == (byte)'d' && c3 == (byte)' ')
+                else if (c0 == (byte)'p' && c1 == (byte)'a' && c2 == (byte)'d' && c3Blank)
                 {
                     break;
                 }
@@ -622,6 +700,16 @@ namespace AssetStudio.ExternalMiddleware.Criware
             {
                 diagnostic = "CRI HCA header is missing required 'fmt ' chunk.";
                 return false;
+            }
+
+            if (!sawAth && version < 0x0200)
+            {
+                useAthCurve = true;
+            }
+
+            if (trackCount == 0)
+            {
+                trackCount = 1;
             }
 
             long rawSamples = (long)frameCount * 1024L - encoderDelay - encoderPadding;
@@ -652,6 +740,20 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 EncoderPadding = encoderPadding,
                 SampleCount = sampleCount,
                 FrameSize = frameSize,
+                MinResolution = minResolution,
+                MaxResolution = maxResolution,
+                TrackCount = trackCount,
+                ChannelConfig = channelConfig,
+                TotalBandCount = totalBandCount,
+                BaseBandCount = baseBandCount,
+                StereoBandCount = stereoBandCount,
+                BandsPerHfrGroup = bandsPerHfrGroup,
+                MsStereo = msStereo,
+                UseAthCurve = useAthCurve,
+                VbrMaxFrameSize = vbrMaxFrameSize,
+                VbrNoiseLevel = vbrNoiseLevel,
+                RvaVolume = rvaVolume,
+                HeaderCrcValid = headerCrcValid,
                 HasLoop = hasLoop,
                 LoopStartSample = loopStartSample,
                 LoopEndSample = loopEndSample,

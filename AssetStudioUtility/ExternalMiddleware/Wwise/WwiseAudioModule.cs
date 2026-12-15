@@ -26,7 +26,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             "IEEE_FLOAT",
             "IMA_ADPCM",
             "WWISE_IMA_ADPCM",
-            "Wwise/MS-ADPCM"
+            "Wwise/MS-ADPCM",
+            "WWISE_VORBIS"
         };
 
         private readonly DefaultExternalResourcePreviewer _previewer;
@@ -46,7 +47,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             LicenseSpdx: "MIT",
             Redistributable: true,
             RequiresExternalSdk: false,
-            Notes: "Pure-C# managed Wwise SoundBank (.bnk) and WEM (.wem) parser with PCM/IEEE-Float/IMA-ADPCM WAV decoding; metadata-only inspection for Wwise Vorbis/Opus/XMA without proprietary Wwise SDK or native libraries.",
+            Notes: "Pure-C# managed Wwise SoundBank (.bnk) and WEM (.wem) parser with PCM/IEEE-Float/IMA-ADPCM WAV decoding and unencrypted Wwise Vorbis (0xFFFF) Ogg Vorbis reconstruction (BSD-3-Clause codebook tables); metadata-only inspection for Opus/XMA without proprietary Wwise SDK or native libraries.",
             UsesNativeCode: false);
 
         public ExternalModuleCapability Capabilities =>
@@ -251,7 +252,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             var wemSpan = rawData.AsSpan(wemOffset, wemLength);
             var wemInfo = WwiseWemParser.Parse(wemSpan, limits);
-            var decodeOut = WwiseWemParser.DecodeToWav(wemSpan, wemInfo);
+            double maxDuration = options?.MaxDurationSeconds ?? 0.0;
+            var decodeOut = WwiseWemParser.Decode(wemSpan, wemInfo, maxDuration);
 
             if (!decodeOut.Success)
             {
@@ -277,9 +279,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             int sampleRate = wemInfo.SampleRate;
             int channels = wemInfo.Channels;
             int bitsPerSample = 16;
-            double duration = wemInfo.DurationSeconds;
+            double duration = decodeOut.DurationSeconds > 0 ? decodeOut.DurationSeconds : wemInfo.DurationSeconds;
 
-            if (AudioMetadataExporter.TryInspectWav(decodeOut.Data, out var wavInfo))
+            if (decodeOut.OutputFormat == "WAV" && AudioMetadataExporter.TryInspectWav(decodeOut.Data, out var wavInfo))
             {
                 sampleRate = wavInfo.SampleRate;
                 channels = wavInfo.Channels;
@@ -295,7 +297,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 SampleRate = sampleRate,
                 Channels = channels,
                 BitsPerSample = bitsPerSample,
-                DurationSeconds = duration
+                DurationSeconds = duration,
+                IsTruncated = decodeOut.IsTruncated
             };
         }
 

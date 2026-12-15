@@ -60,6 +60,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public string OutputExtension { get; init; } = string.Empty;
         public string OutputFormat { get; init; } = string.Empty;
         public bool SmplChunkWritten { get; init; }
+        public bool IsTruncated { get; init; }
+        public double DurationSeconds { get; init; }
         public string? Diagnostic { get; init; }
     }
 
@@ -95,11 +97,30 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 && header[0] == (byte)'R'
                 && header[1] == (byte)'I'
                 && header[2] == (byte)'F'
-                && header[3] == (byte)'F'
+                && (header[3] == (byte)'F' || header[3] == (byte)'X')
                 && header[8] == (byte)'W'
                 && header[9] == (byte)'A'
                 && header[10] == (byte)'V'
                 && header[11] == (byte)'E';
+        }
+
+        private static ushort ReadU16(ReadOnlySpan<byte> span, bool littleEndian) =>
+            littleEndian ? BinaryPrimitives.ReadUInt16LittleEndian(span) : BinaryPrimitives.ReadUInt16BigEndian(span);
+
+        private static uint ReadU32(ReadOnlySpan<byte> span, bool littleEndian) =>
+            littleEndian ? BinaryPrimitives.ReadUInt32LittleEndian(span) : BinaryPrimitives.ReadUInt32BigEndian(span);
+
+        private static int ReadI32(ReadOnlySpan<byte> span, bool littleEndian) =>
+            littleEndian ? BinaryPrimitives.ReadInt32LittleEndian(span) : BinaryPrimitives.ReadInt32BigEndian(span);
+
+        private static bool LooksLikeAsciiFourCc(ReadOnlySpan<byte> tag)
+        {
+            if (tag.Length < 4) return false;
+            for (int i = 0; i < 4; i++)
+            {
+                if (tag[i] < 0x20 || tag[i] > 0x7E) return false;
+            }
+            return true;
         }
 
         public static WwiseWemInfo Parse(
@@ -118,6 +139,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 };
             }
 
+            bool littleEndian = data[3] == (byte)'F';
             ushort formatTag = 0;
             int channels = 0;
             int sampleRate = 0;
@@ -144,7 +166,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             while (pos + 8 <= data.Length)
             {
                 string fourCc = Encoding.ASCII.GetString(data.Slice(pos, 4));
-                uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos + 4, 4));
+                uint chunkSize = ReadU32(data.Slice(pos + 4, 4), littleEndian);
                 int payloadStart = pos + 8;
                 if (chunkSize > (uint)(data.Length - payloadStart))
                 {
@@ -157,18 +179,18 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
                 if (fourCc == "fmt " && payloadLen >= 16)
                 {
-                    formatTag = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(0, 2));
-                    channels = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(2, 2));
-                    sampleRate = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(4, 4));
-                    avgBytesPerSec = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(8, 4));
-                    blockAlign = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(12, 2));
-                    bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(14, 2));
+                    formatTag = ReadU16(payload.Slice(0, 2), littleEndian);
+                    channels = ReadU16(payload.Slice(2, 2), littleEndian);
+                    sampleRate = ReadI32(payload.Slice(4, 4), littleEndian);
+                    avgBytesPerSec = ReadU32(payload.Slice(8, 4), littleEndian);
+                    blockAlign = ReadU16(payload.Slice(12, 2), littleEndian);
+                    bitsPerSample = ReadU16(payload.Slice(14, 2), littleEndian);
                     hasFmt = true;
 
                     // Wwise Vorbis fmt chunk >= 0x30 bytes embeds sample count at offset 0x18 (24)
                     if (formatTag == (ushort)WwiseWemCodec.Vorbis && payloadLen >= 28 && vorbSampleCount == 0)
                     {
-                        vorbSampleCount = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(24, 4));
+                        vorbSampleCount = ReadU32(payload.Slice(24, 4), littleEndian);
                     }
                 }
                 else if (fourCc == "data")
@@ -179,12 +201,12 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 }
                 else if (fourCc == "smpl" && payloadLen >= 36)
                 {
-                    uint numLoops = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(28, 4));
+                    uint numLoops = ReadU32(payload.Slice(28, 4), littleEndian);
                     if (numLoops > 0 && payloadLen >= 60)
                     {
                         hasLoop = true;
-                        loopStart = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(44, 4));
-                        loopEnd = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(48, 4));
+                        loopStart = ReadU32(payload.Slice(44, 4), littleEndian);
+                        loopEnd = ReadU32(payload.Slice(48, 4), littleEndian);
                     }
                 }
                 else if (fourCc == "vorb")
@@ -192,18 +214,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     hasVorb = true;
                     if (payloadLen >= 4)
                     {
-                        vorbSampleCount = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(0, 4));
-                    }
-                    if (!hasLoop && payloadLen >= 20)
-                    {
-                        uint vLoopStart = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(12, 4));
-                        uint vLoopEnd = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(16, 4));
-                        if (vLoopEnd > vLoopStart)
-                        {
-                            hasLoop = true;
-                            loopStart = vLoopStart;
-                            loopEnd = vLoopEnd;
-                        }
+                        vorbSampleCount = ReadU32(payload.Slice(0, 4), littleEndian);
                     }
                 }
                 else if (fourCc == "JUNK")
@@ -215,7 +226,17 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     hasAkd = true;
                 }
 
-                long nextPos = (long)payloadStart + payloadLen + (payloadLen & 1);
+                long nextPos = (long)payloadStart + payloadLen;
+                if ((payloadLen & 1) == 1 && nextPos < data.Length)
+                {
+                    bool unpaddedLooksLikeTag = nextPos + 8 <= data.Length && LooksLikeAsciiFourCc(data.Slice((int)nextPos, 4));
+                    bool paddedLooksLikeTag = nextPos + 9 <= data.Length && data[(int)nextPos] == 0 && LooksLikeAsciiFourCc(data.Slice((int)nextPos + 1, 4));
+                    if (!unpaddedLooksLikeTag && paddedLooksLikeTag)
+                    {
+                        nextPos++;
+                    }
+                }
+
                 if (nextPos > data.Length || nextPos <= pos)
                 {
                     break;
@@ -239,15 +260,30 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             limits.EnsureWithinDurationLimit(duration, "Wwise WEM");
 
-            bool isDecodable = hasData && IsDecodableCodec(codec, bitsPerSample, blockAlign, channels);
+            bool isDecodable;
             string? diagnostic = null;
             if (!hasData)
             {
+                isDecodable = false;
                 diagnostic = "WEM container does not contain a 'data' chunk.";
             }
-            else if (!isDecodable)
+            else if (codec == WwiseWemCodec.Vorbis)
             {
-                diagnostic = $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) is inspected for metadata only and is not decoded by the managed PCM/ADPCM decoder.";
+                var vorbisInspect = WwiseVorbisDecoder.Inspect(data);
+                isDecodable = vorbisInspect.IsDecodable;
+                if (!isDecodable)
+                {
+                    diagnostic = vorbisInspect.Diagnostic
+                        ?? "WWISE_VORBIS stream cannot be decoded by the managed Wwise Vorbis reconstructor.";
+                }
+            }
+            else
+            {
+                isDecodable = IsDecodableCodec(codec, bitsPerSample, blockAlign, channels);
+                if (!isDecodable)
+                {
+                    diagnostic = $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) is inspected for metadata only and is not decoded by the managed PCM/ADPCM/Vorbis decoder.";
+                }
             }
 
             return new WwiseWemInfo
@@ -280,6 +316,14 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
         public static WwiseDecodeOutput DecodeToWav(ReadOnlySpan<byte> wemData, WwiseWemInfo? parsedInfo = null)
         {
+            return Decode(wemData, parsedInfo, maxDurationSeconds: 0.0);
+        }
+
+        public static WwiseDecodeOutput Decode(
+            ReadOnlySpan<byte> wemData,
+            WwiseWemInfo? parsedInfo = null,
+            double maxDurationSeconds = 0.0)
+        {
             var info = parsedInfo ?? Parse(wemData);
             if (!info.IsValid)
             {
@@ -305,6 +349,30 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 {
                     Success = false,
                     Diagnostic = info.Diagnostic ?? $"WEM codec '{info.CodecName}' is not decodable."
+                };
+            }
+
+            if (info.Codec == WwiseWemCodec.Vorbis)
+            {
+                var vorbisOut = WwiseVorbisDecoder.ReconstructOgg(wemData, maxDurationSeconds);
+                if (!vorbisOut.Success)
+                {
+                    return new WwiseDecodeOutput
+                    {
+                        Success = false,
+                        Diagnostic = vorbisOut.Diagnostic ?? "Failed to reconstruct WWISE_VORBIS stream to Ogg Vorbis."
+                    };
+                }
+
+                return new WwiseDecodeOutput
+                {
+                    Success = true,
+                    Data = vorbisOut.OggBytes,
+                    OutputExtension = ".ogg",
+                    OutputFormat = "OGG",
+                    SmplChunkWritten = false,
+                    IsTruncated = vorbisOut.IsTruncated,
+                    DurationSeconds = vorbisOut.DurationSeconds
                 };
             }
 
@@ -355,7 +423,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 Data = wav,
                 OutputExtension = ".wav",
                 OutputFormat = "WAV",
-                SmplChunkWritten = smplWritten
+                SmplChunkWritten = smplWritten,
+                DurationSeconds = info.DurationSeconds
             };
         }
 

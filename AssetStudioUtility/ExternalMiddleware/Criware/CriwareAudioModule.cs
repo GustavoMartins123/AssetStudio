@@ -12,6 +12,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public const string DefaultModuleId = "criware-audio";
         public const string AcbFormatId = "criware.acb";
         public const string AwbFormatId = "criware.awb";
+        public const string HcaFormatId = "criware.hca";
 
         public CriwareAudioModule()
         {
@@ -28,14 +29,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public string ModuleId => DefaultModuleId;
 
-        public string DisplayName => "CRIWARE Atom Audio (ACB/AWB)";
+        public string DisplayName => "CRIWARE Atom Audio (ACB/AWB/HCA)";
 
         public ExternalModuleLicenseInfo LicenseInfo { get; } = new(
-            ModuleName: "CRIWARE Atom Audio (ACB/AWB)",
+            ModuleName: "CRIWARE Atom Audio (ACB/AWB/HCA)",
             LicenseSpdx: "MIT",
             Redistributable: true,
             RequiresExternalSdk: false,
-            Notes: "Pure-C# managed @UTF table parser, AFS2 (.awb) archive reader, ACB cue/waveform inspector, ADX v3/v4 ADPCM decoder, and HCA header inspector. No CRIWARE proprietary SDK required; encrypted streams are never decrypted.",
+            Notes: "Pure-C# managed @UTF table parser, AFS2 (.awb) archive reader, ACB cue/waveform inspector, ADX v3/v4 ADPCM decoder, and unencrypted HCA (v1.x/v2.0/v3.0, ciph=0) PCM decoder. No CRIWARE proprietary SDK required; encrypted streams are strictly refused and never decrypted.",
             UsesNativeCode: false);
 
         public ExternalModuleCapability Capabilities =>
@@ -55,7 +56,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
     internal sealed class CriwareResourceDetector : IExternalResourceDetector
     {
-        private static readonly string[] Extensions = { ".acb", ".awb" };
+        private static readonly string[] Extensions = { ".acb", ".awb", ".hca" };
 
         public IReadOnlyCollection<string> SupportedExtensions => Extensions;
 
@@ -70,8 +71,10 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             bool isAfs2Sig = CriAwbReader.IsAfs2Archive(header);
             bool isUtfSig = CriUtfTableReader.IsUtfTable(header);
+            bool isHcaSig = CriHcaInspector.IsHcaStream(header);
             bool isAwbExt = ext.Equals(".awb", StringComparison.OrdinalIgnoreCase);
             bool isAcbExt = ext.Equals(".acb", StringComparison.OrdinalIgnoreCase);
+            bool isHcaExt = ext.Equals(".hca", StringComparison.OrdinalIgnoreCase);
 
             if (isAfs2Sig)
             {
@@ -130,6 +133,35 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 };
             }
 
+            if (isHcaSig || isHcaExt)
+            {
+                var hcaEvidence = new List<string>(2);
+                if (isHcaSig) hcaEvidence.Add("Signature: HCA");
+                if (isHcaExt) hcaEvidence.Add("Extension: .hca");
+
+                return new ExternalDetectionResult
+                {
+                    IsMatch = true,
+                    ModuleId = CriwareAudioModule.DefaultModuleId,
+                    FormatId = CriwareAudioModule.HcaFormatId,
+                    DisplayName = "CRIWARE High Compression Audio (HCA)",
+                    Kind = ExternalResourceKind.AudioStream,
+                    Confidence = (isHcaSig, isHcaExt) switch
+                    {
+                        (true, true) => 0.99,
+                        (true, false) => 0.92,
+                        (false, true) => 0.55,
+                        _ => 0.0
+                    },
+                    MatchedBySignature = isHcaSig,
+                    MatchedByExtension = isHcaExt,
+                    Evidence = hcaEvidence,
+                    Diagnostic = !isHcaSig && header.Length >= 8
+                        ? "File has .hca extension without 'HCA\\0' signature."
+                        : null
+                };
+            }
+
             if (isAwbExt)
             {
                 return new ExternalDetectionResult
@@ -163,7 +195,21 @@ namespace AssetStudio.ExternalMiddleware.Criware
             ArgumentNullException.ThrowIfNull(input);
             ArgumentNullException.ThrowIfNull(limits);
 
-            if (string.IsNullOrWhiteSpace(input.FilePath) || !File.Exists(input.FilePath))
+            byte[] fileBytes;
+            if (!string.IsNullOrWhiteSpace(input.FilePath) && File.Exists(input.FilePath))
+            {
+                var fileInfo = new FileInfo(input.FilePath);
+                limits.EnsureWithinSizeLimit(fileInfo.Length, input.FileName);
+                cancellationToken.ThrowIfCancellationRequested();
+                fileBytes = File.ReadAllBytes(input.FilePath);
+            }
+            else if (input.HeaderSignatureBytes.Length > 0)
+            {
+                limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
+                cancellationToken.ThrowIfCancellationRequested();
+                fileBytes = input.HeaderSignatureBytes.ToArray();
+            }
+            else
             {
                 return new ExternalContainerReadResult
                 {
@@ -172,11 +218,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 };
             }
 
-            var fileInfo = new FileInfo(input.FilePath);
-            limits.EnsureWithinSizeLimit(fileInfo.Length, input.FileName);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            byte[] fileBytes = File.ReadAllBytes(input.FilePath);
             if (CriAwbReader.IsAfs2Archive(fileBytes))
             {
                 return ReadAwbContainer(input, fileBytes, limits, cancellationToken);
@@ -185,6 +226,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
             if (CriUtfTableReader.IsUtfTable(fileBytes))
             {
                 return ReadAcbContainer(input, fileBytes, limits, cancellationToken);
+            }
+
+            if (CriHcaInspector.IsHcaStream(fileBytes))
+            {
+                return ReadHcaContainer(input, fileBytes, limits, cancellationToken);
             }
 
             string ext = ExternalDiscoveryInput.NormalizeExtension(input.FilePath);
@@ -289,7 +335,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     Codec = wf.CodecName,
                     Channels = wf.Channels,
                     SampleRate = wf.SampleRate,
-                    BitsPerSample = wf.CodecName.Equals("ADX", StringComparison.OrdinalIgnoreCase) ? 16 : 0,
+                    BitsPerSample = wf.CodecName.Equals("ADX", StringComparison.OrdinalIgnoreCase)
+                        || wf.CodecName.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                        || wf.CodecName.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase)
+                        ? 16
+                        : 0,
                     DurationSeconds = Math.Round(wf.DurationSeconds, 6),
                     SampleCount = wf.SampleCount,
                     IsLooping = wf.HasLoop,
@@ -482,6 +532,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     codec = "HCA";
                     channels = hcaHeader.Channels;
                     sampleRate = hcaHeader.SampleRate;
+                    bitsPerSample = 16;
                     sampleCount = hcaHeader.SampleCount;
                     duration = hcaHeader.DurationSeconds;
                     isLooping = hcaHeader.HasLoop;
@@ -492,10 +543,21 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     }
 
                     isEncrypted = hcaHeader.IsEncrypted;
-                    isDecodable = false;
-                    unsupportedReason = isEncrypted
-                        ? $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, subkey=0x{archive.Subkey:X4}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection."
-                        : "CRI HCA header metadata extracted; pure-managed HCA waveform decoding is not enabled without a dedicated codec decoder.";
+                    if (isEncrypted)
+                    {
+                        isDecodable = false;
+                        unsupportedReason = $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, subkey=0x{archive.Subkey:X4}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection.";
+                    }
+                    else if (CriHcaDecoder.CanDecode(hcaHeader, payload, out string? hcaCanDiag))
+                    {
+                        isDecodable = true;
+                        unsupportedReason = null;
+                    }
+                    else
+                    {
+                        isDecodable = false;
+                        unsupportedReason = hcaCanDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                    }
                 }
                 else if (entry.DetectedCodec == CriInnerCodec.Wav
                     && AudioMetadataExporter.TryInspectWav(payload, out var wavInfo))
@@ -601,6 +663,123 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 Diagnostics = diagnostics
             };
         }
+
+        private static ExternalContainerReadResult ReadHcaContainer(
+            ExternalDiscoveryInput input,
+            byte[] fileBytes,
+            ExternalResourceLimits limits,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!CriHcaInspector.TryInspect(fileBytes, awbSubkey: 0, out var hcaHeader, out string? inspectDiag) || hcaHeader == null)
+            {
+                return new ExternalContainerReadResult
+                {
+                    Success = false,
+                    ErrorMessage = inspectDiag ?? "Input is not a valid CRIWARE HCA stream."
+                };
+            }
+
+            if (hcaHeader.DurationSeconds > 0d)
+            {
+                limits.EnsureWithinDurationLimit(hcaHeader.DurationSeconds, input.FileName);
+            }
+
+            string stem = !string.IsNullOrWhiteSpace(input.FileName)
+                ? Path.GetFileNameWithoutExtension(input.FileName)
+                : "criware_hca";
+
+            bool isEncrypted = hcaHeader.IsEncrypted;
+            bool isDecodable = false;
+            string? unsupportedReason = null;
+            if (isEncrypted)
+            {
+                unsupportedReason = $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection.";
+            }
+            else if (CriHcaDecoder.CanDecode(hcaHeader, fileBytes, out string? canDiag))
+            {
+                isDecodable = true;
+            }
+            else
+            {
+                unsupportedReason = canDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+            }
+
+            var diagnostics = new List<ExternalDiagnostic>();
+            if (!string.IsNullOrWhiteSpace(unsupportedReason))
+            {
+                diagnostics.Add(new ExternalDiagnostic(
+                    isEncrypted ? "CRI_STREAM_ENCRYPTED" : "CRI_STREAM_INFO",
+                    isEncrypted ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Info,
+                    unsupportedReason,
+                    $"hca_{stem}"));
+            }
+
+            var streamMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["awbSource"] = "StandaloneHca",
+                ["hcaVersion"] = $"{hcaHeader.VersionMajor}.{hcaHeader.VersionMinor:D2}",
+                ["cipherType"] = hcaHeader.CipherType.ToString(),
+                ["frameSize"] = hcaHeader.FrameSize.ToString(),
+                ["frameCount"] = hcaHeader.FrameCount.ToString()
+            };
+
+            var stream = new ExternalStreamDescriptor
+            {
+                Id = $"hca_{stem}",
+                Name = stem,
+                Codec = "HCA",
+                Channels = hcaHeader.Channels,
+                SampleRate = hcaHeader.SampleRate,
+                BitsPerSample = 16,
+                DurationSeconds = Math.Round(hcaHeader.DurationSeconds, 6),
+                SampleCount = hcaHeader.SampleCount,
+                IsLooping = hcaHeader.HasLoop,
+                LoopStart = hcaHeader.HasLoop ? hcaHeader.LoopStartSample : null,
+                LoopEnd = hcaHeader.HasLoop ? hcaHeader.LoopEndSample : null,
+                IsEncrypted = isEncrypted,
+                IsDecodable = isDecodable,
+                ProtectionStatus = isEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
+                SizeBytes = fileBytes.Length,
+                OffsetBytes = 0,
+                UnsupportedReason = unsupportedReason,
+                Metadata = streamMeta
+            };
+
+            var resMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["containerKind"] = "CriHca",
+                ["hcaVersion"] = $"{hcaHeader.VersionMajor}.{hcaHeader.VersionMinor:D2}",
+                ["cipherType"] = hcaHeader.CipherType.ToString(),
+                ["frameSize"] = hcaHeader.FrameSize.ToString()
+            };
+
+            var descriptor = new ExternalResourceDescriptor
+            {
+                ResourceId = $"criware:hca:{stem}",
+                ModuleId = CriwareAudioModule.DefaultModuleId,
+                FormatId = CriwareAudioModule.HcaFormatId,
+                DisplayName = stem,
+                Kind = ExternalResourceKind.AudioStream,
+                FilePath = input.FilePath,
+                RelativePath = input.RelativePath,
+                FileSizeBytes = fileBytes.Length,
+                DetectionConfidence = 0.99,
+                IsEncrypted = isEncrypted,
+                ProtectionStatus = isEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
+                Streams = new[] { stream },
+                Metadata = resMeta,
+                Diagnostics = diagnostics
+            };
+
+            return new ExternalContainerReadResult
+            {
+                Success = true,
+                Resource = descriptor,
+                Diagnostics = diagnostics
+            };
+        }
     }
 
     internal sealed class CriwareAudioDecoder : IExternalAudioDecoder
@@ -608,6 +787,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public bool CanDecodeCodec(string codec)
         {
             return codec.Equals("ADX", StringComparison.OrdinalIgnoreCase)
+                || codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                || codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase)
                 || codec.Equals("WAV", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -722,6 +903,62 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 };
             }
 
+            if (stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase))
+            {
+                double? maxDuration = options?.MaxDurationSeconds;
+                if (limits.MaxMediaDurationSeconds > 0d)
+                {
+                    maxDuration = maxDuration.HasValue
+                        ? Math.Min(maxDuration.Value, limits.MaxMediaDurationSeconds)
+                        : limits.MaxMediaDurationSeconds;
+                }
+
+                var decoded = CriHcaDecoder.DecodeToWav(
+                    payload,
+                    awbSubkey: 0,
+                    maxDurationSeconds: maxDuration,
+                    maxOutputBytes: limits.MaxDecompressedBytes > 0 ? limits.MaxDecompressedBytes : null,
+                    embedSmplLoopChunk: true);
+
+                if (!decoded.Success || decoded.Header == null)
+                {
+                    bool encrypted = decoded.IsProtectedOrEncrypted || decoded.Header?.IsEncrypted == true;
+                    return new ExternalDecodeResult
+                    {
+                        Success = false,
+                        StreamId = stream.Id,
+                        IsProtectedOrEncrypted = encrypted,
+                        ErrorMessage = decoded.Diagnostic ?? "CRI HCA decode failed.",
+                        Diagnostics = new[]
+                        {
+                            new ExternalDiagnostic(
+                                encrypted ? "CRI_DECODE_PROTECTED" : "CRI_HCA_DECODE_ERROR",
+                                encrypted ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
+                                decoded.Diagnostic ?? "CRI HCA decode failed.",
+                                stream.Id)
+                        }
+                    };
+                }
+
+                limits.EnsureWithinDecompressedSizeLimit(decoded.WavBytes.Length, payload.Length, stream.Name);
+                double decodedDuration = decoded.Header.SampleRate > 0
+                    ? (double)decoded.DecodedSamplesPerChannel / decoded.Header.SampleRate
+                    : 0d;
+
+                return new ExternalDecodeResult
+                {
+                    Success = true,
+                    StreamId = stream.Id,
+                    WavBytes = decoded.WavBytes,
+                    SampleRate = decoded.Header.SampleRate,
+                    Channels = decoded.Header.Channels,
+                    BitsPerSample = 16,
+                    DurationSeconds = Math.Round(decodedDuration, 6),
+                    IsTruncated = decoded.DecodedSamplesPerChannel < decoded.Header.SampleCount
+                };
+            }
+
             if (stream.Codec.Equals("WAV", StringComparison.OrdinalIgnoreCase)
                 && AudioMetadataExporter.TryInspectWav(payload, out var wavInfo))
             {
@@ -801,6 +1038,13 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             if (string.IsNullOrWhiteSpace(targetFile) || !File.Exists(targetFile))
             {
+                if (input.HeaderSignatureBytes.Length > 0
+                    && stream.OffsetBytes >= 0
+                    && stream.OffsetBytes + stream.SizeBytes <= input.HeaderSignatureBytes.Length)
+                {
+                    return input.HeaderSignatureBytes.Slice((int)stream.OffsetBytes, (int)stream.SizeBytes).ToArray();
+                }
+
                 error = $"AWB source file not found: '{targetFile}'.";
                 return null;
             }

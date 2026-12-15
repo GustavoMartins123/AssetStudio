@@ -409,10 +409,21 @@ namespace AssetStudio.ExternalMiddleware.Criware
                         }
 
                         isEncrypted = hcaHeader.IsEncrypted;
-                        isDecodable = false;
-                        diag = isEncrypted
-                            ? $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, subkey=0x{matchedSubkey:X4}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection."
-                            : "CRI HCA header metadata extracted; pure-managed HCA waveform decoding is not enabled without a dedicated codec decoder.";
+                        if (isEncrypted)
+                        {
+                            isDecodable = false;
+                            diag = $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, subkey=0x{matchedSubkey:X4}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection.";
+                        }
+                        else if (CriHcaDecoder.CanDecode(hcaHeader, payload, out string? hcaCanDiag))
+                        {
+                            isDecodable = true;
+                            diag = null;
+                        }
+                        else
+                        {
+                            isDecodable = false;
+                            diag = hcaCanDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                        }
                     }
                     else if (matchedEntry.DetectedCodec == CriInnerCodec.Wav)
                     {

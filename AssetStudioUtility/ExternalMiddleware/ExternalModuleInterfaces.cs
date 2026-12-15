@@ -173,6 +173,15 @@ namespace AssetStudio.ExternalMiddleware
                 previewDuration = trimmedDuration;
                 truncated |= wasTrimmed;
             }
+            else if (wav.Length > maxBytes && TryTrimOggStream(wav, maxBytes, decodeResult.SampleRate > 0 ? decodeResult.SampleRate : stream.SampleRate, out byte[] trimmedOgg, out double trimmedOggDuration))
+            {
+                wav = trimmedOgg;
+                if (trimmedOggDuration > 0)
+                {
+                    previewDuration = trimmedOggDuration;
+                }
+                truncated = true;
+            }
             else if (wav.Length > maxBytes)
             {
                 return new ExternalPreviewResult
@@ -326,6 +335,94 @@ namespace AssetStudio.ExternalMiddleware
 
             return false;
         }
+
+        internal static bool TryTrimOggStream(
+            byte[] oggBytes,
+            int maxBytes,
+            int sampleRate,
+            out byte[] trimmedOgg,
+            out double resultingDuration)
+        {
+            trimmedOgg = oggBytes;
+            resultingDuration = 0;
+
+            if (oggBytes.Length < 27
+                || maxBytes < 64
+                || oggBytes[0] != (byte)'O'
+                || oggBytes[1] != (byte)'g'
+                || oggBytes[2] != (byte)'g'
+                || oggBytes[3] != (byte)'S')
+            {
+                return false;
+            }
+
+            int pos = 0;
+            int lastKeptPageStart = -1;
+            int lastKeptPageEnd = 0;
+            long lastGranule = 0;
+            int pageIndex = 0;
+
+            while (pos + 27 <= oggBytes.Length)
+            {
+                if (oggBytes[pos] != (byte)'O'
+                    || oggBytes[pos + 1] != (byte)'g'
+                    || oggBytes[pos + 2] != (byte)'g'
+                    || oggBytes[pos + 3] != (byte)'S')
+                {
+                    break;
+                }
+
+                int segCount = oggBytes[pos + 26];
+                int segTableEnd = pos + 27 + segCount;
+                if (segTableEnd > oggBytes.Length)
+                {
+                    break;
+                }
+
+                int bodySize = 0;
+                for (int i = 0; i < segCount; i++)
+                {
+                    bodySize += oggBytes[pos + 27 + i];
+                }
+
+                int pageEnd = segTableEnd + bodySize;
+                if (pageEnd > oggBytes.Length || pageEnd > maxBytes)
+                {
+                    break;
+                }
+
+                long granule = BinaryPrimitives.ReadInt64LittleEndian(oggBytes.AsSpan(pos + 6, 8));
+                lastKeptPageStart = pos;
+                lastKeptPageEnd = pageEnd;
+                if (granule >= 0)
+                {
+                    lastGranule = granule;
+                }
+
+                pos = pageEnd;
+                pageIndex++;
+            }
+
+            // Need at least BOS + header page + 1 audio page (or 2 header pages) to form a valid Ogg stream.
+            if (lastKeptPageStart < 0 || lastKeptPageEnd <= 0 || pageIndex < 2)
+            {
+                return false;
+            }
+
+            byte[] result = new byte[lastKeptPageEnd];
+            Buffer.BlockCopy(oggBytes, 0, result, 0, lastKeptPageEnd);
+
+            // Set EOS flag on the final kept page and recompute its Ogg CRC32.
+            var lastPage = result.AsSpan(lastKeptPageStart, lastKeptPageEnd - lastKeptPageStart);
+            lastPage[5] |= 0x04;
+            BinaryPrimitives.WriteUInt32LittleEndian(lastPage.Slice(22, 4), 0u);
+            uint crc = Fsb5VorbisReconstructor.ComputeOggCrc32(lastPage);
+            BinaryPrimitives.WriteUInt32LittleEndian(lastPage.Slice(22, 4), crc);
+
+            trimmedOgg = result;
+            resultingDuration = sampleRate > 0 && lastGranule > 0 ? (double)lastGranule / sampleRate : 0.0;
+            return true;
+        }
     }
 
     /// <summary>
@@ -464,7 +561,8 @@ namespace AssetStudio.ExternalMiddleware
                 string rawStem = !string.IsNullOrWhiteSpace(stream.Name)
                     ? stream.Name
                     : (!string.IsNullOrWhiteSpace(stream.Id) ? stream.Id : $"stream_{i:D4}");
-                string safeFileName = SanitizeFileNameSegment(rawStem) + ".wav";
+                string ext = IsOggPayload(finalBytes) ? ".ogg" : ".wav";
+                string safeFileName = SanitizeFileNameSegment(rawStem) + ext;
                 string targetPath = options.OverwriteExisting
                     ? SafePathValidator.ResolveSafeOutputPath(fullRoot, safeFileName)
                     : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, safeFileName, reservedPaths, checkExistingOnDisk: true);
@@ -519,6 +617,15 @@ namespace AssetStudio.ExternalMiddleware
                 Streams = exportedEntries,
                 Diagnostics = diagnostics
             };
+        }
+
+        private static bool IsOggPayload(byte[] data)
+        {
+            return data.Length >= 4
+                && data[0] == (byte)'O'
+                && data[1] == (byte)'g'
+                && data[2] == (byte)'g'
+                && data[3] == (byte)'S';
         }
 
         public static string SanitizeFileNameSegment(string name)
