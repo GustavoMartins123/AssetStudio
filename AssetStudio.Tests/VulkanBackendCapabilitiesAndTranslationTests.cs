@@ -840,10 +840,19 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
         byte[] psDxbc = MemoryMarshal.AsBytes(psContainer.AsSpan()).ToArray();
         Assert.Throws<InvalidDataException>(() => translator.Resolve(psDxbc, PreviewShaderIrFormat.Dxbc, ShaderPreviewProgramKind.Vertex, "main"));
 
-        // Unsupported geometry shader stage (type 2) -> must throw NotSupportedException (or fail without inventing bindings).
+        // Minimal SM5.0 geometry shader stage (type 2) now translates cleanly to Geometry SPIR-V.
         uint[] gsContainer = [0x43425844, 0, 0, 0, 0, 1, 56, 1, 36, 0x52444853, 12, 0x00020050, 3, 0x0100003e];
         byte[] gsDxbc = MemoryMarshal.AsBytes(gsContainer.AsSpan()).ToArray();
-        Assert.Throws<NotSupportedException>(() => translator.Resolve(gsDxbc, PreviewShaderIrFormat.Dxbc, ShaderPreviewProgramKind.Geometry, "main"));
+        byte[] gsSpirV = translator.Resolve(gsDxbc, PreviewShaderIrFormat.Dxbc, ShaderPreviewProgramKind.Geometry, "main");
+        Assert.True(gsSpirV.Length >= 20 && BinaryPrimitives.ReadUInt32LittleEndian(gsSpirV) == 0x07230203u);
+
+        // Unsupported DXIL container (DXIL FourCC without SHDR/SHEX) must throw NotSupportedException explicitly.
+        uint[] dxilContainer = [0x43425844, 0, 0, 0, 0, 1, 56, 1, 36, 0x4C495844, 12, 0, 0, 0];
+        byte[] dxilBytes = MemoryMarshal.AsBytes(dxilContainer.AsSpan()).ToArray();
+        Assert.Throws<NotSupportedException>(() => translator.Resolve(dxilBytes, PreviewShaderIrFormat.Dxbc, ShaderPreviewProgramKind.Pixel, "main"));
+
+        // Truncated/malformed container must fail explicitly.
+        Assert.Throws<NotSupportedException>(() => translator.Resolve([0x44, 0x58, 0x42, 0x43, 0x00], PreviewShaderIrFormat.Dxbc, ShaderPreviewProgramKind.Pixel, "main"));
     }
 
     [Fact]

@@ -21,7 +21,8 @@ internal readonly record struct VulkanShaderTargetProfile(
     bool SupportsGeometryShader,
     bool SupportsTessellationShader,
     bool SupportsFragmentStoresAndAtomics,
-    bool SupportsImageCubeArray)
+    bool SupportsImageCubeArray,
+    bool SupportsShaderOutputLayer = true)
 {
     internal static VulkanShaderTargetProfile DefaultVulkan11 => new(
         TargetApiVersion: VulkanApi.VK_API_VERSION_1_1,
@@ -31,7 +32,8 @@ internal readonly record struct VulkanShaderTargetProfile(
         SupportsGeometryShader: false,
         SupportsTessellationShader: false,
         SupportsFragmentStoresAndAtomics: false,
-        SupportsImageCubeArray: true);
+        SupportsImageCubeArray: true,
+        SupportsShaderOutputLayer: false);
 
     internal static VulkanShaderTargetProfile FromCapabilities(VulkanContextCapabilities caps, bool supportsImageCubeArray)
     {
@@ -44,7 +46,8 @@ internal readonly record struct VulkanShaderTargetProfile(
             SupportsGeometryShader: caps.SupportsGeometryShader,
             SupportsTessellationShader: caps.SupportsTessellationShader,
             SupportsFragmentStoresAndAtomics: caps.SupportsFragmentStoresAndAtomics,
-            SupportsImageCubeArray: supportsImageCubeArray);
+            SupportsImageCubeArray: supportsImageCubeArray,
+            SupportsShaderOutputLayer: caps.SupportsShaderOutputLayer);
     }
 
     internal string GlslangTargetEnv =>

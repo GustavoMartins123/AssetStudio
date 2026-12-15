@@ -60,7 +60,8 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsUpdateAfterBindSampledImages = false,
     bool SupportsVariableDescriptorCount = false,
     int MaxBindlessTextures = 0,
-    uint MaxDrawIndirectCount = 0);
+    uint MaxDrawIndirectCount = 0,
+    bool SupportsShaderOutputLayer = false);
 
 /// <summary>
 /// Headless Vulkan 1.1+ logical device context (zero window/surface extensions required).
@@ -360,10 +361,13 @@ internal sealed unsafe class VulkanContext : IDisposable
             bool updateAfterBind = false;
             bool variableCount = false;
             bool counted = false;
+            bool shaderOutputLayer = false;
+            bool shaderOutputViewportIndex = false;
             void* deviceCreatePNext = null;
 
             bool hasDescriptorIndexingExt = deviceExtensions.Contains(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
             bool hasDrawIndirectCountExt = deviceExtensions.Contains(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+            bool hasViewportIndexLayerExt = deviceExtensions.Contains(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
 
             if ((supportsVulkan12 || hasDescriptorIndexingExt) && inst.GetPhysicalDeviceProperties2 != null)
             {
@@ -396,8 +400,10 @@ internal sealed unsafe class VulkanContext : IDisposable
                 variableCount = bindless && indexing12.VariableCount != 0;
                 bool updateUnused = bindless && indexing12.UpdateUnused != 0;
                 bool mirrorClamp12 = indexing12.SamplerMirrorClampToEdge != 0;
+                shaderOutputLayer = indexing12.ShaderOutputLayer != 0;
+                shaderOutputViewportIndex = indexing12.ShaderOutputViewportIndex != 0;
 
-                if (bindless || counted || mirrorClamp12)
+                if (bindless || counted || mirrorClamp12 || shaderOutputLayer || shaderOutputViewportIndex)
                 {
                     indexing12 = new VkPhysicalDeviceVulkan12Features
                     {
@@ -410,7 +416,9 @@ internal sealed unsafe class VulkanContext : IDisposable
                         PartiallyBound = partiallyBound ? 1u : 0u,
                         SampledImageUpdate = updateAfterBind ? 1u : 0u,
                         VariableCount = variableCount ? 1u : 0u,
-                        UpdateUnused = updateUnused ? 1u : 0u
+                        UpdateUnused = updateUnused ? 1u : 0u,
+                        ShaderOutputViewportIndex = shaderOutputViewportIndex ? 1u : 0u,
+                        ShaderOutputLayer = shaderOutputLayer ? 1u : 0u
                     };
                     deviceCreatePNext = &indexing12;
                     supportsMirrorClamp = mirrorClamp12;
@@ -422,6 +430,11 @@ internal sealed unsafe class VulkanContext : IDisposable
                 {
                     enabledDeviceExts.Add(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
                     supportsMirrorClamp = true;
+                }
+                if (hasViewportIndexLayerExt)
+                {
+                    enabledDeviceExts.Add(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+                    shaderOutputLayer = true;
                 }
                 if (!options.DisableDrawIndirectCount && hasDrawIndirectCountExt &&
                     enabledFeatures.MultiDrawIndirect != 0 && selectedProps.Limits.MaxDrawIndirectCount > 1)
@@ -526,7 +539,7 @@ internal sealed unsafe class VulkanContext : IDisposable
 
             var caps = BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
                 supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
-                partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps);
+                partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer);
 
             var ctx = new VulkanContext(
                 instance,
@@ -716,7 +729,8 @@ internal sealed unsafe class VulkanContext : IDisposable
         bool bindless, bool counted, bool asyncCompute,
         bool partiallyBound, bool updateAfterBind, bool variableCount,
         in VkPhysicalDeviceDescriptorIndexingProperties indexingProps,
-        bool hasIndexingProps)
+        bool hasIndexingProps,
+        bool supportsShaderOutputLayer)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
@@ -777,7 +791,8 @@ internal sealed unsafe class VulkanContext : IDisposable
             SupportsUpdateAfterBindSampledImages: effectiveBindless && updateAfterBind,
             SupportsVariableDescriptorCount: effectiveBindless && variableCount,
             MaxBindlessTextures: maxBindlessTextures,
-            MaxDrawIndirectCount: maxDrawIndirectCount);
+            MaxDrawIndirectCount: maxDrawIndirectCount,
+            SupportsShaderOutputLayer: supportsShaderOutputLayer);
     }
 
     private static int ComputeMaxBindlessTextures(

@@ -17,10 +17,14 @@ internal sealed class VulkanDxbcToSpirVTranslator
 {
     private const uint SpirVMagic = 0x07230203u;
     private const uint SpirVVersion10 = 0x00010000u;
+    private const uint SpirVVersion15 = 0x00010500u;
 
     // SPIR-V capabilities
     private const uint CapShader = 1;
+    private const uint CapGeometry = 2;
+    private const uint CapTessellation = 3;
     private const uint CapImageCubeArray = 34;
+    private const uint CapSampleRateShading = 35;
     private const uint CapSampled1D = 43;
     private const uint CapImage1D = 44;
     private const uint CapSampledCubeArray = 45;
@@ -28,8 +32,15 @@ internal sealed class VulkanDxbcToSpirVTranslator
     private const uint CapStorageImageExtendedFormats = 49;
     private const uint CapImageQuery = 50;
     private const uint CapDerivativeControl = 51;
+    private const uint CapInterpolationFunction = 52;
     private const uint CapStorageImageReadWithoutFormat = 55;
     private const uint CapStorageImageWriteWithoutFormat = 56;
+    private const uint CapShaderLayer = 69;
+    private const uint CapShaderViewportIndex = 70;
+    private const uint CapShaderViewportIndexLayerEXT = 5254;
+    private const uint CapShaderNonUniform = 5301;
+    private const uint CapRuntimeDescriptorArray = 5302;
+    private const uint CapSampledImageArrayNonUniformIndexing = 5307;
 
     // Storage classes
     private const uint ScUniformConstant = 0;
@@ -39,10 +50,17 @@ internal sealed class VulkanDxbcToSpirVTranslator
     private const uint ScWorkgroup = 4;
     private const uint ScPrivate = 6;
     private const uint ScFunction = 7;
+    private const uint ScImage = 11;
 
     // BuiltIns
     private const uint BuiltInPosition = 0;
     private const uint BuiltInPrimitiveId = 7;
+    private const uint BuiltInInvocationId = 8;
+    private const uint BuiltInLayer = 9;
+    private const uint BuiltInViewportIndex = 10;
+    private const uint BuiltInTessLevelOuter = 11;
+    private const uint BuiltInTessLevelInner = 12;
+    private const uint BuiltInTessCoord = 13;
     private const uint BuiltInFragCoord = 15;
     private const uint BuiltInFrontFacing = 17;
     private const uint BuiltInSampleId = 18;
@@ -61,6 +79,7 @@ internal sealed class VulkanDxbcToSpirVTranslator
     private const uint DecBuiltIn = 11;
     private const uint DecNoPerspective = 13;
     private const uint DecFlat = 14;
+    private const uint DecPatch = 15;
     private const uint DecCentroid = 16;
     private const uint DecSample = 17;
     private const uint DecNonWritable = 24;
@@ -68,6 +87,7 @@ internal sealed class VulkanDxbcToSpirVTranslator
     private const uint DecBinding = 33;
     private const uint DecDescriptorSet = 34;
     private const uint DecOffset = 35;
+    private const uint DecNonUniform = 5300;
 
     // GLSL.std.450 opcodes
     private const uint GlslRoundEven = 2;
@@ -94,6 +114,13 @@ internal sealed class VulkanDxbcToSpirVTranslator
     private const uint GlslFindILsb = 73;
     private const uint GlslFindSMsb = 74;
     private const uint GlslFindUMsb = 75;
+    private const uint GlslInterpolateAtCentroid = 76;
+    private const uint GlslInterpolateAtSample = 77;
+    private const uint GlslInterpolateAtOffset = 78;
+
+    internal const int FallbackMdiDrawDataSlot = 10;
+    internal const uint FallbackMdiDrawDataStrideUInts = 68u;
+    internal const uint FallbackMdiDrawIndexLocation = 8u;
 
     internal static int ComputeDxbcBinding(DxbcShaderStage stage, int bank, int slot)
     {
@@ -107,7 +134,8 @@ internal sealed class VulkanDxbcToSpirVTranslator
     internal static byte[] Translate(DxbcProgram program, VulkanShaderTargetProfile targetProfile)
     {
         ArgumentNullException.ThrowIfNull(program);
-        if (program.Stage is not (DxbcShaderStage.Vertex or DxbcShaderStage.Pixel or DxbcShaderStage.Compute))
+        if (program.Stage is not (DxbcShaderStage.Vertex or DxbcShaderStage.Pixel or DxbcShaderStage.Compute
+            or DxbcShaderStage.Geometry or DxbcShaderStage.Hull or DxbcShaderStage.Domain))
         {
             throw new NotSupportedException($"Built-in DXBC-to-SPIR-V translator does not support {program.Stage} shaders.");
         }
@@ -115,14 +143,255 @@ internal sealed class VulkanDxbcToSpirVTranslator
         return emitter.Build();
     }
 
+    internal static byte[] TranslateFallbackPbrMdi(DxbcProgram program, VulkanShaderTargetProfile targetProfile, bool bindless)
+    {
+        ArgumentNullException.ThrowIfNull(program);
+        if (program.Stage is not (DxbcShaderStage.Vertex or DxbcShaderStage.Pixel))
+        {
+            throw new NotSupportedException($"Fallback PBR MDI specialization only supports Vertex and Pixel stages (got {program.Stage}).");
+        }
+        if (bindless && !targetProfile.SupportsBindlessTextures)
+        {
+            throw new NotSupportedException("Bindless Fallback PBR specialization requires enabled sampled image descriptor indexing.");
+        }
+        var emitter = new Emitter(program, targetProfile, fallbackMdiMode: true, fallbackBindless: bindless);
+        return emitter.Build();
+    }
+
+    internal static byte[] BuildCompactVisibleIndirectDrawsSpirV()
+    {
+        // SPIR-V 1.0 compute shader (LocalSize 64, 1, 1) compacting GPU-culled indirect draws.
+        // Set 0, Binding 0 (UBO): uint params[8] = { startDraw, drawCount, expectedVisState, outBaseCmdOffset, counterWordOffset, compactMode, pad0, pad1 }
+        // Set 0, Binding 1 (SSBO, NonWritable): uint templateCmds[] (5 uints per VkDrawIndexedIndirectCommand)
+        // Set 0, Binding 2 (SSBO, NonWritable): uint visState[]
+        // Set 0, Binding 3 (SSBO): uint outCmds[]
+        // Set 0, Binding 4 (SSBO): uint drawCounts[]
+        uint nextId = 1;
+        uint Alloc() => nextId++;
+        var cap = new List<uint>();
+        var mem = new List<uint>();
+        var ep = new List<uint>();
+        var em = new List<uint>();
+        var ann = new List<uint>();
+        var typ = new List<uint>();
+        var fn = new List<uint>();
+
+        static void EmitW(List<uint> dst, uint op, params uint[] ops)
+        {
+            dst.Add(((uint)(1 + ops.Length) << 16) | op);
+            for (int i = 0; i < ops.Length; i++) dst.Add(ops[i]);
+        }
+        void Dec(uint target, uint dec, params uint[] lit)
+        {
+            var ops = new uint[2 + lit.Length];
+            ops[0] = target; ops[1] = dec; lit.CopyTo(ops, 2);
+            EmitW(ann, 71u, ops);
+        }
+        void MDec(uint st, uint m, uint dec, params uint[] lit)
+        {
+            var ops = new uint[3 + lit.Length];
+            ops[0] = st; ops[1] = m; ops[2] = dec; lit.CopyTo(ops, 3);
+            EmitW(ann, 72u, ops);
+        }
+
+        EmitW(cap, 17u, CapShader);
+        EmitW(mem, 14u, 0u, 1u); // Logical, GLSL450
+
+        uint tVoid = Alloc(); EmitW(typ, 19u, tVoid);
+        uint tFn = Alloc(); EmitW(typ, 33u, tFn, tVoid);
+        uint tBool = Alloc(); EmitW(typ, 20u, tBool);
+        uint tInt = Alloc(); EmitW(typ, 21u, tInt, 32u, 1u);
+        uint tUint = Alloc(); EmitW(typ, 21u, tUint, 32u, 0u);
+        uint tUvec3 = Alloc(); EmitW(typ, 23u, tUvec3, tUint, 3u);
+        uint tUvec4 = Alloc(); EmitW(typ, 23u, tUvec4, tUint, 4u);
+
+        uint cInt0 = Alloc(); EmitW(typ, 43u, tInt, cInt0, 0u);
+        uint cInt1 = Alloc(); EmitW(typ, 43u, tInt, cInt1, 1u);
+        uint cUint0 = Alloc(); EmitW(typ, 43u, tUint, cUint0, 0u);
+        uint cUint1 = Alloc(); EmitW(typ, 43u, tUint, cUint1, 1u);
+        uint cUint2 = Alloc(); EmitW(typ, 43u, tUint, cUint2, 2u);
+        uint cUint3 = Alloc(); EmitW(typ, 43u, tUint, cUint3, 3u);
+        uint cUint4 = Alloc(); EmitW(typ, 43u, tUint, cUint4, 4u);
+        uint cUint5 = Alloc(); EmitW(typ, 43u, tUint, cUint5, 5u);
+
+        uint tPtrInUvec3 = Alloc(); EmitW(typ, 32u, tPtrInUvec3, ScInput, tUvec3);
+        uint tPtrUnifUvec4 = Alloc(); EmitW(typ, 32u, tPtrUnifUvec4, ScUniform, tUvec4);
+        uint tPtrUnifUint = Alloc(); EmitW(typ, 32u, tPtrUnifUint, ScUniform, tUint);
+
+        uint vGlobalId = Alloc(); EmitW(typ, 59u, tPtrInUvec3, vGlobalId, ScInput);
+        Dec(vGlobalId, DecBuiltIn, BuiltInGlobalInvocationId);
+
+        // UBO binding 0: struct { uvec4 p0; uvec4 p1; }
+        uint tUbo = Alloc(); EmitW(typ, 30u, tUbo, tUvec4, tUvec4);
+        Dec(tUbo, DecBlock);
+        MDec(tUbo, 0u, DecOffset, 0u);
+        MDec(tUbo, 1u, DecOffset, 16u);
+        uint tPtrUbo = Alloc(); EmitW(typ, 32u, tPtrUbo, ScUniform, tUbo);
+        uint vUbo = Alloc(); EmitW(typ, 59u, tPtrUbo, vUbo, ScUniform);
+        Dec(vUbo, DecDescriptorSet, 0u);
+        Dec(vUbo, DecBinding, 0u);
+
+        uint DeclareSsbo(uint binding, bool nonWritable)
+        {
+            uint rtArr = Alloc(); EmitW(typ, 29u, rtArr, tUint);
+            Dec(rtArr, DecArrayStride, 4u);
+            uint st = Alloc(); EmitW(typ, 30u, st, rtArr);
+            Dec(st, DecBufferBlock);
+            MDec(st, 0u, DecOffset, 0u);
+            if (nonWritable) MDec(st, 0u, DecNonWritable);
+            uint ptrSt = Alloc(); EmitW(typ, 32u, ptrSt, ScUniform, st);
+            uint v = Alloc(); EmitW(typ, 59u, ptrSt, v, ScUniform);
+            Dec(v, DecDescriptorSet, 0u);
+            Dec(v, DecBinding, binding);
+            return v;
+        }
+
+        uint vTemplate = DeclareSsbo(1u, nonWritable: true);
+        uint vVisState = DeclareSsbo(2u, nonWritable: true);
+        uint vOutCmds = DeclareSsbo(3u, nonWritable: false);
+        uint vDrawCounts = DeclareSsbo(4u, nonWritable: false);
+
+        uint mainFn = Alloc();
+        EmitW(fn, 54u, tVoid, mainFn, 0u, tFn);
+        uint lblEntry = Alloc(); EmitW(fn, 248u, lblEntry);
+
+        uint gid3 = Alloc(); EmitW(fn, 61u, tUvec3, gid3, vGlobalId);
+        uint idx = Alloc(); EmitW(fn, 81u, tUint, idx, gid3, 0u);
+
+        uint p0Ptr = Alloc(); EmitW(fn, 65u, tPtrUnifUvec4, p0Ptr, vUbo, cInt0);
+        uint p0 = Alloc(); EmitW(fn, 61u, tUvec4, p0, p0Ptr);
+        uint p1Ptr = Alloc(); EmitW(fn, 65u, tPtrUnifUvec4, p1Ptr, vUbo, cInt1);
+        uint p1 = Alloc(); EmitW(fn, 61u, tUvec4, p1, p1Ptr);
+
+        uint startDraw = Alloc(); EmitW(fn, 81u, tUint, startDraw, p0, 0u);
+        uint drawCount = Alloc(); EmitW(fn, 81u, tUint, drawCount, p0, 1u);
+        uint expectedVis = Alloc(); EmitW(fn, 81u, tUint, expectedVis, p0, 2u);
+        uint outBaseCmd = Alloc(); EmitW(fn, 81u, tUint, outBaseCmd, p0, 3u);
+        uint counterWord = Alloc(); EmitW(fn, 81u, tUint, counterWord, p1, 0u);
+        uint compactMode = Alloc(); EmitW(fn, 81u, tUint, compactMode, p1, 1u);
+
+        // if (idx < drawCount)
+        uint inRange = Alloc(); EmitW(fn, 176u, tBool, inRange, idx, drawCount); // OpULessThan
+        uint lblInRange = Alloc();
+        uint lblExit = Alloc();
+        EmitW(fn, 247u, lblExit, 0u);
+        EmitW(fn, 250u, inRange, lblInRange, lblExit);
+        EmitW(fn, 248u, lblInRange);
+
+        uint srcIdx = Alloc(); EmitW(fn, 128u, tUint, srcIdx, startDraw, idx);
+        uint visPtr = Alloc(); EmitW(fn, 65u, tPtrUnifUint, visPtr, vVisState, cInt0, srcIdx);
+        uint visVal = Alloc(); EmitW(fn, 61u, tUint, visVal, visPtr);
+        uint isVis = Alloc(); EmitW(fn, 170u, tBool, isVis, visVal, expectedVis);
+        uint srcBase = Alloc(); EmitW(fn, 132u, tUint, srcBase, srcIdx, cUint5);
+
+        uint isCompact = Alloc(); EmitW(fn, 171u, tBool, isCompact, compactMode, cUint0);
+        uint lblCompact = Alloc();
+        uint lblInPlace = Alloc();
+        uint lblModeMerge = Alloc();
+        EmitW(fn, 247u, lblModeMerge, 0u);
+        EmitW(fn, 250u, isCompact, lblCompact, lblInPlace);
+
+        // Compact branch: if (isVis) { dstSlot = atomicAdd(drawCounts[counterWord], 1); copy 5 uints }
+        EmitW(fn, 248u, lblCompact);
+        uint lblVisCopy = Alloc();
+        uint lblVisMerge = Alloc();
+        EmitW(fn, 247u, lblVisMerge, 0u);
+        EmitW(fn, 250u, isVis, lblVisCopy, lblVisMerge);
+        EmitW(fn, 248u, lblVisCopy);
+        {
+            uint cntPtr = Alloc(); EmitW(fn, 65u, tPtrUnifUint, cntPtr, vDrawCounts, cInt0, counterWord);
+            uint dstLocal = Alloc(); EmitW(fn, 234u, tUint, dstLocal, cntPtr, cUint1, cUint0, cUint1); // OpAtomicIAdd
+            uint dstCmd = Alloc(); EmitW(fn, 128u, tUint, dstCmd, outBaseCmd, dstLocal);
+            uint dstBase = Alloc(); EmitW(fn, 132u, tUint, dstBase, dstCmd, cUint5);
+            uint[] offs = [cUint0, cUint1, cUint2, cUint3, cUint4];
+            for (int c = 0; c < 5; c++)
+            {
+                uint sAddr = c == 0 ? srcBase : Alloc();
+                if (c > 0) EmitW(fn, 128u, tUint, sAddr, srcBase, offs[c]);
+                uint dAddr = c == 0 ? dstBase : Alloc();
+                if (c > 0) EmitW(fn, 128u, tUint, dAddr, dstBase, offs[c]);
+                uint sp = Alloc(); EmitW(fn, 65u, tPtrUnifUint, sp, vTemplate, cInt0, sAddr);
+                uint v = Alloc(); EmitW(fn, 61u, tUint, v, sp);
+                uint dp = Alloc(); EmitW(fn, 65u, tPtrUnifUint, dp, vOutCmds, cInt0, dAddr);
+                EmitW(fn, 62u, dp, v);
+            }
+            EmitW(fn, 249u, lblVisMerge);
+        }
+        EmitW(fn, 248u, lblVisMerge);
+        EmitW(fn, 249u, lblModeMerge);
+
+        // In-place branch (for !SupportsIndirectCount): copy template, zeroing instanceCount (word 1) if !isVis
+        EmitW(fn, 248u, lblInPlace);
+        {
+            uint dstCmd = Alloc(); EmitW(fn, 128u, tUint, dstCmd, outBaseCmd, idx);
+            uint dstBase = Alloc(); EmitW(fn, 132u, tUint, dstBase, dstCmd, cUint5);
+            uint[] offs = [cUint0, cUint1, cUint2, cUint3, cUint4];
+            for (int c = 0; c < 5; c++)
+            {
+                uint sAddr = c == 0 ? srcBase : Alloc();
+                if (c > 0) EmitW(fn, 128u, tUint, sAddr, srcBase, offs[c]);
+                uint dAddr = c == 0 ? dstBase : Alloc();
+                if (c > 0) EmitW(fn, 128u, tUint, dAddr, dstBase, offs[c]);
+                uint sp = Alloc(); EmitW(fn, 65u, tPtrUnifUint, sp, vTemplate, cInt0, sAddr);
+                uint v = Alloc(); EmitW(fn, 61u, tUint, v, sp);
+                if (c == 1)
+                {
+                    uint sel = Alloc(); EmitW(fn, 169u, tUint, sel, isVis, v, cUint0);
+                    v = sel;
+                }
+                uint dp = Alloc(); EmitW(fn, 65u, tPtrUnifUint, dp, vOutCmds, cInt0, dAddr);
+                EmitW(fn, 62u, dp, v);
+            }
+            EmitW(fn, 249u, lblModeMerge);
+        }
+
+        EmitW(fn, 248u, lblModeMerge);
+        EmitW(fn, 249u, lblExit);
+        EmitW(fn, 248u, lblExit);
+        EmitW(fn, 253u); // OpReturn
+        EmitW(fn, 56u);  // OpFunctionEnd
+
+        byte[] epName = Encoding.UTF8.GetBytes("main");
+        uint[] epNameW = new uint[(epName.Length + 4) / 4];
+        epName.CopyTo(MemoryMarshal.AsBytes(epNameW.AsSpan()));
+        var epOps = new List<uint> { 5u /* GLCompute */, mainFn };
+        epOps.AddRange(epNameW);
+        epOps.Add(vGlobalId);
+        EmitW(ep, 15u, epOps.ToArray());
+        EmitW(em, 16u, mainFn, 17u /* LocalSize */, 64u, 1u, 1u);
+
+        var words = new List<uint>(256) { SpirVMagic, SpirVVersion10, 0u, nextId, 0u };
+        words.AddRange(cap);
+        words.AddRange(mem);
+        words.AddRange(ep);
+        words.AddRange(em);
+        words.AddRange(ann);
+        words.AddRange(typ);
+        words.AddRange(fn);
+        var bytes = new byte[words.Count * 4];
+        MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(words)).CopyTo(bytes);
+        return bytes;
+    }
+
     private sealed class Emitter
     {
         private readonly DxbcProgram _program;
         private readonly VulkanShaderTargetProfile _profile;
+        private readonly bool _fallbackMdiMode;
+        private readonly bool _fallbackBindless;
+        private uint _mdiDrawDataSsboVar;
+        private uint _mdiDrawIndexOutVar;
+        private uint _mdiDrawIndexInVar;
+        private uint _bindlessTextures2DVar;
+        private uint _bindlessImageType2D;
+        private uint _bindlessSampledImageType2D;
 
         private uint _nextId = 1;
+        private uint _spirvVersion = SpirVVersion10;
         private readonly HashSet<uint> _capabilitySet = new();
         private readonly List<uint> _capabilities = new();
+        private readonly HashSet<string> _extensionSet = new(StringComparer.Ordinal);
+        private readonly List<uint> _extensions = new();
         private readonly List<uint> _extImports = new();
         private readonly List<uint> _memoryModel = new();
         private readonly List<uint> _entryPoints = new();
@@ -130,11 +399,15 @@ internal sealed class VulkanDxbcToSpirVTranslator
         private readonly List<uint> _debug = new();
         private readonly List<uint> _annotations = new();
         private readonly List<uint> _types = new();
+        private readonly List<uint> _subroutineWords = new();
         private readonly List<uint> _funcVars = new();
         private readonly List<uint> _funcBody = new();
 
         private readonly List<uint> _interfaceVars = new();
         private uint _glslExtId;
+        private bool _hasSubroutines;
+        private bool _inSubroutine;
+        private readonly Dictionary<uint, uint> _labelFnIds = new();
 
         // Core cached types
         private uint _tVoid, _tBool, _tInt, _tUint, _tFloat;
@@ -162,8 +435,11 @@ internal sealed class VulkanDxbcToSpirVTranslator
         private readonly Dictionary<int, SrvResource> _srvResources = new();
         private readonly Dictionary<int, uint> _samplerVars = new();
         private readonly Dictionary<int, UavResource> _uavResources = new();
-        private readonly Dictionary<int, (uint VarId, uint StrideBytes, uint WordCount)> _tgsmVars = new();
+        private readonly Dictionary<int, uint> _uavCounterVars = new();
+        private readonly HashSet<int> _counterUavSlots = new();
+        private readonly Dictionary<int, (uint VarId, uint StrideBytes, uint WordCount, bool IsStructured)> _tgsmVars = new();
         private uint _icbVar;
+        private uint _samplePosTableVar;
 
         // Stage I/O maps (function-local shadows avoid OpLoad on Output storage class)
         private readonly Dictionary<uint, InputRegInfo> _inputRegs = new();
@@ -171,6 +447,12 @@ internal sealed class VulkanDxbcToSpirVTranslator
         private uint _vsPerVertexVar;
         private uint _vsPositionShadowVar;
         private uint _vsPositionReg = uint.MaxValue;
+        private uint _outLayerVar;
+        private uint _outLayerShadowVar;
+        private uint _outLayerReg = uint.MaxValue;
+        private uint _outViewportVar;
+        private uint _outViewportShadowVar;
+        private uint _outViewportReg = uint.MaxValue;
         private uint _psFragCoordVar;
         private uint _psFragCoordReg = uint.MaxValue;
         private uint _psFrontFacingVar;
@@ -190,6 +472,26 @@ internal sealed class VulkanDxbcToSpirVTranslator
         private uint _psSampleIdReg = uint.MaxValue;
         private uint _psPrimIdVar;
         private uint _psPrimIdReg = uint.MaxValue;
+
+        // Geometry / Hull / Domain stage I/O
+        private uint _inPerVertexArrayVar;
+        private uint _inPositionReg = uint.MaxValue;
+        private readonly Dictionary<uint, InputRegInfo> _indexedInputRegs = new();
+        private readonly Dictionary<uint, InputRegInfo> _patchInputRegs = new();
+        private uint _dsTessCoordVar;
+        private uint _hsInvocationIdVar;
+        private uint _stagePrimIdVar;
+        private uint _tessLevelOuterInVar;
+        private uint _tessLevelInnerInVar;
+        private uint _tessLevelOuterOutVar;
+        private uint _tessLevelInnerOutVar;
+        private readonly Dictionary<uint, (bool IsOuter, uint Index)> _patchInputTessFactorMap = new();
+        private readonly Dictionary<uint, (bool IsOuter, uint Index)> _hsPatchOutputTessFactorMap = new();
+        private readonly Dictionary<uint, uint> _hsOutputArrayRegs = new();
+        private uint _hsOutPerVertexArrayVar;
+        private uint _hsOutPositionReg = uint.MaxValue;
+        private readonly Dictionary<uint, OutputRegInfo> _hsPatchOutputRegs = new();
+        private bool _inHullPatchConstantPhase;
 
         // Control flow stacks
         private readonly Stack<IfFrame> _ifStack = new();
@@ -240,10 +542,27 @@ internal sealed class VulkanDxbcToSpirVTranslator
             public List<uint> SavedBody { get; } = new();
         }
 
-        public Emitter(DxbcProgram program, VulkanShaderTargetProfile profile)
+        public Emitter(DxbcProgram program, VulkanShaderTargetProfile profile, bool fallbackMdiMode = false, bool fallbackBindless = false)
         {
             _program = program;
             _profile = profile;
+            _fallbackMdiMode = fallbackMdiMode;
+            _fallbackBindless = fallbackBindless;
+        }
+
+        private static bool TryGetBindlessFallbackTexWordOffset(int slot, out uint wordOffset)
+        {
+            switch (slot)
+            {
+                case 0: wordOffset = 60u; return true; // BaseMap
+                case 1: wordOffset = 61u; return true; // NormalMap
+                case 2: wordOffset = 62u; return true; // MaskMap
+                case 3: wordOffset = 63u; return true; // EmissionMap
+                case 6: wordOffset = 64u; return true; // Lightmap
+                case 7: wordOffset = 65u; return true; // LightmapDir
+                case 8: wordOffset = 66u; return true; // ShadowMask
+                default: wordOffset = 0u; return false;
+            }
         }
 
         public byte[] Build()
@@ -263,22 +582,58 @@ internal sealed class VulkanDxbcToSpirVTranslator
             Emit(_types, 33, tFn, _tVoid);
             uint mainFn = AllocId();
 
-            EmitInstructions();
-            if (!_blockTerminated)
-            {
-                FlushOutputs();
-                Emit(_funcBody, 253); // OpReturn
-            }
+            EmitSubroutinesAndMainBody(tFn);
 
             uint execModel = _program.Stage switch
             {
                 DxbcShaderStage.Vertex => 0u,
+                DxbcShaderStage.Hull => 1u,
+                DxbcShaderStage.Domain => 2u,
+                DxbcShaderStage.Geometry => 3u,
                 DxbcShaderStage.Pixel => 4u,
                 DxbcShaderStage.Compute => 5u,
                 _ => throw new NotSupportedException($"Unsupported stage {_program.Stage}.")
             };
 
             EmitEntryPoint(execModel, mainFn, "main", _interfaceVars);
+            EmitStageExecutionModes(mainFn);
+
+            uint entryLabel = AllocId();
+
+            var words = new List<uint>(256)
+            {
+                SpirVMagic,
+                _spirvVersion,
+                0u,
+                _nextId,
+                0u
+            };
+            words.AddRange(_capabilities);
+            words.AddRange(_extensions);
+            words.AddRange(_extImports);
+            words.AddRange(_memoryModel);
+            words.AddRange(_entryPoints);
+            words.AddRange(_executionModes);
+            words.AddRange(_debug);
+            words.AddRange(_annotations);
+            words.AddRange(_types);
+            words.AddRange(_subroutineWords);
+
+            // Function header + entry label + function local vars + body + FunctionEnd
+            Emit(words, 54, _tVoid, mainFn, 0u, tFn);
+            Emit(words, 248, entryLabel);
+            words.AddRange(_funcVars);
+            words.AddRange(_funcBody);
+            Emit(words, 56); // OpFunctionEnd
+            words[3] = _nextId;
+
+            var bytes = new byte[words.Count * 4];
+            MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(words)).CopyTo(bytes);
+            return bytes;
+        }
+
+        private void EmitStageExecutionModes(uint mainFn)
+        {
             if (_program.Stage == DxbcShaderStage.Pixel)
             {
                 Emit(_executionModes, 16, mainFn, 7u); // OriginUpperLeft
@@ -294,34 +649,66 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 uint tz = Math.Max(1u, _program.ThreadsZ);
                 Emit(_executionModes, 16, mainFn, 17u, tx, ty, tz); // LocalSize
             }
-
-            var words = new List<uint>(256)
+            else if (_program.Stage == DxbcShaderStage.Geometry)
             {
-                SpirVMagic,
-                SpirVVersion10,
-                0u,
-                _nextId,
-                0u
-            };
-            words.AddRange(_capabilities);
-            words.AddRange(_extImports);
-            words.AddRange(_memoryModel);
-            words.AddRange(_entryPoints);
-            words.AddRange(_executionModes);
-            words.AddRange(_debug);
-            words.AddRange(_annotations);
-            words.AddRange(_types);
+                uint inPrim = _program.GeometryInputPrimitive switch
+                {
+                    DxbcPrimitiveTopologyType.Point => 19u, // InputPoints
+                    DxbcPrimitiveTopologyType.Line => 20u, // InputLines
+                    DxbcPrimitiveTopologyType.LineAdj => 21u, // InputLinesAdjacency
+                    DxbcPrimitiveTopologyType.TriangleAdj => 23u, // InputTrianglesAdjacency
+                    _ => 22u // Triangles
+                };
+                uint outTopo = _program.GeometryOutputTopology switch
+                {
+                    DxbcOutputTopology.PointList => 27u, // OutputPoints
+                    DxbcOutputTopology.LineStrip => 28u, // OutputLineStrip
+                    _ => 29u // OutputTriangleStrip
+                };
+                Emit(_executionModes, 16, mainFn, inPrim);
+                Emit(_executionModes, 16, mainFn, 0u, 1u); // Invocations = 1
+                Emit(_executionModes, 16, mainFn, outTopo);
+                Emit(_executionModes, 16, mainFn, 26u, Math.Max(1u, _program.GeometryMaxOutputVertices)); // OutputVertices
+            }
+            else if (_program.Stage == DxbcShaderStage.Hull)
+            {
+                Emit(_executionModes, 16, mainFn, 26u, Math.Max(1u, _program.OutputControlPoints)); // OutputVertices
+            }
+            else if (_program.Stage == DxbcShaderStage.Domain)
+            {
+                uint domMode = _program.TessellatorDomain switch
+                {
+                    DxbcTessellatorDomain.Quad => 24u, // Quads
+                    DxbcTessellatorDomain.Isoline => 25u, // Isolines
+                    _ => 22u // Triangles
+                };
+                Emit(_executionModes, 16, mainFn, domMode);
+                uint spacingMode = _program.TessellatorPartitioning switch
+                {
+                    DxbcTessellatorPartitioning.FractionalEven => 2u,
+                    DxbcTessellatorPartitioning.FractionalOdd => 3u,
+                    _ => 1u // SpacingEqual
+                };
+                Emit(_executionModes, 16, mainFn, spacingMode);
+                uint orderMode = _program.TessellatorOutputPrimitive == DxbcTessellatorOutputPrimitive.TriangleCcw ? 5u : 4u;
+                Emit(_executionModes, 16, mainFn, orderMode);
+            }
+        }
 
-            // Function header + entry label + function local vars + body + FunctionEnd
-            Emit(words, 54, _tVoid, mainFn, 0u, tFn);
-            Emit(words, 248, AllocId()); // entry block label
-            words.AddRange(_funcVars);
-            words.AddRange(_funcBody);
-            Emit(words, 56); // OpFunctionEnd
+        private void AddExtension(string name)
+        {
+            if (_extensionSet.Add(name))
+            {
+                Emit(_extensions, 10, EncodeString(name));
+            }
+        }
 
-            var bytes = new byte[words.Count * 4];
-            MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(words)).CopyTo(bytes);
-            return bytes;
+        private void RequireSpirVVersion(uint version)
+        {
+            if (version > _spirvVersion)
+            {
+                _spirvVersion = version;
+            }
         }
 
         private uint AllocId() => _nextId++;
@@ -521,11 +908,26 @@ internal sealed class VulkanDxbcToSpirVTranslator
             {
                 if (s.IsComparison) _comparisonSamplers.Add(s.Slot);
             }
+            var uavIsBuffer = new HashSet<int>();
+            foreach (var u in _program.UnorderedAccessViews)
+            {
+                if (u.Dimension is DxbcResourceDimension.RawBuffer or DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.Buffer)
+                {
+                    uavIsBuffer.Add(u.Slot);
+                }
+                if (u.HasCounter)
+                {
+                    _counterUavSlots.Add(u.Slot);
+                }
+            }
 
             foreach (var inst in _program.Instructions)
             {
                 switch (inst.Opcode)
                 {
+                    case DxbcOpcode.Label:
+                        _hasSubroutines = true;
+                        break;
                     case DxbcOpcode.SampleC:
                     case DxbcOpcode.SampleCLz:
                     case DxbcOpcode.Gather4C:
@@ -537,6 +939,7 @@ internal sealed class VulkanDxbcToSpirVTranslator
                         break;
                     case DxbcOpcode.ResInfo:
                     case DxbcOpcode.SampleInfo:
+                    case DxbcOpcode.SamplePos:
                     case DxbcOpcode.Lod:
                         AddCapability(CapImageQuery);
                         break;
@@ -546,11 +949,29 @@ internal sealed class VulkanDxbcToSpirVTranslator
                     case DxbcOpcode.DerivRtyCoarse:
                         AddCapability(CapDerivativeControl);
                         break;
+                    case DxbcOpcode.EvalCentroid:
+                    case DxbcOpcode.EvalSampleIndex:
+                    case DxbcOpcode.EvalSnapped:
+                        AddCapability(CapInterpolationFunction);
+                        break;
                     case DxbcOpcode.LdUavTyped:
-                        AddCapability(CapStorageImageReadWithoutFormat);
+                        if (inst.Operands.Length >= 3 && inst.Operands[2].Indices.Length > 0 && !uavIsBuffer.Contains((int)inst.Operands[2].Indices[0].Immediate))
+                        {
+                            AddCapability(CapStorageImageReadWithoutFormat);
+                        }
                         break;
                     case DxbcOpcode.StoreUavTyped:
-                        AddCapability(CapStorageImageWriteWithoutFormat);
+                        if (inst.Operands.Length >= 1 && inst.Operands[0].Indices.Length > 0 && !uavIsBuffer.Contains((int)inst.Operands[0].Indices[0].Immediate))
+                        {
+                            AddCapability(CapStorageImageWriteWithoutFormat);
+                        }
+                        break;
+                    case DxbcOpcode.ImmAtomicAlloc:
+                    case DxbcOpcode.ImmAtomicConsume:
+                        if (inst.Operands.Length >= 2 && inst.Operands[1].Indices.Length > 0)
+                        {
+                            _counterUavSlots.Add((int)inst.Operands[1].Indices[0].Immediate);
+                        }
                         break;
                 }
             }
@@ -587,6 +1008,10 @@ internal sealed class VulkanDxbcToSpirVTranslator
 
             foreach (var (slot, vec4Count) in cbCounts)
             {
+                if (_fallbackMdiMode && slot == 1)
+                {
+                    continue;
+                }
                 uint arrType = GetArrayType(_tVec4, (uint)vec4Count, arrayStride: 16u);
                 uint structType = AllocId();
                 Emit(_types, 30, structType, arrType);
@@ -601,9 +1026,20 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 _cbVars[slot] = (varId, vec4Count);
             }
 
+            if (_fallbackMdiMode)
+            {
+                uint mdiBinding = (uint)ComputeDxbcBinding(_program.Stage, 1, FallbackMdiDrawDataSlot);
+                _mdiDrawDataSsboVar = DeclareSsboVariable(mdiBinding, "t10_mdi_draws", nonWritable: true);
+            }
+
             // SRVs (bank 1): Sampled images OR read-only storage buffers
             foreach (var res in _program.Resources)
             {
+                if (_fallbackMdiMode && _fallbackBindless && _program.Stage == DxbcShaderStage.Pixel &&
+                    TryGetBindlessFallbackTexWordOffset(res.Slot, out _))
+                {
+                    continue;
+                }
                 uint binding = (uint)ComputeDxbcBinding(_program.Stage, 1, res.Slot);
                 if (res.Dimension is DxbcResourceDimension.RawBuffer or DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.Buffer)
                 {
@@ -632,6 +1068,24 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 }
             }
 
+            if (_fallbackMdiMode && _fallbackBindless && _program.Stage == DxbcShaderStage.Pixel)
+            {
+                AddCapability(CapShaderNonUniform);
+                AddCapability(CapRuntimeDescriptorArray);
+                AddCapability(CapSampledImageArrayNonUniformIndexing);
+                AddExtension("SPV_EXT_descriptor_indexing");
+                _bindlessImageType2D = GetImageType(_tFloat, 1u, depth: 0u, arrayed: 0u, ms: 0u, sampled: 1u, format: 0u);
+                _bindlessSampledImageType2D = GetSampledImageType(_bindlessImageType2D);
+                uint rtArr = AllocId();
+                Emit(_types, 29, rtArr, _bindlessImageType2D);
+                uint ptrRtArr = GetPointerType(ScUniformConstant, rtArr);
+                _bindlessTextures2DVar = AllocId();
+                Emit(_types, 59, ptrRtArr, _bindlessTextures2DVar, ScUniformConstant);
+                EmitName(_bindlessTextures2DVar, "bindless_textures_2d");
+                Decorate(_bindlessTextures2DVar, DecDescriptorSet, 1u);
+                Decorate(_bindlessTextures2DVar, DecBinding, 0u);
+            }
+
             // Samplers (bank 2)
             foreach (var samp in _program.Samplers)
             {
@@ -651,6 +1105,11 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 {
                     uint ssboVar = DeclareSsboVariable(binding, $"u{uav.Slot}", nonWritable: false);
                     _uavResources[uav.Slot] = new UavResource(uav.Slot, uav.Dimension, uav.ReturnType, uav.Stride, true, ssboVar, 0);
+                    if (_counterUavSlots.Contains(uav.Slot) && uav.Slot < 128)
+                    {
+                        uint cntBinding = (uint)ComputeDxbcBinding(_program.Stage, 3, 128 + uav.Slot);
+                        _uavCounterVars[uav.Slot] = DeclareSsboVariable(cntBinding, $"u{uav.Slot}_counter", nonWritable: false);
+                    }
                 }
                 else
                 {
@@ -682,7 +1141,7 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 uint ptrArr = GetPointerType(ScWorkgroup, arrType);
                 uint varId = AllocId();
                 Emit(_types, 59, ptrArr, varId, ScWorkgroup);
-                _tgsmVars[tgsm.Slot] = (varId, tgsm.IsStructured ? tgsm.Stride : 4u, wordCount);
+                _tgsmVars[tgsm.Slot] = (varId, tgsm.IsStructured ? tgsm.Stride : 4u, wordCount, tgsm.IsStructured);
             }
 
             // Immediate Constant Buffer (icb)
@@ -771,19 +1230,39 @@ internal sealed class VulkanDxbcToSpirVTranslator
             }
         }
 
+        private uint TempStorageClass => _hasSubroutines ? ScPrivate : ScFunction;
+        private uint TempPtrVec4Type => _hasSubroutines ? _tPtrPrivVec4 : _tPtrFuncVec4;
+        private List<uint> TempVarTarget => _hasSubroutines ? _types : _funcVars;
+
+        private uint AllocShadowVec4()
+        {
+            uint id = AllocId();
+            Emit(TempVarTarget, 59, TempPtrVec4Type, id, TempStorageClass, _cVec4Zero);
+            return id;
+        }
+
         private void DeclareStageIo()
         {
-            if (_program.Stage == DxbcShaderStage.Vertex)
+            switch (_program.Stage)
             {
-                DeclareVertexIo();
-            }
-            else if (_program.Stage == DxbcShaderStage.Pixel)
-            {
-                DeclarePixelIo();
-            }
-            else if (_program.Stage == DxbcShaderStage.Compute)
-            {
-                DeclareComputeIo();
+                case DxbcShaderStage.Vertex:
+                    DeclareVertexIo();
+                    break;
+                case DxbcShaderStage.Pixel:
+                    DeclarePixelIo();
+                    break;
+                case DxbcShaderStage.Compute:
+                    DeclareComputeIo();
+                    break;
+                case DxbcShaderStage.Geometry:
+                    DeclareGeometryIo();
+                    break;
+                case DxbcShaderStage.Hull:
+                    DeclareHullIo();
+                    break;
+                case DxbcShaderStage.Domain:
+                    DeclareDomainIo();
+                    break;
             }
         }
 
@@ -837,9 +1316,28 @@ internal sealed class VulkanDxbcToSpirVTranslator
             _vsPerVertexVar = AllocId();
             Emit(_types, 59, ptrPerVert, _vsPerVertexVar, ScOutput);
             _interfaceVars.Add(_vsPerVertexVar);
-            _vsPositionShadowVar = AllocId();
-            Emit(_funcVars, 59, _tPtrFuncVec4, _vsPositionShadowVar, ScFunction, _cVec4Zero);
+            _vsPositionShadowVar = AllocShadowVec4();
 
+            DeclareRasterizerStageOutputs(isVertexOrDomain: true);
+
+            if (_fallbackMdiMode)
+            {
+                if (_vsInstanceIndexVar == 0)
+                {
+                    _vsInstanceIndexVar = DeclareBuiltInInput(_tUint, BuiltInInstanceIndex);
+                }
+                uint ptrOutUint = GetPointerType(ScOutput, _tUint);
+                _mdiDrawIndexOutVar = AllocId();
+                Emit(_types, 59, ptrOutUint, _mdiDrawIndexOutVar, ScOutput);
+                EmitName(_mdiDrawIndexOutVar, "out_mdi_draw_index");
+                Decorate(_mdiDrawIndexOutVar, DecLocation, FallbackMdiDrawIndexLocation);
+                Decorate(_mdiDrawIndexOutVar, DecFlat);
+                _interfaceVars.Add(_mdiDrawIndexOutVar);
+            }
+        }
+
+        private void DeclareRasterizerStageOutputs(bool isVertexOrDomain)
+        {
             var seenOutRegs = new HashSet<uint>();
             foreach (var elem in _program.Outputs)
             {
@@ -850,7 +1348,57 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 }
                 if (elem.SystemValue == DxbcSystemValue.RenderTargetArrayIndex || elem.SemanticName.Equals("SV_RenderTargetArrayIndex", StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new NotSupportedException("DXBC SV_RenderTargetArrayIndex in vertex shader is not supported in SPIR-V 1.0 translation.");
+                    if (_outLayerVar == 0)
+                    {
+                        if (isVertexOrDomain)
+                        {
+                            if (_profile.MaxSpirVVersion >= SpirVVersion15)
+                            {
+                                RequireSpirVVersion(SpirVVersion15);
+                                AddCapability(CapShaderLayer);
+                            }
+                            else
+                            {
+                                AddExtension("SPV_EXT_shader_viewport_index_layer");
+                                AddCapability(CapShaderViewportIndexLayerEXT);
+                            }
+                        }
+                        uint ptrOutInt = GetPointerType(ScOutput, _tInt);
+                        _outLayerVar = AllocId();
+                        Emit(_types, 59, ptrOutInt, _outLayerVar, ScOutput);
+                        Decorate(_outLayerVar, DecBuiltIn, BuiltInLayer);
+                        _interfaceVars.Add(_outLayerVar);
+                        _outLayerShadowVar = AllocShadowVec4();
+                    }
+                    _outLayerReg = elem.Register;
+                    continue;
+                }
+                if (elem.SystemValue == DxbcSystemValue.ViewportArrayIndex || elem.SemanticName.Equals("SV_ViewportArrayIndex", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_outViewportVar == 0)
+                    {
+                        if (isVertexOrDomain)
+                        {
+                            if (_profile.MaxSpirVVersion >= SpirVVersion15)
+                            {
+                                RequireSpirVVersion(SpirVVersion15);
+                                AddCapability(CapShaderViewportIndex);
+                            }
+                            else
+                            {
+                                AddExtension("SPV_EXT_shader_viewport_index_layer");
+                                AddCapability(CapShaderViewportIndexLayerEXT);
+                            }
+                        }
+                        uint ptrOutInt = GetPointerType(ScOutput, _tInt);
+                        _outViewportVar = AllocId();
+                        Emit(_types, 59, ptrOutInt, _outViewportVar, ScOutput);
+                        Decorate(_outViewportVar, DecBuiltIn, BuiltInViewportIndex);
+                        _interfaceVars.Add(_outViewportVar);
+                        _outViewportShadowVar = AllocShadowVec4();
+                    }
+                    _outViewportReg = elem.Register;
+                    continue;
                 }
                 if (elem.SystemValue is DxbcSystemValue.ClipDistance or DxbcSystemValue.CullDistance)
                 {
@@ -875,9 +1423,290 @@ internal sealed class VulkanDxbcToSpirVTranslator
                     Decorate(varId, DecFlat);
                 }
                 _interfaceVars.Add(varId);
-                uint shadow = AllocId();
-                Emit(_funcVars, 59, _tPtrFuncVec4, shadow, ScFunction, _cVec4Zero);
+                uint shadow = AllocShadowVec4();
                 _outputRegs[elem.Register] = new OutputRegInfo(elem.Register, varId, shadow, elem.ComponentType);
+            }
+        }
+
+        private void DeclareIndexedStageInputs(uint arrayLength)
+        {
+            uint len = Math.Max(1u, arrayLength);
+            var seen = new HashSet<uint>();
+            foreach (var elem in _program.Inputs)
+            {
+                if (elem.SystemValue == DxbcSystemValue.Position || elem.SemanticName.Equals("SV_Position", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_inPerVertexArrayVar == 0)
+                    {
+                        uint perVertStruct = AllocId();
+                        Emit(_types, 30, perVertStruct, _tVec4);
+                        Decorate(perVertStruct, DecBlock);
+                        MemberDecorate(perVertStruct, 0u, DecBuiltIn, BuiltInPosition);
+                        uint pvArrType = GetArrayType(perVertStruct, len);
+                        uint pvPtrArr = GetPointerType(ScInput, pvArrType);
+                        _inPerVertexArrayVar = AllocId();
+                        Emit(_types, 59, pvPtrArr, _inPerVertexArrayVar, ScInput);
+                        _interfaceVars.Add(_inPerVertexArrayVar);
+                    }
+                    _inPositionReg = elem.Register;
+                    continue;
+                }
+                if (elem.SystemValue == DxbcSystemValue.PrimitiveId || elem.SemanticName.Equals("SV_PrimitiveID", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_stagePrimIdVar == 0) _stagePrimIdVar = DeclareBuiltInInput(_tUint, BuiltInPrimitiveId);
+                    continue;
+                }
+                if (!seen.Add(elem.Register)) continue;
+
+                uint vecType = elem.ComponentType switch
+                {
+                    DxbcComponentType.UInt32 => _tUvec4,
+                    DxbcComponentType.SInt32 => _tIvec4,
+                    _ => _tVec4
+                };
+                uint arrType = GetArrayType(vecType, len);
+                uint ptrArr = GetPointerType(ScInput, arrType);
+                uint varId = AllocId();
+                Emit(_types, 59, ptrArr, varId, ScInput);
+                Decorate(varId, DecLocation, elem.Register);
+                _interfaceVars.Add(varId);
+                _indexedInputRegs[elem.Register] = new InputRegInfo(elem.Register, varId, elem.ComponentType);
+            }
+        }
+
+        private void DeclareGeometryIo()
+        {
+            AddCapability(CapGeometry);
+            uint inVerts = _program.GeometryInputPrimitive switch
+            {
+                DxbcPrimitiveTopologyType.Point => 1u,
+                DxbcPrimitiveTopologyType.Line => 2u,
+                DxbcPrimitiveTopologyType.LineAdj => 4u,
+                DxbcPrimitiveTopologyType.TriangleAdj => 6u,
+                _ => 3u
+            };
+            DeclareIndexedStageInputs(inVerts);
+
+            foreach (var inst in _program.Instructions)
+            {
+                foreach (var op in inst.Operands)
+                {
+                    if (op.Type == DxbcOperandType.InputPrimitiveId && _stagePrimIdVar == 0)
+                        _stagePrimIdVar = DeclareBuiltInInput(_tUint, BuiltInPrimitiveId);
+                    else if (op.Type == DxbcOperandType.InputGsInstanceId && _hsInvocationIdVar == 0)
+                        _hsInvocationIdVar = DeclareBuiltInInput(_tUint, BuiltInInvocationId);
+                }
+            }
+
+            uint perVertStruct = AllocId();
+            Emit(_types, 30, perVertStruct, _tVec4);
+            Decorate(perVertStruct, DecBlock);
+            MemberDecorate(perVertStruct, 0u, DecBuiltIn, BuiltInPosition);
+            uint ptrPerVert = GetPointerType(ScOutput, perVertStruct);
+            _vsPerVertexVar = AllocId();
+            Emit(_types, 59, ptrPerVert, _vsPerVertexVar, ScOutput);
+            _interfaceVars.Add(_vsPerVertexVar);
+            _vsPositionShadowVar = AllocShadowVec4();
+
+            DeclareRasterizerStageOutputs(isVertexOrDomain: false);
+        }
+
+        private void DeclareDomainIo()
+        {
+            AddCapability(CapTessellation);
+            uint inCp = Math.Max(1u, _program.InputControlPoints);
+            DeclareIndexedStageInputs(inCp);
+            _dsTessCoordVar = DeclareBuiltInInput(_tVec3, BuiltInTessCoord);
+
+            uint outerIdx = 0u, innerIdx = 0u;
+            var seenPc = new HashSet<uint>();
+            foreach (var elem in _program.PatchConstants)
+            {
+                if (elem.SystemValue is DxbcSystemValue.FinalTriEdgeTessFactor or DxbcSystemValue.FinalQuadEdgeTessFactor or DxbcSystemValue.FinalLineDetailTessFactor
+                    || elem.SemanticName.Equals("SV_TessFactor", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_tessLevelOuterInVar == 0)
+                    {
+                        uint arr = GetArrayType(_tFloat, 4u);
+                        _tessLevelOuterInVar = DeclareBuiltInInput(arr, BuiltInTessLevelOuter);
+                        Decorate(_tessLevelOuterInVar, DecPatch);
+                    }
+                    _patchInputTessFactorMap[elem.Register] = (true, Math.Min(3u, outerIdx++));
+                    continue;
+                }
+                if (elem.SystemValue is DxbcSystemValue.FinalTriInsideTessFactor or DxbcSystemValue.FinalQuadInsideTessFactor or DxbcSystemValue.FinalLineDensityTessFactor
+                    || elem.SemanticName.Equals("SV_InsideTessFactor", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_tessLevelInnerInVar == 0)
+                    {
+                        uint arr = GetArrayType(_tFloat, 2u);
+                        _tessLevelInnerInVar = DeclareBuiltInInput(arr, BuiltInTessLevelInner);
+                        Decorate(_tessLevelInnerInVar, DecPatch);
+                    }
+                    _patchInputTessFactorMap[elem.Register] = (false, Math.Min(1u, innerIdx++));
+                    continue;
+                }
+                if (!seenPc.Add(elem.Register)) continue;
+                uint vecType = elem.ComponentType switch
+                {
+                    DxbcComponentType.UInt32 => _tUvec4,
+                    DxbcComponentType.SInt32 => _tIvec4,
+                    _ => _tVec4
+                };
+                uint ptr = GetPointerType(ScInput, vecType);
+                uint varId = AllocId();
+                Emit(_types, 59, ptr, varId, ScInput);
+                Decorate(varId, DecPatch);
+                Decorate(varId, DecLocation, elem.Register);
+                _interfaceVars.Add(varId);
+                _patchInputRegs[elem.Register] = new InputRegInfo(elem.Register, varId, elem.ComponentType);
+            }
+
+            foreach (var inst in _program.Instructions)
+            {
+                foreach (var op in inst.Operands)
+                {
+                    if (op.Type == DxbcOperandType.InputPrimitiveId && _stagePrimIdVar == 0)
+                        _stagePrimIdVar = DeclareBuiltInInput(_tUint, BuiltInPrimitiveId);
+                }
+            }
+
+            uint perVertStruct = AllocId();
+            Emit(_types, 30, perVertStruct, _tVec4);
+            Decorate(perVertStruct, DecBlock);
+            MemberDecorate(perVertStruct, 0u, DecBuiltIn, BuiltInPosition);
+            uint ptrPerVert = GetPointerType(ScOutput, perVertStruct);
+            _vsPerVertexVar = AllocId();
+            Emit(_types, 59, ptrPerVert, _vsPerVertexVar, ScOutput);
+            _interfaceVars.Add(_vsPerVertexVar);
+            _vsPositionShadowVar = AllocShadowVec4();
+
+            DeclareRasterizerStageOutputs(isVertexOrDomain: true);
+
+            if (_fallbackMdiMode)
+            {
+                if (_vsInstanceIndexVar == 0)
+                {
+                    _vsInstanceIndexVar = DeclareBuiltInInput(_tUint, BuiltInInstanceIndex);
+                }
+                uint ptrOutUint = GetPointerType(ScOutput, _tUint);
+                _mdiDrawIndexOutVar = AllocId();
+                Emit(_types, 59, ptrOutUint, _mdiDrawIndexOutVar, ScOutput);
+                EmitName(_mdiDrawIndexOutVar, "out_mdi_draw_index");
+                Decorate(_mdiDrawIndexOutVar, DecLocation, FallbackMdiDrawIndexLocation);
+                Decorate(_mdiDrawIndexOutVar, DecFlat);
+                _interfaceVars.Add(_mdiDrawIndexOutVar);
+            }
+        }
+
+        private void DeclareHullIo()
+        {
+            AddCapability(CapTessellation);
+            uint inCp = Math.Max(1u, _program.InputControlPoints);
+            uint outCp = Math.Max(1u, _program.OutputControlPoints);
+            DeclareIndexedStageInputs(inCp);
+            _hsInvocationIdVar = DeclareBuiltInInput(_tUint, BuiltInInvocationId);
+
+            foreach (var inst in _program.Instructions)
+            {
+                foreach (var op in inst.Operands)
+                {
+                    if (op.Type == DxbcOperandType.InputPrimitiveId && _stagePrimIdVar == 0)
+                        _stagePrimIdVar = DeclareBuiltInInput(_tUint, BuiltInPrimitiveId);
+                }
+            }
+
+            // Control point outputs (array of outCp)
+            var seenOut = new HashSet<uint>();
+            foreach (var elem in _program.Outputs)
+            {
+                if (elem.SystemValue == DxbcSystemValue.Position || elem.SemanticName.Equals("SV_Position", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_hsOutPerVertexArrayVar == 0)
+                    {
+                        uint perVertStruct = AllocId();
+                        Emit(_types, 30, perVertStruct, _tVec4);
+                        Decorate(perVertStruct, DecBlock);
+                        MemberDecorate(perVertStruct, 0u, DecBuiltIn, BuiltInPosition);
+                        uint pvOutArrType = GetArrayType(perVertStruct, outCp);
+                        uint pvOutPtrArr = GetPointerType(ScOutput, pvOutArrType);
+                        _hsOutPerVertexArrayVar = AllocId();
+                        Emit(_types, 59, pvOutPtrArr, _hsOutPerVertexArrayVar, ScOutput);
+                        _interfaceVars.Add(_hsOutPerVertexArrayVar);
+                    }
+                    _hsOutPositionReg = elem.Register;
+                    continue;
+                }
+                if (!seenOut.Add(elem.Register)) continue;
+                uint vecType = elem.ComponentType switch
+                {
+                    DxbcComponentType.UInt32 => _tUvec4,
+                    DxbcComponentType.SInt32 => _tIvec4,
+                    _ => _tVec4
+                };
+                uint arrType = GetArrayType(vecType, outCp);
+                uint ptrArr = GetPointerType(ScOutput, arrType);
+                uint varId = AllocId();
+                Emit(_types, 59, ptrArr, varId, ScOutput);
+                Decorate(varId, DecLocation, elem.Register);
+                _interfaceVars.Add(varId);
+                _hsOutputArrayRegs[elem.Register] = varId;
+                uint shadow = AllocShadowVec4();
+                _outputRegs[elem.Register] = new OutputRegInfo(elem.Register, varId, shadow, elem.ComponentType);
+            }
+
+            // Patch constant outputs (TessLevelOuter, TessLevelInner, and Patch varyings)
+            uint outerIdx = 0u, innerIdx = 0u;
+            var seenPc = new HashSet<uint>();
+            foreach (var elem in _program.PatchConstants)
+            {
+                if (elem.SystemValue is DxbcSystemValue.FinalTriEdgeTessFactor or DxbcSystemValue.FinalQuadEdgeTessFactor or DxbcSystemValue.FinalLineDetailTessFactor
+                    || elem.SemanticName.Equals("SV_TessFactor", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_tessLevelOuterOutVar == 0)
+                    {
+                        uint arr = GetArrayType(_tFloat, 4u);
+                        uint outerPtr = GetPointerType(ScOutput, arr);
+                        _tessLevelOuterOutVar = AllocId();
+                        Emit(_types, 59, outerPtr, _tessLevelOuterOutVar, ScOutput);
+                        Decorate(_tessLevelOuterOutVar, DecPatch);
+                        Decorate(_tessLevelOuterOutVar, DecBuiltIn, BuiltInTessLevelOuter);
+                        _interfaceVars.Add(_tessLevelOuterOutVar);
+                    }
+                    _hsPatchOutputTessFactorMap[elem.Register] = (true, Math.Min(3u, outerIdx++));
+                    continue;
+                }
+                if (elem.SystemValue is DxbcSystemValue.FinalTriInsideTessFactor or DxbcSystemValue.FinalQuadInsideTessFactor or DxbcSystemValue.FinalLineDensityTessFactor
+                    || elem.SemanticName.Equals("SV_InsideTessFactor", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_tessLevelInnerOutVar == 0)
+                    {
+                        uint arr = GetArrayType(_tFloat, 2u);
+                        uint innerPtr = GetPointerType(ScOutput, arr);
+                        _tessLevelInnerOutVar = AllocId();
+                        Emit(_types, 59, innerPtr, _tessLevelInnerOutVar, ScOutput);
+                        Decorate(_tessLevelInnerOutVar, DecPatch);
+                        Decorate(_tessLevelInnerOutVar, DecBuiltIn, BuiltInTessLevelInner);
+                        _interfaceVars.Add(_tessLevelInnerOutVar);
+                    }
+                    _hsPatchOutputTessFactorMap[elem.Register] = (false, Math.Min(1u, innerIdx++));
+                    continue;
+                }
+                if (!seenPc.Add(elem.Register)) continue;
+                uint vecType = elem.ComponentType switch
+                {
+                    DxbcComponentType.UInt32 => _tUvec4,
+                    DxbcComponentType.SInt32 => _tIvec4,
+                    _ => _tVec4
+                };
+                uint ptr = GetPointerType(ScOutput, vecType);
+                uint varId = AllocId();
+                Emit(_types, 59, ptr, varId, ScOutput);
+                Decorate(varId, DecPatch);
+                Decorate(varId, DecLocation, elem.Register);
+                _interfaceVars.Add(varId);
+                uint shadow = AllocShadowVec4();
+                _hsPatchOutputRegs[elem.Register] = new OutputRegInfo(elem.Register, varId, shadow, elem.ComponentType);
             }
         }
 
@@ -974,6 +1803,17 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 _inputRegs[elem.Register] = new InputRegInfo(elem.Register, varId, elem.ComponentType);
             }
 
+            if (_fallbackMdiMode)
+            {
+                uint ptrInUint = GetPointerType(ScInput, _tUint);
+                _mdiDrawIndexInVar = AllocId();
+                Emit(_types, 59, ptrInUint, _mdiDrawIndexInVar, ScInput);
+                EmitName(_mdiDrawIndexInVar, "in_mdi_draw_index");
+                Decorate(_mdiDrawIndexInVar, DecLocation, FallbackMdiDrawIndexLocation);
+                Decorate(_mdiDrawIndexInVar, DecFlat);
+                _interfaceVars.Add(_mdiDrawIndexInVar);
+            }
+
             // Fragment outputs (SV_Target0..N, SV_Depth)
             var seenOut = new HashSet<uint>();
             foreach (var elem in _program.Outputs)
@@ -1003,8 +1843,7 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 Emit(_types, 59, ptrOut, varId, ScOutput);
                 Decorate(varId, DecLocation, elem.Register);
                 _interfaceVars.Add(varId);
-                uint shadow = AllocId();
-                Emit(_funcVars, 59, _tPtrFuncVec4, shadow, ScFunction, _cVec4Zero);
+                uint shadow = AllocShadowVec4();
                 _outputRegs[elem.Register] = new OutputRegInfo(elem.Register, varId, shadow, elem.ComponentType);
             }
 
@@ -1093,34 +1932,101 @@ internal sealed class VulkanDxbcToSpirVTranslator
             _tempVars = new uint[count];
             for (int i = 0; i < count; i++)
             {
-                uint id = AllocId();
-                Emit(_funcVars, 59, _tPtrFuncVec4, id, ScFunction, _cVec4Zero);
-                _tempVars[i] = id;
+                _tempVars[i] = AllocShadowVec4();
             }
 
             foreach (var it in _program.IndexableTemps)
             {
                 uint len = Math.Max(1u, it.RegisterCount);
                 uint arrType = GetArrayType(_tVec4, len);
-                uint ptrArr = GetPointerType(ScFunction, arrType);
+                uint ptrArr = GetPointerType(TempStorageClass, arrType);
                 uint nullInit = AllocId();
                 Emit(_types, 46, arrType, nullInit); // OpConstantNull
                 uint varId = AllocId();
-                Emit(_funcVars, 59, ptrArr, varId, ScFunction, nullInit);
-                _indexableTemps[it.Index] = (varId, _tPtrFuncVec4, len);
+                Emit(TempVarTarget, 59, ptrArr, varId, TempStorageClass, nullInit);
+                _indexableTemps[it.Index] = (varId, TempPtrVec4Type, len);
             }
         }
 
         private void FlushOutputs()
         {
-            if (_program.Stage == DxbcShaderStage.Vertex && _vsPerVertexVar != 0 && _vsPositionShadowVar != 0)
+            if (_inSubroutine) return;
+
+            if (_program.Stage == DxbcShaderStage.Hull)
             {
-                uint posVal = AllocId();
-                Emit(_funcBody, 61u, _tVec4, posVal, _vsPositionShadowVar);
-                uint ptrPos = AllocId();
-                Emit(_funcBody, 65u, GetPointerType(ScOutput, _tVec4), ptrPos, _vsPerVertexVar, _cInt0);
-                Emit(_funcBody, 62u, ptrPos, posVal);
+                if (_inHullPatchConstantPhase)
+                {
+                    foreach (var outInfo in _hsPatchOutputRegs.Values)
+                    {
+                        uint val = AllocId();
+                        Emit(_funcBody, 61u, _tVec4, val, outInfo.ShadowVarId);
+                        if (outInfo.CompType == DxbcComponentType.UInt32) Emit(_funcBody, 62u, outInfo.GlobalVarId, Bitcast(_tUvec4, val));
+                        else if (outInfo.CompType == DxbcComponentType.SInt32) Emit(_funcBody, 62u, outInfo.GlobalVarId, Bitcast(_tIvec4, val));
+                        else Emit(_funcBody, 62u, outInfo.GlobalVarId, val);
+                    }
+                }
+                else
+                {
+                    uint invId = AllocId();
+                    Emit(_funcBody, 61u, _tUint, invId, _hsInvocationIdVar);
+                    if (_hsOutPerVertexArrayVar != 0 && _vsPositionShadowVar != 0)
+                    {
+                        uint posVal = AllocId();
+                        Emit(_funcBody, 61u, _tVec4, posVal, _vsPositionShadowVar);
+                        uint ptrPos = AllocId();
+                        Emit(_funcBody, 65u, GetPointerType(ScOutput, _tVec4), ptrPos, _hsOutPerVertexArrayVar, invId, _cInt0);
+                        Emit(_funcBody, 62u, ptrPos, posVal);
+                    }
+                    foreach (var outInfo in _outputRegs.Values)
+                    {
+                        uint val = AllocId();
+                        Emit(_funcBody, 61u, _tVec4, val, outInfo.ShadowVarId);
+                        uint elemType = outInfo.CompType switch
+                        {
+                            DxbcComponentType.UInt32 => _tUvec4,
+                            DxbcComponentType.SInt32 => _tIvec4,
+                            _ => _tVec4
+                        };
+                        uint ptrElem = AllocId();
+                        Emit(_funcBody, 65u, GetPointerType(ScOutput, elemType), ptrElem, outInfo.GlobalVarId, invId);
+                        Emit(_funcBody, 62u, ptrElem, elemType == _tVec4 ? val : Bitcast(elemType, val));
+                    }
+                }
+                return;
             }
+
+            if (_program.Stage is DxbcShaderStage.Vertex or DxbcShaderStage.Geometry or DxbcShaderStage.Domain)
+            {
+                if (_vsPerVertexVar != 0 && _vsPositionShadowVar != 0)
+                {
+                    uint posVal = AllocId();
+                    Emit(_funcBody, 61u, _tVec4, posVal, _vsPositionShadowVar);
+                    uint ptrPos = AllocId();
+                    Emit(_funcBody, 65u, GetPointerType(ScOutput, _tVec4), ptrPos, _vsPerVertexVar, _cInt0);
+                    Emit(_funcBody, 62u, ptrPos, posVal);
+                }
+                if (_outLayerVar != 0 && _outLayerShadowVar != 0)
+                {
+                    uint lv = AllocId(); Emit(_funcBody, 61u, _tVec4, lv, _outLayerShadowVar);
+                    uint lvi = Bitcast(_tIvec4, lv);
+                    uint sx = AllocId(); Emit(_funcBody, 81u, _tInt, sx, lvi, 0u);
+                    Emit(_funcBody, 62u, _outLayerVar, sx);
+                }
+                if (_outViewportVar != 0 && _outViewportShadowVar != 0)
+                {
+                    uint vv = AllocId(); Emit(_funcBody, 61u, _tVec4, vv, _outViewportShadowVar);
+                    uint vvi = Bitcast(_tIvec4, vv);
+                    uint sx = AllocId(); Emit(_funcBody, 81u, _tInt, sx, vvi, 0u);
+                    Emit(_funcBody, 62u, _outViewportVar, sx);
+                }
+                if (_mdiDrawIndexOutVar != 0 && _vsInstanceIndexVar != 0)
+                {
+                    uint instIdx = AllocId();
+                    Emit(_funcBody, 61u, _tUint, instIdx, _vsInstanceIndexVar);
+                    Emit(_funcBody, 62u, _mdiDrawIndexOutVar, instIdx);
+                }
+            }
+
             foreach (var outInfo in _outputRegs.Values)
             {
                 uint val = AllocId();
@@ -1140,12 +2046,179 @@ internal sealed class VulkanDxbcToSpirVTranslator
             }
         }
 
-        private void EmitInstructions()
+        private void EmitSubroutinesAndMainBody(uint tFn)
         {
-            foreach (var inst in _program.Instructions)
+            if (_program.Stage == DxbcShaderStage.Hull)
             {
-                EmitInstruction(inst);
+                EmitHullStageBody();
+                return;
             }
+
+            var labels = new List<(uint LabelId, int StartIdx, int EndIdx)>();
+            int mainEnd = _program.Instructions.Count;
+            for (int i = 0; i < _program.Instructions.Count; i++)
+            {
+                if (_program.Instructions[i].Opcode == DxbcOpcode.Label)
+                {
+                    if (labels.Count == 0)
+                    {
+                        mainEnd = i;
+                    }
+                    else
+                    {
+                        var prev = labels[^1];
+                        labels[^1] = (prev.LabelId, prev.StartIdx, i);
+                    }
+                    uint lblId = _program.Instructions[i].Operands.Length > 0 && _program.Instructions[i].Operands[0].Indices.Length > 0
+                        ? _program.Instructions[i].Operands[0].Indices[0].Immediate
+                        : (uint)labels.Count;
+                    labels.Add((lblId, i + 1, _program.Instructions.Count));
+                    _labelFnIds[lblId] = AllocId();
+                }
+            }
+
+            // Emit subroutines first into _subroutineWords
+            if (labels.Count > 0)
+            {
+                var savedBody = new List<uint>();
+                foreach (var lbl in labels)
+                {
+                    savedBody.Clear();
+                    var orig = _funcBody;
+                    _inSubroutine = true;
+                    _blockTerminated = false;
+                    // Redirect into _funcBody temporarily by swapping contents cleanly
+                    int mark = _funcBody.Count;
+                    for (int i = lbl.StartIdx; i < lbl.EndIdx; i++)
+                    {
+                        EmitInstruction(_program.Instructions[i]);
+                    }
+                    if (!_blockTerminated)
+                    {
+                        Emit(_funcBody, 253); // OpReturn
+                    }
+                    Emit(_subroutineWords, 54, _tVoid, _labelFnIds[lbl.LabelId], 0u, tFn);
+                    Emit(_subroutineWords, 248, AllocId());
+                    for (int w = mark; w < _funcBody.Count; w++)
+                    {
+                        _subroutineWords.Add(_funcBody[w]);
+                    }
+                    _funcBody.RemoveRange(mark, _funcBody.Count - mark);
+                    Emit(_subroutineWords, 56); // OpFunctionEnd
+                }
+                _inSubroutine = false;
+            }
+
+            _blockTerminated = false;
+            for (int i = 0; i < mainEnd; i++)
+            {
+                EmitInstruction(_program.Instructions[i]);
+            }
+            if (!_blockTerminated)
+            {
+                if (_program.Stage != DxbcShaderStage.Geometry)
+                {
+                    FlushOutputs();
+                }
+                Emit(_funcBody, 253); // OpReturn
+            }
+        }
+
+        private void EmitHullStageBody()
+        {
+            int cpStart = -1, cpEnd = -1;
+            var patchPhases = new List<(int Start, int End)>();
+            int curPhase = 0; // 1=cp, 2=fork/join
+            int phaseStart = 0;
+            for (int i = 0; i < _program.Instructions.Count; i++)
+            {
+                uint op = _program.Instructions[i].Opcode;
+                if (op is DxbcOpcode.HsDecls or DxbcOpcode.HsControlPointPhase or DxbcOpcode.HsForkPhase or DxbcOpcode.HsJoinPhase)
+                {
+                    ClosePhase(i);
+                    curPhase = op switch
+                    {
+                        DxbcOpcode.HsControlPointPhase => 1,
+                        DxbcOpcode.HsForkPhase or DxbcOpcode.HsJoinPhase => 2,
+                        _ => 0
+                    };
+                    phaseStart = i + 1;
+                }
+            }
+            ClosePhase(_program.Instructions.Count);
+            void ClosePhase(int end)
+            {
+                if (curPhase == 1) { cpStart = phaseStart; cpEnd = end; }
+                else if (curPhase == 2) patchPhases.Add((phaseStart, end));
+            }
+
+            _inHullPatchConstantPhase = false;
+            if (cpStart >= 0)
+            {
+                _blockTerminated = false;
+                for (int i = cpStart; i < cpEnd; i++)
+                {
+                    if (_program.Instructions[i].Opcode == DxbcOpcode.Ret) break;
+                    EmitInstruction(_program.Instructions[i]);
+                }
+                FlushOutputs();
+            }
+            else
+            {
+                // Default pass-through copy: vocp[InvocationId][reg] = vicp[InvocationId][reg]
+                uint invId = AllocId();
+                Emit(_funcBody, 61u, _tUint, invId, _hsInvocationIdVar);
+                foreach (var (reg, outInfo) in _outputRegs)
+                {
+                    if (_indexedInputRegs.TryGetValue(reg, out var inInfo))
+                    {
+                        uint v = LoadIndexedInput(inInfo, invId);
+                        Emit(_funcBody, 62u, outInfo.ShadowVarId, v);
+                    }
+                }
+                if (_hsOutPerVertexArrayVar != 0 && _inPerVertexArrayVar != 0 && _vsPositionShadowVar != 0)
+                {
+                    uint ptrInPos = AllocId();
+                    Emit(_funcBody, 65u, GetPointerType(ScInput, _tVec4), ptrInPos, _inPerVertexArrayVar, invId, _cInt0);
+                    uint posV = AllocId();
+                    Emit(_funcBody, 61u, _tVec4, posV, ptrInPos);
+                    Emit(_funcBody, 62u, _vsPositionShadowVar, posV);
+                }
+                FlushOutputs();
+            }
+
+            if (patchPhases.Count > 0)
+            {
+                // Synchronize control point outputs before patch-constant evaluation
+                Emit(_funcBody, 224u, ConstU32(2u), ConstU32(2u), ConstU32(0u)); // OpControlBarrier Workgroup
+                uint invId = AllocId();
+                Emit(_funcBody, 61u, _tUint, invId, _hsInvocationIdVar);
+                uint isZero = AllocId();
+                Emit(_funcBody, 170u, _tBool, isZero, invId, _cUint0);
+                uint thenLabel = AllocId();
+                uint mergeLabel = AllocId();
+                Emit(_funcBody, 247u, mergeLabel, 0u);
+                Emit(_funcBody, 250u, isZero, thenLabel, mergeLabel);
+                Emit(_funcBody, 248u, thenLabel);
+
+                _inHullPatchConstantPhase = true;
+                foreach (var (start, end) in patchPhases)
+                {
+                    _blockTerminated = false;
+                    for (int i = start; i < end; i++)
+                    {
+                        if (_program.Instructions[i].Opcode == DxbcOpcode.Ret) break;
+                        EmitInstruction(_program.Instructions[i]);
+                    }
+                }
+                FlushOutputs();
+                _inHullPatchConstantPhase = false;
+                Emit(_funcBody, 249u, mergeLabel);
+                Emit(_funcBody, 248u, mergeLabel);
+            }
+
+            Emit(_funcBody, 253); // OpReturn
+            _blockTerminated = true;
         }
 
         private void EmitInstruction(DxbcInstruction inst)
@@ -1181,6 +2254,32 @@ internal sealed class VulkanDxbcToSpirVTranslator
             switch (inst.Opcode)
             {
                 case DxbcOpcode.Nop:
+                case DxbcOpcode.Label:
+                case DxbcOpcode.HsDecls:
+                case DxbcOpcode.HsControlPointPhase:
+                case DxbcOpcode.HsForkPhase:
+                case DxbcOpcode.HsJoinPhase:
+                    return;
+                case DxbcOpcode.Call:
+                    EmitCall(inst);
+                    return;
+                case DxbcOpcode.CallC:
+                    EmitCallC(inst);
+                    return;
+                case DxbcOpcode.Emit:
+                case DxbcOpcode.EmitStream:
+                    FlushOutputs();
+                    Emit(_funcBody, 218u); // OpEmitVertex
+                    return;
+                case DxbcOpcode.Cut:
+                case DxbcOpcode.CutStream:
+                    Emit(_funcBody, 219u); // OpEndPrimitive
+                    return;
+                case DxbcOpcode.EmitThenCut:
+                case DxbcOpcode.EmitThenCutStream:
+                    FlushOutputs();
+                    Emit(_funcBody, 218u); // OpEmitVertex
+                    Emit(_funcBody, 219u); // OpEndPrimitive
                     return;
                 case DxbcOpcode.Ret:
                     FlushOutputs();
@@ -1454,8 +2553,19 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 case DxbcOpcode.ResInfo:
                     EmitResInfo(inst);
                     return;
+                case DxbcOpcode.BufInfo:
+                    EmitBufInfo(inst);
+                    return;
                 case DxbcOpcode.SampleInfo:
                     EmitSampleInfo(inst);
+                    return;
+                case DxbcOpcode.SamplePos:
+                    EmitSamplePos(inst);
+                    return;
+                case DxbcOpcode.EvalCentroid:
+                case DxbcOpcode.EvalSampleIndex:
+                case DxbcOpcode.EvalSnapped:
+                    EmitEval(inst);
                     return;
                 case DxbcOpcode.Lod:
                     EmitLod(inst);
@@ -1501,6 +2611,12 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 case DxbcOpcode.ImmAtomicUMin:
                 case DxbcOpcode.ImmAtomicUMax:
                     EmitAtomic(inst);
+                    return;
+                case DxbcOpcode.ImmAtomicAlloc:
+                    EmitAtomicCounter(inst, isAlloc: true);
+                    return;
+                case DxbcOpcode.ImmAtomicConsume:
+                    EmitAtomicCounter(inst, isAlloc: false);
                     return;
                 default:
                     throw new NotSupportedException($"Unsupported DXBC opcode {inst.Opcode} in {_program.Stage} shader.");
@@ -1563,13 +2679,27 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 case DxbcOperandType.ConstantBuffer:
                 {
                     int slot = (int)op.Indices[0].Immediate;
+                    if (_fallbackMdiMode && slot == 1 && _mdiDrawDataSsboVar != 0)
+                    {
+                        uint drawIdx = AllocId();
+                        uint drawIdxVar = _program.Stage == DxbcShaderStage.Vertex ? _vsInstanceIndexVar : _mdiDrawIndexInVar;
+                        Emit(_funcBody, 61u, _tUint, drawIdx, drawIdxVar);
+                        uint elemIdx = EvalIndexUint(op.Indices[1]);
+                        uint drawBase = AllocId();
+                        Emit(_funcBody, 132u, _tUint, drawBase, drawIdx, ConstU32(FallbackMdiDrawDataStrideUInts));
+                        uint elemWords = AllocId();
+                        Emit(_funcBody, 196u, _tUint, elemWords, elemIdx, ConstU32(2u));
+                        uint wordBase = AllocId();
+                        Emit(_funcBody, 128u, _tUint, wordBase, drawBase, elemWords);
+                        return LoadSsboVec4(_mdiDrawDataSsboVar, wordBase);
+                    }
                     if (!_cbVars.TryGetValue(slot, out var cb))
                     {
                         throw new InvalidDataException($"DXBC references undeclared constant buffer cb{slot}.");
                     }
-                    uint elemIdx = EvalIndexUint(op.Indices[1]);
+                    uint cbElemIdx = EvalIndexUint(op.Indices[1]);
                     uint ptr = AllocId();
-                    Emit(_funcBody, 65u, _tPtrUnifVec4, ptr, cb.VarId, _cInt0, elemIdx);
+                    Emit(_funcBody, 65u, _tPtrUnifVec4, ptr, cb.VarId, _cInt0, cbElemIdx);
                     uint val = AllocId();
                     Emit(_funcBody, 61u, _tVec4, val, ptr);
                     return val;
@@ -1589,8 +2719,98 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 }
                 case DxbcOperandType.Input:
                 {
+                    if (op.Indices.Length >= 2)
+                    {
+                        uint vtxIdx = EvalIndexUint(op.Indices[0]);
+                        uint reg2d = op.Indices[1].Immediate;
+                        return LoadIndexedInputRegister(vtxIdx, reg2d);
+                    }
                     uint reg = op.Indices[0].Immediate;
                     return LoadInputRegister(reg);
+                }
+                case DxbcOperandType.InputControlPoint:
+                {
+                    uint cpIdx = EvalIndexUint(op.Indices[0]);
+                    uint reg = op.Indices[1].Immediate;
+                    return LoadIndexedInputRegister(cpIdx, reg);
+                }
+                case DxbcOperandType.OutputControlPoint:
+                {
+                    uint cpIdx = EvalIndexUint(op.Indices[0]);
+                    uint reg = op.Indices[1].Immediate;
+                    if (_hsOutPerVertexArrayVar != 0 && reg == _hsOutPositionReg)
+                    {
+                        uint ptr = AllocId();
+                        Emit(_funcBody, 65u, GetPointerType(ScOutput, _tVec4), ptr, _hsOutPerVertexArrayVar, cpIdx, _cInt0);
+                        uint v = AllocId(); Emit(_funcBody, 61u, _tVec4, v, ptr);
+                        return v;
+                    }
+                    if (_outputRegs.TryGetValue(reg, out var outInfo))
+                    {
+                        uint elemType = outInfo.CompType switch
+                        {
+                            DxbcComponentType.UInt32 => _tUvec4,
+                            DxbcComponentType.SInt32 => _tIvec4,
+                            _ => _tVec4
+                        };
+                        uint ptr = AllocId();
+                        Emit(_funcBody, 65u, GetPointerType(ScOutput, elemType), ptr, outInfo.GlobalVarId, cpIdx);
+                        uint v = AllocId(); Emit(_funcBody, 61u, elemType, v, ptr);
+                        return elemType == _tVec4 ? v : Bitcast(_tVec4, v);
+                    }
+                    return _cVec4Zero;
+                }
+                case DxbcOperandType.InputPatchConstant:
+                {
+                    uint reg = op.Indices[0].Immediate;
+                    if (_patchInputTessFactorMap.TryGetValue(reg, out var tf))
+                    {
+                        uint arrVar = tf.IsOuter ? _tessLevelOuterInVar : _tessLevelInnerInVar;
+                        uint ptr = AllocId();
+                        Emit(_funcBody, 65u, GetPointerType(ScInput, _tFloat), ptr, arrVar, ConstU32(tf.Index));
+                        uint f = AllocId(); Emit(_funcBody, 61u, _tFloat, f, ptr);
+                        uint id = AllocId(); Emit(_funcBody, 80u, _tVec4, id, f, _cFloat0, _cFloat0, _cFloat0);
+                        return id;
+                    }
+                    if (_patchInputRegs.TryGetValue(reg, out var pcInfo))
+                    {
+                        uint loadType = pcInfo.CompType switch
+                        {
+                            DxbcComponentType.UInt32 => _tUvec4,
+                            DxbcComponentType.SInt32 => _tIvec4,
+                            _ => _tVec4
+                        };
+                        uint v = AllocId(); Emit(_funcBody, 61u, loadType, v, pcInfo.VarId);
+                        return loadType == _tVec4 ? v : Bitcast(_tVec4, v);
+                    }
+                    return _cVec4Zero;
+                }
+                case DxbcOperandType.InputDomainPoint:
+                {
+                    uint v3 = AllocId(); Emit(_funcBody, 61u, _tVec3, v3, _dsTessCoordVar);
+                    uint x = AllocId(); Emit(_funcBody, 81u, _tFloat, x, v3, 0u);
+                    uint y = AllocId(); Emit(_funcBody, 81u, _tFloat, y, v3, 1u);
+                    uint z = AllocId(); Emit(_funcBody, 81u, _tFloat, z, v3, 2u);
+                    uint id = AllocId(); Emit(_funcBody, 80u, _tVec4, id, x, y, z, _cFloat0);
+                    return id;
+                }
+                case DxbcOperandType.OutputControlPointId:
+                case DxbcOperandType.InputGsInstanceId:
+                {
+                    uint v = AllocId(); Emit(_funcBody, 61u, _tUint, v, _hsInvocationIdVar);
+                    return PlaceScalarUintAtComponent(v, 0u);
+                }
+                case DxbcOperandType.InputPrimitiveId:
+                {
+                    uint primVar = _stagePrimIdVar != 0 ? _stagePrimIdVar : _psPrimIdVar;
+                    if (primVar == 0) primVar = DeclareBuiltInInput(_tUint, BuiltInPrimitiveId);
+                    uint v = AllocId(); Emit(_funcBody, 61u, _tUint, v, primVar);
+                    return PlaceScalarUintAtComponent(v, 0u);
+                }
+                case DxbcOperandType.InputForkInstanceId:
+                case DxbcOperandType.InputJoinInstanceId:
+                {
+                    return _cVec4Zero;
                 }
                 case DxbcOperandType.InputThreadId:
                 {
@@ -1626,6 +2846,36 @@ internal sealed class VulkanDxbcToSpirVTranslator
             uint z = AllocId(); Emit(_funcBody, 81u, _tUint, z, uvec3Id, 2u);
             uint uv4 = AllocId(); Emit(_funcBody, 80u, _tUvec4, uv4, x, y, z, _cUint0);
             return Bitcast(_tVec4, uv4);
+        }
+
+        private uint LoadIndexedInputRegister(uint idxId, uint reg)
+        {
+            if (_inPerVertexArrayVar != 0 && reg == _inPositionReg)
+            {
+                uint ptr = AllocId();
+                Emit(_funcBody, 65u, GetPointerType(ScInput, _tVec4), ptr, _inPerVertexArrayVar, idxId, _cInt0);
+                uint v = AllocId(); Emit(_funcBody, 61u, _tVec4, v, ptr);
+                return v;
+            }
+            if (_indexedInputRegs.TryGetValue(reg, out var info))
+            {
+                return LoadIndexedInput(info, idxId);
+            }
+            return _cVec4Zero;
+        }
+
+        private uint LoadIndexedInput(InputRegInfo info, uint idxId)
+        {
+            uint loadType = info.CompType switch
+            {
+                DxbcComponentType.UInt32 => _tUvec4,
+                DxbcComponentType.SInt32 => _tIvec4,
+                _ => _tVec4
+            };
+            uint ptr = AllocId();
+            Emit(_funcBody, 65u, GetPointerType(ScInput, loadType), ptr, info.VarId, idxId);
+            uint v = AllocId(); Emit(_funcBody, 61u, loadType, v, ptr);
+            return loadType == _tVec4 ? v : Bitcast(_tVec4, v);
         }
 
         private uint LoadInputRegister(uint reg)
@@ -1835,10 +3085,53 @@ internal sealed class VulkanDxbcToSpirVTranslator
             if (dst.Type == DxbcOperandType.Output)
             {
                 uint reg = dst.Indices[0].Immediate;
-                if (_program.Stage == DxbcShaderStage.Vertex && reg == _vsPositionReg)
+                if (_program.Stage == DxbcShaderStage.Hull)
                 {
-                    StoreMaskedVec4(_vsPositionShadowVar, _tVec4, valVec4, mask);
+                    if (_inHullPatchConstantPhase)
+                    {
+                        if (_hsPatchOutputTessFactorMap.TryGetValue(reg, out var tf))
+                        {
+                            uint arrVar = tf.IsOuter ? _tessLevelOuterOutVar : _tessLevelInnerOutVar;
+                            uint sx = AllocId(); Emit(_funcBody, 81u, _tFloat, sx, valVec4, 0u);
+                            uint ptr = AllocId();
+                            Emit(_funcBody, 65u, GetPointerType(ScOutput, _tFloat), ptr, arrVar, ConstU32(tf.Index));
+                            Emit(_funcBody, 62u, ptr, sx);
+                            return;
+                        }
+                        if (_hsPatchOutputRegs.TryGetValue(reg, out var pcOut))
+                        {
+                            StoreMaskedVec4(pcOut.ShadowVarId, _tVec4, valVec4, mask);
+                        }
+                        return;
+                    }
+                    if (reg == _hsOutPositionReg && _vsPositionShadowVar != 0)
+                    {
+                        StoreMaskedVec4(_vsPositionShadowVar, _tVec4, valVec4, mask);
+                        return;
+                    }
+                    if (_outputRegs.TryGetValue(reg, out var hsOut))
+                    {
+                        StoreMaskedVec4(hsOut.ShadowVarId, _tVec4, valVec4, mask);
+                    }
                     return;
+                }
+                if (_program.Stage is DxbcShaderStage.Vertex or DxbcShaderStage.Geometry or DxbcShaderStage.Domain)
+                {
+                    if (reg == _vsPositionReg && _vsPositionShadowVar != 0)
+                    {
+                        StoreMaskedVec4(_vsPositionShadowVar, _tVec4, valVec4, mask);
+                        return;
+                    }
+                    if (reg == _outLayerReg && _outLayerShadowVar != 0)
+                    {
+                        StoreMaskedVec4(_outLayerShadowVar, _tVec4, valVec4, mask);
+                        return;
+                    }
+                    if (reg == _outViewportReg && _outViewportShadowVar != 0)
+                    {
+                        StoreMaskedVec4(_outViewportShadowVar, _tVec4, valVec4, mask);
+                        return;
+                    }
                 }
                 if (_outputRegs.TryGetValue(reg, out var outInfo))
                 {
@@ -2605,15 +3898,42 @@ internal sealed class VulkanDxbcToSpirVTranslator
 
         private void EmitSample(DxbcInstruction inst)
         {
-            var srv = RequireSrv(inst.Operands[2]);
             uint sampVar = RequireSampler(inst.Operands[3]);
-            uint img = AllocId(); Emit(_funcBody, 61u, srv.ImageTypeId, img, srv.VarId);
             uint samp = AllocId(); Emit(_funcBody, 61u, _tSampler, samp, sampVar);
-            uint combined = AllocId(); Emit(_funcBody, 86u, srv.SampledImageTypeId, combined, img, samp);
+            DxbcResourceDimension dim;
+            uint combined;
+
+            if (_fallbackMdiMode && _fallbackBindless && _bindlessTextures2DVar != 0 &&
+                inst.Operands[2].Type == DxbcOperandType.Resource &&
+                inst.Operands[2].Indices.Length > 0 &&
+                TryGetBindlessFallbackTexWordOffset((int)inst.Operands[2].Indices[0].Immediate, out uint texWordOff))
+            {
+                dim = DxbcResourceDimension.Texture2D;
+                uint drawIdx = AllocId(); Emit(_funcBody, 61u, _tUint, drawIdx, _mdiDrawIndexInVar);
+                uint drawBase = AllocId(); Emit(_funcBody, 132u, _tUint, drawBase, drawIdx, ConstU32(FallbackMdiDrawDataStrideUInts));
+                uint wordAddr = AllocId(); Emit(_funcBody, 128u, _tUint, wordAddr, drawBase, ConstU32(texWordOff));
+                uint idxPtr = AllocId(); Emit(_funcBody, 65u, _tPtrUnifUint, idxPtr, _mdiDrawDataSsboVar, _cInt0, wordAddr);
+                uint texIdx = AllocId(); Emit(_funcBody, 61u, _tUint, texIdx, idxPtr);
+                Decorate(texIdx, DecNonUniform);
+
+                uint ptrImg = AllocId(); Emit(_funcBody, 65u, GetPointerType(ScUniformConstant, _bindlessImageType2D), ptrImg, _bindlessTextures2DVar, texIdx);
+                Decorate(ptrImg, DecNonUniform);
+                uint img = AllocId(); Emit(_funcBody, 61u, _bindlessImageType2D, img, ptrImg);
+                Decorate(img, DecNonUniform);
+                combined = AllocId(); Emit(_funcBody, 86u, _bindlessSampledImageType2D, combined, img, samp);
+                Decorate(combined, DecNonUniform);
+            }
+            else
+            {
+                var srv = RequireSrv(inst.Operands[2]);
+                dim = srv.Dimension;
+                uint img = AllocId(); Emit(_funcBody, 61u, srv.ImageTypeId, img, srv.VarId);
+                combined = AllocId(); Emit(_funcBody, 86u, srv.SampledImageTypeId, combined, img, samp);
+            }
 
             uint coordFull = LoadFloat4(inst.Operands[1]);
-            uint coord = ExtractCoordVector(coordFull, srv.Dimension, out _);
-            uint constOffset = inst.HasTexOffset ? MakeConstTexOffset(inst, srv.Dimension) : 0u;
+            uint coord = ExtractCoordVector(coordFull, dim, out _);
+            uint constOffset = inst.HasTexOffset ? MakeConstTexOffset(inst, dim) : 0u;
             bool forceExplicitLod = _program.Stage != DxbcShaderStage.Pixel;
 
             uint rawResult;
@@ -2653,8 +3973,8 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 {
                     uint ddxFull = LoadFloat4(inst.Operands[4]);
                     uint ddyFull = LoadFloat4(inst.Operands[5]);
-                    uint ddx = ExtractDerivVector(ddxFull, srv.Dimension);
-                    uint ddy = ExtractDerivVector(ddyFull, srv.Dimension);
+                    uint ddx = ExtractDerivVector(ddxFull, dim);
+                    uint ddy = ExtractDerivVector(ddyFull, dim);
                     rawResult = AllocId();
                     if (constOffset != 0) Emit(_funcBody, 88u, _tVec4, rawResult, combined, coord, 0xCu, ddx, ddy, constOffset);
                     else Emit(_funcBody, 88u, _tVec4, rawResult, combined, coord, 0x4u, ddx, ddy);
@@ -2818,60 +4138,131 @@ internal sealed class VulkanDxbcToSpirVTranslator
         private uint ShuffleIvec2(uint ivec4Id) { uint id = AllocId(); Emit(_funcBody, 79u, _tIvec2, id, ivec4Id, ivec4Id, 0u, 1u); return id; }
         private uint ShuffleIvec3(uint ivec4Id) { uint id = AllocId(); Emit(_funcBody, 79u, _tIvec3, id, ivec4Id, ivec4Id, 0u, 1u, 2u); return id; }
 
+        private void EmitCall(DxbcInstruction inst)
+        {
+            uint lblId = inst.Operands.Length > 0 && inst.Operands[0].Indices.Length > 0 ? inst.Operands[0].Indices[0].Immediate : 0u;
+            if (!_labelFnIds.TryGetValue(lblId, out uint fnId))
+            {
+                throw new InvalidDataException($"DXBC call references undeclared label l{lblId}.");
+            }
+            uint res = AllocId();
+            Emit(_funcBody, 57u, _tVoid, res, fnId); // OpFunctionCall
+        }
+
+        private void EmitCallC(DxbcInstruction inst)
+        {
+            uint lblId = inst.Operands.Length > 1 && inst.Operands[1].Indices.Length > 0 ? inst.Operands[1].Indices[0].Immediate : 0u;
+            if (!_labelFnIds.TryGetValue(lblId, out uint fnId))
+            {
+                throw new InvalidDataException($"DXBC callc references undeclared label l{lblId}.");
+            }
+            uint cond = EvalBranchCondition(inst.Operands[0], inst.TestNonZero);
+            uint callLabel = AllocId();
+            uint mergeLabel = AllocId();
+            Emit(_funcBody, 247u, mergeLabel, 0u);
+            Emit(_funcBody, 250u, cond, callLabel, mergeLabel);
+            Emit(_funcBody, 248u, callLabel);
+            uint res = AllocId();
+            Emit(_funcBody, 57u, _tVoid, res, fnId);
+            Emit(_funcBody, 249u, mergeLabel);
+            Emit(_funcBody, 248u, mergeLabel);
+            _blockTerminated = false;
+        }
+
         private void EmitResInfo(DxbcInstruction inst)
         {
-            var srv = RequireSrv(inst.Operands[2]);
+            var resOp = inst.Operands[2];
             uint mip = LoadScalarInt(inst.Operands[1]);
-            uint img = AllocId(); Emit(_funcBody, 61u, srv.ImageTypeId, img, srv.VarId);
-            uint levels = AllocId(); Emit(_funcBody, 106u, _tUint, levels, img);
+            uint w = _cUint0, h = _cUint0, d = _cUint0, levels = _cUint0;
 
-            uint w = _cUint0, h = _cUint0, d = _cUint0;
-            switch (srv.Dimension)
+            if (resOp.Type == DxbcOperandType.UnorderedAccessView)
             {
-                case DxbcResourceDimension.Texture1D:
-                    w = AllocId(); Emit(_funcBody, 103u, _tUint, w, img, mip);
-                    break;
-                case DxbcResourceDimension.Texture1DArray:
+                int slot = (int)resOp.Indices[0].Immediate;
+                if (!_uavResources.TryGetValue(slot, out var uav))
+                    throw new InvalidDataException($"DXBC resinfo references undeclared UAV u{slot}.");
+
+                if (uav.IsBufferSsbo)
                 {
-                    uint sz = AllocId(); Emit(_funcBody, 103u, _tUvec2, sz, img, mip);
-                    w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
-                    h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
-                    break;
+                    uint wordLen = AllocId(); Emit(_funcBody, 268u, _tUint, wordLen, uav.VarId, 0u); // OpArrayLength
+                    uint strideWords = Math.Max(1u, uav.Stride / 4u);
+                    w = strideWords > 1u ? EmitUDivConst(wordLen, strideWords) : wordLen;
+                    levels = _cUint0;
                 }
-                case DxbcResourceDimension.Texture2D:
-                case DxbcResourceDimension.TextureCube:
+                else
                 {
-                    uint sz = AllocId(); Emit(_funcBody, 103u, _tUvec2, sz, img, mip);
-                    w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
-                    h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
-                    break;
-                }
-                case DxbcResourceDimension.Texture2DArray:
-                case DxbcResourceDimension.Texture3D:
-                case DxbcResourceDimension.TextureCubeArray:
-                {
-                    uint sz = AllocId(); Emit(_funcBody, 103u, _tUvec3, sz, img, mip);
-                    w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
-                    h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
-                    d = AllocId(); Emit(_funcBody, 81u, _tUint, d, sz, 2u);
-                    break;
-                }
-                case DxbcResourceDimension.Texture2DMultisample:
-                {
-                    uint sz = AllocId(); Emit(_funcBody, 104u, _tUvec2, sz, img);
-                    w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
-                    h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
+                    uint img = AllocId(); Emit(_funcBody, 61u, uav.ImageTypeId, img, uav.VarId);
                     levels = ConstU32(1u);
-                    break;
+                    EmitQueryStorageImageSize(uav.Dimension, img, out w, out h, out d);
                 }
-                default:
-                    throw new NotSupportedException($"Unsupported DXBC resinfo dimension {srv.Dimension}.");
+            }
+            else
+            {
+                var srv = RequireSrv(resOp);
+                if (srv.IsBufferSsbo)
+                {
+                    uint wordLen = AllocId(); Emit(_funcBody, 268u, _tUint, wordLen, srv.VarId, 0u);
+                    uint strideWords = Math.Max(1u, srv.Stride / 4u);
+                    w = strideWords > 1u ? EmitUDivConst(wordLen, strideWords) : wordLen;
+                    levels = _cUint0;
+                }
+                else
+                {
+                    uint img = AllocId(); Emit(_funcBody, 61u, srv.ImageTypeId, img, srv.VarId);
+                    switch (srv.Dimension)
+                    {
+                        case DxbcResourceDimension.Texture1D:
+                            w = AllocId(); Emit(_funcBody, 103u, _tUint, w, img, mip);
+                            levels = AllocId(); Emit(_funcBody, 106u, _tUint, levels, img);
+                            break;
+                        case DxbcResourceDimension.Texture1DArray:
+                        case DxbcResourceDimension.Texture2D:
+                        case DxbcResourceDimension.TextureCube:
+                        {
+                            uint sz = AllocId(); Emit(_funcBody, 103u, _tUvec2, sz, img, mip);
+                            w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
+                            h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
+                            levels = AllocId(); Emit(_funcBody, 106u, _tUint, levels, img);
+                            break;
+                        }
+                        case DxbcResourceDimension.Texture2DArray:
+                        case DxbcResourceDimension.Texture3D:
+                        case DxbcResourceDimension.TextureCubeArray:
+                        {
+                            uint sz = AllocId(); Emit(_funcBody, 103u, _tUvec3, sz, img, mip);
+                            w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
+                            h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
+                            d = AllocId(); Emit(_funcBody, 81u, _tUint, d, sz, 2u);
+                            levels = AllocId(); Emit(_funcBody, 106u, _tUint, levels, img);
+                            break;
+                        }
+                        case DxbcResourceDimension.Texture2DMultisample:
+                        {
+                            uint sz = AllocId(); Emit(_funcBody, 104u, _tUvec2, sz, img);
+                            w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
+                            h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
+                            levels = ConstU32(1u);
+                            break;
+                        }
+                        case DxbcResourceDimension.Texture2DMultisampleArray:
+                        {
+                            uint sz = AllocId(); Emit(_funcBody, 104u, _tUvec3, sz, img);
+                            w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
+                            h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
+                            d = AllocId(); Emit(_funcBody, 81u, _tUint, d, sz, 2u);
+                            levels = ConstU32(1u);
+                            break;
+                        }
+                        default:
+                            throw new NotSupportedException($"Unsupported DXBC resinfo dimension {srv.Dimension}.");
+                    }
+                }
             }
 
             uint uvec = AllocId(); Emit(_funcBody, 80u, _tUvec4, uvec, w, h, d, levels);
             if ((inst.Controls & 2u) != 0) // _uint
             {
-                StoreUint4(inst.Operands[0], uvec);
+                uint swizzled = Bitcast(_tUvec4, ApplySwizzle(Bitcast(_tVec4, uvec), resOp));
+                StoreUint4(inst.Operands[0], swizzled);
             }
             else
             {
@@ -2881,30 +4272,234 @@ internal sealed class VulkanDxbcToSpirVTranslator
                     uint rcp = AllocId(); Emit(_funcBody, 136u, _tVec4, rcp, _cVec4One, fvec);
                     fvec = rcp;
                 }
-                StoreFloat4(inst.Operands[0], fvec, inst.Saturate);
+                StoreFloat4(inst.Operands[0], ApplySwizzle(fvec, resOp), inst.Saturate);
             }
+        }
+
+        private void EmitQueryStorageImageSize(DxbcResourceDimension dim, uint img, out uint w, out uint h, out uint d)
+        {
+            w = _cUint0; h = _cUint0; d = _cUint0;
+            switch (dim)
+            {
+                case DxbcResourceDimension.Texture1D:
+                    w = AllocId(); Emit(_funcBody, 104u, _tUint, w, img);
+                    break;
+                case DxbcResourceDimension.Texture1DArray:
+                case DxbcResourceDimension.Texture2D:
+                {
+                    uint sz = AllocId(); Emit(_funcBody, 104u, _tUvec2, sz, img);
+                    w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
+                    h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
+                    break;
+                }
+                case DxbcResourceDimension.Texture2DArray:
+                case DxbcResourceDimension.Texture3D:
+                {
+                    uint sz = AllocId(); Emit(_funcBody, 104u, _tUvec3, sz, img);
+                    w = AllocId(); Emit(_funcBody, 81u, _tUint, w, sz, 0u);
+                    h = AllocId(); Emit(_funcBody, 81u, _tUint, h, sz, 1u);
+                    d = AllocId(); Emit(_funcBody, 81u, _tUint, d, sz, 2u);
+                    break;
+                }
+                default:
+                    throw new NotSupportedException($"Unsupported DXBC storage image resinfo dimension {dim}.");
+            }
+        }
+
+        private uint EmitUDivConst(uint dividend, uint divisor)
+        {
+            uint q = AllocId();
+            Emit(_funcBody, 134u, _tUint, q, dividend, ConstU32(divisor)); // OpUDiv
+            return q;
+        }
+
+        private void EmitBufInfo(DxbcInstruction inst)
+        {
+            var resOp = inst.Operands[1];
+            uint varId;
+            DxbcResourceDimension dim;
+            uint stride;
+            if (resOp.Type == DxbcOperandType.UnorderedAccessView)
+            {
+                int slot = (int)resOp.Indices[0].Immediate;
+                if (!_uavResources.TryGetValue(slot, out var uav) || !uav.IsBufferSsbo)
+                    throw new InvalidDataException($"DXBC bufinfo references invalid UAV buffer u{slot}.");
+                varId = uav.VarId;
+                dim = uav.Dimension;
+                stride = uav.Stride;
+            }
+            else
+            {
+                var srv = RequireSrv(resOp);
+                if (!srv.IsBufferSsbo)
+                    throw new InvalidDataException($"DXBC bufinfo references invalid SRV buffer t{srv.Slot}.");
+                varId = srv.VarId;
+                dim = srv.Dimension;
+                stride = srv.Stride;
+            }
+
+            uint wordLen = AllocId(); Emit(_funcBody, 268u, _tUint, wordLen, varId, 0u); // OpArrayLength
+            uint x, y = _cUint0;
+            if (dim == DxbcResourceDimension.StructuredBuffer)
+            {
+                uint strideBytes = Math.Max(4u, stride);
+                uint strideWords = Math.Max(1u, strideBytes / 4u);
+                x = strideWords > 1u ? EmitUDivConst(wordLen, strideWords) : wordLen;
+                y = ConstU32(strideBytes);
+            }
+            else if (dim == DxbcResourceDimension.RawBuffer)
+            {
+                x = AllocId(); Emit(_funcBody, 196u, _tUint, x, wordLen, ConstU32(2u)); // words * 4
+            }
+            else
+            {
+                x = wordLen;
+            }
+
+            uint uv = AllocId(); Emit(_funcBody, 80u, _tUvec4, uv, x, y, _cUint0, _cUint0);
+            uint swizzled = Bitcast(_tUvec4, ApplySwizzle(Bitcast(_tVec4, uv), resOp));
+            StoreUint4(inst.Operands[0], swizzled);
         }
 
         private void EmitSampleInfo(DxbcInstruction inst)
         {
-            uint count;
-            if (inst.Operands[1].Type == DxbcOperandType.Rasterizer)
-            {
-                count = ConstU32(1u);
-            }
-            else
+            uint count = ConstU32(1u);
+            if (inst.Operands[1].Type != DxbcOperandType.Rasterizer)
             {
                 var srv = RequireSrv(inst.Operands[1]);
-                uint img = AllocId(); Emit(_funcBody, 61u, srv.ImageTypeId, img, srv.VarId);
-                count = AllocId(); Emit(_funcBody, 107u, _tUint, count, img);
+                if (!srv.IsBufferSsbo && srv.Dimension is DxbcResourceDimension.Texture2DMultisample or DxbcResourceDimension.Texture2DMultisampleArray)
+                {
+                    uint img = AllocId(); Emit(_funcBody, 61u, srv.ImageTypeId, img, srv.VarId);
+                    count = AllocId(); Emit(_funcBody, 107u, _tUint, count, img);
+                }
             }
             uint uv = AllocId(); Emit(_funcBody, 80u, _tUvec4, uv, count, _cUint0, _cUint0, _cUint0);
-            if ((inst.Controls & 1u) != 0) StoreUint4(inst.Operands[0], uv);
+            uint swizzledU = Bitcast(_tUvec4, ApplySwizzle(Bitcast(_tVec4, uv), inst.Operands[1]));
+            if ((inst.Controls & 1u) != 0) StoreUint4(inst.Operands[0], swizzledU);
             else
             {
-                uint fv = AllocId(); Emit(_funcBody, 112u, _tVec4, fv, uv);
+                uint fv = AllocId(); Emit(_funcBody, 112u, _tVec4, fv, swizzledU);
                 StoreFloat4(inst.Operands[0], fv, inst.Saturate);
             }
+        }
+
+        private uint EnsureSamplePosTableVar()
+        {
+            if (_samplePosTableVar != 0) return _samplePosTableVar;
+            // Packed D3D11 standard MSAA sample offsets:
+            // [0]: 1x (1 entry), [1..2]: 2x (2 entries), [3..6]: 4x (4 entries), [7..14]: 8x (8 entries), [15..30]: 16x (16 entries) -> 31 vec2s
+            ReadOnlySpan<(float X, float Y)> pts =
+            [
+                (0f, 0f),
+                (0.25f, 0.25f), (-0.25f, -0.25f),
+                (-0.125f, -0.375f), (0.375f, -0.125f), (-0.375f, 0.125f), (0.125f, 0.375f),
+                (0.0625f, -0.1875f), (-0.0625f, 0.1875f), (0.3125f, 0.0625f), (-0.1875f, -0.3125f),
+                (-0.3125f, 0.3125f), (-0.4375f, -0.0625f), (0.1875f, 0.4375f), (0.4375f, -0.4375f),
+                (0.0625f, 0.0625f), (-0.0625f, -0.1875f), (-0.1875f, 0.125f), (0.25f, -0.0625f),
+                (-0.3125f, -0.125f), (0.125f, 0.3125f), (0.3125f, 0.1875f), (0.1875f, -0.3125f),
+                (-0.125f, 0.375f), (0f, -0.4375f), (-0.25f, -0.375f), (-0.4375f, 0.0625f),
+                (-0.375f, 0.3125f), (0.4375f, -0.1875f), (0.375f, 0.4375f), (-0.5f, -0.5f)
+            ];
+            uint[] vecIds = new uint[pts.Length];
+            for (int i = 0; i < pts.Length; i++)
+            {
+                uint vid = AllocId();
+                Emit(_types, 44, _tVec2, vid, ConstF32(pts[i].X), ConstF32(pts[i].Y));
+                vecIds[i] = vid;
+            }
+            uint arrType = GetArrayType(_tVec2, (uint)pts.Length);
+            uint initConst = AllocId();
+            var initOps = new uint[2 + pts.Length];
+            initOps[0] = arrType;
+            initOps[1] = initConst;
+            vecIds.CopyTo(initOps, 2);
+            Emit(_types, 44, initOps);
+            uint ptrArr = GetPointerType(ScPrivate, arrType);
+            _samplePosTableVar = AllocId();
+            Emit(_types, 59, ptrArr, _samplePosTableVar, ScPrivate, initConst);
+            return _samplePosTableVar;
+        }
+
+        private void EmitSamplePos(DxbcInstruction inst)
+        {
+            uint tableVar = EnsureSamplePosTableVar();
+            uint count = ConstU32(1u);
+            if (inst.Operands[1].Type != DxbcOperandType.Rasterizer)
+            {
+                var srv = RequireSrv(inst.Operands[1]);
+                if (!srv.IsBufferSsbo && srv.Dimension is DxbcResourceDimension.Texture2DMultisample or DxbcResourceDimension.Texture2DMultisampleArray)
+                {
+                    uint img = AllocId(); Emit(_funcBody, 61u, srv.ImageTypeId, img, srv.VarId);
+                    count = AllocId(); Emit(_funcBody, 107u, _tUint, count, img);
+                }
+            }
+            uint sampleIdx = LoadScalarUint(inst.Operands[2]);
+            // Compute table base & maxIdx: count==2 -> (1,1), count==4 -> (3,3), count==8 -> (7,7), count==16 -> (15,15), else (0,0)
+            uint eq2 = AllocId(); Emit(_funcBody, 170u, _tBool, eq2, count, ConstU32(2u));
+            uint eq4 = AllocId(); Emit(_funcBody, 170u, _tBool, eq4, count, ConstU32(4u));
+            uint eq8 = AllocId(); Emit(_funcBody, 170u, _tBool, eq8, count, ConstU32(8u));
+            uint eq16 = AllocId(); Emit(_funcBody, 170u, _tBool, eq16, count, ConstU32(16u));
+
+            uint b1 = AllocId(); Emit(_funcBody, 169u, _tUint, b1, eq2, ConstU32(1u), _cUint0);
+            uint b2 = AllocId(); Emit(_funcBody, 169u, _tUint, b2, eq4, ConstU32(3u), b1);
+            uint b3 = AllocId(); Emit(_funcBody, 169u, _tUint, b3, eq8, ConstU32(7u), b2);
+            uint baseOff = AllocId(); Emit(_funcBody, 169u, _tUint, baseOff, eq16, ConstU32(15u), b3);
+
+            // Clamped local index = min(sampleIdx, baseOff) because baseOff == (count - 1) for 1/2/4/8/16!
+            uint clampedLocal = AllocId(); Emit(_funcBody, 12u, _tUint, clampedLocal, _glslExtId, GlslUMin, sampleIdx, baseOff);
+            uint tableIdx = AllocId(); Emit(_funcBody, 128u, _tUint, tableIdx, baseOff, clampedLocal);
+            uint ptr = AllocId(); Emit(_funcBody, 65u, GetPointerType(ScPrivate, _tVec2), ptr, tableVar, tableIdx);
+            uint pos2 = AllocId(); Emit(_funcBody, 61u, _tVec2, pos2, ptr);
+            uint px = AllocId(); Emit(_funcBody, 81u, _tFloat, px, pos2, 0u);
+            uint py = AllocId(); Emit(_funcBody, 81u, _tFloat, py, pos2, 1u);
+            uint res = AllocId(); Emit(_funcBody, 80u, _tVec4, res, px, py, _cFloat0, _cFloat0);
+            StoreFloat4(inst.Operands[0], res, inst.Saturate);
+        }
+
+        private void EmitEval(DxbcInstruction inst)
+        {
+            var srcOp = inst.Operands[1];
+            if (_program.Stage == DxbcShaderStage.Pixel && srcOp.Type == DxbcOperandType.Input && srcOp.Indices.Length > 0 &&
+                _inputRegs.TryGetValue(srcOp.Indices[0].Immediate, out var info) && info.CompType == DxbcComponentType.Float32)
+            {
+                uint val = AllocId();
+                if (inst.Opcode == DxbcOpcode.EvalCentroid)
+                {
+                    Emit(_funcBody, 12u, _tVec4, val, _glslExtId, GlslInterpolateAtCentroid, info.VarId);
+                }
+                else if (inst.Opcode == DxbcOpcode.EvalSampleIndex)
+                {
+                    uint sampleIdx = LoadScalarInt(inst.Operands[2]);
+                    Emit(_funcBody, 12u, _tVec4, val, _glslExtId, GlslInterpolateAtSample, info.VarId, sampleIdx);
+                }
+                else // EvalSnapped: offset in 1/16th pixel fixed-point signed ints
+                {
+                    uint offI4 = LoadInt4(inst.Operands[2]);
+                    uint offF4 = AllocId(); Emit(_funcBody, 111u, _tVec4, offF4, offI4); // OpConvertSToF
+                    uint scale4 = AllocId();
+                    uint s16 = ConstF32(0.0625f);
+                    Emit(_funcBody, 80u, _tVec4, scale4, s16, s16, s16, s16);
+                    uint scaled4 = AllocId(); Emit(_funcBody, 133u, _tVec4, scaled4, offF4, scale4);
+                    uint ox = AllocId(); Emit(_funcBody, 81u, _tFloat, ox, scaled4, 0u);
+                    uint oy = AllocId(); Emit(_funcBody, 81u, _tFloat, oy, scaled4, 1u);
+                    uint off2 = AllocId(); Emit(_funcBody, 80u, _tVec2, off2, ox, oy);
+                    Emit(_funcBody, 12u, _tVec4, val, _glslExtId, GlslInterpolateAtOffset, info.VarId, off2);
+                }
+                val = ApplySwizzle(val, srcOp);
+                if (srcOp.Absolute)
+                {
+                    uint absId = AllocId(); Emit(_funcBody, 12u, _tVec4, absId, _glslExtId, GlslFAbs, val);
+                    val = absId;
+                }
+                if (srcOp.Negate)
+                {
+                    uint negId = AllocId(); Emit(_funcBody, 127u, _tVec4, negId, val);
+                    val = negId;
+                }
+                StoreFloat4(inst.Operands[0], val, inst.Saturate);
+                return;
+            }
+            StoreFloat4(inst.Operands[0], LoadFloat4(srcOp), inst.Saturate);
         }
 
         private void EmitLod(DxbcInstruction inst)
@@ -3075,8 +4670,17 @@ internal sealed class VulkanDxbcToSpirVTranslator
         private void EmitLdUavTyped(DxbcInstruction inst)
         {
             int slot = (int)inst.Operands[2].Indices[0].Immediate;
-            if (!_uavResources.TryGetValue(slot, out var uav) || uav.IsBufferSsbo)
-                throw new InvalidDataException($"DXBC ld_uav_typed references invalid typed UAV u{slot}.");
+            if (!_uavResources.TryGetValue(slot, out var uav))
+                throw new InvalidDataException($"DXBC ld_uav_typed references undeclared UAV u{slot}.");
+            if (uav.IsBufferSsbo)
+            {
+                uint elemIdx = LoadScalarUint(inst.Operands[1]);
+                uint ptr = AllocId(); Emit(_funcBody, 65u, _tPtrUnifUint, ptr, uav.VarId, _cInt0, elemIdx);
+                uint word = AllocId(); Emit(_funcBody, 61u, _tUint, word, ptr);
+                uint uv4 = AllocId(); Emit(_funcBody, 80u, _tUvec4, uv4, word, word, word, word);
+                StoreUint4(inst.Operands[0], uv4);
+                return;
+            }
             uint coordI = LoadInt4(inst.Operands[1]);
             uint c = uav.Dimension switch
             {
@@ -3094,8 +4698,16 @@ internal sealed class VulkanDxbcToSpirVTranslator
         private void EmitStoreUavTyped(DxbcInstruction inst)
         {
             int slot = (int)inst.Operands[0].Indices[0].Immediate;
-            if (!_uavResources.TryGetValue(slot, out var uav) || uav.IsBufferSsbo)
-                throw new InvalidDataException($"DXBC store_uav_typed references invalid typed UAV u{slot}.");
+            if (!_uavResources.TryGetValue(slot, out var uav))
+                throw new InvalidDataException($"DXBC store_uav_typed references undeclared UAV u{slot}.");
+            if (uav.IsBufferSsbo)
+            {
+                uint elemIdx = LoadScalarUint(inst.Operands[1]);
+                uint valU = LoadScalarUint(inst.Operands[2]);
+                uint ptr = AllocId(); Emit(_funcBody, 65u, _tPtrUnifUint, ptr, uav.VarId, _cInt0, elemIdx);
+                Emit(_funcBody, 62u, ptr, valU);
+                return;
+            }
             uint coordI = LoadInt4(inst.Operands[1]);
             uint valF = LoadFloat4(inst.Operands[2]);
             uint c = uav.Dimension switch
@@ -3125,6 +4737,36 @@ internal sealed class VulkanDxbcToSpirVTranslator
             }
         }
 
+        private void EmitAtomicCounter(DxbcInstruction inst, bool isAlloc)
+        {
+            int slot = (int)inst.Operands[1].Indices[0].Immediate;
+            if (!_uavCounterVars.TryGetValue(slot, out uint cntVar))
+            {
+                throw new InvalidDataException($"DXBC {(isAlloc ? "imm_atomic_alloc" : "imm_atomic_consume")} references UAV u{slot} without counter binding.");
+            }
+            uint ptr = AllocId();
+            Emit(_funcBody, 65u, _tPtrUnifUint, ptr, cntVar, _cInt0, _cUint0);
+            uint scope = ConstU32(1u);
+            uint semantics = ConstU32(0u);
+            uint res = AllocId();
+            if (isAlloc)
+            {
+                Emit(_funcBody, 234u, _tUint, res, ptr, scope, semantics, ConstU32(1u)); // OpAtomicIAdd +1
+            }
+            else
+            {
+                uint prev = AllocId();
+                Emit(_funcBody, 235u, _tUint, prev, ptr, scope, semantics, ConstU32(1u)); // OpAtomicISub -1
+                Emit(_funcBody, 130u, _tUint, res, prev, ConstU32(1u)); // prev - 1
+            }
+            if (inst.Operands[0].Type != DxbcOperandType.Null)
+            {
+                uint splat = AllocId();
+                Emit(_funcBody, 80u, _tUvec4, splat, res, res, res, res);
+                StoreUint4(inst.Operands[0], splat);
+            }
+        }
+
         private void EmitAtomic(DxbcInstruction inst)
         {
             bool isImm = inst.Opcode >= DxbcOpcode.ImmAtomicIAdd;
@@ -3133,35 +4775,84 @@ internal sealed class VulkanDxbcToSpirVTranslator
             int addrOpIdx = uavOpIdx + 1;
             int valOpIdx = addrOpIdx + 1;
 
-            var (varId, stride, isWg) = ResolveBufferTarget(inst.Operands[uavOpIdx]);
-            uint wordAddr;
-            uint addrU = LoadUint4(inst.Operands[addrOpIdx]);
-            uint a0 = AllocId(); Emit(_funcBody, 81u, _tUint, a0, addrU, 0u);
-            if (stride > 0 && inst.Operands[uavOpIdx].Type != DxbcOperandType.ThreadGroupSharedMemory &&
-                _uavResources.TryGetValue((int)inst.Operands[uavOpIdx].Indices[0].Immediate, out var uav) &&
-                uav.Dimension == DxbcResourceDimension.StructuredBuffer)
+            var targetOp = inst.Operands[uavOpIdx];
+            uint ptr;
+            uint scope;
+            uint scalarType = _tUint;
+
+            if (targetOp.Type == DxbcOperandType.UnorderedAccessView &&
+                _uavResources.TryGetValue((int)targetOp.Indices[0].Immediate, out var imgUav) &&
+                !imgUav.IsBufferSsbo)
             {
-                uint a1 = AllocId(); Emit(_funcBody, 81u, _tUint, a1, addrU, 1u);
-                wordAddr = ComputeWordAddress(a0, stride, a1);
+                uint coordI = LoadInt4(inst.Operands[addrOpIdx]);
+                uint c = imgUav.Dimension switch
+                {
+                    DxbcResourceDimension.Texture1D => ExtractInt(coordI, 0u),
+                    DxbcResourceDimension.Texture2D or DxbcResourceDimension.Texture1DArray => ShuffleIvec2(coordI),
+                    DxbcResourceDimension.Texture3D or DxbcResourceDimension.Texture2DArray => ShuffleIvec3(coordI),
+                    _ => throw new NotSupportedException($"Unsupported typed UAV atomic dimension {imgUav.Dimension}.")
+                };
+                scalarType = imgUav.ReturnType == DxbcReturnType.SInt ? _tInt : _tUint;
+                uint ptrImgScalar = GetPointerType(ScImage, scalarType);
+                ptr = AllocId();
+                Emit(_funcBody, 67u, ptrImgScalar, ptr, imgUav.VarId, c, _cInt0); // OpImageTexelPointer
+                scope = ConstU32(1u);
             }
             else
             {
-                wordAddr = ComputeWordAddress(0u, 4u, a0);
+                var (varId, stride, isWg) = ResolveBufferTarget(targetOp);
+                uint wordAddr;
+                uint addrU = LoadUint4(inst.Operands[addrOpIdx]);
+                uint a0 = AllocId(); Emit(_funcBody, 81u, _tUint, a0, addrU, 0u);
+                if (isWg)
+                {
+                    int gSlot = (int)targetOp.Indices[0].Immediate;
+                    if (_tgsmVars.TryGetValue(gSlot, out var tgsm) && tgsm.IsStructured)
+                    {
+                        uint a1 = AllocId(); Emit(_funcBody, 81u, _tUint, a1, addrU, 1u);
+                        wordAddr = ComputeWordAddress(a0, stride, a1);
+                    }
+                    else
+                    {
+                        wordAddr = ComputeWordAddress(0u, 4u, a0);
+                    }
+                }
+                else if (targetOp.Type == DxbcOperandType.UnorderedAccessView &&
+                    _uavResources.TryGetValue((int)targetOp.Indices[0].Immediate, out var bufUav))
+                {
+                    if (bufUav.Dimension == DxbcResourceDimension.StructuredBuffer && stride > 0)
+                    {
+                        uint a1 = AllocId(); Emit(_funcBody, 81u, _tUint, a1, addrU, 1u);
+                        wordAddr = ComputeWordAddress(a0, stride, a1);
+                    }
+                    else if (bufUav.Dimension == DxbcResourceDimension.Buffer)
+                    {
+                        wordAddr = a0; // Typed RWBuffer<uint> addresses by element index directly
+                    }
+                    else
+                    {
+                        wordAddr = ComputeWordAddress(0u, 4u, a0);
+                    }
+                }
+                else
+                {
+                    wordAddr = ComputeWordAddress(0u, 4u, a0);
+                }
+
+                ptr = AllocId();
+                if (isWg) Emit(_funcBody, 65u, _tPtrWgUint, ptr, varId, wordAddr);
+                else Emit(_funcBody, 65u, _tPtrUnifUint, ptr, varId, _cInt0, wordAddr);
+                scope = ConstU32(isWg ? 2u : 1u);
             }
 
-            uint ptr = AllocId();
-            if (isWg) Emit(_funcBody, 65u, _tPtrWgUint, ptr, varId, wordAddr);
-            else Emit(_funcBody, 65u, _tPtrUnifUint, ptr, varId, _cInt0, wordAddr);
-
-            uint scope = ConstU32(isWg ? 2u : 1u);
             uint semantics = ConstU32(0u);
-            uint val0 = LoadScalarUint(inst.Operands[valOpIdx]);
+            uint val0 = scalarType == _tInt ? LoadScalarInt(inst.Operands[valOpIdx]) : LoadScalarUint(inst.Operands[valOpIdx]);
             uint orig = AllocId();
 
             if (inst.Opcode is DxbcOpcode.AtomicCmpStore or DxbcOpcode.ImmAtomicCmpExch)
             {
-                uint val1 = LoadScalarUint(inst.Operands[valOpIdx + 1]);
-                Emit(_funcBody, 230u, _tUint, orig, ptr, scope, semantics, semantics, val1, val0);
+                uint val1 = scalarType == _tInt ? LoadScalarInt(inst.Operands[valOpIdx + 1]) : LoadScalarUint(inst.Operands[valOpIdx + 1]);
+                Emit(_funcBody, 230u, scalarType, orig, ptr, scope, semantics, semantics, val1, val0);
             }
             else
             {
@@ -3178,13 +4869,14 @@ internal sealed class VulkanDxbcToSpirVTranslator
                     DxbcOpcode.ImmAtomicExch => 229u,
                     _ => throw new NotSupportedException($"Unsupported DXBC atomic opcode {inst.Opcode}.")
                 };
-                Emit(_funcBody, spirvOp, _tUint, orig, ptr, scope, semantics, val0);
+                Emit(_funcBody, spirvOp, scalarType, orig, ptr, scope, semantics, val0);
             }
 
             if (isImm && inst.Operands[dstOpIdx].Type != DxbcOperandType.Null)
             {
+                uint origU = scalarType == _tInt ? Bitcast(_tUint, orig) : orig;
                 uint splat = AllocId();
-                Emit(_funcBody, 80u, _tUvec4, splat, orig, orig, orig, orig);
+                Emit(_funcBody, 80u, _tUvec4, splat, origU, origU, origU, origU);
                 StoreUint4(inst.Operands[dstOpIdx], splat);
             }
         }

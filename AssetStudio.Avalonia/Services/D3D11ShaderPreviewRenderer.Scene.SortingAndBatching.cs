@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
 using BitOperations = System.Numerics.BitOperations;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -105,6 +106,54 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        internal bool UsesVulkanMdi =>
+            _device is VulkanPreviewDevice vkd
+            && vkd.Capabilities.SupportsMultiDrawIndirect
+            && vkd.ContextCapabilities.DrawIndirectFirstInstance;
+
+        internal bool UsesVulkanBindlessMdi =>
+            UsesVulkanMdi
+            && _device is VulkanPreviewDevice vkd
+            && vkd.Capabilities.SupportsBindlessTextures
+            && vkd.Capabilities.MaxBindlessTextures >= 8;
+
+        internal bool UsesVulkanIndirectCount =>
+            UsesVulkanMdi
+            && _device is VulkanPreviewDevice vkd
+            && vkd.Capabilities.SupportsIndirectCount;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool SameSharedGeometryBuffers(
+            in SceneMesh first,
+            in SceneMesh candidate,
+            PreviewVertexLayoutKind firstLayout,
+            PreviewVertexLayoutKind candidateLayout)
+        {
+            if (firstLayout != candidateLayout
+                || first.Indices != candidate.Indices
+                || first.IsIndex16 != candidate.IsIndex16)
+            {
+                return false;
+            }
+            if (firstLayout == PreviewVertexLayoutKind.Monolithic240)
+            {
+                return first.MonolithicVertices == candidate.MonolithicVertices;
+            }
+            if (first.Stream0 != candidate.Stream0)
+            {
+                return false;
+            }
+            if (firstLayout == PreviewVertexLayoutKind.SplitDepth20)
+            {
+                return true;
+            }
+            if (first.Stream1 != candidate.Stream1)
+            {
+                return false;
+            }
+            return firstLayout != PreviewVertexLayoutKind.SplitExtended240 || first.Stream2 == candidate.Stream2;
+        }
+
         private ulong BuildOpaqueSortKey(in Scene3DShaderDraw draw, bool isShadowPass)
         {
             ulong isFallback = draw.IsFallbackPbr ? 1UL : 0UL;
@@ -119,6 +168,32 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 twoSided = (isShadowPass
                     ? (draw.CastShadows == Renderer.ShadowCastingModeTwoSided || fb.DoubleSided)
                     : fb.DoubleSided) ? 1UL : 0UL;
+
+                if (!isShadowPass && UsesVulkanBindlessMdi)
+                {
+                    bool hasMesh = TryGetMesh(draw.MeshKey, out var sortMesh);
+                    var layout = hasMesh
+                        ? ResolveMeshVertexLayout(in sortMesh, depthOrShadowPass: false, canUseSplitDepth20: false)
+                        : PreviewVertexLayoutKind.Monolithic240;
+                    pipelineId = ((fb.Transparent ? 2UL : 0UL) | twoSided | ((ulong)(uint)layout << 2)) & 0xFFFUL;
+                    uint primaryVbId = layout == PreviewVertexLayoutKind.Monolithic240
+                        ? (uint)sortMesh.MonolithicVertices.Id
+                        : (uint)sortMesh.Stream0.Id;
+                    uint ibId = (uint)sortMesh.Indices.Id;
+                    uint samplerId = (uint)(fb.MaterialSampler.IsValid ? fb.MaterialSampler.Id : _fallbackLinearWrapSampler.Id);
+                    uint geoHash = (primaryVbId * 2654435761u) ^ (ibId * 2246822519u) ^ (sortMesh.IsIndex16 ? 0x9E3779B9u : 0u) ^ (samplerId * 3266489917u);
+                    ulong geoGroup = (ulong)(geoHash ^ (geoHash >> 16)) & 0xFFFFFUL;
+                    ulong probeBits = (ulong)(uint)(draw.ReflectionProbeIndex + 1) & 0x1FUL;
+                    ulong fbLogDepth = (ulong)(FloatToSortableUInt(draw.ViewDepth) >> 18) & 0x3FFFUL;
+                    return (1UL << 63)
+                        | (frontCcw << 62)
+                        | (twoSided << 61)
+                        | (pipelineId << 49)
+                        | (geoGroup << 29)
+                        | (probeBits << 24)
+                        | fbLogDepth;
+                }
+
                 pipelineId = (fb.Transparent ? 2UL : 0UL) | twoSided;
                 materialSlot = (ulong)(uint)fb.DenseSlot & 0x1FFFUL;
             }
@@ -142,7 +217,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ulong probeBits = useProbe ? ((ulong)(uint)(draw.ReflectionProbeIndex + 1) & 0x1FUL) : 0UL;
                 envKey = (lmBits << 5) | probeBits;
             }
-            ulong meshSlot = TryGetMeshSlot(draw.MeshKey, out int mSlot) ? ((ulong)(uint)mSlot & 0xFFFUL) : 0UL;
+
+            ulong meshSlot;
+            if (!isShadowPass && draw.IsFallbackPbr && UsesVulkanMdi && TryGetMesh(draw.MeshKey, out var mdiSortMesh))
+            {
+                var layout = ResolveMeshVertexLayout(in mdiSortMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+                uint primaryVbId = layout == PreviewVertexLayoutKind.Monolithic240
+                    ? (uint)mdiSortMesh.MonolithicVertices.Id
+                    : (uint)mdiSortMesh.Stream0.Id;
+                uint ibId = (uint)mdiSortMesh.Indices.Id;
+                uint geoHash = (primaryVbId * 2654435761u) ^ (ibId * 2246822519u) ^ ((uint)layout * 3266489917u) ^ (mdiSortMesh.IsIndex16 ? 0x9E3779B9u : 0u);
+                meshSlot = (ulong)(geoHash ^ (geoHash >> 16)) & 0xFFFUL;
+            }
+            else
+            {
+                meshSlot = TryGetMeshSlot(draw.MeshKey, out int mSlot) ? ((ulong)(uint)mSlot & 0xFFFUL) : 0UL;
+            }
             ulong logDepth = (ulong)(FloatToSortableUInt(draw.ViewDepth) >> 18) & 0x3FFFUL;
 
             return (isFallback << 63)
@@ -275,11 +365,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             in Scene3DShaderDraw candidate,
             bool firstIsMirrored,
             CompiledPass instPass,
-            SceneFrameContext frameCtx)
+            SceneFrameContext frameCtx,
+            bool requireSameMesh = true)
         {
             if (candidate.IsFallbackPbr
                 || candidate.MaterialKey != first.MaterialKey
-                || candidate.MeshKey != first.MeshKey
+                || (requireSameMesh && candidate.MeshKey != first.MeshKey)
                 || first.HeightFog != null
                 || candidate.HeightFog != null
                 || IsMirroredTransform(candidate.WorldUnity) != firstIsMirrored)
@@ -484,11 +575,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             in Scene3DShaderDraw first,
             in Scene3DShaderDraw candidate,
             bool firstIsMirrored,
-            SceneFrameContext frameCtx)
+            SceneFrameContext frameCtx,
+            bool requireSameMesh = true)
         {
             for (int i = 0; i < material.Passes.Length; i++)
             {
-                if (!CanBatchRealColorItems(in first, in candidate, firstIsMirrored, material.Passes[i].InstancedPass!, frameCtx))
+                if (!CanBatchRealColorItems(in first, in candidate, firstIsMirrored, material.Passes[i].InstancedPass!, frameCtx, requireSameMesh))
                 {
                     return false;
                 }

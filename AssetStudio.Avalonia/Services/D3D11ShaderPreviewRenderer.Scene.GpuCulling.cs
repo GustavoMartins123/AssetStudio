@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -27,7 +28,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             FallbackSingle = 0,
             FallbackInstanced = 1,
             RealSingle = 2,
-            RealInstanced = 3
+            RealInstanced = 3,
+            VulkanFallbackMdiGroup = 4
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CompactMdiConstants
+        {
+            public uint StartDraw;
+            public uint DrawCount;
+            public uint ExpectedVisState;
+            public uint OutBaseCmdOffset;
+            public uint CounterWordOffset;
+            public uint CompactMode;
+            public uint Pad0;
+            public uint Pad1;
         }
 
         private struct GpuCullBatchRecord
@@ -39,10 +54,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int FirstRingSlice;
             public int FirstUnityCbSlice;
             public int UnityCbSliceCount;
+            public int MdiInstanceStart;
+            public int MdiOutCmdBase;
+            public int MdiGroupCounterSlot;
             public GpuCullBatchKind Kind;
             public bool IsMirrored;
             public bool IncludeFragment;
             public bool Skipped;
+            public bool MdiBindless;
             public DrawContext DrawCtx;
             public DrawMatrixCache MatrixCache;
             public FallbackObjectCb FallbackObjCb;
@@ -120,6 +139,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuCullBatchRecord[] _cpuBatchRecords = Array.Empty<GpuCullBatchRecord>();
         private UnityCbSliceRecord[] _cpuUnityCbSlices = Array.Empty<UnityCbSliceRecord>();
 
+        // Vulkan GPU-culled MDI compaction resources (allocated lazily on Vulkan when SupportsMultiDrawIndirect)
+        private GpuComputePipelineHandle _vkCompactMdiPipeline;
+        private GpuBufferHandle _vkGpuCullMdiTemplateBuffer;
+        private int _vkGpuCullMdiTemplateCapacity;
+        private GpuIndirectBufferHandle _vkGpuCullMdiOutBuffer;
+        private int _vkGpuCullMdiOutCapacity;
+        private GpuComputeBufferHandle _vkGpuCullMdiCountsBuffer;
+        private int _vkGpuCullMdiCountsCapacity;
+        private uint[] _cpuGpuCullMdiTemplates = Array.Empty<uint>();
+
         // Telemetry counters for verification and diagnostics
         internal bool LastGpuHiZBuildActive { get; private set; }
         internal int LastIndirectDrawCount { get; private set; }
@@ -130,7 +159,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             && options.UnifiedMode
             && _deviceSupportsIndirectDrawing
             && _deviceSupportsCbRing
-            && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan;
 
         internal void InvalidateGpuOcclusionHistory()
         {
@@ -387,7 +416,129 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _prevHiZValid = true;
         }
 
-        private void BuildHiZPyramid(
+        private void EnsureVulkanGpuCullMdiResources(int totalInstances, int totalMdiOutCmds, int mdiGroupCount)
+        {
+            if (!_vkCompactMdiPipeline.IsValid)
+            {
+                byte[] compactSpirV = VulkanDxbcToSpirVTranslator.BuildCompactVisibleIndirectDrawsSpirV();
+                _vkCompactMdiPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
+                    Kernel: SceneRendererBuiltinShaders.CreateComputeKernel("CSCompactVisibleIndirectDraws", [], 64, 1, 1),
+                    NativeCompute: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, compactSpirV, "main")));
+            }
+            if (totalInstances > _vkGpuCullMdiTemplateCapacity)
+            {
+                int newCap = GrowCapacity(_vkGpuCullMdiTemplateCapacity, totalInstances, GpuCullInitialInstanceCapacity);
+                ReleaseBuffer(_vkGpuCullMdiTemplateBuffer);
+                _vkGpuCullMdiTemplateBuffer = _device.CreateBuffer(
+                    new byte[checked(newCap * 5 * sizeof(uint))],
+                    PreviewBufferKind.StructuredShaderResource,
+                    mutable: true,
+                    structureStride: sizeof(uint));
+                _vkGpuCullMdiTemplateCapacity = newCap;
+            }
+            // Double capacity for two-pass GPU culling (Pass 0 + Pass 1 rescue without overwriting in-flight commands).
+            int neededOutCmds = Math.Max(1, totalMdiOutCmds);
+            if (neededOutCmds > _vkGpuCullMdiOutCapacity)
+            {
+                int newCap = GrowCapacity(_vkGpuCullMdiOutCapacity, neededOutCmds, GpuCullInitialInstanceCapacity);
+                if (_vkGpuCullMdiOutBuffer.IsValid)
+                {
+                    _device.DestroyIndirectArgumentsBuffer(_vkGpuCullMdiOutBuffer);
+                }
+                _vkGpuCullMdiOutBuffer = _device.CreateIndirectArgumentsBuffer(checked(newCap * 2));
+                _vkGpuCullMdiOutCapacity = newCap;
+            }
+            int neededCounters = Math.Max(1, mdiGroupCount);
+            if (neededCounters > _vkGpuCullMdiCountsCapacity)
+            {
+                int newCap = GrowCapacity(_vkGpuCullMdiCountsCapacity, neededCounters, 64);
+                if (_vkGpuCullMdiCountsBuffer.IsValid)
+                {
+                    _device.DestroyComputeBuffer(_vkGpuCullMdiCountsBuffer);
+                }
+                _vkGpuCullMdiCountsBuffer = _device.CreateComputeBuffer(checked(newCap * 2), sizeof(uint));
+                _vkGpuCullMdiCountsCapacity = newCap;
+            }
+        }
+
+        private unsafe void DispatchVulkanMdiCompaction(
+            VulkanPreviewDevice vkDevice,
+            int batchCount,
+            int mdiGroupCount,
+            uint expectedVisState,
+            int outCmdBaseOffset,
+            int counterBaseWord,
+            int totalOutCmdsPerPass)
+        {
+            if (mdiGroupCount <= 0)
+            {
+                return;
+            }
+
+            bool compactWithCount = UsesVulkanIndirectCount;
+            int cbAligned = AlignCbRingSize(Unsafe.SizeOf<CompactMdiConstants>());
+            int totalCbBytes = checked(mdiGroupCount * cbAligned);
+
+            // Pack all group constant buffers in ONE CB-ring map so compaction dispatches never flush mid-pass.
+            nint mappedBase = BeginCbRingChunkMap(totalCbBytes, out int startOffset);
+            int groupIdx = 0;
+            try
+            {
+                for (int b = 0; b < batchCount; b++)
+                {
+                    ref readonly var rec = ref _cpuBatchRecords[b];
+                    if (rec.Skipped || rec.Kind != GpuCullBatchKind.VulkanFallbackMdiGroup)
+                    {
+                        continue;
+                    }
+                    var cb = new CompactMdiConstants
+                    {
+                        StartDraw = checked((uint)rec.MdiInstanceStart),
+                        DrawCount = checked((uint)rec.BatchCount),
+                        ExpectedVisState = expectedVisState,
+                        OutBaseCmdOffset = checked((uint)(outCmdBaseOffset + rec.MdiOutCmdBase)),
+                        CounterWordOffset = checked((uint)(counterBaseWord + rec.MdiGroupCounterSlot)),
+                        CompactMode = compactWithCount ? 1u : 0u
+                    };
+                    Unsafe.WriteUnaligned((void*)(mappedBase + startOffset + groupIdx * cbAligned), cb);
+                    groupIdx++;
+                }
+            }
+            finally
+            {
+                _device.UnmapDynamicBuffer(_cbRingBuffer);
+                _cbRingOffset = startOffset + totalCbBytes;
+            }
+
+            _device.ClearBindings();
+            _device.BindComputePipeline(_vkCompactMdiPipeline);
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, _vkGpuCullMdiTemplateBuffer);
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 2, _cullVisibilityStateBuffer);
+            _device.SetComputeOutputIndirect(3, _vkGpuCullMdiOutBuffer);
+            _device.SetComputeOutput(4, _vkGpuCullMdiCountsBuffer);
+
+            int dispatchIdx = 0;
+            for (int b = 0; b < batchCount; b++)
+            {
+                ref readonly var rec = ref _cpuBatchRecords[b];
+                if (rec.Skipped || rec.Kind != GpuCullBatchKind.VulkanFallbackMdiGroup)
+                {
+                    continue;
+                }
+                _device.SetConstantBufferRange(
+                    ShaderPreviewProgramKind.Compute,
+                    0,
+                    _cbRingBuffer,
+                    startOffset + dispatchIdx * cbAligned,
+                    cbAligned);
+                _device.Dispatch((uint)((rec.BatchCount + 63) >> 6), 1u, 1u);
+                dispatchIdx++;
+            }
+            _device.ClearBindings();
+            vkDevice.MarkIndirectArgumentsWritten(_vkGpuCullMdiOutBuffer, checked(outCmdBaseOffset + totalOutCmdsPerPass));
+        }
+
+        private unsafe void BuildHiZPyramid(
             GpuTextureHandle depthSource,
             GpuTextureHandle dstHiZ,
             int fullWidth,
@@ -397,6 +548,40 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearBindings();
             _device.BindComputePipeline(_hiZBuildPipeline);
 
+            bool useRingOnVulkan = _device.BackendKind == ShaderPreviewBackendKind.Vulkan && EnsureCbRingBuffer();
+            int ringStartOffset = 0;
+            int cbAligned = 0;
+            if (useRingOnVulkan)
+            {
+                cbAligned = AlignCbRingSize(Unsafe.SizeOf<HiZBuildCb>());
+                int totalBytes = checked(_hiZMipCount * cbAligned);
+                nint mapped = BeginCbRingChunkMap(totalBytes, out ringStartOffset);
+                try
+                {
+                    for (int mip = 0; mip < _hiZMipCount; mip++)
+                    {
+                        int srcW = mip == 0 ? fullWidth : Math.Max(1, _hiZMip0Width >> (mip - 1));
+                        int srcH = mip == 0 ? fullHeight : Math.Max(1, _hiZMip0Height >> (mip - 1));
+                        int dstW = Math.Max(1, _hiZMip0Width >> mip);
+                        int dstH = Math.Max(1, _hiZMip0Height >> mip);
+                        var cb = new HiZBuildCb
+                        {
+                            SrcWidth = checked((uint)srcW),
+                            SrcHeight = checked((uint)srcH),
+                            DstWidth = checked((uint)dstW),
+                            DstHeight = checked((uint)dstH),
+                            IsReversedZ = reversedZ ? 1u : 0u
+                        };
+                        Unsafe.WriteUnaligned((void*)(mapped + ringStartOffset + mip * cbAligned), cb);
+                    }
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_cbRingBuffer);
+                    _cbRingOffset = ringStartOffset + totalBytes;
+                }
+            }
+
             for (int mip = 0; mip < _hiZMipCount; mip++)
             {
                 int srcW = mip == 0 ? fullWidth : Math.Max(1, _hiZMip0Width >> (mip - 1));
@@ -404,16 +589,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 int dstW = Math.Max(1, _hiZMip0Width >> mip);
                 int dstH = Math.Max(1, _hiZMip0Height >> mip);
 
-                var cb = new HiZBuildCb
+                if (useRingOnVulkan)
                 {
-                    SrcWidth = checked((uint)srcW),
-                    SrcHeight = checked((uint)srcH),
-                    DstWidth = checked((uint)dstW),
-                    DstHeight = checked((uint)dstH),
-                    IsReversedZ = reversedZ ? 1u : 0u
-                };
-                _device.UpdateBuffer<HiZBuildCb>(_hiZBuildCb, [cb]);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, HiZBuildCb.Slot, _hiZBuildCb);
+                    _device.SetConstantBufferRange(ShaderPreviewProgramKind.Compute, HiZBuildCb.Slot, _cbRingBuffer,
+                        ringStartOffset + mip * cbAligned, cbAligned);
+                }
+                else
+                {
+                    var cb = new HiZBuildCb
+                    {
+                        SrcWidth = checked((uint)srcW),
+                        SrcHeight = checked((uint)srcH),
+                        DstWidth = checked((uint)dstW),
+                        DstHeight = checked((uint)dstH),
+                        IsReversedZ = reversedZ ? 1u : 0u
+                    };
+                    _device.UpdateBuffer<HiZBuildCb>(_hiZBuildCb, [cb]);
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, HiZBuildCb.Slot, _hiZBuildCb);
+                }
 
                 // Unbind prior UAV before binding previous mip as SRV to prevent any D3D11 resource hazard.
                 _device.SetComputeOutput(0, default(GpuTextureHandle));
@@ -434,7 +627,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _frameDirtyDepthSinceHiZ = false;
         }
 
-        private void DispatchGpuCullAndCompact(
+        private unsafe void DispatchGpuCullAndCompact(
             SceneFrameContext frameCtx,
             int instanceCount,
             int batchCount,
@@ -474,9 +667,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             };
 
             _device.ClearBindings();
-            _device.UpdateBuffer<GpuCullConstants>(_gpuCullCb, [cullCb]);
+            bool useRingOnVulkan = _device.BackendKind == ShaderPreviewBackendKind.Vulkan && EnsureCbRingBuffer();
             _device.BindComputePipeline(_frustumHiZCullPipeline);
-            _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, GpuCullConstants.Slot, _gpuCullCb);
+            if (useRingOnVulkan)
+            {
+                int aligned = AlignCbRingSize(Unsafe.SizeOf<GpuCullConstants>());
+                nint mapped = BeginCbRingChunkMap(aligned, out int off);
+                try
+                {
+                    Unsafe.WriteUnaligned((void*)(mapped + off), cullCb);
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_cbRingBuffer);
+                    _cbRingOffset = off + aligned;
+                }
+                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Compute, GpuCullConstants.Slot, _cbRingBuffer, off, aligned);
+            }
+            else
+            {
+                _device.UpdateBuffer<GpuCullConstants>(_gpuCullCb, [cullCb]);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, GpuCullConstants.Slot, _gpuCullCb);
+            }
             _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 0, _cullInstancesBuffer);
             _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, _cullBatchesBuffer);
             _device.SetTexture(ShaderPreviewProgramKind.Compute, 2, hiZTexture);
@@ -493,9 +705,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     TaskCount = checked((uint)unityTaskCount),
                     IndirectArgBaseUInt = indirectArgBaseUInt
                 };
-                _device.UpdateBuffer<UnityCbCompactConstants>(_unityCbCompactCb, [compactCb]);
                 _device.BindComputePipeline(_compactUnityCbPipeline);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, UnityCbCompactConstants.Slot, _unityCbCompactCb);
+                if (useRingOnVulkan)
+                {
+                    int aligned = AlignCbRingSize(Unsafe.SizeOf<UnityCbCompactConstants>());
+                    nint mapped = BeginCbRingChunkMap(aligned, out int off);
+                    try
+                    {
+                        Unsafe.WriteUnaligned((void*)(mapped + off), compactCb);
+                    }
+                    finally
+                    {
+                        _device.UnmapDynamicBuffer(_cbRingBuffer);
+                        _cbRingOffset = off + aligned;
+                    }
+                    _device.SetConstantBufferRange(ShaderPreviewProgramKind.Compute, UnityCbCompactConstants.Slot, _cbRingBuffer, off, aligned);
+                }
+                else
+                {
+                    _device.UpdateBuffer<UnityCbCompactConstants>(_unityCbCompactCb, [compactCb]);
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, UnityCbCompactConstants.Slot, _unityCbCompactCb);
+                }
                 _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 0, _cullUnityTasksBuffer);
                 _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, _cullUnityArrayTasksBuffer);
                 _device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 2, _cullUnitySrcCbBuffer);
@@ -825,6 +1055,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int totalCount = span.Length;
             int cursor = 0;
             bool allowInstancing = UsesInstancedDrawing;
+            var vkDevice = _device as VulkanPreviewDevice;
+            bool useVulkanMdi = vkDevice != null && UsesVulkanMdi && !depthOnly && !isBuiltInDepthPrePass;
+            bool useVulkanBindless = useVulkanMdi && UsesVulkanBindlessMdi;
+            if (useVulkanBindless)
+            {
+                SeedVulkanBindlessDefaultTextures(vkDevice!);
+            }
             int fbObjAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
             int fbBatchAlignedBytes = AlignCbRingSize(FallbackIndirectBatchCb.SizeInBytes);
             bool hasBuiltInAddLights = frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 };
@@ -842,6 +1079,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 int unityArrayTaskCount = 0;
                 int unitySliceCount = 0;
                 int ringNeededBytes = 0;
+                int chunkMdiDrawCount = 0;
+                int chunkMdiGroupCount = 0;
+                int chunkMdiOutCmds = 0;
 
                 // 1. Collect a chunk of batches fitting inside the CB ring buffer.
                 while (cursor < totalCount && batchCount < GpuCullMaxChunkDraws)
@@ -878,22 +1118,103 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     GpuCullBatchKind kind;
                     bool includeFrag = !isBuiltInDepthPrePass;
                     int itemRingBytes = 0;
+                    var drawCtx = default(DrawContext);
+                    if (!isBuiltInDepthPrePass)
+                    {
+                        ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                    }
+                    bool mdiBindlessGroup = false;
+                    int mdiInstStart = instanceCount;
+                    int mdiOutBase = chunkMdiOutCmds;
+                    int mdiCounterSlot = chunkMdiGroupCount;
 
                     if (item.IsFallbackPbr)
                     {
-                        if (allowInstancing)
+                        bool formedVulkanMdi = false;
+                        if (useVulkanMdi)
                         {
-                            while (cursor + runCount < totalCount
-                                && runCount < 1024
-                                && CanBatchFallbackPbrItems(in item, in span[cursor + runCount], isMirrored))
+                            var firstFbMat = GetFallbackMaterialByKey(item.MaterialKey);
+                            var firstLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+                            var firstSampler = firstFbMat.MaterialSampler.IsValid ? firstFbMat.MaterialSampler : _fallbackLinearWrapSampler;
+                            var firstSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
+                            var firstSpecHdr = drawCtx.SpecCubeHdrFallback;
+                            int firstLmIdx = drawCtx.Lightmap?.Index ?? -1;
+                            int maxMdi = (int)Math.Min(vkDevice!.Capabilities.MaxMultiDrawIndirectCount, 65536u);
+                            int savedMdiDraws = chunkMdiDrawCount;
+
+                            if (TryBuildFallbackMdiDrawData(vkDevice, in item, firstFbMat, frameCtx, in drawCtx, isMirrored, useVulkanBindless, out var firstMdiData))
                             {
-                                runCount++;
+                                EnsureArrayCapacity(ref _cpuFallbackMdiDraws, chunkMdiDrawCount + 1, 256);
+                                EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, (instanceCount + 1) * 5, GpuCullInitialInstanceCapacity * 5);
+                                _cpuFallbackMdiDraws[chunkMdiDrawCount] = firstMdiData;
+                                int tw0 = instanceCount * 5;
+                                _cpuGpuCullMdiTemplates[tw0] = checked((uint)mesh.Count);
+                                _cpuGpuCullMdiTemplates[tw0 + 1] = 1u;
+                                _cpuGpuCullMdiTemplates[tw0 + 2] = checked((uint)mesh.StartIndex);
+                                _cpuGpuCullMdiTemplates[tw0 + 3] = 0u;
+                                _cpuGpuCullMdiTemplates[tw0 + 4] = checked((uint)chunkMdiDrawCount);
+                                chunkMdiDrawCount++;
+
+                                while (cursor + runCount < totalCount && runCount < maxMdi)
+                                {
+                                    ref readonly var cand = ref span[cursor + runCount];
+                                    if (!CanMergeFallbackMdiDraw(in item, firstFbMat, in mesh, firstLayout, firstSampler, firstSpecImg, in firstSpecHdr, firstLmIdx, isMirrored,
+                                        in cand, frameCtx, useVulkanBindless, out var candMat, out var candDrawCtx))
+                                    {
+                                        break;
+                                    }
+                                    if (!TryBuildFallbackMdiDrawData(vkDevice, in cand, candMat, frameCtx, in candDrawCtx, isMirrored, useVulkanBindless, out var candMdiData))
+                                    {
+                                        break;
+                                    }
+                                    ref readonly var candMesh = ref GetMeshByKey(cand.MeshKey);
+                                    EnsureArrayCapacity(ref _cpuFallbackMdiDraws, chunkMdiDrawCount + 1, 256);
+                                    EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, (instanceCount + runCount + 1) * 5, GpuCullInitialInstanceCapacity * 5);
+                                    _cpuFallbackMdiDraws[chunkMdiDrawCount] = candMdiData;
+                                    int tw = (instanceCount + runCount) * 5;
+                                    _cpuGpuCullMdiTemplates[tw] = checked((uint)candMesh.Count);
+                                    _cpuGpuCullMdiTemplates[tw + 1] = 1u;
+                                    _cpuGpuCullMdiTemplates[tw + 2] = checked((uint)candMesh.StartIndex);
+                                    _cpuGpuCullMdiTemplates[tw + 3] = 0u;
+                                    _cpuGpuCullMdiTemplates[tw + 4] = checked((uint)chunkMdiDrawCount);
+                                    chunkMdiDrawCount++;
+                                    runCount++;
+                                }
+
+                                if (runCount >= 2)
+                                {
+                                    formedVulkanMdi = true;
+                                    mdiBindlessGroup = useVulkanBindless;
+                                }
+                                else
+                                {
+                                    chunkMdiDrawCount = savedMdiDraws;
+                                    runCount = 1;
+                                }
                             }
                         }
-                        kind = runCount >= 2 ? GpuCullBatchKind.FallbackInstanced : GpuCullBatchKind.FallbackSingle;
-                        itemRingBytes = kind == GpuCullBatchKind.FallbackInstanced
-                            ? fbObjAlignedBytes + fbBatchAlignedBytes
-                            : fbObjAlignedBytes;
+
+                        if (formedVulkanMdi)
+                        {
+                            kind = GpuCullBatchKind.VulkanFallbackMdiGroup;
+                            itemRingBytes = 0;
+                        }
+                        else
+                        {
+                            if (allowInstancing)
+                            {
+                                while (cursor + runCount < totalCount
+                                    && runCount < 1024
+                                    && CanBatchFallbackPbrItems(in item, in span[cursor + runCount], isMirrored))
+                                {
+                                    runCount++;
+                                }
+                            }
+                            kind = runCount >= 2 ? GpuCullBatchKind.FallbackInstanced : GpuCullBatchKind.FallbackSingle;
+                            itemRingBytes = kind == GpuCullBatchKind.FallbackInstanced
+                                ? fbObjAlignedBytes + fbBatchAlignedBytes
+                                : fbObjAlignedBytes;
+                        }
                     }
                     else if (depthOnly)
                     {
@@ -978,13 +1299,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (batchCount > 0 && ringNeededBytes + itemRingBytes > _cbRingCapacity)
                     {
+                        if (kind == GpuCullBatchKind.VulkanFallbackMdiGroup)
+                        {
+                            chunkMdiDrawCount -= runCount;
+                        }
                         break;
-                    }
-
-                    var drawCtx = default(DrawContext);
-                    if (!isBuiltInDepthPrePass)
-                    {
-                        ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
                     }
 
                     var matrixCache = new DrawMatrixCache
@@ -997,8 +1316,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     FallbackObjectCb fbObjCb = default;
                     if (item.IsFallbackPbr)
                     {
-                        var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
-                        fbObjCb = BuildFallbackObjectCb(in item, fbMat, frameCtx, in drawCtx, isMirrored);
+                        if (kind != GpuCullBatchKind.VulkanFallbackMdiGroup)
+                        {
+                            var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
+                            fbObjCb = BuildFallbackObjectCb(in item, fbMat, frameCtx, in drawCtx, isMirrored);
+                        }
                     }
                     else
                     {
@@ -1118,7 +1440,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
 
                         instanceCount += runCount;
-                        if (kind == GpuCullBatchKind.FallbackInstanced)
+                        if (kind == GpuCullBatchKind.VulkanFallbackMdiGroup)
+                        {
+                            chunkMdiGroupCount++;
+                            chunkMdiOutCmds += runCount;
+                        }
+                        else if (kind == GpuCullBatchKind.FallbackInstanced)
                         {
                             fallbackInstanceCount += runCount;
                             visibleIndexSlots += runCount;
@@ -1145,10 +1472,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         FirstRingSlice = 0,
                         FirstUnityCbSlice = firstUnitySlice,
                         UnityCbSliceCount = unitySliceCount - firstUnitySlice,
+                        MdiInstanceStart = mdiInstStart,
+                        MdiOutCmdBase = mdiOutBase,
+                        MdiGroupCounterSlot = mdiCounterSlot,
                         Kind = kind,
                         IsMirrored = isMirrored,
                         IncludeFragment = includeFrag,
                         Skipped = skipped,
+                        MdiBindless = mdiBindlessGroup,
                         DrawCtx = drawCtx,
                         MatrixCache = matrixCache,
                         FallbackObjCb = fbObjCb
@@ -1174,7 +1505,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             ref var rec = ref _cpuBatchRecords[b];
                             rec.FirstRingSlice = _chunkSliceCount;
-                            if (rec.Skipped)
+                            if (rec.Skipped || rec.Kind == GpuCullBatchKind.VulkanFallbackMdiGroup)
                             {
                                 continue;
                             }
@@ -1293,6 +1624,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 _device.UpdateIndirectArgumentsBuffer(_cullIndirectArgsBuffer, _cpuIndirectInitArgs.AsSpan(0, totalArgUInts));
 
+                if (chunkMdiGroupCount > 0)
+                {
+                    EnsureVulkanGpuCullMdiResources(instanceCount, chunkMdiOutCmds, chunkMdiGroupCount);
+                    int drawArenaBase = UploadVulkanMdiDrawDataArena(_cpuFallbackMdiDraws.AsSpan(0, chunkMdiDrawCount));
+                    if (drawArenaBase != 0)
+                    {
+                        for (int b = 0; b < batchCount; b++)
+                        {
+                            ref readonly var rec = ref _cpuBatchRecords[b];
+                            if (!rec.Skipped && rec.Kind == GpuCullBatchKind.VulkanFallbackMdiGroup)
+                            {
+                                for (int i = 0; i < rec.BatchCount; i++)
+                                {
+                                    _cpuGpuCullMdiTemplates[(rec.MdiInstanceStart + i) * 5 + 4] += checked((uint)drawArenaBase);
+                                }
+                            }
+                        }
+                    }
+                    EnsureArrayCapacity(ref _cpuGpuCullMdiTemplates, instanceCount * 5, GpuCullInitialInstanceCapacity * 5);
+                    _device.UpdateBuffer(_vkGpuCullMdiTemplateBuffer, MemoryMarshal.AsBytes(_cpuGpuCullMdiTemplates.AsSpan(0, instanceCount * 5)));
+                    _device.ClearComputeOutput(_vkGpuCullMdiCountsBuffer);
+                }
+
                 // 4. Initial Pass: Frustum + Previous-Frame Hi-Z (or Current-Frame Hi-Z single pass, or Frustum-only on frame 0).
                 bool pass0UseHiZ = useCurrentDepthHiZSinglePass || _frameUsePrevHiZ;
                 var pass0HiZTex = useCurrentDepthHiZSinglePass ? _currHiZTexture : _prevHiZTexture;
@@ -1310,11 +1664,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     unityTaskCount,
                     unityCbByteCursor);
 
+                if (chunkMdiGroupCount > 0)
+                {
+                    DispatchVulkanMdiCompaction(
+                        vkDevice!,
+                        batchCount,
+                        chunkMdiGroupCount,
+                        expectedVisState: 1u,
+                        outCmdBaseOffset: 0,
+                        counterBaseWord: 0,
+                        totalOutCmdsPerPass: chunkMdiOutCmds);
+                }
+
                 EmitGpuCulledIndirectDraws(
                     colorTarget,
                     span,
                     batchCount,
                     indirectArgByteBase: 0,
+                    mdiOutCmdPassBase: 0,
+                    mdiCounterPassBase: 0,
                     frameCtx,
                     rendered,
                     markRendered: !depthOnly && !isBuiltInDepthPrePass,
@@ -1344,11 +1712,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         unityCbByteCursor);
                     LastGpuPhase2RescueDispatched = true;
 
+                    if (chunkMdiGroupCount > 0)
+                    {
+                        DispatchVulkanMdiCompaction(
+                            vkDevice!,
+                            batchCount,
+                            chunkMdiGroupCount,
+                            expectedVisState: 3u,
+                            outCmdBaseOffset: chunkMdiOutCmds,
+                            counterBaseWord: chunkMdiGroupCount,
+                            totalOutCmdsPerPass: chunkMdiOutCmds);
+                    }
+
                     EmitGpuCulledIndirectDraws(
                         colorTarget,
                         span,
                         batchCount,
                         indirectArgByteBase: checked(rescueBaseUInt * sizeof(uint)),
+                        mdiOutCmdPassBase: chunkMdiOutCmds,
+                        mdiCounterPassBase: chunkMdiGroupCount,
                         frameCtx,
                         rendered,
                         markRendered: false,
@@ -1367,6 +1749,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReadOnlySpan<Scene3DShaderDraw> items,
             int batchCount,
             int indirectArgByteBase,
+            int mdiOutCmdPassBase,
+            int mdiCounterPassBase,
             SceneFrameContext frameCtx,
             BitsetReadOnlySet rendered,
             bool markRendered,
@@ -1380,6 +1764,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool fallbackIndirectSrvsBound = false;
+            var vkDevice = _device as VulkanPreviewDevice;
+            bool vkBindlessBound = false;
+            bool useIndirectCount = UsesVulkanIndirectCount;
 
             for (int b = 0; b < batchCount; b++)
             {
@@ -1394,6 +1781,37 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
                 int argByteOffset = indirectArgByteBase + rec.IndirectArgSlot * 20;
                 int ringCursor = rec.FirstRingSlice;
+
+                if (rec.Kind == GpuCullBatchKind.VulkanFallbackMdiGroup)
+                {
+                    var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
+                    DrawFallbackPbrVulkanMdiGroup(
+                        vkDevice!,
+                        colorTarget,
+                        in item,
+                        fbMat,
+                        in mesh,
+                        frameCtx,
+                        in rec.DrawCtx,
+                        rec.IsMirrored,
+                        rec.MdiBindless,
+                        _vkGpuCullMdiOutBuffer,
+                        mdiOutCmdPassBase + rec.MdiOutCmdBase,
+                        rec.BatchCount,
+                        useIndirectCount ? _vkGpuCullMdiCountsBuffer : default,
+                        mdiCounterPassBase + rec.MdiGroupCounterSlot,
+                        ref bindState,
+                        ref vkBindlessBound);
+                    LastIndirectDrawCount++;
+                    if (markRendered)
+                    {
+                        for (int i = 0; i < rec.BatchCount; i++)
+                        {
+                            rendered.Add(items[rec.FirstItemIndex + i].ItemIndex);
+                        }
+                    }
+                    continue;
+                }
 
                 if (rec.Kind is GpuCullBatchKind.FallbackSingle or GpuCullBatchKind.FallbackInstanced)
                 {
@@ -1693,30 +2111,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastSpecCubeImage = drawCtx.SpecCube.Image;
             }
 
+            bool rebindSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
             if (compiledPass.Vertex.PerDrawBuffers.Length > 0)
             {
                 BindStagePerDrawBuffersFromRing(compiledPass.Vertex, ShaderPreviewProgramKind.Vertex, ref ringSliceCursor,
-                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: false, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: rebindSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
             }
             if (bindFragment && compiledPass.Fragment.PerDrawBuffers.Length > 0)
             {
                 BindStagePerDrawBuffersFromRing(compiledPass.Fragment, ShaderPreviewProgramKind.Pixel, ref ringSliceCursor,
-                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: false, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: rebindSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
             }
             if (compiledPass.Geometry is { PerDrawBuffers.Length: > 0 } rgs)
             {
                 BindStagePerDrawBuffersFromRing(rgs, ShaderPreviewProgramKind.Geometry, ref ringSliceCursor,
-                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: false, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: rebindSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
             }
             if (compiledPass.Hull is { PerDrawBuffers.Length: > 0 } rhs)
             {
                 BindStagePerDrawBuffersFromRing(rhs, ShaderPreviewProgramKind.Hull, ref ringSliceCursor,
-                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: false, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: rebindSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
             }
             if (compiledPass.Domain is { PerDrawBuffers.Length: > 0 } rds)
             {
                 BindStagePerDrawBuffersFromRing(rds, ShaderPreviewProgramKind.Domain, ref ringSliceCursor,
-                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: false, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                    ref matrixCache, frameCtx.View, frameCtx.RenderProjection, rebindSlot: rebindSlot, frameCtx, ref drawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
             }
 
             _device.DrawIndexedInstancedIndirect(indirectArgs, argByteOffset);
@@ -1881,7 +2300,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 else
                 {
-                    UpdateSinglePerDrawBufferCore(cb, kind, ref firstCache, view, projection, rebindSlot: false,
+                    UpdateSinglePerDrawBufferCore(cb, kind, ref firstCache, view, projection, rebindSlot: _device.BackendKind != ShaderPreviewBackendKind.Direct3D11,
                         frameCtx, ref firstDrawCtx, isLinear, ref bindState, trackBindState: true, drawSeq);
                 }
             }
@@ -1930,10 +2349,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_cullUnityDefaultCbPool);
             ReleaseBuffer(_cullUnityTasksBuffer);
             ReleaseBuffer(_cullUnityArrayTasksBuffer);
+            ReleaseBuffer(_vkGpuCullMdiTemplateBuffer);
+            if (_vkGpuCullMdiOutBuffer.IsValid)
+            {
+                _device.DestroyIndirectArgumentsBuffer(_vkGpuCullMdiOutBuffer);
+            }
+            if (_vkGpuCullMdiCountsBuffer.IsValid)
+            {
+                _device.DestroyComputeBuffer(_vkGpuCullMdiCountsBuffer);
+            }
+            DisposeVulkanMdiResources();
 
             _hiZBuildPipeline = default;
             _frustumHiZCullPipeline = default;
             _compactUnityCbPipeline = default;
+            _vkCompactMdiPipeline = default;
+            _vkGpuCullMdiTemplateBuffer = default;
+            _vkGpuCullMdiTemplateCapacity = 0;
+            _vkGpuCullMdiOutBuffer = default;
+            _vkGpuCullMdiOutCapacity = 0;
+            _vkGpuCullMdiCountsBuffer = default;
+            _vkGpuCullMdiCountsCapacity = 0;
+            _cpuGpuCullMdiTemplates = Array.Empty<uint>();
             _hiZBuildCb = default;
             _gpuCullCb = default;
             _unityCbCompactCb = default;

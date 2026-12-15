@@ -107,6 +107,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private ulong _shadowDescriptorPipeline;
     private ulong _shadowDescriptorGen;
     private ulong _bindingGeneration = 1;
+    private ulong _bindlessBindingGeneration = 1;
     private ulong _recordersLastUsedBatchSeq;
 
     // Reusable per-draw scratch storage (eliminates per-draw heap allocations)
@@ -153,10 +154,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundConstantBuffer> _boundConstantBuffers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuTextureHandle> _boundTextures = new();
+    private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), int> _boundTextureMips = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), GpuSamplerHandle> _boundSamplers = new();
     private readonly Dictionary<(ShaderPreviewProgramKind Stage, int Slot), BoundStructuredSource> _boundStructuredBuffers = new();
     private readonly Dictionary<int, GpuComputeBufferHandle> _boundComputeOutputBuffers = new();
     private readonly Dictionary<int, GpuTextureHandle> _boundComputeOutputTextures = new();
+    private readonly Dictionary<int, int> _boundComputeOutputMips = new();
     private readonly Dictionary<int, GpuIndirectBufferHandle> _boundComputeOutputIndirects = new();
 
     private bool _disposed;
@@ -599,6 +602,20 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     public void UnmapDynamicBuffer(GpuBufferHandle buffer)
     {
         _ = GetBuffer(buffer);
+    }
+
+    public GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize)
+    {
+        if (byteSize <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(byteSize), "Constant buffer byte size must be positive.");
+        }
+        int alignedSize = (byteSize + 255) & ~255;
+        uint usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        _context.CreateBuffer((ulong)alignedSize, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out ulong buffer, out ulong memory);
+        int id = _nextHandleId++;
+        _buffers.Add(id, new VkBufferResource(buffer, memory, null, PreviewBufferKind.Constant, alignedSize, (ulong)alignedSize, 0, false, usage));
+        return new GpuBufferHandle(id);
     }
 
     public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride)
@@ -1397,6 +1414,96 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
     }
 
+    internal GpuGraphicsPipelineHandle CreatePretranslatedDxbcGraphicsPipeline(
+        PreviewGraphicsPipelineDesc desc,
+        byte[] vertexSpirV,
+        byte[] fragmentSpirV,
+        int runtimeTextureCount)
+    {
+        ArgumentNullException.ThrowIfNull(desc);
+        ArgumentNullException.ThrowIfNull(vertexSpirV);
+        ArgumentNullException.ThrowIfNull(fragmentSpirV);
+
+        var stages = new List<CompiledSpirVStage>(2);
+        ulong[] setLayouts = [];
+        ulong pipelineLayout = 0;
+
+        try
+        {
+            VulkanShaderTranslator.ValidateSpirV(vertexSpirV, ShaderPreviewProgramKind.Vertex, "main", _shaderTargetProfile.MaxSpirVVersion);
+            VulkanShaderTranslator.ValidateSpirV(fragmentSpirV, ShaderPreviewProgramKind.Pixel, "main", _shaderTargetProfile.MaxSpirVVersion);
+
+            SpirVReflection vsRefl = ReflectSpirV(vertexSpirV, ShaderPreviewProgramKind.Vertex, 0);
+            ulong vsMod = _context.CreateShaderModule(vertexSpirV);
+            stages.Add(new CompiledSpirVStage(
+                ShaderPreviewProgramKind.Vertex,
+                VK_SHADER_STAGE_VERTEX_BIT,
+                vsMod,
+                ResolveEntryPoint(vsRefl, ShaderPreviewProgramKind.Vertex, "main"),
+                vsRefl,
+                desc.Vertex,
+                Translated: false,
+                FromDxbc: true));
+
+            SpirVReflection psRefl = ReflectSpirV(fragmentSpirV, ShaderPreviewProgramKind.Pixel, runtimeTextureCount);
+            ulong psMod = _context.CreateShaderModule(fragmentSpirV);
+            stages.Add(new CompiledSpirVStage(
+                ShaderPreviewProgramKind.Pixel,
+                VK_SHADER_STAGE_FRAGMENT_BIT,
+                psMod,
+                ResolveEntryPoint(psRefl, ShaderPreviewProgramKind.Pixel, "main"),
+                psRefl,
+                desc.Fragment,
+                Translated: false,
+                FromDxbc: true));
+
+            var mergedSets = MergeDescriptorBindings(stages);
+            var layoutResult = CreateDescriptorAndPipelineLayouts(mergedSets);
+            setLayouts = layoutResult.SetLayouts;
+            pipelineLayout = layoutResult.PipelineLayout;
+
+            var vertexStage = stages[0];
+            var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
+            var vertexInputs = BuildVertexAttributeDescriptions(vertexStage.Reflection.VertexInputs, resolvedAttrs, desc.VertexStride,
+                desc.VertexLayout, desc.Vertex.VertexChannels);
+            var vertexBindings = BuildVertexBindingDescriptions(vertexInputs, desc.VertexStride, desc.VertexLayout);
+
+            var resource = new VkGraphicsPipelineResource(
+                desc,
+                stages,
+                mergedSets,
+                setLayouts,
+                pipelineLayout,
+                layoutResult.SetsByIndex,
+                layoutResult.EntriesPerSet,
+                layoutResult.RequiredCountsPerSet,
+                layoutResult.SetUsesUpdateAfterBind,
+                layoutResult.SetHasRuntimeArray,
+                vertexBindings,
+                vertexInputs,
+                patchControlPoints: 3);
+
+            PrecompilePrimaryGraphicsPipelineVariant(resource);
+
+            int id = _nextHandleId++;
+            _graphicsPipelines.Add(id, resource);
+            return new GpuGraphicsPipelineHandle(id);
+        }
+        catch
+        {
+            if (pipelineLayout != 0) _dev.DestroyPipelineLayout(_context.Device, pipelineLayout, null);
+            foreach (ulong layout in setLayouts)
+            {
+                if (layout != 0) _dev.DestroyDescriptorSetLayout(_context.Device, layout, null);
+            }
+            foreach (var stage in stages)
+            {
+                if (stage.Module != 0) _dev.DestroyShaderModule(_context.Device, stage.Module, null);
+            }
+            throw;
+        }
+    }
+
     public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc)
     {
         ArgumentNullException.ThrowIfNull(desc);
@@ -1571,10 +1678,12 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     {
         _boundConstantBuffers.Clear();
         _boundTextures.Clear();
+        _boundTextureMips.Clear();
         _boundSamplers.Clear();
         _boundStructuredBuffers.Clear();
         _boundComputeOutputBuffers.Clear();
         _boundComputeOutputTextures.Clear();
+        _boundComputeOutputMips.Clear();
         _boundComputeOutputIndirects.Clear();
         Array.Clear(_boundVertexStreams);
         _boundVertexStreamCount = 0;
@@ -1584,6 +1693,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         _activeComputePipeline = null;
         _activeRenderPass = default;
         _bindingGeneration++;
+        _bindlessBindingGeneration++;
     }
 
     public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
@@ -2042,27 +2152,48 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture)
     {
         var key = (stage, slot);
-        if (!_boundTextures.TryGetValue(key, out var prev) || prev != texture)
+        bool mipRemoved = _boundTextureMips.Remove(key);
+        if (mipRemoved || !_boundTextures.TryGetValue(key, out var prev) || prev != texture)
         {
             _boundTextures[key] = texture;
             _bindingGeneration++;
+            if (slot >= 65536) _bindlessBindingGeneration++;
+        }
+    }
+
+    public void SetTextureMip(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture, int mipLevel)
+    {
+        var key = (stage, slot);
+        bool texChanged = !_boundTextures.TryGetValue(key, out var prev) || prev != texture;
+        bool mipChanged = !_boundTextureMips.TryGetValue(key, out int prevMip) || prevMip != mipLevel;
+        if (texChanged || mipChanged)
+        {
+            _boundTextures[key] = texture;
+            _boundTextureMips[key] = mipLevel;
+            _bindingGeneration++;
+            if (slot >= 65536) _bindlessBindingGeneration++;
         }
     }
 
     public void SetTextures(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuTextureHandle> textures)
     {
         bool changed = false;
+        bool bindlessChanged = false;
         for (int i = 0; i < textures.Length; i++)
         {
-            var key = (stage, startSlot + i);
+            int slot = startSlot + i;
+            var key = (stage, slot);
             var tex = textures[i];
-            if (!_boundTextures.TryGetValue(key, out var prev) || prev != tex)
+            bool mipRemoved = _boundTextureMips.Remove(key);
+            if (mipRemoved || !_boundTextures.TryGetValue(key, out var prev) || prev != tex)
             {
                 _boundTextures[key] = tex;
                 changed = true;
+                if (slot >= 65536) bindlessChanged = true;
             }
         }
         if (changed) _bindingGeneration++;
+        if (bindlessChanged) _bindlessBindingGeneration++;
     }
 
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
@@ -2147,9 +2278,22 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void SetComputeOutput(int slot, GpuTextureHandle texture)
     {
-        if (!_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture)
+        bool mipRemoved = _boundComputeOutputMips.Remove(slot);
+        if (mipRemoved || !_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture)
         {
             _boundComputeOutputTextures[slot] = texture;
+            _bindingGeneration++;
+        }
+    }
+
+    public void SetComputeOutputMip(int slot, GpuTextureHandle texture, int mipLevel)
+    {
+        bool texChanged = !_boundComputeOutputTextures.TryGetValue(slot, out var prev) || prev != texture;
+        bool mipChanged = !_boundComputeOutputMips.TryGetValue(slot, out int prevMip) || prevMip != mipLevel;
+        if (texChanged || mipChanged)
+        {
+            _boundComputeOutputTextures[slot] = texture;
+            _boundComputeOutputMips[slot] = mipLevel;
             _bindingGeneration++;
         }
     }
@@ -2198,6 +2342,32 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
         bytes.CopyTo(new Span<byte>(args.MappedPtr, bytes.Length));
         args.Written = data.Length / 5;
+    }
+
+    internal void UpdateIndirectArgumentsBufferRange(GpuIndirectBufferHandle argsBuffer, int commandOffset, ReadOnlySpan<uint> data, bool noOverwrite)
+    {
+        var args = _indirectBuffers[argsBuffer.Id];
+        if (commandOffset < 0 || data.IsEmpty || data.Length % 5 != 0)
+            throw new ArgumentException("Expected complete VkDrawIndexedIndirectCommand records.", nameof(data));
+        int count = data.Length / 5;
+        if (commandOffset + count > args.Capacity)
+            throw new ArgumentOutOfRangeException(nameof(commandOffset), "Indirect command range exceeds buffer capacity.");
+        if (!_caps.DrawIndirectFirstInstance)
+            for (int i = 4; i < data.Length; i += 5)
+                if (data[i] != 0) throw new NotSupportedException("drawIndirectFirstInstance is unavailable.");
+        if (!noOverwrite && _batchOpen && args.LastUsedInBatchSeq == _batchSeq)
+        {
+            FlushPendingCommands();
+        }
+        ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
+        bytes.CopyTo(new Span<byte>((byte*)args.MappedPtr + commandOffset * IndirectStride, bytes.Length));
+        args.Written = Math.Max(args.Written, commandOffset + count);
+    }
+
+    internal void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount)
+    {
+        var args = _indirectBuffers[argsBuffer.Id];
+        args.Written = Math.Clamp(commandCount, 0, args.Capacity);
     }
 
     public void DestroyIndirectArgumentsBuffer(GpuIndirectBufferHandle handle)
@@ -2828,6 +2998,13 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 for (int i = 0; i < _scratchSampledTextures.Count; i++)
                 {
                     var st = _scratchSampledTextures[i];
+                    // If the same texture is simultaneously bound as a storage image in this compute dispatch (e.g. Hi-Z mip build),
+                    // keep it in VK_IMAGE_LAYOUT_GENERAL for both descriptors so layout transitions never conflict.
+                    if (_scratchStorageTextures.Contains(st))
+                    {
+                        st.LastUsedInBatchSeq = _batchSeq;
+                        continue;
+                    }
                     uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     if (st.CurrentLayout != targetLayout)
                     {
@@ -3115,10 +3292,20 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
     {
+        int outputBytes = checked(width * height * 4);
+        var result = new byte[outputBytes];
+        ReadPixelsInto(source, width, height, format, result);
+        return result;
+    }
+
+    public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
+    {
         var tex = GetTexture(source);
         int outputBytes = checked(width * height * 4);
         if (width <= 0 || height <= 0 || width > tex.Desc.Width || height > tex.Desc.Height)
             throw new ArgumentOutOfRangeException(nameof(width), "Readback exceeds the source image.");
+        if (destination.Length < outputBytes)
+            throw new ArgumentException($"Destination span ({destination.Length} bytes) is smaller than required ({outputBytes} bytes).", nameof(destination));
 
         VkTextureResource readSource = tex;
         VkTextureResource? tempResolved = null;
@@ -3154,41 +3341,47 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Desc.Format == PreviewTextureFormat.A8Unorm)
             {
                 // Preserve A8Unorm swizzle semantics (0, 0, 0, R) on direct CPU readback.
-                var result = new byte[outputBytes];
-                byte[] r8 = CopyImageToStagingBytes(readSource, width, height, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+                CopyImageToStagingBuffer(readSource, width, height, 1, VK_IMAGE_ASPECT_COLOR_BIT, out int r8Bytes);
+                var r8 = new ReadOnlySpan<byte>(_readbackMappedPtr, r8Bytes);
+                destination[..outputBytes].Clear();
                 for (int i = 0; i < r8.Length; i++)
                 {
-                    result[i * 4 + 3] = r8[i];
+                    destination[i * 4 + 3] = r8[i];
                 }
-                return result;
+                return;
             }
 
             if (format == PreviewTextureFormat.Depth32Float || readSource.Format.IsDepth)
             {
                 if (readSource.Format.VkFormat == VK_FORMAT_D24_UNORM_S8_UINT)
                 {
-                    var result = new byte[outputBytes];
-                    byte[] raw = CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT);
-                    var srcU32 = MemoryMarshal.Cast<byte, uint>(raw);
-                    var dstF32 = MemoryMarshal.Cast<byte, float>(result.AsSpan());
+                    CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT, out int rawBytes);
+                    var srcU32 = MemoryMarshal.Cast<byte, uint>(new ReadOnlySpan<byte>(_readbackMappedPtr, rawBytes));
+                    var dstF32 = MemoryMarshal.Cast<byte, float>(destination[..outputBytes]);
                     for (int i = 0; i < dstF32.Length; i++)
                     {
                         dstF32[i] = (srcU32[i] & 0x00FFFFFFu) / 16777215.0f;
                     }
-                    return result;
+                    return;
                 }
 
-                return CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT);
+                CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_DEPTH_BIT, out int depthBytes);
+                new ReadOnlySpan<byte>(_readbackMappedPtr, depthBytes).CopyTo(destination);
+                return;
             }
 
             if (format == PreviewTextureFormat.R32Float && readSource.Format.VkFormat == VK_FORMAT_R32_SFLOAT)
             {
-                return CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
+                CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int r32Bytes);
+                new ReadOnlySpan<byte>(_readbackMappedPtr, r32Bytes).CopyTo(destination);
+                return;
             }
 
             if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Format.VkFormat == VK_FORMAT_R8G8B8A8_UNORM)
             {
-                return CopyImageToStagingBytes(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
+                CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int rgbaBytes);
+                new ReadOnlySpan<byte>(_readbackMappedPtr, rgbaBytes).CopyTo(destination);
+                return;
             }
 
             // General color conversion via vkCmdBlitImage to temporary VK_FORMAT_R8G8B8A8_UNORM image
@@ -3214,7 +3407,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             readSource.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             tempBlit.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-            return CopyImageToStagingBytes(tempBlit, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT);
+            CopyImageToStagingBuffer(tempBlit, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int blitBytes);
+            new ReadOnlySpan<byte>(_readbackMappedPtr, blitBytes).CopyTo(destination);
         }
         finally
         {
@@ -3223,9 +3417,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private byte[] CopyImageToStagingBytes(VkTextureResource src, int width, int height, int bytesPerPixel, uint aspectMask)
+    private void CopyImageToStagingBuffer(VkTextureResource src, int width, int height, int bytesPerPixel, uint aspectMask, out int byteCount)
     {
-        int byteCount = checked(width * height * bytesPerPixel);
+        byteCount = checked(width * height * bytesPerPixel);
         if (_readbackCapacity < byteCount)
         {
             FlushPendingCommands();
@@ -3262,10 +3456,6 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         _dev.CmdCopyImageToBuffer(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _readbackBuffer, 1, &region);
         src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         FlushPendingCommands();
-
-        var bytes = new byte[byteCount];
-        new ReadOnlySpan<byte>(_readbackMappedPtr, byteCount).CopyTo(bytes);
-        return bytes;
     }
 
     private void ReleaseReadback()
@@ -3989,11 +4179,13 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                             int start = imgCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                var tex = ResolveSampledTexture(binding, arr);
+                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView);
                                 sampledTextures.Add(tex);
-                                uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                                _scratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = tex.SampledView, ImageLayout = layout };
-                                _batchDescriptorKeyScratch.Add(tex.SampledView); _batchDescriptorKeyScratch.Add(layout);
+                                uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
+                                    ? VK_IMAGE_LAYOUT_GENERAL
+                                    : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                _scratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = imgView, ImageLayout = layout };
+                                _batchDescriptorKeyScratch.Add(imgView); _batchDescriptorKeyScratch.Add(layout);
                             }
                             write.PImageInfo = pImgInfos + start;
                             break;
@@ -4003,12 +4195,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                             int start = imgCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                var tex = ResolveSampledTexture(binding, arr);
+                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView);
                                 ulong sampler = ResolveSamplerForCombined(binding, arr);
                                 sampledTextures.Add(tex);
-                                uint layout = tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                                _scratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = tex.SampledView, ImageLayout = layout };
-                                _batchDescriptorKeyScratch.Add(sampler); _batchDescriptorKeyScratch.Add(tex.SampledView); _batchDescriptorKeyScratch.Add(layout);
+                                uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
+                                    ? VK_IMAGE_LAYOUT_GENERAL
+                                    : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                _scratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = imgView, ImageLayout = layout };
+                                _batchDescriptorKeyScratch.Add(sampler); _batchDescriptorKeyScratch.Add(imgView); _batchDescriptorKeyScratch.Add(layout);
                             }
                             write.PImageInfo = pImgInfos + start;
                             break;
@@ -4018,10 +4212,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                             int start = imgCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                var tex = ResolveStorageTexture(binding, arr, isCompute);
+                                var tex = ResolveStorageTextureView(binding, arr, isCompute, out ulong imgView);
                                 storageTextures.Add(tex);
-                                _scratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = tex.AttachmentView, ImageLayout = VK_IMAGE_LAYOUT_GENERAL };
-                                _batchDescriptorKeyScratch.Add(tex.AttachmentView);
+                                _scratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = imgView, ImageLayout = VK_IMAGE_LAYOUT_GENERAL };
+                                _batchDescriptorKeyScratch.Add(imgView);
                             }
                             write.PImageInfo = pImgInfos + start;
                             break;
@@ -4082,6 +4276,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         List<VkTextureResource> sampledTextures,
         List<VkTextureResource> storageTextures)
     {
+        bool pureBindlessSet = mergedSet.SetIndex >= 1 && (persistent?.HasBuffers != true);
+        ulong trackedGen = pureBindlessSet ? _bindlessBindingGeneration : _bindingGeneration;
+
         if (persistent == null)
         {
             var (pool, set) = _context.AllocateDescriptorSet(setLayout, requiredCounts, updateAfterBind: usesUpdateAfterBind);
@@ -4095,12 +4292,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 }
             }
             persistent = new PersistentBindlessSet(pool, set, totalEntries, usesUpdateAfterBind, hasBuffers);
+            pureBindlessSet = mergedSet.SetIndex >= 1 && !hasBuffers;
+            trackedGen = pureBindlessSet ? _bindlessBindingGeneration : _bindingGeneration;
             _descriptorSetsAllocated++;
         }
         else
         {
             _descriptorSetsReused++;
-            if (persistent.ValidatedGeneration == _bindingGeneration &&
+            if (persistent.ValidatedGeneration == trackedGen &&
                 (!persistent.HasBuffers || persistent.LastUsedInBatchSeq == _batchSeq))
             {
                 var cachedSampled = persistent.CachedSampledTextures;
@@ -4345,7 +4544,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         for (int i = sampledStart; i < sampledTextures.Count; i++) persistent.CachedSampledTextures.Add(sampledTextures[i]);
         persistent.CachedStorageTextures.Clear();
         for (int i = storageStart; i < storageTextures.Count; i++) persistent.CachedStorageTextures.Add(storageTextures[i]);
-        persistent.ValidatedGeneration = _bindingGeneration;
+        persistent.ValidatedGeneration = trackedGen;
         persistent.LastUsedInBatchSeq = _batchSeq;
         return persistent.Set;
     }
@@ -4522,8 +4721,16 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 {
                     var append = GetAppendBuffer(_activeRenderPass.AppendTarget);
                     append.LastUsedInBatchSeq = _batchSeq;
-                    buffer = append.DataBuffer;
-                    range = (ulong)(append.Capacity * append.ElementStride);
+                    if (slot >= 128)
+                    {
+                        buffer = append.CounterBuffer;
+                        range = sizeof(uint);
+                    }
+                    else
+                    {
+                        buffer = append.DataBuffer;
+                        range = (ulong)(append.Capacity * append.ElementStride);
+                    }
                     return;
                 }
                 buffer = _dummyBuffer;
@@ -4654,6 +4861,86 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             result = value;
         }
         return result ?? throw new InvalidOperationException($"Missing {typeof(T).Name} at set {binding.Set}, slot {slot}.");
+    }
+
+    private bool IsBoundAsComputeStorageTexture(VkTextureResource tex)
+    {
+        foreach (var h in _boundComputeOutputTextures.Values)
+        {
+            if (h.IsValid && _textures.TryGetValue(h.Id, out var bound) && ReferenceEquals(bound, tex))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private VkTextureResource ResolveSampledTextureView(MergedDescriptorBinding binding, int arrayIndex, out ulong view)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        VkTextureResource tex = ResolveSampledTexture(binding, arrayIndex);
+        int packed = PackDescriptorSlot(binding.Set, slot);
+        for (int i = 0; i < binding.Stages.Length; i++)
+        {
+            var st = binding.Stages[i];
+            if (_boundTextureMips.TryGetValue((st, packed), out int mip) ||
+                (packed != slot && _boundTextureMips.TryGetValue((st, slot), out mip)))
+            {
+                view = GetOrCreateSingleMipView(tex, mip);
+                return tex;
+            }
+        }
+        view = tex.SampledView;
+        return tex;
+    }
+
+    private VkTextureResource ResolveStorageTextureView(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong view)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        VkTextureResource tex = ResolveStorageTexture(binding, arrayIndex, isCompute);
+        if (isCompute)
+        {
+            int packed = PackDescriptorSlot(binding.Set, slot);
+            if (_boundComputeOutputMips.TryGetValue(packed, out int mip) ||
+                (packed != slot && _boundComputeOutputMips.TryGetValue(slot, out mip)))
+            {
+                view = GetOrCreateSingleMipView(tex, mip);
+                return tex;
+            }
+        }
+        view = tex.AttachmentView;
+        return tex;
+    }
+
+    private ulong GetOrCreateSingleMipView(VkTextureResource tex, int mipLevel)
+    {
+        int clampedMip = Math.Clamp(mipLevel, 0, Math.Max(0, tex.Desc.MipLevels - 1));
+        if (tex.SingleMipViews != null && tex.SingleMipViews.TryGetValue(clampedMip, out ulong cached))
+        {
+            return cached;
+        }
+
+        var identity = new VkComponentMapping
+        {
+            R = VK_COMPONENT_SWIZZLE_IDENTITY,
+            G = VK_COMPONENT_SWIZZLE_IDENTITY,
+            B = VK_COMPONENT_SWIZZLE_IDENTITY,
+            A = VK_COMPONENT_SWIZZLE_IDENTITY
+        };
+        uint viewType = tex.Desc.Dimension switch
+        {
+            ShaderPreviewTextureDimension.Texture3D => VK_IMAGE_VIEW_TYPE_3D,
+            ShaderPreviewTextureDimension.Cube => VK_IMAGE_VIEW_TYPE_CUBE,
+            ShaderPreviewTextureDimension.TextureCubeArray => VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+            ShaderPreviewTextureDimension.Texture2DArray => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            _ => tex.ArrayLayers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D
+        };
+        uint aspect = tex.Format.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        ulong view = CreateImageViewInternal(tex.Image, viewType, tex.Format.VkFormat, identity, aspect,
+            (uint)clampedMip, 1u, 0u, tex.ArrayLayers);
+        tex.SingleMipViews ??= new Dictionary<int, ulong>();
+        tex.SingleMipViews[clampedMip] = view;
+        return view;
     }
 
     private VkTextureResource ResolveSampledTexture(MergedDescriptorBinding binding, int arrayIndex)
@@ -5780,6 +6067,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
         DestroyTextureResource(resource);
         _bindingGeneration++;
+        _bindlessBindingGeneration++;
     }
 
     private void InvalidatePersistentBindlessView(ulong imageView)
@@ -5875,6 +6163,17 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     private void DestroyTextureResource(VkTextureResource tex)
     {
+        if (tex.SingleMipViews != null)
+        {
+            foreach (ulong mipView in tex.SingleMipViews.Values)
+            {
+                if (mipView != 0)
+                {
+                    _dev.DestroyImageView(_context.Device, mipView, null);
+                }
+            }
+            tex.SingleMipViews.Clear();
+        }
         if (tex.SubresourceAttachmentViews != null)
         {
             foreach (ulong subView in tex.SubresourceAttachmentViews.Values)
@@ -6369,6 +6668,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         public uint CurrentLayout { get; set; } = VK_IMAGE_LAYOUT_UNDEFINED;
         public ulong LastUsedInBatchSeq { get; set; }
         public Dictionary<(int ArraySlice, int MipSlice), ulong>? SubresourceAttachmentViews { get; set; }
+        public Dictionary<int, ulong>? SingleMipViews { get; set; }
     }
 
     private sealed record VkSamplerResource(ulong Sampler, PreviewSamplerDesc Desc);

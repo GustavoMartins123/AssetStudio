@@ -10,7 +10,10 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
+using BitOperations = System.Numerics.BitOperations;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -21,6 +24,685 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
     {
+        private const byte ChunkFlagVulkanMdi = 16;
+        private const byte ChunkFlagVulkanBindless = 32;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FallbackMdiDrawData
+        {
+            public const int SizeInBytes = 272;
+
+            public FallbackObjectCb ObjectCb;
+            public uint BaseMapIdx;
+            public uint NormalMapIdx;
+            public uint MaskMapIdx;
+            public uint EmissionMapIdx;
+            public uint LightmapIdx;
+            public uint LightmapDirIdx;
+            public uint ShadowMaskIdx;
+            public uint Pad;
+        }
+
+        // Vulkan Bindless + Multi-Draw Indirect state (disposed via DisposeVulkanMdiResources)
+        private byte[]? _vkFallbackMdiVsSpirV;
+        private byte[]? _vkFallbackMdiPsBindlessSpirV;
+        private byte[]? _vkFallbackMdiPsNonBindlessSpirV;
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _vkFallbackMdiBindlessPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _vkFallbackMdiNonBindlessPipelines = new();
+        private readonly Dictionary<GpuTextureHandle, uint> _vkBindlessSlotByHandle = new();
+        private readonly List<GpuTextureHandle> _vkBindlessSlots = new();
+        private GpuTextureHandle[] _vkBindlessBindScratch = Array.Empty<GpuTextureHandle>();
+        private int _vkBindlessPipelineCapacity;
+
+        // Reusable per-frame Vulkan MDI SSBO & indirect command arenas (zero mid-frame flushes)
+        private GpuBufferHandle _vkMdiDrawDataBuffer;
+        private int _vkMdiDrawCapacity;
+        private int _vkMdiDrawCursor;
+        private GpuIndirectBufferHandle _vkMdiIndirectBuffer;
+        private int _vkMdiCmdCapacity;
+        private int _vkMdiCmdCursor;
+        private long _vkMdiArenaFrameSeq = -1;
+
+        private FallbackMdiDrawData[] _cpuFallbackMdiDraws = Array.Empty<FallbackMdiDrawData>();
+        private uint[] _cpuMdiCommands = Array.Empty<uint>();
+        private readonly int[] _chunkMdiCmdOffsets = new int[CbRingChunkMaxDraws];
+        private readonly int[] _chunkMdiCmdCounts = new int[CbRingChunkMaxDraws];
+        private readonly int[] _chunkMdiDrawBases = new int[CbRingChunkMaxDraws];
+
+        // Per-frame Vulkan MDI/Bindless telemetry (auto-reset on _renderCallSeq change without touching Scene.cs)
+        private long _vkMdiTelemetrySeq = -1;
+        private int _lastFrameMdiCallCount;
+        private int _lastFrameMdiDrawCount;
+        private bool _lastFrameBindlessActive;
+        private bool _lastFrameMdiCountActive;
+
+        internal int LastFrameMdiCallCount => _vkMdiTelemetrySeq == _renderCallSeq ? _lastFrameMdiCallCount : 0;
+        internal int LastFrameMdiDrawCount => _vkMdiTelemetrySeq == _renderCallSeq ? _lastFrameMdiDrawCount : 0;
+        internal bool LastFrameBindlessActive => _vkMdiTelemetrySeq == _renderCallSeq && _lastFrameBindlessActive;
+        internal bool LastFrameMdiCountActive => _vkMdiTelemetrySeq == _renderCallSeq && _lastFrameMdiCountActive;
+
+        private void RecordVulkanMdiTelemetry(int submittedDrawCount, bool bindlessActive, bool indirectCountActive)
+        {
+            if (_vkMdiTelemetrySeq != _renderCallSeq)
+            {
+                _vkMdiTelemetrySeq = _renderCallSeq;
+                _lastFrameMdiCallCount = 0;
+                _lastFrameMdiDrawCount = 0;
+                _lastFrameBindlessActive = false;
+                _lastFrameMdiCountActive = false;
+            }
+            _lastFrameMdiCallCount++;
+            _lastFrameMdiDrawCount += submittedDrawCount;
+            _lastFrameBindlessActive |= bindlessActive;
+            _lastFrameMdiCountActive |= indirectCountActive;
+        }
+
+        private void BeginVulkanMdiArenaFrame()
+        {
+            if (_vkMdiArenaFrameSeq != _renderCallSeq)
+            {
+                _vkMdiArenaFrameSeq = _renderCallSeq;
+                _vkMdiDrawCursor = 0;
+                _vkMdiCmdCursor = 0;
+            }
+        }
+
+        private void BindMeshGeometryZeroIndexOffset(
+            in SceneMesh mesh,
+            PreviewVertexLayoutKind layout,
+            PreviewPrimitiveTopology topology,
+            ref PassBindState bindState)
+        {
+            var primaryVb = layout == PreviewVertexLayoutKind.Monolithic240 ? mesh.MonolithicVertices : mesh.Stream0;
+            if (bindState.HasVertexBinding
+                && bindState.LastVertexBuffer == primaryVb
+                && bindState.LastIndexBuffer == mesh.Indices
+                && bindState.LastIndexByteOffset == 0
+                && bindState.LastVertexLayout == layout
+                && bindState.LastTopology == topology)
+            {
+                return;
+            }
+
+            if (layout == PreviewVertexLayoutKind.Monolithic240)
+            {
+                _device.SetGeometry(mesh.MonolithicVertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, topology);
+            }
+            else
+            {
+                EnsureDefaultVertexStreamBuffer();
+                if (layout == PreviewVertexLayoutKind.SplitDepth20)
+                {
+                    ReadOnlySpan<GpuVertexStreamBinding> streams =
+                    [
+                        new(mesh.Stream0, ShaderPreviewRenderer.PositionUv0VertexStride),
+                        new(_defaultVertexStreamBuffer, 0)
+                    ];
+                    _device.SetVertexStreams(streams, mesh.Indices);
+                }
+                else if (layout == PreviewVertexLayoutKind.SplitCompact64)
+                {
+                    ReadOnlySpan<GpuVertexStreamBinding> streams =
+                    [
+                        new(mesh.Stream0, ShaderPreviewRenderer.PositionUv0VertexStride),
+                        new(mesh.Stream1, ShaderPreviewRenderer.ShadingVertexStride),
+                        new(_defaultVertexStreamBuffer, 0)
+                    ];
+                    _device.SetVertexStreams(streams, mesh.Indices);
+                }
+                else
+                {
+                    ReadOnlySpan<GpuVertexStreamBinding> streams =
+                    [
+                        new(mesh.Stream0, ShaderPreviewRenderer.PositionUv0VertexStride),
+                        new(mesh.Stream1, ShaderPreviewRenderer.ShadingVertexStride),
+                        new(mesh.Stream2, ShaderPreviewRenderer.ExtendedVertexStride),
+                        new(_defaultVertexStreamBuffer, 0)
+                    ];
+                    _device.SetVertexStreams(streams, mesh.Indices);
+                }
+                _device.SetTopology(topology);
+            }
+
+            bindState.HasVertexBinding = true;
+            bindState.LastVertexBuffer = primaryVb;
+            bindState.LastIndexBuffer = mesh.Indices;
+            bindState.LastIndexByteOffset = 0;
+            bindState.LastVertexLayout = layout;
+            bindState.LastTopology = topology;
+        }
+
+        private bool TryRegisterVulkanBindlessTexture(VulkanPreviewDevice vkDevice, GpuTextureHandle texture, out uint slotIndex)
+        {
+            if (_vkBindlessSlotByHandle.TryGetValue(texture, out slotIndex))
+            {
+                return true;
+            }
+            int maxAllowed = vkDevice.Capabilities.MaxBindlessTextures;
+            if (_vkBindlessSlots.Count >= maxAllowed)
+            {
+                slotIndex = 0u;
+                return false;
+            }
+            slotIndex = (uint)_vkBindlessSlots.Count;
+            _vkBindlessSlots.Add(texture);
+            _vkBindlessSlotByHandle.Add(texture, slotIndex);
+            if (_vkBindlessPipelineCapacity > 0 && _vkBindlessSlots.Count > _vkBindlessPipelineCapacity)
+            {
+                InvalidateVulkanBindlessPipelines(vkDevice);
+            }
+            return true;
+        }
+
+        private void SeedVulkanBindlessDefaultTextures(VulkanPreviewDevice vkDevice)
+        {
+            EnsureFallbackPbrResources();
+            if (_vkBindlessSlots.Count == 0)
+            {
+                _ = TryRegisterVulkanBindlessTexture(vkDevice, _fallbackWhiteTex.Image, out _);
+                _ = TryRegisterVulkanBindlessTexture(vkDevice, _fallbackNormalTex.Image, out _);
+                _ = TryRegisterVulkanBindlessTexture(vkDevice, _fallbackDirLightmapTex.Image, out _);
+            }
+        }
+
+        private void InvalidateVulkanBindlessPipelines(VulkanPreviewDevice vkDevice)
+        {
+            foreach (var handle in _vkFallbackMdiBindlessPipelines.Values)
+            {
+                if (handle.IsValid)
+                {
+                    vkDevice.DestroyGraphicsPipeline(handle);
+                }
+            }
+            _vkFallbackMdiBindlessPipelines.Clear();
+            _vkBindlessPipelineCapacity = 0;
+        }
+
+        private void BindVulkanBindlessTextureTable(VulkanPreviewDevice vkDevice)
+        {
+            int count = _vkBindlessSlots.Count;
+            if (count == 0)
+            {
+                return;
+            }
+
+            if (vkDevice.Capabilities.SupportsPartiallyBoundDescriptors)
+            {
+                vkDevice.SetTextures(
+                    ShaderPreviewProgramKind.Pixel,
+                    VulkanPreviewDevice.PackDescriptorSlot(1, 0),
+                    CollectionsMarshal.AsSpan(_vkBindlessSlots));
+                return;
+            }
+
+            int fullCap = Math.Max(count, _vkBindlessPipelineCapacity);
+            if (_vkBindlessBindScratch.Length < fullCap)
+            {
+                _vkBindlessBindScratch = new GpuTextureHandle[fullCap];
+            }
+            CollectionsMarshal.AsSpan(_vkBindlessSlots).CopyTo(_vkBindlessBindScratch);
+            var fallbackWhite = _fallbackWhiteTex.Image;
+            for (int i = count; i < fullCap; i++)
+            {
+                _vkBindlessBindScratch[i] = fallbackWhite;
+            }
+            vkDevice.SetTextures(
+                ShaderPreviewProgramKind.Pixel,
+                VulkanPreviewDevice.PackDescriptorSlot(1, 0),
+                _vkBindlessBindScratch.AsSpan(0, fullCap));
+        }
+
+        private GpuGraphicsPipelineHandle GetVulkanFallbackMdiPipeline(
+            VulkanPreviewDevice vkDevice,
+            bool doubleSided,
+            bool transparent,
+            bool frontCounterClockwise,
+            PreviewVertexLayoutKind vertexLayout,
+            bool bindless)
+        {
+            var cache = bindless ? _vkFallbackMdiBindlessPipelines : _vkFallbackMdiNonBindlessPipelines;
+            if (bindless && _vkBindlessPipelineCapacity < _vkBindlessSlots.Count)
+            {
+                InvalidateVulkanBindlessPipelines(vkDevice);
+            }
+
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout);
+            if (cache.TryGetValue(key, out var cached))
+            {
+                return cached;
+            }
+
+            if (_vkFallbackMdiVsSpirV == null)
+            {
+                var vsProg = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrVs);
+                _vkFallbackMdiVsSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
+                    vsProg, vkDevice.ShaderTargetProfile, bindless: false);
+            }
+            byte[] psSpirV;
+            int runtimeTexCount = 0;
+            if (bindless)
+            {
+                if (_vkFallbackMdiPsBindlessSpirV == null)
+                {
+                    var psProg = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrPs);
+                    _vkFallbackMdiPsBindlessSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
+                        psProg, vkDevice.ShaderTargetProfile, bindless: true);
+                }
+                psSpirV = _vkFallbackMdiPsBindlessSpirV;
+                if (_vkBindlessPipelineCapacity == 0)
+                {
+                    int minNeeded = Math.Max(64, _vkBindlessSlots.Count);
+                    int rounded = (int)BitOperations.RoundUpToPowerOf2((uint)minNeeded);
+                    _vkBindlessPipelineCapacity = Math.Min(vkDevice.Capabilities.MaxBindlessTextures, Math.Max(_vkBindlessSlots.Count, Math.Max(256, rounded)));
+                }
+                runtimeTexCount = _vkBindlessPipelineCapacity;
+            }
+            else
+            {
+                if (_vkFallbackMdiPsNonBindlessSpirV == null)
+                {
+                    var psProg = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrPs);
+                    _vkFallbackMdiPsNonBindlessSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
+                        psProg, vkDevice.ShaderTargetProfile, bindless: false);
+                }
+                psSpirV = _vkFallbackMdiPsNonBindlessSpirV;
+            }
+
+            var state = transparent
+                ? new ShaderPreviewState
+                {
+                    Cull = doubleSided ? ShaderPreviewCull.Off : ShaderPreviewCull.Back,
+                    ZTest = ShaderPreviewDepth.GEqual,
+                    ZWrite = false,
+                    ZClip = true,
+                    Blend = true,
+                    Source = ShaderPreviewBlend.SrcAlpha,
+                    Destination = ShaderPreviewBlend.OneMinusSrcAlpha,
+                    SourceAlpha = ShaderPreviewBlend.One,
+                    DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
+                    Operation = ShaderPreviewBlendOp.Add,
+                    AlphaOperation = ShaderPreviewBlendOp.Add
+                }
+                : new ShaderPreviewState
+                {
+                    Cull = doubleSided ? ShaderPreviewCull.Off : ShaderPreviewCull.Back,
+                    ZTest = ShaderPreviewDepth.GEqual,
+                    ZWrite = true,
+                    ZClip = true,
+                    Blend = false
+                };
+
+            var desc = new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+                State: state,
+                VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
+                VertexStride: ShaderPreviewRenderer.VertexStride,
+                DepthOnly: false,
+                ColorTargetCount: 1,
+                ColorTargetFormats: [PreviewTextureFormat.Rgba16Float],
+                FrontCounterClockwise: frontCounterClockwise,
+                VertexLayout: vertexLayout);
+
+            var pipeline = vkDevice.CreatePretranslatedDxbcGraphicsPipeline(desc, _vkFallbackMdiVsSpirV, psSpirV, runtimeTexCount);
+            cache.Add(key, pipeline);
+            return pipeline;
+        }
+
+        private unsafe int UploadVulkanMdiDrawDataArena(ReadOnlySpan<FallbackMdiDrawData> draws)
+        {
+            BeginVulkanMdiArenaFrame();
+            int count = draws.Length;
+            if (count <= 0)
+            {
+                return 0;
+            }
+
+            bool needNewBuffer = !_vkMdiDrawDataBuffer.IsValid || count > _vkMdiDrawCapacity;
+            if (needNewBuffer)
+            {
+                int newCap = GrowCapacity(_vkMdiDrawCapacity, count, 1024);
+                ReleaseBuffer(_vkMdiDrawDataBuffer);
+                _vkMdiDrawDataBuffer = _device.CreateBuffer(
+                    new byte[checked(newCap * FallbackMdiDrawData.SizeInBytes)],
+                    PreviewBufferKind.StructuredShaderResource,
+                    mutable: true,
+                    structureStride: FallbackMdiDrawData.SizeInBytes);
+                _vkMdiDrawCapacity = newCap;
+                _vkMdiDrawCursor = 0;
+            }
+
+            bool noOverwrite = _vkMdiDrawCursor > 0 && _vkMdiDrawCursor + count <= _vkMdiDrawCapacity;
+            if (!noOverwrite)
+            {
+                _vkMdiDrawCursor = 0;
+            }
+
+            int baseIdx = _vkMdiDrawCursor;
+            nint mapped = _device.MapDynamicBuffer(_vkMdiDrawDataBuffer, noOverwrite);
+            try
+            {
+                var dst = new Span<FallbackMdiDrawData>((FallbackMdiDrawData*)mapped + baseIdx, count);
+                draws.CopyTo(dst);
+            }
+            finally
+            {
+                _device.UnmapDynamicBuffer(_vkMdiDrawDataBuffer);
+            }
+            _vkMdiDrawCursor = baseIdx + count;
+            return baseIdx;
+        }
+
+        private int UploadVulkanMdiCommandsArena(VulkanPreviewDevice vkDevice, ReadOnlySpan<uint> commandWords)
+        {
+            BeginVulkanMdiArenaFrame();
+            int cmdCount = commandWords.Length / 5;
+            if (cmdCount <= 0)
+            {
+                return 0;
+            }
+
+            if (!_vkMdiIndirectBuffer.IsValid || cmdCount > _vkMdiCmdCapacity)
+            {
+                int newCap = GrowCapacity(_vkMdiCmdCapacity, cmdCount, 1024);
+                if (_vkMdiIndirectBuffer.IsValid)
+                {
+                    vkDevice.DestroyIndirectArgumentsBuffer(_vkMdiIndirectBuffer);
+                }
+                _vkMdiIndirectBuffer = vkDevice.CreateIndirectArgumentsBuffer(newCap);
+                _vkMdiCmdCapacity = newCap;
+                _vkMdiCmdCursor = 0;
+            }
+
+            bool noOverwrite = _vkMdiCmdCursor > 0 && _vkMdiCmdCursor + cmdCount <= _vkMdiCmdCapacity;
+            if (!noOverwrite)
+            {
+                _vkMdiCmdCursor = 0;
+            }
+
+            int baseCmd = _vkMdiCmdCursor;
+            vkDevice.UpdateIndirectArgumentsBufferRange(_vkMdiIndirectBuffer, baseCmd, commandWords, noOverwrite);
+            _vkMdiCmdCursor = baseCmd + cmdCount;
+            return baseCmd;
+        }
+
+        private bool TryBuildFallbackMdiDrawData(
+            VulkanPreviewDevice vkDevice,
+            in Scene3DShaderDraw draw,
+            FallbackSceneMaterial material,
+            SceneFrameContext frameCtx,
+            in DrawContext drawCtx,
+            bool isMirrored,
+            bool bindless,
+            out FallbackMdiDrawData data)
+        {
+            data = new FallbackMdiDrawData
+            {
+                ObjectCb = BuildFallbackObjectCb(in draw, material, frameCtx, in drawCtx, isMirrored)
+            };
+            if (!bindless)
+            {
+                return true;
+            }
+
+            var baseTex = material.BaseMap.Image.IsValid ? material.BaseMap.Image : _fallbackWhiteTex.Image;
+            var normTex = material.NormalMap.Image.IsValid ? material.NormalMap.Image : _fallbackNormalTex.Image;
+            var maskTex = material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image;
+            var emisTex = material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image;
+            var lm = drawCtx.Lightmap;
+            var lmColorTex = lm is { Color.Image.IsValid: true } ? lm.Color.Image : _fallbackWhiteTex.Image;
+            var lmDirTex = lm is { Dir.Image.IsValid: true } ? lm.Dir.Image : _fallbackDirLightmapTex.Image;
+            var lmShadowTex = lm is { ShadowMask.Image.IsValid: true } ? lm.ShadowMask.Image : _fallbackWhiteTex.Image;
+
+            if (!TryRegisterVulkanBindlessTexture(vkDevice, baseTex, out data.BaseMapIdx)
+                || !TryRegisterVulkanBindlessTexture(vkDevice, normTex, out data.NormalMapIdx)
+                || !TryRegisterVulkanBindlessTexture(vkDevice, maskTex, out data.MaskMapIdx)
+                || !TryRegisterVulkanBindlessTexture(vkDevice, emisTex, out data.EmissionMapIdx)
+                || !TryRegisterVulkanBindlessTexture(vkDevice, lmColorTex, out data.LightmapIdx)
+                || !TryRegisterVulkanBindlessTexture(vkDevice, lmDirTex, out data.LightmapDirIdx)
+                || !TryRegisterVulkanBindlessTexture(vkDevice, lmShadowTex, out data.ShadowMaskIdx))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private bool CanMergeFallbackMdiDraw(
+            in Scene3DShaderDraw first,
+            FallbackSceneMaterial firstMat,
+            in SceneMesh firstMesh,
+            PreviewVertexLayoutKind firstLayout,
+            GpuSamplerHandle firstSampler,
+            GpuTextureHandle firstSpecImg,
+            in NumericsVector4 firstSpecHdr,
+            int firstLmIdx,
+            bool firstIsMirrored,
+            in Scene3DShaderDraw candidate,
+            SceneFrameContext frameCtx,
+            bool bindless,
+            out FallbackSceneMaterial candMat,
+            out DrawContext candDrawCtx)
+        {
+            candMat = null!;
+            candDrawCtx = default;
+            if (!candidate.IsFallbackPbr
+                || first.HeightFog != null
+                || candidate.HeightFog != null
+                || IsMirroredTransform(candidate.WorldUnity) != firstIsMirrored)
+            {
+                return false;
+            }
+            candMat = GetFallbackMaterialByKey(candidate.MaterialKey);
+            if (candMat.DoubleSided != firstMat.DoubleSided || candMat.Transparent != firstMat.Transparent)
+            {
+                return false;
+            }
+            var candSampler = candMat.MaterialSampler.IsValid ? candMat.MaterialSampler : _fallbackLinearWrapSampler;
+            if (candSampler != firstSampler)
+            {
+                return false;
+            }
+            ref readonly var candMesh = ref GetMeshByKey(candidate.MeshKey);
+            var candLayout = ResolveMeshVertexLayout(in candMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+            if (!SameSharedGeometryBuffers(in firstMesh, in candMesh, firstLayout, candLayout))
+            {
+                return false;
+            }
+            if (!bindless && candidate.MaterialKey != first.MaterialKey)
+            {
+                return false;
+            }
+
+            ResolvePerDrawEnvironment(in candidate, frameCtx, ref candDrawCtx);
+            var candSpecImg = candDrawCtx.SpecCube.Image.IsValid ? candDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
+            if (candSpecImg != firstSpecImg || candDrawCtx.SpecCubeHdrFallback != firstSpecHdr)
+            {
+                return false;
+            }
+            if (!bindless && (candDrawCtx.Lightmap?.Index ?? -1) != firstLmIdx)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private void DrawFallbackPbrVulkanMdiGroup(
+            VulkanPreviewDevice vkDevice,
+            GpuTextureHandle colorTarget,
+            in Scene3DShaderDraw firstDraw,
+            FallbackSceneMaterial firstMat,
+            in SceneMesh firstMesh,
+            SceneFrameContext frameCtx,
+            in DrawContext firstDrawCtx,
+            bool isMirrored,
+            bool bindless,
+            GpuIndirectBufferHandle indirectBuffer,
+            int indirectCmdOffset,
+            int drawCount,
+            GpuComputeBufferHandle countBuffer,
+            int countWordOffset,
+            ref PassBindState bindState,
+            ref bool vkBindlessBound)
+        {
+            EnsureFallbackPbrResources();
+
+            var layout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+            var pipeline = GetVulkanFallbackMdiPipeline(vkDevice, firstMat.DoubleSided, firstMat.Transparent, frontCounterClockwise: !isMirrored, layout, bindless);
+
+            bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
+            if (pipelineChanged)
+            {
+                _device.SetRenderPass(new PreviewRenderPassDesc(
+                    ColorTarget: colorTarget,
+                    DepthTarget: _depthTexture,
+                    Pipeline: pipeline,
+                    ViewportX: 0,
+                    ViewportY: 0,
+                    ViewportWidth: frameCtx.Width,
+                    ViewportHeight: frameCtx.Height));
+                bindState.HasPipeline = true;
+                bindState.LastPipeline = pipeline;
+                bindState.LastStencilRef = 0;
+                bindState.LastMaterialPass = null;
+            }
+
+            BindMeshGeometryZeroIndexOffset(in firstMesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
+
+            var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(firstDrawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
+            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
+            {
+                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
+                _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
+            }
+
+            var matSampler = firstMat.MaterialSampler.IsValid ? firstMat.MaterialSampler : _fallbackLinearWrapSampler;
+            if (!bindState.IsFallbackBound || pipelineChanged)
+            {
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+                var shadowTex = frameCtx.ShadowActive && _shadowMap.IsValid ? _shadowMap : _fallbackEmptyShadowMap;
+                var shadowCmp = frameCtx.ShadowActive && _shadowComparisonSampler.IsValid ? _shadowComparisonSampler : _fallbackShadowCmpSampler;
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMapSlot, shadowTex);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmp);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot, _fallbackLinearClampSampler);
+
+                bindState.IsFallbackBound = true;
+                bindState.LastFallbackSampler = matSampler;
+                bindState.LastFallbackMaterialKey = int.MinValue;
+                bindState.LastLightmapIndex = int.MinValue;
+                bindState.LastSpecCubeImage = default;
+            }
+            else if (bindState.LastFallbackSampler != matSampler)
+            {
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                bindState.LastFallbackSampler = matSampler;
+            }
+
+            var specImg = firstDrawCtx.SpecCube.Image.IsValid ? firstDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
+            if (specImg.IsValid && bindState.LastSpecCubeImage != specImg)
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSpecCubeSlot, specImg);
+                bindState.LastSpecCubeImage = specImg;
+            }
+
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Vertex, VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataSlot, _vkMdiDrawDataBuffer);
+            _device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataSlot, _vkMdiDrawDataBuffer);
+
+            if (bindless)
+            {
+                if (!vkBindlessBound)
+                {
+                    BindVulkanBindlessTextureTable(vkDevice);
+                    vkBindlessBound = true;
+                }
+            }
+            else
+            {
+                if (bindState.LastFallbackMaterialKey != firstDraw.MaterialKey)
+                {
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackBaseMapSlot,
+                        firstMat.BaseMap.Image.IsValid ? firstMat.BaseMap.Image : _fallbackWhiteTex.Image);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackNormalMapSlot,
+                        firstMat.NormalMap.Image.IsValid ? firstMat.NormalMap.Image : _fallbackNormalTex.Image);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackMaskMapSlot,
+                        firstMat.MaskMap.Image.IsValid ? firstMat.MaskMap.Image : _fallbackWhiteTex.Image);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
+                        firstMat.EmissionMap.Image.IsValid ? firstMat.EmissionMap.Image : _fallbackWhiteTex.Image);
+                    bindState.LastFallbackMaterialKey = firstDraw.MaterialKey;
+                }
+                int effectiveLmIdx = firstDrawCtx.Lightmap?.Index ?? -1;
+                if (bindState.LastLightmapIndex != effectiveLmIdx)
+                {
+                    var lm = firstDrawCtx.Lightmap;
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLightmapSlot,
+                        lm is { Color.Image.IsValid: true } ? lm.Color.Image : _fallbackWhiteTex.Image);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLightmapDirSlot,
+                        lm is { Dir.Image.IsValid: true } ? lm.Dir.Image : _fallbackDirLightmapTex.Image);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMaskSlot,
+                        lm is { ShadowMask.Image.IsValid: true } ? lm.ShadowMask.Image : _fallbackWhiteTex.Image);
+                    bindState.LastLightmapIndex = effectiveLmIdx;
+                }
+            }
+
+            if (countBuffer.IsValid)
+            {
+                vkDevice.MultiDrawIndexedIndirectCount(
+                    indirectBuffer,
+                    checked(indirectCmdOffset * 20),
+                    countBuffer,
+                    checked(countWordOffset * sizeof(uint)),
+                    drawCount);
+                RecordVulkanMdiTelemetry(drawCount, bindlessActive: bindless, indirectCountActive: true);
+            }
+            else
+            {
+                vkDevice.MultiDrawIndexedIndirect(indirectBuffer, checked(indirectCmdOffset * 20), drawCount);
+                RecordVulkanMdiTelemetry(drawCount, bindlessActive: bindless, indirectCountActive: false);
+            }
+            LastFrameDrawCallCount++;
+        }
+
+        private void DisposeVulkanMdiResources()
+        {
+            if (_device is VulkanPreviewDevice vkDevice)
+            {
+                foreach (var handle in _vkFallbackMdiBindlessPipelines.Values)
+                {
+                    if (handle.IsValid) vkDevice.DestroyGraphicsPipeline(handle);
+                }
+                foreach (var handle in _vkFallbackMdiNonBindlessPipelines.Values)
+                {
+                    if (handle.IsValid) vkDevice.DestroyGraphicsPipeline(handle);
+                }
+                if (_vkMdiIndirectBuffer.IsValid)
+                {
+                    vkDevice.DestroyIndirectArgumentsBuffer(_vkMdiIndirectBuffer);
+                }
+            }
+            ReleaseBuffer(_vkMdiDrawDataBuffer);
+
+            _vkFallbackMdiBindlessPipelines.Clear();
+            _vkFallbackMdiNonBindlessPipelines.Clear();
+            _vkFallbackMdiVsSpirV = null;
+            _vkFallbackMdiPsBindlessSpirV = null;
+            _vkFallbackMdiPsNonBindlessSpirV = null;
+            _vkBindlessSlotByHandle.Clear();
+            _vkBindlessSlots.Clear();
+            _vkBindlessBindScratch = Array.Empty<GpuTextureHandle>();
+            _vkBindlessPipelineCapacity = 0;
+
+            _vkMdiDrawDataBuffer = default;
+            _vkMdiDrawCapacity = 0;
+            _vkMdiDrawCursor = 0;
+            _vkMdiIndirectBuffer = default;
+            _vkMdiCmdCapacity = 0;
+            _vkMdiCmdCursor = 0;
+            _vkMdiArenaFrameSeq = -1;
+            _cpuFallbackMdiDraws = Array.Empty<FallbackMdiDrawData>();
+            _cpuMdiCommands = Array.Empty<uint>();
+        }
+
         private void DrawUnifiedList(
             GpuTextureHandle colorTarget,
             List<Scene3DShaderDraw> list,
@@ -314,6 +996,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
             bool allowInstancing = UsesInstancedDrawing && !unifiedTransparentPass;
+            var vkDevice = _device as VulkanPreviewDevice;
+            bool useVulkanMdi = !unifiedTransparentPass && vkDevice != null && UsesVulkanMdi;
+            bool useVulkanBindless = useVulkanMdi && UsesVulkanBindlessMdi;
+            bool hasBuiltInAddLights = frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 };
+            bool vkBindlessBound = false;
+            if (useVulkanBindless)
+            {
+                SeedVulkanBindlessDefaultTextures(vkDevice!);
+            }
             int fbSliceAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
             var span = CollectionsMarshal.AsSpan(list);
             int totalCount = span.Length;
@@ -333,6 +1024,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 int chunkCount = 0;
                 int chunkNeededBytes = 0;
+                int chunkMdiDrawCount = 0;
+                int chunkMdiCmdCount = 0;
                 while (cursor < totalCount && chunkCount < CbRingChunkMaxDraws)
                 {
                     ref readonly var item = ref span[cursor];
@@ -351,11 +1044,90 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     bool isMirrored = IsMirroredTransform(item.WorldUnity);
                     int batchCount = 1;
                     bool isInstancedBatch = false;
+                    bool isVulkanMdiBatch = false;
+                    bool isVulkanBindlessBatch = false;
+                    int mdiCmdOffsetLocal = 0;
+                    int mdiCmdCountLocal = 0;
+                    int mdiDrawBaseLocal = 0;
                     int itemBytes;
+                    var drawCtx = default(DrawContext);
+                    ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
 
                     if (item.IsFallbackPbr)
                     {
-                        if (allowInstancing)
+                        var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
+                        if (useVulkanMdi)
+                        {
+                            ref readonly var firstMesh = ref GetMeshByKey(item.MeshKey);
+                            var firstLayout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+                            var firstSampler = fbMat.MaterialSampler.IsValid ? fbMat.MaterialSampler : _fallbackLinearWrapSampler;
+                            var firstSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
+                            var firstSpecHdr = drawCtx.SpecCubeHdrFallback;
+                            int firstLmIdx = drawCtx.Lightmap?.Index ?? -1;
+                            int maxMdi = (int)Math.Min(vkDevice!.Capabilities.MaxMultiDrawIndirectCount, 65536u);
+
+                            bool tryBindless = useVulkanBindless;
+                            int savedMdiDraws = chunkMdiDrawCount;
+                            int savedMdiCmds = chunkMdiCmdCount;
+                            if (TryBuildFallbackMdiDrawData(vkDevice, in item, fbMat, frameCtx, in drawCtx, isMirrored, tryBindless, out var firstMdiData))
+                            {
+                                EnsureArrayCapacity(ref _cpuFallbackMdiDraws, chunkMdiDrawCount + 1, 256);
+                                EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + 1) * 5, 1280);
+                                _cpuFallbackMdiDraws[chunkMdiDrawCount] = firstMdiData;
+                                int cmdW0 = chunkMdiCmdCount * 5;
+                                _cpuMdiCommands[cmdW0] = checked((uint)firstMesh.Count);
+                                _cpuMdiCommands[cmdW0 + 1] = 1u;
+                                _cpuMdiCommands[cmdW0 + 2] = checked((uint)firstMesh.StartIndex);
+                                _cpuMdiCommands[cmdW0 + 3] = 0u;
+                                _cpuMdiCommands[cmdW0 + 4] = checked((uint)chunkMdiDrawCount);
+                                chunkMdiDrawCount++;
+                                chunkMdiCmdCount++;
+
+                                while (cursor + batchCount < totalCount && batchCount < maxMdi)
+                                {
+                                    ref readonly var cand = ref span[cursor + batchCount];
+                                    if (!CanMergeFallbackMdiDraw(in item, fbMat, in firstMesh, firstLayout, firstSampler, firstSpecImg, in firstSpecHdr, firstLmIdx, isMirrored,
+                                        in cand, frameCtx, tryBindless, out var candMat, out var candDrawCtx))
+                                    {
+                                        break;
+                                    }
+                                    if (!TryBuildFallbackMdiDrawData(vkDevice, in cand, candMat, frameCtx, in candDrawCtx, isMirrored, tryBindless, out var candMdiData))
+                                    {
+                                        break;
+                                    }
+                                    ref readonly var candMesh = ref GetMeshByKey(cand.MeshKey);
+                                    EnsureArrayCapacity(ref _cpuFallbackMdiDraws, chunkMdiDrawCount + 1, 256);
+                                    EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + 1) * 5, 1280);
+                                    _cpuFallbackMdiDraws[chunkMdiDrawCount] = candMdiData;
+                                    int cw = chunkMdiCmdCount * 5;
+                                    _cpuMdiCommands[cw] = checked((uint)candMesh.Count);
+                                    _cpuMdiCommands[cw + 1] = 1u;
+                                    _cpuMdiCommands[cw + 2] = checked((uint)candMesh.StartIndex);
+                                    _cpuMdiCommands[cw + 3] = 0u;
+                                    _cpuMdiCommands[cw + 4] = checked((uint)chunkMdiDrawCount);
+                                    chunkMdiDrawCount++;
+                                    chunkMdiCmdCount++;
+                                    batchCount++;
+                                }
+
+                                if (batchCount >= 2)
+                                {
+                                    isVulkanMdiBatch = true;
+                                    isVulkanBindlessBatch = tryBindless;
+                                    mdiDrawBaseLocal = savedMdiDraws;
+                                    mdiCmdOffsetLocal = savedMdiCmds;
+                                    mdiCmdCountLocal = batchCount;
+                                }
+                                else
+                                {
+                                    chunkMdiDrawCount = savedMdiDraws;
+                                    chunkMdiCmdCount = savedMdiCmds;
+                                    batchCount = 1;
+                                }
+                            }
+                        }
+
+                        if (!isVulkanMdiBatch && allowInstancing)
                         {
                             while (cursor + batchCount < totalCount
                                 && batchCount < FallbackInstanceData.MaxInstances
@@ -365,17 +1137,87 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                             isInstancedBatch = batchCount >= 2;
                         }
-                        itemBytes = isInstancedBatch
-                            ? fbSliceAlignedBytes + MeasureFallbackInstancesCbRingBytes(batchCount)
-                            : fbSliceAlignedBytes;
+                        itemBytes = isVulkanMdiBatch
+                            ? 0
+                            : isInstancedBatch
+                                ? fbSliceAlignedBytes + MeasureFallbackInstancesCbRingBytes(batchCount)
+                                : fbSliceAlignedBytes;
                     }
                     else
                     {
-                        if (allowInstancing && TryGetBatchableInstancedColorInfo(mat!, out int maxBatch))
+                        bool disableMdiForForwardAdd = !mat!.IsLinear && mat.ForwardAddPass != null && hasBuiltInAddLights;
+                        if (useVulkanMdi && allowInstancing && !disableMdiForForwardAdd
+                            && TryGetBatchableInstancedColorInfo(mat, out int maxMdiInstBatch)
+                            && CanUseMdiForInstancedRealMaterial(mat))
+                        {
+                            ref readonly var firstMesh = ref GetMeshByKey(item.MeshKey);
+                            var firstLayout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, mat.Passes[0].InstancedPass!.Gpu.CanUseSplitDepth20);
+                            int scanCount = 1;
+                            int subRunCount = 1;
+                            int prevMeshKey = item.MeshKey;
+                            int maxSubRuns = (int)Math.Min(vkDevice!.Capabilities.MaxMultiDrawIndirectCount, (uint)maxMdiInstBatch);
+
+                            while (cursor + scanCount < totalCount && scanCount < maxMdiInstBatch)
+                            {
+                                ref readonly var cand = ref span[cursor + scanCount];
+                                if (!CanBatchAllMaterialPasses(mat, in item, in cand, isMirrored, frameCtx, requireSameMesh: false))
+                                {
+                                    break;
+                                }
+                                ref readonly var candMesh = ref GetMeshByKey(cand.MeshKey);
+                                var candLayout = ResolveMeshVertexLayout(in candMesh, depthOrShadowPass: false, mat.Passes[0].InstancedPass!.Gpu.CanUseSplitDepth20);
+                                if (!SameSharedGeometryBuffers(in firstMesh, in candMesh, firstLayout, candLayout))
+                                {
+                                    break;
+                                }
+                                if (cand.MeshKey != prevMeshKey)
+                                {
+                                    if (subRunCount >= maxSubRuns)
+                                    {
+                                        break;
+                                    }
+                                    subRunCount++;
+                                    prevMeshKey = cand.MeshKey;
+                                }
+                                scanCount++;
+                            }
+
+                            if (subRunCount >= 2)
+                            {
+                                batchCount = scanCount;
+                                isInstancedBatch = true;
+                                isVulkanMdiBatch = true;
+                                mdiCmdOffsetLocal = chunkMdiCmdCount;
+                                mdiCmdCountLocal = subRunCount;
+                                EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + subRunCount) * 5, 1280);
+
+                                int localInst = 0;
+                                while (localInst < scanCount)
+                                {
+                                    int subMeshKey = span[cursor + localInst].MeshKey;
+                                    int subStart = localInst;
+                                    localInst++;
+                                    while (localInst < scanCount && span[cursor + localInst].MeshKey == subMeshKey)
+                                    {
+                                        localInst++;
+                                    }
+                                    ref readonly var subMesh = ref GetMeshByKey(subMeshKey);
+                                    int cw = chunkMdiCmdCount * 5;
+                                    _cpuMdiCommands[cw] = checked((uint)subMesh.Count);
+                                    _cpuMdiCommands[cw + 1] = checked((uint)(localInst - subStart));
+                                    _cpuMdiCommands[cw + 2] = checked((uint)subMesh.StartIndex);
+                                    _cpuMdiCommands[cw + 3] = 0u;
+                                    _cpuMdiCommands[cw + 4] = checked((uint)subStart);
+                                    chunkMdiCmdCount++;
+                                }
+                            }
+                        }
+
+                        if (!isVulkanMdiBatch && allowInstancing && TryGetBatchableInstancedColorInfo(mat, out int maxBatch))
                         {
                             while (cursor + batchCount < totalCount
                                 && batchCount < maxBatch
-                                && CanBatchAllMaterialPasses(mat!, in item, in span[cursor + batchCount], isMirrored, frameCtx))
+                                && CanBatchAllMaterialPasses(mat, in item, in span[cursor + batchCount], isMirrored, frameCtx))
                             {
                                 batchCount++;
                             }
@@ -383,7 +1225,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
 
                         itemBytes = 0;
-                        for (int p = 0; p < mat!.Passes.Length; p++)
+                        for (int p = 0; p < mat.Passes.Length; p++)
                         {
                             itemBytes += isInstancedBatch
                                 ? MeasureInstancedPassCbRingBytes(mat.Passes[p].InstancedPass!, includeFragment: true, batchCount)
@@ -393,13 +1235,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (chunkCount > 0 && chunkNeededBytes + itemBytes > _cbRingCapacity)
                     {
+                        if (isVulkanMdiBatch)
+                        {
+                            chunkMdiCmdCount = mdiCmdOffsetLocal;
+                            if (item.IsFallbackPbr) chunkMdiDrawCount = mdiDrawBaseLocal;
+                        }
                         break;
                     }
 
                     _chunkItemIndices[chunkCount] = cursor;
                     _chunkBatchCounts[chunkCount] = batchCount;
-                    var drawCtx = default(DrawContext);
-                    ResolvePerDrawEnvironment(in item, frameCtx, ref drawCtx);
+                    _chunkMdiCmdOffsets[chunkCount] = mdiCmdOffsetLocal;
+                    _chunkMdiCmdCounts[chunkCount] = mdiCmdCountLocal;
+                    _chunkMdiDrawBases[chunkCount] = mdiDrawBaseLocal;
                     _chunkDrawContexts[chunkCount] = drawCtx;
                     _chunkMatrixCaches[chunkCount] = new DrawMatrixCache
                     {
@@ -407,12 +1255,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         IsMirrored = isMirrored
                     };
 
-                    byte flags = isInstancedBatch ? ChunkFlagInstanced : (byte)0;
+                    byte flags = (byte)((isInstancedBatch ? ChunkFlagInstanced : 0)
+                        | (isVulkanMdiBatch ? ChunkFlagVulkanMdi : 0)
+                        | (isVulkanBindlessBatch ? ChunkFlagVulkanBindless : 0));
                     if (item.IsFallbackPbr)
                     {
                         flags |= ChunkFlagFallback;
-                        var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
-                        _chunkFallbackCbs[chunkCount] = BuildFallbackObjectCb(in item, fbMat, frameCtx, in _chunkDrawContexts[chunkCount], isMirrored);
+                        if (!isVulkanMdiBatch)
+                        {
+                            var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
+                            _chunkFallbackCbs[chunkCount] = BuildFallbackObjectCb(in item, fbMat, frameCtx, in _chunkDrawContexts[chunkCount], isMirrored);
+                        }
                     }
                     else
                     {
@@ -443,6 +1296,33 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     cursor += batchCount;
                 }
 
+                // Upload all Vulkan MDI draw data and indirect commands for this chunk BEFORE issuing any draws (zero mid-frame flushes).
+                int chunkMdiCmdBase = 0;
+                if (chunkMdiDrawCount > 0)
+                {
+                    int drawArenaBase = UploadVulkanMdiDrawDataArena(_cpuFallbackMdiDraws.AsSpan(0, chunkMdiDrawCount));
+                    if (drawArenaBase != 0)
+                    {
+                        for (int k = 0; k < chunkCount; k++)
+                        {
+                            byte f = _chunkDrawFlags[k];
+                            if ((f & (ChunkFlagFallback | ChunkFlagVulkanMdi)) == (ChunkFlagFallback | ChunkFlagVulkanMdi))
+                            {
+                                int cStart = _chunkMdiCmdOffsets[k];
+                                int cEnd = cStart + _chunkMdiCmdCounts[k];
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    _cpuMdiCommands[c * 5 + 4] += checked((uint)drawArenaBase);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (chunkMdiCmdCount > 0)
+                {
+                    chunkMdiCmdBase = UploadVulkanMdiCommandsArena(vkDevice!, _cpuMdiCommands.AsSpan(0, chunkMdiCmdCount * 5));
+                }
+
                 // Pack all per-draw and instanced CB slices for this chunk in ONE Map/Unmap.
                 _chunkSliceCount = 0;
                 if (chunkNeededBytes > 0)
@@ -464,6 +1344,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             bool isInstanced = (flags & ChunkFlagInstanced) != 0;
                             if ((flags & ChunkFlagFallback) != 0)
                             {
+                                if ((flags & ChunkFlagVulkanMdi) != 0)
+                                {
+                                    continue;
+                                }
                                 AppendChunkSlice(PackStructToRing(mappedBase, ref writeOffset, in _chunkFallbackCbs[k]));
                                 if (isInstanced)
                                 {
@@ -594,6 +1478,32 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if ((flags & ChunkFlagFallback) != 0)
                     {
                         var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
+                        if ((flags & ChunkFlagVulkanMdi) != 0)
+                        {
+                            bool isBindless = (flags & ChunkFlagVulkanBindless) != 0;
+                            DrawFallbackPbrVulkanMdiGroup(
+                                vkDevice!,
+                                colorTarget,
+                                in item,
+                                fbMat,
+                                in mesh,
+                                frameCtx,
+                                in _chunkDrawContexts[k],
+                                _chunkMatrixCaches[k].IsMirrored,
+                                isBindless,
+                                _vkMdiIndirectBuffer,
+                                chunkMdiCmdBase + _chunkMdiCmdOffsets[k],
+                                _chunkMdiCmdCounts[k],
+                                countBuffer: default,
+                                countWordOffset: 0,
+                                ref bindState,
+                                ref vkBindlessBound);
+                            for (int b = 0; b < batchCount; b++)
+                            {
+                                rendered.Add(span[firstIdx + b].ItemIndex);
+                            }
+                            continue;
+                        }
                         var objSlice = _chunkSlices[sliceCursor];
                         if (isInstanced)
                         {
@@ -624,30 +1534,60 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (isInstanced)
                     {
                         bool isMirrored = _chunkMatrixCaches[k].IsMirrored;
+                        bool isRealMdi = (flags & ChunkFlagVulkanMdi) != 0;
                         for (int passIdx = 0; passIdx < material.Passes.Length; passIdx++)
                         {
                             var instPass = material.Passes[passIdx].InstancedPass!;
                             try
                             {
-                                DrawInstancedRealBatchCore(
-                                    colorTarget,
-                                    material,
-                                    instPass,
-                                    in mesh,
-                                    span,
-                                    firstIdx,
-                                    batchCount,
-                                    isMirrored,
-                                    ref bindState,
-                                    frameCtx,
-                                    ref _chunkDrawContexts[k],
-                                    rebindPerDrawCbSlot,
-                                    secondaryColorTarget: default,
-                                    additionalColorTargets: null,
-                                    drawSeq: itemDrawSeq,
-                                    depthOnly: false,
-                                    useRingSlices: true,
-                                    ref sliceCursor);
+                                if (isRealMdi)
+                                {
+                                    DrawInstancedRealMdiBatchCore(
+                                        vkDevice!,
+                                        colorTarget,
+                                        material,
+                                        instPass,
+                                        in mesh,
+                                        span,
+                                        firstIdx,
+                                        batchCount,
+                                        isMirrored,
+                                        ref bindState,
+                                        frameCtx,
+                                        ref _chunkDrawContexts[k],
+                                        rebindPerDrawCbSlot,
+                                        secondaryColorTarget: default,
+                                        additionalColorTargets: null,
+                                        drawSeq: itemDrawSeq,
+                                        depthOnly: false,
+                                        useRingSlices: true,
+                                        ref sliceCursor,
+                                        _vkMdiIndirectBuffer,
+                                        chunkMdiCmdBase + _chunkMdiCmdOffsets[k],
+                                        _chunkMdiCmdCounts[k]);
+                                }
+                                else
+                                {
+                                    DrawInstancedRealBatchCore(
+                                        colorTarget,
+                                        material,
+                                        instPass,
+                                        in mesh,
+                                        span,
+                                        firstIdx,
+                                        batchCount,
+                                        isMirrored,
+                                        ref bindState,
+                                        frameCtx,
+                                        ref _chunkDrawContexts[k],
+                                        rebindPerDrawCbSlot,
+                                        secondaryColorTarget: default,
+                                        additionalColorTargets: null,
+                                        drawSeq: itemDrawSeq,
+                                        depthOnly: false,
+                                        useRingSlices: true,
+                                        ref sliceCursor);
+                                }
                                 drawn = true;
                             }
                             catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)

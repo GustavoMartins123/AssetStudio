@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -504,6 +505,179 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 UpdateSinglePerDrawBufferCore(cb, kind, ref _instancedBatchMatrixScratch[0], view, projection, rebindSlot, frameCtx, ref firstDrawCtx, isLinear, ref bindState, trackBindState, drawSeq);
             }
+        }
+
+        private static bool StageHasInstanceCountSlot(CompiledStage stage)
+        {
+            var perDraw = stage.PerDrawBuffers;
+            for (int i = 0; i < perDraw.Length; i++)
+            {
+                if (perDraw[i].InstanceCountSlot.HasValue)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool CanUseMdiForInstancedRealPass(CompiledPass instPass, bool includeFragment) =>
+            !instPass.HasTessellation
+            && instPass.Geometry == null
+            && !StageHasInstanceCountSlot(instPass.Vertex)
+            && (!includeFragment || !StageHasInstanceCountSlot(instPass.Fragment));
+
+        private static bool CanUseMdiForInstancedRealMaterial(SceneMaterial material)
+        {
+            for (int i = 0; i < material.Passes.Length; i++)
+            {
+                var inst = material.Passes[i].InstancedPass;
+                if (inst == null || !CanUseMdiForInstancedRealPass(inst, includeFragment: true))
+                {
+                    return false;
+                }
+            }
+            return material.Passes.Length > 0;
+        }
+
+        private void DrawInstancedRealMdiBatchCore(
+            VulkanPreviewDevice vkDevice,
+            GpuTextureHandle colorTarget,
+            SceneMaterial material,
+            CompiledPass instPass,
+            in SceneMesh firstMesh,
+            ReadOnlySpan<Scene3DShaderDraw> items,
+            int startIndex,
+            int totalInstances,
+            bool isMirrored,
+            ref PassBindState bindState,
+            SceneFrameContext frameCtx,
+            ref DrawContext firstDrawCtx,
+            bool rebindPerDrawCbSlot,
+            GpuTextureHandle secondaryColorTarget,
+            IReadOnlyList<GpuTextureHandle>? additionalColorTargets,
+            long drawSeq,
+            bool depthOnly,
+            bool useRingSlices,
+            ref int ringSliceCursor,
+            GpuIndirectBufferHandle indirectBuffer,
+            int indirectCmdOffset,
+            int indirectCmdCount)
+        {
+            var pass = instPass.Operation.Pass;
+            bool frontCounterClockwise = !isMirrored;
+            var layout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: depthOnly, instPass.Gpu.CanUseSplitDepth20);
+            GpuGraphicsPipelineHandle pipeline;
+            bool bindFragment;
+            if (depthOnly)
+            {
+                (pipeline, bindFragment) = GetHdrpDepthPipeline(instPass, frontCounterClockwise, layout);
+            }
+            else if (_hdrpSinglePassGBufferActive
+                && material.CanUseSinglePassHdrpGBuffer
+                && pass.State.ZTest == ShaderPreviewDepth.Equal)
+            {
+                pipeline = GetSinglePassHdrpGBufferPipeline(pass, instPass.Gpu, frontCounterClockwise, layout);
+                bindFragment = true;
+            }
+            else
+            {
+                pipeline = GetOpaquePipeline(pass, instPass.Gpu, frontCounterClockwise, layout);
+                bindFragment = true;
+            }
+            byte stencilRef = pass.State.Stencil?.Reference ?? 0;
+
+            if (!bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != stencilRef)
+            {
+                _device.SetRenderPass(new PreviewRenderPassDesc(
+                    ColorTarget: colorTarget,
+                    DepthTarget: _depthTexture,
+                    Pipeline: pipeline,
+                    ViewportX: 0,
+                    ViewportY: 0,
+                    ViewportWidth: frameCtx.Width,
+                    ViewportHeight: frameCtx.Height,
+                    StencilReference: stencilRef,
+                    SecondaryColorTarget: secondaryColorTarget,
+                    AdditionalColorTargets: additionalColorTargets));
+                bindState.HasPipeline = true;
+                bindState.LastPipeline = pipeline;
+                bindState.LastStencilRef = stencilRef;
+            }
+
+            BindMeshGeometryZeroIndexOffset(in firstMesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
+
+            int effectiveLmIdx = firstDrawCtx.Lightmap?.Index ?? -1;
+            if (!ReferenceEquals(bindState.LastMaterialPass, instPass))
+            {
+                EnsureMaterialFrameValues(material, frameCtx);
+
+                BindCompiledStageResources(material, instPass, instPass.Vertex, ShaderPreviewProgramKind.Vertex,
+                    instPass.Gpu.UnusedVertexParameter, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                    frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in firstDrawCtx, ref bindState, useRingSlices);
+                if (bindFragment)
+                {
+                    BindCompiledStageResources(material, instPass, instPass.Fragment, ShaderPreviewProgramKind.Pixel,
+                        unusedVertexParameter: null, frameCtx.View, frameCtx.RenderProjection, frameCtx.Eye,
+                        frameCtx.Width, frameCtx.Height, frameCtx.Time, frameCtx.DeltaTime, frameCtx.FrameId, frameCtx, in firstDrawCtx, ref bindState, useRingSlices);
+                }
+                bindState.LastMaterialPass = instPass;
+                bindState.LastLightmapIndex = effectiveLmIdx;
+                bindState.LastSpecCubeImage = firstDrawCtx.SpecCube.Image;
+                bindState.LastSpecCube1Image = firstDrawCtx.SpecCube1.Image;
+            }
+            else if (instPass.UsesDynamicPerDrawTextures
+                && (bindState.LastLightmapIndex != effectiveLmIdx
+                    || bindState.LastSpecCubeImage != firstDrawCtx.SpecCube.Image
+                    || bindState.LastSpecCube1Image != firstDrawCtx.SpecCube1.Image))
+            {
+                RebindDynamicPerDrawTextures(instPass.Vertex, ShaderPreviewProgramKind.Vertex, frameCtx, in firstDrawCtx);
+                if (bindFragment)
+                {
+                    RebindDynamicPerDrawTextures(instPass.Fragment, ShaderPreviewProgramKind.Pixel, frameCtx, in firstDrawCtx);
+                }
+                bindState.LastLightmapIndex = effectiveLmIdx;
+                bindState.LastSpecCubeImage = firstDrawCtx.SpecCube.Image;
+                bindState.LastSpecCube1Image = firstDrawCtx.SpecCube1.Image;
+            }
+
+            if (useRingSlices)
+            {
+                var firstMatrixCache = new DrawMatrixCache
+                {
+                    World = items[startIndex].WorldUnity,
+                    IsMirrored = isMirrored
+                };
+                if (instPass.Vertex.PerDrawBuffers.Length > 0)
+                {
+                    BindInstancedStagePerDrawBuffersFromRing(instPass.Vertex, ShaderPreviewProgramKind.Vertex, ref ringSliceCursor,
+                        ref firstMatrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref firstDrawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                }
+                if (bindFragment && instPass.Fragment.PerDrawBuffers.Length > 0)
+                {
+                    BindInstancedStagePerDrawBuffersFromRing(instPass.Fragment, ShaderPreviewProgramKind.Pixel, ref ringSliceCursor,
+                        ref firstMatrixCache, frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref firstDrawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                }
+            }
+            else
+            {
+                PopulateInstancedBatchMatrixCaches(items, startIndex, totalInstances, isMirrored);
+                if (instPass.Vertex.PerDrawBuffers.Length > 0)
+                {
+                    UpdateInstancedStagePerDrawBuffers(instPass.Vertex, ShaderPreviewProgramKind.Vertex, items, startIndex, totalInstances, isMirrored,
+                        frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref firstDrawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                }
+                if (bindFragment && instPass.Fragment.PerDrawBuffers.Length > 0)
+                {
+                    UpdateInstancedStagePerDrawBuffers(instPass.Fragment, ShaderPreviewProgramKind.Pixel, items, startIndex, totalInstances, isMirrored,
+                        frameCtx.View, frameCtx.RenderProjection, rebindPerDrawCbSlot, frameCtx, ref firstDrawCtx, material.IsLinear, ref bindState, trackBindState: true, drawSeq);
+                }
+            }
+
+            vkDevice.MultiDrawIndexedIndirect(indirectBuffer, checked(indirectCmdOffset * 20), indirectCmdCount);
+            LastFrameDrawCallCount++;
+            LastFrameInstancedDrawCallCount++;
+            LastFrameInstancedInstanceCount += totalInstances;
+            RecordVulkanMdiTelemetry(indirectCmdCount, bindlessActive: false, indirectCountActive: false);
         }
 
         private void DrawInstancedRealBatchCore(

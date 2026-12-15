@@ -115,6 +115,7 @@ internal static unsafe class VulkanApi
     internal const string VK_KHR_MAINTENANCE_3_EXTENSION_NAME = "VK_KHR_maintenance3";
     internal const string VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME = "VK_EXT_descriptor_indexing";
     internal const string VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME = "VK_KHR_draw_indirect_count";
+    internal const string VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME = "VK_EXT_shader_viewport_index_layer";
 
     // VkPhysicalDeviceType
     internal const uint VK_PHYSICAL_DEVICE_TYPE_OTHER = 0;
@@ -1104,7 +1105,8 @@ internal static unsafe class VulkanApi
         public uint StorageImageNonUniform, InputAttachmentNonUniform, UniformTexelNonUniform, StorageTexelNonUniform;
         public uint UniformBufferUpdate, SampledImageUpdate, StorageImageUpdate, StorageBufferUpdate;
         public uint UniformTexelUpdate, StorageTexelUpdate, UpdateUnused, PartiallyBound, VariableCount, RuntimeDescriptorArray;
-        public fixed uint RemainingFeatures[17];
+        public fixed uint PreOutputFeatures[14];
+        public uint ShaderOutputViewportIndex, ShaderOutputLayer, SubgroupBroadcastDynamicId;
     }
 
     [StructLayout(LayoutKind.Sequential)]
