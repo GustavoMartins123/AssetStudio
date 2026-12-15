@@ -6,6 +6,24 @@ using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
+internal readonly record struct VulkanContextOptions(
+    bool? ForceSoftware = null,
+    bool DisableMultiDrawIndirect = false,
+    bool DisableDrawIndirectCount = false,
+    bool DisableBindlessTextures = false,
+    bool DisablePartiallyBoundDescriptors = false,
+    bool DisableUpdateAfterBindDescriptors = false,
+    bool DisableAsyncCompute = false,
+    bool DisableDrawIndirectFirstInstance = false);
+
+internal readonly record struct VulkanDescriptorCounts(
+    uint UniformBuffers,
+    uint SampledImages,
+    uint Samplers,
+    uint CombinedImageSamplers,
+    uint StorageBuffers,
+    uint StorageImages);
+
 internal readonly record struct VulkanContextCapabilities(
     int ApiMajor,
     int ApiMinor,
@@ -37,7 +55,12 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsD32Sfloat,
     bool SupportsR5G6B5,
     bool SupportsB4G4R4A4,
-    bool SupportsR4G4B4A4);
+    bool SupportsR4G4B4A4,
+    bool SupportsPartiallyBoundDescriptors = false,
+    bool SupportsUpdateAfterBindSampledImages = false,
+    bool SupportsVariableDescriptorCount = false,
+    int MaxBindlessTextures = 0,
+    uint MaxDrawIndirectCount = 0);
 
 /// <summary>
 /// Headless Vulkan 1.1+ logical device context (zero window/surface extensions required).
@@ -52,6 +75,10 @@ internal sealed unsafe class VulkanContext : IDisposable
 
     private readonly object _sync = new();
     private readonly List<ulong> _descriptorPools = new();
+    private readonly List<ulong> _transientDescriptorPools = new();
+    private readonly List<ulong> _updateAfterBindPools = new();
+    private int _activeTransientPoolIndex;
+    private int _usedTransientPoolCount;
     private readonly nint _instance;
     private readonly nint _physicalDevice;
     private readonly nint _device;
@@ -66,6 +93,8 @@ internal sealed unsafe class VulkanContext : IDisposable
     private readonly DeviceDispatch _dev;
     private int _scopeDepth;
     private bool _disposed;
+    private long _submissionCount;
+    private long _gpuWaitCount;
 
     internal nint Instance => _instance;
     internal nint PhysicalDevice => _physicalDevice;
@@ -76,6 +105,9 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal InstanceDispatch InstanceApi => _inst;
     internal DeviceDispatch Api => _dev;
     internal VulkanContextCapabilities Capabilities { get; }
+    internal long SubmissionCount => _submissionCount;
+    internal long GpuWaitCount => _gpuWaitCount;
+    internal void ResetCounters() { _submissionCount = 0; _gpuWaitCount = 0; }
 
     private VulkanContext(
         nint instance,
@@ -122,9 +154,12 @@ internal sealed unsafe class VulkanContext : IDisposable
         }
     }
 
-    internal static VulkanContext Create(bool? forceSoftware = null)
+    internal static VulkanContext Create(bool? forceSoftware = null) =>
+        Create(new VulkanContextOptions(ForceSoftware: forceSoftware));
+
+    internal static VulkanContext Create(VulkanContextOptions options)
     {
-        bool preferSoftware = forceSoftware ?? IsEnvEnabled(ForceSoftwareEnvVar);
+        bool preferSoftware = options.ForceSoftware ?? IsEnvEnabled(ForceSoftwareEnvVar);
 
         if (!TryLoadLoader(out var getInstanceProcAddr, out string? loadError))
         {
@@ -156,6 +191,7 @@ internal sealed unsafe class VulkanContext : IDisposable
                 : VK_API_VERSION_1_0;
 
         bool hasPortabilityEnumeration = false;
+        bool hasGetPhysicalDeviceProps2Ext = false;
         if (enumerateInstanceExt != null)
         {
             uint extCount = 0;
@@ -172,7 +208,10 @@ internal sealed unsafe class VulkanContext : IDisposable
                             if (extName.Equals(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, StringComparison.Ordinal))
                             {
                                 hasPortabilityEnumeration = true;
-                                break;
+                            }
+                            else if (extName.Equals(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, StringComparison.Ordinal))
+                            {
+                                hasGetPhysicalDeviceProps2Ext = true;
                             }
                         }
                     }
@@ -203,17 +242,30 @@ internal sealed unsafe class VulkanContext : IDisposable
                 ApiVersion = targetApiVersion
             };
 
-            byte* portabilityExtPtr = hasPortabilityEnumeration
-                ? AllocAsciiString(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, stringAllocs)
-                : null;
-            byte** enabledInstExts = hasPortabilityEnumeration ? &portabilityExtPtr : null;
+            var instExtList = new List<string>(2);
+            if (hasPortabilityEnumeration) instExtList.Add(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            if (targetApiVersion < VK_API_VERSION_1_1 && hasGetPhysicalDeviceProps2Ext)
+            {
+                instExtList.Add(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+            }
+            byte** enabledInstExts = null;
+            if (instExtList.Count > 0)
+            {
+                nint instExtArrayMem = Marshal.AllocHGlobal(checked(instExtList.Count * sizeof(nint)));
+                stringAllocs.Add(instExtArrayMem);
+                enabledInstExts = (byte**)instExtArrayMem;
+                for (int i = 0; i < instExtList.Count; i++)
+                {
+                    enabledInstExts[i] = AllocAsciiString(instExtList[i], stringAllocs);
+                }
+            }
 
             var instCreate = new VkInstanceCreateInfo
             {
                 SType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                 Flags = hasPortabilityEnumeration ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0u,
                 PApplicationInfo = &appInfo,
-                EnabledExtensionCount = hasPortabilityEnumeration ? 1u : 0u,
+                EnabledExtensionCount = (uint)instExtList.Count,
                 PpEnabledExtensionNames = enabledInstExts
             };
 
@@ -254,14 +306,14 @@ internal sealed unsafe class VulkanContext : IDisposable
                 throw new PlatformNotSupportedException($"No suitable {mode} Vulkan physical device was found.");
             }
 
-            // Enable supported optional device features safely
+            // Enable supported optional device features safely (honoring real physical-device capabilities and test gating options)
             var enabledFeatures = new VkPhysicalDeviceFeatures
             {
                 FullDrawIndexUint32 = supportedFeatures.FullDrawIndexUint32,
                 ImageCubeArray = supportedFeatures.ImageCubeArray,
-                MultiDrawIndirect = supportedFeatures.MultiDrawIndirect,
-                DrawIndirectFirstInstance = supportedFeatures.DrawIndirectFirstInstance,
-                ShaderSampledImageArrayDynamicIndexing = supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
+                MultiDrawIndirect = options.DisableMultiDrawIndirect ? 0u : supportedFeatures.MultiDrawIndirect,
+                DrawIndirectFirstInstance = options.DisableDrawIndirectFirstInstance ? 0u : supportedFeatures.DrawIndirectFirstInstance,
+                ShaderSampledImageArrayDynamicIndexing = options.DisableBindlessTextures ? 0u : supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
                 IndependentBlend = supportedFeatures.IndependentBlend,
                 GeometryShader = supportedFeatures.GeometryShader,
                 TessellationShader = supportedFeatures.TessellationShader,
@@ -276,37 +328,20 @@ internal sealed unsafe class VulkanContext : IDisposable
                 ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat
             };
 
-            var enabledDeviceExts = new List<string>(2);
+            var enabledDeviceExts = new List<string>(4);
             if (deviceExtensions.Contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME))
             {
                 enabledDeviceExts.Add(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
             }
             bool supportsMirrorClamp = false;
-            if (deviceExtensions.Contains(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME))
-            {
-                enabledDeviceExts.Add(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
-                supportsMirrorClamp = true;
-            }
-
-            byte** ppDevExts = null;
-            nint devExtArrayMem = 0;
-            if (enabledDeviceExts.Count > 0)
-            {
-                devExtArrayMem = Marshal.AllocHGlobal(checked(enabledDeviceExts.Count * sizeof(nint)));
-                stringAllocs.Add(devExtArrayMem);
-                ppDevExts = (byte**)devExtArrayMem;
-                for (int i = 0; i < enabledDeviceExts.Count; i++)
-                {
-                    ppDevExts[i] = AllocAsciiString(enabledDeviceExts[i], stringAllocs);
-                }
-            }
+            bool supportsVulkan12 = targetApiVersion >= VK_API_VERSION_1_2 && selectedProps.ApiVersion >= VK_API_VERSION_1_2;
 
             uint familyCount = 0;
             inst.GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, null);
             var families = new VkQueueFamilyProperties[familyCount];
             fixed (VkQueueFamilyProperties* props = families)
                 inst.GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, props);
-            bool asyncCompute = supportsComputeQueue && families[queueFamilyIndex].QueueCount >= 2;
+            bool asyncCompute = !options.DisableAsyncCompute && supportsComputeQueue && families[queueFamilyIndex].QueueCount >= 2;
             float* priorities = stackalloc float[2] { 1f, 1f };
             var queueInfo = new VkDeviceQueueCreateInfo
             {
@@ -316,29 +351,132 @@ internal sealed unsafe class VulkanContext : IDisposable
                 PQueuePriorities = priorities
             };
 
-            var indexing = new VkPhysicalDeviceVulkan12Features { SType = 51 };
+            var indexing12 = new VkPhysicalDeviceVulkan12Features { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+            var indexingExt = new VkPhysicalDeviceDescriptorIndexingFeatures { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
+            var indexingProps = new VkPhysicalDeviceDescriptorIndexingProperties { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES };
+            bool hasIndexingProps = false;
             bool bindless = false;
+            bool partiallyBound = false;
+            bool updateAfterBind = false;
+            bool variableCount = false;
             bool counted = false;
-            if (targetApiVersion >= VK_API_VERSION_1_2 && selectedProps.ApiVersion >= VK_API_VERSION_1_2)
+            void* deviceCreatePNext = null;
+
+            bool hasDescriptorIndexingExt = deviceExtensions.Contains(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+            bool hasDrawIndirectCountExt = deviceExtensions.Contains(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+
+            if ((supportsVulkan12 || hasDescriptorIndexingExt) && inst.GetPhysicalDeviceProperties2 != null)
+            {
+                var props2 = new VkPhysicalDeviceProperties2
+                {
+                    SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                    PNext = &indexingProps
+                };
+                inst.GetPhysicalDeviceProperties2(physicalDevice, &props2);
+                hasIndexingProps = true;
+            }
+
+            if (supportsVulkan12)
             {
                 if (inst.GetPhysicalDeviceFeatures2 == null)
                     throw new InvalidOperationException("Vulkan 1.2 did not expose vkGetPhysicalDeviceFeatures2.");
-                var query = new VkPhysicalDeviceFeatures2 { SType = 1000059000, PNext = &indexing };
+                var query = new VkPhysicalDeviceFeatures2 { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, PNext = &indexing12 };
                 inst.GetPhysicalDeviceFeatures2(physicalDevice, &query);
-                counted = indexing.DrawIndirectCount != 0 && enabledFeatures.MultiDrawIndirect != 0;
-                bindless = enabledFeatures.ShaderSampledImageArrayDynamicIndexing != 0 &&
-                    indexing.SampledImageNonUniform != 0 && indexing.RuntimeDescriptorArray != 0;
-                indexing = new VkPhysicalDeviceVulkan12Features
+
+                counted = !options.DisableDrawIndirectCount &&
+                    indexing12.DrawIndirectCount != 0 &&
+                    enabledFeatures.MultiDrawIndirect != 0 &&
+                    selectedProps.Limits.MaxDrawIndirectCount > 1;
+                bindless = !options.DisableBindlessTextures &&
+                    enabledFeatures.ShaderSampledImageArrayDynamicIndexing != 0 &&
+                    indexing12.SampledImageNonUniform != 0 &&
+                    indexing12.RuntimeDescriptorArray != 0;
+                partiallyBound = bindless && !options.DisablePartiallyBoundDescriptors && indexing12.PartiallyBound != 0;
+                updateAfterBind = bindless && !options.DisableUpdateAfterBindDescriptors && indexing12.SampledImageUpdate != 0;
+                variableCount = bindless && indexing12.VariableCount != 0;
+                bool updateUnused = bindless && indexing12.UpdateUnused != 0;
+                bool mirrorClamp12 = indexing12.SamplerMirrorClampToEdge != 0;
+
+                if (bindless || counted || mirrorClamp12)
                 {
-                    SType = 51, DrawIndirectCount = counted ? 1u : 0u,
-                    SampledImageNonUniform = bindless ? 1u : 0u, RuntimeDescriptorArray = bindless ? 1u : 0u,
-                    SamplerMirrorClampToEdge = indexing.SamplerMirrorClampToEdge
-                };
+                    indexing12 = new VkPhysicalDeviceVulkan12Features
+                    {
+                        SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                        SamplerMirrorClampToEdge = mirrorClamp12 ? 1u : 0u,
+                        DrawIndirectCount = counted ? 1u : 0u,
+                        DescriptorIndexing = bindless && indexing12.DescriptorIndexing != 0 ? 1u : 0u,
+                        SampledImageNonUniform = bindless ? 1u : 0u,
+                        RuntimeDescriptorArray = bindless ? 1u : 0u,
+                        PartiallyBound = partiallyBound ? 1u : 0u,
+                        SampledImageUpdate = updateAfterBind ? 1u : 0u,
+                        VariableCount = variableCount ? 1u : 0u,
+                        UpdateUnused = updateUnused ? 1u : 0u
+                    };
+                    deviceCreatePNext = &indexing12;
+                    supportsMirrorClamp = mirrorClamp12;
+                }
+            }
+            else
+            {
+                if (deviceExtensions.Contains(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME))
+                {
+                    enabledDeviceExts.Add(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+                    supportsMirrorClamp = true;
+                }
+                if (!options.DisableDrawIndirectCount && hasDrawIndirectCountExt &&
+                    enabledFeatures.MultiDrawIndirect != 0 && selectedProps.Limits.MaxDrawIndirectCount > 1)
+                {
+                    enabledDeviceExts.Add(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+                    counted = true;
+                }
+                if (!options.DisableBindlessTextures && hasDescriptorIndexingExt && inst.GetPhysicalDeviceFeatures2 != null)
+                {
+                    var query = new VkPhysicalDeviceFeatures2 { SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, PNext = &indexingExt };
+                    inst.GetPhysicalDeviceFeatures2(physicalDevice, &query);
+                    bindless = enabledFeatures.ShaderSampledImageArrayDynamicIndexing != 0 &&
+                        indexingExt.ShaderSampledImageArrayNonUniformIndexing != 0 &&
+                        indexingExt.RuntimeDescriptorArray != 0;
+                    if (bindless)
+                    {
+                        partiallyBound = !options.DisablePartiallyBoundDescriptors && indexingExt.DescriptorBindingPartiallyBound != 0;
+                        updateAfterBind = !options.DisableUpdateAfterBindDescriptors && indexingExt.DescriptorBindingSampledImageUpdateAfterBind != 0;
+                        variableCount = indexingExt.DescriptorBindingVariableDescriptorCount != 0;
+                        bool updateUnused = indexingExt.DescriptorBindingUpdateUnusedWhilePending != 0;
+                        if (deviceExtensions.Contains(VK_KHR_MAINTENANCE_3_EXTENSION_NAME))
+                        {
+                            enabledDeviceExts.Add(VK_KHR_MAINTENANCE_3_EXTENSION_NAME);
+                        }
+                        enabledDeviceExts.Add(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+                        indexingExt = new VkPhysicalDeviceDescriptorIndexingFeatures
+                        {
+                            SType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+                            ShaderSampledImageArrayNonUniformIndexing = 1u,
+                            RuntimeDescriptorArray = 1u,
+                            DescriptorBindingPartiallyBound = partiallyBound ? 1u : 0u,
+                            DescriptorBindingSampledImageUpdateAfterBind = updateAfterBind ? 1u : 0u,
+                            DescriptorBindingVariableDescriptorCount = variableCount ? 1u : 0u,
+                            DescriptorBindingUpdateUnusedWhilePending = updateUnused ? 1u : 0u
+                        };
+                        deviceCreatePNext = &indexingExt;
+                    }
+                }
+            }
+
+            byte** ppDevExts = null;
+            if (enabledDeviceExts.Count > 0)
+            {
+                nint devExtArrayMem = Marshal.AllocHGlobal(checked(enabledDeviceExts.Count * sizeof(nint)));
+                stringAllocs.Add(devExtArrayMem);
+                ppDevExts = (byte**)devExtArrayMem;
+                for (int i = 0; i < enabledDeviceExts.Count; i++)
+                {
+                    ppDevExts[i] = AllocAsciiString(enabledDeviceExts[i], stringAllocs);
+                }
             }
 
             var deviceInfo = new VkDeviceCreateInfo
             {
-                PNext = bindless || counted ? &indexing : null,
+                PNext = deviceCreatePNext,
                 SType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                 QueueCreateInfoCount = 1,
                 PQueueCreateInfos = &queueInfo,
@@ -387,7 +525,8 @@ internal sealed unsafe class VulkanContext : IDisposable
             inst.GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
 
             var caps = BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
-                supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute);
+                supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
+                partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps);
 
             var ctx = new VulkanContext(
                 instance,
@@ -404,8 +543,9 @@ internal sealed unsafe class VulkanContext : IDisposable
                 memProps,
                 caps);
 
-            // Create initial descriptor pool eagerly
-            ctx.CreateDescriptorPoolInternal();
+            // Create initial descriptor pools eagerly (persistent + fast resettable transient batch pool)
+            ctx.CreateDescriptorPoolInternal(default);
+            ctx.CreateTransientDescriptorPoolInternal(default);
             return ctx;
         }
         catch
@@ -573,7 +713,10 @@ internal sealed unsafe class VulkanContext : IDisposable
         VkPhysicalDeviceFeatures enabledFeatures,
         bool supportsComputeQueue,
         bool supportsMirrorClamp,
-        bool bindless, bool counted, bool asyncCompute)
+        bool bindless, bool counted, bool asyncCompute,
+        bool partiallyBound, bool updateAfterBind, bool variableCount,
+        in VkPhysicalDeviceDescriptorIndexingProperties indexingProps,
+        bool hasIndexingProps)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
@@ -592,6 +735,12 @@ internal sealed unsafe class VulkanContext : IDisposable
             return (fp.OptimalTilingFeatures & requiredFlags) == requiredFlags;
         }
 
+        uint maxDrawIndirectCount = enabledFeatures.MultiDrawIndirect != 0 && props.Limits.MaxDrawIndirectCount > 1
+            ? props.Limits.MaxDrawIndirectCount
+            : 0u;
+        int maxBindlessTextures = ComputeMaxBindlessTextures(bindless, updateAfterBind, props.Limits, indexingProps, hasIndexingProps);
+        bool effectiveBindless = bindless && maxBindlessTextures > 0;
+
         return new VulkanContextCapabilities(
             ApiMajor: (int)ApiVersionMajor(props.ApiVersion),
             ApiMinor: (int)ApiVersionMinor(props.ApiVersion),
@@ -608,10 +757,10 @@ internal sealed unsafe class VulkanContext : IDisposable
             SupportsAnisotropy: enabledFeatures.SamplerAnisotropy != 0,
             MaxAnisotropy: Math.Max(1f, props.Limits.MaxSamplerAnisotropy),
             SupportsTextureCompressionBc: enabledFeatures.TextureCompressionBC != 0,
-            DrawIndirectCount: counted,
+            DrawIndirectCount: counted && maxDrawIndirectCount > 1,
             AsyncCompute: asyncCompute,
-            BindlessTextures: bindless,
-            MultiDrawIndirect: enabledFeatures.MultiDrawIndirect != 0,
+            BindlessTextures: effectiveBindless,
+            MultiDrawIndirect: maxDrawIndirectCount > 1,
             DrawIndirectFirstInstance: enabledFeatures.DrawIndirectFirstInstance != 0,
             SupportsIndependentBlend: enabledFeatures.IndependentBlend != 0,
             SupportsFragmentStoresAndAtomics: enabledFeatures.FragmentStoresAndAtomics != 0,
@@ -623,7 +772,50 @@ internal sealed unsafe class VulkanContext : IDisposable
             SupportsD32Sfloat: HasOptimalFeature(VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT),
             SupportsR5G6B5: HasOptimalFeature(VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
             SupportsB4G4R4A4: HasOptimalFeature(VK_FORMAT_B4G4R4A4_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
-            SupportsR4G4B4A4: HasOptimalFeature(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT));
+            SupportsR4G4B4A4: HasOptimalFeature(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
+            SupportsPartiallyBoundDescriptors: effectiveBindless && partiallyBound,
+            SupportsUpdateAfterBindSampledImages: effectiveBindless && updateAfterBind,
+            SupportsVariableDescriptorCount: effectiveBindless && variableCount,
+            MaxBindlessTextures: maxBindlessTextures,
+            MaxDrawIndirectCount: maxDrawIndirectCount);
+    }
+
+    private static int ComputeMaxBindlessTextures(
+        bool bindless,
+        bool updateAfterBind,
+        in VkPhysicalDeviceLimits limits,
+        in VkPhysicalDeviceDescriptorIndexingProperties indexingProps,
+        bool hasIndexingProps)
+    {
+        if (!bindless)
+        {
+            return 0;
+        }
+
+        uint maxSampledPerStage = updateAfterBind && hasIndexingProps && indexingProps.MaxPerStageDescriptorUpdateAfterBindSampledImages > 0
+            ? indexingProps.MaxPerStageDescriptorUpdateAfterBindSampledImages
+            : limits.MaxPerStageDescriptorSampledImages;
+        uint maxSampledPerSet = updateAfterBind && hasIndexingProps && indexingProps.MaxDescriptorSetUpdateAfterBindSampledImages > 0
+            ? indexingProps.MaxDescriptorSetUpdateAfterBindSampledImages
+            : limits.MaxDescriptorSetSampledImages;
+        uint maxSamplersPerStage = updateAfterBind && hasIndexingProps && indexingProps.MaxPerStageDescriptorUpdateAfterBindSamplers > 0
+            ? indexingProps.MaxPerStageDescriptorUpdateAfterBindSamplers
+            : limits.MaxPerStageDescriptorSamplers;
+        uint maxSamplersPerSet = updateAfterBind && hasIndexingProps && indexingProps.MaxDescriptorSetUpdateAfterBindSamplers > 0
+            ? indexingProps.MaxDescriptorSetUpdateAfterBindSamplers
+            : limits.MaxDescriptorSetSamplers;
+        uint maxResourcesPerStage = updateAfterBind && hasIndexingProps && indexingProps.MaxPerStageUpdateAfterBindResources > 0
+            ? indexingProps.MaxPerStageUpdateAfterBindResources
+            : limits.MaxPerStageResources;
+
+        uint limit = Math.Min(maxResourcesPerStage,
+            Math.Min(Math.Min(maxSampledPerStage, maxSampledPerSet),
+                     Math.Min(maxSamplersPerStage, maxSamplersPerSet)));
+        if (updateAfterBind && hasIndexingProps && indexingProps.MaxUpdateAfterBindDescriptorsInAllPools > 0)
+        {
+            limit = Math.Min(limit, indexingProps.MaxUpdateAfterBindDescriptorsInAllPools);
+        }
+        return (int)Math.Min(limit, (uint)int.MaxValue);
     }
 
     private static bool IsSoftwareDevice(uint deviceType, string deviceName)
@@ -860,11 +1052,18 @@ internal sealed unsafe class VulkanContext : IDisposable
         }
     }
 
-    internal (ulong Pool, ulong Set) AllocateDescriptorSet(ulong setLayout)
+    internal (ulong Pool, ulong Set) AllocateDescriptorSet(ulong setLayout, VulkanDescriptorCounts required = default, bool updateAfterBind = false)
     {
+        var poolList = updateAfterBind ? _updateAfterBindPools : _descriptorPools;
+        if (poolList.Count == 0)
+        {
+            if (updateAfterBind) CreateUpdateAfterBindPoolInternal(required);
+            else CreateDescriptorPoolInternal(required);
+        }
+
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            ulong pool = _descriptorPools[^1];
+            ulong pool = poolList[^1];
             ulong layoutLocal = setLayout;
             var allocInfo = new VkDescriptorSetAllocateInfo
             {
@@ -882,13 +1081,62 @@ internal sealed unsafe class VulkanContext : IDisposable
             }
             if ((res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL) && attempt == 0)
             {
-                CreateDescriptorPoolInternal();
+                if (updateAfterBind) CreateUpdateAfterBindPoolInternal(required);
+                else CreateDescriptorPoolInternal(required);
                 continue;
             }
             CheckResult(res, "vkAllocateDescriptorSets");
         }
 
         throw new InvalidOperationException("Failed to allocate Vulkan descriptor set.");
+    }
+
+    internal ulong AllocateTransientDescriptorSet(ulong setLayout, VulkanDescriptorCounts required = default)
+    {
+        while (true)
+        {
+            if (_activeTransientPoolIndex >= _transientDescriptorPools.Count)
+            {
+                CreateTransientDescriptorPoolInternal(required);
+            }
+
+            ulong pool = _transientDescriptorPools[_activeTransientPoolIndex];
+            ulong layoutLocal = setLayout;
+            var allocInfo = new VkDescriptorSetAllocateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                DescriptorPool = pool,
+                DescriptorSetCount = 1,
+                PSetLayouts = &layoutLocal
+            };
+
+            ulong set = 0;
+            int res = _dev.AllocateDescriptorSets(_device, &allocInfo, &set);
+            if (res == VK_SUCCESS)
+            {
+                if (_usedTransientPoolCount <= _activeTransientPoolIndex)
+                {
+                    _usedTransientPoolCount = _activeTransientPoolIndex + 1;
+                }
+                return set;
+            }
+            if (res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL)
+            {
+                _activeTransientPoolIndex++;
+                continue;
+            }
+            CheckResult(res, "vkAllocateDescriptorSets(Transient)");
+        }
+    }
+
+    internal void ResetTransientDescriptorPools()
+    {
+        for (int i = 0; i < _usedTransientPoolCount; i++)
+        {
+            CheckResult(_dev.ResetDescriptorPool(_device, _transientDescriptorPools[i], 0), "vkResetDescriptorPool(Transient)");
+        }
+        _activeTransientPoolIndex = 0;
+        _usedTransientPoolCount = 0;
     }
 
     internal void FreeDescriptorSet(ulong pool, ulong set)
@@ -901,29 +1149,41 @@ internal sealed unsafe class VulkanContext : IDisposable
         _ = _dev.FreeDescriptorSets(_device, pool, 1, &local);
     }
 
-    private void CreateDescriptorPoolInternal()
+    private ulong CreateDescriptorPoolWithFlags(uint flags, uint maxSets, VulkanDescriptorCounts required)
     {
         VkDescriptorPoolSize* sizes = stackalloc VkDescriptorPoolSize[6];
-        sizes[0] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DescriptorCount = 2048 };
-        sizes[1] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorCount = 2048 };
-        sizes[2] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLER, DescriptorCount = 2048 };
-        sizes[3] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DescriptorCount = 2048 };
-        sizes[4] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorCount = 1024 };
-        sizes[5] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorCount = 1024 };
+        sizes[0] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DescriptorCount = Math.Max(2048u, required.UniformBuffers) };
+        sizes[1] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorCount = Math.Max(2048u, required.SampledImages) };
+        sizes[2] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLER, DescriptorCount = Math.Max(2048u, required.Samplers) };
+        sizes[3] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DescriptorCount = Math.Max(2048u, required.CombinedImageSamplers) };
+        sizes[4] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorCount = Math.Max(1024u, required.StorageBuffers) };
+        sizes[5] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorCount = Math.Max(1024u, required.StorageImages) };
 
         var poolInfo = new VkDescriptorPoolCreateInfo
         {
             SType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            Flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            MaxSets = 512,
+            Flags = flags,
+            MaxSets = maxSets,
             PoolSizeCount = 6,
             PPoolSizes = sizes
         };
 
         ulong pool = 0;
         CheckResult(_dev.CreateDescriptorPool(_device, &poolInfo, null, &pool), "vkCreateDescriptorPool");
-        _descriptorPools.Add(pool);
+        return pool;
     }
+
+    private void CreateDescriptorPoolInternal(VulkanDescriptorCounts required) =>
+        _descriptorPools.Add(CreateDescriptorPoolWithFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 512u, required));
+
+    private void CreateTransientDescriptorPoolInternal(VulkanDescriptorCounts required) =>
+        _transientDescriptorPools.Add(CreateDescriptorPoolWithFlags(0u, 1024u, required));
+
+    private void CreateUpdateAfterBindPoolInternal(VulkanDescriptorCounts required) =>
+        _updateAfterBindPools.Add(CreateDescriptorPoolWithFlags(
+            VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT | VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+            256u,
+            required));
 
     internal nint BeginOneShot()
     {
@@ -954,7 +1214,9 @@ internal sealed unsafe class VulkanContext : IDisposable
             PCommandBuffers = &cmd
         };
         CheckResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
+        _submissionCount++;
         CheckResult(_dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences");
+        _gpuWaitCount++;
     }
 
     internal void ExecuteOneShot(Action<nint> recordCommands)
@@ -1057,6 +1319,24 @@ internal sealed unsafe class VulkanContext : IDisposable
                     }
                 }
                 _descriptorPools.Clear();
+
+                foreach (ulong pool in _transientDescriptorPools)
+                {
+                    if (pool != 0)
+                    {
+                        _dev.DestroyDescriptorPool(_device, pool, null);
+                    }
+                }
+                _transientDescriptorPools.Clear();
+
+                foreach (ulong pool in _updateAfterBindPools)
+                {
+                    if (pool != 0)
+                    {
+                        _dev.DestroyDescriptorPool(_device, pool, null);
+                    }
+                }
+                _updateAfterBindPools.Clear();
 
                 if (_pipelineCache != 0) _dev.DestroyPipelineCache(_device, _pipelineCache, null);
                 if (_submitFence != 0) _dev.DestroyFence(_device, _submitFence, null);

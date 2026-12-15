@@ -183,7 +183,10 @@ internal sealed record PreviewDeviceCapabilities(
     int MaxBindlessTextures = 0,
     bool SupportsIndirectCount = false,
     bool SupportsAsyncCompute = false,
-    bool SupportsParallelRecording = false)
+    bool SupportsParallelRecording = false,
+    bool SupportsPartiallyBoundDescriptors = false,
+    bool SupportsUpdateAfterBindDescriptors = false,
+    bool SupportsVariableDescriptorCount = false)
 {
     public bool SupportsMultiDrawIndirect => MaxMultiDrawIndirectCount > 1;
     public bool SupportsBindlessTextures => MaxBindlessTextures > 0;
@@ -471,6 +474,13 @@ internal interface IShaderPreviewDevice : IDisposable
         }
     }
     void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler);
+    void SetSamplers(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuSamplerHandle> samplers)
+    {
+        for (int i = 0; i < samplers.Length; i++)
+        {
+            SetSampler(stage, startSlot + i, samplers[i]);
+        }
+    }
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer);
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer);
     void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer);

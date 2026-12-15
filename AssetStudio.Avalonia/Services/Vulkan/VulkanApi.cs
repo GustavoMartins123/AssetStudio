@@ -95,12 +95,26 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45;
     internal const uint VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO = 9;
+    internal const uint VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO = 41;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES = 51;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES = 52;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001;
+    internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO = 1000161000;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES = 1000161001;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES = 1000161002;
+    internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO = 1000161003;
 
     // Instance flags & extension names
     internal const uint VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR = 0x00000001;
     internal const string VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME = "VK_KHR_portability_enumeration";
     internal const string VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME = "VK_KHR_portability_subset";
     internal const string VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME = "VK_KHR_sampler_mirror_clamp_to_edge";
+    internal const string VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME = "VK_KHR_get_physical_device_properties2";
+    internal const string VK_KHR_MAINTENANCE_3_EXTENSION_NAME = "VK_KHR_maintenance3";
+    internal const string VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME = "VK_EXT_descriptor_indexing";
+    internal const string VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME = "VK_KHR_draw_indirect_count";
 
     // VkPhysicalDeviceType
     internal const uint VK_PHYSICAL_DEVICE_TYPE_OTHER = 0;
@@ -259,8 +273,14 @@ internal static unsafe class VulkanApi
     internal const uint VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER = 6;
     internal const uint VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7;
 
-    // VkDescriptorPoolCreateFlagBits
+    // VkDescriptorPoolCreateFlagBits / VkDescriptorSetLayoutCreateFlagBits / VkDescriptorBindingFlagBits
     internal const uint VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT = 0x00000001;
+    internal const uint VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT = 0x00000002;
+    internal const uint VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT = 0x00000002;
+    internal const uint VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT = 0x00000001;
+    internal const uint VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT = 0x00000002;
+    internal const uint VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT = 0x00000004;
+    internal const uint VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT = 0x00000008;
 
     // VkPipelineBindPoint
     internal const uint VK_PIPELINE_BIND_POINT_GRAPHICS = 0;
@@ -506,6 +526,7 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, void*, void> DestroyInstance;
         internal readonly delegate* unmanaged<nint, uint*, nint*, int> EnumeratePhysicalDevices;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceProperties*, void> GetPhysicalDeviceProperties;
+        internal readonly delegate* unmanaged<nint, VkPhysicalDeviceProperties2*, void> GetPhysicalDeviceProperties2;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceFeatures2*, void> GetPhysicalDeviceFeatures2;
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceFeatures*, void> GetPhysicalDeviceFeatures;
         internal readonly delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void> GetPhysicalDeviceQueueFamilyProperties;
@@ -532,7 +553,12 @@ internal static unsafe class VulkanApi
             DestroyInstance = (delegate* unmanaged<nint, void*, void>)Load("vkDestroyInstance");
             EnumeratePhysicalDevices = (delegate* unmanaged<nint, uint*, nint*, int>)Load("vkEnumeratePhysicalDevices");
             GetPhysicalDeviceProperties = (delegate* unmanaged<nint, VkPhysicalDeviceProperties*, void>)Load("vkGetPhysicalDeviceProperties");
-            GetPhysicalDeviceFeatures2 = (delegate* unmanaged<nint, VkPhysicalDeviceFeatures2*, void>)GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceFeatures2");
+            nint props2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceProperties2");
+            if (props2 == 0) props2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceProperties2KHR");
+            GetPhysicalDeviceProperties2 = (delegate* unmanaged<nint, VkPhysicalDeviceProperties2*, void>)props2;
+            nint feats2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceFeatures2");
+            if (feats2 == 0) feats2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceFeatures2KHR");
+            GetPhysicalDeviceFeatures2 = (delegate* unmanaged<nint, VkPhysicalDeviceFeatures2*, void>)feats2;
             GetPhysicalDeviceFeatures = (delegate* unmanaged<nint, VkPhysicalDeviceFeatures*, void>)Load("vkGetPhysicalDeviceFeatures");
             GetPhysicalDeviceQueueFamilyProperties = (delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void>)Load("vkGetPhysicalDeviceQueueFamilyProperties");
             GetPhysicalDeviceMemoryProperties = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void>)Load("vkGetPhysicalDeviceMemoryProperties");
@@ -628,6 +654,7 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageBlit*, uint, void> CmdBlitImage;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageResolve*, void> CmdResolveImage;
         internal readonly delegate* unmanaged<nint, ulong, ulong, ulong, uint, void> CmdFillBuffer;
+        internal readonly delegate* unmanaged<nint, ulong, ulong, ulong, void*, void> CmdUpdateBuffer;
         internal readonly delegate* unmanaged<nint, VkRenderPassBeginInfo*, uint, void> CmdBeginRenderPass;
         internal readonly delegate* unmanaged<nint, void> CmdEndRenderPass;
         internal readonly delegate* unmanaged<nint, uint, ulong, void> CmdBindPipeline;
@@ -732,6 +759,7 @@ internal static unsafe class VulkanApi
             CmdBlitImage = (delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageBlit*, uint, void>)Load("vkCmdBlitImage");
             CmdResolveImage = (delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageResolve*, void>)Load("vkCmdResolveImage");
             CmdFillBuffer = (delegate* unmanaged<nint, ulong, ulong, ulong, uint, void>)Load("vkCmdFillBuffer");
+            CmdUpdateBuffer = (delegate* unmanaged<nint, ulong, ulong, ulong, void*, void>)Load("vkCmdUpdateBuffer");
             CmdBeginRenderPass = (delegate* unmanaged<nint, VkRenderPassBeginInfo*, uint, void>)Load("vkCmdBeginRenderPass");
             CmdEndRenderPass = (delegate* unmanaged<nint, void>)Load("vkCmdEndRenderPass");
             CmdBindPipeline = (delegate* unmanaged<nint, uint, ulong, void>)Load("vkCmdBindPipeline");
@@ -743,7 +771,9 @@ internal static unsafe class VulkanApi
             CmdBindVertexBuffers = (delegate* unmanaged<nint, uint, uint, ulong*, ulong*, void>)Load("vkCmdBindVertexBuffers");
             CmdBindIndexBuffer = (delegate* unmanaged<nint, ulong, ulong, uint, void>)Load("vkCmdBindIndexBuffer");
             CmdDraw = (delegate* unmanaged<nint, uint, uint, uint, uint, void>)Load("vkCmdDraw");
-            CmdDrawIndexedIndirectCount = (delegate* unmanaged<nint, ulong, ulong, ulong, ulong, uint, uint, void>)GetDeviceProc(getDeviceProcAddr, device, "vkCmdDrawIndexedIndirectCount");
+            nint drawIndirectCount = GetDeviceProc(getDeviceProcAddr, device, "vkCmdDrawIndexedIndirectCount");
+            if (drawIndirectCount == 0) drawIndirectCount = GetDeviceProc(getDeviceProcAddr, device, "vkCmdDrawIndexedIndirectCountKHR");
+            CmdDrawIndexedIndirectCount = (delegate* unmanaged<nint, ulong, ulong, ulong, ulong, uint, uint, void>)drawIndirectCount;
             CmdExecuteCommands = (delegate* unmanaged<nint, uint, nint*, void>)Load("vkCmdExecuteCommands");
             CmdDrawIndexedIndirect = (delegate* unmanaged<nint, ulong, ulong, uint, uint, void>)Load("vkCmdDrawIndexedIndirect");
             CmdDrawIndexed = (delegate* unmanaged<nint, uint, uint, uint, int, uint, void>)Load("vkCmdDrawIndexed");
@@ -971,11 +1001,94 @@ internal static unsafe class VulkanApi
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceProperties2
+    {
+        public uint SType;
+        public void* PNext;
+        public VkPhysicalDeviceProperties Properties;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VkPhysicalDeviceFeatures2
     {
         public uint SType;
         public void* PNext;
         public VkPhysicalDeviceFeatures Features;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceDescriptorIndexingFeatures
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ShaderInputAttachmentArrayDynamicIndexing;
+        public uint ShaderUniformTexelBufferArrayDynamicIndexing;
+        public uint ShaderStorageTexelBufferArrayDynamicIndexing;
+        public uint ShaderUniformBufferArrayNonUniformIndexing;
+        public uint ShaderSampledImageArrayNonUniformIndexing;
+        public uint ShaderStorageBufferArrayNonUniformIndexing;
+        public uint ShaderStorageImageArrayNonUniformIndexing;
+        public uint ShaderInputAttachmentArrayNonUniformIndexing;
+        public uint ShaderUniformTexelBufferArrayNonUniformIndexing;
+        public uint ShaderStorageTexelBufferArrayNonUniformIndexing;
+        public uint DescriptorBindingUniformBufferUpdateAfterBind;
+        public uint DescriptorBindingSampledImageUpdateAfterBind;
+        public uint DescriptorBindingStorageImageUpdateAfterBind;
+        public uint DescriptorBindingStorageBufferUpdateAfterBind;
+        public uint DescriptorBindingUniformTexelBufferUpdateAfterBind;
+        public uint DescriptorBindingStorageTexelBufferUpdateAfterBind;
+        public uint DescriptorBindingUpdateUnusedWhilePending;
+        public uint DescriptorBindingPartiallyBound;
+        public uint DescriptorBindingVariableDescriptorCount;
+        public uint RuntimeDescriptorArray;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceDescriptorIndexingProperties
+    {
+        public uint SType;
+        public void* PNext;
+        public uint MaxUpdateAfterBindDescriptorsInAllPools;
+        public uint ShaderUniformBufferArrayNonUniformIndexingNative;
+        public uint ShaderSampledImageArrayNonUniformIndexingNative;
+        public uint ShaderStorageBufferArrayNonUniformIndexingNative;
+        public uint ShaderStorageImageArrayNonUniformIndexingNative;
+        public uint ShaderInputAttachmentArrayNonUniformIndexingNative;
+        public uint RobustBufferAccessUpdateAfterBind;
+        public uint QuadDivergentImplicitLod;
+        public uint MaxPerStageDescriptorUpdateAfterBindSamplers;
+        public uint MaxPerStageDescriptorUpdateAfterBindUniformBuffers;
+        public uint MaxPerStageDescriptorUpdateAfterBindStorageBuffers;
+        public uint MaxPerStageDescriptorUpdateAfterBindSampledImages;
+        public uint MaxPerStageDescriptorUpdateAfterBindStorageImages;
+        public uint MaxPerStageDescriptorUpdateAfterBindInputAttachments;
+        public uint MaxPerStageUpdateAfterBindResources;
+        public uint MaxDescriptorSetUpdateAfterBindSamplers;
+        public uint MaxDescriptorSetUpdateAfterBindUniformBuffers;
+        public uint MaxDescriptorSetUpdateAfterBindUniformBuffersDynamic;
+        public uint MaxDescriptorSetUpdateAfterBindStorageBuffers;
+        public uint MaxDescriptorSetUpdateAfterBindStorageBuffersDynamic;
+        public uint MaxDescriptorSetUpdateAfterBindSampledImages;
+        public uint MaxDescriptorSetUpdateAfterBindStorageImages;
+        public uint MaxDescriptorSetUpdateAfterBindInputAttachments;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkDescriptorSetLayoutBindingFlagsCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint BindingCount;
+        public uint* PBindingFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkDescriptorSetVariableDescriptorCountAllocateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint DescriptorSetCount;
+        public uint* PDescriptorCounts;
     }
 
     [StructLayout(LayoutKind.Sequential)]
