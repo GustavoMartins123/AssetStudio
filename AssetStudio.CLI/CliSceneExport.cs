@@ -14,7 +14,7 @@ namespace AssetStudio.CLI
         public const string CommandName = "export-scene";
 
         public const string Usage =
-            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
+            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--render-pipeline builtin|auto|urp|hdrp] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
 
         internal enum SceneTargetMode
         {
@@ -76,6 +76,7 @@ namespace AssetStudio.CLI
             stdout.WriteLine("  --include-inactive             Include inactive GameObjects (default for unity-project/prefab)");
             stdout.WriteLine("  --active-only                  Exclude inactive GameObjects (default for glb/gltf when active roots exist)");
             stdout.WriteLine("  --lod lod0|all                 LOD filtering mode (default: lod0)");
+            stdout.WriteLine("  --render-pipeline <mode>       Target Unity project material pipeline: builtin | auto | urp | hdrp (default: builtin)");
             stdout.WriteLine("  --no-ui                        Disable UI Canvas component export in unity-project/prefab");
             stdout.WriteLine("  --no-particles                 Disable ParticleSystem component export in unity-project/prefab");
             stdout.WriteLine("  --no-cameras-lights            Exclude Camera and Light components in glb/gltf");
@@ -108,6 +109,7 @@ namespace AssetStudio.CLI
             SceneTargetMode mode = SceneTargetMode.Glb;
             bool? includeInactiveOverride = null;
             SceneLodExportMode lodMode = SceneLodExportMode.Lod0Only;
+            UnityProjectRenderPipelineMode renderPipelineMode = UnityProjectRenderPipelineMode.BuiltIn;
             bool exportUi = true;
             bool exportParticles = true;
             bool exportCamerasAndLights = true;
@@ -247,6 +249,14 @@ namespace AssetStudio.CLI
                         return CliRunner.InvalidArg(stderr, $"Unsupported --lod '{rawLod}'. Supported: lod0, all.");
                     }
                 }
+                else if (string.Equals(arg, "--render-pipeline", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? rawPipeline)
+                        || !TryParseRenderPipelineMode(rawPipeline!, out renderPipelineMode))
+                    {
+                        return CliRunner.InvalidArg(stderr, $"Unsupported --render-pipeline '{rawPipeline}'. Supported: builtin, auto, urp, hdrp.");
+                    }
+                }
                 else if (string.Equals(arg, "--no-ui", StringComparison.Ordinal))
                 {
                     exportUi = false;
@@ -362,6 +372,10 @@ namespace AssetStudio.CLI
             if (!string.IsNullOrWhiteSpace(sceneNameOverride))
             {
                 reportOptions["sceneName"] = sceneNameOverride;
+            }
+            if (renderPipelineMode != UnityProjectRenderPipelineMode.BuiltIn)
+            {
+                reportOptions["renderPipeline"] = renderPipelineMode.ToString().ToLowerInvariant();
             }
 
             var sw = Stopwatch.StartNew();
@@ -815,6 +829,7 @@ namespace AssetStudio.CLI
                                 ExportMeshes = true,
                                 ExportTextures = true,
                                 ExportMaterials = true,
+                                TargetRenderPipeline = renderPipelineMode,
                                 ExportMonoBehaviours = true,
                                 ExportTerrains = true,
                                 ExportColliders = true,
@@ -1362,6 +1377,33 @@ namespace AssetStudio.CLI
                 case "jpg": format = ImageFormat.Jpeg; return true;
                 case "bmp": format = ImageFormat.Bmp; return true;
                 default: format = ImageFormat.Png; return false;
+            }
+        }
+
+        private static bool TryParseRenderPipelineMode(string raw, out UnityProjectRenderPipelineMode mode)
+        {
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "builtin":
+                case "built-in":
+                case "standard":
+                    mode = UnityProjectRenderPipelineMode.BuiltIn;
+                    return true;
+                case "auto":
+                    mode = UnityProjectRenderPipelineMode.Auto;
+                    return true;
+                case "urp":
+                case "universal":
+                    mode = UnityProjectRenderPipelineMode.Urp;
+                    return true;
+                case "hdrp":
+                case "hd":
+                case "high-definition":
+                    mode = UnityProjectRenderPipelineMode.Hdrp;
+                    return true;
+                default:
+                    mode = UnityProjectRenderPipelineMode.BuiltIn;
+                    return false;
             }
         }
 

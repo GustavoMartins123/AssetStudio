@@ -1558,6 +1558,8 @@ public class SceneGlbExporter
                 EnableTempSpillStorage = true
             };
 
+            var terrainAuxTextures = new List<ImportedTexture>();
+            using var terrainAuxScope = TerrainMeshConverter.PushAuxiliaryTextureSink(terrainAuxTextures);
             using var converted = ModelConverter.CreateForScene(
                 sceneName: options.SceneName,
                 rootGameObjects: rootGameObjects,
@@ -1575,6 +1577,21 @@ public class SceneGlbExporter
                 materialResolver: trackedMaterialResolver,
                 skipDisabledRenderers: options.SkipDisabledRenderers,
                 sceneOptions: conversionOptions);
+            terrainAuxScope.Dispose();
+            if (terrainAuxTextures.Count > 0)
+            {
+                var existingTexNames = new HashSet<string>(
+                    converted.TextureList.Where(static t => !string.IsNullOrEmpty(t?.Name)).Select(static t => t.Name),
+                    StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < terrainAuxTextures.Count; i++)
+                {
+                    var auxTex = terrainAuxTextures[i];
+                    if (auxTex != null && !string.IsNullOrEmpty(auxTex.Name) && existingTexNames.Add(auxTex.Name))
+                    {
+                        converted.TextureList.Add(auxTex);
+                    }
+                }
+            }
             converted.IncludeSelectedAssets(options.SelectedMaterials, options.SelectedTextures, cancellationToken);
 
             ReleaseProcessedSceneMeshes(rootGameObjects, options.SceneSerializedFiles);

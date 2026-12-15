@@ -39,6 +39,7 @@ public sealed class UnityProjectExportOptions
     public bool ExportMeshes { get; init; } = true;
     public bool ExportTextures { get; init; } = true;
     public bool ExportMaterials { get; init; } = true;
+    public UnityProjectRenderPipelineMode TargetRenderPipeline { get; init; } = UnityProjectRenderPipelineMode.BuiltIn;
     public bool ExportMonoBehaviours { get; init; } = true;
     public bool ExportTerrains { get; init; } = true;
     public bool ExportColliders { get; init; } = true;
@@ -127,6 +128,9 @@ public sealed class UnityProjectShaderReference
     public string ShaderName { get; init; } = string.Empty;
     public int UsageCount { get; init; }
     public bool IsCustom { get; init; }
+    public string ShaderFamily { get; init; } = string.Empty;
+    public string MappedTargetShader { get; init; } = string.Empty;
+    public bool PreservedNativeShader { get; init; }
 }
 
 public sealed class UnityProjectScriptReference
@@ -188,6 +192,9 @@ public sealed class UnityProjectExportManifest
     public List<string> AdditionalScenes { get; init; } = new();
     public UnityProjectExportStatistics Statistics { get; init; } = new();
     public SortedDictionary<int, string> LayersUsed { get; init; } = new();
+    public string DetectedRenderPipeline { get; init; } = "BuiltIn";
+    public string EffectiveRenderPipeline { get; init; } = "BuiltIn";
+    public UnityProjectMaterialPipelineSummary MaterialPipelineSummary { get; init; } = new();
     public List<UnityProjectShaderReference> ShadersReferenced { get; init; } = new();
     public List<UnityProjectScriptReference> ScriptsReferenced { get; init; } = new();
     public List<string> ResolvedDependencies { get; init; } = new();
@@ -540,11 +547,16 @@ public sealed partial class UnityProjectExporterService
                     state);
             }
 
-            // Pass 2a: Write ProjectSettings, Packages/manifest.json (when UI/Particles used) & folder .meta files.
+            // Pass 1b: Resolve target render pipeline (BuiltIn / Auto / URP / HDRP) from collected materials & terrains.
+            state.UnityVersion = unityVersion;
+            ResolveRenderPipelineForState(state);
+
+            // Pass 2a: Write ProjectSettings, Packages/manifest.json (when UI/Particles/SRP used) & folder .meta files.
             progressCallback?.Invoke(15, 100, "Writing ProjectSettings and folder metadata...");
             WriteProjectVersionTxt(rootDirWithSep, Path.Combine(projectSettingsDir, "ProjectVersion.txt"), unityVersion);
             WriteTagManagerAsset(rootDirWithSep, Path.Combine(projectSettingsDir, "TagManager.asset"), state);
-            if (state.RequiresUguiPackage || state.RequiresTextMeshProPackage || state.RequiresParticleSystemModule)
+            if (state.RequiresUguiPackage || state.RequiresTextMeshProPackage || state.RequiresParticleSystemModule
+                || state.RequiresUrpPackage || state.RequiresHdrpPackage)
             {
                 var packagesDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(rootDirFull, "Packages"));
                 WritePackagesManifestJson(rootDirWithSep, packagesDir, state);
@@ -1061,6 +1073,7 @@ public sealed partial class UnityProjectExporterService
         public required string Guid { get; init; }
         public required string SafeName { get; init; }
         public bool IsNormalMap { get; set; }
+        public bool IsLinear { get; set; }
         public bool Exported { get; set; }
     }
 
@@ -1070,6 +1083,12 @@ public sealed partial class UnityProjectExporterService
         public required string Guid { get; init; }
         public required string SafeName { get; init; }
         public string OriginalShaderName { get; set; } = string.Empty;
+        public UnityProjectRenderPipelineMode SourcePipeline { get; set; } = UnityProjectRenderPipelineMode.BuiltIn;
+        public string MappedTargetShader { get; set; } = "Standard";
+        public bool PreservedNativeShader { get; set; }
+        public bool FallbackToStandard { get; set; }
+        public bool HadKeywords { get; set; }
+        public bool HadNativeTextureSlots { get; set; }
         public bool Exported { get; set; }
         public List<(string PropName, ExportedTextureAsset? Texture, Vector2 Scale, Vector2 Offset)> ResolvedTexEnvs { get; } = new();
     }
@@ -1082,8 +1101,12 @@ public sealed partial class UnityProjectExporterService
         public required string MeshGuid { get; init; }
         public required string MaterialGuid { get; init; }
         public required string TextureGuid { get; init; }
+        public required string NormalTextureGuid { get; init; }
+        public required string MaskTextureGuid { get; init; }
         public bool HasExportedMesh { get; set; }
         public bool HasBakedTexture { get; set; }
+        public bool HasBakedNormalTexture { get; set; }
+        public bool HasBakedMaskTexture { get; set; }
     }
 
     private sealed class ScriptUsageCounter
@@ -1188,6 +1211,11 @@ public sealed partial class UnityProjectExporterService
         public bool RequiresUguiPackage;
         public bool RequiresTextMeshProPackage;
         public bool RequiresParticleSystemModule;
+        public bool RequiresUrpPackage;
+        public bool RequiresHdrpPackage;
+        public UnityProjectRenderPipelineMode DetectedRenderPipeline = UnityProjectRenderPipelineMode.BuiltIn;
+        public UnityProjectRenderPipelineMode EffectiveRenderPipeline = UnityProjectRenderPipelineMode.BuiltIn;
+        public string UnityVersion = DefaultFallbackUnityVersion;
         public int ColliderMeshesExported;
         public int LodGroupsFiltered;
         public int RenderersSkippedByLodFilter;
@@ -2075,11 +2103,12 @@ public sealed partial class UnityProjectExporterService
         return asset;
     }
 
-    private static ExportedTextureAsset RegisterTextureAsset(Texture2D tex, bool isNormalMap, ExportState state)
+    private static ExportedTextureAsset RegisterTextureAsset(Texture2D tex, bool isNormalMap, ExportState state, bool isLinear = false)
     {
         if (state.TexturesByRef.TryGetValue(tex, out var byRef))
         {
             if (isNormalMap) byRef.IsNormalMap = true;
+            if (isLinear) byRef.IsLinear = true;
             return byRef;
         }
 
@@ -2088,6 +2117,7 @@ public sealed partial class UnityProjectExporterService
         if (tex.m_PathID != 0 && state.TexturesByKey.TryGetValue(key, out var existing))
         {
             if (isNormalMap) existing.IsNormalMap = true;
+            if (isLinear) existing.IsLinear = true;
             state.TexturesByRef[tex] = existing;
             return existing;
         }
@@ -2099,7 +2129,8 @@ public sealed partial class UnityProjectExporterService
             Texture = tex,
             Guid = guid,
             SafeName = safeName,
-            IsNormalMap = isNormalMap || ModelConverter.IsLikelyNormalMapTextureAssetName(tex.m_Name)
+            IsNormalMap = isNormalMap || ModelConverter.IsLikelyNormalMapTextureAssetName(tex.m_Name),
+            IsLinear = isLinear
         };
 
         state.TexturesByRef[tex] = asset;
@@ -2170,7 +2201,8 @@ public sealed partial class UnityProjectExporterService
                     if (tex2d != null)
                     {
                         bool isNormalProp = ModelConverter.GetTextureDestination(propName) == 1;
-                        texAsset = RegisterTextureAsset(tex2d, isNormalProp, state);
+                        bool isLinearProp = !isNormalProp && IsLinearMaterialTextureProperty(propName);
+                        texAsset = RegisterTextureAsset(tex2d, isNormalProp, state, isLinearProp);
                     }
                     else if (texEnv.m_Texture != null && !texEnv.m_Texture.IsNull)
                     {
@@ -2214,6 +2246,8 @@ public sealed partial class UnityProjectExporterService
         var meshGuid = ComputeUnityAssetGuid("terrain-mesh", sfName, terrainData.m_PathID, safeName);
         var matGuid = ComputeUnityAssetGuid("terrain-material", sfName, terrainData.m_PathID, safeName + "_Mat");
         var texGuid = ComputeUnityAssetGuid("terrain-texture", sfName, terrainData.m_PathID, safeName + "_Albedo");
+        var normGuid = ComputeUnityAssetGuid("terrain-normal", sfName, terrainData.m_PathID, safeName + "_Normal");
+        var maskGuid = ComputeUnityAssetGuid("terrain-mask", sfName, terrainData.m_PathID, safeName + "_MaskMap");
 
         var asset = new ExportedTerrainAsset
         {
@@ -2222,7 +2256,9 @@ public sealed partial class UnityProjectExporterService
             SafeName = safeName,
             MeshGuid = meshGuid,
             MaterialGuid = matGuid,
-            TextureGuid = texGuid
+            TextureGuid = texGuid,
+            NormalTextureGuid = normGuid,
+            MaskTextureGuid = maskGuid
         };
 
         if (terrainData.m_PathID != 0)
@@ -2559,7 +2595,7 @@ public sealed partial class UnityProjectExporterService
                     bmp.WriteToStream(fs, ImageFormat.Png);
                 }
 
-                WriteTextureMetaFile(metaPath, asset.Guid, asset.IsNormalMap);
+                WriteTextureMetaFile(metaPath, asset.Guid, asset.IsNormalMap, asset.IsLinear);
                 asset.Exported = true;
                 return null;
             }
@@ -2585,10 +2621,12 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
-    private static void WriteTextureMetaFile(string metaPath, string guid, bool isNormalMap)
+    private static void WriteTextureMetaFile(string metaPath, string guid, bool isNormalMap, bool isLinear = false)
     {
         using var fs = new FileStream(metaPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096);
         using var sw = new StreamWriter(fs, Utf8NoBom, 4096) { NewLine = "\n" };
+
+        bool linearSpace = isNormalMap || isLinear;
 
         sw.WriteLine("fileFormatVersion: 2");
         sw.Write("guid: ");
@@ -2601,9 +2639,9 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("    mipMapMode: 0");
         sw.WriteLine("    enableMipMap: 1");
         sw.Write("    sRGBTexture: ");
-        sw.WriteLine(isNormalMap ? "0" : "1");
+        sw.WriteLine(linearSpace ? "0" : "1");
         sw.Write("    linearTexture: ");
-        sw.WriteLine(isNormalMap ? "1" : "0");
+        sw.WriteLine(linearSpace ? "1" : "0");
         sw.WriteLine("    fadeOut: 0");
         sw.WriteLine("    borderMipMap: 0");
         sw.WriteLine("    mipMapsPreserveCoverage: 0");
@@ -2935,11 +2973,36 @@ public sealed partial class UnityProjectExporterService
             CompositeSplatmap = state.Options.ExportTextures
         };
 
+        Func<PPtr<Texture2D>, Texture2D?>? terrainTexResolver = state.Options.ObjectResolver != null
+            ? ptr =>
+            {
+                if (ptr == null || ptr.IsNull) return null;
+                if (ptr.TryGet(out var direct) && direct != null) return direct;
+                if (ptr.TryGetAssetsFile(out var file) && file != null)
+                {
+                    if (state.Options.ObjectResolver(file, 0, ptr.m_PathID) is Texture2D resolved) return resolved;
+                }
+                return null;
+            }
+            : null;
+        Func<PPtr<TerrainLayer>, TerrainLayer?>? terrainLayerResolver = state.Options.ObjectResolver != null
+            ? ptr =>
+            {
+                if (ptr == null || ptr.IsNull) return null;
+                if (ptr.TryGet(out var direct) && direct != null) return direct;
+                if (ptr.TryGetAssetsFile(out var file) && file != null)
+                {
+                    if (state.Options.ObjectResolver(file, 0, ptr.m_PathID) is TerrainLayer resolved) return resolved;
+                }
+                return null;
+            }
+            : null;
+
         for (int i = 0; i < state.TerrainAssets.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var asset = state.TerrainAssets[i];
-            var meshData = TerrainMeshConverter.BuildTerrainMeshData(asset.TerrainData, terrainOpts);
+            var meshData = TerrainMeshConverter.BuildTerrainMeshData(asset.TerrainData, terrainOpts, terrainTexResolver, terrainLayerResolver);
             if (meshData == null || meshData.Positions.Length == 0 || meshData.Indices.Length < 3)
             {
                 state.RecordAssetSkipped(
@@ -2976,31 +3039,134 @@ public sealed partial class UnityProjectExporterService
             }
             WriteModelImporterMetaFile(EnsureConfinedPath(state.RootDirWithSep, fbxPath + ".meta"), asset.MeshGuid, terrainNodeName);
 
-            // 2. Write baked splatmap PNG + meta (if present).
+            // 2. Write baked splatmap PNGs (Albedo + optional Normal + optional MaskMap) + .meta.
             if (state.Options.ExportTextures && meshData.BakedAlbedoBytes is { Length: > 0 })
             {
                 var pngPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(texturesDir, asset.SafeName + "_Albedo.png"));
                 File.WriteAllBytes(pngPath, meshData.BakedAlbedoBytes);
                 WriteTextureMetaFile(EnsureConfinedPath(state.RootDirWithSep, pngPath + ".meta"), asset.TextureGuid, isNormalMap: false);
                 asset.HasBakedTexture = true;
+            }
+            if (state.Options.ExportTextures && meshData.BakedNormalBytes is { Length: > 0 })
+            {
+                var normPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(texturesDir, asset.SafeName + "_Normal.png"));
+                File.WriteAllBytes(normPath, meshData.BakedNormalBytes);
+                WriteTextureMetaFile(EnsureConfinedPath(state.RootDirWithSep, normPath + ".meta"), asset.NormalTextureGuid, isNormalMap: true);
+                asset.HasBakedNormalTexture = true;
+            }
+            if (state.Options.ExportTextures && meshData.BakedMaskMapBytes is { Length: > 0 })
+            {
+                var maskPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(texturesDir, asset.SafeName + "_MaskMap.png"));
+                File.WriteAllBytes(maskPath, meshData.BakedMaskMapBytes);
+                WriteTextureMetaFile(EnsureConfinedPath(state.RootDirWithSep, maskPath + ".meta"), asset.MaskTextureGuid, isNormalMap: false, isLinear: true);
+                asset.HasBakedMaskTexture = true;
+            }
+            if (asset.HasBakedTexture || asset.HasBakedNormalTexture || asset.HasBakedMaskTexture)
+            {
                 SkiaSharp.SKGraphics.PurgeAllCaches();
             }
 
-            // 3. Write Terrain Material .mat + meta.
+            // 3. Write Terrain Material .mat + meta (preserving bit-exact Built-in Standard output when BuiltIn + diffuse-only).
             if (state.Options.ExportMaterials)
             {
                 var matName = asset.SafeName + "_Mat";
                 var matPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(materialsDir, matName + ".mat"));
-                WriteTerrainMaterialFile(matPath, matName, asset.HasBakedTexture ? asset.TextureGuid : null);
+                WriteTerrainMaterialFile(
+                    matPath,
+                    matName,
+                    asset.HasBakedTexture ? asset.TextureGuid : null,
+                    asset.HasBakedNormalTexture ? asset.NormalTextureGuid : null,
+                    asset.HasBakedMaskTexture ? asset.MaskTextureGuid : null,
+                    meshData.HasCustomPbrScalars ? meshData.AverageMetallic : (float?)null,
+                    meshData.HasCustomPbrScalars ? meshData.AverageSmoothness : (float?)null,
+                    state.EffectiveRenderPipeline);
                 WriteMaterialMetaFile(EnsureConfinedPath(state.RootDirWithSep, matPath + ".meta"), asset.MaterialGuid);
             }
         }
     }
 
-    private static void WriteTerrainMaterialFile(string matPath, string matName, string? textureGuid)
+    private static void WriteTerrainMaterialFile(
+        string matPath,
+        string matName,
+        string? textureGuid,
+        string? normalGuid = null,
+        string? maskGuid = null,
+        float? averageMetallic = null,
+        float? averageSmoothness = null,
+        UnityProjectRenderPipelineMode effectivePipeline = UnityProjectRenderPipelineMode.BuiltIn)
     {
         using var fs = new FileStream(matPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
         using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        if (effectivePipeline == UnityProjectRenderPipelineMode.BuiltIn
+            && normalGuid == null
+            && maskGuid == null
+            && !averageMetallic.HasValue
+            && !averageSmoothness.HasValue)
+        {
+            sw.WriteLine("%YAML 1.1");
+            sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+            sw.WriteLine("--- !u!21 &2100000");
+            sw.WriteLine("Material:");
+            sw.WriteLine("  serializedVersion: 8");
+            sw.WriteLine("  m_ObjectHideFlags: 0");
+            sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+            sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+            sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+            sw.Write("  m_Name: ");
+            WriteYamlScalarString(sw, matName);
+            sw.WriteLine();
+            sw.WriteLine("  # OriginalShader: Nature/Terrain/Standard");
+            sw.WriteLine("  m_Shader: {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}");
+            sw.WriteLine("  m_ValidKeywords: []");
+            sw.WriteLine("  m_InvalidKeywords: []");
+            sw.WriteLine("  m_LightmapFlags: 4");
+            sw.WriteLine("  m_EnableInstancingVariants: 0");
+            sw.WriteLine("  m_DoubleSidedGI: 0");
+            sw.WriteLine("  m_CustomRenderQueue: -1");
+            sw.WriteLine("  stringTagMap: {}");
+            sw.WriteLine("  disabledShaderPasses: []");
+            sw.WriteLine("  m_SavedProperties:");
+            sw.WriteLine("    serializedVersion: 3");
+            sw.WriteLine("    m_TexEnvs:");
+            sw.WriteLine("    - _MainTex:");
+            sw.Write("        m_Texture: ");
+            if (textureGuid != null)
+            {
+                sw.Write("{fileID: 2800000, guid: ");
+                sw.Write(textureGuid);
+                sw.WriteLine(", type: 3}");
+            }
+            else
+            {
+                sw.WriteLine("{fileID: 0}");
+            }
+            sw.WriteLine("        m_Scale: {x: 1, y: 1}");
+            sw.WriteLine("        m_Offset: {x: 0, y: 0}");
+            sw.WriteLine("    m_Ints: []");
+            sw.WriteLine("    m_Floats:");
+            sw.WriteLine("    - _Glossiness: 0.1");
+            sw.WriteLine("    - _Metallic: 0");
+            sw.WriteLine("    m_Colors:");
+            sw.WriteLine("    - _Color: {r: 1, g: 1, b: 1, a: 1}");
+            return;
+        }
+
+        bool isUrp = effectivePipeline == UnityProjectRenderPipelineMode.Urp;
+        bool isHdrp = effectivePipeline == UnityProjectRenderPipelineMode.Hdrp;
+        float metallic = Math.Clamp(averageMetallic ?? 0f, 0f, 1f);
+        float smoothness = Math.Clamp(averageSmoothness ?? 0.1f, 0f, 1f);
+
+        var keywords = new List<string>(3);
+        if (normalGuid != null)
+        {
+            keywords.Add("_NORMALMAP");
+            if (isHdrp) keywords.Add("_NORMALMAP_TANGENT_SPACE");
+        }
+        if (maskGuid != null)
+        {
+            keywords.Add(isHdrp ? "_MASKMAP" : "_METALLICSPECGLOSSMAP");
+        }
 
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
@@ -3014,9 +3180,28 @@ public sealed partial class UnityProjectExporterService
         sw.Write("  m_Name: ");
         WriteYamlScalarString(sw, matName);
         sw.WriteLine();
-        sw.WriteLine("  # OriginalShader: Nature/Terrain/Standard");
-        sw.WriteLine("  m_Shader: {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}");
-        sw.WriteLine("  m_ValidKeywords: []");
+        sw.WriteLine(isHdrp
+            ? "  # OriginalShader: HDRP/TerrainLit"
+            : isUrp
+                ? "  # OriginalShader: Universal Render Pipeline/Terrain/Lit"
+                : "  # OriginalShader: Nature/Terrain/Standard");
+        if (isUrp)
+        {
+            sw.Write("  m_Shader: {fileID: 4800000, guid: ");
+            sw.Write(UrpLitShaderGuid);
+            sw.WriteLine(", type: 3}");
+        }
+        else if (isHdrp)
+        {
+            sw.Write("  m_Shader: {fileID: 4800000, guid: ");
+            sw.Write(HdrpLitShaderGuid);
+            sw.WriteLine(", type: 3}");
+        }
+        else
+        {
+            sw.WriteLine("  m_Shader: {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}");
+        }
+        WriteYamlStringArray(sw, "  m_ValidKeywords", keywords.ToArray());
         sw.WriteLine("  m_InvalidKeywords: []");
         sw.WriteLine("  m_LightmapFlags: 4");
         sw.WriteLine("  m_EnableInstancingVariants: 0");
@@ -3027,26 +3212,92 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_SavedProperties:");
         sw.WriteLine("    serializedVersion: 3");
         sw.WriteLine("    m_TexEnvs:");
-        sw.WriteLine("    - _MainTex:");
-        sw.Write("        m_Texture: ");
-        if (textureGuid != null)
+
+        void WriteTexSlot(string slotName, string? guid)
         {
-            sw.Write("{fileID: 2800000, guid: ");
-            sw.Write(textureGuid);
-            sw.WriteLine(", type: 3}");
+            sw.Write("    - ");
+            sw.Write(slotName);
+            sw.WriteLine(":");
+            sw.Write("        m_Texture: ");
+            if (guid != null)
+            {
+                sw.Write("{fileID: 2800000, guid: ");
+                sw.Write(guid);
+                sw.WriteLine(", type: 3}");
+            }
+            else
+            {
+                sw.WriteLine("{fileID: 0}");
+            }
+            sw.WriteLine("        m_Scale: {x: 1, y: 1}");
+            sw.WriteLine("        m_Offset: {x: 0, y: 0}");
+        }
+
+        if (isHdrp)
+        {
+            WriteTexSlot("_BaseColorMap", textureGuid);
+            if (normalGuid != null) WriteTexSlot("_NormalMap", normalGuid);
+            if (maskGuid != null) WriteTexSlot("_MaskMap", maskGuid);
+        }
+        else if (isUrp)
+        {
+            WriteTexSlot("_BaseMap", textureGuid);
+            if (normalGuid != null) WriteTexSlot("_BumpMap", normalGuid);
+            if (maskGuid != null) WriteTexSlot("_MetallicGlossMap", maskGuid);
         }
         else
         {
-            sw.WriteLine("{fileID: 0}");
+            WriteTexSlot("_MainTex", textureGuid);
+            if (normalGuid != null) WriteTexSlot("_BumpMap", normalGuid);
+            if (maskGuid != null) WriteTexSlot("_MetallicGlossMap", maskGuid);
         }
-        sw.WriteLine("        m_Scale: {x: 1, y: 1}");
-        sw.WriteLine("        m_Offset: {x: 0, y: 0}");
+
         sw.WriteLine("    m_Ints: []");
         sw.WriteLine("    m_Floats:");
-        sw.WriteLine("    - _Glossiness: 0.1");
-        sw.WriteLine("    - _Metallic: 0");
+        if (isHdrp)
+        {
+            sw.Write("    - _Smoothness: ");
+            WriteFloat(sw, smoothness);
+            sw.WriteLine();
+            sw.Write("    - _Metallic: ");
+            WriteFloat(sw, metallic);
+            sw.WriteLine();
+            sw.WriteLine("    - _SurfaceType: 0");
+            sw.WriteLine("    - _NormalScale: 1");
+        }
+        else if (isUrp)
+        {
+            // In URP/Lit (LitInput.hlsl), _MetallicGlossMap.a is multiplied by _Smoothness when
+            // _METALLICSPECGLOSSMAP is enabled; emit 1 so per-pixel baked smoothness is not double-scaled.
+            sw.Write("    - _Smoothness: ");
+            WriteFloat(sw, maskGuid != null ? 1f : smoothness);
+            sw.WriteLine();
+            sw.Write("    - _Metallic: ");
+            WriteFloat(sw, metallic);
+            sw.WriteLine();
+            sw.WriteLine("    - _Surface: 0");
+            sw.WriteLine("    - _BumpScale: 1");
+        }
+        else
+        {
+            sw.Write("    - _Glossiness: ");
+            WriteFloat(sw, smoothness);
+            sw.WriteLine();
+            sw.Write("    - _Metallic: ");
+            WriteFloat(sw, metallic);
+            sw.WriteLine();
+            if (normalGuid != null) sw.WriteLine("    - _BumpScale: 1");
+        }
         sw.WriteLine("    m_Colors:");
+        if (isUrp || isHdrp)
+        {
+            sw.WriteLine("    - _BaseColor: {r: 1, g: 1, b: 1, a: 1}");
+        }
         sw.WriteLine("    - _Color: {r: 1, g: 1, b: 1, a: 1}");
+        if (isUrp)
+        {
+            WriteUrpAssetVersionSubObject(sw);
+        }
     }
 
     private static void ExportMaterials(ExportState state, string materialsDir, CancellationToken cancellationToken)
@@ -3060,7 +3311,21 @@ public sealed partial class UnityProjectExporterService
 
             try
             {
-                WriteMaterialFileStreaming(matPath, asset);
+                var shaderTarget = ResolveMaterialShaderTarget(asset, state.EffectiveRenderPipeline);
+                asset.MappedTargetShader = shaderTarget.TargetShaderName;
+                asset.PreservedNativeShader = shaderTarget.PreservedNative;
+                asset.FallbackToStandard = shaderTarget.IsFallbackToStandard;
+
+                if (state.EffectiveRenderPipeline == UnityProjectRenderPipelineMode.BuiltIn)
+                {
+                    asset.HadKeywords = asset.Material.m_ValidKeywords is { Length: > 0 };
+                    asset.HadNativeTextureSlots = asset.ResolvedTexEnvs.Any(static e => e.Texture != null && e.Texture.Exported);
+                    WriteMaterialFileStreaming(matPath, asset);
+                }
+                else
+                {
+                    WriteSrpMaterialFileStreaming(matPath, asset, shaderTarget, state.EffectiveRenderPipeline);
+                }
                 WriteMaterialMetaFile(metaPath, asset.Guid);
                 asset.Exported = true;
             }
@@ -3520,7 +3785,10 @@ public sealed partial class UnityProjectExporterService
             ParticleSystemRenderers = state.ParticleSystemRendererCount,
             UniqueMeshes = state.MeshesToExport.Count(static m => m.Exported) + state.TerrainAssets.Count(static t => t.HasExportedMesh),
             UniqueMaterials = state.MaterialsToExport.Count(static m => m.Exported) + (state.Options.ExportMaterials ? state.TerrainAssets.Count(static t => t.HasExportedMesh) : 0),
-            UniqueTextures = state.TexturesToExport.Count(static t => t.Exported) + state.TerrainAssets.Count(static t => t.HasBakedTexture),
+            UniqueTextures = state.TexturesToExport.Count(static t => t.Exported)
+                + state.TerrainAssets.Count(static t => t.HasBakedTexture)
+                + state.TerrainAssets.Count(static t => t.HasBakedNormalTexture)
+                + state.TerrainAssets.Count(static t => t.HasBakedMaskTexture),
             UniqueSprites = state.SpritesToExport.Count(static s => s.Exported),
             UniqueFonts = state.FontsToExport.Count(static f => f.Exported),
             ColliderMeshesExported = state.ColliderMeshesExported,
@@ -3547,14 +3815,33 @@ public sealed partial class UnityProjectExporterService
             layersUsed[layerIdx] = GetLayerDisplayName(layerIdx, state.UsedLayers);
         }
 
+        var mappedByShaderName = new Dictionary<string, (string MappedTarget, bool PreservedNative)>(StringComparer.Ordinal);
+        for (int i = 0; i < state.MaterialsToExport.Count; i++)
+        {
+            var m = state.MaterialsToExport[i];
+            if (m.Exported && !string.IsNullOrEmpty(m.OriginalShaderName) && !mappedByShaderName.ContainsKey(m.OriginalShaderName))
+            {
+                mappedByShaderName[m.OriginalShaderName] = (m.MappedTargetShader, m.PreservedNativeShader);
+            }
+        }
+
         var shadersReferenced = state.ShaderUsage
             .OrderByDescending(static kv => kv.Value.Count)
             .ThenBy(static kv => kv.Key, StringComparer.Ordinal)
-            .Select(static kv => new UnityProjectShaderReference
+            .Select(kv =>
             {
-                ShaderName = kv.Key,
-                UsageCount = kv.Value.Count,
-                IsCustom = kv.Value.IsCustom
+                var mapped = mappedByShaderName.TryGetValue(kv.Key, out var info)
+                    ? info
+                    : (MappedTarget: "Standard", PreservedNative: false);
+                return new UnityProjectShaderReference
+                {
+                    ShaderName = kv.Key,
+                    UsageCount = kv.Value.Count,
+                    IsCustom = kv.Value.IsCustom,
+                    ShaderFamily = ShaderConversionClassifier.DescribeShaderFamily(kv.Key),
+                    MappedTargetShader = mapped.MappedTarget,
+                    PreservedNativeShader = mapped.PreservedNative
+                };
             })
             .ToList();
 
@@ -3612,6 +3899,9 @@ public sealed partial class UnityProjectExporterService
                 : new List<string>(),
             Statistics = stats,
             LayersUsed = layersUsed,
+            DetectedRenderPipeline = FormatRenderPipelineLabel(state.DetectedRenderPipeline),
+            EffectiveRenderPipeline = FormatRenderPipelineLabel(state.EffectiveRenderPipeline),
+            MaterialPipelineSummary = BuildMaterialPipelineSummary(state),
             ShadersReferenced = shadersReferenced,
             ScriptsReferenced = scriptsReferenced,
             ResolvedDependencies = options.ResolvedDependencies != null
@@ -3636,6 +3926,7 @@ public sealed partial class UnityProjectExporterService
             ["targetLodLevel"] = options.TargetLodLevel?.ToString(CultureInfo.InvariantCulture) ?? "all",
             ["exportMeshes"] = options.ExportMeshes.ToString(CultureInfo.InvariantCulture),
             ["exportMaterials"] = options.ExportMaterials.ToString(CultureInfo.InvariantCulture),
+            ["targetRenderPipeline"] = options.TargetRenderPipeline.ToString(),
             ["exportTextures"] = options.ExportTextures.ToString(CultureInfo.InvariantCulture),
             ["exportMonoBehaviours"] = options.ExportMonoBehaviours.ToString(CultureInfo.InvariantCulture),
             ["exportTerrains"] = options.ExportTerrains.ToString(CultureInfo.InvariantCulture),

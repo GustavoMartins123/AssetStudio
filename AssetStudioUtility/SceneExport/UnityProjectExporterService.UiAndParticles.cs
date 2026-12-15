@@ -747,6 +747,16 @@ public sealed partial class UnityProjectExporterService
             deps["com.unity.textmeshpro"] = "3.0.7";
         }
 
+        if (state.RequiresUrpPackage)
+        {
+            deps["com.unity.render-pipelines.universal"] = ResolveSrpPackageVersion(state.UnityVersion);
+        }
+
+        if (state.RequiresHdrpPackage)
+        {
+            deps["com.unity.render-pipelines.high-definition"] = ResolveSrpPackageVersion(state.UnityVersion);
+        }
+
         using var fs = new FileStream(manifestPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
         using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
 

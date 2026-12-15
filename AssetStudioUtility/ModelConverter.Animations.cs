@@ -1299,11 +1299,6 @@ namespace AssetStudio
             }
 
             var decodedTracks = HumanoidMuscleDecoder.DecodeHumanoidClip(animationClip, avatar);
-            if (decodedTracks.Count == 0)
-            {
-                return;
-            }
-
             for (int i = 0; i < decodedTracks.Count; i++)
             {
                 var decoded = decodedTracks[i];
@@ -1312,18 +1307,7 @@ namespace AssetStudio
                     continue;
                 }
 
-                string? resolvedPath = null;
-                var skelIds = avatar.m_Avatar?.m_AvatarSkeleton?.m_ID;
-                if (skelIds != null && decoded.AvatarNodeIndex >= 0 && decoded.AvatarNodeIndex < skelIds.Length)
-                {
-                    if (bonePathHash.TryGetValue(skelIds[decoded.AvatarNodeIndex], out var hashedPath)
-                        && !string.IsNullOrEmpty(hashedPath))
-                    {
-                        resolvedPath = FixBonePath(animationClip, hashedPath);
-                    }
-                }
-
-                string fixedPath = resolvedPath ?? FixBonePath(animationClip, decoded.BonePath) ?? decoded.BonePath;
+                string fixedPath = ResolveHumanoidFramePath(animationClip, decoded.AvatarNodeIndex, decoded.BonePath);
                 var track = iAnim.FindTrack(fixedPath);
 
                 if (track.Translations.Count == 0 && decoded.Translations.Count > 0)
@@ -1351,6 +1335,552 @@ namespace AssetStudio
                     }
                 }
             }
+
+            ReadHumanoidTdofAndRootMotionCurves(iAnim, animationClip);
+        }
+
+        private string ResolveHumanoidFramePath(AnimationClip animationClip, int avatarNodeIndex, string rawBonePath)
+        {
+            var skelIds = avatar?.m_Avatar?.m_AvatarSkeleton?.m_ID;
+            if (skelIds != null && avatarNodeIndex >= 0 && avatarNodeIndex < skelIds.Length)
+            {
+                if (bonePathHash.TryGetValue(skelIds[avatarNodeIndex], out var hashedPath)
+                    && !string.IsNullOrEmpty(hashedPath))
+                {
+                    var fixedHashed = FixBonePath(animationClip, hashedPath);
+                    if (!string.IsNullOrEmpty(fixedHashed))
+                    {
+                        return fixedHashed;
+                    }
+                }
+            }
+
+            if (RootFrame != null && !string.IsNullOrEmpty(rawBonePath))
+            {
+                var matchedFrame = RootFrame.FindRelativeFrameWithPath(rawBonePath) ?? RootFrame.FindFrameByPath(rawBonePath);
+                if (matchedFrame != null && !string.IsNullOrEmpty(matchedFrame.Path))
+                {
+                    return matchedFrame.Path;
+                }
+            }
+
+            return FixBonePath(animationClip, rawBonePath) ?? rawBonePath;
+        }
+
+        private void ReadHumanoidTdofAndRootMotionCurves(ImportedKeyframedAnimation iAnim, AnimationClip animationClip)
+        {
+            var avConst = avatar?.m_Avatar;
+            var human = avConst?.m_Human;
+            var avSkel = avConst?.m_AvatarSkeleton;
+            var hIdxArr = avConst?.m_HumanSkeletonIndexArray;
+            var muscleClip = animationClip.m_MuscleClip;
+            var innerClip = muscleClip?.m_Clip;
+            var indexArray = muscleClip?.m_IndexArray;
+
+            if (avatar == null || human == null || avSkel?.m_ID == null || hIdxArr == null
+                || human.m_HumanBoneIndex == null || human.m_HumanBoneIndex.Length == 0
+                || muscleClip == null || innerClip == null || indexArray == null || indexArray.Length == 0)
+            {
+                return;
+            }
+
+            bool isLegacyClip92 = AnimationClipHumanoidSlots.IsLegacy92MuscleClip(animationClip);
+            bool isLegacyAvatar24 = human.m_HumanBoneIndex.Length < 25;
+            int tdofBase = isLegacyClip92 ? AnimationClipHumanoidSlots.TdofSlotOffsetLegacy : AnimationClipHumanoidSlots.TdofSlotOffsetModern;
+            var tdofBones = isLegacyClip92 ? AnimationClipHumanoidSlots.LegacyTdofBones : AnimationClipHumanoidSlots.ModernTdofBones;
+
+            bool hasRootT = HasAnyValidSlot(indexArray, AnimationClipHumanoidSlots.RootSlotOffset, 3);
+            bool hasRootQ = HasAnyValidSlot(indexArray, AnimationClipHumanoidSlots.RootSlotOffset + 3, 4);
+            bool needsMotionT = !hasRootT && HasAnyValidSlot(indexArray, AnimationClipHumanoidSlots.MotionSlotOffset, 3);
+            bool needsMotionQ = !hasRootQ && HasAnyValidSlot(indexArray, AnimationClipHumanoidSlots.MotionSlotOffset + 3, 4);
+
+            var activeTdofBones = new List<(int AvNodeIdx, int SlotBase, Vector3 RestLocalT, Quaternion TdofToParentLocalQ)>();
+            var defPose = avConst!.m_DefaultPose?.m_X ?? avConst.m_AvatarSkeletonPose?.m_X;
+            var avPose = avConst.m_AvatarSkeletonPose?.m_X ?? defPose;
+            var hSkel = human.m_Skeleton;
+            var hPose = human.m_SkeletonPose?.m_X;
+
+            for (int i = 0; i < tdofBones.Length; i++)
+            {
+                int slotBase = tdofBase + i * 3;
+                if (!HasAnyValidSlot(indexArray, slotBase, 3))
+                {
+                    continue;
+                }
+
+                // Select Avatar m_HumanBoneIndex slot using Avatar layout (24 vs 25 bones), independent of clip muscle layout.
+                int bodyIdx = tdofBones[i].GetBodyBoneIndex(isLegacyAvatar24);
+                if (bodyIdx < 0 || bodyIdx >= human.m_HumanBoneIndex.Length)
+                {
+                    continue;
+                }
+
+                int hSkelIdx = human.m_HumanBoneIndex[bodyIdx];
+                if (hSkelIdx < 0 || hSkelIdx >= hIdxArr.Length)
+                {
+                    continue;
+                }
+
+                int avNode = hIdxArr[hSkelIdx];
+                if (avNode < 0 || avNode >= avSkel.m_ID.Length)
+                {
+                    continue;
+                }
+
+                Vector3 restT = (defPose != null && avNode < defPose.Length)
+                    ? defPose[avNode].t
+                    : ((hPose != null && hSkelIdx < hPose.Length) ? hPose[hSkelIdx].t : Vector3.Zero);
+                var tdofToParentLocalQ = ComputeTdofToDirectParentLocalQ(avSkel, avPose, hSkel, hIdxArr, hSkelIdx, avNode);
+                activeTdofBones.Add((avNode, slotBase, restT, tdofToParentLocalQ));
+            }
+
+            if (activeTdofBones.Count == 0 && !needsMotionT && !needsMotionQ)
+            {
+                return;
+            }
+
+            var streamedClip = innerClip.m_StreamedClip;
+            var denseClip = innerClip.m_DenseClip;
+            var constantClip = innerClip.m_ConstantClip;
+            uint streamCount = streamedClip?.curveCount ?? 0;
+            uint denseCount = denseClip?.m_CurveCount ?? 0;
+            bool hasDense = denseClip != null && denseClip.m_FrameCount > 0 && denseCount > 0 && denseClip.m_SampleArray != null && denseClip.m_SampleArray.Length > 0;
+
+            // Zero-copy StreamedClip evaluation filtered strictly to the needed TDoF / Motion slots.
+            HumanoidMuscleDecoder.StreamedCurveEvaluator? streamedEval = null;
+            if (streamedClip != null && streamCount > 0 && streamedClip.data != null && streamedClip.data.Length > 0)
+            {
+                var neededCurveIndices = new HashSet<int>();
+                if (needsMotionT) AddValidStreamCurves(indexArray, AnimationClipHumanoidSlots.MotionSlotOffset, 3, streamCount, neededCurveIndices);
+                if (needsMotionQ) AddValidStreamCurves(indexArray, AnimationClipHumanoidSlots.MotionSlotOffset + 3, 4, streamCount, neededCurveIndices);
+                for (int b = 0; b < activeTdofBones.Count; b++)
+                {
+                    AddValidStreamCurves(indexArray, activeTdofBones[b].SlotBase, 3, streamCount, neededCurveIndices);
+                }
+                if (neededCurveIndices.Count > 0)
+                {
+                    streamedEval = new HumanoidMuscleDecoder.StreamedCurveEvaluator(streamedClip, neededCurveIndices.Contains);
+                }
+            }
+
+            float clipSampleRate = animationClip.m_SampleRate > 0f && float.IsFinite(animationClip.m_SampleRate) ? animationClip.m_SampleRate : 30f;
+            float denseSampleRate = hasDense && denseClip!.m_SampleRate > 0f && float.IsFinite(denseClip.m_SampleRate) ? denseClip.m_SampleRate : clipSampleRate;
+            var sampleTimes = BuildHumanoidExtraSampleTimes(muscleClip, denseClip, hasDense, denseSampleRate, clipSampleRate, streamedEval);
+            if (sampleTimes.Length == 0)
+            {
+                return;
+            }
+
+            float humanScale = human.m_Scale > 1e-5f && float.IsFinite(human.m_Scale) ? human.m_Scale : 1f;
+
+            bool TryEvalSlot(int slot, float time, out float value, out bool isStepped)
+            {
+                value = 0f;
+                isStepped = false;
+                if (slot < 0 || slot >= indexArray.Length) return false;
+                int curveIdx = indexArray[slot];
+                if (curveIdx < 0) return false;
+
+                if (curveIdx < streamCount)
+                {
+                    return streamedEval != null && streamedEval.TryEvaluate(curveIdx, time, out value, out isStepped);
+                }
+                if (curveIdx < streamCount + denseCount)
+                {
+                    if (!hasDense) return false;
+                    int denseIdx = (int)(curveIdx - streamCount);
+                    float fPos = Math.Clamp((time - denseClip!.m_BeginTime) * denseSampleRate, 0f, Math.Max(0, denseClip.m_FrameCount - 1));
+                    int f0 = (int)MathF.Floor(fPos);
+                    int f1 = Math.Min(f0 + 1, denseClip.m_FrameCount - 1);
+                    float frac = fPos - f0;
+                    int off0 = f0 * (int)denseCount + denseIdx;
+                    int off1 = f1 * (int)denseCount + denseIdx;
+                    var samples = denseClip.m_SampleArray!;
+                    if ((uint)off0 >= (uint)samples.Length) return false;
+                    float v0 = samples[off0];
+                    if (f0 == f1 || (uint)off1 >= (uint)samples.Length)
+                    {
+                        value = float.IsFinite(v0) ? v0 : 0f;
+                        return true;
+                    }
+                    float v1 = samples[off1];
+                    float interp = v0 + (v1 - v0) * frac;
+                    value = float.IsFinite(interp) ? interp : (float.IsFinite(v0) ? v0 : 0f);
+                    return true;
+                }
+                int constIdx = (int)(curveIdx - (streamCount + denseCount));
+                if (constantClip?.data != null && (uint)constIdx < (uint)constantClip.data.Length)
+                {
+                    float v = constantClip.data[constIdx];
+                    value = float.IsFinite(v) ? v : 0f;
+                    return true;
+                }
+                return false;
+            }
+
+            // 1. Apply TDoF bone translations as delta offsets from restT on mapped body bones without explicit translation curves.
+            for (int b = 0; b < activeTdofBones.Count; b++)
+            {
+                var (avNode, slotBase, restT, tdofToParentLocalQ) = activeTdofBones[b];
+                string rawPath = avatar.FindBonePath(avSkel.m_ID[avNode]) ?? $"Bone_{avSkel.m_ID[avNode]}";
+                string fixedPath = ResolveHumanoidFramePath(animationClip, avNode, rawPath);
+                var track = iAnim.FindTrack(fixedPath);
+                if (track.Translations.Count > 0)
+                {
+                    continue;
+                }
+
+                for (int f = 0; f < sampleTimes.Length; f++)
+                {
+                    float time = sampleTimes[f];
+                    bool hasX = TryEvalSlot(slotBase, time, out float tx, out bool stepX);
+                    bool hasY = TryEvalSlot(slotBase + 1, time, out float ty, out bool stepY);
+                    bool hasZ = TryEvalSlot(slotBase + 2, time, out float tz, out bool stepZ);
+                    if (!hasX && !hasY && !hasZ)
+                    {
+                        continue;
+                    }
+
+                    // Unity Humanoid TDoF channels store delta offsets around (0,0,0) in meters * (1 / m_Scale).
+                    var tdofDelta = new Vector3(
+                        hasX ? tx * humanScale : 0f,
+                        hasY ? ty * humanScale : 0f,
+                        hasZ ? tz * humanScale : 0f);
+                    var localDelta = HumanoidMuscleDecoder.RotateVec(tdofToParentLocalQ, tdofDelta);
+                    var finalT = restT + localDelta;
+                    bool stepped = (!hasX || stepX) && (!hasY || stepY) && (!hasZ || stepZ);
+                    track.Translations.Add(new ImportedKeyframe<Vector3>(time, new Vector3(-finalT.X, finalT.Y, finalT.Z), stepped));
+                }
+            }
+
+            // 2. MotionT / MotionQ root-motion fallback when RootT / RootQ are absent.
+            if (needsMotionT || needsMotionQ)
+            {
+                int pelvisHSkel = human.m_HumanBoneIndex[0];
+                int pelvisAvNode = (pelvisHSkel >= 0 && pelvisHSkel < hIdxArr.Length) ? hIdxArr[pelvisHSkel] : -1;
+                bool targetsPelvis = pelvisAvNode >= 0 && pelvisAvNode < avSkel.m_ID.Length;
+                string rootPath;
+                if (targetsPelvis)
+                {
+                    string rawPelvisPath = avatar.FindBonePath(avSkel.m_ID[pelvisAvNode]) ?? $"Bone_{avSkel.m_ID[pelvisAvNode]}";
+                    rootPath = ResolveHumanoidFramePath(animationClip, pelvisAvNode, rawPelvisPath);
+                }
+                else
+                {
+                    rootPath = !string.IsNullOrEmpty(animatorRootPath) ? animatorRootPath : (RootFrame?.Path ?? string.Empty);
+                }
+
+                var rootTrack = iAnim.FindTrack(rootPath);
+                bool emitT = needsMotionT && rootTrack.Translations.Count == 0;
+                bool emitQ = needsMotionQ && rootTrack.Rotations.Count == 0;
+
+                if (emitT || emitQ)
+                {
+                    Vector3 parentAvT = Vector3.Zero;
+                    Quaternion parentAvQ = new Quaternion(0f, 0f, 0f, 1f);
+                    Vector3 parentAvS = Vector3.One;
+                    Quaternion parentAvQInv = new Quaternion(0f, 0f, 0f, 1f);
+                    Vector3 pelvisRestAvatarT = Vector3.Zero;
+                    Quaternion pelvisHumanQ = new Quaternion(0f, 0f, 0f, 1f);
+
+                    if (targetsPelvis)
+                    {
+                        ComputeAncestorAvatarTransform(avSkel, defPose, pelvisAvNode, out parentAvT, out parentAvQ, out parentAvS);
+                        parentAvQInv = HumanoidMuscleDecoder.ConjugateQuat(parentAvQ);
+
+                        Vector3 pelvisRestLocalT = (defPose != null && pelvisAvNode < defPose.Length)
+                            ? defPose[pelvisAvNode].t
+                            : ((hPose != null && pelvisHSkel >= 0 && pelvisHSkel < hPose.Length) ? hPose[pelvisHSkel].t : Vector3.Zero);
+                        Quaternion pelvisRestLocalQ = (defPose != null && pelvisAvNode < defPose.Length)
+                            ? HumanoidMuscleDecoder.NormalizeQuat(defPose[pelvisAvNode].q)
+                            : new Quaternion(0f, 0f, 0f, 1f);
+
+                        var scaledRestLocalT = new Vector3(
+                            pelvisRestLocalT.X * parentAvS.X,
+                            pelvisRestLocalT.Y * parentAvS.Y,
+                            pelvisRestLocalT.Z * parentAvS.Z);
+                        pelvisRestAvatarT = parentAvT + HumanoidMuscleDecoder.RotateVec(parentAvQ, scaledRestLocalT);
+
+                        pelvisHumanQ = (hPose != null && pelvisHSkel >= 0 && pelvisHSkel < hPose.Length)
+                            ? HumanoidMuscleDecoder.NormalizeQuat(hPose[pelvisHSkel].q)
+                            : HumanoidMuscleDecoder.NormalizeQuat(HumanoidMuscleDecoder.MultiplyQuat(parentAvQ, pelvisRestLocalQ));
+                    }
+
+                    for (int f = 0; f < sampleTimes.Length; f++)
+                    {
+                        float time = sampleTimes[f];
+                        if (emitT)
+                        {
+                            bool hx = TryEvalSlot(AnimationClipHumanoidSlots.MotionSlotOffset, time, out float mx, out bool sx);
+                            bool hy = TryEvalSlot(AnimationClipHumanoidSlots.MotionSlotOffset + 1, time, out float my, out bool sy);
+                            bool hz = TryEvalSlot(AnimationClipHumanoidSlots.MotionSlotOffset + 2, time, out float mz, out bool sz);
+                            if (hx || hy || hz)
+                            {
+                                var motionDeltaAvatarT = new Vector3(
+                                    hx ? mx * humanScale : 0f,
+                                    hy ? my * humanScale : 0f,
+                                    hz ? mz * humanScale : 0f);
+                                Vector3 tLocal;
+                                if (targetsPelvis)
+                                {
+                                    var pelvisAvatarT = pelvisRestAvatarT + motionDeltaAvatarT;
+                                    var deltaInParent = HumanoidMuscleDecoder.RotateVec(parentAvQInv, pelvisAvatarT - parentAvT);
+                                    tLocal = new Vector3(
+                                        MathF.Abs(parentAvS.X) > 1e-6f ? deltaInParent.X / parentAvS.X : deltaInParent.X,
+                                        MathF.Abs(parentAvS.Y) > 1e-6f ? deltaInParent.Y / parentAvS.Y : deltaInParent.Y,
+                                        MathF.Abs(parentAvS.Z) > 1e-6f ? deltaInParent.Z / parentAvS.Z : deltaInParent.Z);
+                                }
+                                else
+                                {
+                                    tLocal = motionDeltaAvatarT;
+                                }
+
+                                bool stepped = (!hx || sx) && (!hy || sy) && (!hz || sz);
+                                rootTrack.Translations.Add(new ImportedKeyframe<Vector3>(
+                                    time,
+                                    new Vector3(-tLocal.X, tLocal.Y, tLocal.Z),
+                                    stepped));
+                            }
+                        }
+
+                        if (emitQ)
+                        {
+                            bool hqx = TryEvalSlot(AnimationClipHumanoidSlots.MotionSlotOffset + 3, time, out float qx, out bool sqx);
+                            bool hqy = TryEvalSlot(AnimationClipHumanoidSlots.MotionSlotOffset + 4, time, out float qy, out bool sqy);
+                            bool hqz = TryEvalSlot(AnimationClipHumanoidSlots.MotionSlotOffset + 5, time, out float qz, out bool sqz);
+                            bool hqw = TryEvalSlot(AnimationClipHumanoidSlots.MotionSlotOffset + 6, time, out float qw, out bool sqw);
+                            if (hqx || hqy || hqz || hqw)
+                            {
+                                var motionQ = HumanoidMuscleDecoder.NormalizeQuat(new Quaternion(
+                                    hqx ? qx : 0f,
+                                    hqy ? qy : 0f,
+                                    hqz ? qz : 0f,
+                                    hqw ? qw : 1f));
+                                Quaternion qLocal = targetsPelvis
+                                    ? HumanoidMuscleDecoder.NormalizeQuat(HumanoidMuscleDecoder.MultiplyQuat(
+                                        parentAvQInv,
+                                        HumanoidMuscleDecoder.NormalizeQuat(HumanoidMuscleDecoder.MultiplyQuat(motionQ, pelvisHumanQ))))
+                                    : motionQ;
+                                var qFbx = new Quaternion(qLocal.X, -qLocal.Y, -qLocal.Z, qLocal.W);
+                                bool stepped = (!hqx || sqx) && (!hqy || sqy) && (!hqz || sqz) && (!hqw || sqw);
+                                rootTrack.Rotations.Add(new ImportedKeyframe<Vector3>(time, QuaternionToEuler(qFbx), stepped));
+                            }
+                        }
+                    }
+
+                    if (emitQ && rootTrack.Rotations.Count > 1)
+                    {
+                        HumanoidMuscleDecoder.UnwrapEulerKeyframes(rootTrack.Rotations);
+                    }
+                }
+            }
+        }
+
+        private static Quaternion ComputeTdofToDirectParentLocalQ(
+            Skeleton avSkel,
+            XForm[]? avPose,
+            Skeleton? hSkel,
+            int[] hIdxArr,
+            int hSkelIdx,
+            int avNode)
+        {
+            var identity = new Quaternion(0f, 0f, 0f, 1f);
+            if (hSkel?.m_Node == null || hSkelIdx < 0 || hSkelIdx >= hSkel.m_Node.Length)
+            {
+                return identity;
+            }
+
+            int hParent = hSkel.m_Node[hSkelIdx].m_ParentId;
+            if (hParent < 0 || hParent >= hSkel.m_Node.Length)
+            {
+                return identity;
+            }
+
+            // Transform from human parent's canonical frame (postQ) into human parent's local bone frame.
+            Quaternion parentPostQ = identity;
+            int parentAxesId = hSkel.m_Node[hParent].m_AxesId;
+            if (hSkel.m_AxesArray != null && parentAxesId >= 0 && parentAxesId < hSkel.m_AxesArray.Length)
+            {
+                var p = hSkel.m_AxesArray[parentAxesId].m_PostQ;
+                parentPostQ = HumanoidMuscleDecoder.NormalizeQuat(new Quaternion(p.X, p.Y, p.Z, p.W));
+            }
+
+            // Compensate for any intermediate unmapped bones between humanParentAvNode and avNode.
+            Quaternion interInvQ = identity;
+            if (avPose != null && avSkel.m_Node != null && hParent < hIdxArr.Length && avNode >= 0 && avNode < avSkel.m_Node.Length)
+            {
+                int humanParentAvNode = hIdxArr[hParent];
+                int directParentAvNode = avSkel.m_Node[avNode].m_ParentId;
+                if (directParentAvNode >= 0 && directParentAvNode != humanParentAvNode)
+                {
+                    var chain = new List<int>();
+                    int cur = directParentAvNode;
+                    int guard = 0;
+                    while (cur >= 0 && cur < avSkel.m_Node.Length && cur != humanParentAvNode && guard++ < 64)
+                    {
+                        chain.Add(cur);
+                        cur = avSkel.m_Node[cur].m_ParentId;
+                    }
+                    if (cur == humanParentAvNode && chain.Count > 0)
+                    {
+                        var qInter = identity;
+                        for (int i = chain.Count - 1; i >= 0; i--)
+                        {
+                            int idx = chain[i];
+                            if (idx >= 0 && idx < avPose.Length)
+                            {
+                                qInter = HumanoidMuscleDecoder.NormalizeQuat(
+                                    HumanoidMuscleDecoder.MultiplyQuat(qInter, HumanoidMuscleDecoder.NormalizeQuat(avPose[idx].q)));
+                            }
+                        }
+                        interInvQ = HumanoidMuscleDecoder.ConjugateQuat(qInter);
+                    }
+                }
+            }
+
+            return HumanoidMuscleDecoder.NormalizeQuat(HumanoidMuscleDecoder.MultiplyQuat(interInvQ, parentPostQ));
+        }
+
+        private static void ComputeAncestorAvatarTransform(
+            Skeleton avSkel,
+            XForm[]? pose,
+            int targetNode,
+            out Vector3 parentT,
+            out Quaternion parentQ,
+            out Vector3 parentS)
+        {
+            parentT = Vector3.Zero;
+            parentQ = new Quaternion(0f, 0f, 0f, 1f);
+            parentS = Vector3.One;
+
+            if (pose == null || avSkel.m_Node == null || targetNode < 0 || targetNode >= avSkel.m_Node.Length)
+            {
+                return;
+            }
+
+            var chain = new List<int>();
+            int cur = avSkel.m_Node[targetNode].m_ParentId;
+            int guard = 0;
+            while (cur >= 0 && cur < avSkel.m_Node.Length && guard++ < 128)
+            {
+                chain.Add(cur);
+                cur = avSkel.m_Node[cur].m_ParentId;
+            }
+
+            for (int i = chain.Count - 1; i >= 0; i--)
+            {
+                int idx = chain[i];
+                if (idx < 0 || idx >= pose.Length)
+                {
+                    continue;
+                }
+                var xf = pose[idx];
+                var scaledT = new Vector3(xf.t.X * parentS.X, xf.t.Y * parentS.Y, xf.t.Z * parentS.Z);
+                parentT += HumanoidMuscleDecoder.RotateVec(parentQ, scaledT);
+                parentQ = HumanoidMuscleDecoder.NormalizeQuat(
+                    HumanoidMuscleDecoder.MultiplyQuat(parentQ, HumanoidMuscleDecoder.NormalizeQuat(xf.q)));
+                parentS = new Vector3(parentS.X * xf.s.X, parentS.Y * xf.s.Y, parentS.Z * xf.s.Z);
+            }
+        }
+
+        private static bool HasAnyValidSlot(int[] indexArray, int offset, int count)
+        {
+            int end = Math.Min(indexArray.Length, offset + count);
+            for (int i = offset; i < end; i++)
+            {
+                if (indexArray[i] >= 0) return true;
+            }
+            return false;
+        }
+
+        private static void AddValidStreamCurves(int[] indexArray, int offset, int count, uint streamCount, HashSet<int> sink)
+        {
+            int end = Math.Min(indexArray.Length, offset + count);
+            for (int i = offset; i < end; i++)
+            {
+                int cIdx = indexArray[i];
+                if (cIdx >= 0 && (uint)cIdx < streamCount)
+                {
+                    sink.Add(cIdx);
+                }
+            }
+        }
+
+        private static float[] BuildHumanoidExtraSampleTimes(
+            ClipMuscleConstant muscleClip,
+            DenseClip? denseClip,
+            bool hasDense,
+            float denseSampleRate,
+            float clipSampleRate,
+            HumanoidMuscleDecoder.StreamedCurveEvaluator? streamedEval)
+        {
+            if (hasDense && denseClip != null)
+            {
+                var times = new float[denseClip.m_FrameCount];
+                float begin = float.IsFinite(denseClip.m_BeginTime) ? denseClip.m_BeginTime : 0f;
+                for (int f = 0; f < times.Length; f++)
+                {
+                    float t = begin + f / denseSampleRate;
+                    times[f] = t < 0f ? 0f : t;
+                }
+                return times;
+            }
+
+            float start = float.IsFinite(muscleClip.m_StartTime) && muscleClip.m_StartTime > 0f ? muscleClip.m_StartTime : 0f;
+            float stop = float.IsFinite(muscleClip.m_StopTime) && muscleClip.m_StopTime > start ? muscleClip.m_StopTime : start;
+
+            if (streamedEval != null && streamedEval.InteriorTimes.Count > 0)
+            {
+                float sMin = streamedEval.InteriorTimes[0];
+                float sMax = streamedEval.InteriorTimes[^1];
+                if (stop <= start)
+                {
+                    start = sMin;
+                    stop = sMax;
+                }
+                else
+                {
+                    start = Math.Min(start, sMin);
+                    stop = Math.Max(stop, sMax);
+                }
+
+                float span = stop - start;
+                if (span <= 1e-6f)
+                {
+                    return new[] { start };
+                }
+
+                float rate = Math.Clamp(clipSampleRate, 1f, 120f);
+                int steps = Math.Max(1, (int)MathF.Ceiling(span * rate));
+                var merged = new List<float>(steps + 1 + streamedEval.InteriorTimes.Count);
+                for (int i = 0; i <= steps; i++)
+                {
+                    float t = i == steps ? stop : start + i / rate;
+                    if (t > stop) t = stop;
+                    merged.Add(t);
+                }
+                for (int i = 0; i < streamedEval.InteriorTimes.Count; i++)
+                {
+                    float st = streamedEval.InteriorTimes[i];
+                    if (st >= start - 1e-5f && st <= stop + 1e-5f)
+                    {
+                        merged.Add(Math.Clamp(st, start, stop));
+                    }
+                }
+                merged.Sort();
+
+                var dedup = new List<float>(merged.Count);
+                for (int i = 0; i < merged.Count; i++)
+                {
+                    if (dedup.Count == 0 || merged[i] - dedup[^1] > 1e-5f)
+                    {
+                        dedup.Add(merged[i]);
+                    }
+                }
+                return dedup.ToArray();
+            }
+
+            return stop > start + 1e-6f ? new[] { start, stop } : new[] { start };
         }
     }
 }

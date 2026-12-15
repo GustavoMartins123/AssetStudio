@@ -688,6 +688,10 @@ TextureImporter:
         {
             public required string Path;
             public string Attribute = string.Empty;
+            public ClassIDType ClassId = ClassIDType.SkinnedMeshRenderer;
+            public byte CustomType;
+            public uint BindingAttribute;
+            public bool HasExplicitBindingAttribute;
             public List<CustomKeyframe<T>> Keyframes = new List<CustomKeyframe<T>>();
         }
 
@@ -695,11 +699,15 @@ TextureImporter:
         {
             public readonly float Time;
             public readonly T Value;
+            public readonly float InSlope;
+            public readonly float OutSlope;
 
-            public CustomKeyframe(float time, T value)
+            public CustomKeyframe(float time, T value, float inSlope = 0f, float outSlope = 0f)
             {
                 Time = time;
                 Value = value;
+                InSlope = inSlope;
+                OutSlope = outSlope;
             }
         }
 
@@ -1067,14 +1075,23 @@ TextureImporter:
             {
                 foreach (var c in clip.m_FloatCurves)
                 {
-                    var curve = new CustomCurve<float> { Path = c.path, Attribute = c.attribute, Keyframes = new List<CustomKeyframe<float>>(c.curve.m_Curve.Length) };
+                    var curve = new CustomCurve<float>
+                    {
+                        Path = c.path,
+                        Attribute = c.attribute,
+                        ClassId = c.classID != 0 ? c.classID : ClassIDType.SkinnedMeshRenderer,
+                        Keyframes = new List<CustomKeyframe<float>>(c.curve.m_Curve.Length)
+                    };
                     foreach (var k in c.curve.m_Curve)
                     {
-                        curve.Keyframes.Add(new CustomKeyframe<float>(k.time, k.value));
+                        curve.Keyframes.Add(new CustomKeyframe<float>(k.time, k.value, k.inSlope, k.outSlope));
                     }
                     floatCurves.Add(curve);
                 }
             }
+
+            bool hasGenericRootTransform = clip.m_HasGenericRootTransform;
+            bool hasMotionFloatCurves = clip.m_HasMotionFloatCurves;
 
             if (clip.m_MuscleClip != null && clip.m_MuscleClip.m_Clip != null)
             {
@@ -1082,6 +1099,9 @@ TextureImporter:
                 var m_ClipBindingConstant = clip.m_ClipBindingConstant ?? m_Clip.ConvertValueArrayToGenericBinding();
                 var bindingLookup = m_ClipBindingConstant.BuildBindingLookup();
                 var bindings = m_ClipBindingConstant.genericBindings;
+                bool isLegacy92 = AnimationClipHumanoidSlots.IsLegacy92MuscleClip(clip);
+                var curveIndexToHumanoidSlot = AnimationClipHumanoidSlots.BuildCurveIndexToSlotMap(clip.m_MuscleClip);
+                var coveredHumanoidSlots = curveIndexToHumanoidSlot.Count > 0 ? new HashSet<int>() : null;
 
                 string GetPath(uint hash)
                 {
@@ -1105,13 +1125,13 @@ TextureImporter:
                     return "blendShape.unknown_" + hash;
                 }
 
-                var trackDict = new Dictionary<string, (List<CustomKeyframe<Vector3>> pos, List<CustomKeyframe<Quaternion>> rot, List<CustomKeyframe<Vector3>> euler, List<CustomKeyframe<Vector3>> scale, Dictionary<string, List<CustomKeyframe<float>>> floats)>();
+                var trackDict = new Dictionary<string, (List<CustomKeyframe<Vector3>> pos, List<CustomKeyframe<Quaternion>> rot, List<CustomKeyframe<Vector3>> euler, List<CustomKeyframe<Vector3>> scale, Dictionary<(ClassIDType ClassId, byte CustomType, uint BindingAttr, string Attribute), CustomCurve<float>> floats)>();
 
-                (List<CustomKeyframe<Vector3>> pos, List<CustomKeyframe<Quaternion>> rot, List<CustomKeyframe<Vector3>> euler, List<CustomKeyframe<Vector3>> scale, Dictionary<string, List<CustomKeyframe<float>>> floats) GetTrack(string path)
+                (List<CustomKeyframe<Vector3>> pos, List<CustomKeyframe<Quaternion>> rot, List<CustomKeyframe<Vector3>> euler, List<CustomKeyframe<Vector3>> scale, Dictionary<(ClassIDType ClassId, byte CustomType, uint BindingAttr, string Attribute), CustomCurve<float>> floats) GetTrack(string path)
                 {
                     if (!trackDict.TryGetValue(path, out var t))
                     {
-                        t = (new List<CustomKeyframe<Vector3>>(), new List<CustomKeyframe<Quaternion>>(), new List<CustomKeyframe<Vector3>>(), new List<CustomKeyframe<Vector3>>(), new Dictionary<string, List<CustomKeyframe<float>>>());
+                        t = (new List<CustomKeyframe<Vector3>>(), new List<CustomKeyframe<Quaternion>>(), new List<CustomKeyframe<Vector3>>(), new List<CustomKeyframe<Vector3>>(), new Dictionary<(ClassIDType, byte, uint, string), CustomCurve<float>>());
                         trackDict[path] = t;
                     }
                     return t;
@@ -1132,7 +1152,9 @@ TextureImporter:
                         return list;
                     }
 
-                    var track = GetTrack(GetPath(binding.path));
+                    var path = GetPath(binding.path);
+                    if (string.IsNullOrEmpty(path)) hasGenericRootTransform = true;
+                    var track = GetTrack(path);
                     list = binding.attribute switch
                     {
                         1 => track.pos,
@@ -1152,13 +1174,41 @@ TextureImporter:
                         return list;
                     }
 
-                    var track = GetTrack(GetPath(binding.path));
+                    var path = GetPath(binding.path);
+                    if (string.IsNullOrEmpty(path)) hasGenericRootTransform = true;
+                    var track = GetTrack(path);
                     list = track.rot;
                     cachedQuatList[bIdx] = list;
                     return list;
                 }
 
-                List<CustomKeyframe<float>> ResolveFloatList(int bIdx, GenericBinding binding, bool isVisibility)
+                List<CustomKeyframe<float>> GetOrCreateFloatCurveKeyframes(
+                    string path,
+                    string attribute,
+                    ClassIDType classId,
+                    byte customType,
+                    uint bindingAttribute,
+                    bool hasExplicitBindingAttr)
+                {
+                    var track = GetTrack(path);
+                    var key = (classId, customType, hasExplicitBindingAttr ? bindingAttribute : 0u, attribute);
+                    if (!track.floats.TryGetValue(key, out var curve))
+                    {
+                        curve = new CustomCurve<float>
+                        {
+                            Path = path,
+                            Attribute = attribute,
+                            ClassId = classId,
+                            CustomType = customType,
+                            BindingAttribute = bindingAttribute,
+                            HasExplicitBindingAttribute = hasExplicitBindingAttr
+                        };
+                        track.floats[key] = curve;
+                    }
+                    return curve.Keyframes;
+                }
+
+                List<CustomKeyframe<float>> ResolveFloatList(int bIdx, GenericBinding binding, int globalCurveIndex)
                 {
                     var list = cachedFloatList[bIdx];
                     if (list != null)
@@ -1166,13 +1216,67 @@ TextureImporter:
                         return list;
                     }
 
-                    var track = GetTrack(GetPath(binding.path));
-                    var attribute = isVisibility ? "m_IsActive" : GetMorphChannelName(binding.attribute);
-                    if (!track.floats.TryGetValue(attribute, out list))
+                    var path = GetPath(binding.path);
+                    if (binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974)
                     {
-                        list = new List<CustomKeyframe<float>>();
-                        track.floats[attribute] = list;
+                        list = GetOrCreateFloatCurveKeyframes(path, "m_IsActive", ClassIDType.GameObject, 0, 2086281974u, true);
                     }
+                    else if (binding.typeID == ClassIDType.SkinnedMeshRenderer)
+                    {
+                        var attr = GetMorphChannelName(binding.attribute);
+                        list = GetOrCreateFloatCurveKeyframes(path, attr, ClassIDType.SkinnedMeshRenderer, binding.customType, binding.attribute, true);
+                    }
+                    else if (binding.typeID == ClassIDType.Animator)
+                    {
+                        string attrName;
+                        byte customType = binding.customType;
+                        uint bindingAttr = binding.attribute;
+                        int humanoidSlot = -1;
+
+                        if (binding.customType == 8)
+                        {
+                            humanoidSlot = unchecked((int)binding.attribute);
+                            attrName = AnimationClipHumanoidSlots.TryGetSlotAttributeName(humanoidSlot, isLegacy92, out var slotName)
+                                ? slotName
+                                : $"muscle_{binding.attribute}";
+                        }
+                        else if (curveIndexToHumanoidSlot.TryGetValue(globalCurveIndex, out int mappedSlot)
+                            && AnimationClipHumanoidSlots.TryGetSlotAttributeName(mappedSlot, isLegacy92, out var mappedName))
+                        {
+                            humanoidSlot = mappedSlot;
+                            attrName = mappedName;
+                            customType = 8;
+                            bindingAttr = (uint)mappedSlot;
+                        }
+                        else if (AnimationClipHumanoidSlots.TryGetSlotFromAttributeCrc(binding.attribute, isLegacy92, out int crcSlot, out var crcName))
+                        {
+                            humanoidSlot = crcSlot;
+                            attrName = crcName;
+                            customType = 8;
+                            bindingAttr = (uint)crcSlot;
+                        }
+                        else
+                        {
+                            attrName = $"animator_{binding.attribute}";
+                        }
+
+                        if (humanoidSlot >= 0)
+                        {
+                            coveredHumanoidSlots?.Add(humanoidSlot);
+                            if (humanoidSlot < AnimationClipHumanoidSlots.RootSlotOffset)
+                            {
+                                hasMotionFloatCurves = true;
+                            }
+                        }
+
+                        list = GetOrCreateFloatCurveKeyframes(path, attrName, ClassIDType.Animator, customType, bindingAttr, true);
+                    }
+                    else
+                    {
+                        var attr = GetMorphChannelName(binding.attribute);
+                        list = GetOrCreateFloatCurveKeyframes(path, attr, binding.typeID, binding.customType, binding.attribute, true);
+                    }
+
                     cachedFloatList[bIdx] = list;
                     return list;
                 }
@@ -1230,9 +1334,9 @@ TextureImporter:
                                 break;
                         }
                     }
-                    else if (binding.typeID == ClassIDType.SkinnedMeshRenderer)
+                    else if (binding.typeID == ClassIDType.SkinnedMeshRenderer || binding.typeID == ClassIDType.Animator)
                     {
-                        var list = ResolveFloatList(bIdx, binding, isVisibility: false);
+                        var list = ResolveFloatList(bIdx, binding, index);
                         int valIdx = curveIndex++ + offset;
                         if ((uint)valIdx < (uint)data.Length)
                         {
@@ -1241,7 +1345,7 @@ TextureImporter:
                     }
                     else if (binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974)
                     {
-                        var list = ResolveFloatList(bIdx, binding, isVisibility: true);
+                        var list = ResolveFloatList(bIdx, binding, index);
                         int valIdx = curveIndex++ + offset;
                         if ((uint)valIdx < (uint)data.Length)
                         {
@@ -1260,6 +1364,7 @@ TextureImporter:
                     && frameCount >= 3)
                 {
                     var raw = m_Clip.m_StreamedClip.data;
+                    Dictionary<int, (float Time, float C0, float C1, float OutSlope, float Value)>? prevFloatStreamKeys = null;
                     int pos = 0;
                     // Skip frame 0 sentinel
                     m_Clip.m_StreamedClip.TryReadNextFrame(ref pos, out _);
@@ -1323,15 +1428,35 @@ TextureImporter:
                                         break;
                                 }
                             }
-                            else if (binding.typeID == ClassIDType.SkinnedMeshRenderer)
+                            else if (binding.typeID == ClassIDType.SkinnedMeshRenderer || binding.typeID == ClassIDType.Animator)
                             {
-                                var list = ResolveFloatList(bIdx, binding, isVisibility: false);
-                                list.Add(new CustomKeyframe<float>(time, BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4])));
+                                var list = ResolveFloatList(bIdx, binding, slotIndex);
+                                float c0 = BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 1]);
+                                float c1 = BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 2]);
+                                float outSlope = BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 3]);
+                                float val = BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4]);
+                                float inSlope = 0f;
+                                if (binding.typeID == ClassIDType.Animator)
+                                {
+                                    prevFloatStreamKeys ??= new Dictionary<int, (float, float, float, float, float)>();
+                                    if (prevFloatStreamKeys.TryGetValue(slotIndex, out var prev))
+                                    {
+                                        float calc = StreamedClip.CalculateNextInSlope(prev.C0, prev.C1, prev.OutSlope, prev.Value, time - prev.Time, val);
+                                        inSlope = float.IsNaN(calc) ? 0f : calc;
+                                    }
+                                    prevFloatStreamKeys[slotIndex] = (time, c0, c1, float.IsNaN(outSlope) ? 0f : outSlope, val);
+                                    if (float.IsNaN(outSlope)) outSlope = 0f;
+                                    list.Add(new CustomKeyframe<float>(time, val, inSlope, outSlope));
+                                }
+                                else
+                                {
+                                    list.Add(new CustomKeyframe<float>(time, val));
+                                }
                                 k++;
                             }
                             else if (binding.typeID == ClassIDType.GameObject && binding.attribute == 2086281974)
                             {
-                                var list = ResolveFloatList(bIdx, binding, isVisibility: true);
+                                var list = ResolveFloatList(bIdx, binding, slotIndex);
                                 float val = BitConverter.UInt32BitsToSingle(raw[keyOffset + k * 5 + 4]);
                                 list.Add(new CustomKeyframe<float>(time, val >= 0.5f ? 1f : 0f));
                                 k++;
@@ -1386,6 +1511,140 @@ TextureImporter:
                     }
                 }
 
+                // Fallback for Humanoid clips whose m_IndexArray carries active muscle/root/motion/goal/TDoF slots
+                // not present in m_ClipBindingConstant.genericBindings (e.g. stripped or synthetic Humanoid clips).
+                if (clip.m_MuscleClip?.m_IndexArray is { Length: > 0 } idxArr)
+                {
+                    Dictionary<int, List<int>>? uncoveredByCurveIndex = null;
+                    for (int slot = 0; slot < idxArr.Length; slot++)
+                    {
+                        int cIdx = idxArr[slot];
+                        if (cIdx < 0 || (coveredHumanoidSlots != null && coveredHumanoidSlots.Contains(slot)))
+                        {
+                            continue;
+                        }
+                        if (!AnimationClipHumanoidSlots.TryGetSlotAttributeName(slot, isLegacy92, out _))
+                        {
+                            continue;
+                        }
+                        uncoveredByCurveIndex ??= new Dictionary<int, List<int>>();
+                        if (!uncoveredByCurveIndex.TryGetValue(cIdx, out var slotList))
+                        {
+                            slotList = new List<int>(1);
+                            uncoveredByCurveIndex[cIdx] = slotList;
+                        }
+                        slotList.Add(slot);
+                    }
+
+                    if (uncoveredByCurveIndex != null && uncoveredByCurveIndex.Count > 0)
+                    {
+                        var orphanLists = new Dictionary<int, List<CustomKeyframe<float>>>(uncoveredByCurveIndex.Count);
+                        List<CustomKeyframe<float>> GetOrphanSlotList(int slot)
+                        {
+                            if (!orphanLists.TryGetValue(slot, out var list))
+                            {
+                                AnimationClipHumanoidSlots.TryGetSlotAttributeName(slot, isLegacy92, out var attrName);
+                                if (slot < AnimationClipHumanoidSlots.RootSlotOffset) hasMotionFloatCurves = true;
+                                list = GetOrCreateFloatCurveKeyframes(string.Empty, attrName, ClassIDType.Animator, 8, (uint)slot, true);
+                                orphanLists[slot] = list;
+                            }
+                            return list;
+                        }
+
+                        uint streamCountU = m_Clip.m_StreamedClip?.curveCount ?? 0;
+                        uint denseCountU = m_Clip.m_DenseClip?.m_CurveCount ?? 0;
+
+                        if (m_Clip.m_StreamedClip != null
+                            && streamCountU > 0
+                            && m_Clip.m_StreamedClip.TryValidateFrameLayout(out int orphanFrameCount)
+                            && orphanFrameCount >= 3)
+                        {
+                            var raw = m_Clip.m_StreamedClip.data;
+                            var prevOrphan = new Dictionary<int, (float Time, float C0, float C1, float OutSlope, float Value)>();
+                            int pos = 0;
+                            m_Clip.m_StreamedClip.TryReadNextFrame(ref pos, out _);
+                            for (int f = 1; f < orphanFrameCount - 1; f++)
+                            {
+                                m_Clip.m_StreamedClip.TryReadNextFrame(ref pos, out var header);
+                                float t = header.Time < 0f ? 0f : header.Time;
+                                int keyOff = header.KeyOffset;
+                                for (int k = 0; k < header.KeyCount; k++)
+                                {
+                                    int cIdx = unchecked((int)raw[keyOff + k * 5]);
+                                    if (!uncoveredByCurveIndex.TryGetValue(cIdx, out var targetSlots))
+                                    {
+                                        continue;
+                                    }
+                                    float c0 = BitConverter.UInt32BitsToSingle(raw[keyOff + k * 5 + 1]);
+                                    float c1 = BitConverter.UInt32BitsToSingle(raw[keyOff + k * 5 + 2]);
+                                    float outSlope = BitConverter.UInt32BitsToSingle(raw[keyOff + k * 5 + 3]);
+                                    float val = BitConverter.UInt32BitsToSingle(raw[keyOff + k * 5 + 4]);
+                                    if (!float.IsFinite(val)) continue;
+                                    float inSlope = 0f;
+                                    if (prevOrphan.TryGetValue(cIdx, out var prev))
+                                    {
+                                        float calc = StreamedClip.CalculateNextInSlope(prev.C0, prev.C1, prev.OutSlope, prev.Value, t - prev.Time, val);
+                                        inSlope = float.IsNaN(calc) ? 0f : calc;
+                                    }
+                                    if (float.IsNaN(outSlope)) outSlope = 0f;
+                                    prevOrphan[cIdx] = (t, c0, c1, outSlope, val);
+                                    for (int s = 0; s < targetSlots.Count; s++)
+                                    {
+                                        GetOrphanSlotList(targetSlots[s]).Add(new CustomKeyframe<float>(t, val, inSlope, outSlope));
+                                    }
+                                }
+                            }
+                        }
+
+                        if (m_Clip.m_DenseClip != null && m_Clip.m_DenseClip.m_FrameCount > 0 && denseCountU > 0 && m_Clip.m_DenseClip.m_SampleArray != null)
+                        {
+                            var dc = m_Clip.m_DenseClip;
+                            float denseRate = dc.m_SampleRate > 0f && float.IsFinite(dc.m_SampleRate)
+                                ? dc.m_SampleRate
+                                : (clip.m_SampleRate > 0f && float.IsFinite(clip.m_SampleRate) ? clip.m_SampleRate : 30f);
+                            foreach (var kv in uncoveredByCurveIndex)
+                            {
+                                if (kv.Key < streamCountU || kv.Key >= streamCountU + denseCountU) continue;
+                                int denseLocal = (int)(kv.Key - streamCountU);
+                                for (int f = 0; f < dc.m_FrameCount; f++)
+                                {
+                                    float t = dc.m_BeginTime + f / denseRate;
+                                    if (t < 0f) t = 0f;
+                                    int sampleIdx = f * (int)denseCountU + denseLocal;
+                                    if ((uint)sampleIdx >= (uint)dc.m_SampleArray.Length) continue;
+                                    float val = dc.m_SampleArray[sampleIdx];
+                                    for (int s = 0; s < kv.Value.Count; s++)
+                                    {
+                                        GetOrphanSlotList(kv.Value[s]).Add(new CustomKeyframe<float>(t, val));
+                                    }
+                                }
+                            }
+                        }
+
+                        if (m_Clip.m_ConstantClip?.data != null && m_Clip.m_ConstantClip.data.Length > 0)
+                        {
+                            var constData = m_Clip.m_ConstantClip.data;
+                            float startT = float.IsFinite(clip.m_MuscleClip.m_StartTime) && clip.m_MuscleClip.m_StartTime > 0f ? clip.m_MuscleClip.m_StartTime : 0f;
+                            float stopT = float.IsFinite(clip.m_MuscleClip.m_StopTime) && clip.m_MuscleClip.m_StopTime > startT ? clip.m_MuscleClip.m_StopTime : startT;
+                            int passes = stopT > startT + 1e-6f ? 2 : 1;
+                            foreach (var kv in uncoveredByCurveIndex)
+                            {
+                                int constIdx = (int)(kv.Key - (streamCountU + denseCountU));
+                                if ((uint)constIdx >= (uint)constData.Length) continue;
+                                float val = constData[constIdx];
+                                for (int p = 0; p < passes; p++)
+                                {
+                                    float t = p == 0 ? startT : stopT;
+                                    for (int s = 0; s < kv.Value.Count; s++)
+                                    {
+                                        GetOrphanSlotList(kv.Value[s]).Add(new CustomKeyframe<float>(t, val));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 foreach (var kvp in trackDict)
                 {
                     var path = kvp.Key;
@@ -1407,9 +1666,12 @@ TextureImporter:
                     {
                         scaleCurves.Add(new CustomCurve<Vector3> { Path = path, Keyframes = track.scale });
                     }
-                    foreach (var fKvp in track.floats)
+                    foreach (var fCurve in track.floats.Values)
                     {
-                        floatCurves.Add(new CustomCurve<float> { Path = path, Attribute = fKvp.Key, Keyframes = fKvp.Value });
+                        if (fCurve.Keyframes.Count > 0)
+                        {
+                            floatCurves.Add(fCurve);
+                        }
                     }
                 }
 
@@ -1595,8 +1857,12 @@ TextureImporter:
                         writer.Write("        value: ");
                         WriteFloat(writer, k.Value);
                         writer.WriteLine();
-                        writer.WriteLine("        inSlope: 0");
-                        writer.WriteLine("        outSlope: 0");
+                        writer.Write("        inSlope: ");
+                        WriteFloat(writer, float.IsFinite(k.InSlope) ? k.InSlope : 0f);
+                        writer.WriteLine();
+                        writer.Write("        outSlope: ");
+                        WriteFloat(writer, float.IsFinite(k.OutSlope) ? k.OutSlope : 0f);
+                        writer.WriteLine();
                         writer.WriteLine("        tangentMode: 0");
                         writer.WriteLine("        weightedMode: 0");
                         writer.WriteLine("        inWeight: 0.33333334");
@@ -1609,7 +1875,8 @@ TextureImporter:
                     writer.WriteLine(YamlString(c.Attribute));
                     writer.Write("    path: ");
                     writer.WriteLine(YamlString(c.Path));
-                    writer.WriteLine("    classID: 137");
+                    writer.Write("    classID: ");
+                    writer.WriteLine((int)c.ClassId);
                     writer.WriteLine("    script: {fileID: 0}");
                     c.Keyframes = new List<CustomKeyframe<float>>(0);
                 }
@@ -1776,10 +2043,12 @@ TextureImporter:
                     writer.Write("      path: ");
                     writer.WriteLine(GetCrc(c.Path));
                     writer.Write("      attribute: ");
-                    writer.WriteLine(GetCrc(c.Attribute));
+                    writer.WriteLine(c.HasExplicitBindingAttribute ? c.BindingAttribute : GetCrc(c.Attribute));
                     writer.WriteLine("      script: {fileID: 0}");
-                    writer.WriteLine("      typeID: 137");
-                    writer.WriteLine("      customType: 0");
+                    writer.Write("      typeID: ");
+                    writer.WriteLine((int)c.ClassId);
+                    writer.Write("      customType: ");
+                    writer.WriteLine(c.CustomType);
                     writer.WriteLine("      isPPtrCurve: 0");
                 }
                 if (clip.m_PPtrCurves != null)
@@ -1896,8 +2165,8 @@ TextureImporter:
 
             writer.WriteLine("  m_EditorCurves: []");
             writer.WriteLine("  m_EulerEditorCurves: []");
-            writer.WriteLine("  m_HasGenericRootTransform: 0");
-            writer.WriteLine("  m_HasMotionFloatCurves: 0");
+            writer.WriteLine(hasGenericRootTransform ? "  m_HasGenericRootTransform: 1" : "  m_HasGenericRootTransform: 0");
+            writer.WriteLine(hasMotionFloatCurves ? "  m_HasMotionFloatCurves: 1" : "  m_HasMotionFloatCurves: 0");
 
             if (clip.m_Events == null || clip.m_Events.Length == 0)
             {
