@@ -16,7 +16,7 @@ namespace AssetStudio.CLI
         public const string Usage =
             "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
 
-        private enum SceneTargetMode
+        internal enum SceneTargetMode
         {
             Glb,
             Gltf,
@@ -24,6 +24,26 @@ namespace AssetStudio.CLI
             UnityProject,
             Prefab,
             UnityPackage
+        }
+
+        private const int MaxFullSceneTextureExportWorkers = 12;
+
+        private static readonly HashSet<string> UnityBuiltInVirtualResources = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "unity default resources",
+            "unity_builtin_extra",
+            "tuanjie default resources",
+            "tuanjie_builtin_extra"
+        };
+
+        internal static bool ShouldUseFullSceneUnityProjectTextureStreaming(SceneTargetMode mode, bool hasExplicitSelection)
+        {
+            return !hasExplicitSelection && (mode == SceneTargetMode.UnityProject || mode == SceneTargetMode.UnityPackage);
+        }
+
+        internal static int ComputeFullSceneTextureExportParallelism(int processorCount)
+        {
+            return Math.Clamp(Math.Max(1, processorCount), 1, MaxFullSceneTextureExportWorkers);
         }
 
         public static void PrintHelp(TextWriter stdout)
@@ -487,7 +507,7 @@ namespace AssetStudio.CLI
                     SceneGlbExporter.MaterializeSceneObjectsForFile(manager, file, requiredTypes, cancellationToken);
                 }
 
-                var resolverContext = new HeadlessSceneResolverContext(manager);
+                using var resolverContext = new HeadlessSceneResolverContext(manager);
 
                 T ResolveTyped<T>((string File, long Id) selection) where T : Object
                 {
@@ -784,6 +804,7 @@ namespace AssetStudio.CLI
                         {
                             string unityVersion = roots[0].assetsFile?.unityVersion ?? string.Empty;
                             bool includeInactive = includeInactiveOverride ?? true;
+                            bool useFullSceneTextureStreaming = ShouldUseFullSceneUnityProjectTextureStreaming(mode, hasExplicitSelection);
                             var unityOptions = new UnityProjectExportOptions
                             {
                                 OutputDirectory = projectDir,
@@ -813,6 +834,9 @@ namespace AssetStudio.CLI
                                 MaterialResolver = resolverContext.ResolveMaterial,
                                 TextureResolver = resolverContext.ResolveTexture,
                                 ObjectResolver = resolverContext.ResolveObject,
+                                MaxTextureExportParallelism = useFullSceneTextureStreaming
+                                    ? ComputeFullSceneTextureExportParallelism(Environment.ProcessorCount)
+                                    : null,
                                 ThrowOnCancellation = true
                             };
 
@@ -820,6 +844,7 @@ namespace AssetStudio.CLI
                             UnityProjectExportResult unityResult = (isPrefab || (isPackageOnly && hasExplicitSelection && roots.Count == 1))
                                 ? exporterService.ExportPrefabToUnityProject(roots[0], unityOptions, progressCallback: null, cancellationToken: cancellationToken)
                                 : exporterService.ExportSceneToUnityProject(roots, unityOptions, progressCallback: null, cancellationToken: cancellationToken);
+                            resolverContext.ReleasePooledReaders();
 
                             string effectiveDestination = isPackageOnly && !string.IsNullOrWhiteSpace(packageOutPath)
                                 ? packageOutPath
@@ -1389,56 +1414,156 @@ namespace AssetStudio.CLI
             return list;
         }
 
+        private static bool IsUnityBuiltInVirtualResource(string? rawName)
+        {
+            if (string.IsNullOrWhiteSpace(rawName))
+            {
+                return false;
+            }
+
+            var leaf = SceneGlbExporter.NormalizeExternalLeafName(rawName.Trim());
+            return UnityBuiltInVirtualResources.Contains(leaf);
+        }
+
         /// <summary>
         /// Headless on-demand object/mesh/material/texture resolver matching GUI export behavior
         /// for SceneGlbExporter, UnityProjectExporterService (including UI Canvas &amp; ParticleSystems),
-        /// and ModelConverter.
+        /// and ModelConverter. Reuses one pooled cloned <see cref="FileReader"/> per touched
+        /// <see cref="SerializedFile"/> during resolution and disposes all pooled readers in
+        /// <see cref="ReleasePooledReaders"/> / <see cref="Clear"/> / <see cref="Dispose"/>.
         /// </summary>
-        private sealed class HeadlessSceneResolverContext
+        internal sealed class HeadlessSceneResolverContext : IDisposable
         {
+            private sealed class PooledReaderEntry : IDisposable
+            {
+                public readonly object SyncRoot = new();
+                public FileReader? Reader;
+
+                public void Dispose()
+                {
+                    lock (SyncRoot)
+                    {
+                        Reader?.Dispose();
+                        Reader = null;
+                    }
+                }
+            }
+
             private readonly AssetsManager _manager;
+            private readonly object _cacheLock = new();
+            private readonly object _readerPoolLock = new();
             private readonly Dictionary<string, Mesh?> _meshCache = new(StringComparer.Ordinal);
             private readonly Dictionary<string, Material?> _materialCache = new(StringComparer.Ordinal);
             private readonly Dictionary<string, Texture2D?> _textureCache = new(StringComparer.Ordinal);
+            private readonly Dictionary<(SerializedFile SourceFile, int FileId, long PathId), Object?> _objectCache = new();
+            private readonly Dictionary<SerializedFile, PooledReaderEntry> _sharedFileReaders = new(ReferenceEqualityComparer.Instance);
 
             public HeadlessSceneResolverContext(AssetsManager manager)
             {
                 _manager = manager;
             }
 
+            internal int ActivePooledReaderCount
+            {
+                get
+                {
+                    lock (_readerPoolLock)
+                    {
+                        return _sharedFileReaders.Count;
+                    }
+                }
+            }
+
+            public void ReleasePooledReaders()
+            {
+                List<PooledReaderEntry>? toDispose = null;
+                lock (_readerPoolLock)
+                {
+                    if (_sharedFileReaders.Count > 0)
+                    {
+                        toDispose = new List<PooledReaderEntry>(_sharedFileReaders.Values);
+                        _sharedFileReaders.Clear();
+                    }
+                }
+
+                if (toDispose != null)
+                {
+                    for (int i = 0; i < toDispose.Count; i++)
+                    {
+                        toDispose[i].Dispose();
+                    }
+                }
+            }
+
             public void Clear()
             {
-                _meshCache.Clear();
-                _materialCache.Clear();
-                _textureCache.Clear();
+                lock (_cacheLock)
+                {
+                    _meshCache.Clear();
+                    _materialCache.Clear();
+                    _textureCache.Clear();
+                    _objectCache.Clear();
+                }
+
+                ReleasePooledReaders();
+            }
+
+            public void Dispose()
+            {
+                Clear();
             }
 
             public Object? ResolveObject(SerializedFile sourceFile, int fileId, long pathId)
             {
-                if (sourceFile == null || pathId == 0)
+                if (sourceFile == null || pathId == 0 || fileId < 0)
                 {
                     return null;
                 }
 
-                if (fileId == 0)
+                var cacheKey = (sourceFile, fileId, pathId);
+                lock (_cacheLock)
                 {
-                    return MaterializeFromFile(sourceFile, pathId);
-                }
-
-                if (fileId > 0 && sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count)
-                {
-                    var ext = sourceFile.m_Externals[fileId - 1];
-                    if (ext != null && _manager.TryFindSerializedFile(ext.fileName, ext.pathName, out var foundSf) && foundSf != null)
+                    if (_objectCache.TryGetValue(cacheKey, out var cached))
                     {
-                        var fromFound = MaterializeFromFile(foundSf, pathId);
-                        if (fromFound != null)
-                        {
-                            return fromFound;
-                        }
+                        return cached;
                     }
                 }
 
-                return TryResolveExternalObject<Object>(sourceFile, fileId, pathId, expectedType: null, directFile: null);
+                Object? resolved = null;
+                if (fileId == 0)
+                {
+                    resolved = MaterializeFromFile(sourceFile, pathId);
+                }
+                else
+                {
+                    bool skipBuiltIn = false;
+                    if (sourceFile.m_Externals != null && fileId - 1 < sourceFile.m_Externals.Count)
+                    {
+                        var ext = sourceFile.m_Externals[fileId - 1];
+                        if (ext != null)
+                        {
+                            if (IsUnityBuiltInVirtualResource(ext.fileName) || IsUnityBuiltInVirtualResource(ext.pathName))
+                            {
+                                skipBuiltIn = true;
+                            }
+                            else if (_manager.TryFindSerializedFile(ext.fileName, ext.pathName, out var foundSf) && foundSf != null)
+                            {
+                                resolved = MaterializeFromFile(foundSf, pathId);
+                            }
+                        }
+                    }
+
+                    if (resolved == null && !skipBuiltIn)
+                    {
+                        resolved = TryResolveExternalObject<Object>(sourceFile, fileId, pathId, expectedType: null, directFile: null);
+                    }
+                }
+
+                lock (_cacheLock)
+                {
+                    _objectCache[cacheKey] = resolved;
+                }
+                return resolved;
             }
 
             public Mesh? ResolveMesh(Renderer renderer)
@@ -1478,9 +1603,12 @@ namespace AssetStudio.CLI
                 }
 
                 var cacheKey = $"{meshOwner.assetsFile?.fileName ?? string.Empty}|{meshPtr.m_FileID}|{meshPtr.m_PathID}";
-                if (_meshCache.TryGetValue(cacheKey, out var cached))
+                lock (_cacheLock)
                 {
-                    return cached;
+                    if (_meshCache.TryGetValue(cacheKey, out var cached))
+                    {
+                        return cached;
+                    }
                 }
 
                 Mesh? resolved = null;
@@ -1490,7 +1618,10 @@ namespace AssetStudio.CLI
                     resolved = TryResolveExternalObject<Mesh>(meshOwner.assetsFile, meshPtr.m_FileID, meshPtr.m_PathID, ClassIDType.Mesh, directFile);
                 }
 
-                _meshCache[cacheKey] = resolved;
+                lock (_cacheLock)
+                {
+                    _meshCache[cacheKey] = resolved;
+                }
                 return resolved;
             }
 
@@ -1515,9 +1646,12 @@ namespace AssetStudio.CLI
                     }
 
                     var cacheKey = $"{renderer.assetsFile?.fileName ?? string.Empty}|{matPtr.m_FileID}|{matPtr.m_PathID}";
-                    if (_materialCache.TryGetValue(cacheKey, out var cached))
+                    lock (_cacheLock)
                     {
-                        return cached;
+                        if (_materialCache.TryGetValue(cacheKey, out var cached))
+                        {
+                            return cached;
+                        }
                     }
 
                     Material? resolved = null;
@@ -1527,7 +1661,10 @@ namespace AssetStudio.CLI
                         resolved = TryResolveExternalObject<Material>(renderer.assetsFile, matPtr.m_FileID, matPtr.m_PathID, ClassIDType.Material, directFile);
                     }
 
-                    _materialCache[cacheKey] = resolved;
+                    lock (_cacheLock)
+                    {
+                        _materialCache[cacheKey] = resolved;
+                    }
                     return resolved;
                 }
 
@@ -1552,24 +1689,67 @@ namespace AssetStudio.CLI
                 }
 
                 var cacheKey = $"{material.assetsFile?.fileName ?? string.Empty}|{texPtr.m_FileID}|{texPtr.m_PathID}";
-                if (_textureCache.TryGetValue(cacheKey, out var cached))
+                lock (_cacheLock)
                 {
-                    return cached;
+                    if (_textureCache.TryGetValue(cacheKey, out var cached))
+                    {
+                        return cached;
+                    }
                 }
 
                 Texture2D? resolved = null;
-                if (texPtr.TryGet(out var directTex))
+                if (texPtr.TryGetAssetsFile(out var directFile) && directFile != null)
                 {
-                    resolved = directTex as Texture2D;
-                }
-                else
-                {
-                    texPtr.TryGetAssetsFile(out var directFile);
-                    resolved = TryResolveExternalObject<Texture2D>(material.assetsFile, texPtr.m_FileID, texPtr.m_PathID, ClassIDType.Texture2D, directFile);
+                    if (directFile.TryGetObject(texPtr.m_PathID, out var existingObj))
+                    {
+                        resolved = existingObj as Texture2D;
+                    }
+                    else
+                    {
+                        resolved = MaterializeFromFile(directFile, texPtr.m_PathID) as Texture2D;
+                    }
                 }
 
-                _textureCache[cacheKey] = resolved;
+                if (resolved == null)
+                {
+                    if (texPtr.TryGet(out var directTex))
+                    {
+                        resolved = directTex as Texture2D;
+                    }
+                    else
+                    {
+                        resolved = TryResolveExternalObject<Texture2D>(material.assetsFile, texPtr.m_FileID, texPtr.m_PathID, ClassIDType.Texture2D, directFile);
+                    }
+                }
+
+                lock (_cacheLock)
+                {
+                    _textureCache[cacheKey] = resolved;
+                }
                 return resolved;
+            }
+
+            private PooledReaderEntry? GetOrCreatePooledReader(SerializedFile file)
+            {
+                if (file.reader == null)
+                {
+                    return null;
+                }
+
+                lock (_readerPoolLock)
+                {
+                    if (_sharedFileReaders.TryGetValue(file, out var existing))
+                    {
+                        return existing;
+                    }
+
+                    var entry = new PooledReaderEntry
+                    {
+                        Reader = file.reader.Clone()
+                    };
+                    _sharedFileReaders[file] = entry;
+                    return entry;
+                }
             }
 
             public Object? MaterializeFromFile(SerializedFile file, long pathId)
@@ -1585,37 +1765,88 @@ namespace AssetStudio.CLI
                 }
 
                 var handle = _manager.ProjectIndex.GetHandle(file, pathId);
-                if (handle != null)
+                if (handle?.RealObject != null)
                 {
-                    var resolved = _manager.ResolveHandle(handle);
-                    if (resolved != null)
-                    {
-                        return resolved;
-                    }
+                    return handle.RealObject;
                 }
 
-                if (file.reader != null && file.ObjectInfoDic.TryGetValue(pathId, out var info) && info != null)
+                ObjectInfo? info = null;
+                bool hasObjectInfo = file.ObjectInfoDic != null
+                    && file.ObjectInfoDic.TryGetValue(pathId, out info)
+                    && info != null;
+                if (handle == null && !hasObjectInfo)
                 {
-                    try
+                    return null;
+                }
+
+                if (file.reader == null)
+                {
+                    return null;
+                }
+
+                PooledReaderEntry? readerEntry;
+                try
+                {
+                    readerEntry = GetOrCreatePooledReader(file);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Headless scene resolver failed to open reader for '{file.fileName}': {ex.Message}");
+                    return null;
+                }
+
+                if (readerEntry == null)
+                {
+                    return null;
+                }
+
+                lock (readerEntry.SyncRoot)
+                {
+                    if (file.TryGetObject(pathId, out loaded) && loaded != null)
                     {
-                        using var localReader = file.reader.Clone();
-                        var objReader = new ObjectReader(localReader, file, info);
-                        var created = AssetsManager.CreateObjectFromReader(objReader);
-                        created.DetachTemporaryReader();
-                        file.AddObject(created);
-                        if (handle != null)
-                        {
-                            handle.RealObject = created;
-                            if (_manager.LazyLoading)
-                            {
-                                _manager.LruCache.RecordAccess(handle);
-                            }
-                        }
-                        return created;
+                        return loaded;
                     }
-                    catch (Exception ex)
+
+                    if (readerEntry.Reader == null)
                     {
-                        Logger.Warning($"Headless scene resolver failed to materialize PathID={pathId} from '{file.fileName}': {ex.Message}");
+                        if (file.reader == null)
+                        {
+                            return null;
+                        }
+                        readerEntry.Reader = file.reader.Clone();
+                    }
+
+                    if (handle != null)
+                    {
+                        var resolved = _manager.ResolveHandle(handle, readerEntry.Reader);
+                        if (resolved != null)
+                        {
+                            return resolved;
+                        }
+                    }
+
+                    if (hasObjectInfo)
+                    {
+                        try
+                        {
+                            var objReader = new ObjectReader(readerEntry.Reader, file, info!);
+                            var created = AssetsManager.CreateObjectFromReader(objReader);
+                            created.DetachTemporaryReader();
+                            file.AddObject(created);
+                            if (handle != null)
+                            {
+                                handle.RealObject = created;
+                                if (_manager.LazyLoading)
+                                {
+                                    _manager.LruCache.RecordAccess(handle);
+                                }
+                            }
+                            return created;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warning($"Headless scene resolver failed to materialize PathID={pathId} from '{file.fileName}': {ex.Message}");
+                        }
                     }
                 }
 
@@ -1648,7 +1879,7 @@ namespace AssetStudio.CLI
                 var seenNames = new HashSet<string>(StringComparer.Ordinal);
                 void AddCandidates(string? raw)
                 {
-                    if (string.IsNullOrWhiteSpace(raw))
+                    if (string.IsNullOrWhiteSpace(raw) || IsUnityBuiltInVirtualResource(raw))
                     {
                         return;
                     }
@@ -1671,26 +1902,36 @@ namespace AssetStudio.CLI
                     var ext = ownerFile.m_Externals[fileId - 1];
                     if (ext != null)
                     {
-                        AddCandidates(ext.fileName);
-                        AddCandidates(ext.pathName);
+                        if (IsUnityBuiltInVirtualResource(ext.fileName) || IsUnityBuiltInVirtualResource(ext.pathName))
+                        {
+                            return null;
+                        }
+
                         if (_manager.TryFindSerializedFile(ext.fileName, ext.pathName, out var foundSf) && foundSf != null)
                         {
                             if (MaterializeFromFile(foundSf, pathId) is T fromFound)
                             {
                                 return fromFound;
                             }
-                            AddCandidates(foundSf.fileName);
+                            // foundSf was already checked via O(1) ObjectsDic/ProjectIndex/ObjectInfoDic.
+                            return null;
                         }
+
+                        AddCandidates(ext.fileName);
+                        AddCandidates(ext.pathName);
                     }
                 }
 
                 for (int i = 0; i < candidateNames.Count; i++)
                 {
                     var candidate = candidateNames[i];
-                    if (_manager.TryFindSerializedFile(candidate, null, out var loadedSf) && loadedSf != null
-                        && MaterializeFromFile(loadedSf, pathId) is T fromLoaded)
+                    if (_manager.TryFindSerializedFile(candidate, null, out var loadedSf) && loadedSf != null)
                     {
-                        return fromLoaded;
+                        if (MaterializeFromFile(loadedSf, pathId) is T fromLoaded)
+                        {
+                            return fromLoaded;
+                        }
+                        continue;
                     }
 
                     foreach (var handle in _manager.ProjectIndex.GetHandlesForFile(candidate))
@@ -1709,7 +1950,7 @@ namespace AssetStudio.CLI
                             return existing;
                         }
 
-                        if (handle.SourceFile?.reader != null && _manager.ResolveHandle(handle) is T resolved)
+                        if (handle.SourceFile != null && MaterializeFromFile(handle.SourceFile, handle.PathID) is T resolved)
                         {
                             return resolved;
                         }

@@ -96,6 +96,13 @@ public sealed class UnityProjectExportOptions
     public int MaxYamlByteArrayLength { get; init; } = 0;
 
     /// <summary>
+    /// Optional concurrency limit for streaming texture decode/encode during Unity project export.
+    /// When null or &lt;= 0, uses the default conservative limit (<see cref="UnityProjectExporterService.TextureExportMaxLiveBitmaps"/>).
+    /// Live decoded RGBA payload memory remains strictly bounded regardless of worker count.
+    /// </summary>
+    public int? MaxTextureExportParallelism { get; init; }
+
+    /// <summary>
     /// When true, rethrows <see cref="OperationCanceledException"/> on cancellation instead of returning
     /// a <see cref="UnityProjectExportResult"/> with <see cref="ExportOutcomeStatus.Cancelled"/>.
     /// </summary>
@@ -2335,6 +2342,74 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  assetBundleVariant: ");
     }
 
+    private sealed class DecodedTextureByteBudget
+    {
+        private readonly long _maxBytes;
+        private readonly object _gate = new();
+        private long _inUseBytes;
+
+        public DecodedTextureByteBudget(long maxBytes)
+        {
+            _maxBytes = Math.Max(4096L, maxBytes);
+        }
+
+        public long Acquire(long requestedBytes, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Clamp any single oversized texture (e.g., 8K+ RGBA) to _maxBytes so it runs solo
+            // without deadlocking or imposing any artificial texture dimension cap.
+            long permit = Math.Clamp(requestedBytes, 4096L, _maxBytes);
+
+            lock (_gate)
+            {
+                if (_inUseBytes == 0 || _inUseBytes + permit <= _maxBytes)
+                {
+                    _inUseBytes += permit;
+                    return permit;
+                }
+            }
+
+            using var reg = cancellationToken.CanBeCanceled
+                ? cancellationToken.Register(static state =>
+                {
+                    var g = (object)state!;
+                    lock (g)
+                    {
+                        Monitor.PulseAll(g);
+                    }
+                }, _gate)
+                : default;
+
+            lock (_gate)
+            {
+                while (_inUseBytes > 0 && _inUseBytes + permit > _maxBytes)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Monitor.Wait(_gate);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                _inUseBytes += permit;
+                return permit;
+            }
+        }
+
+        public void Release(long permit)
+        {
+            if (permit <= 0)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                _inUseBytes = Math.Max(0L, _inUseBytes - permit);
+                Monitor.PulseAll(_gate);
+            }
+        }
+    }
+
     private static void ExportTextures(ExportState state, string texturesDir, CancellationToken cancellationToken)
     {
         int total = state.TexturesToExport.Count;
@@ -2343,144 +2418,170 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        // Decode textures sequentially in small bounded batches (<= 4 live SKBitmaps and <= 64 MB
-        // decoded RGBA payload) because source Texture2D assets share SerializedFile/.resS readers,
-        // encode PNGs directly to disk FileStreams in parallel, dispose each bitmap immediately,
-        // and purge Skia native caches after every batch.
-        var parallelOpts = new ParallelOptions
+        int maxWorkers = state.Options.MaxTextureExportParallelism is > 0
+            ? Math.Clamp(state.Options.MaxTextureExportParallelism.Value, 1, Math.Max(1, Environment.ProcessorCount))
+            : Math.Clamp(Environment.ProcessorCount, 1, MaxLiveTextureBatchCount);
+        int effectiveWorkers = Math.Min(maxWorkers, total);
+
+        if (effectiveWorkers <= 1 || total == 1)
         {
-            MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, MaxLiveTextureBatchCount),
-            CancellationToken = cancellationToken
-        };
-
-        var batch = new List<(ExportedTextureAsset Asset, string PngPath, string MetaPath, SkiaSharp.SKBitmap Bitmap)>(MaxLiveTextureBatchCount);
-        long batchBytes = 0;
-
-        void FlushBatch()
-        {
-            if (batch.Count == 0)
-            {
-                return;
-            }
-
             try
             {
-                if (batch.Count == 1)
+                for (int i = 0; i < total; i++)
                 {
-                    WriteDecodedTextureItem(batch[0], state);
-                }
-                else
-                {
-                    Parallel.ForEach(batch, parallelOpts, item => WriteDecodedTextureItem(item, state));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var asset = state.TexturesToExport[i];
+                    var pngPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(texturesDir, asset.SafeName + ".png"));
+                    var metaPath = EnsureConfinedPath(state.RootDirWithSep, pngPath + ".meta");
+                    var failure = ExportSingleTextureStreaming(asset, pngPath, metaPath);
+                    failure?.Invoke(state);
+                    if ((i & 31) == 31)
+                    {
+                        SkiaSharp.SKGraphics.PurgeAllCaches();
+                    }
                 }
             }
             finally
             {
-                for (int b = 0; b < batch.Count; b++)
-                {
-                    batch[b].Bitmap.Dispose();
-                }
-                batch.Clear();
-                batchBytes = 0;
                 SkiaSharp.SKGraphics.PurgeAllCaches();
             }
+            return;
         }
+
+        // Schedule largest textures first (LPT order) to prevent tail stragglers while keeping
+        // state.TexturesToExport and any recorded failure diagnostics strictly deterministic.
+        var scheduledIndices = new int[total];
+        var estimatedBytesByIndex = new long[total];
+        for (int i = 0; i < total; i++)
+        {
+            scheduledIndices[i] = i;
+            var tex = state.TexturesToExport[i].Texture;
+            estimatedBytesByIndex[i] = Math.Max(0L, (long)tex.m_Width * tex.m_Height * 4L);
+        }
+
+        Array.Sort(scheduledIndices, (a, b) =>
+        {
+            int cmp = estimatedBytesByIndex[b].CompareTo(estimatedBytesByIndex[a]);
+            return cmp != 0 ? cmp : a.CompareTo(b);
+        });
+
+        var byteBudget = new DecodedTextureByteBudget(MaxLiveTextureBatchBytes);
+        var deferredFailures = new Action<ExportState>?[total];
+        var parallelOpts = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = effectiveWorkers,
+            CancellationToken = cancellationToken
+        };
+        int completedCount = 0;
 
         try
         {
-            for (int i = 0; i < total; i++)
+            Parallel.ForEach(scheduledIndices, parallelOpts, index =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var asset = state.TexturesToExport[i];
+                var asset = state.TexturesToExport[index];
                 var pngPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(texturesDir, asset.SafeName + ".png"));
                 var metaPath = EnsureConfinedPath(state.RootDirWithSep, pngPath + ".meta");
 
-                long estimatedBytes = Math.Max(0L, (long)asset.Texture.m_Width * asset.Texture.m_Height * 4L);
-                if (batch.Count > 0 && batchBytes + estimatedBytes > MaxLiveTextureBatchBytes)
-                {
-                    FlushBatch();
-                }
-
+                long permit = byteBudget.Acquire(estimatedBytesByIndex[index], cancellationToken);
                 try
                 {
-                    var bmp = asset.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: asset.IsNormalMap);
-                    if (bmp != null)
-                    {
-                        batch.Add((asset, pngPath, metaPath, bmp));
-                        batchBytes += Math.Max(estimatedBytes, (long)bmp.ByteCount);
-
-                        if (batch.Count >= MaxLiveTextureBatchCount || batchBytes >= MaxLiveTextureBatchBytes)
-                        {
-                            FlushBatch();
-                        }
-                    }
-                    else
-                    {
-                        state.RecordAssetFailure(
-                            "Texture2D",
-                            asset.Texture.m_Name ?? asset.SafeName,
-                            asset.Texture.assetsFile?.fileName,
-                            asset.Texture.m_PathID,
-                            "TextureDecodeFailed",
-                            asset.SafeName + ".png",
-                            $"Texture '{asset.SafeName}' could not be decoded to an image.");
-                    }
+                    deferredFailures[index] = ExportSingleTextureStreaming(asset, pngPath, metaPath);
                 }
-                catch (OperationCanceledException)
+                finally
                 {
-                    throw;
+                    byteBudget.Release(permit);
                 }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"UnityProjectExporter: failed to decode texture '{asset.SafeName}': {ex.Message}");
-                    state.RecordAssetFailure(
-                        "Texture2D",
-                        asset.Texture.m_Name ?? asset.SafeName,
-                        asset.Texture.assetsFile?.fileName,
-                        asset.Texture.m_PathID,
-                        "TextureDecodeError",
-                        asset.SafeName + ".png",
-                        $"Failed to decode texture '{asset.SafeName}': {ex.Message}");
-                }
-            }
 
-            FlushBatch();
+                if ((Interlocked.Increment(ref completedCount) & 31) == 0)
+                {
+                    SkiaSharp.SKGraphics.PurgeAllCaches();
+                }
+            });
         }
         finally
         {
-            for (int b = 0; b < batch.Count; b++)
-            {
-                batch[b].Bitmap.Dispose();
-            }
-            batch.Clear();
             SkiaSharp.SKGraphics.PurgeAllCaches();
+        }
+
+        for (int i = 0; i < total; i++)
+        {
+            deferredFailures[i]?.Invoke(state);
         }
     }
 
-    private static void WriteDecodedTextureItem((ExportedTextureAsset Asset, string PngPath, string MetaPath, SkiaSharp.SKBitmap Bitmap) item, ExportState state)
+    private static Action<ExportState>? ExportSingleTextureStreaming(
+        ExportedTextureAsset asset,
+        string pngPath,
+        string metaPath)
     {
+        SkiaSharp.SKBitmap? bmp;
         try
         {
-            using (var fs = new FileStream(item.PngPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize))
-            {
-                item.Bitmap.WriteToStream(fs, ImageFormat.Png);
-            }
-
-            WriteTextureMetaFile(item.MetaPath, item.Asset.Guid, item.Asset.IsNormalMap);
-            item.Asset.Exported = true;
+            bmp = asset.Texture.ConvertToImage(flip: true, unpackNormalMap: true, forceNormalMapUnpack: asset.IsNormalMap);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            AssetExportHelper.TryDeletePartialExport(item.PngPath);
-            Logger.Warning($"UnityProjectExporter: failed to write texture '{item.Asset.SafeName}': {ex.Message}");
-            state.RecordAssetFailure(
+            Logger.Warning($"UnityProjectExporter: failed to decode texture '{asset.SafeName}': {ex.Message}");
+            string msg = ex.Message;
+            return s => s.RecordAssetFailure(
                 "Texture2D",
-                item.Asset.Texture.m_Name ?? item.Asset.SafeName,
-                item.Asset.Texture.assetsFile?.fileName,
-                item.Asset.Texture.m_PathID,
-                "TextureWriteError",
-                item.Asset.SafeName + ".png",
-                $"Failed to write texture '{item.Asset.SafeName}': {ex.Message}");
+                asset.Texture.m_Name ?? asset.SafeName,
+                asset.Texture.assetsFile?.fileName,
+                asset.Texture.m_PathID,
+                "TextureDecodeError",
+                asset.SafeName + ".png",
+                $"Failed to decode texture '{asset.SafeName}': {msg}");
+        }
+
+        if (bmp == null)
+        {
+            return s => s.RecordAssetFailure(
+                "Texture2D",
+                asset.Texture.m_Name ?? asset.SafeName,
+                asset.Texture.assetsFile?.fileName,
+                asset.Texture.m_PathID,
+                "TextureDecodeFailed",
+                asset.SafeName + ".png",
+                $"Texture '{asset.SafeName}' could not be decoded to an image.");
+        }
+
+        using (bmp)
+        {
+            try
+            {
+                using (var fs = new FileStream(pngPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize))
+                {
+                    bmp.WriteToStream(fs, ImageFormat.Png);
+                }
+
+                WriteTextureMetaFile(metaPath, asset.Guid, asset.IsNormalMap);
+                asset.Exported = true;
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                AssetExportHelper.TryDeletePartialExport(pngPath);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                AssetExportHelper.TryDeletePartialExport(pngPath);
+                Logger.Warning($"UnityProjectExporter: failed to write texture '{asset.SafeName}': {ex.Message}");
+                string msg = ex.Message;
+                return s => s.RecordAssetFailure(
+                    "Texture2D",
+                    asset.Texture.m_Name ?? asset.SafeName,
+                    asset.Texture.assetsFile?.fileName,
+                    asset.Texture.m_PathID,
+                    "TextureWriteError",
+                    asset.SafeName + ".png",
+                    $"Failed to write texture '{asset.SafeName}': {msg}");
+            }
         }
     }
 
@@ -3667,11 +3768,51 @@ public sealed partial class UnityProjectExporterService
         return usedLayers.Contains(layerIndex) ? $"Layer_{layerIndex.ToString(CultureInfo.InvariantCulture)}" : string.Empty;
     }
 
+    private static bool IsExportedUnityComponentType(ClassIDType classId, UnityProjectExportOptions? options)
+    {
+        return classId switch
+        {
+            ClassIDType.Transform
+            or ClassIDType.RectTransform
+            or ClassIDType.MeshFilter
+            or ClassIDType.MeshRenderer
+            or ClassIDType.SkinnedMeshRenderer
+            or ClassIDType.Camera
+            or ClassIDType.Light
+            or ClassIDType.LODGroup => true,
+            ClassIDType.Terrain => options?.ExportTerrains ?? true,
+            ClassIDType.MonoBehaviour => options?.ExportMonoBehaviours ?? true,
+            ClassIDType.Canvas
+            or ClassIDType.CanvasGroup
+            or ClassIDType.CanvasRenderer => options?.ExportUiComponents ?? true,
+            ClassIDType.ParticleSystem
+            or ClassIDType.ParticleSystemRenderer => options?.ExportParticleSystems ?? true,
+            ClassIDType.BoxCollider
+            or ClassIDType.SphereCollider
+            or ClassIDType.CapsuleCollider
+            or ClassIDType.MeshCollider => options?.ExportColliders ?? true,
+            _ => false
+        };
+    }
+
     private static AssetStudio.Object? ResolveComponentObject(GameObject owner, PPtr<Component> compPtr, ExportState? state = null)
     {
-        if (compPtr.m_FileID == 0 && owner.assetsFile != null && owner.assetsFile.TryGetObject(compPtr.m_PathID, out var localObj))
+        if (compPtr.m_FileID == 0 && owner.assetsFile != null)
         {
-            return localObj;
+            if (owner.assetsFile.TryGetObject(compPtr.m_PathID, out var localObj))
+            {
+                return localObj;
+            }
+
+            // Skip lazily materializing unexported component types (e.g., AudioSource, Rigidbody,
+            // PlayableDirector) whose metadata in ObjectInfoDic confirms they will not be emitted.
+            if (owner.assetsFile.ObjectInfoDic != null
+                && owner.assetsFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var localInfo)
+                && localInfo != null
+                && !IsExportedUnityComponentType(ClassIDTypeHelper.FromClassId(localInfo.classID), state?.Options))
+            {
+                return null;
+            }
         }
 
         if (state?.Options.ObjectResolver != null && owner.assetsFile != null)
