@@ -880,6 +880,7 @@ internal static class PlayerRenderPipelineSettings
         // Reject other layouts before seeking to any field.
         string hash = Convert.ToHexString(info.serializedType?.m_OldTypeHash ?? []);
         const string quality2020 = "6AF9DB8F2E101CAC5AD39A8981D8FBC6";
+        const string graphics2020_1 = "FF5CB04E346B563985D70F7745301B2D";
         const string graphics2020 = "C6012F70E1F99F05270B166223CC9230";
         const string quality2021 = "8241E914E4354F2B3A08F23C4E6B7C9B";
         const string graphics2021 = "9B60E765E21D199E3EAEF5540018E8DA";
@@ -934,14 +935,14 @@ internal static class PlayerRenderPipelineSettings
         const string graphics2022_1 = "05CF5BC9B953BFF55F4DC77A2E600449";
         const string graphics2022 = "3B625F7E2F02835439539045922904A4";
         const string graphics6000 = "B256A381CA4E71209D4957BC77A56694";
-        if (kind == ClassIDType.GraphicsSettings && hash is graphics2020 or graphics2021 or graphics2022_1 or graphics6000 or graphics2022 or "53B5F22312B4845018C5A7FA4251DE6B")
+        if (kind == ClassIDType.GraphicsSettings && hash is graphics2020_1 or graphics2020 or graphics2021 or graphics2022_1 or graphics6000 or graphics2022 or "53B5F22312B4845018C5A7FA4251DE6B")
         {
             if (pipelineType != null && hash is not (graphics2021 or graphics2022_1 or graphics2022 or graphics6000)) return null;
-            int builtinShaderCount = hash is graphics2020 or graphics2021 or graphics2022_1 ? 8 : 7;
+            int builtinShaderCount = hash is graphics2020_1 or graphics2020 or graphics2021 or graphics2022_1 ? 8 : 7;
             Skip(builtinShaderCount * 16 + sizeof(int)); // built-in shader settings and m_VideoShadersIncludeMode
             SkipArray(12); // m_AlwaysIncludedShaders
             SkipArray(12); // m_PreloadedShaders
-            if (hash != graphics2020) Skip(sizeof(int)); // preloading time limit
+            if (hash is not (graphics2020_1 or graphics2020)) Skip(sizeof(int)); // preloading time limit
             Skip(12); // default sprite material
             var pipeline = ReadPointer();
             if (pipelineType == null) return pipeline;

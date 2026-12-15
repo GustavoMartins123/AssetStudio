@@ -711,36 +711,103 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return new CbRingSlice(offset, alignedLen);
         }
 
+        internal static float ResolveFallbackHdrpExposureScaleValue(bool isHdrpScene, float hdrpExposureMultiplier)
+        {
+            if (!isHdrpScene)
+            {
+                return 1f;
+            }
+            return float.IsFinite(hdrpExposureMultiplier) && hdrpExposureMultiplier > 0f ? hdrpExposureMultiplier : 1f;
+        }
+
+        private static float ResolveFallbackHdrpExposureScale(SceneFrameContext frameCtx) =>
+            ResolveFallbackHdrpExposureScaleValue(frameCtx.IsHdrpScene, frameCtx.HdrpExposureMultiplier);
+
+        internal static NumericsVector4 ScaleFallbackSpecCubeHdr(NumericsVector4 specCubeHdr, float exposureScale)
+        {
+            if (MathF.Abs(exposureScale - 1f) <= 1e-6f)
+            {
+                return specCubeHdr;
+            }
+            return new NumericsVector4(
+                MathF.Max(0f, specCubeHdr.X * exposureScale),
+                specCubeHdr.Y,
+                specCubeHdr.Z,
+                specCubeHdr.W);
+        }
+
+        internal static NumericsVector3 ResolveFallbackMainLightColorLinearValue(
+            bool isHdrpScene,
+            NumericsVector3 defaultMainLightColorLinear,
+            Scene3DEffectiveLighting? sceneLighting,
+            float hdrpExposureScale)
+        {
+            if (!isHdrpScene)
+            {
+                return defaultMainLightColorLinear;
+            }
+
+            // In HDRP Scene Lights mode, physical directional lights carry Lux intensities (often 1000..130000)
+            // which PopulateSceneFrameContext clamped to 16 for URP/Built-in compatibility. Reconstruct the true
+            // pre-exposed linear radiance (intensity * linearColor * exposure) so FallbackPBR matches HDRP/Lit.
+            // In Studio Lights mode (!UsingSceneLights or no physical MainLightInfo), MainLightColorLinear is
+            // already in pre-exposed range and must not be attenuated by physical EV100 exposure.
+            if (sceneLighting is { UsingSceneLights: true, MainLightInfo: { IsEnabled: true, IsRealtimeContributor: true } mainInfo })
+            {
+                float physIntensity = float.IsFinite(mainInfo.Intensity) ? MathF.Max(0f, mainInfo.Intensity) : 0f;
+                var linRgb = SrgbVectorToLinear(mainInfo.EffectiveColorRgb);
+                return SanitizeColor(linRgb * (physIntensity * hdrpExposureScale), maxChannel: 64f);
+            }
+
+            return defaultMainLightColorLinear;
+        }
+
+        private static NumericsVector3 ResolveFallbackMainLightColorLinear(SceneFrameContext frameCtx, float hdrpExposureScale) =>
+            ResolveFallbackMainLightColorLinearValue(
+                frameCtx.IsHdrpScene,
+                frameCtx.MainLightColorLinear,
+                frameCtx.SceneLighting,
+                hdrpExposureScale);
+
         private void PrepareFallbackSceneFrameCb(SceneFrameContext frameCtx)
         {
             EnsureFallbackPbrResources();
 
+            float hdrpExposure = ResolveFallbackHdrpExposureScale(frameCtx);
             var cb = SceneFrameCb.CreateDefault();
             cb.ViewProj = frameCtx.ViewProj;
             cb.CameraPos = new NumericsVector4(frameCtx.Eye, 1f);
             cb.MainLightDir = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
-            cb.MainLightColor = new NumericsVector4(frameCtx.MainLightColorLinear, 1f);
+            cb.MainLightColor = new NumericsVector4(ResolveFallbackMainLightColorLinear(frameCtx, hdrpExposure), 1f);
             cb.MainLightShadowParams = frameCtx.ShadowActive ? frameCtx.PackedShadows.ShadowParams : NumericsVector4.Zero;
             cb.MainLightWorldToShadow = frameCtx.ShadowActive ? frameCtx.WorldToShadow0 : NumericsMatrix4x4.Identity;
             cb.MainLightShadowmapSize = frameCtx.PackedShadows.ShadowmapSize;
             cb.FogParams = frameCtx.FogParamsLinear;
             cb.FogColor = frameCtx.FogColorLinear;
-            cb.SHAr = frameCtx.AmbientSh.ShAr;
-            cb.SHAg = frameCtx.AmbientSh.ShAg;
-            cb.SHAb = frameCtx.AmbientSh.ShAb;
-            cb.SHBr = frameCtx.AmbientSh.ShBr;
-            cb.SHBg = frameCtx.AmbientSh.ShBg;
-            cb.SHBb = frameCtx.AmbientSh.ShBb;
-            cb.SHC = frameCtx.AmbientSh.ShC;
-            cb.SpecCubeHdr = frameCtx.DefaultSpecCubeHdrFallback;
 
+            // HDRP AmbientSH (sky SH or inverse-exposed studio IBL) and SpecCube0 carry un-exposed physical
+            // radiance; pre-expose them before writing into HDRP's pre-exposed HDR render target.
+            var sh = frameCtx.IsHdrpScene ? ScaleShVectors(frameCtx.AmbientSh, hdrpExposure) : frameCtx.AmbientSh;
+            cb.SHAr = sh.ShAr;
+            cb.SHAg = sh.ShAg;
+            cb.SHAb = sh.ShAb;
+            cb.SHBr = sh.ShBr;
+            cb.SHBg = sh.ShBg;
+            cb.SHBb = sh.ShBb;
+            cb.SHC = sh.ShC;
+            cb.SpecCubeHdr = ScaleFallbackSpecCubeHdr(frameCtx.DefaultSpecCubeHdrFallback, hdrpExposure);
+
+            bool scalePhysicalAdditionalLights = frameCtx.IsHdrpScene && frameCtx.SceneLighting is { UsingSceneLights: true };
             var packedAdd = frameCtx.PackedAdditionalLinear;
             int addCount = Math.Min(packedAdd.Count, SceneFrameCb.MaxAdditionalLights);
             cb.AdditionalLightCount = addCount;
             for (int i = 0; i < addCount; i++)
             {
                 cb.AdditionalLightPos[i] = packedAdd.Positions[i];
-                cb.AdditionalLightColor[i] = packedAdd.Colors[i];
+                var addCol = packedAdd.Colors[i];
+                cb.AdditionalLightColor[i] = scalePhysicalAdditionalLights
+                    ? new NumericsVector4(addCol.X * hdrpExposure, addCol.Y * hdrpExposure, addCol.Z * hdrpExposure, addCol.W)
+                    : addCol;
                 cb.AdditionalLightAtten[i] = packedAdd.Attenuations[i];
                 cb.AdditionalLightSpotDir[i] = packedAdd.SpotDirections[i];
             }
@@ -787,6 +854,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ? new NumericsVector4(1f, 1f, 0f, 0f)
                 : data.UvScaleOffset;
 
+            float hdrpExposure = ResolveFallbackHdrpExposureScale(frameCtx);
+            var emissionColor = frameCtx.IsHdrpScene
+                ? new NumericsVector4(
+                    data.EmissionColorLinear.X * hdrpExposure,
+                    data.EmissionColorLinear.Y * hdrpExposure,
+                    data.EmissionColorLinear.Z * hdrpExposure,
+                    data.EmissionColorLinear.W)
+                : data.EmissionColorLinear;
+            float lightmapHdrScale = (drawCtx.Lightmap?.FallbackHdrScale ?? 1f) * hdrpExposure;
+
             return new FallbackObjectCb
             {
                 ObjectToWorld = draw.WorldUnity,
@@ -794,7 +871,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 WorldTransformParams = new NumericsVector4(0f, 0f, 0f, isMirrored ? -1f : 1f),
                 LightmapST = drawCtx.LightmapST,
                 BaseColor = data.BaseColorLinear,
-                EmissionColor = data.EmissionColorLinear,
+                EmissionColor = emissionColor,
                 UvScaleOffset = uvSt,
                 PbrParams = new NumericsVector4(
                     Math.Clamp(data.Metallic, 0f, 1f),
@@ -804,7 +881,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 AlphaCutoff = Math.Clamp(data.AlphaCutoff, 0f, 1f),
                 MaskMode = (uint)data.MaskMode,
                 SurfaceFlags = (uint)flags,
-                LightmapHdrScale = drawCtx.Lightmap?.FallbackHdrScale ?? 1f
+                LightmapHdrScale = lightmapHdrScale
             };
         }
 
@@ -844,9 +921,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
             // Refresh SceneFrameCb SpecCubeHdr only if a local reflection probe overrides it.
-            if (_cachedFallbackFrameCb.SpecCubeHdr != drawCtx.SpecCubeHdrFallback)
+            var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(drawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
+            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
             {
-                _cachedFallbackFrameCb.SpecCubeHdr = drawCtx.SpecCubeHdrFallback;
+                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
                 _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
             }
 
@@ -976,9 +1054,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
-            if (_cachedFallbackFrameCb.SpecCubeHdr != firstDrawCtx.SpecCubeHdrFallback)
+            var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(firstDrawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
+            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
             {
-                _cachedFallbackFrameCb.SpecCubeHdr = firstDrawCtx.SpecCubeHdrFallback;
+                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
                 _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
             }
 
@@ -1131,9 +1210,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
-            if (_cachedFallbackFrameCb.SpecCubeHdr != drawCtx.SpecCubeHdrFallback)
+            var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(drawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
+            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
             {
-                _cachedFallbackFrameCb.SpecCubeHdr = drawCtx.SpecCubeHdrFallback;
+                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
                 _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
             }
 
@@ -1187,9 +1267,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
-            if (_cachedFallbackFrameCb.SpecCubeHdr != firstDrawCtx.SpecCubeHdrFallback)
+            var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(firstDrawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
+            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
             {
-                _cachedFallbackFrameCb.SpecCubeHdr = firstDrawCtx.SpecCubeHdrFallback;
+                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
                 _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
             }
 

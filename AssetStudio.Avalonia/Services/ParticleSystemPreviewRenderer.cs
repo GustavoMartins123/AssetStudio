@@ -370,7 +370,20 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
             float alpha = Math.Clamp(combinedColor.W, 0f, 1f);
             if (alpha <= 0.002f)
             {
-                continue;
+                float maxRgb = MathF.Max(combinedColor.X, MathF.Max(combinedColor.Y, combinedColor.Z));
+                if (effectiveBlend == ParticleBlendMode.PremultipliedAlpha && maxRgb > 0.002f)
+                {
+                    // Unity PremultipliedAlpha (Blend One OneMinusSrcAlpha) with vertex alpha == 0 and RGB > 0
+                    // is the standard Unity VFX pure-additive mode (dst + srcRGB * 1). In Skia, Modulate with
+                    // vertex alpha == 0 zeroes RGB under SrcOver, so promote to SKBlendMode.Plus with alpha = 1.
+                    skBlend = SKBlendMode.Plus;
+                    combinedColor.W = 1f;
+                    effectiveBlend = ParticleBlendMode.Additive;
+                }
+                else
+                {
+                    continue;
+                }
             }
 
             var texEntry = GetTextureEntry(spec.TextureKey);
@@ -1918,16 +1931,24 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
 
                     if (runLen >= 2)
                     {
-                        if (_batchPositions.Count + runLen * 2 > 62000)
+                        var perVertSpan = hasPerVertexColors ? ribbonVertexColors.Slice(runStart, runLen) : ReadOnlySpan<Vector4>.Empty;
+                        bool isPremulAdditiveRun = effectiveBlend == ParticleBlendMode.PremultipliedAlpha
+                            && IsPremulAdditiveTrailRun(trails, in meta, perVertSpan, trailTint);
+                        var runBlend = isPremulAdditiveRun ? SKBlendMode.Plus : skBlend;
+
+                        if (!ReferenceEquals(activeTex, texEntry) || activeBlend != runBlend || activeRepeat != useRepeat || _batchPositions.Count + runLen * 2 > 62000)
                         {
                             FlushTrailBatch();
+                            activeTex = texEntry;
+                            activeBlend = runBlend;
+                            activeRepeat = useRepeat;
                         }
 
                         AppendTrailRibbonRun(
                             trails,
                             in meta,
                             trailVerts.Slice(runStart, runLen),
-                            hasPerVertexColors ? ribbonVertexColors.Slice(runStart, runLen) : ReadOnlySpan<Vector4>.Empty,
+                            perVertSpan,
                             projectedScreen.Slice(0, runLen),
                             projectedZ.Slice(0, runLen),
                             arcLengths.Slice(0, runLen),
@@ -1936,7 +1957,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                             texW,
                             texH,
                             uScale,
-                            trailTint);
+                            trailTint,
+                            isPremulAdditiveRun);
 
                         if (!isGpuCanvas)
                         {
@@ -1952,6 +1974,38 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         FlushTrailBatch();
     }
 
+    private static bool IsPremulAdditiveTrailRun(
+        ParticleTrailModule trails,
+        in SimulatedTrailMetadata meta,
+        ReadOnlySpan<Vector4> perVertexParticleColors,
+        Vector4 trailTint)
+    {
+        Vector4 baseColor = trails.ColorOverLifetime.Evaluate(meta.ParticleLifeT, meta.TrailRand) * trailTint;
+        if (perVertexParticleColors.Length > 0)
+        {
+            bool anyAdditive = false;
+            for (int i = 0; i < perVertexParticleColors.Length; i++)
+            {
+                var c = baseColor * perVertexParticleColors[i];
+                if (c.W > 0.002f)
+                {
+                    return false;
+                }
+                if (MathF.Max(c.X, MathF.Max(c.Y, c.Z)) > 0.002f)
+                {
+                    anyAdditive = true;
+                }
+            }
+            return anyAdditive;
+        }
+
+        if (trails.InheritParticleColor)
+        {
+            baseColor *= meta.ParticleColor;
+        }
+        return baseColor.W <= 0.002f && MathF.Max(baseColor.X, MathF.Max(baseColor.Y, baseColor.Z)) > 0.002f;
+    }
+
     private void AppendTrailRibbonRun(
         ParticleTrailModule trails,
         in SimulatedTrailMetadata meta,
@@ -1965,7 +2019,8 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
         int texW,
         int texH,
         float uScale,
-        Vector4 trailTint)
+        Vector4 trailTint,
+        bool isPremulAdditiveRun)
     {
         int runLen = runVerts.Length;
         int baseVertIndex = _batchPositions.Count;
@@ -2049,13 +2104,30 @@ public sealed class ParticleSystemPreviewRenderer : IDisposable
                 ? baseLifeColor * perVertexParticleColors[k]
                 : baseLifeColor;
             Vector4 vertColor = vertBaseColor * trails.ColorOverTrail.Evaluate(trailT, meta.TrailRand);
+            bool promotePremulAdditive = isPremulAdditiveRun
+                && vertColor.W <= 0.002f
+                && MathF.Max(vertColor.X, MathF.Max(vertColor.Y, vertColor.Z)) > 0.002f;
+            if (promotePremulAdditive)
+            {
+                vertColor.W = 1f;
+            }
             // Smooth fade on the oldest 10% of vertex lifetime so expiring tail segments never pop harshly
             if (runVerts[k].Lifetime > 1e-4f)
             {
                 float vLifeT = runVerts[k].Age / runVerts[k].Lifetime;
                 if (vLifeT > 0.90f)
                 {
-                    vertColor.W *= Math.Clamp((1f - vLifeT) * 10f, 0f, 1f);
+                    float tailFade = Math.Clamp((1f - vLifeT) * 10f, 0f, 1f);
+                    if (promotePremulAdditive)
+                    {
+                        vertColor.X *= tailFade;
+                        vertColor.Y *= tailFade;
+                        vertColor.Z *= tailFade;
+                    }
+                    else
+                    {
+                        vertColor.W *= tailFade;
+                    }
                 }
             }
 

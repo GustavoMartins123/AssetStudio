@@ -313,6 +313,7 @@ public static class UiCanvasPreviewRenderer
 
         var virtualRootMatrix = SKMatrix.CreateTranslation(canvasW * 0.5f, canvasH * 0.5f);
         var virtualRootPivot = new Vector2(0.5f, 0.5f);
+        bool isWorldSpaceCanvas = doc.Canvas.HasCanvasComponent && doc.Canvas.RenderMode == 2;
 
         for (int i = 0; i < doc.Roots.Count; i++)
         {
@@ -329,12 +330,18 @@ public static class UiCanvasPreviewRenderer
                 parentSortingOrder: doc.Canvas.SortingOrder,
                 parentClipBounds: null,
                 forceFillParentAsCanvasRoot: isFullScreenCanvasRoot,
+                isWorldSpaceCanvasRoot: isWorldSpaceCanvas,
                 layoutOverride: null,
                 showInactive: showInactive,
                 maskStack: maskStack,
                 rawItems: rawItems,
                 byPathId: byPathId,
                 treeCounter: ref treeCounter);
+        }
+
+        if (isWorldSpaceCanvas && rawItems.Count > 0)
+        {
+            ApplyWorldSpaceCanvasFraming(doc.Roots, rawItems, byPathId, ref canvasW, ref canvasH);
         }
 
         // Stable painter's order: sort by EffectiveSortingOrder ascending, preserving pre-order TreeOrder on ties.
@@ -429,8 +436,8 @@ public static class UiCanvasPreviewRenderer
             float marginFraction = options.DrawCanvasFrame ? 0.90f : 1.0f;
             float safeZoom = Math.Clamp(options.Zoom, 0.05f, 16f);
             float fitScale = MathF.Min(
-                (vpW * marginFraction) / MathF.Max(1f, layout.CanvasWidth),
-                (vpH * marginFraction) / MathF.Max(1f, layout.CanvasHeight));
+                (vpW * marginFraction) / MathF.Max(1e-3f, layout.CanvasWidth),
+                (vpH * marginFraction) / MathF.Max(1e-3f, layout.CanvasHeight));
             float totalScale = fitScale * safeZoom;
 
             float canvasCenterScreenX = vpW * 0.5f + options.PanX;
@@ -990,6 +997,150 @@ public static class UiCanvasPreviewRenderer
 
     private readonly record struct ChildLayoutOverride(float Width, float Height, float PivotLocalXSkia, float PivotLocalYSkia);
 
+    private static void ApplyWorldSpaceCanvasFraming(
+        IReadOnlyList<UiPreviewNode> roots,
+        List<(UiPreviewComputedRect Computed, int TreeOrder, IReadOnlyList<UiMaskClipEntry> Masks)> rawItems,
+        Dictionary<long, UiPreviewComputedRect> byPathId,
+        ref float canvasW,
+        ref float canvasH)
+    {
+        var rootSet = new HashSet<UiPreviewNode>(roots);
+        bool hasBounds = false;
+        SKRect bounds = default;
+
+        static void Accumulate(ref bool has, ref SKRect acc, SKRect rect)
+        {
+            if (!float.IsFinite(rect.Left) || !float.IsFinite(rect.Top)
+                || !float.IsFinite(rect.Right) || !float.IsFinite(rect.Bottom)
+                || rect.Width <= 1e-5f || rect.Height <= 1e-5f)
+            {
+                return;
+            }
+
+            if (!has)
+            {
+                acc = rect;
+                has = true;
+            }
+            else
+            {
+                acc = SKRect.Union(acc, rect);
+            }
+        }
+
+        for (int i = 0; i < rawItems.Count; i++)
+        {
+            var computed = rawItems[i].Computed;
+            bool isRoot = rootSet.Contains(computed.Node);
+            if (!isRoot && !IsRenderableVisualNode(computed))
+            {
+                continue;
+            }
+
+            var candidate = computed.WorldBounds;
+            if (!isRoot && computed.ClipCanvasBounds is { } clip)
+            {
+                var clipped = SKRect.Intersect(candidate, clip);
+                if (clipped.Width > 1e-5f && clipped.Height > 1e-5f)
+                {
+                    candidate = clipped;
+                }
+            }
+
+            Accumulate(ref hasBounds, ref bounds, candidate);
+        }
+
+        if (!hasBounds)
+        {
+            for (int i = 0; i < rawItems.Count; i++)
+            {
+                Accumulate(ref hasBounds, ref bounds, rawItems[i].Computed.WorldBounds);
+            }
+        }
+
+        if (!hasBounds || bounds.Width <= 1e-5f || bounds.Height <= 1e-5f)
+        {
+            return;
+        }
+
+        canvasW = MathF.Max(bounds.Width, 1e-3f);
+        canvasH = MathF.Max(bounds.Height, 1e-3f);
+        float dx = canvasW * 0.5f - bounds.MidX;
+        float dy = canvasH * 0.5f - bounds.MidY;
+        var shift = SKMatrix.CreateTranslation(dx, dy);
+
+        for (int i = 0; i < rawItems.Count; i++)
+        {
+            var (oldComputed, treeOrder, oldMasks) = rawItems[i];
+            var shiftedBounds = oldComputed.WorldBounds;
+            shiftedBounds.Offset(dx, dy);
+            SKRect? shiftedClip = oldComputed.ClipCanvasBounds;
+            if (shiftedClip.HasValue)
+            {
+                var c = shiftedClip.Value;
+                c.Offset(dx, dy);
+                shiftedClip = c;
+            }
+
+            var newComputed = new UiPreviewComputedRect
+            {
+                Node = oldComputed.Node,
+                LocalRect = oldComputed.LocalRect,
+                WorldMatrix = SKMatrix.Concat(shift, oldComputed.WorldMatrix),
+                WorldBounds = shiftedBounds,
+                ParentWorldMatrix = SKMatrix.Concat(shift, oldComputed.ParentWorldMatrix),
+                AnchorLocalInParent = oldComputed.AnchorLocalInParent,
+                ClipCanvasBounds = shiftedClip,
+                EffectiveAlpha = oldComputed.EffectiveAlpha,
+                EffectiveSortingOrder = oldComputed.EffectiveSortingOrder,
+                IsVisible = oldComputed.IsVisible,
+                DrawOrder = oldComputed.DrawOrder
+            };
+
+            IReadOnlyList<UiMaskClipEntry> newMasks = oldMasks;
+            if (oldMasks.Count > 0)
+            {
+                var shiftedMasks = new UiMaskClipEntry[oldMasks.Count];
+                for (int m = 0; m < oldMasks.Count; m++)
+                {
+                    var entry = oldMasks[m];
+                    shiftedMasks[m] = entry with { WorldMatrix = SKMatrix.Concat(shift, entry.WorldMatrix) };
+                }
+                newMasks = shiftedMasks;
+            }
+
+            rawItems[i] = (newComputed, treeOrder, newMasks);
+            long pathId = newComputed.Node.GameObjectPathId;
+            if (pathId != 0 && byPathId.TryGetValue(pathId, out var existing) && ReferenceEquals(existing, oldComputed))
+            {
+                byPathId[pathId] = newComputed;
+            }
+        }
+    }
+
+    private static (float ScaleX, float ScaleY) NormalizeWorldSpaceRootScale(float rawSx, float rawSy)
+    {
+        float absX = MathF.Abs(rawSx);
+        float absY = MathF.Abs(rawSy);
+        const float eps = 1e-5f;
+
+        if (absX <= eps && absY <= eps)
+        {
+            return (1f, 1f);
+        }
+        if (absX <= eps)
+        {
+            return (1f, rawSy < 0f ? -1f : 1f);
+        }
+        if (absY <= eps)
+        {
+            return (rawSx < 0f ? -1f : 1f, 1f);
+        }
+
+        float maxAbs = MathF.Max(absX, absY);
+        return (rawSx / maxAbs, rawSy / maxAbs);
+    }
+
     private static void ComputeNodeRecursive(
         UiPreviewNode node,
         float parentW,
@@ -1000,6 +1151,7 @@ public static class UiCanvasPreviewRenderer
         int parentSortingOrder,
         SKRect? parentClipBounds,
         bool forceFillParentAsCanvasRoot,
+        bool isWorldSpaceCanvasRoot,
         ChildLayoutOverride? layoutOverride,
         bool showInactive,
         List<UiMaskClipEntry> maskStack,
@@ -1084,6 +1236,14 @@ public static class UiCanvasPreviewRenderer
         float sx = float.IsFinite(rt.LocalScale.X) ? rt.LocalScale.X : 1f;
         float sy = float.IsFinite(rt.LocalScale.Y) ? rt.LocalScale.Y : 1f;
         float rotDeg = float.IsFinite(rt.LocalRotationZDegrees) ? rt.LocalRotationZDegrees : 0f;
+        if (isWorldSpaceCanvasRoot)
+        {
+            (sx, sy) = NormalizeWorldSpaceRootScale(sx, sy);
+            // A World Space Canvas root's LocalRotation is its 3D scene facing orientation (e.g. Euler(0, 180, 0),
+            // whose 2D Euler-Z projection collapses to 180 deg and flips the panel upside down). View the root
+            // canvas plane head-on (0 deg) while keeping all child 2D rotations intact.
+            rotDeg = 0f;
+        }
 
         SKMatrix worldMatrix;
         if (forceFillParentAsCanvasRoot)
@@ -1215,6 +1375,7 @@ public static class UiCanvasPreviewRenderer
                     parentSortingOrder: effectiveSortingOrder,
                     parentClipBounds: childClipBounds,
                     forceFillParentAsCanvasRoot: false,
+                    isWorldSpaceCanvasRoot: false,
                     layoutOverride: ov,
                     showInactive: showInactive,
                     maskStack: maskStack,
@@ -1594,9 +1755,15 @@ public static class UiCanvasPreviewRenderer
 
     private static void DrawResolutionBadge(SKCanvas canvas, SKRect canvasViewportRect, UiLayoutResult layout, int vpW, int vpH, UiCanvasRenderSession session)
     {
+        string logicalW = layout.CanvasWidth < 10f
+            ? layout.CanvasWidth.ToString("0.##", CultureInfo.InvariantCulture)
+            : layout.CanvasWidth.ToString("0", CultureInfo.InvariantCulture);
+        string logicalH = layout.CanvasHeight < 10f
+            ? layout.CanvasHeight.ToString("0.##", CultureInfo.InvariantCulture)
+            : layout.CanvasHeight.ToString("0", CultureInfo.InvariantCulture);
         string label = string.Create(
             CultureInfo.InvariantCulture,
-            $"{layout.ScreenWidth}×{layout.ScreenHeight} • Logical {layout.CanvasWidth:0}×{layout.CanvasHeight:0} • Scale {layout.ScaleFactor:0.##}x");
+            $"{layout.ScreenWidth}×{layout.ScreenHeight} • Logical {logicalW}×{logicalH} • Scale {layout.ScaleFactor:0.##}x");
 
         var typeface = ResolveSystemTypeface(null, bold: false, italic: false);
         using var font = new SKFont(typeface, 11.5f) { Edging = SKFontEdging.Antialias, Subpixel = true };

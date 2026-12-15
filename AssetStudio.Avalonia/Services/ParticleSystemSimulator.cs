@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -77,6 +78,22 @@ public sealed class ParticleSystemSimulator
     private const int MaxTrailPointsPerTrack = 48;
     private const int MaxSubEmitterDepth = 4;
     private const int MaxSubSpawnsPerStep = 256;
+    private const int MaxSubEmitterStreamsPerEmitter = 64;
+
+    private struct SubEmitterStream
+    {
+        public int ParentEmitterIndex;
+        public int ParentParticleSlot;
+        public float LastParentAge;
+        public Vector3 AnchorWorldPos;
+        public float Elapsed;
+        public float MaxDuration;
+        public float EmitAccumulator;
+        public ParticleSubEmitterSpec SubSpec;
+        public int Depth;
+        public ulong VisitedMask;
+        public bool FollowParent;
+    }
     private const float MaxSubStepSeconds = 1f / 30f;
     private const int MaxSeekSteps = 600;
     private const int MaxPrewarmSteps = 300;
@@ -152,6 +169,7 @@ public sealed class ParticleSystemSimulator
         // Trail storage is allocated ONLY when Spec.Trails.Enabled == true (zero overhead otherwise)
         public readonly TrailTrack[]? TrailTracks;
         public readonly int[]? ParticleToTrailSlot;
+        public readonly List<SubEmitterStream> ActiveSubStreams = new();
 
         public uint RngState;
         public int ActiveCount;
@@ -543,6 +561,7 @@ public sealed class ParticleSystemSimulator
             {
                 Array.Fill(state.ParticleToTrailSlot, -1);
             }
+            state.ActiveSubStreams.Clear();
             state.RngState = state.InitialSeed;
             state.ActiveCount = 0;
             state.EmitterElapsed = 0f;
@@ -680,6 +699,9 @@ public sealed class ParticleSystemSimulator
 
         // 1. Update existing alive particles (and trails + Death sub-emitters)
         UpdateEmitterParticles(state, edt);
+
+        // 1b. Emit from any active continuous Birth sub-emitter streams attached to live parent particles
+        StepSubEmitterStreams(state, edt);
 
         if (suppressAutonomousEmission)
         {
@@ -963,7 +985,7 @@ public sealed class ParticleSystemSimulator
             ulong nextVisited = state.EmitterIndex < 64
                 ? (visitedEmitterMask | (1UL << state.EmitterIndex))
                 : visitedEmitterMask;
-            TriggerSubEmitters(state, in spawned, ParticleSubEmitterEventType.Birth, subDepth, nextVisited);
+            TriggerSubEmitters(state, slot, in spawned, ParticleSubEmitterEventType.Birth, subDepth, nextVisited);
         }
     }
 
@@ -1041,6 +1063,7 @@ public sealed class ParticleSystemSimulator
 
     private void TriggerSubEmitters(
         EmitterRuntimeState parentState,
+        int parentParticleSlot,
         in SimulatedParticle parentParticle,
         ParticleSubEmitterEventType eventType,
         int currentDepth,
@@ -1086,12 +1109,14 @@ public sealed class ParticleSystemSimulator
                 continue;
             }
 
-            EmitSubEmitterBurst(_emitters[targetIdx], in parentParticle, entry, currentDepth + 1, visitedEmitterMask);
+            EmitSubEmitterBurst(_emitters[targetIdx], parentState.EmitterIndex, parentParticleSlot, in parentParticle, entry, currentDepth + 1, visitedEmitterMask);
         }
     }
 
     private void EmitSubEmitterBurst(
         EmitterRuntimeState targetState,
+        int parentEmitterIndex,
+        int parentParticleSlot,
         in SimulatedParticle parentParticle,
         ParticleSubEmitterSpec subSpec,
         int nextDepth,
@@ -1112,7 +1137,36 @@ public sealed class ParticleSystemSimulator
             }
         }
 
-        // If no t=0 burst fired, emit 1 particle at the parent position so rate-based sub-emitters still work cleanly
+        ulong nextVisited = targetState.EmitterIndex < 64
+            ? (visitedEmitterMask | (1UL << targetState.EmitterIndex))
+            : visitedEmitterMask;
+
+        // In Unity, a looping Birth sub-emitter (or a rate-only Ribbon-trail Birth sub-emitter) emits continuously
+        // via RateOverTime while its parent particle remains alive, following the parent particle's live position.
+        bool shouldStream = subSpec.EventType == ParticleSubEmitterEventType.Birth
+            && targetSpec.EmissionEnabled
+            && targetSpec.RateOverTime.Scalar > 1e-4f
+            && (targetSpec.Looping || (targetSpec.Trails.Enabled && targetSpec.Trails.Mode == 1 && targetSpec.Bursts.Count == 0));
+
+        if (shouldStream && targetState.ActiveSubStreams.Count < MaxSubEmitterStreamsPerEmitter && nextDepth <= MaxSubEmitterDepth)
+        {
+            targetState.ActiveSubStreams.Add(new SubEmitterStream
+            {
+                ParentEmitterIndex = parentEmitterIndex,
+                ParentParticleSlot = parentParticleSlot,
+                LastParentAge = parentParticle.Age,
+                AnchorWorldPos = parentParticle.Position,
+                Elapsed = 0f,
+                MaxDuration = targetSpec.Looping ? float.PositiveInfinity : MathF.Max(0.05f, targetSpec.Duration),
+                EmitAccumulator = 0f,
+                SubSpec = subSpec,
+                Depth = nextDepth,
+                VisitedMask = nextVisited,
+                FollowParent = parentParticleSlot >= 0
+            });
+        }
+
+        // If no t=0 burst fired, emit 1 particle at the parent position so both one-shot and rate-based sub-emitters emit immediately
         if (emitCount <= 0)
         {
             emitCount = 1;
@@ -1126,10 +1180,6 @@ public sealed class ParticleSystemSimulator
             return;
         }
 
-        ulong nextVisited = targetState.EmitterIndex < 64
-            ? (visitedEmitterMask | (1UL << targetState.EmitterIndex))
-            : visitedEmitterMask;
-
         for (int k = 0; k < toSpawn; k++)
         {
             _subSpawnsThisStep++;
@@ -1141,6 +1191,91 @@ public sealed class ParticleSystemSimulator
                 parentParticle: in parentParticle,
                 subDepth: nextDepth,
                 visitedEmitterMask: nextVisited);
+        }
+    }
+
+    private void StepSubEmitterStreams(EmitterRuntimeState state, float edt)
+    {
+        var streams = state.ActiveSubStreams;
+        if (streams.Count == 0)
+        {
+            return;
+        }
+
+        var spec = state.Spec;
+        float duration = MathF.Max(0.05f, spec.Duration);
+
+        for (int s = streams.Count - 1; s >= 0; s--)
+        {
+            var stream = streams[s];
+            SimulatedParticle parentSnap = default;
+
+            if (stream.FollowParent)
+            {
+                if ((uint)stream.ParentEmitterIndex >= (uint)_emitters.Length
+                    || !_enabledMask[stream.ParentEmitterIndex])
+                {
+                    streams.RemoveAt(s);
+                    continue;
+                }
+
+                var parentParticles = _emitters[stream.ParentEmitterIndex].Particles;
+                if ((uint)stream.ParentParticleSlot >= (uint)parentParticles.Length)
+                {
+                    streams.RemoveAt(s);
+                    continue;
+                }
+
+                ref readonly var parentPart = ref parentParticles[stream.ParentParticleSlot];
+                // Terminate stream when parent particle dies or its slot is recycled by a younger particle
+                if (!parentPart.Alive || parentPart.Age + 1e-5f < stream.LastParentAge)
+                {
+                    streams.RemoveAt(s);
+                    continue;
+                }
+
+                stream.AnchorWorldPos = parentPart.Position;
+                stream.LastParentAge = parentPart.Age;
+                parentSnap = parentPart;
+            }
+
+            stream.Elapsed += edt;
+            if (stream.Elapsed > stream.MaxDuration)
+            {
+                streams.RemoveAt(s);
+                continue;
+            }
+
+            float normTime = spec.Looping
+                ? ((stream.Elapsed % duration) / duration)
+                : Math.Clamp(stream.Elapsed / duration, 0f, 1f);
+            float rate = Math.Max(0f, spec.RateOverTime.Evaluate(normTime, state.NextFloat()));
+            if (rate > 0f && spec.EmissionEnabled)
+            {
+                stream.EmitAccumulator += rate * edt;
+                int wanted = (int)MathF.Floor(stream.EmitAccumulator);
+                if (wanted > 0)
+                {
+                    stream.EmitAccumulator -= wanted;
+                    int budget = MaxSubSpawnsPerStep - _subSpawnsThisStep;
+                    int freeSlots = Math.Max(0, state.Particles.Length - state.ActiveCount);
+                    int toSpawn = Math.Min(wanted, Math.Min(budget, Math.Min(freeSlots, 64)));
+                    for (int k = 0; k < toSpawn; k++)
+                    {
+                        _subSpawnsThisStep++;
+                        SpawnParticle(
+                            state,
+                            emitterNormTime: normTime,
+                            parentWorldPos: stream.AnchorWorldPos,
+                            subSpec: stream.SubSpec,
+                            parentParticle: in parentSnap,
+                            subDepth: stream.Depth,
+                            visitedEmitterMask: stream.VisitedMask);
+                    }
+                }
+            }
+
+            streams[s] = stream;
         }
     }
 
@@ -1213,7 +1348,7 @@ public sealed class ParticleSystemSimulator
                 if (hasDeathSubEmitters)
                 {
                     ulong visitedMask = state.EmitterIndex < 64 ? (1UL << state.EmitterIndex) : 0UL;
-                    TriggerSubEmitters(state, in dyingParticle, ParticleSubEmitterEventType.Death, currentDepth: 0, visitedEmitterMask: visitedMask);
+                    TriggerSubEmitters(state, parentParticleSlot: -1, in dyingParticle, ParticleSubEmitterEventType.Death, currentDepth: 0, visitedEmitterMask: visitedMask);
                 }
 
                 continue;
