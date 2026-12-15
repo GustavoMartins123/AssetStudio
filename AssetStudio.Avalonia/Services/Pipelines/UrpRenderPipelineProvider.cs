@@ -1162,6 +1162,17 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = NumericsVector4.Zero;
                 return true;
 
+            // Stylized URP toon/environment runtime globals whose C# render-feature defaults are identity tint
+            // (zeroing these multiplies environment GI / lighting to pitch black when no runtime feature runs).
+            case "_NiloToonGlobalEnviGITintColor":
+            case "_NiloToonGlobalLightColorMultiplier":
+            case "_NiloToonGlobalSurfaceColorMultiplier":
+                value = NumericsVector4.One;
+                return true;
+            case "_NiloToonGlobalEnviShadowBorderTintColor":
+                value = new NumericsVector4(1f, 1f, 1f, 0f);
+                return true;
+
             // URP Additional Lights & Forward+ / Cluster Light Loop
             case "_AdditionalLightsCount":
                 value = new NumericsVector4(additionalCount, 0, 0, 0);

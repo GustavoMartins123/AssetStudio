@@ -24,54 +24,75 @@ internal sealed partial class SceneCameraReader
     private const string HdrpNamespace = "UnityEngine.Rendering.HighDefinition";
 
     private const string HdrpGlobalSettingsHash12 = "4688B12B380183ADDA1E70340CFE961C";
+    private const string HdrpGlobalSettingsHash13 = "101477DFC89C408ABAE6B04F0823E0ED";
     private const string HdrpGlobalSettingsHash14 = "4AA3BCED95EE2A788E37E2BCD7D188F9";
     private const string HdrpGlobalSettingsHash17 = "51E738DF7DAED2400FC32DD96CFD2D8E";
     private const string VolumeHash12 = "506A03D4644966D4CBBAD2072683B26E";
+    private const string VolumeHash13 = "737B3CD4E6A12BA8D9DB2FE2B614F203";
     private const string VolumeHash14 = "1362033CD491D66AD3CC206AF29CC0DE";
     private const string VolumeProfileHash12 = "8205CCB80293B69BB9FD3D75144CD92C";
+    private const string VolumeProfileHash13 = "2D9AC64A08F83218F5DCEBB3C31D2189";
     private const string VolumeProfileHash14 = "415316B9BBC4E339C901A46503E2790B";
     private const string HdrpCameraDataHash12 = "6598BCBAE7776DD2EA56EE7108B28749";
+    private const string HdrpCameraDataHash13 = "2E1513218E3CF2A5855357D90ED22778";
     private const string HdrpCameraDataHash14 = "689650811D52E92A175FC5017CD3780D";
     private const string HdrpCameraDataHash17 = "7D95497770B5D3AA3B18923246553401";
     private const string HdAdditionalLightDataHash12 = "78915D746FB187E3673801A78E2A23E2";
+    private const string HdAdditionalLightDataHash13 = "8A9403AD22E412545736E24704C6F43A";
     private const string HdAdditionalLightDataHash14 = "E303564AAFE0D9E38BD5FB97E633FBED";
     private const string HdAdditionalLightDataHash17 = "2618E991567AFA3BCF71BF8BA26DE4B7";
     private const string HdrpReflectionDataHash14 = "4B06BEB017A114E2C104F5C6EFC307CD";
     private const string VisualEnvironmentHash12 = "1D2DBAFF4FF2E88201A776A17C92B0D8";
+    private const string VisualEnvironmentHash13 = "06DAD793B14E56F7E74FAEA73DA530D8";
     private const string VisualEnvironmentHash14 = "5C17C888EBEA145BA89EB39B3D43B5DB";
     private const string VisualEnvironmentHash17 = "96A3AE2D29347D30012454F90883472A";
     private const string HdriSkyHash12 = "0F96DE91124B23CE65608038F917445B";
+    private const string HdriSkyHash13 = "1C97651DC508A5CF6A8CBACEFAE8056B";
     private const string HdriSkyHash14 = "30CB5DC664965CA07732D087562B6B27";
     private const string HdriSkyHash17 = "1B8C5446649EEE1466C0D5039BDE2264";
     private const string PhysicallyBasedSkyHash12 = "43A1A1367ADC5F623160873E48A6558B";
+    private const string PhysicallyBasedSkyHash13 = "C1E350E4B673D2FCF7EB81D0B963193A";
     private const string PhysicallyBasedSkyHash14 = "B0B03B9A5C665BC8F6F5C22D8DE26632";
     private const string PhysicallyBasedSkyHash17 = "5DE6C5C897714A746AF0FD1A8FE8980B";
     private const string GradientSkyHash12 = "DC8233822578EB9CA6408BBE40984633";
+    private const string GradientSkyHash13 = "FA236259E1F00967AB39D5FAE8F9C503";
     private const string GradientSkyHash14 = "DB6118E60E373F9C361A4EAC322C563C";
     private const string IndirectLightingHash12 = "B0CF352571B5EE55EDF7C224453AECDD";
+    private const string IndirectLightingHash13 = "E521FE1AD776B3AB4174E22CED8F91AF";
     private const string IndirectLightingHash14 = "569B008D5E16AC2B150193FB0F8BDBDC";
     private const string ExposureHash12 = "3F264A195CFE29DB8D8A91EDF5BD3C22";
+    private const string ExposureHash13 = "3E4BBC503322E5042885093E9221EE00";
     private const string ExposureHash14 = "0363343DDEBC3A5B7B76284D9E6A39EA";
     private const string TonemappingHash12 = "05F3D346083D49C1A261E7D3B226394E";
+    private const string TonemappingHash13 = "81CD1F7254EC90401738357995554251";
     private const string TonemappingHash14 = "576439E4EC96257377C83E3FB18A7D38";
     private const string ColorAdjustmentsHash12 = "5AF63F58FE0F1AFCA876D4FDBEC53ABE";
+    private const string ColorAdjustmentsHash13 = "E316A5E8A52E6E230447A7F7744CA324";
     private const string ColorAdjustmentsHash14 = "84331C03802A1740266F8FFF107F8429";
     private const string ShadowSettingsHash12 = "A1554FC0AFFC1E99AD3011A4998FBE41";
+    private const string ShadowSettingsHash13 = "2AE4C5F5054DCB8899852A3A022C4DD1";
     private const string ShadowSettingsHash14 = "A5B008DCF3E82B568C0B84066AEF8FC9";
     private const string FogHash12 = "B8A11D4C86E1C51B5614CD92EAC715F5";
+    private const string FogHash13 = "DA864466262540C72480D61CFE9900A4";
     private const string FogHash14 = "858BB6FAD6CC40C4869A8439D250F62F";
     private const string FogHash17 = "35796D3E4B54C3625FC950FE28032487";
     private const string BloomHash12 = "1B6BBA0A2675D24920A42F21E5E90D32";
+    private const string BloomHash13 = "370BE7AF90A2C7EA54373D5235FD3DE2";
     private const string BloomHash14 = "D9F8AC82B6A20281CD7EFEA199C0D1FE";
     private const string VignetteHash12 = "D28D49085E5552982419B3AE1D09B2C6";
+    private const string VignetteHash13 = "3BF3D2CEC6AE4F1D4DA797EB4F0A591F";
     private const string VignetteHash14 = "B807216D90FEDB10E3AB12AE40F5E883";
     private const string AoHash12 = "8924622D07BC30C18619FE755A532FCB";
+    private const string AoHash13 = "33593F7ADDE46934D0021AF4E5732A18";
     private const string AoHash14 = "147A84D1A8F1960E6368513ECB824084";
+    private const string ContactShadowsHash13 = "80F119DDF4D60296F5B37339ED7B088A";
     private const string ContactShadowsHash14 = "4EE522268A4A674C67AE84FED33C642A";
     private const string DecalProjectorHash12 = "02DE488C37A830507B1C6EEF802C6199";
+    private const string DecalProjectorHash13 = "4BBF364F2DBB8476C3E9CFE9FDCF2F7C";
     private const string DecalProjectorHash14 = "F54EDFE04581A382A1C52F26B9FB69E1";
     private const string DecalProjectorHash17 = "5703BF7907EE8E6717F6D5D44D8C4838";
     private const string DiffusionProfileHash12 = "50387F1B1E578EF85F19B702B5E05273";
+    private const string DiffusionProfileHash13 = "85C1D08BBB91988E0B09ED40701C2D78";
     private const string DiffusionProfileHash14 = "5E89DEE8842B55780D1A95E840F0DEAF";
     private const string DiffusionProfileHash17 = "24A9E2F02CC959B2CAC7934F2C58D97A";
     private const string DiffusionProfileListHash = "9258B26275630971C0268E8AFA3C666D";
@@ -234,20 +255,27 @@ internal sealed partial class SceneCameraReader
                                         }
                                     }
                                 }
-                                var hdFields = ReadHdrpLightFields(component, componentScript);
-                                lights[index] = ReadHdrpLight(
-                                    lights[index],
-                                    hdFields,
-                                    frame,
-                                    rightLH,
-                                    upLH,
-                                    lightCookieRef,
-                                    p => ResolveTextureRef(component.assetsFile, p),
-                                    component.assetsFile,
-                                    lightCookieWidth,
-                                    lightCookieHeight,
-                                    lightAreaSize,
-                                    lightShapeRadius);
+                                try
+                                {
+                                    var hdFields = ReadHdrpLightFields(component, componentScript);
+                                    lights[index] = ReadHdrpLight(
+                                        lights[index],
+                                        hdFields,
+                                        frame,
+                                        rightLH,
+                                        upLH,
+                                        lightCookieRef,
+                                        p => ResolveTextureRef(component.assetsFile, p),
+                                        component.assetsFile,
+                                        lightCookieWidth,
+                                        lightCookieHeight,
+                                        lightAreaSize,
+                                        lightShapeRadius);
+                                }
+                                catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
+                                {
+                                    Logger.Warning($"HDRP additional light data '{component.assetsFile.fileName}#{component.m_PathID}' could not be read: {ex.Message}");
+                                }
                             }
                         }
                     }
@@ -589,7 +617,7 @@ internal sealed partial class SceneCameraReader
             return (ptr, lensMode, dpPtrs);
         }
 
-        if (HasLayout(globals, HdrpGlobalSettingsHash14) || HasLayout(globals, HdrpGlobalSettingsHash12))
+        if (HasLayout(globals, HdrpGlobalSettingsHash14) || HasLayout(globals, HdrpGlobalSettingsHash13) || HasLayout(globals, HdrpGlobalSettingsHash12))
         {
             var ptr = ReadBinaryBody(globals, static (reader, end) =>
             {
@@ -647,6 +675,7 @@ internal sealed partial class SceneCameraReader
         bool hasKnownLegacyOr170PipelineHash =
             HasLayout(pipeline, HdrpFrameSettings.Hdrp17PipelineHash)
             || HasLayout(pipeline, HdrpFrameSettings.Hdrp14PipelineHash)
+            || HasLayout(pipeline, HdrpFrameSettings.Hdrp13PipelineHash)
             || HasLayout(pipeline, HdrpFrameSettings.Hdrp12PipelineHash);
         if (IsHdrp17Point3OrNewer(pipeline)
             && IsStrippedBehaviourWithoutSchema(pipeline)
@@ -1106,7 +1135,7 @@ internal sealed partial class SceneCameraReader
             return true;
         }
 
-        if (!HasLayout(volume, VolumeHash14) && !HasLayout(volume, VolumeHash12)
+        if (!HasLayout(volume, VolumeHash14) && !HasLayout(volume, VolumeHash13) && !HasLayout(volume, VolumeHash12)
             && !IsHdrp10Asset(volume) && !IsHdrp17Point3OrNewer(volume))
             return false;
 
@@ -1146,7 +1175,7 @@ internal sealed partial class SceneCameraReader
             for (int i = 0; i < list.Count; i++)
                 componentPtrs[i] = Pointer<MonoBehaviour>(list[i], profile.assetsFile);
         }
-        else if (HasLayout(profile, VolumeProfileHash14) || HasLayout(profile, VolumeProfileHash12)
+        else if (HasLayout(profile, VolumeProfileHash14) || HasLayout(profile, VolumeProfileHash13) || HasLayout(profile, VolumeProfileHash12)
             || IsHdrp10Asset(profile) || IsHdrp17Point3OrNewer(profile))
         {
             componentPtrs = ReadBinaryBody(profile, static (reader, end) =>
@@ -1278,7 +1307,7 @@ internal sealed partial class SceneCameraReader
 
         bool isHdrp10 = IsHdrp10Asset(comp);
         bool isHdrp17 = HasLayout(comp, VisualEnvironmentHash17) || IsHdrp17Point3OrNewer(comp);
-        if (!isHdrp10 && !isHdrp17 && !HasLayout(comp, VisualEnvironmentHash14) && !HasLayout(comp, VisualEnvironmentHash12))
+        if (!isHdrp10 && !isHdrp17 && !HasLayout(comp, VisualEnvironmentHash14) && !HasLayout(comp, VisualEnvironmentHash13) && !HasLayout(comp, VisualEnvironmentHash12))
             return null;
         return ReadBinaryBody(comp, (reader, end) =>
         {
@@ -1309,7 +1338,7 @@ internal sealed partial class SceneCameraReader
         }
 
         bool isHdrp17 = HasLayout(comp, HdriSkyHash17) || IsHdrp17Point3OrNewer(comp);
-        if (!isHdrp17 && !HasLayout(comp, HdriSkyHash14) && !HasLayout(comp, HdriSkyHash12) && !IsHdrp10Asset(comp))
+        if (!isHdrp17 && !HasLayout(comp, HdriSkyHash14) && !HasLayout(comp, HdriSkyHash13) && !HasLayout(comp, HdriSkyHash12) && !IsHdrp10Asset(comp))
             return null;
         return ReadBinaryBody(comp, (reader, end) =>
         {
@@ -1352,7 +1381,7 @@ internal sealed partial class SceneCameraReader
 
         bool isHdrp10 = IsHdrp10Asset(comp);
         bool isHdrp17 = HasLayout(comp, PhysicallyBasedSkyHash17) || IsHdrp17Point3OrNewer(comp);
-        if (!isHdrp10 && !isHdrp17 && !HasLayout(comp, PhysicallyBasedSkyHash14) && !HasLayout(comp, PhysicallyBasedSkyHash12))
+        if (!isHdrp10 && !isHdrp17 && !HasLayout(comp, PhysicallyBasedSkyHash14) && !HasLayout(comp, PhysicallyBasedSkyHash13) && !HasLayout(comp, PhysicallyBasedSkyHash12))
             return null;
         return ReadBinaryBody(comp, (reader, end) =>
         {
@@ -1427,7 +1456,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, GradientSkyHash14) && !HasLayout(comp, GradientSkyHash12)
+        if (!HasLayout(comp, GradientSkyHash14) && !HasLayout(comp, GradientSkyHash13) && !HasLayout(comp, GradientSkyHash12)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp)) return null;
         return ReadBinaryBody(comp, static (reader, end) =>
         {
@@ -1456,7 +1485,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, IndirectLightingHash14) && !HasLayout(comp, IndirectLightingHash12)
+        if (!HasLayout(comp, IndirectLightingHash14) && !HasLayout(comp, IndirectLightingHash13) && !HasLayout(comp, IndirectLightingHash12)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp)) return null;
         return ReadBinaryBody(comp, static (reader, end) =>
         {
@@ -1496,7 +1525,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, ExposureHash14) && !HasLayout(comp, ExposureHash12)
+        if (!HasLayout(comp, ExposureHash14) && !HasLayout(comp, ExposureHash13) && !HasLayout(comp, ExposureHash12)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp)) return null;
         return ReadBinaryBody(comp, static (reader, end) =>
         {
@@ -1565,7 +1594,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, TonemappingHash14) && !HasLayout(comp, TonemappingHash12)
+        if (!HasLayout(comp, TonemappingHash14) && !HasLayout(comp, TonemappingHash13) && !HasLayout(comp, TonemappingHash12)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp)) return null;
         return ReadBinaryBody(comp, static (reader, end) =>
         {
@@ -1590,7 +1619,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, ColorAdjustmentsHash14) && !HasLayout(comp, ColorAdjustmentsHash12)
+        if (!HasLayout(comp, ColorAdjustmentsHash14) && !HasLayout(comp, ColorAdjustmentsHash13) && !HasLayout(comp, ColorAdjustmentsHash12)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp)) return null;
         return ReadBinaryBody(comp, static (reader, end) =>
         {
@@ -1643,12 +1672,14 @@ internal sealed partial class SceneCameraReader
         }
 
         bool isHdrp10 = IsHdrp10Asset(comp);
-        if (!isHdrp10 && !HasLayout(comp, ShadowSettingsHash14) && !HasLayout(comp, ShadowSettingsHash12) && !IsHdrp17Point3OrNewer(comp)) return null;
+        bool isHdrp13 = HasLayout(comp, ShadowSettingsHash13);
+        if (!isHdrp10 && !isHdrp13 && !HasLayout(comp, ShadowSettingsHash14) && !HasLayout(comp, ShadowSettingsHash12) && !IsHdrp17Point3OrNewer(comp)) return null;
+        bool noInterCascadeBorders = isHdrp10 || isHdrp13;
         return ReadBinaryBody(comp, (reader, end) =>
         {
-            RequireBytes(reader, end, isHdrp10 ? 84 : 88);
+            RequireBytes(reader, end, noInterCascadeBorders ? 84 : 88);
             if (!ReadAlignedBool(reader, end)) return null;
-            bool? interBorders = isHdrp10 ? null : ReadAlignedBool(reader, end);
+            bool? interBorders = noInterCascadeBorders ? null : ReadAlignedBool(reader, end);
             float? maxDist = ReadBinaryFloatParam(reader, end);
             float? transMul = ReadBinaryFloatParam(reader, end);
             int? splitCount = ReadBinaryIntParam(reader, end);
@@ -1702,7 +1733,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, FogHash14) && !HasLayout(comp, FogHash12) && !HasLayout(comp, FogHash17)
+        if (!HasLayout(comp, FogHash14) && !HasLayout(comp, FogHash13) && !HasLayout(comp, FogHash12) && !HasLayout(comp, FogHash17)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp))
             return null;
         return ReadBinaryBody(comp, static (reader, end) =>
@@ -1744,7 +1775,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, BloomHash14) && !HasLayout(comp, BloomHash12)
+        if (!HasLayout(comp, BloomHash14) && !HasLayout(comp, BloomHash13) && !HasLayout(comp, BloomHash12)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp))
             return null;
         return ReadBinaryBody(comp, static (reader, end) =>
@@ -1780,7 +1811,7 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        if (!HasLayout(comp, VignetteHash14) && !HasLayout(comp, VignetteHash12)
+        if (!HasLayout(comp, VignetteHash14) && !HasLayout(comp, VignetteHash13) && !HasLayout(comp, VignetteHash12)
             && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp))
             return null;
         return ReadBinaryBody(comp, static (reader, end) =>
@@ -1817,7 +1848,7 @@ internal sealed partial class SceneCameraReader
         }
 
         bool isHdrp10 = IsHdrp10Asset(comp);
-        if (!isHdrp10 && !HasLayout(comp, AoHash14) && !HasLayout(comp, AoHash12) && !IsHdrp17Point3OrNewer(comp))
+        if (!isHdrp10 && !HasLayout(comp, AoHash14) && !HasLayout(comp, AoHash13) && !HasLayout(comp, AoHash12) && !IsHdrp17Point3OrNewer(comp))
             return null;
         return ReadBinaryBody(comp, (reader, end) =>
         {
@@ -1862,8 +1893,8 @@ internal sealed partial class SceneCameraReader
             return ov.HasAnyOverride ? ov : null;
         }
 
-        bool is17Point5 = IsHdrp17Point5OrNewer(comp) && !HasLayout(comp, ContactShadowsHash14);
-        if (!is17Point5 && !HasLayout(comp, ContactShadowsHash14) && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp))
+        bool is17Point5 = IsHdrp17Point5OrNewer(comp) && !HasLayout(comp, ContactShadowsHash14) && !HasLayout(comp, ContactShadowsHash13);
+        if (!is17Point5 && !HasLayout(comp, ContactShadowsHash14) && !HasLayout(comp, ContactShadowsHash13) && !IsHdrp10Asset(comp) && !IsHdrp17Point3OrNewer(comp))
             return null;
         return ReadBinaryBody(comp, (reader, end) =>
         {
@@ -1949,7 +1980,7 @@ internal sealed partial class SceneCameraReader
 
         bool is10 = IsHdrp10Asset(comp);
         bool is12 = HasLayout(comp, DiffusionProfileHash12);
-        bool is14 = HasLayout(comp, DiffusionProfileHash14);
+        bool is14 = HasLayout(comp, DiffusionProfileHash14) || HasLayout(comp, DiffusionProfileHash13);
         bool is17 = HasLayout(comp, DiffusionProfileHash17);
         bool is17Point3OrNewer = !is17 && IsHdrp17Point3OrNewer(comp);
         if (!is10 && !is12 && !is14 && !is17 && !is17Point3OrNewer) return null;
@@ -2116,7 +2147,7 @@ internal sealed partial class SceneCameraReader
 
         bool is10 = IsHdrp10Asset(component);
         bool is17 = HasLayout(component, DecalProjectorHash17) || IsHdrp17Point3OrNewer(component);
-        if (!is10 && !is17 && !HasLayout(component, DecalProjectorHash14) && !HasLayout(component, DecalProjectorHash12))
+        if (!is10 && !is17 && !HasLayout(component, DecalProjectorHash14) && !HasLayout(component, DecalProjectorHash13) && !HasLayout(component, DecalProjectorHash12))
             return false;
 
         parsed = ReadBinaryBody(component, (reader, end) =>
@@ -2284,7 +2315,7 @@ internal sealed partial class SceneCameraReader
 
             bool isCam10 = IsHdrp10Asset(component);
             bool isCam17 = HasLayout(component, HdrpCameraDataHash17) || IsHdrp17Point3OrNewer(component);
-            if (isCam10 || isCam17 || HasLayout(component, HdrpCameraDataHash14) || HasLayout(component, HdrpCameraDataHash12))
+            if (isCam10 || isCam17 || HasLayout(component, HdrpCameraDataHash14) || HasLayout(component, HdrpCameraDataHash13) || HasLayout(component, HdrpCameraDataHash12))
             {
                 var parsed = ReadBinaryBody(component, (reader, end) =>
                 {
@@ -3037,7 +3068,7 @@ internal sealed partial class SceneCameraReader
     {
         if (TryReadFields(component, script, out var fields) && fields != null)
             return fields;
-        if (HasLayout(component, HdAdditionalLightDataHash12) || HasLayout(component, HdAdditionalLightDataHash14))
+        if (HasLayout(component, HdAdditionalLightDataHash12) || HasLayout(component, HdAdditionalLightDataHash13) || HasLayout(component, HdAdditionalLightDataHash14))
             return ReadHdrpLightFieldsBinary12Or14(component);
         if (HasLayout(component, HdAdditionalLightDataHash17))
             return ReadHdrpLightFieldsBinary17(component);

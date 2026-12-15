@@ -931,12 +931,13 @@ internal static class PlayerRenderPipelineSettings
                 Skip(12 + 9 * sizeof(int)); // customRenderPipeline and terrain fields
             }
         }
+        const string graphics2022_1 = "05CF5BC9B953BFF55F4DC77A2E600449";
         const string graphics2022 = "3B625F7E2F02835439539045922904A4";
         const string graphics6000 = "B256A381CA4E71209D4957BC77A56694";
-        if (kind == ClassIDType.GraphicsSettings && hash is graphics2020 or graphics2021 or graphics6000 or graphics2022 or "53B5F22312B4845018C5A7FA4251DE6B")
+        if (kind == ClassIDType.GraphicsSettings && hash is graphics2020 or graphics2021 or graphics2022_1 or graphics6000 or graphics2022 or "53B5F22312B4845018C5A7FA4251DE6B")
         {
-            if (pipelineType != null && hash is not (graphics2021 or graphics2022 or graphics6000)) return null;
-            int builtinShaderCount = hash is graphics2020 or graphics2021 ? 8 : 7;
+            if (pipelineType != null && hash is not (graphics2021 or graphics2022_1 or graphics2022 or graphics6000)) return null;
+            int builtinShaderCount = hash is graphics2020 or graphics2021 or graphics2022_1 ? 8 : 7;
             Skip(builtinShaderCount * 16 + sizeof(int)); // built-in shader settings and m_VideoShadersIncludeMode
             SkipArray(12); // m_AlwaysIncludedShaders
             SkipArray(12); // m_PreloadedShaders

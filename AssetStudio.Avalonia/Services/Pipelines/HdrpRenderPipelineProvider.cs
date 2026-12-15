@@ -441,6 +441,23 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             active.Remove("SCREEN_SPACE_SHADOWS_OFF");
         }
 
+        // Default-off multi_compile HDRP keywords baked into custom/Shader Graph variants when no active mode is saved on the material.
+        if (declared.Contains("_BLENDMODE_OFF")
+            && !active.Contains("_BLENDMODE_ALPHA")
+            && !active.Contains("_BLENDMODE_ADD")
+            && !active.Contains("_BLENDMODE_PRE_MULTIPLY"))
+        {
+            active.Add("_BLENDMODE_OFF");
+        }
+        if (declared.Contains("_REFRACTION_OFF")
+            && !active.Contains("_REFRACTION_PLANE")
+            && !active.Contains("_REFRACTION_SPHERE")
+            && !active.Contains("_REFRACTION_THIN"))
+        {
+            active.Add("_REFRACTION_OFF");
+        }
+        AddStageInvariantCustomKeywords(reader, pass, active);
+
         string?[] probeVolumeCandidates = BuildProbeVolumeCandidates(declared, active);
         string?[] lightListCandidates = BuildLightListCandidates(declared, isForward, isForwardOnly, transparent);
         string?[] screenSpaceShadowCandidates = BuildScreenSpaceShadowCandidates(declared, isForward || isForwardOnly);
@@ -543,7 +560,303 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             }
         }
 
+        // Strict HDRP-frame-settings-preserving fallback for stripped player builds and custom/Shader Graph color passes
+        // (e.g., builds where non-LOD_FADE_CROSSFADE variants were stripped, or an optional custom toggle was uncompiled).
+        // Decal projector/mesh, depth prepass (WRITE_DECAL_BUFFER), distortion passes, and unrequested lightmap variants remain strictly exact.
+        if (!isDecalPass && !isDepthOnly && !isDistortionVectors
+            && TryPrepareStrictHdrpFallback(reader, sub, pass, active, declared, frame, sceneOptions, isDepthOnly, isDecalPass, isDistortionVectors, values, compatible, out var fallbackPrepared))
+        {
+            return fallbackPrepared!;
+        }
+
         throw firstError ?? new NotSupportedException($"HDRP pass '{pass.DisplayName}' has no matching D3D11 variant.");
+    }
+
+    private static void AddStageInvariantCustomKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewPassDefinition pass,
+        HashSet<string> active)
+    {
+        var index = PassVariantIndex.GetOrCreate(reader, pass);
+        int kwCount = index.Keywords.Length;
+        if (kwCount == 0) return;
+
+        Span<int> vsCounts = kwCount <= 256 ? stackalloc int[kwCount] : new int[kwCount];
+        Span<int> psCounts = kwCount <= 256 ? stackalloc int[kwCount] : new int[kwCount];
+        vsCounts.Clear();
+        psCounts.Clear();
+
+        for (int i = 0; i < index.VertexVariants.Length; i++)
+        {
+            var ids = index.VertexVariants[i].KeywordIds;
+            for (int j = 0; j < ids.Length; j++) vsCounts[ids[j]]++;
+        }
+        for (int i = 0; i < index.PixelVariants.Length; i++)
+        {
+            var ids = index.PixelVariants[i].KeywordIds;
+            for (int j = 0; j < ids.Length; j++) psCounts[ids[j]]++;
+        }
+
+        int vsTotal = index.VertexVariants.Length;
+        int psTotal = index.PixelVariants.Length;
+        for (int id = 0; id < kwCount; id++)
+        {
+            bool invariantVs = vsTotal > 0 && vsCounts[id] == vsTotal;
+            bool invariantPs = psTotal > 0 && psCounts[id] == psTotal;
+            if (!invariantVs && !invariantPs) continue;
+            string kw = index.Keywords[id];
+            if (!IsStrictHdrpControlledKeyword(kw) && !RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains(kw))
+            {
+                active.Add(kw);
+            }
+        }
+    }
+
+    private static bool IsStrictHdrpControlledKeyword(string kw) =>
+        kw is "DECALS_OFF" or "DECALS_3RT" or "DECALS_4RT" or "DECAL_SURFACE_GRADIENT"
+            or "LIGHT_LAYERS" or "RENDERING_LAYERS"
+            or "WRITE_DECAL_BUFFER" or "WRITE_NORMAL_BUFFER" or "WRITE_RENDERING_LAYER" or "WRITE_DECAL_BUFFER_AND_RENDERING_LAYER"
+            or "PROBE_VOLUMES_OFF" or "PROBE_VOLUMES_L1" or "PROBE_VOLUMES_L2"
+            or "USE_CLUSTERED_LIGHTLIST" or "USE_FPTL_LIGHTLIST"
+            or "SCREEN_SPACE_SHADOWS_OFF" or "SCREEN_SPACE_SHADOWS_ON" or "CONTACT_SHADOWS_OFF"
+            or "SHADOW_LOW" or "SHADOW_MEDIUM" or "SHADOW_HIGH" or "SHADOW_VERY_HIGH"
+            or "DIRECTIONAL_SHADOW_LOW" or "DIRECTIONAL_SHADOW_MEDIUM" or "DIRECTIONAL_SHADOW_HIGH"
+            or "PUNCTUAL_SHADOW_LOW" or "PUNCTUAL_SHADOW_MEDIUM" or "PUNCTUAL_SHADOW_HIGH"
+            or "AREA_SHADOW_MEDIUM" or "AREA_SHADOW_HIGH"
+            or "LIGHTMAP_ON" or "DIRLIGHTMAP_COMBINED" or "DYNAMICLIGHTMAP_ON" or "SHADOWS_SHADOWMASK"
+            or "INSTANCING_ON" or "LOD_FADE_CROSSFADE" or "DEBUG_DISPLAY"
+            or "_SURFACE_TYPE_TRANSPARENT" or "_ALPHATEST_ON";
+
+    private static bool TryPrepareStrictHdrpFallback(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader sub,
+        ShaderPreviewPassDefinition pass,
+        IReadOnlySet<string> active,
+        IReadOnlySet<string> declared,
+        Scene3DHdrpFrameSettings? frame,
+        Scene3DShaderPrepareOptions? sceneOptions,
+        bool isDepthOnly,
+        bool isDecalPass,
+        bool isDistortionVectors,
+        IReadOnlyDictionary<string, NumericsVector4> values,
+        Func<LegacyShaderPreviewPass, bool>? compatible,
+        out LegacyShaderPreviewPass? result)
+    {
+        result = null;
+        var index = PassVariantIndex.GetOrCreate(reader, pass);
+        if (index.VertexVariants.Length == 0 || index.PixelVariants.Length == 0)
+            return false;
+
+        int kwCount = index.Keywords.Length;
+        string? requiredDecal = null;
+        if (!isDecalPass && !isDistortionVectors)
+        {
+            if (frame is { } settings)
+            {
+                requiredDecal = settings.DecalBufferCount switch
+                {
+                    0 => "DECALS_OFF",
+                    3 => "DECALS_3RT",
+                    4 => "DECALS_4RT",
+                    _ => null
+                };
+            }
+            else if (declared.Contains("DECALS_OFF"))
+            {
+                requiredDecal = "DECALS_OFF";
+            }
+        }
+
+        bool requireLightLayers = frame is { LightLayers: true } && !isDecalPass && !isDistortionVectors;
+        bool forbidLightLayers = frame is { LightLayers: false } && !isDecalPass && !isDistortionVectors;
+        bool requireSurfaceGrad = frame is { DecalSurfaceGradient: true } && !isDecalPass && !isDistortionVectors;
+        bool forbidSurfaceGrad = frame is { DecalSurfaceGradient: false } && !isDecalPass && !isDistortionVectors;
+        bool wantTransparent = active.Contains("_SURFACE_TYPE_TRANSPARENT");
+        bool wantAlphaTest = active.Contains("_ALPHATEST_ON");
+        bool allowLightmap = sceneOptions is { EnableLightmap: true } || active.Contains("LIGHTMAP_ON");
+        bool allowDirLightmap = allowLightmap && (sceneOptions is { EnableDirLightmap: true } || active.Contains("DIRLIGHTMAP_COMBINED"));
+        bool allowDynamicLightmap = active.Contains("DYNAMICLIGHTMAP_ON");
+        bool requireWriteDecalOnly = active.Contains("WRITE_DECAL_BUFFER");
+        bool requireWriteDecalAndLayer = active.Contains("WRITE_DECAL_BUFFER_AND_RENDERING_LAYER");
+        bool requireWriteNormal = active.Contains("WRITE_NORMAL_BUFFER");
+
+        var isDesired = new bool[kwCount];
+        var isForbidden = new bool[kwCount];
+        var isRequiredVs = new bool[kwCount];
+        var isRequiredPs = new bool[kwCount];
+        var isStrippedRuntime = new bool[kwCount];
+
+        for (int id = 0; id < kwCount; id++)
+        {
+            string kw = index.Keywords[id];
+            isDesired[id] = active.Contains(kw);
+            if (index.IsSevereIncompatible[id] || kw == "DEBUG_DISPLAY")
+            {
+                isForbidden[id] = true;
+                continue;
+            }
+            if (requiredDecal != null && kw is "DECALS_OFF" or "DECALS_3RT" or "DECALS_4RT")
+            {
+                if (kw == requiredDecal)
+                {
+                    isRequiredVs[id] = index.InVertex[id];
+                    isRequiredPs[id] = index.InPixel[id];
+                }
+                else
+                {
+                    isForbidden[id] = true;
+                }
+            }
+            else if (kw == "LIGHT_LAYERS")
+            {
+                if (requireLightLayers) { isRequiredVs[id] = index.InVertex[id]; isRequiredPs[id] = index.InPixel[id]; }
+                else if (forbidLightLayers) isForbidden[id] = true;
+            }
+            else if (kw == "RENDERING_LAYERS")
+            {
+                if (requireLightLayers) { isRequiredVs[id] = index.InVertex[id]; isRequiredPs[id] = index.InPixel[id]; }
+                else if (forbidLightLayers) isForbidden[id] = true;
+            }
+            else if (kw == "DECAL_SURFACE_GRADIENT")
+            {
+                if (requireSurfaceGrad) { isRequiredVs[id] = index.InVertex[id]; isRequiredPs[id] = index.InPixel[id]; }
+                else if (forbidSurfaceGrad) isForbidden[id] = true;
+            }
+            else if (kw == "_SURFACE_TYPE_TRANSPARENT")
+            {
+                if (wantTransparent) { isRequiredVs[id] = index.InVertex[id]; isRequiredPs[id] = index.InPixel[id]; }
+                else isForbidden[id] = true;
+            }
+            else if (kw == "_ALPHATEST_ON")
+            {
+                if (wantAlphaTest) { isRequiredVs[id] = index.InVertex[id]; isRequiredPs[id] = index.InPixel[id]; }
+                else isForbidden[id] = true;
+            }
+            else if (kw == "WRITE_DECAL_BUFFER" && requireWriteDecalOnly)
+            {
+                isRequiredVs[id] = index.InVertex[id];
+                isRequiredPs[id] = index.InPixel[id];
+            }
+            else if (kw == "WRITE_DECAL_BUFFER_AND_RENDERING_LAYER" && requireWriteDecalAndLayer)
+            {
+                isRequiredVs[id] = index.InVertex[id];
+                isRequiredPs[id] = index.InPixel[id];
+            }
+            else if (kw == "WRITE_NORMAL_BUFFER" && requireWriteNormal)
+            {
+                isRequiredVs[id] = index.InVertex[id];
+                isRequiredPs[id] = index.InPixel[id];
+            }
+            else if (kw == "LIGHTMAP_ON")
+            {
+                if (!allowLightmap) isForbidden[id] = true;
+                else isStrippedRuntime[id] = true;
+            }
+            else if (kw == "DIRLIGHTMAP_COMBINED")
+            {
+                if (!allowDirLightmap) isForbidden[id] = true;
+                else isStrippedRuntime[id] = true;
+            }
+            else if (kw == "DYNAMICLIGHTMAP_ON")
+            {
+                if (!allowDynamicLightmap) isForbidden[id] = true;
+                else isStrippedRuntime[id] = true;
+            }
+            else if (kw is "LOD_FADE_CROSSFADE" or "SHADOWS_SHADOWMASK" or "INSTANCING_ON"
+                or "PROBE_VOLUMES_OFF" or "PROBE_VOLUMES_L1" or "PROBE_VOLUMES_L2"
+                or "FOG_LINEAR" or "FOG_EXP" or "FOG_EXP2" or "SHADOW_LOW" or "SHADOW_MEDIUM" or "SHADOW_HIGH" or "SHADOW_VERY_HIGH"
+                or "USE_CLUSTERED_LIGHTLIST" or "USE_FPTL_LIGHTLIST" or "SCREEN_SPACE_SHADOWS_OFF" or "CONTACT_SHADOWS_OFF")
+            {
+                isStrippedRuntime[id] = true;
+            }
+        }
+
+        int reqVsCount = 0, reqPsCount = 0;
+        for (int id = 0; id < kwCount; id++)
+        {
+            if (isRequiredVs[id]) reqVsCount++;
+            if (isRequiredPs[id]) reqPsCount++;
+        }
+
+        int ScoreStage(int[] ids, bool isVertex)
+        {
+            int reqMatched = 0;
+            int score = 0;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                int id = ids[i];
+                if (isForbidden[id]) return int.MinValue;
+                if (isVertex ? isRequiredVs[id] : isRequiredPs[id]) reqMatched++;
+                if (isDesired[id]) score += 100;
+                else if (isStrippedRuntime[id]) score -= 8;
+                else if (isDepthOnly && index.Keywords[id] is "WRITE_DECAL_BUFFER" or "WRITE_RENDERING_LAYER" or "WRITE_DECAL_BUFFER_AND_RENDERING_LAYER") score -= 6;
+                else score -= 40;
+            }
+            if (reqMatched != (isVertex ? reqVsCount : reqPsCount))
+                return int.MinValue;
+            return score;
+        }
+
+        var vsScores = new int[index.VertexVariants.Length];
+        for (int vi = 0; vi < index.VertexVariants.Length; vi++)
+            vsScores[vi] = ScoreStage(index.VertexVariants[vi].KeywordIds, isVertex: true);
+
+        // Pick best compatible (VS, PS) pair per shared keyword bucket.
+        var bestVsByBucket = new int[index.BucketCount];
+        Array.Fill(bestVsByBucket, -1);
+        for (int b = 0; b < index.BucketCount; b++)
+        {
+            int bestVi = -1;
+            int bestScore = int.MinValue;
+            var vis = index.VertexIndicesByBucket[b];
+            for (int i = 0; i < vis.Length; i++)
+            {
+                int vi = vis[i];
+                if (vsScores[vi] > bestScore)
+                {
+                    bestScore = vsScores[vi];
+                    bestVi = vi;
+                }
+            }
+            bestVsByBucket[b] = bestVi;
+        }
+
+        var candidates = new List<(int Score, int Pi, int Vi)>(8);
+        for (int pi = 0; pi < index.PixelVariants.Length; pi++)
+        {
+            int bucket = index.PixelVariants[pi].SharedBucketId;
+            if (bucket < 0) continue;
+            int vi = bestVsByBucket[bucket];
+            if (vi < 0) continue;
+            int psScore = ScoreStage(index.PixelVariants[pi].KeywordIds, isVertex: false);
+            if (psScore == int.MinValue) continue;
+            int totalScore = psScore + vsScores[vi];
+            if (candidates.Count < 8)
+            {
+                candidates.Add((totalScore, pi, vi));
+            }
+            else
+            {
+                int minIdx = 0;
+                for (int c = 1; c < candidates.Count; c++)
+                    if (candidates[c].Score < candidates[minIdx].Score) minIdx = c;
+                if (totalScore > candidates[minIdx].Score)
+                    candidates[minIdx] = (totalScore, pi, vi);
+            }
+        }
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            var chosen = index.MaterializeUnion(candidates[i].Pi, candidates[i].Vi);
+            if (TryPrepareExact(reader, sub, pass, chosen, values, compatible, out var prepared, out _))
+            {
+                result = prepared;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static LegacyShaderPreviewPass? TryPrepareInstancedPass(
@@ -569,6 +882,22 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         active.ExceptWith(RenderPipelineKeywordMatcher.LightmapKeywords);
         active.ExceptWith(HdrpInstancingStripKeywords);
         active.ExceptWith(HdrpShadowCasterStripKeywords);
+
+        if (declared.Contains("_BLENDMODE_OFF")
+            && !active.Contains("_BLENDMODE_ALPHA")
+            && !active.Contains("_BLENDMODE_ADD")
+            && !active.Contains("_BLENDMODE_PRE_MULTIPLY"))
+        {
+            active.Add("_BLENDMODE_OFF");
+        }
+        if (declared.Contains("_REFRACTION_OFF")
+            && !active.Contains("_REFRACTION_PLANE")
+            && !active.Contains("_REFRACTION_SPHERE")
+            && !active.Contains("_REFRACTION_THIN"))
+        {
+            active.Add("_REFRACTION_OFF");
+        }
+        AddStageInvariantCustomKeywords(reader, pass, active);
 
         string?[] trailingCandidates = declared.Contains("SHADOWS_SHADOWMASK")
             ? [null, "SHADOWS_SHADOWMASK"]
@@ -864,7 +1193,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         ("_PreIntegratedFGD_GGXDisneyDiffuse", ShaderPreviewTextureDimension.Texture2D) => HdrpDeferredLighting.PreintegratedFgd,
         ("unity_ProbeVolumeSH" or "_VBufferLighting"
             or "_APVResL0_L1Rx" or "_APVResL1G_L1Ry" or "_APVResL1B_L1Rz"
-            or "_APVResValidity" or "_SkyOcclusionTexL0L1" or "_SkyShadingDirectionIndicesTex",
+            or "_APVResValidity" or "_SkyOcclusionTexL0L1" or "_SkyShadingDirectionIndicesTex"
+            or "_AirSingleScatteringTexture" or "_AerosolSingleScatteringTexture" or "_MultipleScatteringTexture",
             ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.CreateSolid3D([0, 0, 0, 0]),
         ("_AtmosphericScatteringLUT", ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.CreateSolid3D([0, 0, 0, 255]),
         ("_DitherMaskLOD", ShaderPreviewTextureDimension.Texture3D) => DitherMaskLod.Value,
@@ -873,6 +1203,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         ("_DBufferTexture3" or "_ScreenSpaceShadowsTexture", ShaderPreviewTextureDimension.Texture2DArray)
             => SoftUniformDefaults.CreateSolid2DArray([255, 255, 255, 255], 1),
         ("_DBufferTexture1", ShaderPreviewTextureDimension.Texture2DArray) => SoftUniformDefaults.CreateSolid2DArray([128, 128, 128, 255], 1),
+        ("_ColorPyramidTexture", ShaderPreviewTextureDimension.Texture2D) => SoftUniformDefaults.CreateLinearSolid2D(ambientLinear),
+        ("_ColorPyramidTexture", ShaderPreviewTextureDimension.Texture2DArray) => SoftUniformDefaults.CreateSolid2DArray([128, 128, 128, 255], 1),
         // HDRP stores inverse AO (indirectAmbientOcclusion = 1.0 - tex.x), so 0.0 is unoccluded.
         ("_AmbientOcclusionTexture" or "_ContactShadowTexture" or "_IndirectDiffuseTexture" or "_SsrLightingTexture"
             or DecalPrepassTextureName or "_StencilTexture" or "_RefractiveDepthBuffer" or "_WaterGBufferTexture3",

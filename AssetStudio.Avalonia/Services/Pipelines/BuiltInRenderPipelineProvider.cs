@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using AssetStudio.Models;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -24,6 +26,10 @@ internal readonly record struct PackedBuiltInVertexLights(
 
 internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
 {
+    internal const string DeferredResolvePassName = "Built-in Deferred Resolve";
+
+    private static readonly Lazy<(byte[] Vertex, byte[] Pixel)> DeferredResolveBytecode = new(BuildDeferredResolveDxbc);
+
     private static readonly string[] BuiltInPreviewKeywords =
     [
         "DIRECTIONAL", "SHADOWS_OFF", "LIGHTMAP_OFF", "DIRLIGHTMAP_OFF", "DYNAMICLIGHTMAP_OFF", "SOFTPARTICLES_OFF"
@@ -71,6 +77,14 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             if (!hasStandardColorPass &&
                 (IsMode(pass, "PrepassFinal") || IsMode(pass, "VertexLMRGBM") || IsMode(pass, "VertexLM")))
             {
+                isColorMode = true;
+            }
+            else if (!hasStandardColorPass &&
+                lightingPass == BuiltInLightingPass.None &&
+                !allPasses.Any(p => IsMode(p, "PrepassFinal") || IsMode(p, "VertexLMRGBM") || IsMode(p, "VertexLM")) &&
+                IsMode(pass, "Deferred"))
+            {
+                // Unity 5.x-2022.x Built-in deferred-only shaders (GBuffer RT0..RT3, no ForwardBase/Always/Vertex pass).
                 isColorMode = true;
             }
             else
@@ -134,6 +148,15 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         if (!enabledKeywords.Contains("FOG_VOLUME_INSCATTERING_ON"))
         {
             enabledKeywords.Add("FOG_VOLUME_INSCATTERING_OFF");
+        }
+        // Deferred-only Built-in shaders write linear emission/GI directly to RT3 when UNITY_HDR_ON is enabled
+        // instead of exp2(-emission) LDR log encoding.
+        bool hasStandardColor = subShader.Passes.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram &&
+            (IsMode(p, "ForwardBase") || IsMode(p, "Always") || IsMode(p, "Vertex") ||
+             IsMode(p, "PrepassFinal") || IsMode(p, "VertexLMRGBM") || IsMode(p, "VertexLM")));
+        if (!hasStandardColor && subShader.Passes.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "Deferred")))
+        {
+            enabledKeywords.Add("UNITY_HDR_ON");
         }
     }
 
@@ -423,6 +446,16 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
             case "_ClipRect":
                 value = TextMeshProShaderPreview.DefaultUnclippedRect;
                 return true;
+            case "_DirLightColor":
+                value = new NumericsVector4(ctx.Draw.Light.Color, 1f);
+                return true;
+            case "_DirLightDir":
+            case "_DirLightDirection":
+                value = new NumericsVector4(ctx.Draw.Light.Direction, 0f);
+                return true;
+            case "_DirLightParams":
+                value = NumericsVector4.Zero;
+                return true;
             default:
                 value = default;
                 return false;
@@ -436,7 +469,209 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         IReadOnlyList<ShaderPreviewLight> lights,
         Dictionary<string, NumericsVector4> values,
         Dictionary<string, ShaderPreviewTexture> textures,
-        int renderSize) => operations;
+        int renderSize)
+    {
+        var draws = operations.OfType<ShaderPreviewDraw>().ToArray();
+        if (draws.Length == 0 || !draws.All(d => d.Pass.LightMode.Equals("Deferred", StringComparison.OrdinalIgnoreCase)))
+        {
+            return operations;
+        }
+
+        // Built-in Deferred GBuffer layout: RT0=DiffuseRGB+Occ, RT1=SpecRGB+Smooth, RT2=Normal*0.5+0.5, RT3=Emission/GI.
+        var gbuffer0 = new ShaderPreviewRenderTarget("_GBuffer0", renderSize) { Format = PreviewTextureFormat.Rgba8Unorm, ClearColor = new(0.18f, 0.18f, 0.18f, 1f) };
+        var gbuffer1 = new ShaderPreviewRenderTarget("_GBuffer1", renderSize) { Format = PreviewTextureFormat.Rgba8Unorm, ClearColor = NumericsVector4.Zero };
+        var gbuffer2 = new ShaderPreviewRenderTarget("_GBuffer2", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = new(0.5f, 0.5f, 1f, 1f) };
+        var gbuffer3 = new ShaderPreviewRenderTarget("_GBuffer3", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = NumericsVector4.Zero };
+
+        var updated = new List<ShaderPreviewOperation>(operations.Count + 1);
+        foreach (var op in operations)
+        {
+            if (op is ShaderPreviewDraw draw && draw.Pass.LightMode.Equals("Deferred", StringComparison.OrdinalIgnoreCase))
+            {
+                updated.Add(draw with
+                {
+                    Output = gbuffer0,
+                    AdditionalOutputs = [gbuffer1, gbuffer2, gbuffer3],
+                    UseSceneDepthForOutput = true
+                });
+            }
+            else
+            {
+                updated.Add(op);
+            }
+        }
+
+        updated.Add(CreateDeferredResolveDraw(reader.Name, lights[0], gbuffer0, gbuffer2, gbuffer3));
+        return updated;
+    }
+
+    private static ShaderPreviewDraw CreateDeferredResolveDraw(
+        string shaderName,
+        ShaderPreviewLight light,
+        ShaderPreviewRenderTarget gbuffer0,
+        ShaderPreviewRenderTarget gbuffer2,
+        ShaderPreviewRenderTarget gbuffer3)
+    {
+        var (vs, ps) = DeferredResolveBytecode.Value;
+        var cb = new ShaderPreviewBuffer("BuiltInDeferredResolveGlobals", Slot: 0, Size: 32,
+        [
+            new ShaderPreviewParameter("_WorldSpaceLightPos0", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 0),
+            new ShaderPreviewParameter("_LightColor0", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 16)
+        ]);
+        var vertexStage = new ShaderPreviewStage(vs, [], []);
+        var pixelStage = new ShaderPreviewStage(ps, [cb],
+        [
+            new ShaderPreviewTextureBinding("_GBuffer0", Slot: 0, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
+            new ShaderPreviewTextureBinding("_GBuffer2", Slot: 1, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
+            new ShaderPreviewTextureBinding("_GBuffer3", Slot: 2, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D)
+        ]);
+        var state = new ShaderPreviewState
+        {
+            Cull = ShaderPreviewCull.Off,
+            ZTest = ShaderPreviewDepth.Always,
+            ZWrite = false,
+            Blend = false
+        };
+        var pass = new LegacyShaderPreviewPass(shaderName, DeferredResolvePassName, "Always", [], state, vertexStage, pixelStage);
+        return new ShaderPreviewDraw(pass, light)
+        {
+            Geometry = ShaderPreviewGeometry.ScreenQuad,
+            Inputs = new Dictionary<string, ShaderPreviewRenderTarget>(StringComparer.Ordinal)
+            {
+                ["_GBuffer0"] = gbuffer0,
+                ["_GBuffer2"] = gbuffer2,
+                ["_GBuffer3"] = gbuffer3
+            }
+        };
+    }
+
+    private static (byte[] Vertex, byte[] Pixel) BuildDeferredResolveDxbc()
+    {
+        byte[] vsIsgn = BuildSignatureChunk([("POSITION", 0, 0, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+        byte[] vsOsgn = BuildSignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+        uint[] vsWords =
+        [
+            ((uint)ShaderPreviewProgramKind.Vertex << 16) | 0x0040u, 0u,
+            (3u << 24) | 95u, EncodeDst(1, 0xF), 0u,
+            (3u << 24) | 95u, EncodeDst(1, 0xF), 1u,
+            (4u << 24) | 103u, EncodeDst(2, 0xF), 0u, 1u,
+            (3u << 24) | 101u, EncodeDst(2, 0xF), 1u,
+            (5u << 24) | 54u, EncodeDst(2, 0xF), 0u, EncodeSrc(1, 0xE4), 0u,
+            (5u << 24) | 54u, EncodeDst(2, 0xF), 1u, EncodeSrc(1, 0xE4), 1u,
+            (1u << 24) | 62u
+        ];
+        vsWords[1] = (uint)vsWords.Length;
+        byte[] vs = PackDxbc([("ISGN", vsIsgn), ("OSGN", vsOsgn), ("SHDR", ToBytes(vsWords))]);
+
+        // Unpacks Built-in GBuffer RT2 normal (n = rt2.xyz * 2 - 1), lights RT0 diffuse with Lambert + ambient, adds RT3 GI/emission.
+        byte[] psIsgn = BuildSignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
+        byte[] psOsgn = BuildSignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
+        uint oneF = BitConverter.SingleToUInt32Bits(1.0f);
+        uint twoF = BitConverter.SingleToUInt32Bits(2.0f);
+        uint negOneF = BitConverter.SingleToUInt32Bits(-1.0f);
+        uint quarterF = BitConverter.SingleToUInt32Bits(0.25f);
+        uint zeroF = 0u;
+
+        uint[] psWords =
+        [
+            ((uint)ShaderPreviewProgramKind.Pixel << 16) | 0x0040u, 0u,
+            (4u << 24) | 89u, (2u << 20) | (8u << 12), 0u, 2u,
+            (3u << 24) | 90u, (1u << 20) | (6u << 12), 0u,
+            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 0u, 0x5555u,
+            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 1u, 0x5555u,
+            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 2u, 0x5555u,
+            (3u << 24) | (2u << 11) | 98u, EncodeDst(1, 0x3), 1u,
+            (3u << 24) | 101u, EncodeDst(2, 0xF), 0u,
+            (2u << 24) | 104u, 4u,
+            // sample r0, r1, r2 from t0, t1, t2
+            (9u << 24) | 69u, EncodeDst(0, 0xF), 0u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 0u, (1u << 20) | (6u << 12), 0u,
+            (9u << 24) | 69u, EncodeDst(0, 0xF), 1u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 1u, (1u << 20) | (6u << 12), 0u,
+            (9u << 24) | 69u, EncodeDst(0, 0xF), 2u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 2u, (1u << 20) | (6u << 12), 0u,
+            // mad r1.xyz, r1.xyzx, l(2, 2, 2, 0), l(-1, -1, -1, 0)
+            (15u << 24) | 50u, EncodeDst(0, 0x7), 1u, EncodeSrc(0, 0x24), 1u, (2u << 0) | (4u << 12), twoF, twoF, twoF, zeroF, (2u << 0) | (4u << 12), negOneF, negOneF, negOneF, zeroF,
+            // dp3 r3.x, r1.xyzx, cb0[0].xyzx
+            (8u << 24) | 16u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x24), 1u, EncodeCbSrc(0x24), 0u, 0u,
+            // max r3.x, r3.x, l(0.25)
+            (7u << 24) | 52u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x00), 3u, (1u << 0) | (4u << 12), quarterF,
+            // mul r3.xyz, cb0[1].xyzx, r3.xxxx
+            (8u << 24) | 56u, EncodeDst(0, 0x7), 3u, EncodeCbSrc(0x24), 0u, 1u, EncodeSrc(0, 0x00), 3u,
+            // add r3.xyz, r3.xyzx, l(0.25, 0.25, 0.25, 0.0)
+            (10u << 24) | 0u, EncodeDst(0, 0x7), 3u, EncodeSrc(0, 0x24), 3u, (2u << 0) | (4u << 12), quarterF, quarterF, quarterF, zeroF,
+            // mad o0.xyz, r0.xyzx, r3.xyzx, r2.xyzx
+            (9u << 24) | 50u, EncodeDst(2, 0x7), 0u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 3u, EncodeSrc(0, 0x24), 2u,
+            // mov o0.w, l(1.0)
+            (5u << 24) | 54u, EncodeDst(2, 0x8), 0u, (1u << 0) | (4u << 12), oneF,
+            // ret
+            (1u << 24) | 62u
+        ];
+        psWords[1] = (uint)psWords.Length;
+        byte[] ps = PackDxbc([("ISGN", psIsgn), ("OSGN", psOsgn), ("SHDR", ToBytes(psWords))]);
+        return (vs, ps);
+
+        static uint EncodeDst(uint regType, uint writeMask) =>
+            (1u << 20) | (regType << 12) | (writeMask << 4) | 2u;
+        static uint EncodeSrc(uint regType, uint swizzle) =>
+            (1u << 20) | (regType << 12) | (swizzle << 4) | (1u << 2) | 2u;
+        static uint EncodeCbSrc(uint swizzle) =>
+            (2u << 20) | (8u << 12) | (swizzle << 4) | (1u << 2) | 2u;
+        static byte[] ToBytes(uint[] words)
+        {
+            var bytes = new byte[words.Length * 4];
+            for (int i = 0; i < words.Length; i++)
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4), words[i]);
+            return bytes;
+        }
+        static byte[] BuildSignatureChunk((string Name, uint Index, uint SysVal, uint CompType, uint Register, byte Mask)[] elements)
+        {
+            int headerBytes = 8 + elements.Length * 24;
+            var strings = new List<byte>();
+            var nameOffsets = new int[elements.Length];
+            for (int i = 0; i < elements.Length; i++)
+            {
+                nameOffsets[i] = headerBytes + strings.Count;
+                strings.AddRange(Encoding.ASCII.GetBytes(elements[i].Name));
+                strings.Add(0);
+            }
+            while ((strings.Count & 3) != 0) strings.Add(0);
+            var chunk = new byte[headerBytes + strings.Count];
+            BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(0), (uint)elements.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(4), 8u);
+            for (int i = 0; i < elements.Length; i++)
+            {
+                int off = 8 + i * 24;
+                BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(off + 0), (uint)nameOffsets[i]);
+                BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(off + 4), elements[i].Index);
+                BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(off + 8), elements[i].SysVal);
+                BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(off + 12), elements[i].CompType);
+                BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(off + 16), elements[i].Register);
+                chunk[off + 20] = elements[i].Mask;
+                chunk[off + 21] = elements[i].Mask;
+            }
+            strings.CopyTo(chunk, headerBytes);
+            return chunk;
+        }
+        static byte[] PackDxbc((string Tag, byte[] Payload)[] chunks)
+        {
+            int offset = 32 + chunks.Length * 4;
+            int total = offset;
+            foreach (var (_, payload) in chunks) total += 8 + payload.Length;
+            var dxbc = new byte[total];
+            Encoding.ASCII.GetBytes("DXBC").CopyTo(dxbc, 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(20), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(24), (uint)total);
+            BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(28), (uint)chunks.Length);
+            for (int i = 0; i < chunks.Length; i++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(32 + i * 4), (uint)offset);
+                Encoding.ASCII.GetBytes(chunks[i].Tag).CopyTo(dxbc, offset);
+                BinaryPrimitives.WriteUInt32LittleEndian(dxbc.AsSpan(offset + 4), (uint)chunks[i].Payload.Length);
+                chunks[i].Payload.CopyTo(dxbc, offset + 8);
+                offset += 8 + chunks[i].Payload.Length;
+            }
+            UrpRenderPipelineProvider.ComputeDxbcChecksum(dxbc, dxbc.AsSpan(4, 16));
+            return dxbc;
+        }
+    }
 
     /// <summary>
     /// Packs up to 4 highest-influence active Point/Spot lights (RH -> Unity LH) into Built-in

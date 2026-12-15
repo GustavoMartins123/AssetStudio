@@ -120,13 +120,15 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 }
             }
         }
-        string RendererAt(int index)
+        string RendererAt(int index, bool allowFallbackToDefault = false)
         {
             if (pipelineAsset == null) return string.Empty;
             if (strippedUniversalPipeline && renderers.Length == 0)
                 return PlayerRenderPipelineSettings.UniversalRenderer;
             if ((uint)index >= (uint)renderers.Length || renderers[index].IsNull)
             {
+                if (allowFallbackToDefault && (uint)defaultIndex < (uint)renderers.Length && !renderers[defaultIndex].IsNull)
+                    return RendererAt(defaultIndex);
                 if (strippedUniversalPipeline)
                     return PlayerRenderPipelineSettings.UniversalRenderer;
                 throw new InvalidDataException($"Missing URP renderer at index {index} in '{pipelineAsset.m_Name}'.");
@@ -157,8 +159,9 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             var (overlay, grading, hasData, rendererIndex) = ReadAdditionalCameraData(source.Owner, source.Transform);
             hasUrpCamera |= hasData;
             cameras[i] = source.Info with { IsOverlay = overlay, Grading = grading,
-                Renderer = rendererIndex is null or -1 ? defaultRenderer : RendererAt(rendererIndex.Value) };
-            if (source.Info.IsActive && !overlay && rendererIndex is >= 0)
+                Renderer = rendererIndex is null or -1 ? defaultRenderer : RendererAt(rendererIndex.Value, allowFallbackToDefault: true) };
+            if (source.Info.IsActive && !overlay && rendererIndex is >= 0
+                && (uint)rendererIndex.Value < (uint)renderers.Length && !renderers[rendererIndex.Value].IsNull)
             {
                 if (source.Info.IsMain || !inspectionRendererIndex.HasValue)
                     inspectionRendererIndex = rendererIndex.Value;

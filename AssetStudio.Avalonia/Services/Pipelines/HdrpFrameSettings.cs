@@ -10,9 +10,11 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
     private const int LightLayerBit = 30, DecalBit = 12, DecalLayerBitInData2 = 96 - 64;
     internal const string PipelineType = "UnityEngine.Rendering.HighDefinition.HDRenderPipeline";
     internal const string Hdrp12PipelineHash = "C79ACEF3BF6214F505489EC57E3B64CA";
+    internal const string Hdrp13PipelineHash = "0ABB9CB736C08B77CA97FA55C3407CE0";
     internal const string Hdrp14PipelineHash = "E04B3D7EFB7B6B41B6C1FF110D89E84C";
     internal const string Hdrp17PipelineHash = "E98D183460D7C861AD1006792A079F16";
     internal const string Hdrp12GlobalSettingsHash = "4688B12B380183ADDA1E70340CFE961C";
+    internal const string Hdrp13GlobalSettingsHash = "101477DFC89C408ABAE6B04F0823E0ED";
     internal const string Hdrp14GlobalSettingsHash = "4AA3BCED95EE2A788E37E2BCD7D188F9";
     internal const string Hdrp17GlobalSettingsHash = "51E738DF7DAED2400FC32DD96CFD2D8E";
 
@@ -27,15 +29,17 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             ? FromPipelineFields(EffectPreviewAssets.Fields(pipelineFields!, "m_RenderPipelineSettings"), generation)
             : HasLayout(pipeline, Hdrp14PipelineHash)
                 ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp14(reader, 14))
-                : HasLayout(pipeline, Hdrp12PipelineHash)
-                    ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp12(reader, 12))
-                    : HasLayout(pipeline, Hdrp17PipelineHash)
-                        ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp17(reader, 17))
-                        : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation);
+                : HasLayout(pipeline, Hdrp13PipelineHash)
+                    ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp13(reader, 13))
+                    : HasLayout(pipeline, Hdrp12PipelineHash)
+                        ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp12(reader, 12))
+                        : HasLayout(pipeline, Hdrp17PipelineHash)
+                            ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp17(reader, 17))
+                            : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation);
 
         var (defaults1, defaults2) = hasGlobalFields
             ? ReadGlobalFrameBits(globalFields!)
-            : HasLayout(globals, Hdrp14GlobalSettingsHash) || HasLayout(globals, Hdrp12GlobalSettingsHash)
+            : HasLayout(globals, Hdrp14GlobalSettingsHash) || HasLayout(globals, Hdrp13GlobalSettingsHash) || HasLayout(globals, Hdrp12GlobalSettingsHash)
                 ? ReadBody(globals, static reader =>
                 {
                     Skip(reader, 12); // default volume profile PPtr
@@ -136,6 +140,8 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             return 17;
         if (HasLayout(pipeline, Hdrp14PipelineHash) || HasLayout(globals, Hdrp14GlobalSettingsHash))
             return 14;
+        if (HasLayout(pipeline, Hdrp13PipelineHash) || HasLayout(globals, Hdrp13GlobalSettingsHash))
+            return 13;
         if (HasLayout(pipeline, Hdrp12PipelineHash) || HasLayout(globals, Hdrp12GlobalSettingsHash))
             return 12;
         if (globalFields != null && (globalFields.Contains("references") || globalFields.Contains("m_Settings")))
@@ -354,14 +360,23 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             generation);
     }
 
-    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp12(ObjectReader reader, int generation)
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp12(ObjectReader reader, int generation) =>
+        ReadCapabilitiesHdrp12Or13(reader, generation, shadowInitIntsBeforeDirectional: 11);
+
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp13(ObjectReader reader, int generation) =>
+        ReadCapabilitiesHdrp12Or13(reader, generation, shadowInitIntsBeforeDirectional: 13);
+
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp12Or13(
+        ObjectReader reader,
+        int generation,
+        int shadowInitIntsBeforeDirectional)
     {
         Skip(reader, 6 * sizeof(int)); // aligned flags through supportSubsurfaceScattering
         SkipScalableSetting(reader); // sssSampleBudget
         Skip(reader, 2 * sizeof(int)); // volumetrics and clouds
         bool layers = ReadFlag(reader);
-        Skip(reader, 8 * sizeof(int)); // supportDistortion through supportedLitShaderMode (no water in HDRP 12)
-        SkipScalableSetting(reader); // planarReflectionResolution (no cubeReflectionResolution in HDRP 12)
+        Skip(reader, 8 * sizeof(int)); // supportDistortion through supportedLitShaderMode (no water in HDRP 12/13)
+        SkipScalableSetting(reader); // planarReflectionResolution (no cubeReflectionResolution in HDRP 12/13)
         bool decals = ReadFlag(reader);
         if (reader.Position >= reader.byteStart + reader.byteSize)
             return new(layers, decals, 0, HdrpGeneration: generation);
@@ -369,8 +384,8 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         bool rawGradient = ReadFlag(reader);
         bool rawHighPrecision = ReadFlag(reader);
         Skip(reader, 10 * sizeof(int)); // msaaSampleCount through supportedRayTracingMode
-        Skip(reader, 21 * sizeof(int)); // GlobalLightLoopSettings (HDRP 12)
-        Skip(reader, 11 * sizeof(int)); // hdShadowInitParams before shadowResolutionDirectional
+        Skip(reader, 21 * sizeof(int)); // GlobalLightLoopSettings (HDRP 12/13)
+        Skip(reader, shadowInitIntsBeforeDirectional * sizeof(int)); // hdShadowInitParams before shadowResolutionDirectional
         var dirRes = ReadScalableIntSetting(reader);
         var punctualRes = ReadScalableIntSetting(reader);
         SkipScalableSetting(reader); // area resolution

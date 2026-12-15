@@ -1220,6 +1220,9 @@ internal sealed class VulkanDxbcToSpirVTranslator
                 case DxbcOpcode.MovC:
                     EmitMovC(inst);
                     return;
+                case DxbcOpcode.SwapC:
+                    EmitSwapC(inst);
+                    return;
                 case DxbcOpcode.Add:
                     EmitBinaryFloat(inst, 129u); // OpFAdd
                     return;
@@ -2110,6 +2113,53 @@ internal sealed class VulkanDxbcToSpirVTranslator
             uint res = AllocId();
             Emit(_funcBody, 169u, _tVec4, res, cmp, a, b); // OpSelect
             StoreFloat4(inst.Operands[0], res, inst.Saturate);
+        }
+
+        private void EmitSwapC(DxbcInstruction inst)
+        {
+            // DXBC SM5 swapc dst0, dst1, src0, src1, src2:
+            // Component-wise: if (src0 != 0) { dst0 = src2; dst1 = src1; } else { dst0 = src1; dst1 = src2; }
+            // Load all sources before storing either destination so dst/src register aliasing stays exact.
+            uint condU = LoadUint4(inst.Operands[2]);
+            uint cmp = AllocId();
+            Emit(_funcBody, 171u, _tBvec4, cmp, condU, _cUvec4Zero); // OpINotEqual
+
+            bool hasModifiers = inst.Operands[3].Negate || inst.Operands[3].Absolute
+                || inst.Operands[4].Negate || inst.Operands[4].Absolute;
+            if (!hasModifiers)
+            {
+                uint aU = LoadUint4(inst.Operands[3]);
+                uint bU = LoadUint4(inst.Operands[4]);
+                if (inst.Operands[0].Type != DxbcOperandType.Null)
+                {
+                    uint res0 = AllocId();
+                    Emit(_funcBody, 169u, _tUvec4, res0, cmp, bU, aU);
+                    StoreUint4(inst.Operands[0], res0);
+                }
+                if (inst.Operands[1].Type != DxbcOperandType.Null)
+                {
+                    uint res1 = AllocId();
+                    Emit(_funcBody, 169u, _tUvec4, res1, cmp, aU, bU);
+                    StoreUint4(inst.Operands[1], res1);
+                }
+            }
+            else
+            {
+                uint a = LoadFloat4(inst.Operands[3]);
+                uint b = LoadFloat4(inst.Operands[4]);
+                if (inst.Operands[0].Type != DxbcOperandType.Null)
+                {
+                    uint res0 = AllocId();
+                    Emit(_funcBody, 169u, _tVec4, res0, cmp, b, a);
+                    StoreFloat4(inst.Operands[0], res0, inst.Saturate);
+                }
+                if (inst.Operands[1].Type != DxbcOperandType.Null)
+                {
+                    uint res1 = AllocId();
+                    Emit(_funcBody, 169u, _tVec4, res1, cmp, a, b);
+                    StoreFloat4(inst.Operands[1], res1, inst.Saturate);
+                }
+            }
         }
 
         private void EmitBinaryFloat(DxbcInstruction inst, uint spirvOp)

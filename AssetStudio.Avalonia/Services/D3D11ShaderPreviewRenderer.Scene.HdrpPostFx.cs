@@ -876,7 +876,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal static float ComputeUrpBloomScatterLerp(float scatter) =>
             0.05f + 0.90f * Math.Clamp(float.IsFinite(scatter) ? scatter : 0.7f, 0f, 1f);
 
-        private void RenderUrpBloom(SceneFrameContext frameCtx, Scene3DUrpBloomState bloom)
+        private void RenderUrpBloom(SceneFrameContext frameCtx, Scene3DUrpBloomState bloom, bool hdrGrading)
         {
             frameCtx.HdrpBloomTexture = default;
             if (!bloom.Enabled || !float.IsFinite(bloom.Intensity) || bloom.Intensity <= 0.001f)
@@ -885,9 +885,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             float scatterLerp = ComputeUrpBloomScatterLerp(bloom.Scatter);
+            // In LDR URP cameras, Unity renders into an R8G8B8A8 color buffer clamped to [0, 1] before Bloom prefilter.
+            // Because our shared scene render target is Rgba16Float, clamp the prefilter input to 1.0 in LDR mode so
+            // high-intensity lights cannot flood the frame with unclamped additive bloom.
+            float maxAllowed = hdrGrading ? 65472f : 1f;
             float clampMax = float.IsFinite(bloom.Clamp) && bloom.Clamp > 0f
-                ? Math.Clamp(bloom.Clamp, 1e-4f, 65472f)
-                : 65472f;
+                ? Math.Clamp(bloom.Clamp, 1e-4f, maxAllowed)
+                : maxAllowed;
             RenderPostFxBloom(frameCtx, bloom.Threshold, scatterLerp, clampMax: clampMax, useAutoExp: false);
         }
 

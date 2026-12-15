@@ -2767,6 +2767,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseGBufferTargets();
                     ReleaseHdrpDBuffer();
                     ReleaseBuffer(_gbufferResolveCb);
+                    ReleaseBuffer(_builtinGbufferResolveCb);
                     ReleaseBuffer(_hdrpResolveCb);
                     ReleaseBuffer(_hdrpLightBuffer);
                     ReleaseBuffer(_hdrpTileBuffer);
@@ -2917,10 +2918,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _opaqueScratch.Clear();
                 _opaqueLinearScratch.Clear();
                 _opaqueDeferredScratch.Clear();
+                _builtinDeferredScratch.Clear();
                 _hdrpDeferredScratch.Clear();
                 _opaqueGammaScratch.Clear();
                 _dynamicAdditionalLightsByStride.Clear();
                 _gbufferResolveCb = default;
+                _builtinGbufferResolveCb = default;
+                _builtinGbufferResolvePipeline = default;
                 _gbufferResolveSampler = default;
                 _gbufferResolveInitialized = false;
                 _transparentScratch.Clear();

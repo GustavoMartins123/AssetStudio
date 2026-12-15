@@ -124,11 +124,29 @@ namespace AssetStudio
                 float raw = Value(field, command);
                 double value = raw;
                 double rounded = Math.Round(value, MidpointRounding.AwayFromZero);
-                if (Math.Abs(value - rounded) >= 1e-4 || rounded < min || rounded > max)
+                if (Math.Abs(value - rounded) >= 1e-4)
                 {
                     throw new InvalidDataException($"Invalid ShaderLab value {raw} for '{command}'.");
                 }
-                return (int)rounded;
+                if (rounded >= min && rounded <= max)
+                {
+                    return (int)rounded;
+                }
+                if (!HasProperty(field))
+                {
+                    throw new InvalidDataException($"Invalid ShaderLab value {raw} for '{command}'.");
+                }
+                // Unity ignores out-of-range integer material property values bound to ShaderLab render-state commands
+                // (e.g., StencilOp = 8 on custom shaders) and falls back to the compiled ShaderLab default.
+                if (float.IsFinite(field.val))
+                {
+                    double fallback = Math.Round(field.val, MidpointRounding.AwayFromZero);
+                    if (fallback >= min && fallback <= max)
+                    {
+                        return (int)fallback;
+                    }
+                }
+                return Math.Clamp(0, min, max);
             }
 
             float Value(SerializedShaderFloatValue field, string command)

@@ -253,7 +253,7 @@ internal static partial class ShaderPreviewService
                 {
                     return SoftUniformDefaults.ResolveMatrix(name, _uniformCtx);
                 }
-                if (IsUnsetCustomHdrpGlobal(_buffer.Name, name, _provider))
+                if (IsUnsetCustomGlobal(_buffer.Name, name, _provider, _draw.Pass.LightMode))
                 {
                     return default;
                 }
@@ -325,7 +325,7 @@ internal static partial class ShaderPreviewService
             {
                 return SoftUniformDefaults.ResolveMatrix(name, _uniformCtx);
             }
-            if (IsUnsetCustomHdrpGlobal(_buffer.Name, name, _provider))
+            if (IsUnsetCustomGlobal(_buffer.Name, name, _provider, _draw.Pass.LightMode))
             {
                 return default;
             }
@@ -409,7 +409,7 @@ internal static partial class ShaderPreviewService
                 {
                     return SoftUniformDefaults.ResolveVector(name, _uniformCtx);
                 }
-                if (IsUnsetCustomHdrpGlobal(_buffer.Name, name, _provider))
+                if (IsUnsetCustomGlobal(_buffer.Name, name, _provider, _draw.Pass.LightMode))
                 {
                     return default;
                 }
@@ -618,7 +618,7 @@ internal static partial class ShaderPreviewService
             {
                 return SoftUniformDefaults.ResolveVector(name, _uniformCtx);
             }
-            if (IsUnsetCustomHdrpGlobal(_buffer.Name, name, _provider))
+            if (IsUnsetCustomGlobal(_buffer.Name, name, _provider, _draw.Pass.LightMode))
             {
                 return default;
             }
@@ -716,17 +716,64 @@ internal static partial class ShaderPreviewService
     }
 
     // Unity's D3D11 runtime zero-initializes custom script-driven globals in $Globals when no controller sets them.
-    // Built-in engine constant buffers and engine-prefixed globals remain strictly validated.
-    private static bool IsUnsetCustomHdrpGlobal(string bufferName, string name, IRenderPipelineProvider? provider) =>
-        provider?.Kind == RenderPipelineKind.Hdrp
-        && bufferName == "$Globals"
-        && name.Length > 0
-        && name[0] != '_'
-        && !name.StartsWith("unity_", StringComparison.Ordinal)
-        && !name.StartsWith("UNITY_", StringComparison.Ordinal)
-        && !name.StartsWith("g_", StringComparison.Ordinal)
-        && !name.StartsWith("hlslcc_", StringComparison.Ordinal)
-        && !name.StartsWith("glstate_", StringComparison.Ordinal);
+    // Engine constant buffers, reserved Unity/SRP engine uniforms, and underscore-prefixed unknowns on tagless ('Always')
+    // Built-in passes remain strictly validated.
+    private static bool IsUnsetCustomGlobal(string bufferName, string name, IRenderPipelineProvider? provider, string lightMode)
+    {
+        if (bufferName != "$Globals" || name.Length == 0 || provider == null)
+        {
+            return false;
+        }
+        if (name.StartsWith("unity_", StringComparison.Ordinal)
+            || name.StartsWith("UNITY_", StringComparison.Ordinal)
+            || name.StartsWith("g_", StringComparison.Ordinal)
+            || name.StartsWith("hlslcc_", StringComparison.Ordinal)
+            || name.StartsWith("glstate_", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (provider.Kind == RenderPipelineKind.Hdrp)
+        {
+            return name[0] != '_';
+        }
+        if (provider.Kind == RenderPipelineKind.BuiltIn)
+        {
+            if (name[0] != '_')
+            {
+                return true;
+            }
+            return IsBuiltInLightingLightMode(lightMode) && !IsReservedEngineGlobal(name);
+        }
+        return false;
+    }
+
+    private static bool IsBuiltInLightingLightMode(string lightMode) =>
+        lightMode.Equals("ForwardBase", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("ForwardAdd", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("Deferred", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("PrepassBase", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("PrepassFinal", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("Vertex", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("VertexLM", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("VertexLMRGBM", StringComparison.OrdinalIgnoreCase)
+        || lightMode.Equals("ShadowCaster", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsReservedEngineGlobal(string name) =>
+        name is "_Time" or "_SinTime" or "_CosTime"
+            or "_WorldSpaceCameraPos" or "_WorldSpaceLightPos0" or "_LightColor0"
+            or "_Object2World" or "_World2Object"
+            or "_ProjectionParams" or "_ScreenParams" or "_ZBufferParams"
+            or "_LightShadowData" or "_LightSplitsNear" or "_LightSplitsFar"
+            or "_LightMatrix0" or "_LightPositionRange" or "_LightProjectionParams"
+            or "_WorldToCamera" or "_CameraToWorld" or "_World2Shadow"
+            or "_MainLightPosition" or "_MainLightColor" or "_AdditionalLightsCount"
+            or "_SubtractiveShadowColor" or "_GlossyEnvironmentColor"
+            or "_Color" or "_EmissionColor"
+        || name.StartsWith("_MainLight", StringComparison.Ordinal)
+        || name.StartsWith("_AdditionalLight", StringComparison.Ordinal)
+        || name.StartsWith("_CascadeShadow", StringComparison.Ordinal)
+        || name.StartsWith("_Camera", StringComparison.Ordinal)
+        || name.StartsWith("_WorldSpace", StringComparison.Ordinal);
 
     internal static byte[] BindComputeConstants(ShaderPreviewBuffer buffer, ShaderPreviewProgramOperation operation)
     {

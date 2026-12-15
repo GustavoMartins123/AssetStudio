@@ -1257,6 +1257,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _opaqueScratch.Clear();
                 _opaqueLinearScratch.Clear();
                 _opaqueDeferredScratch.Clear();
+                _builtinDeferredScratch.Clear();
                 _hdrpDeferredScratch.Clear();
                 _hdrpDecals.Clear();
                 _hdrpDistortionScratch.Clear();
@@ -1323,7 +1324,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     else if (mat.IsDeferredGBuffer)
                     {
-                        (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp ? _hdrpDeferredScratch : _opaqueDeferredScratch).Add(d);
+                        var deferredTargetList = mat.Scene.PipelineKind == RenderPipelineKind.Hdrp
+                            ? _hdrpDeferredScratch
+                            : mat.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                                ? _builtinDeferredScratch
+                                : _opaqueDeferredScratch;
+                        deferredTargetList.Add(d);
                         if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
                     }
                     else
@@ -1338,6 +1344,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 SortOpaqueDrawsRadix(_opaqueScratch);
                 SortOpaqueDrawsRadix(_opaqueDeferredScratch);
+                SortOpaqueDrawsRadix(_builtinDeferredScratch);
                 SortOpaqueDrawsRadix(_hdrpDeferredScratch);
                 if (_transparentScratch.Count > 1) _transparentScratch.Sort(_transparentSortComparison);
 
@@ -1964,6 +1971,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 DrawDeferredGBufferList(_opaqueDeferredScratch, frame, rendered, token);
                 ResolveUrpGBuffer(frame);
             }
+            if (_builtinDeferredScratch.Count > 0)
+            {
+                DrawDeferredGBufferList(_builtinDeferredScratch, frame, rendered, token);
+                ResolveBuiltInGBuffer(frame);
+            }
             if (_hdrpDeferredScratch.Count > 0)
             {
                 bool prevSsaoReady = frame.HdrpSsaoReady;
@@ -2523,6 +2535,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 [_gbuffer0, _gbuffer2, _gbuffer3], _gbufferResolveSampler);
         }
 
+        private void ResolveBuiltInGBuffer(SceneFrameContext frame)
+        {
+            EnsureSceneDeferredResolveResources();
+            if (!_builtinGbufferResolvePipeline.IsValid)
+            {
+                _builtinGbufferResolvePipeline = CreateDeferredResolvePipeline(SceneRendererBuiltinShaders.CreateStage(BuiltInSceneDeferredResolvePsBytecode.Value));
+                _builtinGbufferResolveCb = _device.CreateBuffer<NumericsVector4>([default, default, default, default], PreviewBufferKind.Constant, mutable: true);
+            }
+            bool targetIsLinear = frame.Options.UnifiedMode || _linearTargets;
+            bool firstIsGamma = _builtinDeferredScratch.Count > 0 && !GetMaterialByKey(_builtinDeferredScratch[0].MaterialKey).IsLinear;
+            bool convertGammaToLinear = targetIsLinear && firstIsGamma;
+            var lightColor = targetIsLinear ? frame.MainLightColorLinear : frame.MainLightColorGamma;
+            var ambient = targetIsLinear ? frame.AmbientEquatorLinear : ToSrgbVector(frame.AmbientEquatorLinear);
+            ReadOnlySpan<NumericsVector4> cb =
+            [
+                new(frame.MainLightDirLH, 0f),
+                new(lightColor, 1f),
+                new(ambient, 1f),
+                new(convertGammaToLinear ? 1f : 0f, convertGammaToLinear ? 0f : 1f, 0f, 0f)
+            ];
+            _device.UpdateBuffer<NumericsVector4>(_builtinGbufferResolveCb, cb);
+            DrawDeferredResolve(frame, _builtinGbufferResolvePipeline, _builtinGbufferResolveCb,
+                [_gbuffer0, _gbuffer2, _gbuffer3], _gbufferResolveSampler);
+        }
+
         private GpuTextureHandle _hdrpLtcLutImage;
         private GpuTextureHandle _hdrpFgdLutImage;
 
@@ -2719,6 +2756,118 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             static uint EncodeCbSrc(uint swizzle) =>
                 (2u << 20) | (8u << 12) | (swizzle << 4) | (1u << 2) | 2u;
 
+            static byte[] ToBytes(uint[] words)
+            {
+                var bytes = new byte[words.Length * 4];
+                for (int i = 0; i < words.Length; i++)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4), words[i]);
+                }
+                return bytes;
+            }
+        }
+
+        private static byte[] BuildBuiltInSceneDeferredResolvePsDxbc()
+        {
+            // Built-in Deferred GBuffer resolve (matches SceneRendererBuiltinShaders.FullscreenVs):
+            //   r1 = sample(t1, s0, v1.xy)          // GBuffer2 (normal * 0.5 + 0.5; cleared to -2 sentinel)
+            //   discard if r1.x < -1.5
+            //   r1.xyz = normalize(r1.xyz * 2 - 1)
+            //   r0 = sample(t0, s0, v1.xy)          // GBuffer0 (diffuse rgb, occlusion a)
+            //   r2 = sample(t2, s0, v1.xy)          // GBuffer3 (emission / GI rgb)
+            //   Optional exact UnityCG GammaToLinearSpace polynomial on r0 & r2 when cb0[3].x == 1.0
+            //   ndotl = max(dot(r1.xyz, cb0[0].xyz), 0.0)
+            //   o0.xyz = r0.xyz * (cb0[1].xyz * ndotl + cb0[2].xyz * r0.a) + r2.xyz
+            byte[] psIsgn = BuildSkySignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 3)]);
+            byte[] psOsgn = BuildSkySignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
+            uint zeroF = 0u;
+            uint oneF = BitConverter.SingleToUInt32Bits(1.0f);
+            uint twoF = BitConverter.SingleToUInt32Bits(2.0f);
+            uint negOneF = BitConverter.SingleToUInt32Bits(-1.0f);
+            uint neg1p5F = BitConverter.SingleToUInt32Bits(-1.5f);
+            uint epsF = BitConverter.SingleToUInt32Bits(1e-6f);
+            uint g0F = BitConverter.SingleToUInt32Bits(0.305306011f);
+            uint g1F = BitConverter.SingleToUInt32Bits(0.682171111f);
+            uint g2F = BitConverter.SingleToUInt32Bits(0.012522878f);
+
+            uint[] psWords =
+            [
+                ((uint)ShaderPreviewProgramKind.Pixel << 16) | 0x0040u, 0u,
+                // dcl_constantbuffer cb0[4], immediateIndexed
+                (4u << 24) | 89u, (2u << 20) | (8u << 12), 0u, 4u,
+                // dcl_sampler s0, mode_default
+                (3u << 24) | 90u, (1u << 20) | (6u << 12), 0u,
+                // dcl_resource_texture2d (float,float,float,float) t0, t1, t2
+                (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 0u, 0x5555u,
+                (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 1u, 0x5555u,
+                (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 2u, 0x5555u,
+                // dcl_input_ps linear v1.xy
+                (3u << 24) | (2u << 11) | 98u, EncodeDst(1, 0x3), 1u,
+                // dcl_output o0.xyzw
+                (3u << 24) | 101u, EncodeDst(2, 0xF), 0u,
+                // dcl_temps 5
+                (2u << 24) | 104u, 5u,
+                // sample r1.xyzw, v1.xyxx, t1.xyzw, s0
+                (9u << 24) | 69u, EncodeDst(0, 0xF), 1u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 1u, (1u << 20) | (6u << 12), 0u,
+                // lt r3.x, r1.x, l(-1.5)
+                (7u << 24) | 49u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x00), 1u, (1u << 0) | (4u << 12), neg1p5F,
+                // discard_nz r3.x
+                (3u << 24) | (1u << 18) | 13u, EncodeSelect1(0, 0), 3u,
+                // mad r1.xyz, r1.xyzx, l(2, 2, 2, 0), l(-1, -1, -1, 0)
+                (15u << 24) | 50u, EncodeDst(0, 0x7), 1u, EncodeSrc(0, 0x24), 1u, (2u << 0) | (4u << 12), twoF, twoF, twoF, zeroF, (2u << 0) | (4u << 12), negOneF, negOneF, negOneF, zeroF,
+                // dp3 r3.x, r1.xyzx, r1.xyzx; max r3.x, r3.x, l(1e-6); rsq r3.x, r3.x; mul r1.xyz, r1.xyzx, r3.xxxx
+                (7u << 24) | 16u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x24), 1u, EncodeSrc(0, 0x24), 1u,
+                (7u << 24) | 52u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x00), 3u, (1u << 0) | (4u << 12), epsF,
+                (5u << 24) | 68u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x00), 3u,
+                (7u << 24) | 56u, EncodeDst(0, 0x7), 1u, EncodeSrc(0, 0x24), 1u, EncodeSrc(0, 0x00), 3u,
+                // sample r0.xyzw, v1.xyxx, t0.xyzw, s0
+                (9u << 24) | 69u, EncodeDst(0, 0xF), 0u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 0u, (1u << 20) | (6u << 12), 0u,
+                // sample r2.xyzw, v1.xyxx, t2.xyzw, s0
+                (9u << 24) | 69u, EncodeDst(0, 0xF), 2u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 2u, (1u << 20) | (6u << 12), 0u,
+                // Optional sRGB->linear on r0.xyz via cb0[3].x (1=toLinear) / cb0[3].y (1=keep):
+                // max r0.xyz, r0.xyzx, l(0,0,0,0)
+                (10u << 24) | 52u, EncodeDst(0, 0x7), 0u, EncodeSrc(0, 0x24), 0u, (2u << 0) | (4u << 12), zeroF, zeroF, zeroF, zeroF,
+                // mad r4.xyz, r0.xyzx, l(g0), l(g1)
+                (15u << 24) | 50u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 0u, (2u << 0) | (4u << 12), g0F, g0F, g0F, zeroF, (2u << 0) | (4u << 12), g1F, g1F, g1F, zeroF,
+                // mad r4.xyz, r0.xyzx, r4.xyzx, l(g2)
+                (12u << 24) | 50u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 4u, (2u << 0) | (4u << 12), g2F, g2F, g2F, zeroF,
+                // mul r4.xyz, r0.xyzx, r4.xyzx
+                (7u << 24) | 56u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 4u,
+                // mul r4.xyz, r4.xyzx, cb0[3].xxxx
+                (8u << 24) | 56u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 4u, EncodeCbSrc(0x00), 0u, 3u,
+                // mad r0.xyz, r0.xyzx, cb0[3].yyyy, r4.xyzx
+                (10u << 24) | 50u, EncodeDst(0, 0x7), 0u, EncodeSrc(0, 0x24), 0u, EncodeCbSrc(0x55), 0u, 3u, EncodeSrc(0, 0x24), 4u,
+                // Optional sRGB->linear on r2.xyz (emission / GI):
+                (10u << 24) | 52u, EncodeDst(0, 0x7), 2u, EncodeSrc(0, 0x24), 2u, (2u << 0) | (4u << 12), zeroF, zeroF, zeroF, zeroF,
+                (15u << 24) | 50u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 2u, (2u << 0) | (4u << 12), g0F, g0F, g0F, zeroF, (2u << 0) | (4u << 12), g1F, g1F, g1F, zeroF,
+                (12u << 24) | 50u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 2u, EncodeSrc(0, 0x24), 4u, (2u << 0) | (4u << 12), g2F, g2F, g2F, zeroF,
+                (7u << 24) | 56u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 2u, EncodeSrc(0, 0x24), 4u,
+                (8u << 24) | 56u, EncodeDst(0, 0x7), 4u, EncodeSrc(0, 0x24), 4u, EncodeCbSrc(0x00), 0u, 3u,
+                (10u << 24) | 50u, EncodeDst(0, 0x7), 2u, EncodeSrc(0, 0x24), 2u, EncodeCbSrc(0x55), 0u, 3u, EncodeSrc(0, 0x24), 4u,
+                // dp3 r3.x, r1.xyzx, cb0[0].xyzx
+                (8u << 24) | 16u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x24), 1u, EncodeCbSrc(0x24), 0u, 0u,
+                // max r3.x, r3.x, l(0.0)
+                (7u << 24) | 52u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x00), 3u, (1u << 0) | (4u << 12), zeroF,
+                // mad r3.xyz, cb0[1].xyzx, r3.xxxx, cb0[2].xyzx
+                (11u << 24) | 50u, EncodeDst(0, 0x7), 3u, EncodeCbSrc(0x24), 0u, 1u, EncodeSrc(0, 0x00), 3u, EncodeCbSrc(0x24), 0u, 2u,
+                // mad o0.xyz, r0.xyzx, r3.xyzx, r2.xyzx
+                (9u << 24) | 50u, EncodeDst(2, 0x7), 0u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 3u, EncodeSrc(0, 0x24), 2u,
+                // mov o0.w, l(1.0)
+                (5u << 24) | 54u, EncodeDst(2, 0x8), 0u, (1u << 0) | (4u << 12), oneF,
+                // ret
+                (1u << 24) | 62u
+            ];
+            psWords[1] = (uint)psWords.Length;
+            return PackSkyDxbc([("ISGN", psIsgn), ("OSGN", psOsgn), ("SHDR", ToBytes(psWords))]);
+
+            static uint EncodeDst(uint regType, uint writeMask) =>
+                (1u << 20) | (regType << 12) | (writeMask << 4) | 2u;
+            static uint EncodeSrc(uint regType, uint swizzle) =>
+                (1u << 20) | (regType << 12) | (swizzle << 4) | (1u << 2) | 2u;
+            static uint EncodeSelect1(uint regType, uint comp) =>
+                (1u << 20) | (regType << 12) | (comp << 4) | (2u << 2) | 2u;
+            static uint EncodeCbSrc(uint swizzle) =>
+                (2u << 20) | (8u << 12) | (swizzle << 4) | (1u << 2) | 2u;
             static byte[] ToBytes(uint[] words)
             {
                 var bytes = new byte[words.Length * 4];

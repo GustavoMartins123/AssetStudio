@@ -463,8 +463,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // Material previews resolve each GBuffer separately. A scene resolves all its opaque materials together.
         bool hdrp = scene.PipelineKind == RenderPipelineKind.Hdrp;
-        string resolveName = hdrp ? HdrpDeferredLighting.PassName : "URP Deferred Resolve";
-        string gbufferMode = hdrp ? "GBuffer" : "UniversalGBuffer";
+        bool builtIn = scene.PipelineKind == RenderPipelineKind.BuiltIn;
+        string resolveName = hdrp ? HdrpDeferredLighting.PassName
+            : builtIn ? BuiltInRenderPipelineProvider.DeferredResolvePassName
+            : "URP Deferred Resolve";
+        string gbufferMode = hdrp ? "GBuffer"
+            : builtIn ? "Deferred"
+            : "UniversalGBuffer";
         var allDraws = scene.Operations.OfType<ShaderPreviewDraw>().ToArray();
         bool hasOnlyDrawsAndGrabs = scene.Operations.All(static op => op is ShaderPreviewDraw or ShaderPreviewGrab);
         if (!hasOnlyDrawsAndGrabs)
@@ -1248,6 +1253,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BuildObjectMatrices(NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity, NumericsMatrix4x4.Identity);
         private static readonly Lazy<(byte[] Vertex, byte[] Pixel)> SkyBackdropBytecode = new(BuildSkyBackdropDxbc);
         private static readonly Lazy<byte[]> SceneDeferredResolvePsBytecode = new(BuildSceneDeferredResolvePsDxbc);
+        private static readonly Lazy<byte[]> BuiltInSceneDeferredResolvePsBytecode = new(BuildBuiltInSceneDeferredResolvePsDxbc);
         private static readonly PreviewTextureFormat[] SceneGBufferFormats =
         [
             PreviewTextureFormat.Rgba8Unorm,
@@ -1432,6 +1438,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly List<Scene3DShaderDraw> _opaqueScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueLinearScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueDeferredScratch = new();
+        private readonly List<Scene3DShaderDraw> _builtinDeferredScratch = new();
         private readonly List<Scene3DShaderDraw> _hdrpDeferredScratch = new();
         private readonly List<Scene3DShaderDraw> _opaqueGammaScratch = new();
         private readonly List<Scene3DShaderDraw> _transparentScratch = new();
@@ -1463,7 +1470,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _gbuffer0, _gbuffer1, _gbuffer2, _gbuffer3;
         private int _gbufferWidth, _gbufferHeight;
         private GpuGraphicsPipelineHandle _gbufferResolvePipeline;
+        private GpuGraphicsPipelineHandle _builtinGbufferResolvePipeline;
         private GpuBufferHandle _gbufferResolveCb;
+        private GpuBufferHandle _builtinGbufferResolveCb;
         private GpuGraphicsPipelineHandle _hdrpResolvePipeline;
         private GpuBufferHandle _hdrpResolveCb;
         private GpuSamplerHandle _gbufferResolveSampler;
@@ -2208,6 +2217,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpShadowCastersScratch.Clear();
                 _opaqueLinearScratch.Clear();
                 _opaqueDeferredScratch.Clear();
+                _builtinDeferredScratch.Clear();
                 _hdrpDeferredScratch.Clear();
                 _hdrpDecals.Clear();
                 _hdrpDistortionScratch.Clear();
@@ -2352,7 +2362,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             }
                             else if (mat.IsDeferredGBuffer)
                             {
-                                (mat.Scene.PipelineKind == RenderPipelineKind.Hdrp ? _hdrpDeferredScratch : _opaqueDeferredScratch).Add(d);
+                                var deferredTargetList = mat.Scene.PipelineKind == RenderPipelineKind.Hdrp
+                                    ? _hdrpDeferredScratch
+                                    : mat.Scene.PipelineKind == RenderPipelineKind.BuiltIn
+                                        ? _builtinDeferredScratch
+                                        : _opaqueDeferredScratch;
+                                deferredTargetList.Add(d);
                                 if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
                             }
                             else if (mat.IsLinear)
@@ -2375,6 +2390,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 SortOpaqueDrawsRadix(_hdrpShadowCastersScratch, isShadowPass: true);
                 SortOpaqueDrawsRadix(_opaqueLinearScratch);
                 SortOpaqueDrawsRadix(_opaqueDeferredScratch);
+                SortOpaqueDrawsRadix(_builtinDeferredScratch);
                 SortOpaqueDrawsRadix(_hdrpDeferredScratch);
                 SortOpaqueDrawsRadix(_opaqueGammaScratch);
                 if (_transparentScratch.Count > 1) _transparentScratch.Sort(_transparentSortComparison);
@@ -2610,7 +2626,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (urpEvaluatedColor is { HasExtendedPostFx: true } urpExt)
                     {
                         useUrpExtendedPostFx = true;
-                        RenderUrpBloom(frameCtx, urpExt.Bloom);
+                        RenderUrpBloom(frameCtx, urpExt.Bloom, urpExt.HdrGrading);
                     }
                 }
 
