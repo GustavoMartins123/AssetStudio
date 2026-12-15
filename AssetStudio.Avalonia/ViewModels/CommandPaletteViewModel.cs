@@ -174,6 +174,10 @@ public sealed class CommandPaletteItemViewModel : ViewModelBase
         CommandPaletteItemKind.SavedFilter => "Apply Filter",
         _ => "Jump"
     };
+
+    public RelayCommand? ToggleBookmarkCommand { get; init; }
+
+    public RelayCommand? DeleteSavedFilterCommand { get; init; }
 }
 
 public sealed class CommandPaletteViewModel : ViewModelBase
@@ -198,6 +202,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
     private readonly RelayCommand _executeSelectedCommand;
     private readonly RelayCommand _toggleSelectedBookmarkCommand;
     private readonly RelayCommand _deleteSelectedSavedFilterCommand;
+    private readonly RelayCommand<CommandPaletteItemViewModel> _toggleItemBookmarkCommand;
+    private readonly RelayCommand<CommandPaletteItemViewModel> _deleteSavedFilterItemCommand;
     private readonly RelayCommand _cancelCommand;
     private readonly RelayCommand _clearQueryCommand;
     private readonly RelayCommand _cycleScopeCommand;
@@ -253,6 +259,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         _executeSelectedCommand = new RelayCommand(() => ExecuteSelected(), () => SelectedItem != null);
         _toggleSelectedBookmarkCommand = new RelayCommand(ToggleSelectedBookmark, () => SelectedItem?.CanToggleBookmark == true);
         _deleteSelectedSavedFilterCommand = new RelayCommand(DeleteSelectedSavedFilter, () => SelectedItem?.CanDeleteSavedFilter == true);
+        _toggleItemBookmarkCommand = new RelayCommand<CommandPaletteItemViewModel>(item => ToggleBookmarkForItem(item), item => item?.CanToggleBookmark == true);
+        _deleteSavedFilterItemCommand = new RelayCommand<CommandPaletteItemViewModel>(item => DeleteSavedFilterForItem(item), item => item?.CanDeleteSavedFilter == true);
         _cancelCommand = new RelayCommand(Cancel);
         _clearQueryCommand = new RelayCommand(() => QueryText = string.Empty, () => !string.IsNullOrEmpty(QueryText));
         _cycleScopeCommand = new RelayCommand(() => CycleScope(reverse: false));
@@ -264,6 +272,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
 
     public event Action<CommandPaletteSelectionResult>? SelectionCompleted;
     public event Action? RequestClose;
+    public event Action? RequestFocusSearchBox;
 
     public string DialogTitle => "Quick Search & Command Palette";
 
@@ -382,6 +391,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
     public RelayCommand ExecuteSelectedCommand => _executeSelectedCommand;
     public RelayCommand ToggleSelectedBookmarkCommand => _toggleSelectedBookmarkCommand;
     public RelayCommand DeleteSelectedSavedFilterCommand => _deleteSelectedSavedFilterCommand;
+    public RelayCommand<CommandPaletteItemViewModel> ToggleItemBookmarkCommand => _toggleItemBookmarkCommand;
+    public RelayCommand<CommandPaletteItemViewModel> DeleteSavedFilterItemCommand => _deleteSavedFilterItemCommand;
     public RelayCommand CancelCommand => _cancelCommand;
     public RelayCommand ClearQueryCommand => _clearQueryCommand;
     public RelayCommand CycleScopeCommand => _cycleScopeCommand;
@@ -575,6 +586,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             ? $"Added favorite: {asset.Name}"
             : $"Removed favorite: {asset.Name}";
 
+        RequestFocusSearchBox?.Invoke();
         return nowBookmarked;
     }
 
@@ -610,6 +622,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         var previousIndex = Results.IndexOf(item);
         RefreshResults(preserveUniqueId: null, fallbackIndex: previousIndex);
         StatusText = $"Deleted saved filter: {filterName}";
+        RequestFocusSearchBox?.Invoke();
         return true;
     }
 
@@ -1054,7 +1067,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                 var filter = candidate.SavedFilter!;
                 var subtitle = BuildSavedFilterSubtitle(filter);
                 var scopeBadge = string.IsNullOrWhiteSpace(filter.ProjectKey) ? "Global" : "Project";
-                return new CommandPaletteItemViewModel
+                CommandPaletteItemViewModel item = null!;
+                item = new CommandPaletteItemViewModel
                 {
                     Kind = CommandPaletteItemKind.SavedFilter,
                     Title = filter.Name,
@@ -1062,8 +1076,10 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                     BadgeText = "FILTER",
                     RightHintText = scopeBadge,
                     Score = candidate.Score,
-                    SavedFilterEntry = filter
+                    SavedFilterEntry = filter,
+                    DeleteSavedFilterCommand = new RelayCommand(() => DeleteSavedFilterForItem(item), () => item.CanDeleteSavedFilter)
                 };
+                return item;
             }
 
             case CommandPaletteItemKind.Favorite:
@@ -1080,7 +1096,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                     PathId = fav.PathId
                 };
                 var subtitle = BuildAssetSubtitle(fav.TypeName, fav.SourceFile, fav.Container, fav.Note);
-                return new CommandPaletteItemViewModel
+                CommandPaletteItemViewModel item = null!;
+                item = new CommandPaletteItemViewModel
                 {
                     Kind = CommandPaletteItemKind.Favorite,
                     Title = string.IsNullOrWhiteSpace(fav.Name) ? $"PathID {fav.PathId}" : fav.Name,
@@ -1089,8 +1106,10 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                     RightHintText = fav.PathId != 0 ? $"#{fav.PathId.ToString(CultureInfo.InvariantCulture)}" : fav.TypeName,
                     Score = candidate.Score,
                     IsBookmarked = true,
-                    AssetDescriptor = descriptor
+                    AssetDescriptor = descriptor,
+                    ToggleBookmarkCommand = new RelayCommand(() => ToggleBookmarkForItem(item), () => item.CanToggleBookmark)
                 };
+                return item;
             }
 
             case CommandPaletteItemKind.Recent:
@@ -1107,7 +1126,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                     PathId = recent.PathId
                 };
                 var subtitle = BuildAssetSubtitle(recent.TypeName, recent.SourceFile, recent.Container, note: null);
-                return new CommandPaletteItemViewModel
+                CommandPaletteItemViewModel item = null!;
+                item = new CommandPaletteItemViewModel
                 {
                     Kind = CommandPaletteItemKind.Recent,
                     Title = string.IsNullOrWhiteSpace(recent.Name) ? $"PathID {recent.PathId}" : recent.Name,
@@ -1116,15 +1136,18 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                     RightHintText = recent.PathId != 0 ? $"#{recent.PathId.ToString(CultureInfo.InvariantCulture)}" : recent.TypeName,
                     Score = candidate.Score,
                     IsBookmarked = candidate.IsBookmarked,
-                    AssetDescriptor = descriptor
+                    AssetDescriptor = descriptor,
+                    ToggleBookmarkCommand = new RelayCommand(() => ToggleBookmarkForItem(item), () => item.CanToggleBookmark)
                 };
+                return item;
             }
 
             default:
             {
                 var asset = _assetSource.Materialize(candidate.AssetIndex);
                 var subtitle = BuildAssetSubtitle(asset.TypeName, asset.SourceFile, asset.Container, note: null);
-                return new CommandPaletteItemViewModel
+                CommandPaletteItemViewModel item = null!;
+                item = new CommandPaletteItemViewModel
                 {
                     Kind = CommandPaletteItemKind.Asset,
                     Title = string.IsNullOrWhiteSpace(asset.Name) ? $"PathID {asset.PathId}" : asset.Name,
@@ -1133,8 +1156,10 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                     RightHintText = asset.PathId != 0 ? $"#{asset.PathId.ToString(CultureInfo.InvariantCulture)}" : asset.TypeName,
                     Score = candidate.Score,
                     IsBookmarked = candidate.IsBookmarked,
-                    AssetDescriptor = asset
+                    AssetDescriptor = asset,
+                    ToggleBookmarkCommand = new RelayCommand(() => ToggleBookmarkForItem(item), () => item.CanToggleBookmark)
                 };
+                return item;
             }
         }
     }

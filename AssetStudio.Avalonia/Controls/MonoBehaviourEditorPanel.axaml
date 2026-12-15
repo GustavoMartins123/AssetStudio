@@ -197,13 +197,13 @@
                         Padding="8,5"
                         FontSize="11.5"
                         Margin="0,0,5,4"
-                        Click="OnImportJsonClicked" />
+                        Command="{Binding ImportJsonCommand}" />
                 <Button Content="Export JSON..."
                         Padding="8,5"
                         FontSize="11.5"
                         Margin="0,0,5,4"
                         IsEnabled="{Binding CanSave}"
-                        Click="OnExportJsonClicked" />
+                        Command="{Binding ExportJsonCommand}" />
                 <Button Content="Reset All"
                         Padding="8,5"
                         FontSize="11.5"

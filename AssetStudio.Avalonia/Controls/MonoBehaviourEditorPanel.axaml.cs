@@ -1,123 +1,110 @@
 #nullable enable
 using System;
-using System.Linq;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.ViewModels;
+using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia.Controls;
 
 public sealed partial class MonoBehaviourEditorPanel : UserControl
 {
+    private MonoBehaviourEditorViewModel? _boundViewModel;
+
     public MonoBehaviourEditorPanel()
     {
         InitializeComponent();
     }
 
-    private MonoBehaviourEditorViewModel? ViewModel => DataContext as MonoBehaviourEditorViewModel;
-
-    private async void OnImportJsonClicked(object? sender, RoutedEventArgs e)
+    protected override void OnDataContextChanged(EventArgs e)
     {
-        var vm = ViewModel;
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (vm == null || topLevel == null)
+        base.OnDataContextChanged(e);
+        RebindViewModel(DataContext as MonoBehaviourEditorViewModel);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        RebindViewModel(DataContext as MonoBehaviourEditorViewModel);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        RebindViewModel(null);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void RebindViewModel(MonoBehaviourEditorViewModel? next)
+    {
+        if (ReferenceEquals(_boundViewModel, next))
         {
             return;
         }
 
-        try
+        if (_boundViewModel != null)
         {
-            var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = $"Import Field Patch (.json / .txt) for '{vm.AssetName}'",
-                AllowMultiple = false,
-                FileTypeFilter = new[]
-                {
-                    new FilePickerFileType("Patch Files (JSON / key=value)") { Patterns = new[] { "*.json", "*.txt", "*.cfg", "*.ini" } },
-                    FilePickerFileTypes.All
-                }
-            });
-
-            if (files == null || files.Count == 0)
-            {
-                return;
-            }
-
-            string path = files[0].Path.LocalPath;
-            if (!string.IsNullOrWhiteSpace(path))
-            {
-                var (applied, unmatched) = vm.ApplyPatchesFromFile(path);
-                if (unmatched.Count > 0)
-                {
-                    string preview = string.Join(", ", unmatched.Count <= 8 ? unmatched : unmatched.Take(8));
-                    if (unmatched.Count > 8)
-                    {
-                        preview += $" (+{unmatched.Count - 8} more)";
-                    }
-
-                    await ShowPanelMessageAsync(
-                        "Import MonoBehaviour Patch",
-                        $"Applied {applied} field patch(es).\n\n" +
-                        $"{unmatched.Count} field path(s) in the patch file were not found in this MonoBehaviour:\n{preview}");
-                }
-            }
+            if (_boundViewModel.PickImportPatchFileAsync == PickImportPatchFileAsync)
+                _boundViewModel.PickImportPatchFileAsync = null;
+            if (_boundViewModel.PickExportJsonFileAsync == PickExportJsonFileAsync)
+                _boundViewModel.PickExportJsonFileAsync = null;
+            if (_boundViewModel.ShowMessageAsync == ShowPanelMessageAsync)
+                _boundViewModel.ShowMessageAsync = null;
         }
-        catch (Exception ex)
+
+        _boundViewModel = next;
+
+        if (_boundViewModel != null)
         {
-            await ShowPanelMessageAsync(
-                "Import MonoBehaviour Patch",
-                $"Failed to import MonoBehaviour patch:\n\n{ex.Message}");
+            _boundViewModel.PickImportPatchFileAsync ??= PickImportPatchFileAsync;
+            _boundViewModel.PickExportJsonFileAsync ??= PickExportJsonFileAsync;
+            _boundViewModel.ShowMessageAsync ??= ShowPanelMessageAsync;
         }
     }
 
-    private async void OnExportJsonClicked(object? sender, RoutedEventArgs e)
+    private async Task<string?> PickImportPatchFileAsync(string title)
     {
-        var vm = ViewModel;
         var topLevel = TopLevel.GetTopLevel(this);
-        if (vm == null || topLevel == null)
+        if (topLevel == null)
         {
-            return;
+            return null;
         }
 
-        try
+        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            string safeName = AssetExportHelper.FixFileName(vm.AssetName);
-            if (string.IsNullOrWhiteSpace(safeName))
+            Title = title,
+            AllowMultiple = false,
+            FileTypeFilter = new[]
             {
-                safeName = "monobehaviour";
+                new FilePickerFileType("Patch Files (JSON / key=value)") { Patterns = new[] { "*.json", "*.txt", "*.cfg", "*.ini" } },
+                FilePickerFileTypes.All
             }
+        });
 
-            var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
-            {
-                Title = "Export MonoBehaviour Patch JSON",
-                SuggestedFileName = $"{safeName}_patch.json",
-                DefaultExtension = "json",
-                FileTypeChoices = new[]
-                {
-                    new FilePickerFileType("MonoBehaviour Patch JSON") { Patterns = new[] { "*.json" } },
-                    FilePickerFileTypes.All
-                }
-            });
+        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+    }
 
-            if (file == null)
-            {
-                return;
-            }
-
-            string path = file.Path.LocalPath;
-            if (!string.IsNullOrWhiteSpace(path))
-            {
-                vm.ExportPatchesToJsonFile(path);
-            }
-        }
-        catch (Exception ex)
+    private async Task<string?> PickExportJsonFileAsync(string title, string suggestedFileName)
+    {
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel == null)
         {
-            await ShowPanelMessageAsync(
-                "Export MonoBehaviour Patch JSON",
-                $"Failed to export MonoBehaviour patch JSON:\n\n{ex.Message}");
+            return null;
         }
+
+        var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = title,
+            SuggestedFileName = suggestedFileName,
+            DefaultExtension = "json",
+            FileTypeChoices = new[]
+            {
+                new FilePickerFileType("MonoBehaviour Patch JSON") { Patterns = new[] { "*.json" } },
+                FilePickerFileTypes.All
+            }
+        });
+
+        return file?.Path.LocalPath;
     }
 
     private async Task ShowPanelMessageAsync(string title, string message)

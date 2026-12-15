@@ -2,6 +2,8 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -54,6 +56,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _originalThumbnailPngBytes = originalThumbnailPngBytes is { Length: > 0 } ? originalThumbnailPngBytes : null;
             _isDockedMode = isDockedMode;
 
+            ChooseReplacementImageCommand = new AsyncRelayCommand(ChooseReplacementImageInteractiveAsync);
             ResetAllCommand = new RelayCommand(ClearReplacementImage, () => HasReplacementImage);
             QueueCommand = new RelayCommand(QueueAndClose, () => CanSave);
             SaveCommand = new RelayCommand(SaveAndClose, () => CanSave);
@@ -63,6 +66,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action? LivePreviewChanged;
 
         public event Action<bool>? RequestClose;
+
+        public Func<string, Task<string?>>? PickReplacementImageFileAsync { get; set; }
+
+        public Func<string, Task<(byte[]? ThumbnailPng, int Width, int Height)?>>? DecodeReplacementImageAsync { get; set; }
+
+        public Func<string, string, Task>? ShowErrorAsync { get; set; }
 
         public string AssetName { get; }
 
@@ -186,6 +195,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string? ConfirmedReplacementFilePath { get; private set; }
 
+        public AsyncRelayCommand ChooseReplacementImageCommand { get; }
+
         public RelayCommand ResetAllCommand { get; }
 
         public RelayCommand QueueCommand { get; }
@@ -257,6 +268,50 @@ namespace AssetStudio.Avalonia.ViewModels
             ResetAllCommand.NotifyCanExecuteChanged();
             QueueCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
+        }
+
+        private async Task ChooseReplacementImageInteractiveAsync()
+        {
+            const int replacementThumbnailMaxDimension = 160;
+
+            var picker = PickReplacementImageFileAsync;
+            if (picker == null)
+            {
+                return;
+            }
+
+            try
+            {
+                string? filePath = await picker($"Choose Replacement Image for '{AssetName}'");
+                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                {
+                    return;
+                }
+
+                var decoder = DecodeReplacementImageAsync;
+                var decoded = decoder != null
+                    ? await decoder(filePath)
+                    : await Task.Run(() => ImageThumbnailHelper.DecodeLocalImageThumbnail(filePath, replacementThumbnailMaxDimension));
+                if (decoded == null)
+                {
+                    StatusText = $"Could not decode image '{Path.GetFileName(filePath)}'.";
+                    if (ShowErrorAsync != null)
+                    {
+                        await ShowErrorAsync("Choose Replacement Image", $"Could not decode image file:\n\n{filePath}");
+                    }
+                    return;
+                }
+
+                SetReplacementImage(filePath, decoded.Value.Width, decoded.Value.Height, decoded.Value.ThumbnailPng);
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Failed to load replacement image: {ex.Message}";
+                if (ShowErrorAsync != null)
+                {
+                    await ShowErrorAsync("Choose Replacement Image", $"Failed to load replacement image:\n\n{ex.Message}");
+                }
+            }
         }
 
         private void QueueAndClose()

@@ -160,7 +160,7 @@
                                 Padding="12,7"
                                 FontSize="12"
                                 FontWeight="SemiBold"
-                                Click="OnChooseReplacementMeshClicked" />
+                                Command="{Binding ChooseReplacementMeshCommand}" />
 
                         <TextBlock Text="Imports glTF 2.0 (.glb / .gltf) triangle meshes and converts coordinates automatically for Unity. Original game files are never modified."
                                    FontSize="10.5"

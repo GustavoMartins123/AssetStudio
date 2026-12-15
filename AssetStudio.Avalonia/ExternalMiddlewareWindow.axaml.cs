@@ -10,7 +10,6 @@ using AssetStudio.Avalonia.Services.Audio;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
-using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using FFmpegVideoPlayer.Core;
@@ -56,6 +55,11 @@ public sealed partial class ExternalMiddlewareWindow : Window
         ViewModel.ShowErrorAsync = ShowErrorAsync;
         ViewModel.OpenFolderInShell = OpenFolderInShell;
         ViewModel.DispatchToUi = action => Dispatcher.UIThread.Post(action);
+        ViewModel.ToggleAudioPlayPauseAsync = ToggleAudioPlayPauseAsync;
+        ViewModel.StopAudioPlayback = StopAudioPlayback;
+        ViewModel.ToggleVideoPlayPauseAsync = ToggleVideoPlayPauseAsync;
+        ViewModel.StopVideoPlayback = StopVideoPlayback;
+        ViewModel.PrepareVideoPreviewInteractiveAsync = () => EnsureVideoPreviewPreparedAndOpenedAsync(autoPlay: false);
         ViewModel.RequestClose += OnRequestClose;
         ViewModel.PreviewSelectionChanged += OnPreviewSelectionChanged;
 
@@ -95,6 +99,11 @@ public sealed partial class ExternalMiddlewareWindow : Window
         ViewModel.ShowErrorAsync = null;
         ViewModel.OpenFolderInShell = null;
         ViewModel.DispatchToUi = null;
+        ViewModel.ToggleAudioPlayPauseAsync = null;
+        ViewModel.StopAudioPlayback = null;
+        ViewModel.ToggleVideoPlayPauseAsync = null;
+        ViewModel.StopVideoPlayback = null;
+        ViewModel.PrepareVideoPreviewInteractiveAsync = null;
 
         CleanupPlaybackAndTempFiles();
         ViewModel.Dispose();
@@ -201,23 +210,6 @@ public sealed partial class ExternalMiddlewareWindow : Window
     }
 
     #region Audio Preview Playback
-
-    private async void AudioPlayPauseButton_Click(object? sender, RoutedEventArgs e)
-    {
-        try
-        {
-            await ToggleAudioPlayPauseAsync();
-        }
-        catch (Exception ex)
-        {
-            ViewModel.StatusText = $"Audio preview error: {ex.Message}";
-        }
-    }
-
-    private void AudioStopButton_Click(object? sender, RoutedEventArgs e)
-    {
-        StopAudioPlayback();
-    }
 
     private void AudioVolumeSlider_ValueChanged(object? sender, RangeBaseValueChangedEventArgs e)
     {
@@ -389,7 +381,7 @@ public sealed partial class ExternalMiddlewareWindow : Window
         _audioLoadCts = loadCts;
         var token = loadCts.Token;
 
-        SetAudioButtonsEnabled(false);
+        ViewModel.IsAudioLoading = true;
         try
         {
             var service = EnsureAudioPlaybackService();
@@ -477,7 +469,7 @@ public sealed partial class ExternalMiddlewareWindow : Window
         {
             if (!_isClosed)
             {
-                SetAudioButtonsEnabled(ViewModel.CanPlaySelectedStream);
+                ViewModel.IsAudioLoading = false;
             }
         }
     }
@@ -549,44 +541,9 @@ public sealed partial class ExternalMiddlewareWindow : Window
         }
     }
 
-    private void SetAudioButtonsEnabled(bool enabled)
-    {
-        if (AudioPlayPauseButton != null) AudioPlayPauseButton.IsEnabled = enabled;
-        if (AudioStopButton != null) AudioStopButton.IsEnabled = enabled;
-    }
-
     #endregion
 
     #region Video Preview Playback
-
-    private async void VideoPlayPauseButton_Click(object? sender, RoutedEventArgs e)
-    {
-        try
-        {
-            await ToggleVideoPlayPauseAsync();
-        }
-        catch (Exception ex)
-        {
-            ViewModel.StatusText = $"Video preview error: {ex.Message}";
-        }
-    }
-
-    private async void VideoPrepareButton_Click(object? sender, RoutedEventArgs e)
-    {
-        try
-        {
-            await EnsureVideoPreviewPreparedAndOpenedAsync(autoPlay: false);
-        }
-        catch (Exception ex)
-        {
-            ViewModel.StatusText = $"Video preview preparation error: {ex.Message}";
-        }
-    }
-
-    private void VideoStopButton_Click(object? sender, RoutedEventArgs e)
-    {
-        StopVideoPlayback();
-    }
 
     private void VideoVolumeSlider_ValueChanged(object? sender, RangeBaseValueChangedEventArgs e)
     {
@@ -716,7 +673,7 @@ public sealed partial class ExternalMiddlewareWindow : Window
         _videoLoadCts = loadCts;
         var token = loadCts.Token;
 
-        SetVideoButtonsEnabled(false);
+        ViewModel.IsVideoLoading = true;
         try
         {
             string? previousTempPath = ViewModel.ActiveVideoPreviewIsTemporary ? ViewModel.ActiveVideoPreviewPath : null;
@@ -792,7 +749,7 @@ public sealed partial class ExternalMiddlewareWindow : Window
         {
             if (!_isClosed)
             {
-                SetVideoButtonsEnabled(ViewModel.CanPreviewVideo);
+                ViewModel.IsVideoLoading = false;
             }
         }
     }
@@ -870,13 +827,6 @@ public sealed partial class ExternalMiddlewareWindow : Window
         {
             _isUpdatingVideoSlider = false;
         }
-    }
-
-    private void SetVideoButtonsEnabled(bool enabled)
-    {
-        if (VideoPlayPauseButton != null) VideoPlayPauseButton.IsEnabled = enabled;
-        if (VideoStopButton != null) VideoStopButton.IsEnabled = enabled;
-        if (VideoPrepareButton != null) VideoPrepareButton.IsEnabled = enabled;
     }
 
     #endregion

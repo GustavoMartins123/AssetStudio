@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Editing;
 using UnityColor = AssetStudio.Color;
@@ -2332,6 +2333,11 @@ namespace AssetStudio.Avalonia.ViewModels
             AddScalarCommand = new RelayCommand(AddScalar, CanAddScalar);
             AddTextureSlotCommand = new RelayCommand(AddTextureSlot, CanAddTextureSlot);
             AddKeywordCommand = new RelayCommand(AddKeyword, CanAddKeyword);
+            ImportJsonCommand = new AsyncRelayCommand(ImportJsonInteractiveAsync);
+            ExportJsonCommand = new AsyncRelayCommand(ExportJsonInteractiveAsync, () => CanExportJson);
+            ReplaceSlotImageCommand = new AsyncRelayCommand<MaterialTextureRowViewModel>(
+                ReplaceSlotImageInteractiveAsync,
+                row => row != null && row.CanReplaceLocalImage);
             ResetAllCommand = new RelayCommand(ResetAll, () => PendingChangeCount > 0 || HasValidationErrors);
             QueueCommand = new RelayCommand(QueueAndClose, () => CanSave);
             SaveCommand = new RelayCommand(SaveAndClose, () => CanSave);
@@ -2343,6 +2349,16 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action<bool>? RequestClose;
 
         public event Action? LivePreviewChanged;
+
+        public Func<string, Task<string?>>? PickImportJsonFileAsync { get; set; }
+
+        public Func<string, string, Task<string?>>? PickExportJsonFileAsync { get; set; }
+
+        public Func<string, Task<string?>>? PickReplacementImageFileAsync { get; set; }
+
+        public Func<string, Task<(byte[]? ThumbnailPng, int Width, int Height)?>>? DecodeReplacementImageAsync { get; set; }
+
+        public Func<string, string, Task>? ShowErrorAsync { get; set; }
 
         public MaterialEditorSnapshot Snapshot => _snapshot;
 
@@ -2740,6 +2756,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand AddTextureSlotCommand { get; }
 
         public RelayCommand AddKeywordCommand { get; }
+
+        public AsyncRelayCommand ImportJsonCommand { get; }
+
+        public AsyncRelayCommand ExportJsonCommand { get; }
+
+        public AsyncRelayCommand<MaterialTextureRowViewModel> ReplaceSlotImageCommand { get; }
 
         public RelayCommand ResetAllCommand { get; }
 
@@ -3924,6 +3946,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
             OnPropertyChanged(nameof(CanSave));
             OnPropertyChanged(nameof(CanExportJson));
+            ExportJsonCommand.NotifyCanExecuteChanged();
+            ReplaceSlotImageCommand.NotifyCanExecuteChanged();
             QueueCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
             ResetAllCommand.NotifyCanExecuteChanged();
@@ -3935,6 +3959,109 @@ namespace AssetStudio.Avalonia.ViewModels
             if (!_suppressUpdates)
             {
                 LivePreviewChanged?.Invoke();
+            }
+        }
+
+        private async Task ImportJsonInteractiveAsync()
+        {
+            var picker = PickImportJsonFileAsync;
+            if (picker == null)
+            {
+                return;
+            }
+
+            try
+            {
+                string? path = await picker($"Import Material Patch JSON for '{MaterialName}'");
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    ApplySpecFromJsonFile(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Failed to import Material patch JSON: {ex.Message}";
+                if (ShowErrorAsync != null)
+                {
+                    await ShowErrorAsync("Import Material Patch JSON", $"Failed to import Material patch JSON:\n\n{ex.Message}");
+                }
+            }
+        }
+
+        private async Task ExportJsonInteractiveAsync()
+        {
+            var picker = PickExportJsonFileAsync;
+            if (picker == null || !CanExportJson)
+            {
+                return;
+            }
+
+            try
+            {
+                string safeName = AssetExportHelper.FixFileName(MaterialName);
+                if (string.IsNullOrWhiteSpace(safeName))
+                {
+                    safeName = "material";
+                }
+
+                string? path = await picker("Export Material Patch JSON", $"{safeName}_patch.json");
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    ExportSpecToJsonFile(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Failed to export Material patch JSON: {ex.Message}";
+                if (ShowErrorAsync != null)
+                {
+                    await ShowErrorAsync("Export Material Patch JSON", $"Failed to export Material patch JSON:\n\n{ex.Message}");
+                }
+            }
+        }
+
+        private async Task ReplaceSlotImageInteractiveAsync(MaterialTextureRowViewModel? row)
+        {
+            const int replacementThumbnailMaxDimension = 72;
+
+            var picker = PickReplacementImageFileAsync;
+            if (row == null || !row.CanReplaceLocalImage || picker == null)
+            {
+                return;
+            }
+
+            try
+            {
+                string? filePath = await picker($"Select replacement image for '{row.PropertyName}' ({row.ResolvedTextureName})");
+                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                {
+                    return;
+                }
+
+                var decoder = DecodeReplacementImageAsync;
+                var decoded = decoder != null
+                    ? await decoder(filePath)
+                    : await Task.Run(() => ImageThumbnailHelper.DecodeLocalImageThumbnail(filePath, replacementThumbnailMaxDimension));
+                if (decoded == null)
+                {
+                    StatusText = $"Could not decode image file: {Path.GetFileName(filePath)}";
+                    if (ShowErrorAsync != null)
+                    {
+                        await ShowErrorAsync("Replace Slot Image", $"Could not decode image file:\n\n{filePath}");
+                    }
+                    return;
+                }
+
+                row.SetLocalReplacementImage(filePath, decoded.Value.ThumbnailPng, decoded.Value.Width, decoded.Value.Height);
+                StatusText = $"Staged local image '{Path.GetFileName(filePath)}' ({decoded.Value.Width}×{decoded.Value.Height}) for {row.PropertyName}.";
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Failed to load replacement image: {ex.Message}";
+                if (ShowErrorAsync != null)
+                {
+                    await ShowErrorAsync("Replace Slot Image", $"Failed to load replacement image:\n\n{ex.Message}");
+                }
             }
         }
 

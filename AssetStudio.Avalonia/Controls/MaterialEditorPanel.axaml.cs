@@ -3,16 +3,15 @@ using System;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Data.Converters;
-using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Media.Immutable;
 using Avalonia.Platform.Storage;
-using Avalonia.VisualTree;
 using SkiaSharp;
 
 namespace AssetStudio.Avalonia.Controls;
@@ -22,6 +21,8 @@ public sealed partial class MaterialEditorPanel : UserControl
     private const int ReplacementThumbnailMaxDimension = 72;
 
     private static readonly ConditionalWeakTable<byte[], Bitmap?> DecodedThumbnailCache = new();
+
+    private MaterialEditorViewModel? _boundViewModel;
 
     public static readonly IValueConverter PreviewColorToBrushConverter =
         new FuncValueConverter<PreviewRgbaColor, IBrush>(static c =>
@@ -60,218 +61,132 @@ public sealed partial class MaterialEditorPanel : UserControl
         InitializeComponent();
     }
 
-    private MaterialEditorViewModel? ViewModel => DataContext as MaterialEditorViewModel;
-
-    private async void OnImportJsonClicked(object? sender, RoutedEventArgs e)
+    protected override void OnDataContextChanged(EventArgs e)
     {
-        var vm = ViewModel;
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (vm == null || topLevel == null)
+        base.OnDataContextChanged(e);
+        RebindViewModel(DataContext as MaterialEditorViewModel);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        RebindViewModel(DataContext as MaterialEditorViewModel);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        RebindViewModel(null);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void RebindViewModel(MaterialEditorViewModel? next)
+    {
+        if (ReferenceEquals(_boundViewModel, next))
         {
             return;
         }
 
-        try
+        if (_boundViewModel != null)
         {
-            var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = $"Import Material Patch JSON for '{vm.MaterialName}'",
-                AllowMultiple = false,
-                FileTypeFilter = new[]
-                {
-                    new FilePickerFileType("Material Patch JSON") { Patterns = new[] { "*.json" } },
-                    FilePickerFileTypes.All
-                }
-            });
-
-            if (files == null || files.Count == 0)
-            {
-                return;
-            }
-
-            string path = files[0].Path.LocalPath;
-            if (!string.IsNullOrWhiteSpace(path))
-            {
-                vm.ApplySpecFromJsonFile(path);
-            }
+            if (_boundViewModel.PickImportJsonFileAsync == PickImportJsonFileAsync)
+                _boundViewModel.PickImportJsonFileAsync = null;
+            if (_boundViewModel.PickExportJsonFileAsync == PickExportJsonFileAsync)
+                _boundViewModel.PickExportJsonFileAsync = null;
+            if (_boundViewModel.PickReplacementImageFileAsync == PickReplacementImageFileAsync)
+                _boundViewModel.PickReplacementImageFileAsync = null;
+            if (_boundViewModel.DecodeReplacementImageAsync == DecodeLocalReplacementThumbnailAsync)
+                _boundViewModel.DecodeReplacementImageAsync = null;
+            if (_boundViewModel.ShowErrorAsync == ShowPanelErrorAsync)
+                _boundViewModel.ShowErrorAsync = null;
         }
-        catch (Exception ex)
+
+        _boundViewModel = next;
+
+        if (_boundViewModel != null)
         {
-            await ShowPanelErrorAsync("Import Material Patch JSON", $"Failed to import Material patch JSON:\n\n{ex.Message}");
+            _boundViewModel.PickImportJsonFileAsync ??= PickImportJsonFileAsync;
+            _boundViewModel.PickExportJsonFileAsync ??= PickExportJsonFileAsync;
+            _boundViewModel.PickReplacementImageFileAsync ??= PickReplacementImageFileAsync;
+            _boundViewModel.DecodeReplacementImageAsync ??= DecodeLocalReplacementThumbnailAsync;
+            _boundViewModel.ShowErrorAsync ??= ShowPanelErrorAsync;
         }
     }
 
-    private async void OnExportJsonClicked(object? sender, RoutedEventArgs e)
+    private async Task<string?> PickImportJsonFileAsync(string title)
     {
-        var vm = ViewModel;
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (vm == null || topLevel == null)
-        {
-            return;
-        }
-
-        try
-        {
-            string safeName = AssetExportHelper.FixFileName(vm.MaterialName);
-            if (string.IsNullOrWhiteSpace(safeName))
-            {
-                safeName = "material";
-            }
-
-            var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
-            {
-                Title = "Export Material Patch JSON",
-                SuggestedFileName = $"{safeName}_patch.json",
-                DefaultExtension = "json",
-                FileTypeChoices = new[]
-                {
-                    new FilePickerFileType("Material Patch JSON") { Patterns = new[] { "*.json" } },
-                    FilePickerFileTypes.All
-                }
-            });
-
-            if (file == null)
-            {
-                return;
-            }
-
-            string path = file.Path.LocalPath;
-            if (!string.IsNullOrWhiteSpace(path))
-            {
-                vm.ExportSpecToJsonFile(path);
-            }
-        }
-        catch (Exception ex)
-        {
-            await ShowPanelErrorAsync("Export Material Patch JSON", $"Failed to export Material patch JSON:\n\n{ex.Message}");
-        }
-    }
-
-    private async void OnReplaceSlotImageClicked(object? sender, RoutedEventArgs e)
-    {
-        if (sender is not Control { DataContext: MaterialTextureRowViewModel row })
-        {
-            return;
-        }
-
         var topLevel = TopLevel.GetTopLevel(this);
         if (topLevel == null)
-        {
-            return;
-        }
-
-        try
-        {
-            var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = $"Select replacement image for '{row.PropertyName}' ({row.ResolvedTextureName})",
-                AllowMultiple = false,
-                FileTypeFilter = new[]
-                {
-                    new FilePickerFileType("Image Files") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp" } },
-                    FilePickerFileTypes.All
-                }
-            });
-
-            if (files == null || files.Count == 0)
-            {
-                return;
-            }
-
-            string filePath = files[0].Path.LocalPath;
-            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-            {
-                return;
-            }
-
-            var decoded = await Task.Run(() => DecodeLocalReplacementThumbnail(filePath, ReplacementThumbnailMaxDimension));
-            if (decoded == null)
-            {
-                await ShowPanelErrorAsync("Replace Slot Image", $"Could not decode image file:\n\n{filePath}");
-                return;
-            }
-
-            row.SetLocalReplacementImage(filePath, decoded.Value.ThumbnailPng, decoded.Value.Width, decoded.Value.Height);
-            if (ViewModel != null)
-            {
-                ViewModel.StatusText = $"Staged local image '{Path.GetFileName(filePath)}' ({decoded.Value.Width}×{decoded.Value.Height}) for {row.PropertyName}.";
-            }
-        }
-        catch (Exception ex)
-        {
-            await ShowPanelErrorAsync("Replace Slot Image", $"Failed to load replacement image:\n\n{ex.Message}");
-        }
-    }
-
-    private void OnPickTextureChoiceClicked(object? sender, RoutedEventArgs e)
-    {
-        if (sender is not Control control || control.DataContext is not MaterialTextureChoice choice)
-        {
-            return;
-        }
-
-        var row = FindAncestorTextureRow(control);
-        row?.SelectTextureChoice(choice);
-    }
-
-    private static MaterialTextureRowViewModel? FindAncestorTextureRow(Visual start)
-    {
-        for (Visual? current = start.GetVisualParent(); current != null; current = current.GetVisualParent())
-        {
-            if (current is StyledElement { DataContext: MaterialTextureRowViewModel row })
-            {
-                return row;
-            }
-        }
-
-        return null;
-    }
-
-    private static (byte[]? ThumbnailPng, int Width, int Height)? DecodeLocalReplacementThumbnail(string filePath, int maxDim)
-    {
-        using var sourceBitmap = SKBitmap.Decode(filePath);
-        if (sourceBitmap == null || sourceBitmap.Width <= 0 || sourceBitmap.Height <= 0)
         {
             return null;
         }
 
-        int width = sourceBitmap.Width;
-        int height = sourceBitmap.Height;
+        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = title,
+            AllowMultiple = false,
+            FileTypeFilter = new[]
+            {
+                new FilePickerFileType("Material Patch JSON") { Patterns = new[] { "*.json" } },
+                FilePickerFileTypes.All
+            }
+        });
 
-        byte[]? pngBytes = EncodeDownscaledPng(sourceBitmap, maxDim);
-        return (pngBytes, width, height);
+        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+    }
+
+    private async Task<string?> PickExportJsonFileAsync(string title, string suggestedFileName)
+    {
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel == null)
+        {
+            return null;
+        }
+
+        var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = title,
+            SuggestedFileName = suggestedFileName,
+            DefaultExtension = "json",
+            FileTypeChoices = new[]
+            {
+                new FilePickerFileType("Material Patch JSON") { Patterns = new[] { "*.json" } },
+                FilePickerFileTypes.All
+            }
+        });
+
+        return file?.Path.LocalPath;
+    }
+
+    private async Task<string?> PickReplacementImageFileAsync(string title)
+    {
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel == null)
+        {
+            return null;
+        }
+
+        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = title,
+            AllowMultiple = false,
+            FileTypeFilter = new[]
+            {
+                new FilePickerFileType("Image Files") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp" } },
+                FilePickerFileTypes.All
+            }
+        });
+
+        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+    }
+
+    private static Task<(byte[]? ThumbnailPng, int Width, int Height)?> DecodeLocalReplacementThumbnailAsync(string filePath)
+    {
+        return Task.Run(() => ImageThumbnailHelper.DecodeLocalImageThumbnail(filePath, ReplacementThumbnailMaxDimension));
     }
 
     internal static byte[]? EncodeDownscaledPng(SKBitmap sourceBitmap, int maxDim)
     {
-        if (sourceBitmap == null || sourceBitmap.Width <= 0 || sourceBitmap.Height <= 0)
-        {
-            return null;
-        }
-
-        int targetW = sourceBitmap.Width;
-        int targetH = sourceBitmap.Height;
-        SKBitmap? resized = null;
-        try
-        {
-            if (targetW > maxDim || targetH > maxDim)
-            {
-                double scale = Math.Min((double)maxDim / targetW, (double)maxDim / targetH);
-                targetW = Math.Max(1, (int)Math.Round(targetW * scale));
-                targetH = Math.Max(1, (int)Math.Round(targetH * scale));
-                var info = new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-                resized = sourceBitmap.Resize(info, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
-            }
-
-            var toEncode = resized ?? sourceBitmap;
-            using var image = SKImage.FromBitmap(toEncode);
-            using var data = image?.Encode(SKEncodedImageFormat.Png, 85);
-            return data?.ToArray();
-        }
-        finally
-        {
-            resized?.Dispose();
-        }
+        return ImageThumbnailHelper.EncodeDownscaledPng(sourceBitmap, maxDim);
     }
 
     private async Task ShowPanelErrorAsync(string title, string message)

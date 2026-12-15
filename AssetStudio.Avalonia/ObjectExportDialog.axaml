@@ -1,29 +1,56 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AssetStudio.Avalonia.ViewModels"
         x:Class="AssetStudio.Avalonia.ObjectExportDialog"
+        x:CompileBindings="True"
+        x:DataType="vm:ObjectExportDialogViewModel"
         Title="Export selected object" Width="620" Height="540"
         MinWidth="440" MinHeight="320" WindowStartupLocation="CenterOwner">
     <DockPanel Margin="18">
         <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Spacing="8"
                     HorizontalAlignment="Right" Margin="0,14,0,0">
-            <Button Content="Cancel" IsCancel="True" Click="CancelClick" />
-            <Button Content="Choose output folder..." IsDefault="True" Click="ExportClick" />
+            <Button Content="Cancel" IsCancel="True" Command="{Binding CancelCommand}" />
+            <Button Content="Choose output folder..." IsDefault="True" Command="{Binding ExportCommand}" />
         </StackPanel>
         <ScrollViewer>
             <StackPanel Spacing="6">
                 <TextBlock Text="Primary object" />
-                <ComboBox x:Name="Primary" HorizontalAlignment="Stretch" SelectionChanged="PrimaryChanged" />
+                <ComboBox x:Name="Primary"
+                          HorizontalAlignment="Stretch"
+                          ItemsSource="{Binding PrimaryItems}"
+                          SelectedItem="{Binding SelectedPrimary, Mode=TwoWay}" />
                 <TextBlock Text="Export mode" Margin="0,8,0,0" />
-                <ComboBox x:Name="Mode" HorizontalAlignment="Stretch" SelectionChanged="ModeChanged" />
-                <StackPanel x:Name="ExtrasPanel" Spacing="4" Margin="0,8,0,0">
+                <ComboBox x:Name="Mode"
+                          HorizontalAlignment="Stretch"
+                          ItemsSource="{Binding AvailableModes}"
+                          SelectedItem="{Binding SelectedMode, Mode=TwoWay}" />
+                <StackPanel x:Name="ExtrasPanel"
+                            Spacing="4"
+                            Margin="0,8,0,0"
+                            IsVisible="{Binding IsExtrasPanelVisible}">
                     <TextBlock Text="Additional assets from your selection" />
-                    <ListBox x:Name="Extras" SelectionMode="Multiple,Toggle" MaxHeight="140" />
+                    <ListBox x:Name="Extras"
+                             ItemsSource="{Binding AvailableExtras}"
+                             SelectedItems="{Binding SelectedExtras}"
+                             SelectionMode="Multiple,Toggle"
+                             MaxHeight="140" />
                 </StackPanel>
-                <StackPanel x:Name="DependencyPanel" Spacing="4" Margin="0,8,0,0">
+                <StackPanel x:Name="DependencyPanel"
+                            Spacing="4"
+                            Margin="0,8,0,0"
+                            IsVisible="{Binding IsDependencyPanelVisible}">
                     <TextBlock Text="Additional serialized files for dependency resolution" />
-                    <ListBox x:Name="Dependencies" SelectionMode="Multiple,Toggle" MaxHeight="140" />
+                    <ListBox x:Name="Dependencies"
+                             ItemsSource="{Binding AvailableDependencies}"
+                             SelectedItems="{Binding SelectedDependencies}"
+                             SelectionMode="Multiple,Toggle"
+                             MaxHeight="140" />
                 </StackPanel>
-                <CheckBox x:Name="UseAssemblies" Content="Choose a Managed folder for the dump" Margin="0,8,0,0" />
+                <CheckBox x:Name="UseAssemblies"
+                          Content="Choose a Managed folder for the dump"
+                          Margin="0,8,0,0"
+                          IsVisible="{Binding IsUseAssembliesVisible}"
+                          IsChecked="{Binding UseAssemblies, Mode=TwoWay}" />
             </StackPanel>
         </ScrollViewer>
     </DockPanel>

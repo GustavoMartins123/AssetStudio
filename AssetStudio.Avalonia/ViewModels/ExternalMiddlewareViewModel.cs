@@ -459,6 +459,11 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly AsyncRelayCommand _exportAllFilteredCommand;
         private readonly RelayCommand _clearFiltersCommand;
         private readonly RelayCommand _closeCommand;
+        private readonly AsyncRelayCommand _audioPlayPauseCommand;
+        private readonly RelayCommand _audioStopCommand;
+        private readonly AsyncRelayCommand _videoPlayPauseCommand;
+        private readonly RelayCommand _videoStopCommand;
+        private readonly AsyncRelayCommand _videoPrepareCommand;
 
         private CancellationTokenSource? _activeScanCts;
         private ExternalDiscoveryReport? _lastReport;
@@ -480,6 +485,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         // Audio preview state
         private bool _canPlaySelectedStream;
+        private bool _isAudioLoading;
         private bool _isAudioPlaying;
         private bool _isAudioPaused;
         private string _audioPreviewSummary = "Select a decodable audio stream to preview.";
@@ -489,6 +495,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         // Video preview state
         private bool _canPreviewVideo;
+        private bool _isVideoLoading;
         private bool _isVideoPlaying;
         private bool _isVideoPaused;
         private string _videoPreviewSummary = "Select an external video resource (.mp4, .webm, .mkv, .mov, .ogv, or .usm) to preview.";
@@ -535,6 +542,11 @@ namespace AssetStudio.Avalonia.ViewModels
             _exportAllFilteredCommand = new AsyncRelayCommand(ExportAllFilteredInteractiveAsync, () => !IsBusy && FilteredResources.Count > 0);
             _clearFiltersCommand = new RelayCommand(ClearFilters, HasActiveFilters);
             _closeCommand = new RelayCommand(Close);
+            _audioPlayPauseCommand = new AsyncRelayCommand(ExecuteAudioPlayPauseAsync, () => CanPlaySelectedStream && !IsAudioLoading);
+            _audioStopCommand = new RelayCommand(ExecuteAudioStop, () => CanPlaySelectedStream && !IsAudioLoading);
+            _videoPlayPauseCommand = new AsyncRelayCommand(ExecuteVideoPlayPauseAsync, () => CanPreviewVideo && !IsVideoLoading);
+            _videoStopCommand = new RelayCommand(ExecuteVideoStop, () => CanPreviewVideo && !IsVideoLoading);
+            _videoPrepareCommand = new AsyncRelayCommand(ExecuteVideoPrepareAsync, () => CanPreviewVideo && !IsVideoLoading);
         }
 
         public event Action? RequestClose;
@@ -545,6 +557,11 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<string, string, Task>? ShowErrorAsync { get; set; }
         public Action<string>? OpenFolderInShell { get; set; }
         public Action<Action>? DispatchToUi { get; set; }
+        public Func<Task>? ToggleAudioPlayPauseAsync { get; set; }
+        public Action? StopAudioPlayback { get; set; }
+        public Func<Task>? ToggleVideoPlayPauseAsync { get; set; }
+        public Action? StopVideoPlayback { get; set; }
+        public Func<Task>? PrepareVideoPreviewInteractiveAsync { get; set; }
 
         public ExternalMiddlewareRegistry Registry => _registry;
         public ExternalDiscoveryReport? LastReport => _lastReport;
@@ -572,6 +589,11 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand ExportAllFilteredCommand => _exportAllFilteredCommand;
         public RelayCommand ClearFiltersCommand => _clearFiltersCommand;
         public RelayCommand CloseCommand => _closeCommand;
+        public AsyncRelayCommand AudioPlayPauseCommand => _audioPlayPauseCommand;
+        public RelayCommand AudioStopCommand => _audioStopCommand;
+        public AsyncRelayCommand VideoPlayPauseCommand => _videoPlayPauseCommand;
+        public RelayCommand VideoStopCommand => _videoStopCommand;
+        public AsyncRelayCommand VideoPrepareCommand => _videoPrepareCommand;
 
         public string ScanRootDirectory
         {
@@ -738,7 +760,25 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool CanPlaySelectedStream
         {
             get => _canPlaySelectedStream;
-            private set => SetProperty(ref _canPlaySelectedStream, value);
+            private set
+            {
+                if (SetProperty(ref _canPlaySelectedStream, value))
+                {
+                    NotifyAudioTransportCommandStates();
+                }
+            }
+        }
+
+        public bool IsAudioLoading
+        {
+            get => _isAudioLoading;
+            set
+            {
+                if (SetProperty(ref _isAudioLoading, value))
+                {
+                    NotifyAudioTransportCommandStates();
+                }
+            }
         }
 
         public bool IsAudioPlaying
@@ -813,7 +853,25 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool CanPreviewVideo
         {
             get => _canPreviewVideo;
-            private set => SetProperty(ref _canPreviewVideo, value);
+            private set
+            {
+                if (SetProperty(ref _canPreviewVideo, value))
+                {
+                    NotifyVideoTransportCommandStates();
+                }
+            }
+        }
+
+        public bool IsVideoLoading
+        {
+            get => _isVideoLoading;
+            set
+            {
+                if (SetProperty(ref _isVideoLoading, value))
+                {
+                    NotifyVideoTransportCommandStates();
+                }
+            }
         }
 
         public bool IsVideoPlaying
@@ -2392,6 +2450,139 @@ namespace AssetStudio.Avalonia.ViewModels
             _exportSelectedStreamCommand.NotifyCanExecuteChanged();
             _exportAllFilteredCommand.NotifyCanExecuteChanged();
             _clearFiltersCommand.NotifyCanExecuteChanged();
+            NotifyAudioTransportCommandStates();
+            NotifyVideoTransportCommandStates();
+        }
+
+        private void NotifyAudioTransportCommandStates()
+        {
+            _audioPlayPauseCommand.NotifyCanExecuteChanged();
+            _audioStopCommand.NotifyCanExecuteChanged();
+        }
+
+        private void NotifyVideoTransportCommandStates()
+        {
+            _videoPlayPauseCommand.NotifyCanExecuteChanged();
+            _videoStopCommand.NotifyCanExecuteChanged();
+            _videoPrepareCommand.NotifyCanExecuteChanged();
+        }
+
+        private async Task ExecuteAudioPlayPauseAsync()
+        {
+            if (!CanPlaySelectedStream)
+            {
+                return;
+            }
+
+            try
+            {
+                if (ToggleAudioPlayPauseAsync != null)
+                {
+                    await ToggleAudioPlayPauseAsync();
+                }
+                else if (IsAudioPlaying)
+                {
+                    UpdateAudioPlaybackState(isPlaying: false, isPaused: true, AudioPositionSeconds);
+                }
+                else if (IsAudioPaused)
+                {
+                    UpdateAudioPlaybackState(isPlaying: true, isPaused: false, AudioPositionSeconds);
+                }
+                else
+                {
+                    var prepared = await PrepareAudioPreviewAsync();
+                    if (prepared.Success)
+                    {
+                        UpdateAudioPlaybackState(isPlaying: true, isPaused: false, 0d, prepared.PreviewDurationSeconds);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Audio preview error: {ex.Message}";
+            }
+        }
+
+        private void ExecuteAudioStop()
+        {
+            if (!CanPlaySelectedStream)
+            {
+                return;
+            }
+
+            if (StopAudioPlayback != null)
+            {
+                StopAudioPlayback();
+            }
+            else
+            {
+                ResetAudioPlaybackState();
+            }
+        }
+
+        private async Task ExecuteVideoPlayPauseAsync()
+        {
+            if (!CanPreviewVideo)
+            {
+                return;
+            }
+
+            try
+            {
+                if (ToggleVideoPlayPauseAsync != null)
+                {
+                    await ToggleVideoPlayPauseAsync();
+                }
+                else if (IsVideoPlaying)
+                {
+                    UpdateVideoPlaybackState(isPlaying: false, isPaused: true, VideoPositionSeconds);
+                }
+                else
+                {
+                    UpdateVideoPlaybackState(isPlaying: true, isPaused: false, VideoPositionSeconds);
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Video preview error: {ex.Message}";
+            }
+        }
+
+        private void ExecuteVideoStop()
+        {
+            if (!CanPreviewVideo)
+            {
+                return;
+            }
+
+            if (StopVideoPlayback != null)
+            {
+                StopVideoPlayback();
+            }
+            else
+            {
+                ResetVideoPlaybackState(clearActivePath: false);
+            }
+        }
+
+        private async Task ExecuteVideoPrepareAsync()
+        {
+            if (!CanPreviewVideo)
+            {
+                return;
+            }
+
+            try
+            {
+                if (PrepareVideoPreviewInteractiveAsync != null)
+                {
+                    await PrepareVideoPreviewInteractiveAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Video preview preparation error: {ex.Message}";
+            }
         }
 
         private bool HasActiveFilters() =>

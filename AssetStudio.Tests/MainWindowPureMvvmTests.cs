@@ -3,12 +3,17 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Editing;
+using AssetStudio.ExternalMiddleware;
+using AssetStudio.ProjectStorage;
 using Xunit;
 
 namespace AssetStudio.Tests
@@ -22,6 +27,14 @@ namespace AssetStudio.Tests
         private static readonly Regex AxamlClickAttributeRegex = new(
             @"\bClick\s*=",
             RegexOptions.CultureInvariant);
+
+        private static readonly Regex AxamlCompileBindingsFalseRegex = new(
+            @"x:CompileBindings\s*=\s*""False""",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        private static readonly Regex AxamlRootTagRegex = new(
+            @"<\s*([A-Za-z0-9_:]+)\b([^>]*)>",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline);
 
         [Fact]
         public async Task MainWindowViewModel_HeadlessCommands_ExecuteEndToEndWithFakeDialogService()
@@ -410,7 +423,9 @@ namespace AssetStudio.Tests
             var viewModelsDir = Path.Combine(repoRoot, "AssetStudio.Avalonia", "ViewModels");
             Assert.True(Directory.Exists(viewModelsDir), $"ViewModels directory not found: {viewModelsDir}");
 
-            var csFiles = Directory.GetFiles(viewModelsDir, "*.cs", SearchOption.AllDirectories);
+            var csFiles = Directory.GetFiles(viewModelsDir, "*.cs", SearchOption.AllDirectories)
+                .Where(static path => !IsBuildOutputPath(path))
+                .ToArray();
             Assert.NotEmpty(csFiles);
 
             var violations = new List<string>();
@@ -453,7 +468,9 @@ namespace AssetStudio.Tests
             var servicesDir = Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services");
             Assert.True(Directory.Exists(servicesDir), $"Services directory not found: {servicesDir}");
 
-            var csFiles = Directory.GetFiles(servicesDir, "*.cs", SearchOption.AllDirectories);
+            var csFiles = Directory.GetFiles(servicesDir, "*.cs", SearchOption.AllDirectories)
+                .Where(static path => !IsBuildOutputPath(path))
+                .ToArray();
             Assert.NotEmpty(csFiles);
 
             var violations = new List<string>();
@@ -479,30 +496,620 @@ namespace AssetStudio.Tests
         {
             var repoRoot = LocateRepositoryRoot();
             var appDir = Path.Combine(repoRoot, "AssetStudio.Avalonia");
-            var windowAxamlFiles = new[]
-            {
-                "MainWindow.axaml",
-                "ExportOptionsWindow.axaml",
-                "ProjectEditorWindow.axaml",
-                "ProjectManagerWindow.axaml",
-                "MessageBoxWindow.axaml",
-                "SceneExportDialog.axaml",
-                "UnexpectedErrorWindow.axaml",
-                "UnreadableFilesWindow.axaml"
-            };
+            var allAxamlFiles = Directory.GetFiles(appDir, "*.axaml", SearchOption.AllDirectories)
+                .Where(static path => !IsBuildOutputPath(path))
+                .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
 
-            foreach (var fileName in windowAxamlFiles)
+            Assert.True(allAxamlFiles.Length >= 25, $"Expected at least 25 AXAML files under {appDir}, found {allAxamlFiles.Length}.");
+
+            var clickViolations = new List<string>();
+            var compileBindingsDisabledViolations = new List<string>();
+            var missingCompileBindingsViolations = new List<string>();
+            var missingDataTypeViolations = new List<string>();
+            var inspectedRelativePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var viewCount = 0;
+
+            foreach (var fullPath in allAxamlFiles)
             {
-                var fullPath = Path.Combine(appDir, fileName);
-                Assert.True(File.Exists(fullPath), $"Window AXAML file not found: {fullPath}");
+                var relativePath = Path.GetRelativePath(appDir, fullPath).Replace('\\', '/');
+                inspectedRelativePaths.Add(relativePath);
 
                 var content = File.ReadAllText(fullPath);
-                Assert.Contains("x:DataType=", content, StringComparison.Ordinal);
-                Assert.Contains("x:CompileBindings=\"True\"", content, StringComparison.Ordinal);
-                Assert.False(
-                    AxamlClickAttributeRegex.IsMatch(content),
-                    $"{fileName} must not contain any Click= attributes (pure MVVM Command/binding architecture).");
+
+                if (AxamlClickAttributeRegex.IsMatch(content))
+                {
+                    clickViolations.Add(relativePath);
+                }
+
+                if (AxamlCompileBindingsFalseRegex.IsMatch(content))
+                {
+                    compileBindingsDisabledViolations.Add(relativePath);
+                }
+
+                var rootMatch = AxamlRootTagRegex.Match(content);
+                Assert.True(rootMatch.Success, $"Unable to detect root XAML element in '{relativePath}'.");
+
+                var rootTag = rootMatch.Groups[1].Value;
+                var rootAttributes = rootMatch.Groups[2].Value;
+                var localTag = rootTag.Contains(':', StringComparison.Ordinal)
+                    ? rootTag[(rootTag.IndexOf(':') + 1)..]
+                    : rootTag;
+
+                if (string.Equals(localTag, "Window", StringComparison.Ordinal)
+                    || string.Equals(localTag, "UserControl", StringComparison.Ordinal))
+                {
+                    viewCount++;
+                    if (!rootAttributes.Contains("x:CompileBindings=\"True\"", StringComparison.Ordinal))
+                    {
+                        missingCompileBindingsViolations.Add(relativePath);
+                    }
+
+                    if (!rootAttributes.Contains("x:DataType=", StringComparison.Ordinal))
+                    {
+                        missingDataTypeViolations.Add(relativePath);
+                    }
+                }
             }
+
+            Assert.True(viewCount >= 25, $"Expected at least 25 Window/UserControl AXAML files, found {viewCount}.");
+            Assert.Contains("MainWindow.axaml", inspectedRelativePaths);
+            Assert.Contains("CommandPaletteWindow.axaml", inspectedRelativePaths);
+            Assert.Contains("ExternalMiddlewareWindow.axaml", inspectedRelativePaths);
+            Assert.Contains("ObjectExportDialog.axaml", inspectedRelativePaths);
+            Assert.Contains("Controls/MaterialEditorPanel.axaml", inspectedRelativePaths);
+            Assert.Contains("Controls/MeshEditorPanel.axaml", inspectedRelativePaths);
+            Assert.Contains("Controls/MonoBehaviourEditorPanel.axaml", inspectedRelativePaths);
+            Assert.Contains("Controls/Texture2DEditorPanel.axaml", inspectedRelativePaths);
+
+            Assert.True(
+                clickViolations.Count == 0,
+                $"AXAML files must not contain Click= attributes: {string.Join(", ", clickViolations)}");
+            Assert.True(
+                compileBindingsDisabledViolations.Count == 0,
+                $"AXAML files must not disable compiled bindings: {string.Join(", ", compileBindingsDisabledViolations)}");
+            Assert.True(
+                missingCompileBindingsViolations.Count == 0,
+                $"Window/UserControl AXAML files missing x:CompileBindings=\"True\": {string.Join(", ", missingCompileBindingsViolations)}");
+            Assert.True(
+                missingDataTypeViolations.Count == 0,
+                $"Window/UserControl AXAML files missing x:DataType: {string.Join(", ", missingDataTypeViolations)}");
+        }
+
+        [Fact]
+        public void CommandPaletteViewModel_RowBookmarkAndDeleteFilterCommands_WorkHeadlesslyAndRequestSearchFocus()
+        {
+            var asset = new CommandPaletteAssetDescriptor
+            {
+                UniqueId = "sharedassets0.assets#101",
+                Name = "HeroDiffuse",
+                TypeName = "Texture2D",
+                AssetType = ClassIDType.Texture2D,
+                SourceFile = "sharedassets0.assets",
+                PathId = 101
+            };
+            var command = new CommandPaletteCommandDescriptor
+            {
+                Id = "cmd.export",
+                Title = "Export All",
+                Category = "Export"
+            };
+            var savedFilter = new SavedFilterQueryEntry
+            {
+                Id = "flt-1",
+                Name = "Textures Only",
+                QueryText = "type:Texture2D"
+            };
+
+            var vm = new CommandPaletteViewModel(
+                commands: new[] { command },
+                assets: new[] { asset },
+                savedFilters: new[] { savedFilter });
+
+            int focusRequests = 0;
+            vm.RequestFocusSearchBox += () => focusRequests++;
+
+            var assetRow = vm.Results.Single(r => r.AssetDescriptor?.UniqueId == asset.UniqueId);
+            Assert.NotNull(assetRow.ToggleBookmarkCommand);
+            Assert.True(assetRow.ToggleBookmarkCommand!.CanExecute());
+            Assert.False(assetRow.IsBookmarked);
+            Assert.True(vm.ToggleItemBookmarkCommand.CanExecute(assetRow));
+
+            var commandRow = vm.Results.Single(r => r.Kind == CommandPaletteItemKind.Command);
+            Assert.False(vm.ToggleItemBookmarkCommand.CanExecute(commandRow));
+            Assert.False(vm.DeleteSavedFilterItemCommand.CanExecute(commandRow));
+
+            // Row inline bookmark toggle adds favorite and requests search box focus.
+            assetRow.ToggleBookmarkCommand.Execute();
+            Assert.Equal(1, focusRequests);
+            Assert.Contains("Added favorite: HeroDiffuse", vm.StatusText);
+
+            var favRow = vm.Results.Single(r => r.AssetDescriptor?.UniqueId == asset.UniqueId);
+            Assert.True(favRow.IsBookmarked);
+            Assert.NotNull(favRow.ToggleBookmarkCommand);
+            favRow.ToggleBookmarkCommand!.Execute();
+            Assert.Equal(2, focusRequests);
+            Assert.Contains("Removed favorite: HeroDiffuse", vm.StatusText);
+
+            // Row inline saved-filter delete removes filter and requests search box focus.
+            var filterRow = vm.Results.Single(r => r.Kind == CommandPaletteItemKind.SavedFilter);
+            Assert.NotNull(filterRow.DeleteSavedFilterCommand);
+            Assert.True(filterRow.DeleteSavedFilterCommand!.CanExecute());
+            Assert.True(vm.DeleteSavedFilterItemCommand.CanExecute(filterRow));
+            filterRow.DeleteSavedFilterCommand.Execute();
+
+            Assert.Equal(3, focusRequests);
+            Assert.Contains("Deleted saved filter: Textures Only", vm.StatusText);
+            Assert.DoesNotContain(vm.Results, r => r.Kind == CommandPaletteItemKind.SavedFilter);
+        }
+
+        [Fact]
+        public async Task MaterialEditorViewModel_TexturePickerReplaceImageAndJsonCommands_WorkHeadlessly()
+        {
+            var tempDir = Directory.CreateTempSubdirectory("assetstudio-mvvm-mat-");
+            try
+            {
+                var choiceA = new MaterialTextureChoice("TexA", 0, 1001, SourceFileLabel: "sharedassets0.assets");
+                var choiceB = new MaterialTextureChoice("TexB", 0, 2002, SourceFileLabel: "sharedassets0.assets");
+                var snapshot = new MaterialEditorSnapshot(
+                    MaterialName: "HeroMaterial",
+                    PathId: 500,
+                    Colors: new[] { new KeyValuePair<string, Color>("_Color", new Color(1f, 1f, 1f, 1f)) },
+                    Floats: new[] { new KeyValuePair<string, float>("_Metallic", 0.2f) },
+                    Ints: Array.Empty<KeyValuePair<string, int>>(),
+                    Textures: new[]
+                    {
+                        new MaterialEditorTextureSnapshot("_MainTex", 0, 1001, new Vector2(1f, 1f), Vector2.Zero),
+                        new MaterialEditorTextureSnapshot("_BumpMap", 0, 0, new Vector2(1f, 1f), Vector2.Zero)
+                    },
+                    ValidKeywords: Array.Empty<string>(),
+                    ShaderFileId: 0,
+                    ShaderPathId: 0,
+                    CustomRenderQueue: 2000,
+                    EnableInstancingVariants: false,
+                    DoubleSidedGI: false);
+
+                var vm = new MaterialEditorViewModel(snapshot, new[] { choiceA, choiceB });
+                var mainSlot = vm.Textures.Single(t => t.PropertyName == "_MainTex");
+                var emptySlot = vm.Textures.Single(t => t.PropertyName == "_BumpMap");
+
+                // 1. SelectTextureChoiceCommand replaces Click= on inline picker choices.
+                mainSlot.ToggleTexturePickerCommand.Execute();
+                Assert.True(mainSlot.IsTexturePickerOpen);
+                Assert.True(mainSlot.SelectTextureChoiceCommand.CanExecute(choiceB));
+                mainSlot.SelectTextureChoiceCommand.Execute(choiceB);
+                Assert.False(mainSlot.IsTexturePickerOpen);
+                Assert.Equal(2002, mainSlot.CurrentPathId);
+                Assert.Equal("TexB", mainSlot.ResolvedTextureName);
+
+                // 2. ReplaceSlotImageCommand respects CanReplaceLocalImage and stages decoded replacement.
+                Assert.True(vm.ReplaceSlotImageCommand.CanExecute(mainSlot));
+                Assert.False(vm.ReplaceSlotImageCommand.CanExecute(emptySlot));
+
+                var fakeImagePath = Path.Combine(tempDir.FullName, "albedo.png");
+                await File.WriteAllBytesAsync(fakeImagePath, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+
+                var errors = new List<(string Title, string Message)>();
+                vm.PickReplacementImageFileAsync = _ => Task.FromResult<string?>(fakeImagePath);
+                vm.DecodeReplacementImageAsync = _ => Task.FromResult<(byte[]? ThumbnailPng, int Width, int Height)?>(
+                    (new byte[] { 1, 2, 3 }, 512, 256));
+                vm.ShowErrorAsync = (title, message) =>
+                {
+                    errors.Add((title, message));
+                    return Task.CompletedTask;
+                };
+
+                await vm.ReplaceSlotImageCommand.ExecuteAsync(mainSlot);
+                Assert.True(mainSlot.HasLocalReplacementImage);
+                Assert.Equal(512, mainSlot.LocalReplacementWidth);
+                Assert.Equal(256, mainSlot.LocalReplacementHeight);
+                Assert.Contains("albedo.png", vm.StatusText);
+                Assert.Empty(errors);
+
+                // Decode failure reports error cleanly without throwing.
+                vm.DecodeReplacementImageAsync = _ => Task.FromResult<(byte[]? ThumbnailPng, int Width, int Height)?>(null);
+                await vm.ReplaceSlotImageCommand.ExecuteAsync(mainSlot);
+                Assert.Single(errors);
+                Assert.Equal("Replace Slot Image", errors[0].Title);
+
+                // 3. ExportJsonCommand writes patch JSON when changes exist; ImportJsonCommand applies it back.
+                var exportJsonPath = Path.Combine(tempDir.FullName, "hero_patch.json");
+                string? suggestedExportName = null;
+                vm.PickExportJsonFileAsync = (_, suggested) =>
+                {
+                    suggestedExportName = suggested;
+                    return Task.FromResult<string?>(exportJsonPath);
+                };
+
+                Assert.True(vm.ExportJsonCommand.CanExecute());
+                await vm.ExportJsonCommand.ExecuteAsync();
+                Assert.Equal("HeroMaterial_patch.json", suggestedExportName);
+                Assert.True(File.Exists(exportJsonPath));
+
+                vm.ResetAllCommand.Execute();
+                Assert.False(vm.ExportJsonCommand.CanExecute());
+                mainSlot = vm.Textures.Single(t => t.PropertyName == "_MainTex");
+                Assert.Equal(1001, mainSlot.CurrentPathId);
+
+                vm.PickImportJsonFileAsync = _ => Task.FromResult<string?>(exportJsonPath);
+                await vm.ImportJsonCommand.ExecuteAsync();
+                Assert.Equal(2002, mainSlot.CurrentPathId);
+                Assert.True(vm.CanExportJson);
+
+                // Malformed JSON reports error through ShowErrorAsync.
+                var brokenJsonPath = Path.Combine(tempDir.FullName, "broken.json");
+                await File.WriteAllTextAsync(brokenJsonPath, "{ not valid json");
+                vm.PickImportJsonFileAsync = _ => Task.FromResult<string?>(brokenJsonPath);
+                await vm.ImportJsonCommand.ExecuteAsync();
+                Assert.Equal(2, errors.Count);
+                Assert.Equal("Import Material Patch JSON", errors[1].Title);
+            }
+            finally
+            {
+                tempDir.Delete(recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task MeshEditorViewModel_ChooseReplacementMeshCommand_LoadsSpecAndCapturesValidationErrors()
+        {
+            var tempDir = Directory.CreateTempSubdirectory("assetstudio-mvvm-mesh-");
+            try
+            {
+                var meshPath = Path.Combine(tempDir.FullName, "replacement.glb");
+                await File.WriteAllBytesAsync(meshPath, new byte[] { 0x67, 0x6C, 0x54, 0x46 });
+
+                var vm = new MeshEditorViewModel("CrateMesh", 701, 24, 12, 1);
+                var expectedSpec = new MeshReplacementSpec
+                {
+                    Name = "ImportedMesh",
+                    VertexCount = 48,
+                    Positions = new float[48 * 3],
+                    Indices = new uint[24 * 3],
+                    SubMeshes = new[] { new SubMeshReplacementSpec(0u, 72u, 0u, 48u, Vector3.Zero, Vector3.One) },
+                    LocalAabbCenter = Vector3.Zero,
+                    LocalAabbExtent = Vector3.One
+                };
+
+                string? capturedTitle = null;
+                vm.PickReplacementMeshFileAsync = title =>
+                {
+                    capturedTitle = title;
+                    return Task.FromResult<string?>(meshPath);
+                };
+                vm.LoadReplacementMeshAsync = _ => Task.FromResult(expectedSpec);
+
+                await vm.ChooseReplacementMeshCommand.ExecuteAsync();
+                Assert.Contains("CrateMesh", capturedTitle);
+                Assert.True(vm.HasReplacementMesh);
+                Assert.Same(expectedSpec, vm.ReplacementSpec);
+                Assert.Equal(48, vm.ReplacementVertexCount);
+                Assert.Equal(24, vm.ReplacementTriangleCount);
+                Assert.True(vm.CanSave);
+                Assert.False(vm.HasValidationError);
+
+                // Loader exception surfaces as ValidationError and disables CanSave.
+                vm.LoadReplacementMeshAsync = _ => Task.FromException<MeshReplacementSpec>(new InvalidDataException("Invalid glTF payload"));
+                await vm.ChooseReplacementMeshCommand.ExecuteAsync();
+                Assert.True(vm.HasValidationError);
+                Assert.Equal("Invalid glTF payload", vm.ValidationError);
+                Assert.False(vm.CanSave);
+            }
+            finally
+            {
+                tempDir.Delete(recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task MonoBehaviourEditorViewModel_ImportAndExportJsonCommands_ApplyPatchesReportUnmatchedAndWriteJson()
+        {
+            var tempDir = Directory.CreateTempSubdirectory("assetstudio-mvvm-mb-");
+            try
+            {
+                var extraction = new MonoBehaviourFieldExtractionResult(
+                    Fields: new[]
+                    {
+                        new MonoBehaviourExtractedField("m_Speed", "float", "1.5", IsBool: false),
+                        new MonoBehaviourExtractedField("m_Enabled", "bool", "true", IsBool: true)
+                    },
+                    SkippedUnsupportedCount: 0,
+                    WasTruncated: false);
+
+                var vm = new MonoBehaviourEditorViewModel("PlayerConfig", "PlayerConfig", 88L, extraction);
+                Assert.False(vm.ExportJsonCommand.CanExecute());
+
+                var patchPath = Path.Combine(tempDir.FullName, "patch.json");
+                await File.WriteAllTextAsync(patchPath, "{\"m_Speed\": 4.25, \"m_UnknownField\": 99}");
+
+                var messages = new List<(string Title, string Message)>();
+                vm.PickImportPatchFileAsync = _ => Task.FromResult<string?>(patchPath);
+                vm.ShowMessageAsync = (title, message) =>
+                {
+                    messages.Add((title, message));
+                    return Task.CompletedTask;
+                };
+
+                await vm.ImportJsonCommand.ExecuteAsync();
+                Assert.Equal(1, vm.PendingChangeCount);
+                Assert.Equal("4.25", vm.Fields[0].CurrentValueText);
+                Assert.True(vm.ExportJsonCommand.CanExecute());
+                Assert.Single(messages);
+                Assert.Equal("Import MonoBehaviour Patch", messages[0].Title);
+                Assert.Contains("m_UnknownField", messages[0].Message);
+
+                var exportPath = Path.Combine(tempDir.FullName, "exported_patch.json");
+                string? suggestedExportName = null;
+                vm.PickExportJsonFileAsync = (_, suggested) =>
+                {
+                    suggestedExportName = suggested;
+                    return Task.FromResult<string?>(exportPath);
+                };
+
+                await vm.ExportJsonCommand.ExecuteAsync();
+                Assert.Equal("PlayerConfig_patch.json", suggestedExportName);
+                Assert.True(File.Exists(exportPath));
+                using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(exportPath));
+                Assert.Equal(4.25d, doc.RootElement.GetProperty("m_Speed").GetDouble(), 4);
+            }
+            finally
+            {
+                tempDir.Delete(recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task Texture2DEditorViewModel_ChooseReplacementImageCommand_StagesImageAndReportsDecodeErrors()
+        {
+            var tempDir = Directory.CreateTempSubdirectory("assetstudio-mvvm-tex-");
+            try
+            {
+                var imagePath = Path.Combine(tempDir.FullName, "replacement.png");
+                await File.WriteAllBytesAsync(imagePath, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+
+                var vm = new Texture2DEditorViewModel("HeroTex", 44L, 512, 512, "RGBA32");
+                var errors = new List<(string Title, string Message)>();
+                vm.PickReplacementImageFileAsync = _ => Task.FromResult<string?>(imagePath);
+                vm.DecodeReplacementImageAsync = _ => Task.FromResult<(byte[]? ThumbnailPng, int Width, int Height)?>(
+                    (new byte[] { 9, 8, 7 }, 1024, 512));
+                vm.ShowErrorAsync = (title, message) =>
+                {
+                    errors.Add((title, message));
+                    return Task.CompletedTask;
+                };
+
+                await vm.ChooseReplacementImageCommand.ExecuteAsync();
+                Assert.True(vm.HasReplacementImage);
+                Assert.Equal(1024, vm.ReplacementWidth);
+                Assert.Equal(512, vm.ReplacementHeight);
+                Assert.True(vm.CanSave);
+                Assert.Empty(errors);
+
+                // Decode failure reports cleanly via ShowErrorAsync.
+                vm.DecodeReplacementImageAsync = _ => Task.FromResult<(byte[]? ThumbnailPng, int Width, int Height)?>(null);
+                await vm.ChooseReplacementImageCommand.ExecuteAsync();
+                Assert.Single(errors);
+                Assert.Equal("Choose Replacement Image", errors[0].Title);
+                Assert.Contains("Could not decode image", vm.StatusText);
+            }
+            finally
+            {
+                tempDir.Delete(recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task ExternalMiddlewareViewModel_AudioAndVideoTransportCommands_RespectCapabilitiesLoadingAndCallbacks()
+        {
+            var tempDir = Directory.CreateTempSubdirectory("assetstudio-mvvm-ext-");
+            try
+            {
+                // Minimal valid MP4 header + minimal valid PCM16 WAV (.wem) so scanner detects both audio and video.
+                var mp4Path = Path.Combine(tempDir.FullName, "clip.mp4");
+                await File.WriteAllBytesAsync(mp4Path, new byte[]
+                {
+                    0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p',
+                    (byte)'i', (byte)'s', (byte)'o', (byte)'m', 0x00, 0x00, 0x02, 0x00,
+                    (byte)'i', (byte)'s', (byte)'o', (byte)'m', (byte)'m', (byte)'p', (byte)'4', (byte)'1'
+                });
+
+                var wemPath = Path.Combine(tempDir.FullName, "sfx.wem");
+                var wavBytes = AssetStudio.ExternalMiddleware.Wwise.WwiseWemParser.BuildPcm16Wav(new short[] { 0, 1000, -1000, 0 }, 48000, 1);
+                await File.WriteAllBytesAsync(wemPath, wavBytes);
+
+                using var vm = new ExternalMiddlewareViewModel(initialRootDirectory: tempDir.FullName);
+
+                // Initially disabled until a playable resource/stream is selected.
+                Assert.False(vm.AudioPlayPauseCommand.CanExecute());
+                Assert.False(vm.AudioStopCommand.CanExecute());
+                Assert.False(vm.VideoPlayPauseCommand.CanExecute());
+                Assert.False(vm.VideoStopCommand.CanExecute());
+                Assert.False(vm.VideoPrepareCommand.CanExecute());
+
+                await vm.ScanAsync();
+                Assert.Equal(2, vm.FilteredResources.Count);
+
+                // Audio transport commands on decodable WEM stream.
+                vm.SelectedResource = vm.FilteredResources.Single(r => r.DisplayName == "sfx");
+                Assert.True(vm.CanPlaySelectedStream);
+                Assert.True(vm.AudioPlayPauseCommand.CanExecute());
+                Assert.True(vm.AudioStopCommand.CanExecute());
+
+                vm.IsAudioLoading = true;
+                Assert.False(vm.AudioPlayPauseCommand.CanExecute());
+                Assert.False(vm.AudioStopCommand.CanExecute());
+                vm.IsAudioLoading = false;
+                Assert.True(vm.AudioPlayPauseCommand.CanExecute());
+
+                int audioPlayCalls = 0;
+                int audioStopCalls = 0;
+                vm.ToggleAudioPlayPauseAsync = () =>
+                {
+                    audioPlayCalls++;
+                    vm.UpdateAudioPlaybackState(isPlaying: true, isPaused: false, 0.5, 1.0);
+                    return Task.CompletedTask;
+                };
+                vm.StopAudioPlayback = () =>
+                {
+                    audioStopCalls++;
+                    vm.ResetAudioPlaybackState();
+                };
+
+                await vm.AudioPlayPauseCommand.ExecuteAsync();
+                Assert.Equal(1, audioPlayCalls);
+                Assert.True(vm.IsAudioPlaying);
+                Assert.Equal("Pause", vm.AudioPlayPauseButtonLabel);
+
+                vm.AudioStopCommand.Execute();
+                Assert.Equal(1, audioStopCalls);
+                Assert.False(vm.IsAudioPlaying);
+                Assert.Equal("Play", vm.AudioPlayPauseButtonLabel);
+
+                // Audio error capture updates StatusText without escaping unhandled.
+                vm.ToggleAudioPlayPauseAsync = () => Task.FromException(new InvalidOperationException("audio backend unavailable"));
+                await vm.AudioPlayPauseCommand.ExecuteAsync();
+                Assert.Contains("Audio preview error: audio backend unavailable", vm.StatusText);
+
+                // Video transport commands on MP4 container.
+                vm.SelectedResource = vm.FilteredResources.Single(r => r.DisplayName == "clip");
+                Assert.True(vm.CanPreviewVideo);
+                Assert.True(vm.VideoPlayPauseCommand.CanExecute());
+                Assert.True(vm.VideoStopCommand.CanExecute());
+                Assert.True(vm.VideoPrepareCommand.CanExecute());
+
+                vm.IsVideoLoading = true;
+                Assert.False(vm.VideoPlayPauseCommand.CanExecute());
+                Assert.False(vm.VideoStopCommand.CanExecute());
+                Assert.False(vm.VideoPrepareCommand.CanExecute());
+                vm.IsVideoLoading = false;
+
+                int videoPlayCalls = 0;
+                int videoStopCalls = 0;
+                int videoPrepareCalls = 0;
+                vm.ToggleVideoPlayPauseAsync = () =>
+                {
+                    videoPlayCalls++;
+                    vm.UpdateVideoPlaybackState(isPlaying: true, isPaused: false, 0.25, 2.0);
+                    return Task.CompletedTask;
+                };
+                vm.StopVideoPlayback = () =>
+                {
+                    videoStopCalls++;
+                    vm.ResetVideoPlaybackState(clearActivePath: false);
+                };
+                vm.PrepareVideoPreviewInteractiveAsync = () =>
+                {
+                    videoPrepareCalls++;
+                    return Task.CompletedTask;
+                };
+
+                await vm.VideoPrepareCommand.ExecuteAsync();
+                Assert.Equal(1, videoPrepareCalls);
+
+                await vm.VideoPlayPauseCommand.ExecuteAsync();
+                Assert.Equal(1, videoPlayCalls);
+                Assert.True(vm.IsVideoPlaying);
+
+                vm.VideoStopCommand.Execute();
+                Assert.Equal(1, videoStopCalls);
+                Assert.False(vm.IsVideoPlaying);
+
+                vm.PrepareVideoPreviewInteractiveAsync = () => Task.FromException(new InvalidOperationException("demux failed"));
+                await vm.VideoPrepareCommand.ExecuteAsync();
+                Assert.Contains("Video preview preparation error: demux failed", vm.StatusText);
+            }
+            finally
+            {
+                tempDir.Delete(recursive: true);
+            }
+        }
+
+        [Fact]
+        public void ObjectExportDialogViewModel_ModeSelectionExtrasDependenciesAndCommands_PreserveExportContract()
+        {
+            var emptyVm = new ObjectExportDialogViewModel();
+            Assert.False(emptyVm.CanExport);
+            Assert.False(emptyVm.ExportCommand.CanExecute());
+
+            var fileB = CreateLightweightSerializedFile("sharedassets1.assets", "/game/sharedassets1.assets");
+            var fileA = CreateLightweightSerializedFile("level0", "/game/level0");
+
+            var goPrimary = new ObjectExportItem("HeroRoot", ClassIDType.GameObject, new ExportObjectReference(fileA, 1));
+            var goExtra = new ObjectExportItem("PropRoot", ClassIDType.GameObject, new ExportObjectReference(fileA, 2));
+            var clipExtra = new ObjectExportItem("WalkClip", ClassIDType.AnimationClip, new ExportObjectReference(fileA, 3));
+            var matExtra = new ObjectExportItem("HeroMat", ClassIDType.Material, new ExportObjectReference(fileB, 4));
+            var texExtra = new ObjectExportItem("HeroTex", ClassIDType.Texture2D, new ExportObjectReference(fileB, 5));
+
+            var vm = new ObjectExportDialogViewModel(
+                new[] { goPrimary, goExtra, clipExtra, matExtra, texExtra },
+                new[] { fileB, fileA });
+
+            // Dependencies sorted alphabetically by fileName.
+            Assert.Equal(new[] { "level0", "sharedassets1.assets" }, vm.AvailableDependencies.Select(d => d.File.fileName).ToArray());
+
+            // Default primary is GameObject -> first mode is scene-glb (hierarchy, not model).
+            Assert.Equal(goPrimary, vm.SelectedPrimary);
+            Assert.Equal("scene-glb", vm.SelectedMode);
+            Assert.True(vm.CanExport);
+            Assert.True(vm.ExportCommand.CanExecute());
+            Assert.True(vm.IsDependencyPanelVisible);
+            Assert.False(vm.IsUseAssembliesVisible);
+            Assert.True(vm.IsExtrasPanelVisible);
+            Assert.Equal(new[] { matExtra, texExtra }, vm.AvailableExtras.ToArray());
+
+            // Switching to merge-glb (model + hierarchy) exposes GameObject, AnimationClip, Material, Texture2D extras.
+            vm.SelectedMode = "merge-glb";
+            Assert.True(vm.IsDependencyPanelVisible);
+            Assert.False(vm.IsUseAssembliesVisible);
+            Assert.Equal(new[] { goExtra, clipExtra, matExtra, texExtra }, vm.AvailableExtras.ToArray());
+
+            // Export in hierarchy mode includes SelectedExtras and SelectedDependencies; ChooseAssemblies stays false even if UseAssemblies is true.
+            vm.UseAssemblies = true;
+            vm.SelectedExtras.Add(clipExtra);
+            vm.SelectedDependencies.Add(vm.AvailableDependencies[1]);
+
+            ObjectExportDialogResult? closedResult = null;
+            int closeCount = 0;
+            vm.RequestClose += res =>
+            {
+                closeCount++;
+                closedResult = res;
+            };
+
+            vm.ExportCommand.Execute();
+            Assert.Equal(1, closeCount);
+            Assert.NotNull(closedResult);
+            Assert.Equal(goPrimary, closedResult!.Primary);
+            Assert.Equal("merge-glb", closedResult.Mode);
+            Assert.False(closedResult.ChooseAssemblies);
+            Assert.Equal(new[] { clipExtra }, closedResult.Extras);
+            Assert.Equal(new[] { fileB }, closedResult.Dependencies);
+
+            // Switching to dump hides dependencies/extras, shows UseAssemblies, and honors ChooseAssemblies.
+            vm.SelectedMode = "dump";
+            Assert.False(vm.IsDependencyPanelVisible);
+            Assert.False(vm.IsExtrasPanelVisible);
+            Assert.True(vm.IsUseAssembliesVisible);
+            Assert.Empty(vm.SelectedExtras);
+
+            vm.ExportCommand.Execute();
+            Assert.Equal(2, closeCount);
+            Assert.NotNull(closedResult);
+            Assert.Equal("dump", closedResult!.Mode);
+            Assert.True(closedResult.ChooseAssemblies);
+            Assert.Empty(closedResult.Dependencies);
+
+            // Switching primary to Texture2D updates AvailableModes accordingly.
+            vm.SelectedPrimary = texExtra;
+            Assert.Equal("mipmaps", vm.SelectedMode);
+            Assert.Contains("exr", vm.AvailableModes);
+            Assert.False(vm.IsDependencyPanelVisible);
+
+            // CancelCommand sets Result to null and closes with null.
+            vm.CancelCommand.Execute();
+            Assert.Equal(3, closeCount);
+            Assert.Null(closedResult);
+            Assert.Null(vm.Result);
         }
 
         [Fact]
@@ -532,6 +1139,21 @@ namespace AssetStudio.Tests
             Assert.False(unavailable.IsShaderViewEnabled);
             unavailable.UseOriginalShaders = true;
             Assert.False(unavailable.IsShaderViewEnabled);
+        }
+
+        private static bool IsBuildOutputPath(string path)
+        {
+            var normalized = path.Replace('\\', '/');
+            return normalized.Contains("/obj/", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("/bin/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static SerializedFile CreateLightweightSerializedFile(string fileName, string originalPath)
+        {
+            var file = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+            file.fileName = fileName;
+            file.originalPath = originalPath;
+            return file;
         }
 
         private static string LocateRepositoryRoot()

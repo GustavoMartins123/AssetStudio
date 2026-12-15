@@ -24,6 +24,7 @@ public sealed partial class CommandPaletteWindow : Window
         DataContext = ViewModel;
 
         ViewModel.SelectionCompleted += OnSelectionCompleted;
+        ViewModel.RequestFocusSearchBox += OnRequestFocusSearchBox;
         ResultsListBox.DoubleTapped += OnResultsListBoxDoubleTapped;
         AddHandler(KeyDownEvent, OnWindowPreviewKeyDown, RoutingStrategies.Tunnel);
     }
@@ -46,6 +47,7 @@ public sealed partial class CommandPaletteWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         ViewModel.SelectionCompleted -= OnSelectionCompleted;
+        ViewModel.RequestFocusSearchBox -= OnRequestFocusSearchBox;
         ResultsListBox.DoubleTapped -= OnResultsListBoxDoubleTapped;
         RemoveHandler(KeyDownEvent, OnWindowPreviewKeyDown);
         base.OnClosed(e);
@@ -70,22 +72,9 @@ public sealed partial class CommandPaletteWindow : Window
         }
     }
 
-    private void OnRowToggleBookmarkClick(object? sender, RoutedEventArgs e)
+    private void OnRequestFocusSearchBox()
     {
-        if (sender is Control { DataContext: CommandPaletteItemViewModel item })
-        {
-            ViewModel.ToggleBookmarkForItem(item);
-            SearchTextBox?.Focus();
-        }
-    }
-
-    private void OnRowDeleteSavedFilterClick(object? sender, RoutedEventArgs e)
-    {
-        if (sender is Control { DataContext: CommandPaletteItemViewModel item })
-        {
-            ViewModel.DeleteSavedFilterForItem(item);
-            SearchTextBox?.Focus();
-        }
+        SearchTextBox?.Focus();
     }
 
     private void OnWindowPreviewKeyDown(object? sender, KeyEventArgs e)

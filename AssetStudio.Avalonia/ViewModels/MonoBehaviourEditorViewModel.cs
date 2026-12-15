@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Editing;
 
@@ -393,6 +394,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 Fields.Add(new MonoBehaviourFieldRowViewModel(f, OnRowChanged));
             }
 
+            ImportJsonCommand = new AsyncRelayCommand(ImportJsonInteractiveAsync);
+            ExportJsonCommand = new AsyncRelayCommand(ExportJsonInteractiveAsync, () => CanSave);
             ResetAllCommand = new RelayCommand(ResetAll, () => PendingChangeCount > 0 || HasValidationErrors);
             QueueCommand = new RelayCommand(QueueAndClose, () => CanSave);
             SaveCommand = new RelayCommand(SaveAndClose, () => CanSave);
@@ -405,6 +408,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action<bool>? RequestClose;
 
         public event Action? EditsChanged;
+
+        public Func<string, Task<string?>>? PickImportPatchFileAsync { get; set; }
+
+        public Func<string, string, Task<string?>>? PickExportJsonFileAsync { get; set; }
+
+        public Func<string, string, Task>? ShowMessageAsync { get; set; }
 
         public string AssetName { get; }
 
@@ -534,6 +543,10 @@ namespace AssetStudio.Avalonia.ViewModels
         public IReadOnlyList<MonoBehaviourFieldPatch>? ConfirmedPatches { get; private set; }
 
         public MonoBehaviourEditorDialogOutcome Outcome { get; private set; } = MonoBehaviourEditorDialogOutcome.Cancelled;
+
+        public AsyncRelayCommand ImportJsonCommand { get; }
+
+        public AsyncRelayCommand ExportJsonCommand { get; }
 
         public RelayCommand ResetAllCommand { get; }
 
@@ -788,9 +801,85 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             OnPropertyChanged(nameof(CanSave));
+            ExportJsonCommand.NotifyCanExecuteChanged();
             QueueCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
             ResetAllCommand.NotifyCanExecuteChanged();
+        }
+
+        private async Task ImportJsonInteractiveAsync()
+        {
+            var picker = PickImportPatchFileAsync;
+            if (picker == null)
+            {
+                return;
+            }
+
+            try
+            {
+                string? path = await picker($"Import Field Patch (.json / .txt) for '{AssetName}'");
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    var (applied, unmatched) = ApplyPatchesFromFile(path);
+                    if (unmatched.Count > 0 && ShowMessageAsync != null)
+                    {
+                        string preview = string.Join(", ", unmatched.Count <= 8 ? unmatched : unmatched.Take(8));
+                        if (unmatched.Count > 8)
+                        {
+                            preview += $" (+{unmatched.Count - 8} more)";
+                        }
+
+                        await ShowMessageAsync(
+                            "Import MonoBehaviour Patch",
+                            $"Applied {applied} field patch(es).\n\n" +
+                            $"{unmatched.Count} field path(s) in the patch file were not found in this MonoBehaviour:\n{preview}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Failed to import MonoBehaviour patch: {ex.Message}";
+                if (ShowMessageAsync != null)
+                {
+                    await ShowMessageAsync(
+                        "Import MonoBehaviour Patch",
+                        $"Failed to import MonoBehaviour patch:\n\n{ex.Message}");
+                }
+            }
+        }
+
+        private async Task ExportJsonInteractiveAsync()
+        {
+            var picker = PickExportJsonFileAsync;
+            if (picker == null || !CanSave)
+            {
+                return;
+            }
+
+            try
+            {
+                string safeName = AssetExportHelper.FixFileName(AssetName);
+                if (string.IsNullOrWhiteSpace(safeName))
+                {
+                    safeName = "monobehaviour";
+                }
+
+                string? path = await picker("Export MonoBehaviour Patch JSON", $"{safeName}_patch.json");
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    ExportPatchesToJsonFile(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"Failed to export MonoBehaviour patch JSON: {ex.Message}";
+                if (ShowMessageAsync != null)
+                {
+                    await ShowMessageAsync(
+                        "Export MonoBehaviour Patch JSON",
+                        $"Failed to export MonoBehaviour patch JSON:\n\n{ex.Message}");
+                }
+            }
         }
 
         private void QueueAndClose()

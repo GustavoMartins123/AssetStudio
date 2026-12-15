@@ -1,12 +1,11 @@
 #nullable enable
 using System;
-using System.IO;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
-using SkiaSharp;
 
 namespace AssetStudio.Avalonia.Controls;
 
@@ -14,75 +13,83 @@ public sealed partial class Texture2DEditorPanel : UserControl
 {
     private const int ReplacementThumbnailMaxDimension = 160;
 
+    private Texture2DEditorViewModel? _boundViewModel;
+
     public Texture2DEditorPanel()
     {
         InitializeComponent();
     }
 
-    private Texture2DEditorViewModel? ViewModel => DataContext as Texture2DEditorViewModel;
-
-    private async void OnChooseReplacementImageClicked(object? sender, RoutedEventArgs e)
+    protected override void OnDataContextChanged(EventArgs e)
     {
-        var vm = ViewModel;
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (vm == null || topLevel == null)
+        base.OnDataContextChanged(e);
+        RebindViewModel(DataContext as Texture2DEditorViewModel);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        RebindViewModel(DataContext as Texture2DEditorViewModel);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        RebindViewModel(null);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void RebindViewModel(Texture2DEditorViewModel? next)
+    {
+        if (ReferenceEquals(_boundViewModel, next))
         {
             return;
         }
 
-        try
+        if (_boundViewModel != null)
         {
-            var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = $"Choose Replacement Image for '{vm.AssetName}'",
-                AllowMultiple = false,
-                FileTypeFilter = new[]
-                {
-                    new FilePickerFileType("Image Files") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp" } },
-                    FilePickerFileTypes.All
-                }
-            });
-
-            if (files == null || files.Count == 0)
-            {
-                return;
-            }
-
-            string filePath = files[0].Path.LocalPath;
-            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-            {
-                return;
-            }
-
-            var decoded = await Task.Run(() => DecodeReplacementImage(filePath, ReplacementThumbnailMaxDimension));
-            if (decoded == null)
-            {
-                vm.StatusText = $"Could not decode image '{Path.GetFileName(filePath)}'.";
-                await ShowPanelErrorAsync("Choose Replacement Image", $"Could not decode image file:\n\n{filePath}");
-                return;
-            }
-
-            vm.SetReplacementImage(filePath, decoded.Value.Width, decoded.Value.Height, decoded.Value.ThumbnailPng);
+            if (_boundViewModel.PickReplacementImageFileAsync == PickReplacementImageFileAsync)
+                _boundViewModel.PickReplacementImageFileAsync = null;
+            if (_boundViewModel.DecodeReplacementImageAsync == DecodeReplacementImageAsync)
+                _boundViewModel.DecodeReplacementImageAsync = null;
+            if (_boundViewModel.ShowErrorAsync == ShowPanelErrorAsync)
+                _boundViewModel.ShowErrorAsync = null;
         }
-        catch (Exception ex)
+
+        _boundViewModel = next;
+
+        if (_boundViewModel != null)
         {
-            vm.StatusText = $"Failed to load replacement image: {ex.Message}";
-            await ShowPanelErrorAsync("Choose Replacement Image", $"Failed to load replacement image:\n\n{ex.Message}");
+            _boundViewModel.PickReplacementImageFileAsync ??= PickReplacementImageFileAsync;
+            _boundViewModel.DecodeReplacementImageAsync ??= DecodeReplacementImageAsync;
+            _boundViewModel.ShowErrorAsync ??= ShowPanelErrorAsync;
         }
     }
 
-    private static (byte[]? ThumbnailPng, int Width, int Height)? DecodeReplacementImage(string filePath, int maxDim)
+    private async Task<string?> PickReplacementImageFileAsync(string title)
     {
-        using var sourceBitmap = SKBitmap.Decode(filePath);
-        if (sourceBitmap == null || sourceBitmap.Width <= 0 || sourceBitmap.Height <= 0)
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel == null)
         {
             return null;
         }
 
-        int width = sourceBitmap.Width;
-        int height = sourceBitmap.Height;
-        byte[]? pngBytes = MaterialEditorPanel.EncodeDownscaledPng(sourceBitmap, maxDim);
-        return (pngBytes, width, height);
+        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = title,
+            AllowMultiple = false,
+            FileTypeFilter = new[]
+            {
+                new FilePickerFileType("Image Files") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp" } },
+                FilePickerFileTypes.All
+            }
+        });
+
+        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+    }
+
+    private static Task<(byte[]? ThumbnailPng, int Width, int Height)?> DecodeReplacementImageAsync(string filePath)
+    {
+        return Task.Run(() => ImageThumbnailHelper.DecodeLocalImageThumbnail(filePath, ReplacementThumbnailMaxDimension));
     }
 
     private async Task ShowPanelErrorAsync(string title, string message)

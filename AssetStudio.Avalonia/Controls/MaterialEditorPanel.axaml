@@ -305,7 +305,8 @@
                                                                         Margin="0,0,4,4"
                                                                         IsEnabled="{Binding CanReplaceLocalImage}"
                                                                         ToolTip.Tip="Replace this slot's Texture2D asset with a local image file"
-                                                                        Click="OnReplaceSlotImageClicked" />
+                                                                        Command="{Binding $parent[UserControl].((vm:MaterialEditorViewModel)DataContext).ReplaceSlotImageCommand}"
+                                                                        CommandParameter="{Binding}" />
                                                                 <Button Content="PPtr"
                                                                         Padding="7,3"
                                                                         FontSize="11"
@@ -337,7 +338,8 @@
                                                                                     Padding="4,3"
                                                                                     Margin="0,0,0,2"
                                                                                     Background="Transparent"
-                                                                                    Click="OnPickTextureChoiceClicked">
+                                                                                    Command="{Binding $parent[ItemsControl].((vm:MaterialTextureRowViewModel)DataContext).SelectTextureChoiceCommand}"
+                                                                                    CommandParameter="{Binding}">
                                                                                 <Grid ColumnDefinitions="36,*" ColumnSpacing="8">
                                                                                     <Border Grid.Column="0"
                                                                                             Width="32"
@@ -793,13 +795,13 @@
                         Padding="8,5"
                         FontSize="11.5"
                         Margin="0,0,5,4"
-                        Click="OnImportJsonClicked" />
+                        Command="{Binding ImportJsonCommand}" />
                 <Button Content="Export JSON..."
                         Padding="8,5"
                         FontSize="11.5"
                         Margin="0,0,5,4"
                         IsEnabled="{Binding CanExportJson}"
-                        Click="OnExportJsonClicked" />
+                        Command="{Binding ExportJsonCommand}" />
                 <Button Content="Reset All"
                         Padding="8,5"
                         FontSize="11.5"

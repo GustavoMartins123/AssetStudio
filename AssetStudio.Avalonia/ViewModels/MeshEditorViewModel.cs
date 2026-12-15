@@ -2,6 +2,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Threading.Tasks;
 using AssetStudio.Editing;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -47,6 +48,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OriginalSubMeshCount = Math.Max(0, originalSubMeshCount);
             _isDockedMode = isDockedMode;
 
+            ChooseReplacementMeshCommand = new AsyncRelayCommand(ChooseReplacementMeshInteractiveAsync);
             ResetAllCommand = new RelayCommand(ClearReplacementMesh, () => HasReplacementMesh || HasValidationError);
             QueueCommand = new RelayCommand(QueueAndClose, () => CanSave);
             SaveCommand = new RelayCommand(SaveAndClose, () => CanSave);
@@ -56,6 +58,10 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action? LivePreviewChanged;
 
         public event Action<bool>? RequestClose;
+
+        public Func<string, Task<string?>>? PickReplacementMeshFileAsync { get; set; }
+
+        public Func<string, Task<MeshReplacementSpec>>? LoadReplacementMeshAsync { get; set; }
 
         public string AssetName { get; }
 
@@ -196,6 +202,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string? ConfirmedReplacementFilePath { get; private set; }
 
+        public AsyncRelayCommand ChooseReplacementMeshCommand { get; }
+
         public RelayCommand ResetAllCommand { get; }
 
         public RelayCommand QueueCommand { get; }
@@ -286,6 +294,35 @@ namespace AssetStudio.Avalonia.ViewModels
             ResetAllCommand.NotifyCanExecuteChanged();
             QueueCommand.NotifyCanExecuteChanged();
             SaveCommand.NotifyCanExecuteChanged();
+        }
+
+        private async Task ChooseReplacementMeshInteractiveAsync()
+        {
+            var picker = PickReplacementMeshFileAsync;
+            if (picker == null)
+            {
+                return;
+            }
+
+            try
+            {
+                string? filePath = await picker($"Choose Replacement Mesh (.glb / .gltf) for '{AssetName}'");
+                if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                {
+                    return;
+                }
+
+                StatusText = $"Importing '{Path.GetFileName(filePath)}'...";
+                var loader = LoadReplacementMeshAsync;
+                var spec = loader != null
+                    ? await loader(filePath)
+                    : await Task.Run(() => GltfMeshImporter.LoadFromFile(filePath));
+                SetReplacementMesh(filePath, spec);
+            }
+            catch (Exception ex)
+            {
+                SetValidationError(ex.Message);
+            }
         }
 
         private void QueueAndClose()

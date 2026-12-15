@@ -1,64 +1,79 @@
 #nullable enable
 using System;
-using System.IO;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.ViewModels;
-using AssetStudio.Editing;
+using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia.Controls;
 
 public sealed partial class MeshEditorPanel : UserControl
 {
+    private MeshEditorViewModel? _boundViewModel;
+
     public MeshEditorPanel()
     {
         InitializeComponent();
     }
 
-    private MeshEditorViewModel? ViewModel => DataContext as MeshEditorViewModel;
-
-    private async void OnChooseReplacementMeshClicked(object? sender, RoutedEventArgs e)
+    protected override void OnDataContextChanged(EventArgs e)
     {
-        var vm = ViewModel;
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (vm == null || topLevel == null)
+        base.OnDataContextChanged(e);
+        RebindViewModel(DataContext as MeshEditorViewModel);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        RebindViewModel(DataContext as MeshEditorViewModel);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        RebindViewModel(null);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void RebindViewModel(MeshEditorViewModel? next)
+    {
+        if (ReferenceEquals(_boundViewModel, next))
         {
             return;
         }
 
-        try
+        if (_boundViewModel != null && _boundViewModel.PickReplacementMeshFileAsync == PickReplacementMeshFileAsync)
         {
-            var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = $"Choose Replacement Mesh (.glb / .gltf) for '{vm.AssetName}'",
-                AllowMultiple = false,
-                FileTypeFilter = new[]
-                {
-                    new FilePickerFileType("glTF 2.0 Meshes") { Patterns = new[] { "*.glb", "*.gltf" } },
-                    FilePickerFileTypes.All
-                }
-            });
-
-            if (files == null || files.Count == 0)
-            {
-                return;
-            }
-
-            string filePath = files[0].Path.LocalPath;
-            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-            {
-                return;
-            }
-
-            vm.StatusText = $"Importing '{Path.GetFileName(filePath)}'...";
-            var spec = await Task.Run(() => GltfMeshImporter.LoadFromFile(filePath));
-            vm.SetReplacementMesh(filePath, spec);
+            _boundViewModel.PickReplacementMeshFileAsync = null;
         }
-        catch (Exception ex)
+
+        _boundViewModel = next;
+
+        if (_boundViewModel != null)
         {
-            vm.SetValidationError(ex.Message);
+            _boundViewModel.PickReplacementMeshFileAsync ??= PickReplacementMeshFileAsync;
         }
+    }
+
+    private async Task<string?> PickReplacementMeshFileAsync(string title)
+    {
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel == null)
+        {
+            return null;
+        }
+
+        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = title,
+            AllowMultiple = false,
+            FileTypeFilter = new[]
+            {
+                new FilePickerFileType("glTF 2.0 Meshes") { Patterns = new[] { "*.glb", "*.gltf" } },
+                FilePickerFileTypes.All
+            }
+        });
+
+        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
     }
 }

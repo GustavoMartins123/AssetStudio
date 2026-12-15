@@ -173,7 +173,7 @@
                                         Content="{Binding BookmarkGlyph}"
                                         IsVisible="{Binding CanToggleBookmark}"
                                         ToolTip.Tip="{Binding BookmarkActionLabel}"
-                                        Click="OnRowToggleBookmarkClick"
+                                        Command="{Binding ToggleBookmarkCommand}"
                                         VerticalAlignment="Center" />
 
                                 <!-- Inline Delete Saved Filter -->
@@ -182,7 +182,7 @@
                                         Content="✕"
                                         IsVisible="{Binding CanDeleteSavedFilter}"
                                         ToolTip.Tip="Delete Saved Filter"
-                                        Click="OnRowDeleteSavedFilterClick"
+                                        Command="{Binding DeleteSavedFilterCommand}"
                                         VerticalAlignment="Center" />
                             </Grid>
                         </DataTemplate>
