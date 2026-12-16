@@ -1,11 +1,13 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Editing;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
 using Avalonia.Threading;
@@ -24,21 +26,32 @@ public partial class MainWindow
         }
 
         GameObjectNode? selectedSceneNode = null;
+        AssetReferenceItem? selectedReferenceItem = null;
         AssetItem? selectedAssetItem = null;
 
-        if (LeftTabControl?.SelectedIndex == 0)
+        if (RightTabControl?.SelectedIndex == 2)
+        {
+            selectedReferenceItem = (ReferencesListBox?.SelectedItem as AssetReferenceItem)
+                ?? (ReferencedByListBox?.SelectedItem as AssetReferenceItem);
+            if (selectedReferenceItem != null && !selectedReferenceItem.IsNavigable)
+            {
+                selectedReferenceItem = null;
+            }
+        }
+
+        if (selectedReferenceItem == null && LeftTabControl?.SelectedIndex == 0)
         {
             selectedSceneNode = SceneTreeView?.SelectedItem as GameObjectNode ?? SceneHierarchy.SelectedNode;
         }
 
-        if (selectedSceneNode == null)
+        if (selectedReferenceItem == null && selectedSceneNode == null)
         {
             selectedAssetItem = AssetListDataGrid?.SelectedItem as AssetItem;
         }
 
-        if (selectedSceneNode == null && selectedAssetItem == null)
+        if (selectedReferenceItem == null && selectedSceneNode == null && selectedAssetItem == null)
         {
-            StatusStripUpdate("Select an asset or GameObject to open the Structured Inspector.");
+            StatusStripUpdate("Select an asset, Reference Graph target, or GameObject to open the Structured Inspector.");
             return;
         }
 
@@ -64,10 +77,13 @@ public partial class MainWindow
         PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
         var scanResultSnapshot = currentScanResult;
         var folderPath = GetCurrentCacheFolderPath();
+        var loadedFilesSnapshot = GetLoadedFilesSnapshot();
 
-        var loadingLabel = selectedSceneNode != null
-            ? (!string.IsNullOrWhiteSpace(selectedSceneNode.Name) ? selectedSceneNode.Name : "GameObject")
-            : (selectedAssetItem?.Name ?? "Asset");
+        var loadingLabel = selectedReferenceItem != null
+            ? (!string.IsNullOrWhiteSpace(selectedReferenceItem.Name) ? selectedReferenceItem.Name : "Referenced Asset")
+            : (selectedSceneNode != null
+                ? (!string.IsNullOrWhiteSpace(selectedSceneNode.Name) ? selectedSceneNode.Name : "GameObject")
+                : (selectedAssetItem?.Name ?? "Asset"));
         StatusStripUpdate($"Building structured inspector for {loadingLabel}...");
 
         try
@@ -75,10 +91,29 @@ public partial class MainWindow
             AssetStudio.Object? targetObject = null;
             string? container = null;
             string? displayNameOverride = null;
+            string? hierarchyPathOverride = null;
+            var sourceOrigin = StructuredInspectorSourceOrigin.DirectObject;
 
-            if (selectedSceneNode != null)
+            if (selectedReferenceItem != null)
             {
+                sourceOrigin = StructuredInspectorSourceOrigin.ReferenceGraph;
+                displayNameOverride = selectedReferenceItem.Name;
+                targetObject = await ResolveReferenceItemForInspectorAsync(selectedReferenceItem, token);
+                if (targetObject == null)
+                {
+                    if (!IsWindowClosingOrClosed && !token.IsCancellationRequested)
+                    {
+                        StatusStripUpdate($"Could not materialize reference '{loadingLabel}' for Structured Inspector.");
+                    }
+
+                    return;
+                }
+            }
+            else if (selectedSceneNode != null)
+            {
+                sourceOrigin = StructuredInspectorSourceOrigin.SceneHierarchy;
                 displayNameOverride = selectedSceneNode.Name;
+                hierarchyPathOverride = GameObjectInspectorService.BuildHierarchyPath(selectedSceneNode);
                 targetObject = await ResolveSceneNodeGameObjectForInspectorAsync(selectedSceneNode, token);
                 if (targetObject == null)
                 {
@@ -92,6 +127,7 @@ public partial class MainWindow
             }
             else if (selectedAssetItem != null)
             {
+                sourceOrigin = StructuredInspectorSourceOrigin.AssetList;
                 container = selectedAssetItem.Container;
                 displayNameOverride = selectedAssetItem.Name;
                 targetObject = await Task.Run(() =>
@@ -116,41 +152,30 @@ public partial class MainWindow
                 return;
             }
 
-            var preResolvedMonoBehaviourTrees = await ResolveMonoBehaviourTypeTreesForInspectorAsync(targetObject, token);
-            token.ThrowIfCancellationRequested();
-
-            var document = await Task.Run(() =>
-            {
-                token.ThrowIfCancellationRequested();
-                var semanticLookup = BuildSemanticOutgoingLookupBackground(
-                    targetObject.assetsFile,
-                    targetObject.m_PathID,
-                    scanResultSnapshot,
-                    folderPath);
-
-                return StructuredInspectorService.Build(
-                    target: targetObject,
-                    container: container,
-                    displayNameOverride: displayNameOverride,
-                    pptrResolver: (srcFile, fileId, pathId, fallbackType, relation) =>
-                        ResolvePPtrMetadataForInspector(srcFile, fileId, pathId, fallbackType, relation, semanticLookup),
-                    monoBehaviourTypeTreeResolver: mb =>
-                        preResolvedMonoBehaviourTrees.TryGetValue(mb.m_PathID, out var tt) ? tt : null,
-                    componentObjectResolver: ResolveAttachedComponentForInspector,
-                    projectIndex: assetsManager.ProjectIndex,
-                    options: StructuredInspectorBuildOptions.Default,
-                    cancellationToken: token);
-            }, token);
+            var document = await BuildUnifiedInspectorDocumentAsync(
+                targetObject,
+                sourceOrigin,
+                container,
+                displayNameOverride,
+                hierarchyPathOverride,
+                loadedFilesSnapshot,
+                scanResultSnapshot,
+                folderPath,
+                token);
 
             if (token.IsCancellationRequested || IsWindowClosingOrClosed)
             {
                 return;
             }
 
-            var viewModel = new StructuredInspectorViewModel(
+            StructuredInspectorViewModel? viewModel = null;
+            viewModel = new StructuredInspectorViewModel(
                 document: document,
                 navigateToPPtrAsync: NavigateFromStructuredInspectorPPtrAsync,
-                openWorkbenchAsync: () => OpenStructuredEditWorkbenchForInspectorAsync(document));
+                openWorkbenchAsync: () => OpenStructuredEditWorkbenchForInspectorAsync(viewModel?.Document ?? document),
+                inspectReferenceAsync: refItem => BuildInspectorDocumentForReferenceAsync(refItem),
+                revealReferenceInMainWindowAsync: RevealFromStructuredInspectorReferenceAsync,
+                livePreviewChangedAsync: commands => ApplyStructuredEditsLivePreviewAsync(commands));
             var window = new StructuredInspectorWindow(viewModel);
 
             if (IsVisible)
@@ -348,20 +373,256 @@ public partial class MainWindow
             initialTargetPathId: document.PathId,
             initialSerializedFileName: document.SerializedFileName);
 
-        if (!viewModel.ProbeContainer())
+        StatusStripUpdate($"Probing '{document.ObjectName}' in Structured Edit Workbench...");
+        if (!await viewModel.ProbeContainerAsync())
         {
             StatusStripUpdate("Structured edit workbench could not probe the inspector source file.");
             return;
         }
 
+        void OnLivePreviewCommandsChanged(IReadOnlyList<AssetEditCommand> commands)
+        {
+            _ = ApplyStructuredEditsLivePreviewAsync(commands);
+        }
+
+        viewModel.LivePreviewCommandsChanged += OnLivePreviewCommandsChanged;
         var window = new StructuredEditWorkbenchWindow(viewModel);
-        if (IsVisible)
+        try
         {
-            await window.ShowDialog(this);
+            if (IsVisible)
+            {
+                await window.ShowDialog(this);
+            }
+            else
+            {
+                window.Show();
+            }
         }
-        else
+        finally
         {
-            window.Show();
+            viewModel.LivePreviewCommandsChanged -= OnLivePreviewCommandsChanged;
+            await ApplyStructuredEditsLivePreviewAsync(Array.Empty<AssetEditCommand>());
         }
+    }
+
+    private async Task<StructuredInspectorDocument> BuildUnifiedInspectorDocumentAsync(
+        AssetStudio.Object targetObject,
+        StructuredInspectorSourceOrigin sourceOrigin,
+        string? container,
+        string? displayNameOverride,
+        string? hierarchyPathOverride,
+        IReadOnlyList<SerializedFile> loadedFilesSnapshot,
+        ProjectScanResult? scanResultSnapshot,
+        string? folderPath,
+        CancellationToken token)
+    {
+        var preResolvedMonoBehaviourTrees = await ResolveMonoBehaviourTypeTreesForInspectorAsync(targetObject, token);
+        token.ThrowIfCancellationRequested();
+
+        return await Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            var semanticLookup = BuildSemanticOutgoingLookupBackground(
+                targetObject.assetsFile,
+                targetObject.m_PathID,
+                scanResultSnapshot,
+                folderPath);
+
+            return StructuredInspectorService.Build(
+                target: targetObject,
+                container: container,
+                displayNameOverride: displayNameOverride,
+                pptrResolver: (srcFile, fileId, pathId, fallbackType, relation) =>
+                    ResolvePPtrMetadataForInspector(srcFile, fileId, pathId, fallbackType, relation, semanticLookup),
+                monoBehaviourTypeTreeResolver: mb =>
+                    preResolvedMonoBehaviourTrees.TryGetValue(mb.m_PathID, out var tt) ? tt : null,
+                componentObjectResolver: ResolveAttachedComponentForInspector,
+                projectIndex: assetsManager.ProjectIndex,
+                options: StructuredInspectorBuildOptions.Default,
+                cancellationToken: token,
+                sourceOrigin: sourceOrigin,
+                hierarchyPathOverride: hierarchyPathOverride,
+                loadedFiles: loadedFilesSnapshot);
+        }, token);
+    }
+
+    private async Task<StructuredInspectorDocument?> BuildInspectorDocumentForReferenceAsync(AssetReferenceItem referenceItem)
+    {
+        if (referenceItem == null || !referenceItem.IsNavigable || IsWindowClosingOrClosed)
+        {
+            return null;
+        }
+
+        var token = _structuredInspectorLoadCts?.Token ?? CancellationToken.None;
+        var targetObj = await ResolveReferenceItemForInspectorAsync(referenceItem, token);
+        if (targetObj == null || token.IsCancellationRequested || IsWindowClosingOrClosed)
+        {
+            return null;
+        }
+
+        return await BuildUnifiedInspectorDocumentAsync(
+            targetObj,
+            StructuredInspectorSourceOrigin.ReferenceGraph,
+            container: null,
+            displayNameOverride: referenceItem.Name,
+            hierarchyPathOverride: null,
+            loadedFilesSnapshot: GetLoadedFilesSnapshot(),
+            scanResultSnapshot: currentScanResult,
+            folderPath: GetCurrentCacheFolderPath(),
+            token: token);
+    }
+
+    private async Task<AssetStudio.Object?> ResolveReferenceItemForInspectorAsync(
+        AssetReferenceItem referenceItem,
+        CancellationToken token)
+    {
+        var loadedFiles = GetLoadedFilesSnapshot();
+        return await Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (referenceItem.PathId != 0)
+            {
+                for (int i = 0; i < loadedFiles.Count; i++)
+                {
+                    var sf = loadedFiles[i];
+                    if (!string.IsNullOrWhiteSpace(referenceItem.SerializedFileName)
+                        && !string.Equals(sf.fileName, referenceItem.SerializedFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (sf.TryGetObject(referenceItem.PathId, out var obj) && obj != null)
+                    {
+                        return obj;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(referenceItem.AssetUniqueId))
+            {
+                var handle = assetsManager.ProjectIndex.GetHandle(referenceItem.AssetUniqueId);
+                if (handle?.SourceFile != null)
+                {
+                    return assetsManager.ResolveHandle(handle);
+                }
+            }
+
+            return null;
+        }, token);
+    }
+
+    private Task RevealFromStructuredInspectorReferenceAsync(AssetReferenceItem referenceItem)
+    {
+        if (referenceItem == null || !referenceItem.IsNavigable || IsWindowClosingOrClosed)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            return NavigateToReferencedAssetCoreAsync(referenceItem, recordHistory: true);
+        }
+
+        return Dispatcher.UIThread.InvokeAsync(() => NavigateToReferencedAssetCoreAsync(referenceItem, recordHistory: true));
+    }
+
+    private async Task ApplyStructuredEditsLivePreviewAsync(IReadOnlyList<AssetEditCommand> stagedCommands)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        if (stagedCommands == null || stagedCommands.Count == 0)
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                PreviewSession.ShaderPreview.ClearLiveMaterialOverride();
+                GLPreviewControl?.ClearScene3DLiveMaterialOverrides();
+                GLPreviewControl?.ClearScene3DLiveTransformOverrides();
+            });
+            return;
+        }
+
+        var loadedFiles = GetLoadedFilesSnapshot();
+        var (materialOverrides, transformOverrides) = await Task.Run(() =>
+        {
+            var matList = new List<MaterialLivePreviewOverride>();
+            var trList = new List<Scene3DLiveTransformOverride>();
+            var seenTargets = new HashSet<(string File, long PathId)>();
+
+            foreach (var cmd in stagedCommands)
+            {
+                var key = (cmd.Target.SerializedFileName ?? string.Empty, cmd.Target.PathId);
+                if (!seenTargets.Add(key))
+                {
+                    continue;
+                }
+
+                var sf = loadedFiles.FirstOrDefault(f =>
+                    string.Equals(f.fileName, key.Item1, StringComparison.OrdinalIgnoreCase))
+                    ?? loadedFiles.FirstOrDefault(f => f.ObjectInfoDic.ContainsKey(key.PathId));
+                if (sf == null || !sf.TryGetObject(key.PathId, out var obj) || obj == null)
+                {
+                    continue;
+                }
+
+                if (obj is Material mat)
+                {
+                    var liveMat = StructuredLivePreviewBridge.TryBuildMaterialLiveOverride(mat, stagedCommands, sf);
+                    if (liveMat != null)
+                    {
+                        matList.Add(liveMat);
+                    }
+                }
+                else if (obj is Transform tr)
+                {
+                    var liveTr = StructuredLivePreviewBridge.TryBuildTransformLiveOverride(tr, stagedCommands);
+                    if (liveTr != null)
+                    {
+                        trList.Add(liveTr);
+                    }
+                }
+            }
+
+            return (matList, trList);
+        });
+
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            if (materialOverrides.Count == 0)
+            {
+                PreviewSession.ShaderPreview.ClearLiveMaterialOverride();
+                GLPreviewControl?.ClearScene3DLiveMaterialOverrides();
+            }
+            else
+            {
+                foreach (var liveMat in materialOverrides)
+                {
+                    if (PreviewSession.ShaderPreview.IsActive)
+                    {
+                        PreviewSession.ShaderPreview.ApplyLiveMaterialOverride(liveMat);
+                    }
+                    GLPreviewControl?.ApplyScene3DLiveMaterialOverride(liveMat);
+                }
+            }
+
+            if (transformOverrides.Count == 0)
+            {
+                GLPreviewControl?.ClearScene3DLiveTransformOverrides();
+            }
+            else
+            {
+                foreach (var liveTr in transformOverrides)
+                {
+                    GLPreviewControl?.ApplyScene3DLiveTransformOverride(liveTr);
+                }
+            }
+        });
     }
 }

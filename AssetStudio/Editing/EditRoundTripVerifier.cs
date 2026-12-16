@@ -1948,6 +1948,67 @@ public static class EditRoundTripVerifier
         return reEncryptedBytes;
     }
 
+    public sealed class InMemorySerializedObjectLease : IDisposable
+    {
+        private readonly MemoryStream _stream;
+        private readonly FileReader _reader;
+        private readonly AssetsManager _manager;
+
+        internal InMemorySerializedObjectLease(MemoryStream stream, FileReader reader, AssetsManager manager, SerializedFile serializedFile, Object obj)
+        {
+            _stream = stream;
+            _reader = reader;
+            _manager = manager;
+            SerializedFile = serializedFile;
+            Object = obj;
+        }
+
+        public SerializedFile SerializedFile { get; }
+        public Object Object { get; }
+
+        public void Dispose()
+        {
+            _manager.Dispose();
+            _reader.Dispose();
+            _stream.Dispose();
+        }
+    }
+
+    public static InMemorySerializedObjectLease? TryOpenObjectFromSerializedBytes(
+        byte[] serializedBytes,
+        string entryName,
+        long pathId)
+    {
+        ArgumentNullException.ThrowIfNull(serializedBytes);
+        string safeEntry = string.IsNullOrWhiteSpace(entryName) ? "preview.assets" : entryName;
+        var ms = new MemoryStream(serializedBytes, writable: false);
+        FileReader? reader = null;
+        AssetsManager? manager = null;
+        try
+        {
+            reader = FileReader.OpenPlain(safeEntry, ms);
+            manager = CreateIsolatedAssetsManager();
+            var sf = new SerializedFile(reader, manager);
+            if (!sf.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
+            {
+                manager.Dispose();
+                reader.Dispose();
+                ms.Dispose();
+                return null;
+            }
+
+            var obj = InstantiateConcreteObject(sf, objInfo);
+            return new InMemorySerializedObjectLease(ms, reader, manager, sf, obj);
+        }
+        catch
+        {
+            manager?.Dispose();
+            reader?.Dispose();
+            ms.Dispose();
+            return null;
+        }
+    }
+
     private static void ValidateStandaloneSerializedBytesReadable(byte[] bytes, string fileName)
     {
         if (!UnityHeaderProbe.IsSerializedFileHeader(bytes, bytes.Length))

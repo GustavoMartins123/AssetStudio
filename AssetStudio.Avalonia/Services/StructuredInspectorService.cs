@@ -13,10 +13,23 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 using AssetStudio;
+using AssetStudio.Editing;
 using AssetStudio.Indexing;
+using AssetStudio.Modding;
 using AssetStudio.Models;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsQuaternion = System.Numerics.Quaternion;
+using NumericsVector3 = System.Numerics.Vector3;
 
 namespace AssetStudio.Avalonia.Services;
+
+public enum StructuredInspectorSourceOrigin
+{
+    DirectObject = 0,
+    SceneHierarchy = 1,
+    ReferenceGraph = 2,
+    AssetList = 3
+}
 
 public sealed class StructuredInspectorBuildOptions
 {
@@ -65,6 +78,15 @@ public sealed class StructuredInspectorNode
     public ClassIDType PPtrTargetType { get; init; } = ClassIDType.UnknownType;
     public bool IsPPtrNull { get; init; }
     public bool IsPPtrUnresolved { get; init; }
+    public long OwnerObjectPathId { get; init; }
+    public string OwnerSerializedFileName { get; init; } = string.Empty;
+    public ClassIDType OwnerClassId { get; init; } = ClassIDType.UnknownType;
+    public string EditableFieldPath { get; init; } = string.Empty;
+    public string TypeTreeTypeName { get; init; } = string.Empty;
+    public bool IsEditableField { get; init; }
+    public StructuredContractKind? EditContractKind { get; init; }
+    public string EditValueText { get; init; } = string.Empty;
+    public string ReadOnlyReason { get; init; } = string.Empty;
     public IReadOnlyList<StructuredInspectorNode> Children { get; init; } = Array.Empty<StructuredInspectorNode>();
 
     public bool HasChildren => Children.Count > 0;
@@ -149,6 +171,60 @@ public sealed class StructuredInspectorNode
             PPtrTargetType = PPtrTargetType,
             IsPPtrNull = IsPPtrNull,
             IsPPtrUnresolved = IsPPtrUnresolved,
+            OwnerObjectPathId = OwnerObjectPathId,
+            OwnerSerializedFileName = OwnerSerializedFileName,
+            OwnerClassId = OwnerClassId,
+            EditableFieldPath = EditableFieldPath,
+            TypeTreeTypeName = TypeTreeTypeName,
+            IsEditableField = IsEditableField,
+            EditContractKind = EditContractKind,
+            EditValueText = EditValueText,
+            ReadOnlyReason = ReadOnlyReason,
+            Children = children
+        };
+    }
+
+    internal StructuredInspectorNode CloneWithEditMetadata(
+        long ownerObjectPathId,
+        string ownerSerializedFileName,
+        ClassIDType ownerClassId,
+        string editableFieldPath,
+        string typeTreeTypeName,
+        bool isEditableField,
+        StructuredContractKind? editContractKind,
+        string editValueText,
+        string readOnlyReason,
+        IReadOnlyList<StructuredInspectorNode> children)
+    {
+        return new StructuredInspectorNode
+        {
+            DisplayName = DisplayName,
+            CanonicalFieldPath = CanonicalFieldPath,
+            TypeName = TypeName,
+            ValueText = ValueText,
+            RawValue = RawValue,
+            IsComponentHeader = IsComponentHeader,
+            IsTruncationNotice = IsTruncationNotice,
+            IsArrayContainer = IsArrayContainer,
+            IsPPtr = IsPPtr,
+            PPtrFileId = PPtrFileId,
+            PPtrPathId = PPtrPathId,
+            PPtrTargetName = PPtrTargetName,
+            PPtrTargetLabel = PPtrTargetLabel,
+            PPtrTargetFileName = PPtrTargetFileName,
+            PPtrTargetUniqueId = PPtrTargetUniqueId,
+            PPtrTargetType = PPtrTargetType,
+            IsPPtrNull = IsPPtrNull,
+            IsPPtrUnresolved = IsPPtrUnresolved,
+            OwnerObjectPathId = ownerObjectPathId,
+            OwnerSerializedFileName = ownerSerializedFileName,
+            OwnerClassId = ownerClassId,
+            EditableFieldPath = editableFieldPath,
+            TypeTreeTypeName = typeTreeTypeName,
+            IsEditableField = isEditableField,
+            EditContractKind = editContractKind,
+            EditValueText = editValueText,
+            ReadOnlyReason = readOnlyReason,
             Children = children
         };
     }
@@ -173,6 +249,22 @@ public sealed class StructuredInspectorDocument
     public long ByteSize { get; init; }
     public string Container { get; init; } = string.Empty;
     public string UnityVersion { get; init; } = string.Empty;
+    public StructuredInspectorSourceOrigin SourceOrigin { get; init; } = StructuredInspectorSourceOrigin.DirectObject;
+    public string HierarchyPath { get; init; } = string.Empty;
+    public bool HasHierarchyPath => !string.IsNullOrWhiteSpace(HierarchyPath);
+    public AssetReferenceItem? OwningGameObject { get; init; }
+    public bool HasOwningGameObject => OwningGameObject != null;
+    public IReadOnlyList<AssetReferenceItem> LinkedMaterials { get; init; } = Array.Empty<AssetReferenceItem>();
+    public bool HasLinkedMaterials => LinkedMaterials.Count > 0;
+    public IReadOnlyList<AssetReferenceItem> OutgoingDependencies { get; init; } = Array.Empty<AssetReferenceItem>();
+    public bool HasOutgoingDependencies => OutgoingDependencies.Count > 0;
+    public IReadOnlyList<AssetReferenceItem> IncomingConsumers { get; init; } = Array.Empty<AssetReferenceItem>();
+    public bool HasIncomingConsumers => IncomingConsumers.Count > 0;
+    public EditSupportLevel EditSupportLevel { get; init; } = EditSupportLevel.ReadOnly;
+    public string EditSupportReason { get; init; } = string.Empty;
+    public bool IsEditable => EditSupportLevel is EditSupportLevel.Supported or EditSupportLevel.Experimental;
+    public int EditableFieldCount { get; init; }
+    public TypeTreeContractSummary? ContractSummary { get; init; }
     public int TotalFieldCount { get; init; }
     public int TotalPPtrCount { get; init; }
     public int TotalComponentCount { get; init; }
@@ -205,7 +297,12 @@ public static class StructuredInspectorService
         Func<SerializedFile?, int, long, AssetStudio.Object?>? componentObjectResolver = null,
         ProjectIndex? projectIndex = null,
         StructuredInspectorBuildOptions? options = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        StructuredInspectorSourceOrigin sourceOrigin = StructuredInspectorSourceOrigin.DirectObject,
+        string? hierarchyPathOverride = null,
+        IReadOnlyList<SerializedFile>? loadedFiles = null,
+        AssetReferencesSnapshot? referencesSnapshot = null,
+        AssetEditCapabilityRegistry? capabilityRegistry = null)
     {
         if (target == null)
         {
@@ -215,6 +312,7 @@ public static class StructuredInspectorService
         cancellationToken.ThrowIfCancellationRequested();
 
         var effectiveOptions = NormalizeOptions(options);
+        var effectiveRegistry = capabilityRegistry ?? AssetEditCapabilityRegistry.Default;
         var sourceFile = target.assetsFile;
         var className = AssetItem.GetCachedTypeString(target.type);
         var sfName = sourceFile?.fileName ?? string.Empty;
@@ -228,6 +326,12 @@ public static class StructuredInspectorService
         var unityVersion = ResolveUnityVersion(target, sourceFile);
         var objectName = ResolveObjectDisplayName(target, displayNameOverride, sourceFile, pptrResolver, projectIndex);
 
+        var (editSupportLevel, editSupportReason) = AssessTargetEditCapability(target, sourceFile, effectiveRegistry);
+        var targetTypeTree = ResolveObjectTypeTree(target, monoBehaviourTypeTreeResolver);
+        TypeTreeContractSummary? contractSummary = targetTypeTree is { m_Nodes.Count: > 0 }
+            ? StructuredTypeContractBuilder.SummarizeTypeTreeContracts(targetTypeTree)
+            : null;
+
         var state = new BuildState(
             effectiveOptions,
             sourceFile,
@@ -239,6 +343,7 @@ public static class StructuredInspectorService
         var isMultiComponent = false;
         var componentCount = 0;
         var usedMetadataFallback = false;
+        int editableFieldCount = 0;
 
         if (target is GameObject gameObject)
         {
@@ -249,8 +354,10 @@ public static class StructuredInspectorService
                 state,
                 monoBehaviourTypeTreeResolver,
                 componentObjectResolver,
+                effectiveRegistry,
                 out componentCount,
-                out usedMetadataFallback);
+                out usedMetadataFallback,
+                ref editableFieldCount);
         }
         else
         {
@@ -258,13 +365,53 @@ public static class StructuredInspectorService
             if (fields != null && fields.Count > 0)
             {
                 AppendOrderedDictionaryNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
+                bool ownerEditable = editSupportLevel is EditSupportLevel.Supported or EditSupportLevel.Experimental;
+                AnnotateNodeListWithContracts(
+                    roots,
+                    target,
+                    targetTypeTree,
+                    fields,
+                    pathPrefix: string.Empty,
+                    ownerSupportsEditing: ownerEditable,
+                    ownerReadOnlyReason: editSupportReason,
+                    ref editableFieldCount);
             }
             else
             {
                 usedMetadataFallback = true;
                 AppendFallbackObjectFields(target, parentPath: string.Empty, roots, state);
+                AnnotateNodeListWithContracts(
+                    roots,
+                    target,
+                    typeTree: null,
+                    parsedFields: null,
+                    pathPrefix: string.Empty,
+                    ownerSupportsEditing: false,
+                    ownerReadOnlyReason: string.IsNullOrWhiteSpace(editSupportReason)
+                        ? "TypeTree unavailable for structured field editing."
+                        : editSupportReason,
+                    ref editableFieldCount);
             }
         }
+
+        // Resolve unified bridges: HierarchyPath, OwningGameObject, LinkedMaterials, OutgoingDependencies, IncomingConsumers
+        var effectiveLoadedFiles = loadedFiles != null && loadedFiles.Count > 0
+            ? loadedFiles
+            : (sourceFile != null ? new[] { sourceFile } : Array.Empty<SerializedFile>());
+
+        var resolvedRefs = referencesSnapshot ?? TryBuildReferenceGraphSnapshot(
+            target,
+            effectiveLoadedFiles,
+            projectIndex,
+            cancellationToken);
+
+        var outgoingDeps = resolvedRefs.References;
+        var incomingConsumers = resolvedRefs.ReferencedBy;
+        var owningGameObject = ResolveOwningGameObjectReference(target, incomingConsumers, state);
+        var hierarchyPath = !string.IsNullOrWhiteSpace(hierarchyPathOverride)
+            ? hierarchyPathOverride!.Trim()
+            : ResolveHierarchyPath(target, owningGameObject, effectiveLoadedFiles);
+        var linkedMaterials = CollectLinkedMaterials(target, componentObjectResolver, state);
 
         var truncationNotice = BuildTruncationNotice(state);
         return new StructuredInspectorDocument
@@ -282,6 +429,16 @@ public static class StructuredInspectorService
             ByteSize = target.byteSize,
             Container = container ?? string.Empty,
             UnityVersion = unityVersion,
+            SourceOrigin = sourceOrigin,
+            HierarchyPath = hierarchyPath,
+            OwningGameObject = owningGameObject,
+            LinkedMaterials = linkedMaterials,
+            OutgoingDependencies = outgoingDeps,
+            IncomingConsumers = incomingConsumers,
+            EditSupportLevel = editSupportLevel,
+            EditSupportReason = editSupportReason,
+            EditableFieldCount = editableFieldCount,
+            ContractSummary = contractSummary,
             TotalFieldCount = state.TotalFieldNodes,
             TotalPPtrCount = state.TotalPPtrCount,
             TotalComponentCount = componentCount,
@@ -368,7 +525,8 @@ public static class StructuredInspectorService
         IReadOnlyList<StructuredInspectorNode>? roots,
         string? query,
         bool onlyPPtrs,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool onlyEditable = false)
     {
         if (roots == null || roots.Count == 0)
         {
@@ -376,7 +534,7 @@ public static class StructuredInspectorService
         }
 
         var tokens = SplitSearchTokens(query);
-        if (tokens.Length == 0 && !onlyPPtrs)
+        if (tokens.Length == 0 && !onlyPPtrs && !onlyEditable)
         {
             var total = CountNodes(roots);
             return new StructuredInspectorFilterResult
@@ -398,6 +556,7 @@ public static class StructuredInspectorService
                 roots[i],
                 tokens,
                 onlyPPtrs,
+                onlyEditable,
                 ref matchCount,
                 ref visibleCount,
                 cancellationToken);
@@ -537,6 +696,12 @@ public static class StructuredInspectorService
             writer.WriteNumber("byteSize", doc.ByteSize);
             writer.WriteString("container", doc.Container);
             writer.WriteString("unityVersion", doc.UnityVersion);
+            writer.WriteString("sourceOrigin", doc.SourceOrigin.ToString());
+            writer.WriteString("hierarchyPath", doc.HierarchyPath);
+            writer.WriteString("editSupportLevel", doc.EditSupportLevel.ToString());
+            writer.WriteNumber("editableFieldCount", doc.EditableFieldCount);
+            writer.WriteNumber("outgoingDependencyCount", doc.OutgoingDependencies.Count);
+            writer.WriteNumber("incomingConsumerCount", doc.IncomingConsumers.Count);
             writer.WriteBoolean("isMultiComponent", doc.IsMultiComponent);
             writer.WriteBoolean("usedMetadataFallback", doc.UsedMetadataFallback);
             writer.WriteBoolean("wasTruncated", doc.WasTruncated);
@@ -867,16 +1032,22 @@ public static class StructuredInspectorService
         BuildState state,
         Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver,
         Func<SerializedFile?, int, long, AssetStudio.Object?>? componentObjectResolver,
+        AssetEditCapabilityRegistry capabilityRegistry,
         out int componentCount,
-        out bool usedMetadataFallback)
+        out bool usedMetadataFallback,
+        ref int editableFieldCount)
     {
         usedMetadataFallback = false;
         componentCount = 0;
 
         // Emit core GameObject fields first (preferring TypeTree when present, excluding raw m_Component list since resolved sections follow).
         var goFields = TryReadObjectTypeTreeFields(gameObject, monoBehaviourTypeTreeResolver);
+        var goTypeTree = ResolveObjectTypeTree(gameObject, monoBehaviourTypeTreeResolver);
+        var (goSupport, goReason) = AssessTargetEditCapability(gameObject, gameObject.assetsFile, capabilityRegistry);
+        bool goEditable = goSupport is EditSupportLevel.Supported or EditSupportLevel.Experimental;
         if (goFields != null && goFields.Count > 0)
         {
+            var goFieldNodes = new List<StructuredInspectorNode>();
             foreach (DictionaryEntry entry in goFields)
             {
                 state.CancellationToken.ThrowIfCancellationRequested();
@@ -889,17 +1060,24 @@ public static class StructuredInspectorService
                 if (!state.TryConsumeNodeBudget())
                 {
                     state.MarkNodeBudgetExceeded();
-                    roots.Add(CreateTruncationNoticeNode("... (remaining GameObject fields truncated due to node budget)"));
+                    goFieldNodes.Add(CreateTruncationNoticeNode("... (remaining GameObject fields truncated due to node budget)"));
+                    AnnotateNodeListWithContracts(goFieldNodes, gameObject, goTypeTree, goFields, string.Empty, goEditable, goReason, ref editableFieldCount);
+                    roots.AddRange(goFieldNodes);
                     return;
                 }
 
-                roots.Add(BuildNodeFromValue(key, entry.Value, key, depth: 0, state));
+                goFieldNodes.Add(BuildNodeFromValue(key, entry.Value, key, depth: 0, state));
             }
+            AnnotateNodeListWithContracts(goFieldNodes, gameObject, goTypeTree, goFields, string.Empty, goEditable, goReason, ref editableFieldCount);
+            roots.AddRange(goFieldNodes);
         }
         else
         {
             usedMetadataFallback = true;
-            AppendFallbackGameObjectFields(gameObject, roots, state);
+            var fallbackNodes = new List<StructuredInspectorNode>();
+            AppendFallbackGameObjectFields(gameObject, fallbackNodes, state);
+            AnnotateNodeListWithContracts(fallbackNodes, gameObject, null, null, string.Empty, false, goReason, ref editableFieldCount);
+            roots.AddRange(fallbackNodes);
         }
 
         // Resolve attached components into top-level collapsible section nodes.
@@ -952,7 +1130,9 @@ public static class StructuredInspectorService
                         resolvedComponent,
                         state,
                         monoBehaviourTypeTreeResolver,
-                        ref usedMetadataFallback);
+                        capabilityRegistry,
+                        ref usedMetadataFallback,
+                        ref editableFieldCount);
                     roots.Add(sectionNode);
                 }
                 else
@@ -992,7 +1172,9 @@ public static class StructuredInspectorService
                 shortcutComponents[i],
                 state,
                 monoBehaviourTypeTreeResolver,
-                ref usedMetadataFallback);
+                capabilityRegistry,
+                ref usedMetadataFallback,
+                ref editableFieldCount);
             roots.Add(sectionNode);
             componentCount++;
         }
@@ -1004,11 +1186,16 @@ public static class StructuredInspectorService
         AssetStudio.Object component,
         BuildState state,
         Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver,
-        ref bool usedMetadataFallback)
+        AssetEditCapabilityRegistry capabilityRegistry,
+        ref bool usedMetadataFallback,
+        ref int editableFieldCount)
     {
         var typeName = AssetItem.GetCachedTypeString(component.type);
         var sectionTitle = BuildComponentHeaderLabel(componentIndex, component, typeName, state);
         var children = new List<StructuredInspectorNode>();
+        var compTypeTree = ResolveObjectTypeTree(component, monoBehaviourTypeTreeResolver);
+        var (compSupport, compReason) = AssessTargetEditCapability(component, component.assetsFile, capabilityRegistry);
+        bool compEditable = compSupport is EditSupportLevel.Supported or EditSupportLevel.Experimental;
 
         var previousFile = state.CurrentSourceFile;
         state.CurrentSourceFile = component.assetsFile ?? previousFile;
@@ -1018,11 +1205,31 @@ public static class StructuredInspectorService
             if (fields != null && fields.Count > 0)
             {
                 AppendOrderedDictionaryNodes(fields, parentPath: sectionPath, depth: 1, children, state);
+                AnnotateNodeListWithContracts(
+                    children,
+                    component,
+                    compTypeTree,
+                    fields,
+                    pathPrefix: sectionPath + ".",
+                    ownerSupportsEditing: compEditable,
+                    ownerReadOnlyReason: compReason,
+                    ref editableFieldCount);
             }
             else
             {
                 usedMetadataFallback = true;
                 AppendFallbackObjectFields(component, parentPath: sectionPath, children, state);
+                AnnotateNodeListWithContracts(
+                    children,
+                    component,
+                    typeTree: null,
+                    parsedFields: null,
+                    pathPrefix: sectionPath + ".",
+                    ownerSupportsEditing: false,
+                    ownerReadOnlyReason: string.IsNullOrWhiteSpace(compReason)
+                        ? "TypeTree unavailable for structured field editing."
+                        : compReason,
+                    ref editableFieldCount);
             }
         }
         finally
@@ -1041,6 +1248,10 @@ public static class StructuredInspectorService
             TypeName = typeName,
             ValueText = summary,
             IsComponentHeader = true,
+            OwnerObjectPathId = component.m_PathID,
+            OwnerSerializedFileName = component.assetsFile?.fileName ?? string.Empty,
+            OwnerClassId = component.type,
+            ReadOnlyReason = compEditable ? string.Empty : compReason,
             Children = children
         };
     }
@@ -2133,13 +2344,14 @@ public static class StructuredInspectorService
         StructuredInspectorNode node,
         string[] tokens,
         bool onlyPPtrs,
+        bool onlyEditable,
         ref int matchCount,
         ref int visibleCount,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var matchesDirect = MatchesNode(node, tokens, onlyPPtrs);
+        var matchesDirect = MatchesNode(node, tokens, onlyPPtrs, onlyEditable);
         if (!node.HasChildren)
         {
             if (!matchesDirect)
@@ -2159,6 +2371,7 @@ public static class StructuredInspectorService
                 node.Children[i],
                 tokens,
                 onlyPPtrs,
+                onlyEditable,
                 ref matchCount,
                 ref visibleCount,
                 cancellationToken);
@@ -2183,7 +2396,7 @@ public static class StructuredInspectorService
         if (matchesDirect)
         {
             matchCount++;
-            if (onlyPPtrs)
+            if (onlyPPtrs || onlyEditable)
             {
                 visibleCount++;
                 return node.CloneWithChildren(Array.Empty<StructuredInspectorNode>());
@@ -2196,7 +2409,7 @@ public static class StructuredInspectorService
         return null;
     }
 
-    private static bool MatchesNode(StructuredInspectorNode node, string[] tokens, bool onlyPPtrs)
+    private static bool MatchesNode(StructuredInspectorNode node, string[] tokens, bool onlyPPtrs, bool onlyEditable)
     {
         if (node.IsTruncationNotice)
         {
@@ -2204,6 +2417,11 @@ public static class StructuredInspectorService
         }
 
         if (onlyPPtrs && !node.IsPPtr)
+        {
+            return false;
+        }
+
+        if (onlyEditable && !node.IsEditableField)
         {
             return false;
         }
@@ -2839,5 +3057,1118 @@ public static class StructuredInspectorService
         public void MarkDepthCapped() => HitDepthCap = true;
         public void MarkArrayCapped() => HitArrayCap = true;
         public void MarkCycleDetected() => HitCycle = true;
+    }
+
+    private static (EditSupportLevel Level, string Reason) AssessTargetEditCapability(
+        AssetStudio.Object target,
+        SerializedFile? sourceFile,
+        AssetEditCapabilityRegistry registry)
+    {
+        if (sourceFile == null || !sourceFile.ObjectInfoDic.TryGetValue(target.m_PathID, out var objInfo))
+        {
+            return (EditSupportLevel.ReadOnly, "Object is not backed by an editable SerializedFile.");
+        }
+
+        string sourcePath = ResolveSourceFilePath(sourceFile);
+        ContainerStorageKind storageKind = ContainerStorageKind.StandaloneSerializedFile;
+        ContainerCompressionKind compressionKind = ContainerCompressionKind.None;
+        if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
+        {
+            var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(sourcePath);
+            storageKind = probe.StorageKind;
+            compressionKind = probe.CompressionKind;
+        }
+
+        var assessment = registry.AssessSerializedFileObject(
+            sourceFile,
+            objInfo,
+            commandKind: null,
+            compressionKind: compressionKind,
+            storageKind: storageKind);
+        return (assessment.SupportLevel, assessment.Reason);
+    }
+
+    private static TypeTree? ResolveObjectTypeTree(
+        AssetStudio.Object target,
+        Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver)
+    {
+        if (target is MonoBehaviour mb)
+        {
+            return mb.serializedType?.m_Type ?? monoBehaviourTypeTreeResolver?.Invoke(mb);
+        }
+
+        return target.serializedType?.m_Type;
+    }
+
+    private static void AnnotateNodeListWithContracts(
+        List<StructuredInspectorNode> nodes,
+        AssetStudio.Object ownerObject,
+        TypeTree? typeTree,
+        OrderedDictionary? parsedFields,
+        string pathPrefix,
+        bool ownerSupportsEditing,
+        string ownerReadOnlyReason,
+        ref int editableFieldCount)
+    {
+        var ttNodes = typeTree?.m_Nodes;
+        int[]? nextSibling = ttNodes is { Count: > 1 } ? TypeTreeHelper.GetNextSiblingTable(ttNodes) : null;
+        string ownerSfName = ownerObject.assetsFile?.fileName ?? string.Empty;
+
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            nodes[i] = AnnotateNodeRecursive(
+                nodes[i],
+                ownerObject,
+                ownerSfName,
+                ttNodes,
+                nextSibling,
+                parsedFields,
+                pathPrefix,
+                ownerSupportsEditing,
+                ownerReadOnlyReason,
+                ref editableFieldCount);
+        }
+    }
+
+    private static StructuredInspectorNode AnnotateNodeRecursive(
+        StructuredInspectorNode node,
+        AssetStudio.Object ownerObject,
+        string ownerSfName,
+        List<TypeTreeNode>? ttNodes,
+        int[]? nextSibling,
+        OrderedDictionary? parsedFields,
+        string pathPrefix,
+        bool ownerSupportsEditing,
+        string ownerReadOnlyReason,
+        ref int editableFieldCount)
+    {
+        if (node.IsTruncationNotice)
+        {
+            return node;
+        }
+
+        IReadOnlyList<StructuredInspectorNode> annotatedChildren = node.Children;
+        if (node.Children.Count > 0)
+        {
+            var childList = new StructuredInspectorNode[node.Children.Count];
+            for (int c = 0; c < node.Children.Count; c++)
+            {
+                childList[c] = AnnotateNodeRecursive(
+                    node.Children[c],
+                    ownerObject,
+                    ownerSfName,
+                    ttNodes,
+                    nextSibling,
+                    parsedFields,
+                    pathPrefix,
+                    ownerSupportsEditing,
+                    ownerReadOnlyReason,
+                    ref editableFieldCount);
+            }
+            annotatedChildren = childList;
+        }
+
+        string editablePath = ExtractRelativeEditablePath(node.CanonicalFieldPath, pathPrefix);
+        string typeTreeTypeName = string.Empty;
+        bool isEditable = false;
+        StructuredContractKind? contractKind = null;
+        string editValueText = string.Empty;
+        string readOnlyReason = ownerSupportsEditing ? string.Empty : ownerReadOnlyReason;
+
+        if (!node.IsComponentHeader && !string.IsNullOrWhiteSpace(editablePath) && ttNodes != null && nextSibling != null)
+        {
+            if (TryLocateTypeTreeNode(ttNodes, nextSibling, editablePath, out int nodeIdx))
+            {
+                typeTreeTypeName = ttNodes[nodeIdx].m_Type;
+                if (StructuredTypeContractBuilder.TryBuildContract(
+                    ttNodes,
+                    nextSibling,
+                    nodeIdx,
+                    editablePath,
+                    out var contract,
+                    out var rejection)
+                    && contract != null)
+                {
+                    contractKind = contract.Kind;
+                    if (node.IsPPtr)
+                    {
+                        editValueText = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"fileID={node.PPtrFileId},pathID={node.PPtrPathId}");
+                        isEditable = ownerSupportsEditing;
+                    }
+                    else if (parsedFields != null
+                             && TryResolveParsedFieldValue(parsedFields, editablePath, out object? parsedVal)
+                             && StructuredContractValueCodec.TryFormat(parsedVal, contract, out string formatted))
+                    {
+                        editValueText = formatted;
+                        isEditable = ownerSupportsEditing;
+                    }
+                    else if (node.RawValue != null
+                             && StructuredContractValueCodec.TryFormat(node.RawValue, contract, out string scalarFormatted))
+                    {
+                        editValueText = scalarFormatted;
+                        isEditable = ownerSupportsEditing;
+                    }
+                    else
+                    {
+                        isEditable = false;
+                        readOnlyReason = "Field value could not be formatted cleanly for its TypeTree contract.";
+                    }
+                }
+                else if (rejection != null)
+                {
+                    isEditable = false;
+                    readOnlyReason = $"[{rejection.Code}] {rejection.Message}";
+                }
+            }
+            else if (ownerSupportsEditing)
+            {
+                readOnlyReason = "No explicit TypeTree contract matched this path.";
+            }
+        }
+        else if (!node.IsComponentHeader && ttNodes == null && string.IsNullOrWhiteSpace(readOnlyReason))
+        {
+            readOnlyReason = "TypeTree unavailable — read-only metadata view.";
+        }
+
+        if (isEditable)
+        {
+            editableFieldCount++;
+        }
+
+        return node.CloneWithEditMetadata(
+            ownerObjectPathId: ownerObject.m_PathID,
+            ownerSerializedFileName: ownerSfName,
+            ownerClassId: ownerObject.type,
+            editableFieldPath: editablePath,
+            typeTreeTypeName: typeTreeTypeName,
+            isEditableField: isEditable,
+            editContractKind: contractKind,
+            editValueText: editValueText,
+            readOnlyReason: isEditable ? string.Empty : readOnlyReason,
+            children: annotatedChildren);
+    }
+
+    private static string ExtractRelativeEditablePath(string canonicalPath, string pathPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalPath))
+        {
+            return string.Empty;
+        }
+
+        if (string.IsNullOrEmpty(pathPrefix))
+        {
+            return canonicalPath;
+        }
+
+        return canonicalPath.StartsWith(pathPrefix, StringComparison.Ordinal)
+            ? canonicalPath[pathPrefix.Length..]
+            : canonicalPath;
+    }
+
+    private static bool TryLocateTypeTreeNode(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        string fieldPath,
+        out int matchedNode)
+    {
+        matchedNode = -1;
+        if (nodes.Count <= 1 || string.IsNullOrWhiteSpace(fieldPath))
+        {
+            return false;
+        }
+
+        int containerStart = 1;
+        int containerEnd = nodes.Count;
+
+        foreach (var rawSegment in fieldPath.Split('.'))
+        {
+            int firstBracket = rawSegment.IndexOf('[');
+            string name = firstBracket >= 0 ? rawSegment[..firstBracket] : rawSegment;
+
+            if (name.Length > 0)
+            {
+                int found = -1;
+                for (int idx = containerStart; idx < containerEnd; idx = nextSibling[idx])
+                {
+                    if (string.Equals(nodes[idx].m_Name, name, StringComparison.Ordinal))
+                    {
+                        found = idx;
+                        break;
+                    }
+                }
+                if (found < 0)
+                {
+                    return false;
+                }
+                matchedNode = found;
+            }
+
+            if (matchedNode < 0)
+            {
+                return false;
+            }
+
+            if (firstBracket >= 0)
+            {
+                int cursor = firstBracket;
+                while (cursor < rawSegment.Length)
+                {
+                    if (rawSegment[cursor] != '[')
+                    {
+                        return false;
+                    }
+                    int close = rawSegment.IndexOf(']', cursor + 1);
+                    if (close < 0)
+                    {
+                        return false;
+                    }
+
+                    int mEnd = nextSibling[matchedNode];
+                    if (matchedNode + 1 >= mEnd
+                        || nodes[matchedNode + 1].m_Type != "Array"
+                        || matchedNode + 3 >= nextSibling[matchedNode + 1])
+                    {
+                        return false;
+                    }
+
+                    matchedNode += 3;
+                    cursor = close + 1;
+                }
+            }
+
+            containerStart = matchedNode + 1;
+            containerEnd = nextSibling[matchedNode];
+        }
+
+        return matchedNode >= 1;
+    }
+
+    private static bool TryResolveParsedFieldValue(OrderedDictionary root, string fieldPath, out object? value)
+    {
+        object? current = root;
+        foreach (var rawSegment in fieldPath.Split('.'))
+        {
+            int firstBracket = rawSegment.IndexOf('[');
+            string name = firstBracket >= 0 ? rawSegment[..firstBracket] : rawSegment;
+
+            if (name.Length > 0)
+            {
+                if (current is not OrderedDictionary dict || !dict.Contains(name))
+                {
+                    value = null;
+                    return false;
+                }
+                current = dict[name];
+            }
+
+            if (firstBracket >= 0)
+            {
+                int cursor = firstBracket;
+                while (cursor < rawSegment.Length)
+                {
+                    if (rawSegment[cursor] != '[')
+                    {
+                        value = null;
+                        return false;
+                    }
+                    int close = rawSegment.IndexOf(']', cursor + 1);
+                    if (close < 0
+                        || !int.TryParse(rawSegment.AsSpan(cursor + 1, close - cursor - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
+                    {
+                        value = null;
+                        return false;
+                    }
+
+                    if (current is not IList list || idx < 0 || idx >= list.Count)
+                    {
+                        value = null;
+                        return false;
+                    }
+                    current = list[idx];
+                    cursor = close + 1;
+                }
+            }
+        }
+
+        value = current;
+        return true;
+    }
+
+    private static AssetReferencesSnapshot TryBuildReferenceGraphSnapshot(
+        AssetStudio.Object target,
+        IReadOnlyList<SerializedFile> loadedFiles,
+        ProjectIndex? projectIndex,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return AssetReferencesService.BuildReferences(
+                selectedItem: null,
+                resolvedObject: target,
+                context: new AssetReferencesQueryContext
+                {
+                    LoadedFiles = loadedFiles,
+                    ProjectIndex = projectIndex,
+                    MaxItemsPerDirection = 500
+                },
+                cancellationToken: cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return AssetReferencesSnapshot.Empty;
+        }
+    }
+
+    private static AssetReferenceItem? ResolveOwningGameObjectReference(
+        AssetStudio.Object target,
+        IReadOnlyList<AssetReferenceItem> incomingConsumers,
+        BuildState state)
+    {
+        if (target is Component component && component.m_GameObject != null && !component.m_GameObject.IsNull)
+        {
+            var resolved = ResolvePPtrTarget(
+                component.assetsFile,
+                component.m_GameObject.m_FileID,
+                component.m_GameObject.m_PathID,
+                ClassIDType.GameObject,
+                "Owning GameObject",
+                state,
+                out bool isUnresolved,
+                out _);
+            if (!isUnresolved && resolved != null)
+            {
+                return resolved;
+            }
+        }
+
+        if (target is Material)
+        {
+            // Bridge Material -> Consumer Renderer -> Owning GameObject when loaded in memory
+            for (int i = 0; i < incomingConsumers.Count; i++)
+            {
+                var consumer = incomingConsumers[i];
+                if (consumer.AssetType == ClassIDType.GameObject)
+                {
+                    return consumer;
+                }
+
+                if (consumer.AssetType is ClassIDType.MeshRenderer or ClassIDType.SkinnedMeshRenderer or ClassIDType.SpriteRenderer or ClassIDType.ParticleSystemRenderer or ClassIDType.LineRenderer or ClassIDType.TrailRenderer
+                    && target.assetsFile != null
+                    && target.assetsFile.TryGetObject(consumer.PathId, out var consumerObj)
+                    && consumerObj is Component rendererComp
+                    && rendererComp.m_GameObject != null
+                    && !rendererComp.m_GameObject.IsNull)
+                {
+                    var goRef = ResolvePPtrTarget(
+                        rendererComp.assetsFile,
+                        rendererComp.m_GameObject.m_FileID,
+                        rendererComp.m_GameObject.m_PathID,
+                        ClassIDType.GameObject,
+                        "Owning GameObject",
+                        state,
+                        out bool isUnresolved,
+                        out _);
+                    if (!isUnresolved && goRef != null)
+                    {
+                        return goRef;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string ResolveHierarchyPath(
+        AssetStudio.Object target,
+        AssetReferenceItem? owningGameObject,
+        IReadOnlyList<SerializedFile> loadedFiles)
+    {
+        GameObject? go = target as GameObject;
+        if (go == null && target is Component comp && comp.m_GameObject != null && !comp.m_GameObject.IsNull)
+        {
+            go = TryGetLoadedObjectRaw(comp.assetsFile, comp.m_GameObject.m_FileID, comp.m_GameObject.m_PathID) as GameObject;
+        }
+        if (go == null && owningGameObject != null && owningGameObject.PathId != 0)
+        {
+            for (int i = 0; i < loadedFiles.Count; i++)
+            {
+                var sf = loadedFiles[i];
+                if ((string.IsNullOrWhiteSpace(owningGameObject.SerializedFileName)
+                     || string.Equals(sf.fileName, owningGameObject.SerializedFileName, StringComparison.OrdinalIgnoreCase))
+                    && sf.TryGetObject(owningGameObject.PathId, out var obj)
+                    && obj is GameObject foundGo)
+                {
+                    go = foundGo;
+                    break;
+                }
+            }
+        }
+
+        if (go == null)
+        {
+            return string.Empty;
+        }
+
+        Transform? currentTransform = go.m_Transform;
+        if (currentTransform == null && go.m_Components != null)
+        {
+            for (int i = 0; i < go.m_Components.Length; i++)
+            {
+                var cp = go.m_Components[i];
+                if (cp != null && !cp.IsNull
+                    && TryGetLoadedObjectRaw(go.assetsFile, cp.m_FileID, cp.m_PathID) is Transform tr)
+                {
+                    currentTransform = tr;
+                    break;
+                }
+            }
+        }
+
+        if (currentTransform == null)
+        {
+            return !string.IsNullOrWhiteSpace(go.m_Name) ? go.m_Name : string.Empty;
+        }
+
+        var segments = new Stack<string>();
+        var visited = new HashSet<long>();
+        var cursor = currentTransform;
+        int guard = 0;
+        while (cursor != null && guard++ < 256 && visited.Add(cursor.m_PathID))
+        {
+            GameObject? ownerGo = null;
+            if (cursor.m_GameObject != null && !cursor.m_GameObject.IsNull)
+            {
+                ownerGo = TryGetLoadedObjectRaw(cursor.assetsFile, cursor.m_GameObject.m_FileID, cursor.m_GameObject.m_PathID) as GameObject;
+            }
+            string segName = !string.IsNullOrWhiteSpace(ownerGo?.m_Name)
+                ? ownerGo!.m_Name
+                : (ReferenceEquals(cursor, currentTransform) && !string.IsNullOrWhiteSpace(go.m_Name)
+                    ? go.m_Name
+                    : $"Transform ({cursor.m_PathID.ToString(CultureInfo.InvariantCulture)})");
+            segments.Push(segName);
+
+            if (cursor.m_Father == null || cursor.m_Father.IsNull)
+            {
+                break;
+            }
+
+            cursor = TryGetLoadedObjectRaw(cursor.assetsFile, cursor.m_Father.m_FileID, cursor.m_Father.m_PathID) as Transform;
+        }
+
+        return string.Join(" / ", segments);
+    }
+
+    private static IReadOnlyList<AssetReferenceItem> CollectLinkedMaterials(
+        AssetStudio.Object target,
+        Func<SerializedFile?, int, long, AssetStudio.Object?>? componentObjectResolver,
+        BuildState state)
+    {
+        var results = new List<AssetReferenceItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddRendererMaterials(Renderer renderer)
+        {
+            if (renderer.m_Materials == null)
+            {
+                return;
+            }
+
+            for (int m = 0; m < renderer.m_Materials.Length; m++)
+            {
+                var mp = renderer.m_Materials[m];
+                if (mp == null || mp.IsNull)
+                {
+                    continue;
+                }
+
+                var resolved = ResolvePPtrTarget(
+                    renderer.assetsFile,
+                    mp.m_FileID,
+                    mp.m_PathID,
+                    ClassIDType.Material,
+                    $"Material[{m.ToString(CultureInfo.InvariantCulture)}]",
+                    state,
+                    out bool isUnresolved,
+                    out _);
+                if (!isUnresolved && resolved != null)
+                {
+                    string key = !string.IsNullOrWhiteSpace(resolved.AssetUniqueId)
+                        ? resolved.AssetUniqueId
+                        : $"{resolved.SerializedFileName}#{resolved.PathId.ToString(CultureInfo.InvariantCulture)}";
+                    if (seen.Add(key))
+                    {
+                        results.Add(resolved);
+                    }
+                }
+            }
+        }
+
+        if (target is Renderer directRenderer)
+        {
+            AddRendererMaterials(directRenderer);
+        }
+        else if (target is GameObject go)
+        {
+            if (go.m_Components != null)
+            {
+                for (int i = 0; i < go.m_Components.Length; i++)
+                {
+                    var cp = go.m_Components[i];
+                    if (cp == null || cp.IsNull)
+                    {
+                        continue;
+                    }
+
+                    if (TryResolveComponentObject(go.assetsFile, cp.m_FileID, cp.m_PathID, componentObjectResolver) is Renderer r)
+                    {
+                        AddRendererMaterials(r);
+                    }
+                }
+            }
+            else
+            {
+                if (go.m_MeshRenderer != null) AddRendererMaterials(go.m_MeshRenderer);
+                if (go.m_SkinnedMeshRenderer != null) AddRendererMaterials(go.m_SkinnedMeshRenderer);
+                if (go.m_SpriteRenderer != null) AddRendererMaterials(go.m_SpriteRenderer);
+            }
+        }
+
+        return results;
+    }
+}
+
+/// <summary>
+/// Read-only live-preview bridge projecting staged structured edits (Material, Transform, MonoBehaviour/Generic)
+/// into live renderer overrides, deterministic software PBR verification frames, and in-memory inspector documents
+/// without writing to disk or modifying any per-frame render loop.
+/// </summary>
+public static class StructuredLivePreviewBridge
+{
+    public static MaterialLivePreviewOverride? TryBuildMaterialLiveOverride(
+        Material? material,
+        IReadOnlyList<AssetEditCommand>? stagedCommands,
+        SerializedFile? sourceFile = null)
+    {
+        if (material == null)
+        {
+            return null;
+        }
+
+        var sf = sourceFile ?? material.assetsFile;
+        string sfName = sf?.fileName ?? string.Empty;
+        var matchingCommands = FilterCommandsForObject(stagedCommands, sfName, material.m_PathID);
+        if (matchingCommands.Count == 0)
+        {
+            return null;
+        }
+
+        // If any generic TypeTree field edit targets this material and we have raw SerializedFile bytes,
+        // apply commands in-memory and parse the resulting Material for exact TypeTree fidelity.
+        bool hasGenericFieldPatch = matchingCommands.Any(static c => c.Kind == AssetEditCommandKind.GenericSerializedField);
+        if (hasGenericFieldPatch && sf != null)
+        {
+            using var patchedScope = TryOpenPatchedObjectInMemory(sf, material.m_PathID, matchingCommands);
+            if (patchedScope?.Object is Material patchedMaterial)
+            {
+                return BuildMaterialLiveOverrideFromObject(patchedMaterial, sfName, material.m_PathID);
+            }
+        }
+
+        // Fast path for MaterialEditSpec commands (zero re-parse overhead, works on live/synthetic Material instances).
+        var colors = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+        var floats = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        var texEnvs = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase);
+        var keywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (material.m_SavedProperties != null)
+        {
+            if (material.m_SavedProperties.m_Colors != null)
+            {
+                foreach (var kv in material.m_SavedProperties.m_Colors)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                    {
+                        colors[kv.Key] = kv.Value;
+                    }
+                }
+            }
+            if (material.m_SavedProperties.m_Floats != null)
+            {
+                foreach (var kv in material.m_SavedProperties.m_Floats)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                    {
+                        floats[kv.Key] = kv.Value;
+                    }
+                }
+            }
+            if (material.m_SavedProperties.m_TexEnvs != null)
+            {
+                foreach (var kv in material.m_SavedProperties.m_TexEnvs)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                    {
+                        texEnvs[kv.Key] = new UnityTexEnv(
+                            kv.Value.m_Texture,
+                            kv.Value.m_Scale,
+                            kv.Value.m_Offset);
+                    }
+                }
+            }
+        }
+
+        if (material.m_ValidKeywords != null)
+        {
+            foreach (var kw in material.m_ValidKeywords)
+            {
+                if (!string.IsNullOrWhiteSpace(kw))
+                {
+                    keywords.Add(kw);
+                }
+            }
+        }
+
+        if (material.stringTagMap != null)
+        {
+            foreach (var kv in material.stringTagMap)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    tags[kv.Key] = kv.Value ?? string.Empty;
+                }
+            }
+        }
+
+        int renderQueue = material.m_CustomRenderQueue;
+        string? shaderName = material.m_Shader != null && material.m_Shader.TryGet(out var shader)
+            ? shader.m_ParsedForm?.m_Name ?? shader.m_Name
+            : null;
+
+        bool appliedAny = false;
+        foreach (var cmd in matchingCommands)
+        {
+            if (cmd.Kind != AssetEditCommandKind.ModifyMaterialProperty || cmd.AfterState.TypedValue is not MaterialEditSpec spec)
+            {
+                continue;
+            }
+
+            appliedAny = true;
+            if (spec.RemoveProperties != null)
+            {
+                foreach (var prop in spec.RemoveProperties)
+                {
+                    colors.Remove(prop);
+                    floats.Remove(prop);
+                    texEnvs.Remove(prop);
+                }
+            }
+
+            if (spec.Colors != null)
+            {
+                foreach (var (name, color) in spec.Colors)
+                {
+                    colors[name] = color;
+                }
+            }
+
+            if (spec.Floats != null)
+            {
+                foreach (var (name, val) in spec.Floats)
+                {
+                    floats[name] = val;
+                }
+            }
+
+            if (spec.Textures != null)
+            {
+                foreach (var texEdit in spec.Textures)
+                {
+                    if (!texEnvs.TryGetValue(texEdit.PropertyName, out var env))
+                    {
+                        env = new UnityTexEnv(
+                            new PPtr<Texture>(0, 0, sf!),
+                            new Vector2(1f, 1f),
+                            new Vector2(0f, 0f));
+                        texEnvs[texEdit.PropertyName] = env;
+                    }
+                    if (texEdit.Scale.HasValue) env.m_Scale = texEdit.Scale.Value;
+                    if (texEdit.Offset.HasValue) env.m_Offset = texEdit.Offset.Value;
+                }
+            }
+
+            if (spec.AddValidKeywords != null)
+            {
+                foreach (var kw in spec.AddValidKeywords)
+                {
+                    if (!string.IsNullOrWhiteSpace(kw)) keywords.Add(kw);
+                }
+            }
+
+            if (spec.RemoveValidKeywords != null)
+            {
+                foreach (var kw in spec.RemoveValidKeywords)
+                {
+                    keywords.Remove(kw);
+                }
+            }
+
+            if (spec.CustomRenderQueue.HasValue)
+            {
+                renderQueue = spec.CustomRenderQueue.Value;
+            }
+
+            if (spec.DoubleSidedGI.HasValue && spec.DoubleSidedGI.Value)
+            {
+                floats["_Cull"] = 0f;
+            }
+        }
+
+        if (!appliedAny)
+        {
+            return null;
+        }
+
+        return MaterialLivePreviewService.BuildFromMergedProperties(
+            materialSourceFileName: sfName,
+            materialPathId: material.m_PathID,
+            materialName: material.m_Name ?? string.Empty,
+            shaderName: shaderName,
+            colors: colors,
+            floats: floats,
+            texEnvs: texEnvs,
+            keywords: keywords,
+            tags: tags,
+            renderQueue: renderQueue);
+    }
+
+    public static MaterialLivePreviewOverride BuildMaterialLiveOverrideFromObject(
+        Material material,
+        string? materialSourceFileName = null,
+        long? materialPathIdOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(material);
+
+        var colors = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+        var floats = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        var texEnvs = new Dictionary<string, UnityTexEnv>(StringComparer.OrdinalIgnoreCase);
+        var keywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (material.m_SavedProperties != null)
+        {
+            if (material.m_SavedProperties.m_Colors != null)
+            {
+                foreach (var kv in material.m_SavedProperties.m_Colors)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key)) colors[kv.Key] = kv.Value;
+                }
+            }
+            if (material.m_SavedProperties.m_Floats != null)
+            {
+                foreach (var kv in material.m_SavedProperties.m_Floats)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key)) floats[kv.Key] = kv.Value;
+                }
+            }
+            if (material.m_SavedProperties.m_TexEnvs != null)
+            {
+                foreach (var kv in material.m_SavedProperties.m_TexEnvs)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null) texEnvs[kv.Key] = kv.Value;
+                }
+            }
+        }
+
+        if (material.m_ValidKeywords != null)
+        {
+            foreach (var kw in material.m_ValidKeywords)
+            {
+                if (!string.IsNullOrWhiteSpace(kw)) keywords.Add(kw);
+            }
+        }
+
+        if (material.stringTagMap != null)
+        {
+            foreach (var kv in material.stringTagMap)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key)) tags[kv.Key] = kv.Value ?? string.Empty;
+            }
+        }
+
+        string? shaderName = material.m_Shader != null && material.m_Shader.TryGet(out var shader)
+            ? shader.m_ParsedForm?.m_Name ?? shader.m_Name
+            : null;
+
+        return MaterialLivePreviewService.BuildFromMergedProperties(
+            materialSourceFileName: materialSourceFileName ?? material.assetsFile?.fileName ?? string.Empty,
+            materialPathId: materialPathIdOverride ?? material.m_PathID,
+            materialName: material.m_Name ?? string.Empty,
+            shaderName: shaderName,
+            colors: colors,
+            floats: floats,
+            texEnvs: texEnvs,
+            keywords: keywords,
+            tags: tags,
+            renderQueue: material.m_CustomRenderQueue);
+    }
+
+    public static Scene3DLiveTransformOverride? TryBuildTransformLiveOverride(
+        Transform? transform,
+        IReadOnlyList<AssetEditCommand>? stagedCommands,
+        NumericsMatrix4x4? parentWorldMatrixLH = null)
+    {
+        if (transform == null)
+        {
+            return null;
+        }
+
+        string sfName = transform.assetsFile?.fileName ?? string.Empty;
+        var matching = FilterCommandsForObject(stagedCommands, sfName, transform.m_PathID);
+        if (matching.Count == 0)
+        {
+            return null;
+        }
+
+        var pos = new NumericsVector3(transform.m_LocalPosition.X, transform.m_LocalPosition.Y, transform.m_LocalPosition.Z);
+        var rot = new NumericsQuaternion(transform.m_LocalRotation.X, transform.m_LocalRotation.Y, transform.m_LocalRotation.Z, transform.m_LocalRotation.W);
+        var scale = new NumericsVector3(transform.m_LocalScale.X, transform.m_LocalScale.Y, transform.m_LocalScale.Z);
+        bool appliedAny = false;
+
+        foreach (var cmd in matching)
+        {
+            if (cmd.Kind == AssetEditCommandKind.ModifyTransform && cmd.AfterState.TypedValue is TransformEditSpec tSpec)
+            {
+                if (tSpec.LocalPosition.HasValue)
+                {
+                    pos = new NumericsVector3(tSpec.LocalPosition.Value.X, tSpec.LocalPosition.Value.Y, tSpec.LocalPosition.Value.Z);
+                    appliedAny = true;
+                }
+                if (tSpec.LocalRotation.HasValue)
+                {
+                    rot = new NumericsQuaternion(tSpec.LocalRotation.Value.X, tSpec.LocalRotation.Value.Y, tSpec.LocalRotation.Value.Z, tSpec.LocalRotation.Value.W);
+                    appliedAny = true;
+                }
+                if (tSpec.LocalScale.HasValue)
+                {
+                    scale = new NumericsVector3(tSpec.LocalScale.Value.X, tSpec.LocalScale.Value.Y, tSpec.LocalScale.Value.Z);
+                    appliedAny = true;
+                }
+            }
+            else if (cmd.Kind == AssetEditCommandKind.GenericSerializedField
+                     && cmd.AfterState.TypedValue is IReadOnlyList<GenericSerializedFieldPatch> patches)
+            {
+                foreach (var p in patches)
+                {
+                    if (ApplyTransformGenericFieldPatch(p, ref pos, ref rot, ref scale))
+                    {
+                        appliedAny = true;
+                    }
+                }
+            }
+        }
+
+        if (!appliedAny)
+        {
+            return null;
+        }
+
+        long gameObjectPathId = transform.m_GameObject != null && !transform.m_GameObject.IsNull
+            ? transform.m_GameObject.m_PathID
+            : transform.m_PathID;
+        bool isActive = true;
+        if (transform.m_GameObject != null && transform.m_GameObject.TryGet(out var ownerGo) && ownerGo != null)
+        {
+            isActive = ownerGo.m_IsActive;
+        }
+
+        var localLH = Scene3DGizmoMath.BuildUnityLocalMatrixLH(pos, rot, scale);
+        var worldRH = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(
+            localLH * (parentWorldMatrixLH ?? NumericsMatrix4x4.Identity));
+        return new Scene3DLiveTransformOverride(sfName, gameObjectPathId, worldRH, isActive);
+    }
+
+    public static StructuredInspectorDocument? TryBuildPatchedInspectorPreviewDocument(
+        AssetStudio.Object? target,
+        SerializedFile? sourceFile,
+        IReadOnlyList<AssetEditCommand>? stagedCommands,
+        Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver = null,
+        StructuredInspectorBuildOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (target == null)
+        {
+            return null;
+        }
+
+        var sf = sourceFile ?? target.assetsFile;
+        if (sf == null)
+        {
+            return null;
+        }
+
+        var matching = FilterCommandsForObject(stagedCommands, sf.fileName ?? string.Empty, target.m_PathID);
+        if (matching.Count == 0)
+        {
+            return StructuredInspectorService.Build(
+                target,
+                monoBehaviourTypeTreeResolver: monoBehaviourTypeTreeResolver,
+                options: options,
+                cancellationToken: cancellationToken);
+        }
+
+        using var patchedScope = TryOpenPatchedObjectInMemory(sf, target.m_PathID, matching);
+        if (patchedScope?.Object == null)
+        {
+            return null;
+        }
+
+        return StructuredInspectorService.Build(
+            patchedScope.Object,
+            monoBehaviourTypeTreeResolver: monoBehaviourTypeTreeResolver,
+            options: options,
+            cancellationToken: cancellationToken);
+    }
+
+    public static RenderedFrame RenderMaterialPreviewFrame(
+        Material material,
+        MaterialLivePreviewOverride? liveOverride = null,
+        int size = 128)
+    {
+        ArgumentNullException.ThrowIfNull(material);
+        var surface = liveOverride?.Surface ?? MaterialPbrApproximationResolver.Resolve(material);
+        return MaterialPbrReferenceRenderer.RenderSphere(surface, textures: null, size: size);
+    }
+
+    public static VisualComparisonResult CompareMaterialFrames(RenderedFrame baseline, RenderedFrame candidate)
+        => MaterialPbrReferenceRenderer.CompareFrames(baseline, candidate);
+
+    private static List<AssetEditCommand> FilterCommandsForObject(
+        IReadOnlyList<AssetEditCommand>? commands,
+        string serializedFileName,
+        long pathId)
+    {
+        var result = new List<AssetEditCommand>();
+        if (commands == null || commands.Count == 0)
+        {
+            return result;
+        }
+
+        foreach (var cmd in commands)
+        {
+            if (cmd == null || cmd.Target.PathId != pathId)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(serializedFileName)
+                && !string.IsNullOrWhiteSpace(cmd.Target.SerializedFileName)
+                && !string.Equals(cmd.Target.SerializedFileName, serializedFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            result.Add(cmd);
+        }
+
+        return result;
+    }
+
+    private static EditRoundTripVerifier.InMemorySerializedObjectLease? TryOpenPatchedObjectInMemory(
+        SerializedFile sourceFile,
+        long pathId,
+        IReadOnlyList<AssetEditCommand> commands)
+    {
+        if (sourceFile.reader == null)
+        {
+            return null;
+        }
+
+        byte[] originalBytes;
+        try
+        {
+            using var cloned = sourceFile.reader.Clone();
+            cloned.Position = 0;
+            int length = checked((int)cloned.BaseStream.Length);
+            originalBytes = cloned.ReadBytes(length);
+        }
+        catch
+        {
+            return null;
+        }
+
+        string entryName = sourceFile.fileName ?? "preview.assets";
+        ContainerPatchResult patched = EditRoundTripVerifier.ApplyStagedCommandsToBytes(
+            originalBytes,
+            commands,
+            serializedEntryName: entryName);
+
+        return EditRoundTripVerifier.TryOpenObjectFromSerializedBytes(
+            patched.ContainerBytes,
+            entryName,
+            pathId);
+    }
+
+    private static bool ApplyTransformGenericFieldPatch(
+        GenericSerializedFieldPatch patch,
+        ref NumericsVector3 pos,
+        ref NumericsQuaternion rot,
+        ref NumericsVector3 scale)
+    {
+        string path = (patch.FieldPath ?? string.Empty).Trim();
+        string val = (patch.ValueText ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        if (string.Equals(path, "m_LocalPosition", StringComparison.Ordinal)
+            && StructuredCompositeValue.TryGetContractByComponentNames(new[] { "x", "y", "z" }, out var vec3Contract)
+            && StructuredCompositeValue.TryParse(val, vec3Contract, out float[] pv, out _))
+        {
+            pos = new NumericsVector3(pv[0], pv[1], pv[2]);
+            return true;
+        }
+        if (string.Equals(path, "m_LocalScale", StringComparison.Ordinal)
+            && StructuredCompositeValue.TryGetContractByComponentNames(new[] { "x", "y", "z" }, out var scaleContract)
+            && StructuredCompositeValue.TryParse(val, scaleContract, out float[] sv, out _))
+        {
+            scale = new NumericsVector3(sv[0], sv[1], sv[2]);
+            return true;
+        }
+        if (string.Equals(path, "m_LocalRotation", StringComparison.Ordinal)
+            && StructuredCompositeValue.TryGetContractByComponentNames(new[] { "x", "y", "z", "w" }, out var quatContract)
+            && StructuredCompositeValue.TryParse(val, quatContract, out float[] rv, out _))
+        {
+            rot = new NumericsQuaternion(rv[0], rv[1], rv[2], rv[3]);
+            return true;
+        }
+
+        if (!float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) || !float.IsFinite(f))
+        {
+            return false;
+        }
+
+        switch (path)
+        {
+            case "m_LocalPosition.x": pos = pos with { X = f }; return true;
+            case "m_LocalPosition.y": pos = pos with { Y = f }; return true;
+            case "m_LocalPosition.z": pos = pos with { Z = f }; return true;
+            case "m_LocalScale.x": scale = scale with { X = f }; return true;
+            case "m_LocalScale.y": scale = scale with { Y = f }; return true;
+            case "m_LocalScale.z": scale = scale with { Z = f }; return true;
+            case "m_LocalRotation.x": rot = new NumericsQuaternion(f, rot.Y, rot.Z, rot.W); return true;
+            case "m_LocalRotation.y": rot = new NumericsQuaternion(rot.X, f, rot.Z, rot.W); return true;
+            case "m_LocalRotation.z": rot = new NumericsQuaternion(rot.X, rot.Y, f, rot.W); return true;
+            case "m_LocalRotation.w": rot = new NumericsQuaternion(rot.X, rot.Y, rot.Z, f); return true;
+            default: return false;
+        }
     }
 }

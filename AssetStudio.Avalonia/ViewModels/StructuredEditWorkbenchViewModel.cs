@@ -137,6 +137,134 @@ namespace AssetStudio.Avalonia.ViewModels
         }
     }
 
+    public sealed class EditableMaterialColorRow : ViewModelBase
+    {
+        private readonly Action? _onChanged;
+        private string _rText;
+        private string _gText;
+        private string _bText;
+        private string _aText;
+
+        public EditableMaterialColorRow(string propertyName, Color originalColor, Action? onChanged = null)
+        {
+            PropertyName = propertyName ?? string.Empty;
+            OriginalColor = originalColor;
+            _rText = originalColor.R.ToString("G7", CultureInfo.InvariantCulture);
+            _gText = originalColor.G.ToString("G7", CultureInfo.InvariantCulture);
+            _bText = originalColor.B.ToString("G7", CultureInfo.InvariantCulture);
+            _aText = originalColor.A.ToString("G7", CultureInfo.InvariantCulture);
+            _onChanged = onChanged;
+        }
+
+        public string PropertyName { get; }
+        public Color OriginalColor { get; }
+
+        public string RText
+        {
+            get => _rText;
+            set { if (SetProperty(ref _rText, value ?? string.Empty)) NotifyModified(); }
+        }
+
+        public string GText
+        {
+            get => _gText;
+            set { if (SetProperty(ref _gText, value ?? string.Empty)) NotifyModified(); }
+        }
+
+        public string BText
+        {
+            get => _bText;
+            set { if (SetProperty(ref _bText, value ?? string.Empty)) NotifyModified(); }
+        }
+
+        public string AText
+        {
+            get => _aText;
+            set { if (SetProperty(ref _aText, value ?? string.Empty)) NotifyModified(); }
+        }
+
+        public bool IsModified => !TryParseColor(out var parsed)
+            || BitConverter.SingleToInt32Bits(parsed.R) != BitConverter.SingleToInt32Bits(OriginalColor.R)
+            || BitConverter.SingleToInt32Bits(parsed.G) != BitConverter.SingleToInt32Bits(OriginalColor.G)
+            || BitConverter.SingleToInt32Bits(parsed.B) != BitConverter.SingleToInt32Bits(OriginalColor.B)
+            || BitConverter.SingleToInt32Bits(parsed.A) != BitConverter.SingleToInt32Bits(OriginalColor.A);
+
+        public string ModifiedBadgeText => IsModified ? "Modified" : string.Empty;
+
+        public bool TryParseColor(out Color color)
+        {
+            if (float.TryParse(_rText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float r)
+                && float.TryParse(_gText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float g)
+                && float.TryParse(_bText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float b)
+                && float.TryParse(_aText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float a)
+                && float.IsFinite(r) && float.IsFinite(g) && float.IsFinite(b) && float.IsFinite(a))
+            {
+                color = new Color(r, g, b, a);
+                return true;
+            }
+
+            color = default;
+            return false;
+        }
+
+        private void NotifyModified()
+        {
+            OnPropertyChanged(nameof(IsModified));
+            OnPropertyChanged(nameof(ModifiedBadgeText));
+            _onChanged?.Invoke();
+        }
+    }
+
+    public sealed class EditableMaterialFloatRow : ViewModelBase
+    {
+        private readonly Action? _onChanged;
+        private string _valueText;
+
+        public EditableMaterialFloatRow(string propertyName, float originalValue, Action? onChanged = null)
+        {
+            PropertyName = propertyName ?? string.Empty;
+            OriginalValue = originalValue;
+            _valueText = originalValue.ToString("G7", CultureInfo.InvariantCulture);
+            _onChanged = onChanged;
+        }
+
+        public string PropertyName { get; }
+        public float OriginalValue { get; }
+
+        public string ValueText
+        {
+            get => _valueText;
+            set
+            {
+                if (!SetProperty(ref _valueText, value ?? string.Empty))
+                {
+                    return;
+                }
+
+                OnPropertyChanged(nameof(IsModified));
+                OnPropertyChanged(nameof(ModifiedBadgeText));
+                _onChanged?.Invoke();
+            }
+        }
+
+        public bool IsModified => !TryParseFloat(out float parsed)
+            || BitConverter.SingleToInt32Bits(parsed) != BitConverter.SingleToInt32Bits(OriginalValue);
+
+        public string ModifiedBadgeText => IsModified ? "Modified" : string.Empty;
+
+        public bool TryParseFloat(out float value)
+        {
+            if (float.TryParse(_valueText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+                && float.IsFinite(value))
+            {
+                return true;
+            }
+
+            value = 0f;
+            return false;
+        }
+    }
+
     public sealed class StagedEditCommandRow
     {
         public StagedEditCommandRow(
@@ -236,8 +364,6 @@ namespace AssetStudio.Avalonia.ViewModels
 
     public sealed class StructuredEditWorkbenchViewModel : ViewModelBase, IDisposable
     {
-        private const int MaxExtractedTypeTreeFields = 4096;
-
         private static readonly string[] CompressionOptionLabels =
         {
             "Preserve Source Compression",
@@ -305,6 +431,13 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _isTextAssetSelected;
         private string _textAssetContent = string.Empty;
         private string _originalTextAssetContent = string.Empty;
+        private bool _isMaterialSelected;
+        private string _materialRenderQueueText = "0";
+        private int _originalMaterialRenderQueue;
+        private bool _materialEnableInstancing;
+        private bool _originalMaterialEnableInstancing;
+        private bool _materialDoubleSidedGI;
+        private bool _originalMaterialDoubleSidedGI;
         private string _editorValidationSummary = string.Empty;
 
         // Staged edits queue
@@ -370,6 +503,8 @@ namespace AssetStudio.Avalonia.ViewModels
             EditableObjects = new ObservableCollection<EditableObjectEntry>();
             FilteredEditableObjects = new ObservableCollection<EditableObjectEntry>();
             EditableFields = new ObservableCollection<EditableFieldRow>();
+            MaterialColors = new ObservableCollection<EditableMaterialColorRow>();
+            MaterialFloats = new ObservableCollection<EditableMaterialFloatRow>();
             ValidationIssues = new ObservableCollection<AssetEditValidationIssue>();
             ValidationIssueMessages = new ObservableCollection<string>();
             StagedEdits = new ReadOnlyObservableCollection<StagedEditCommandRow>(_stagedEdits);
@@ -388,6 +523,7 @@ namespace AssetStudio.Avalonia.ViewModels
             StageFieldEditCommand = new RelayCommand(() => StageFieldEdit(), () => !IsBusy && IsProbed && IsEditable && SelectedObject != null && HasEditableFields);
             StageTransformEditCommand = new RelayCommand(() => StageTransformEdit(), () => !IsBusy && IsProbed && IsEditable && IsTransformSelected);
             StageTextAssetEditCommand = new RelayCommand(() => StageTextAssetEdit(), () => !IsBusy && IsProbed && IsEditable && IsTextAssetSelected);
+            StageMaterialEditCommand = new RelayCommand(() => StageMaterialEdit(), () => !IsBusy && IsProbed && IsEditable && IsMaterialSelected);
             RemoveSelectedStagedEditCommand = new RelayCommand(RemoveSelectedStagedEdit, () => !IsBusy && SelectedStagedEdit != null);
             ClearStagedEditsCommand = new RelayCommand(ClearStagedEdits, () => !IsBusy && (_stagedEditHistory.CanUndo || _stagedEditHistory.CanRedo));
             UndoStagedEditCommand = new RelayCommand(() => UndoStagedEdit(), () => !IsBusy && _stagedEditHistory.CanUndo);
@@ -404,6 +540,10 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public event Action? RequestClose;
+
+        public event Action<IReadOnlyList<AssetEditCommand>>? LivePreviewCommandsChanged;
+
+        public IReadOnlyList<AssetEditCommand> GetCurrentStagedCommands() => GetCoalescedCommands();
 
         public Func<Task<string?>>? PickContainerFileAsync { get; set; }
 
@@ -426,6 +566,10 @@ namespace AssetStudio.Avalonia.ViewModels
         public ObservableCollection<EditableObjectEntry> FilteredEditableObjects { get; }
 
         public ObservableCollection<EditableFieldRow> EditableFields { get; }
+
+        public ObservableCollection<EditableMaterialColorRow> MaterialColors { get; }
+
+        public ObservableCollection<EditableMaterialFloatRow> MaterialFloats { get; }
 
         public ObservableCollection<AssetEditValidationIssue> ValidationIssues { get; }
 
@@ -458,6 +602,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand StageTransformEditCommand { get; }
 
         public RelayCommand StageTextAssetEditCommand { get; }
+
+        public RelayCommand StageMaterialEditCommand { get; }
 
         public RelayCommand RemoveSelectedStagedEditCommand { get; }
 
@@ -774,6 +920,40 @@ namespace AssetStudio.Avalonia.ViewModels
             set => SetProperty(ref _textAssetContent, value ?? string.Empty);
         }
 
+        public bool IsMaterialSelected
+        {
+            get => _isMaterialSelected;
+            private set
+            {
+                if (SetProperty(ref _isMaterialSelected, value))
+                {
+                    NotifyCommandStates();
+                }
+            }
+        }
+
+        public string MaterialRenderQueueText
+        {
+            get => _materialRenderQueueText;
+            set => SetProperty(ref _materialRenderQueueText, value ?? string.Empty);
+        }
+
+        public bool MaterialEnableInstancing
+        {
+            get => _materialEnableInstancing;
+            set => SetProperty(ref _materialEnableInstancing, value);
+        }
+
+        public bool MaterialDoubleSidedGI
+        {
+            get => _materialDoubleSidedGI;
+            set => SetProperty(ref _materialDoubleSidedGI, value);
+        }
+
+        public bool HasMaterialColors => MaterialColors.Count > 0;
+
+        public bool HasMaterialFloats => MaterialFloats.Count > 0;
+
         public bool HasValidationIssues => ValidationIssues.Count > 0;
 
         public string EditorValidationSummary
@@ -1079,6 +1259,58 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool ProbeContainer(AssetsManager? preloadedManager) => ProbeContainer(preloadedManager, preserveVerificationState: false);
 
+        public async Task<bool> ProbeContainerAsync(CancellationToken cancellationToken = default)
+        {
+            if (IsBusy)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(ContainerFilePath))
+            {
+                return ProbeContainer();
+            }
+
+            string candidatePath = ContainerFilePath.Trim();
+            IsBusy = true;
+            StatusMessage = $"Probing '{Path.GetFileName(candidatePath)}' in background...";
+            AssetsManager? preloaded = null;
+            try
+            {
+                preloaded = await Task.Run(() =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string full = Path.GetFullPath(candidatePath);
+                    if (!File.Exists(full))
+                    {
+                        return null;
+                    }
+
+                    var mgr = CreateIsolatedAssetsManager();
+                    mgr.LoadFiles(full);
+                    return mgr;
+                }, cancellationToken).ConfigureAwait(true);
+
+                return ProbeContainer(preloaded, preserveVerificationState: false);
+            }
+            catch (OperationCanceledException)
+            {
+                StatusMessage = "Container probe canceled.";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                SetUnprobedState($"Failed to probe container: {ex.Message}");
+                StatusMessage = ProbeDiagnostics;
+                return false;
+            }
+            finally
+            {
+                preloaded?.Dispose();
+                IsBusy = false;
+            }
+        }
+
         private bool ProbeContainer(AssetsManager? preloadedManager, bool preserveVerificationState)
         {
             EditableObjects.Clear();
@@ -1298,6 +1530,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 return StageTransformEdit();
             }
 
+            if (IsMaterialSelected && HasMaterialInputChanges())
+            {
+                return StageMaterialEdit();
+            }
+
             if (IsTextAssetSelected && !string.Equals(_textAssetContent, _originalTextAssetContent, StringComparison.Ordinal))
             {
                 return StageTextAssetEdit();
@@ -1313,12 +1550,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 return StageTransformEdit();
             }
 
+            if (IsMaterialSelected)
+            {
+                return StageMaterialEdit();
+            }
+
             if (IsTextAssetSelected)
             {
                 return StageTextAssetEdit();
             }
 
-            SetValidationFailure("NO_CHANGES", "Modify a field, Transform component, or TextAsset content before clicking Stage Edit.");
+            SetValidationFailure("NO_CHANGES", "Modify a field, Transform component, Material property, or TextAsset content before clicking Stage Edit.");
             return false;
         }
 
@@ -1461,6 +1703,138 @@ namespace AssetStudio.Avalonia.ViewModels
                     containerFilePath: ContainerFilePath);
 
                 return ValidateAndEnqueueCommand(command, textAsset, sf);
+            });
+        }
+
+        public bool StageMaterialEdit()
+        {
+            ClearValidationIssues();
+
+            if (SelectedObject == null || !IsMaterialSelected)
+            {
+                SetValidationFailure("MATERIAL_NOT_SELECTED", "Select a Material object to stage Material property edits.");
+                return false;
+            }
+
+            var parseIssues = new List<AssetEditValidationIssue>();
+            Dictionary<string, Color>? colors = null;
+            foreach (var row in MaterialColors)
+            {
+                if (!row.IsModified)
+                {
+                    continue;
+                }
+
+                if (!row.TryParseColor(out var color))
+                {
+                    parseIssues.Add(new AssetEditValidationIssue(
+                        "INVALID_MATERIAL_COLOR",
+                        AssetEditValidationSeverity.Error,
+                        $"Invalid RGBA values for Material color '{row.PropertyName}'.",
+                        $"m_SavedProperties.m_Colors.{row.PropertyName}"));
+                    continue;
+                }
+
+                colors ??= new Dictionary<string, Color>(StringComparer.Ordinal);
+                colors[row.PropertyName] = color;
+            }
+
+            Dictionary<string, float>? floats = null;
+            foreach (var row in MaterialFloats)
+            {
+                if (!row.IsModified)
+                {
+                    continue;
+                }
+
+                if (!row.TryParseFloat(out float value))
+                {
+                    parseIssues.Add(new AssetEditValidationIssue(
+                        "INVALID_MATERIAL_FLOAT",
+                        AssetEditValidationSeverity.Error,
+                        $"Invalid floating-point value '{row.ValueText}' for Material float '{row.PropertyName}'.",
+                        $"m_SavedProperties.m_Floats.{row.PropertyName}"));
+                    continue;
+                }
+
+                floats ??= new Dictionary<string, float>(StringComparer.Ordinal);
+                floats[row.PropertyName] = value;
+            }
+
+            int? customRenderQueue = null;
+            if (!int.TryParse((MaterialRenderQueueText ?? string.Empty).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedQueue))
+            {
+                parseIssues.Add(new AssetEditValidationIssue(
+                    "INVALID_RENDER_QUEUE",
+                    AssetEditValidationSeverity.Error,
+                    $"CustomRenderQueue '{MaterialRenderQueueText}' is not a valid 32-bit integer.",
+                    "m_CustomRenderQueue"));
+            }
+            else if (parsedQueue != _originalMaterialRenderQueue)
+            {
+                customRenderQueue = parsedQueue;
+            }
+
+            bool? enableInstancing = MaterialEnableInstancing != _originalMaterialEnableInstancing
+                ? MaterialEnableInstancing
+                : null;
+            bool? doubleSidedGI = MaterialDoubleSidedGI != _originalMaterialDoubleSidedGI
+                ? MaterialDoubleSidedGI
+                : null;
+
+            if (parseIssues.Count > 0)
+            {
+                ApplyValidationIssues(parseIssues, "Material property validation failed.");
+                return false;
+            }
+
+            var spec = new MaterialEditSpec
+            {
+                Colors = colors,
+                Floats = floats,
+                CustomRenderQueue = customRenderQueue,
+                EnableInstancingVariants = enableInstancing,
+                DoubleSidedGI = doubleSidedGI
+            };
+
+            if ((colors == null || colors.Count == 0)
+                && (floats == null || floats.Count == 0)
+                && !customRenderQueue.HasValue
+                && !enableInstancing.HasValue
+                && !doubleSidedGI.HasValue)
+            {
+                SetValidationFailure("NO_MATERIAL_CHANGES", "Modify at least one Material color, float, render queue, or flag before staging.");
+                return false;
+            }
+
+            return StageMaterialEdit(spec);
+        }
+
+        public bool StageMaterialEdit(MaterialEditSpec spec)
+        {
+            ArgumentNullException.ThrowIfNull(spec);
+            ClearValidationIssues();
+
+            if (SelectedObject == null || !IsMaterialSelected)
+            {
+                SetValidationFailure("MATERIAL_NOT_SELECTED", "Select a Material object to stage Material property edits.");
+                return false;
+            }
+
+            return WithIsolatedSelectedObject(SelectedObject, (sf, _, obj) =>
+            {
+                if (obj is not Material material)
+                {
+                    SetValidationFailure("TYPE_MISMATCH", $"Expected Material object at PathID {SelectedObject.PathId}, found {obj.type}.");
+                    return false;
+                }
+
+                var command = AssetEditCommand.CreateModifyMaterialProperty(
+                    material,
+                    spec,
+                    containerFilePath: ContainerFilePath);
+
+                return ValidateAndEnqueueCommand(command, material, sf);
             });
         }
 
@@ -2155,7 +2529,7 @@ namespace AssetStudio.Avalonia.ViewModels
             if (!string.IsNullOrWhiteSpace(picked))
             {
                 ContainerFilePath = picked;
-                ProbeContainer();
+                await ProbeContainerAsync().ConfigureAwait(true);
             }
         }
 
@@ -2346,6 +2720,41 @@ namespace AssetStudio.Avalonia.ViewModels
                     TextAssetContent = text;
                     IsTextAssetSelected = true;
                 }
+                else if (obj is Material mat)
+                {
+                    _originalMaterialRenderQueue = mat.m_CustomRenderQueue;
+                    MaterialRenderQueueText = mat.m_CustomRenderQueue.ToString(CultureInfo.InvariantCulture);
+                    _originalMaterialEnableInstancing = mat.m_EnableInstancingVariants;
+                    MaterialEnableInstancing = mat.m_EnableInstancingVariants;
+                    _originalMaterialDoubleSidedGI = mat.m_DoubleSidedGI;
+                    MaterialDoubleSidedGI = mat.m_DoubleSidedGI;
+
+                    if (mat.m_SavedProperties?.m_Colors != null)
+                    {
+                        foreach (var kv in mat.m_SavedProperties.m_Colors)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Key))
+                            {
+                                MaterialColors.Add(new EditableMaterialColorRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
+                            }
+                        }
+                    }
+
+                    if (mat.m_SavedProperties?.m_Floats != null)
+                    {
+                        foreach (var kv in mat.m_SavedProperties.m_Floats)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Key))
+                            {
+                                MaterialFloats.Add(new EditableMaterialFloatRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
+                            }
+                        }
+                    }
+
+                    IsMaterialSelected = true;
+                    OnPropertyChanged(nameof(HasMaterialColors));
+                    OnPropertyChanged(nameof(HasMaterialFloats));
+                }
             }
 
             var typeTree = objInfo.serializedType?.m_Type;
@@ -2383,9 +2792,18 @@ namespace AssetStudio.Avalonia.ViewModels
         private void ClearSelectedObjectEditorState()
         {
             EditableFields.Clear();
+            MaterialColors.Clear();
+            MaterialFloats.Clear();
             SelectedField = null;
             IsTransformSelected = false;
             IsTextAssetSelected = false;
+            IsMaterialSelected = false;
+            _originalMaterialRenderQueue = 0;
+            MaterialRenderQueueText = "0";
+            _originalMaterialEnableInstancing = false;
+            MaterialEnableInstancing = false;
+            _originalMaterialDoubleSidedGI = false;
+            MaterialDoubleSidedGI = false;
             _originalPosition = default;
             _originalRotation = new Quaternion(0f, 0f, 0f, 1f);
             _originalScale = new Vector3(1f, 1f, 1f);
@@ -2403,6 +2821,8 @@ namespace AssetStudio.Avalonia.ViewModels
             TextAssetContent = string.Empty;
             OnPropertyChanged(nameof(HasEditableFields));
             OnPropertyChanged(nameof(HasModifiedFields));
+            OnPropertyChanged(nameof(HasMaterialColors));
+            OnPropertyChanged(nameof(HasMaterialFloats));
         }
 
         private void OnFieldValueChanged()
@@ -2485,6 +2905,7 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(StagedQueueSummaryText));
             OnPropertyChanged(nameof(CommitButtonText));
             NotifyCommandStates();
+            LivePreviewCommandsChanged?.Invoke(GetCoalescedCommands());
         }
 
         private void ResetImpactPreview()
@@ -2674,6 +3095,66 @@ namespace AssetStudio.Avalonia.ViewModels
                     throw new InvalidDataException($"TextAsset PathID {command.Target.PathId} m_Script read-back mismatch.");
                 }
             }
+            else if (command.Kind == AssetEditCommandKind.ModifyMaterialProperty
+                     && command.AfterState.TypedValue is MaterialEditSpec mSpec
+                     && writtenObj is Material mat)
+            {
+                if (mSpec.CustomRenderQueue.HasValue && mat.m_CustomRenderQueue != mSpec.CustomRenderQueue.Value)
+                {
+                    throw new InvalidDataException($"Material PathID {command.Target.PathId} CustomRenderQueue mismatch: expected {mSpec.CustomRenderQueue.Value}, read {mat.m_CustomRenderQueue}.");
+                }
+                if (mSpec.EnableInstancingVariants.HasValue && mat.m_EnableInstancingVariants != mSpec.EnableInstancingVariants.Value)
+                {
+                    throw new InvalidDataException($"Material PathID {command.Target.PathId} EnableInstancingVariants mismatch.");
+                }
+                if (mSpec.DoubleSidedGI.HasValue && mat.m_DoubleSidedGI != mSpec.DoubleSidedGI.Value)
+                {
+                    throw new InvalidDataException($"Material PathID {command.Target.PathId} DoubleSidedGI mismatch.");
+                }
+                if (mSpec.Colors != null && mat.m_SavedProperties?.m_Colors != null)
+                {
+                    var colorMap = mat.m_SavedProperties.m_Colors.ToDictionary(static kv => kv.Key, static kv => kv.Value, StringComparer.Ordinal);
+                    foreach (var (k, expected) in mSpec.Colors)
+                    {
+                        if (!colorMap.TryGetValue(k, out var actual)
+                            || !FloatBitEqual(actual.R, expected.R)
+                            || !FloatBitEqual(actual.G, expected.G)
+                            || !FloatBitEqual(actual.B, expected.B)
+                            || !FloatBitEqual(actual.A, expected.A))
+                        {
+                            throw new InvalidDataException($"Material PathID {command.Target.PathId} color '{k}' read-back mismatch.");
+                        }
+                    }
+                }
+                if (mSpec.Floats != null && mat.m_SavedProperties?.m_Floats != null)
+                {
+                    var floatMap = mat.m_SavedProperties.m_Floats.ToDictionary(static kv => kv.Key, static kv => kv.Value, StringComparer.Ordinal);
+                    foreach (var (k, expected) in mSpec.Floats)
+                    {
+                        if (!floatMap.TryGetValue(k, out float actual) || !FloatBitEqual(actual, expected))
+                        {
+                            throw new InvalidDataException($"Material PathID {command.Target.PathId} float '{k}' read-back mismatch.");
+                        }
+                    }
+                }
+            }
+        }
+
+        private bool HasMaterialInputChanges()
+        {
+            if (MaterialColors.Any(static c => c.IsModified) || MaterialFloats.Any(static f => f.IsModified))
+            {
+                return true;
+            }
+
+            if (MaterialEnableInstancing != _originalMaterialEnableInstancing
+                || MaterialDoubleSidedGI != _originalMaterialDoubleSidedGI)
+            {
+                return true;
+            }
+
+            return !int.TryParse((MaterialRenderQueueText ?? string.Empty).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int q)
+                || q != _originalMaterialRenderQueue;
         }
 
         private bool HasTransformInputChanges()
@@ -2707,6 +3188,7 @@ namespace AssetStudio.Avalonia.ViewModels
             StageFieldEditCommand.NotifyCanExecuteChanged();
             StageTransformEditCommand.NotifyCanExecuteChanged();
             StageTextAssetEditCommand.NotifyCanExecuteChanged();
+            StageMaterialEditCommand.NotifyCanExecuteChanged();
             RemoveSelectedStagedEditCommand.NotifyCanExecuteChanged();
             ClearStagedEditsCommand.NotifyCanExecuteChanged();
             UndoStagedEditCommand.NotifyCanExecuteChanged();
@@ -2870,7 +3352,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
-            for (int i = 1; i < nodes.Count && output.Count < MaxExtractedTypeTreeFields; i++)
+            for (int i = 1; i < nodes.Count; i++)
             {
                 ExtractNode(nodes, nextSibling, ref i, string.Empty, root, output, depth: 0);
             }
@@ -2887,7 +3369,7 @@ namespace AssetStudio.Avalonia.ViewModels
             List<ExtractedScalarField> output,
             int depth)
         {
-            if (depth > 64 || output.Count >= MaxExtractedTypeTreeFields)
+            if (depth > 64)
             {
                 i = nextSibling[i] - 1;
                 return;
@@ -2928,19 +3410,21 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            if (node.m_Type is "TypelessData" or "map" or "ReferencedObject"
-                || IsManagedReferenceType(node.m_Type))
+            if (node.m_Type is "TypelessData" or "map"
+                || StructuredTypeContractBuilder.IsManagedReferenceType(node.m_Type))
             {
                 i = nodeEnd - 1;
                 return;
             }
 
-            if (StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var compositeContract)
-                && container.Contains(node.m_Name)
-                && container[node.m_Name] is IDictionary compositeValue
-                && StructuredCompositeValue.TryFormat(compositeValue, compositeContract, out string compositeText))
+            // Emit atomic structured contract row when explicitly verified (FlatFloatComposite, CompositeStruct, or TypedArray)
+            if (container.Contains(node.m_Name)
+                && StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, i, currentPath, out var atomicContract, out _)
+                && atomicContract != null
+                && atomicContract.Kind is StructuredContractKind.FlatFloatComposite or StructuredContractKind.CompositeStruct or StructuredContractKind.TypedArray
+                && StructuredContractValueCodec.TryFormat(container[node.m_Name], atomicContract, out string atomicText))
             {
-                output.Add(new ExtractedScalarField(currentPath, node.m_Type, compositeText));
+                output.Add(new ExtractedScalarField(currentPath, node.m_Type, atomicText));
             }
 
             if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
@@ -2949,7 +3433,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 int elemNodeIdx = i + 3;
                 if (elemNodeIdx < arrayEnd && container.Contains(node.m_Name) && container[node.m_Name] is IList list)
                 {
-                    for (int elem = 0; elem < list.Count && output.Count < MaxExtractedTypeTreeFields; elem++)
+                    for (int elem = 0; elem < list.Count; elem++)
                     {
                         string elemPath = string.Create(CultureInfo.InvariantCulture, $"{currentPath}[{elem}]");
                         ExtractArrayElement(nodes, nextSibling, elemNodeIdx, elemPath, list[elem], output, depth + 1);
@@ -2962,7 +3446,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (container.Contains(node.m_Name) && container[node.m_Name] is OrderedDictionary childDict)
             {
-                for (int child = i + 1; child < nodeEnd && output.Count < MaxExtractedTypeTreeFields; child++)
+                for (int child = i + 1; child < nodeEnd; child++)
                 {
                     ExtractNode(nodes, nextSibling, ref child, currentPath, childDict, output, depth + 1);
                 }
@@ -2980,7 +3464,7 @@ namespace AssetStudio.Avalonia.ViewModels
             List<ExtractedScalarField> output,
             int depth)
         {
-            if (depth > 64 || output.Count >= MaxExtractedTypeTreeFields)
+            if (depth > 64)
             {
                 return;
             }
@@ -3008,27 +3492,38 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            if (elemNode.m_Type is "TypelessData" or "map" or "ReferencedObject"
-                || IsManagedReferenceType(elemNode.m_Type))
+            if (elemNode.m_Type is "TypelessData" or "map"
+                || StructuredTypeContractBuilder.IsManagedReferenceType(elemNode.m_Type))
             {
                 return;
             }
 
-            if (StructuredCompositeValue.TryGetContract(nodes, nextSibling, elemNodeIdx, out var compositeContract)
-                && elemValue is IDictionary compositeValue
-                && StructuredCompositeValue.TryFormat(compositeValue, compositeContract, out string compositeText))
+            if (StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, elemNodeIdx, elemPath, out var atomicContract, out _)
+                && atomicContract != null
+                && atomicContract.Kind is StructuredContractKind.FlatFloatComposite or StructuredContractKind.CompositeStruct or StructuredContractKind.TypedArray
+                && StructuredContractValueCodec.TryFormat(elemValue, atomicContract, out string atomicText))
             {
-                output.Add(new ExtractedScalarField(elemPath, elemNode.m_Type, compositeText));
+                output.Add(new ExtractedScalarField(elemPath, elemNode.m_Type, atomicText));
             }
 
             if (elemNodeIdx + 1 < elemEnd && nodes[elemNodeIdx + 1].m_Type == "Array")
             {
+                int nestedArrayEnd = nextSibling[elemNodeIdx + 1];
+                int nestedElemIdx = elemNodeIdx + 3;
+                if (nestedElemIdx < nestedArrayEnd && elemValue is IList nestedList)
+                {
+                    for (int idx = 0; idx < nestedList.Count; idx++)
+                    {
+                        string nestedPath = string.Create(CultureInfo.InvariantCulture, $"{elemPath}[{idx}]");
+                        ExtractArrayElement(nodes, nextSibling, nestedElemIdx, nestedPath, nestedList[idx], output, depth + 1);
+                    }
+                }
                 return;
             }
 
             if (elemValue is OrderedDictionary elemDict)
             {
-                for (int child = elemNodeIdx + 1; child < elemEnd && output.Count < MaxExtractedTypeTreeFields; child++)
+                for (int child = elemNodeIdx + 1; child < elemEnd; child++)
                 {
                     ExtractNode(nodes, nextSibling, ref child, elemPath, elemDict, output, depth + 1);
                 }
@@ -3039,10 +3534,6 @@ namespace AssetStudio.Avalonia.ViewModels
             !string.IsNullOrWhiteSpace(typeName)
             && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
             && typeName.EndsWith('>');
-
-        private static bool IsManagedReferenceType(string? typeName) =>
-            string.Equals(typeName, "ManagedReference", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(typeName, "ManagedReferencesRegistry", StringComparison.OrdinalIgnoreCase);
 
         private static string FormatPPtrValue(object? value)
         {

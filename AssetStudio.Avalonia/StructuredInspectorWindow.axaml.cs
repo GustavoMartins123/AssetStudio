@@ -42,6 +42,9 @@ public sealed partial class StructuredInspectorWindow : Window
         ViewModel.ShowErrorAsync = null;
         ViewModel.NavigateToPPtrAsync = null;
         ViewModel.OpenWorkbenchAsync = null;
+        ViewModel.InspectReferenceAsync = null;
+        ViewModel.RevealReferenceInMainWindowAsync = null;
+        ViewModel.LivePreviewChangedAsync = null;
         ViewModel.Dispose();
         base.OnClosed(e);
     }

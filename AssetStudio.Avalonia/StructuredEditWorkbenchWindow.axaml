@@ -150,7 +150,7 @@
                                 BorderThickness="1"
                                 CornerRadius="4"
                                 Padding="10,8">
-                            <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="8">
+                            <Grid RowDefinitions="Auto,Auto,Auto,Auto,*,Auto" RowSpacing="8">
                                 <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
                                     <TextBlock Grid.Column="0"
                                                Text="{Binding SelectedObjectHeaderText}"
@@ -244,8 +244,78 @@
                                     </Grid>
                                 </Border>
 
-                                <!-- Serialized TypeTree Fields Table -->
+                                <!-- Dedicated Material Properties Editor -->
                                 <Border Grid.Row="3"
+                                        IsVisible="{Binding IsMaterialSelected}"
+                                        Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="8,6">
+                                    <StackPanel Spacing="6">
+                                        <Grid ColumnDefinitions="*,Auto">
+                                            <TextBlock Grid.Column="0" Text="Material Properties (Live Preview Enabled)" FontWeight="SemiBold" FontSize="11.5" VerticalAlignment="Center" />
+                                            <Button Grid.Column="1"
+                                                    Content="Stage Material Edit"
+                                                    Padding="10,3"
+                                                    FontSize="11.5"
+                                                    Command="{Binding StageMaterialEditCommand}" />
+                                        </Grid>
+
+                                        <WrapPanel Orientation="Horizontal">
+                                            <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,12,4">
+                                                <TextBlock Text="Render Queue:" FontSize="11" VerticalAlignment="Center" />
+                                                <TextBox Text="{Binding MaterialRenderQueueText, Mode=TwoWay}" Width="84" FontSize="11" Padding="6,2" />
+                                            </StackPanel>
+                                            <CheckBox Content="Enable Instancing"
+                                                      IsChecked="{Binding MaterialEnableInstancing, Mode=TwoWay}"
+                                                      Margin="0,0,12,4"
+                                                      FontSize="11" />
+                                            <CheckBox Content="Double-Sided GI"
+                                                      IsChecked="{Binding MaterialDoubleSidedGI, Mode=TwoWay}"
+                                                      Margin="0,0,0,4"
+                                                      FontSize="11" />
+                                        </WrapPanel>
+
+                                        <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto">
+                                            <StackPanel Spacing="4">
+                                                <ItemsControl ItemsSource="{Binding MaterialColors}" IsVisible="{Binding HasMaterialColors}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate x:DataType="vm:EditableMaterialColorRow" x:CompileBindings="True">
+                                                            <Grid ColumnDefinitions="130,Auto,*,Auto,*,Auto,*,Auto,*,56" ColumnSpacing="4" Margin="0,1">
+                                                                <TextBlock Grid.Column="0" Text="{Binding PropertyName}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                                <TextBlock Grid.Column="1" Text="R" FontSize="10" VerticalAlignment="Center" />
+                                                                <TextBox Grid.Column="2" Text="{Binding RText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                                <TextBlock Grid.Column="3" Text="G" FontSize="10" VerticalAlignment="Center" />
+                                                                <TextBox Grid.Column="4" Text="{Binding GText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                                <TextBlock Grid.Column="5" Text="B" FontSize="10" VerticalAlignment="Center" />
+                                                                <TextBox Grid.Column="6" Text="{Binding BText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                                <TextBlock Grid.Column="7" Text="A" FontSize="10" VerticalAlignment="Center" />
+                                                                <TextBox Grid.Column="8" Text="{Binding AText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                                <TextBlock Grid.Column="9" Text="{Binding ModifiedBadgeText}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+
+                                                <ItemsControl ItemsSource="{Binding MaterialFloats}" IsVisible="{Binding HasMaterialFloats}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate x:DataType="vm:EditableMaterialFloatRow" x:CompileBindings="True">
+                                                            <Grid ColumnDefinitions="130,*,56" ColumnSpacing="6" Margin="0,1">
+                                                                <TextBlock Grid.Column="0" Text="{Binding PropertyName}" FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                                <TextBox Grid.Column="1" Text="{Binding ValueText, Mode=TwoWay}" FontSize="10.5" Padding="4,2" />
+                                                                <TextBlock Grid.Column="2" Text="{Binding ModifiedBadgeText}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+                                        </ScrollViewer>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Serialized TypeTree Fields Table -->
+                                <Border Grid.Row="4"
                                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                         BorderThickness="1"
                                         CornerRadius="4">
@@ -305,7 +375,7 @@
                                 </Border>
 
                                 <!-- Validation Feedback -->
-                                <Border Grid.Row="4"
+                                <Border Grid.Row="5"
                                         IsVisible="{Binding HasValidationIssues}"
                                         Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
                                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"

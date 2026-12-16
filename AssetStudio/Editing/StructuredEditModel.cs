@@ -158,7 +158,7 @@ public static class StructuredCompositeValue
         return true;
     }
 
-    internal static bool TryGetContractByComponentNames(
+    public static bool TryGetContractByComponentNames(
         IReadOnlyList<string> componentNames,
         out StructuredCompositeContract contract)
     {
@@ -2896,6 +2896,7 @@ public sealed class AssetEditCommand
 
         ValidateKeywords(spec.AddValidKeywords, "AddValidKeywords", issues);
         ValidateKeywords(spec.RemoveValidKeywords, "RemoveValidKeywords", issues);
+        StructuredReferenceValidator.ValidateMaterialReferences((Material)obj, sourceFile, spec, issues);
     }
 
     private static void ValidateKeywords(IReadOnlyList<string>? keywords, string group, List<AssetEditValidationIssue> issues)
@@ -3801,12 +3802,21 @@ internal static class TypeTreeFieldPatcher
 
         try
         {
+            string normalizedPath = fieldPath.Trim();
             using var clonedReader = sourceFile.reader.Clone();
             var objReader = new ObjectReader(clonedReader, sourceFile, info);
             objReader.Reset();
             var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
-            if (TryResolveParsedValue(parsed, fieldPath.Trim(), out object? val))
+            if (TryResolveParsedValue(parsed, normalizedPath, out object? val))
             {
+                if (TryFindContractForPath(typeTree, normalizedPath, out var contract)
+                    && contract != null
+                    && StructuredContractValueCodec.TryFormat(val, contract, out string formatted))
+                {
+                    valueText = formatted;
+                    return true;
+                }
+
                 valueText = FormatParsedValue(val);
                 return true;
             }
@@ -3833,6 +3843,13 @@ internal static class TypeTreeFieldPatcher
                 "MISSING_TYPETREE",
                 AssetEditValidationSeverity.Error,
                 "TypeTree contains zero nodes."));
+            return;
+        }
+
+        int integrityErrorsBefore = issues.Count(static i => i.Severity == AssetEditValidationSeverity.Error);
+        StructuredTypeContractBuilder.ValidateTypeTreeIntegrity(typeTree, issues);
+        if (issues.Count(static i => i.Severity == AssetEditValidationSeverity.Error) > integrityErrorsBefore)
+        {
             return;
         }
 
@@ -3875,7 +3892,7 @@ internal static class TypeTreeFieldPatcher
 
             for (int i = 1; i < nodes.Count; i++)
             {
-                ValidateNode(nodes, nextSibling, reader, ref i, string.Empty, patchByPath, matchedPaths, issues, depth: 0);
+                ValidateNode(nodes, nextSibling, reader, sourceFile, info, ref i, string.Empty, patchByPath, matchedPaths, issues, depth: 0);
             }
 
             if (reader.Position != info.byteStart + info.byteSize)
@@ -3944,6 +3961,15 @@ internal static class TypeTreeFieldPatcher
                         $"Generic serialized field editing for {(ClassIDType)ctx.TargetInfo.classID} PathID {pathId} requires a complete TypeTree.");
                 }
 
+                var preValidationIssues = new List<AssetEditValidationIssue>();
+                ValidatePatches(ctx.SerializedFile, ctx.TargetInfo, typeTree, patches, preValidationIssues);
+                var preErrors = preValidationIssues.Where(static issue => issue.Severity == AssetEditValidationSeverity.Error).ToList();
+                if (preErrors.Count > 0)
+                {
+                    throw new InvalidDataException(
+                        $"Refusing serialized field patch ({preErrors.Count} error(s)): {string.Join("; ", preErrors.Select(static e => $"[{e.Code}] {e.Message}"))}");
+                }
+
                 return RewriteObjectByTypeTree(ctx, typeTree, patchMap);
             },
             verifyEditedObject: (verifiedCtx, _) =>
@@ -3963,7 +3989,7 @@ internal static class TypeTreeFieldPatcher
 
                 foreach (var kv in patchMap)
                 {
-                    VerifyPatchedValue(parsed, kv.Key, kv.Value.ValueText);
+                    VerifyPatchedValue(typeTree, parsed, kv.Key, kv.Value.ValueText);
                 }
             });
     }
@@ -3972,6 +3998,8 @@ internal static class TypeTreeFieldPatcher
         List<TypeTreeNode> nodes,
         int[] nextSibling,
         ObjectReader reader,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
         ref int i,
         string parentPath,
         Dictionary<string, GenericSerializedFieldPatch> patchMap,
@@ -3982,6 +4010,40 @@ internal static class TypeTreeFieldPatcher
         TypeTreeHelper.ValidateDepth(depth);
         var node = nodes[i];
         string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
+        ValidateNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, ref i, currentPath, patchMap, matchedPaths, issues, depth);
+    }
+
+    private static void ValidateArrayElement(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
+        ref int elemIndex,
+        string elemPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues,
+        int depth)
+    {
+        TypeTreeHelper.ValidateDepth(depth);
+        ValidateNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, ref elemIndex, elemPath, patchMap, matchedPaths, issues, depth);
+    }
+
+    private static void ValidateNodeCore(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
+        ref int i,
+        string currentPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> matchedPaths,
+        List<AssetEditValidationIssue> issues,
+        int depth)
+    {
+        var node = nodes[i];
         bool align = (node.m_MetaFlag & 0x4000) != 0;
 
         if (IsPPtrType(node.m_Type))
@@ -3998,7 +4060,7 @@ internal static class TypeTreeFieldPatcher
             if (patchMap.TryGetValue(currentPath, out var patch))
             {
                 matchedPaths.Add(currentPath);
-                ValidatePPtrPatch(node, layout, patch, currentPath, issues);
+                ValidatePPtrPatch(node, layout, patch, currentPath, sourceFile, ownerInfo, issues);
             }
 
             ReportPPtrComponentTargets(currentPath, patchMap, matchedPaths, issues);
@@ -4016,26 +4078,6 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
-        if (node.m_Type is "TypelessData" or "map" or "ReferencedObject")
-        {
-            foreach (var key in patchMap.Keys)
-            {
-                if (key == currentPath
-                    || key.StartsWith(currentPath + ".", StringComparison.Ordinal)
-                    || key.StartsWith(currentPath + "[", StringComparison.Ordinal))
-                {
-                    issues.Add(new AssetEditValidationIssue(
-                        "UNSUPPORTED_FIELD_TYPE",
-                        AssetEditValidationSeverity.Error,
-                        $"Direct generic editing of '{node.m_Type}' field '{key}' is not supported.",
-                        key));
-                }
-            }
-
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            return;
-        }
-
         if (IsManagedReferenceType(node.m_Type))
         {
             ReportUnsupportedManagedReferenceTargets(
@@ -4048,6 +4090,27 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
+        if (StructuredTypeContractBuilder.IsUnsupportedContainerType(node.m_Type))
+        {
+            foreach (var key in patchMap.Keys)
+            {
+                if (key == currentPath
+                    || key.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                    || key.StartsWith(currentPath + "[", StringComparison.Ordinal))
+                {
+                    matchedPaths.Add(key);
+                    issues.Add(new AssetEditValidationIssue(
+                        "UNSUPPORTED_FIELD_TYPE",
+                        AssetEditValidationSeverity.Error,
+                        $"Direct generic editing of '{node.m_Type}' field '{key}' is not supported.",
+                        key));
+                }
+            }
+
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            return;
+        }
+
         int nodeEnd = nextSibling[i];
         if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
         {
@@ -4055,19 +4118,19 @@ internal static class TypeTreeFieldPatcher
             bool arrayAlign = (arrayNode.m_MetaFlag & 0x4000) != 0;
             int arrayEnd = nextSibling[i + 1];
 
+            if (patchMap.TryGetValue(currentPath, out var atomicArrayPatch))
+            {
+                matchedPaths.Add(currentPath);
+                ValidateAtomicContractPatch(nodes, nextSibling, i, currentPath, atomicArrayPatch, sourceFile, ownerInfo, issues);
+                ReportCompositeComponentTargets(currentPath, patchMap, matchedPaths, issues);
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                return;
+            }
+
             string arrPrefix = currentPath + "[";
             var arrayTargets = patchMap.Keys.Where(k => k.StartsWith(arrPrefix, StringComparison.Ordinal)).ToList();
             if (arrayTargets.Count == 0)
             {
-                if (patchMap.ContainsKey(currentPath))
-                {
-                    issues.Add(new AssetEditValidationIssue(
-                        "NON_LEAF_FIELD_TARGET",
-                        AssetEditValidationSeverity.Error,
-                        $"Cannot assign a scalar value directly to array container '{currentPath}'; specify an element index such as '{currentPath}[0]'.",
-                        currentPath));
-                }
-
                 TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                 return;
             }
@@ -4075,7 +4138,6 @@ internal static class TypeTreeFieldPatcher
             int size = reader.ReadInt32();
             reader.CheckArrayLength(size);
 
-            // Check index bounds upfront
             foreach (string targetKey in arrayTargets)
             {
                 int close = targetKey.IndexOf(']', arrPrefix.Length);
@@ -4107,7 +4169,7 @@ internal static class TypeTreeFieldPatcher
             {
                 int tmp = elemNodeIdx;
                 string elemPath = $"{currentPath}[{elem}]";
-                ValidateArrayElement(nodes, nextSibling, reader, ref tmp, elemPath, patchMap, matchedPaths, issues, depth + 1);
+                ValidateArrayElement(nodes, nextSibling, reader, sourceFile, ownerInfo, ref tmp, elemPath, patchMap, matchedPaths, issues, depth + 1);
             }
 
             if (align || arrayAlign)
@@ -4122,19 +4184,7 @@ internal static class TypeTreeFieldPatcher
         if (patchMap.TryGetValue(currentPath, out var compositePatch))
         {
             matchedPaths.Add(currentPath);
-            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var contract))
-            {
-                issues.Add(new AssetEditValidationIssue(
-                    "UNSUPPORTED_COMPOSITE_LAYOUT",
-                    AssetEditValidationSeverity.Error,
-                    $"Composite field '{currentPath}' ({node.m_Type}) does not match a supported flat-float layout.",
-                    currentPath));
-            }
-            else
-            {
-                ValidateCompositePatch(node, contract, compositePatch, currentPath, issues);
-            }
-
+            ValidateAtomicContractPatch(nodes, nextSibling, i, currentPath, compositePatch, sourceFile, ownerInfo, issues);
             ReportCompositeComponentTargets(currentPath, patchMap, matchedPaths, issues);
             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
             return;
@@ -4149,7 +4199,7 @@ internal static class TypeTreeFieldPatcher
 
         for (int child = i + 1; child < nodeEnd; child++)
         {
-            ValidateNode(nodes, nextSibling, reader, ref child, currentPath, patchMap, matchedPaths, issues, depth + 1);
+            ValidateNode(nodes, nextSibling, reader, sourceFile, ownerInfo, ref child, currentPath, patchMap, matchedPaths, issues, depth + 1);
         }
 
         if (align)
@@ -4160,104 +4210,49 @@ internal static class TypeTreeFieldPatcher
         i = nodeEnd - 1;
     }
 
-    private static void ValidateArrayElement(
+    private static void ValidateAtomicContractPatch(
         List<TypeTreeNode> nodes,
         int[] nextSibling,
-        ObjectReader reader,
-        ref int elemIndex,
-        string elemPath,
-        Dictionary<string, GenericSerializedFieldPatch> patchMap,
-        HashSet<string> matchedPaths,
-        List<AssetEditValidationIssue> issues,
-        int depth)
+        int nodeIndex,
+        string fieldPath,
+        GenericSerializedFieldPatch patch,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
+        List<AssetEditValidationIssue> issues)
     {
-        var node = nodes[elemIndex];
-        bool align = (node.m_MetaFlag & 0x4000) != 0;
-
-        if (IsPPtrType(node.m_Type))
+        var node = nodes[nodeIndex];
+        if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
+            && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
         {
-            int nodeIndex = elemIndex;
-            long fieldStart = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            if (!TryGetPPtrLayout(nodes, nextSibling, nodeIndex, fieldStart, out var layout, out string layoutError))
-            {
-                ReportUnsupportedPPtrLayout(elemPath, layoutError, patchMap, matchedPaths, issues);
-                return;
-            }
-
-            if (patchMap.TryGetValue(elemPath, out var patch))
-            {
-                matchedPaths.Add(elemPath);
-                ValidatePPtrPatch(node, layout, patch, elemPath, issues);
-            }
-
-            ReportPPtrComponentTargets(elemPath, patchMap, matchedPaths, issues);
+            issues.Add(new AssetEditValidationIssue(
+                "FIELD_TYPE_MISMATCH",
+                AssetEditValidationSeverity.Error,
+                $"Field '{fieldPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.",
+                fieldPath));
             return;
         }
 
-        if (IsScalarOrStringType(node.m_Type))
+        if (!StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, nodeIndex, fieldPath, out var contract, out var rejection)
+            || contract == null)
         {
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            if (patchMap.TryGetValue(elemPath, out var patch))
-            {
-                matchedPaths.Add(elemPath);
-                ValidateScalarPatch(node, patch, elemPath, issues);
-            }
+            string code = rejection?.Code ?? "UNSUPPORTED_COMPOSITE_LAYOUT";
+            string message = rejection?.Message ?? $"Composite field '{fieldPath}' ({node.m_Type}) does not satisfy an explicit verified TypeTree contract.";
+            issues.Add(new AssetEditValidationIssue(
+                code,
+                AssetEditValidationSeverity.Error,
+                message,
+                rejection?.FieldPath ?? fieldPath));
             return;
         }
 
-        if (IsManagedReferenceType(node.m_Type))
-        {
-            ReportUnsupportedManagedReferenceTargets(
-                elemPath,
-                node.m_Type,
-                patchMap,
-                matchedPaths,
-                issues);
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            return;
-        }
-
-        if (patchMap.TryGetValue(elemPath, out var compositePatch))
-        {
-            matchedPaths.Add(elemPath);
-            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, elemIndex, out var contract))
-            {
-                issues.Add(new AssetEditValidationIssue(
-                    "UNSUPPORTED_COMPOSITE_LAYOUT",
-                    AssetEditValidationSeverity.Error,
-                    $"Composite field '{elemPath}' ({node.m_Type}) does not match a supported flat-float layout.",
-                    elemPath));
-            }
-            else
-            {
-                ValidateCompositePatch(node, contract, compositePatch, elemPath, issues);
-            }
-
-            ReportCompositeComponentTargets(elemPath, patchMap, matchedPaths, issues);
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            return;
-        }
-
-        int nodeEnd = nextSibling[elemIndex];
-        string prefix = elemPath + ".";
-        if (!patchMap.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)))
-        {
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            return;
-        }
-
-        for (int child = elemIndex + 1; child < nodeEnd; child++)
-        {
-            ValidateNode(nodes, nextSibling, reader, ref child, elemPath, patchMap, matchedPaths, issues, depth + 1);
-        }
-
-        if (align)
-        {
-            reader.AlignStream();
-        }
-
-        elemIndex = nodeEnd - 1;
+        StructuredContractValueCodec.TryParseAndValidate(
+            patch.ValueText,
+            contract,
+            fieldPath,
+            sourceFile,
+            ownerInfo,
+            issues,
+            out _);
     }
 
     private static void ValidateScalarPatch(
@@ -4312,7 +4307,7 @@ internal static class TypeTreeFieldPatcher
 
         for (int i = 1; i < nodes.Count; i++)
         {
-            RewriteNode(nodes, nextSibling, reader, ctx.FileBytes, outMs, ref i, string.Empty, patchMap, appliedPaths, depth: 0);
+            RewriteNode(nodes, nextSibling, reader, ctx.SerializedFile, ctx.TargetInfo, ctx.FileBytes, outMs, ref i, string.Empty, patchMap, appliedPaths, depth: 0);
         }
 
         if (reader.Position != objStart + ctx.TargetInfo.byteSize)
@@ -4333,6 +4328,8 @@ internal static class TypeTreeFieldPatcher
         List<TypeTreeNode> nodes,
         int[] nextSibling,
         ObjectReader reader,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
         byte[] sourceBytes,
         MemoryStream outMs,
         ref int i,
@@ -4344,6 +4341,42 @@ internal static class TypeTreeFieldPatcher
         TypeTreeHelper.ValidateDepth(depth);
         var node = nodes[i];
         string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
+        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref i, currentPath, patchMap, appliedPaths, depth);
+    }
+
+    private static void RewriteArrayElement(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
+        byte[] sourceBytes,
+        MemoryStream outMs,
+        ref int elemIndex,
+        string elemPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> appliedPaths,
+        int depth)
+    {
+        TypeTreeHelper.ValidateDepth(depth);
+        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref elemIndex, elemPath, patchMap, appliedPaths, depth);
+    }
+
+    private static void RewriteNodeCore(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
+        byte[] sourceBytes,
+        MemoryStream outMs,
+        ref int i,
+        string currentPath,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap,
+        HashSet<string> appliedPaths,
+        int depth)
+    {
+        var node = nodes[i];
         bool align = (node.m_MetaFlag & 0x4000) != 0;
 
         if (IsPPtrType(node.m_Type))
@@ -4411,18 +4444,6 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
-        if (node.m_Type is "TypelessData" or "map" or "ReferencedObject")
-        {
-            if (patchMap.Keys.Any(k => k == currentPath || k.StartsWith(currentPath + ".", StringComparison.Ordinal) || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
-            {
-                throw new NotSupportedException($"Direct editing of '{node.m_Type}' field '{currentPath}' is not supported.");
-            }
-            long startPos = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
-            return;
-        }
-
         if (IsManagedReferenceType(node.m_Type))
         {
             if (patchMap.Keys.Any(k => k == currentPath
@@ -4439,44 +4460,29 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
-        if (patchMap.TryGetValue(currentPath, out var compositePatch))
+        if (StructuredTypeContractBuilder.IsUnsupportedContainerType(node.m_Type))
         {
-            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var contract))
+            if (patchMap.Keys.Any(k => k == currentPath || k.StartsWith(currentPath + ".", StringComparison.Ordinal) || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
             {
-                throw new NotSupportedException(
-                    $"Composite field '{currentPath}' ({node.m_Type}) does not match a supported flat-float layout.");
+                throw new NotSupportedException($"Direct editing of '{node.m_Type}' field '{currentPath}' is not supported.");
             }
+            long startPos = reader.Position;
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            return;
+        }
 
-            int nodeIndex = i;
-            if (!TryCaptureCompositeField(
-                    nodes,
-                    nextSibling,
-                    reader,
-                    ref i,
-                    nodeIndex,
-                    contract,
-                    out var layout,
-                    out string layoutError))
-            {
-                throw new InvalidDataException(
-                    $"Composite field '{currentPath}' has an invalid serialized layout: {layoutError}");
-            }
+        int nodeEnd = nextSibling[i];
+        bool isArray = i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array";
 
-            if (!string.IsNullOrWhiteSpace(compositePatch.ExpectedTypeTreeType)
-                && !string.Equals(compositePatch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
+        if (patchMap.TryGetValue(currentPath, out var atomicPatch))
+        {
+            if (!string.IsNullOrWhiteSpace(atomicPatch.ExpectedTypeTreeType)
+                && !string.Equals(atomicPatch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
             {
                 throw new InvalidDataException(
-                    $"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{compositePatch.ExpectedTypeTreeType}'.");
+                    $"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{atomicPatch.ExpectedTypeTreeType}'.");
             }
-
-            WriteCompositeValue(
-                outMs,
-                sourceBytes,
-                layout,
-                contract,
-                compositePatch.ValueText,
-                currentPath);
-            appliedPaths.Add(currentPath);
 
             foreach (string componentPath in patchMap.Keys.Where(k =>
                          k.StartsWith(currentPath + ".", StringComparison.Ordinal)
@@ -4486,11 +4492,64 @@ internal static class TypeTreeFieldPatcher
                     $"Composite field '{currentPath}' must be edited as a complete value. Component path '{componentPath}' is not supported together with the composite value.");
             }
 
+            // Fast byte-preserving path for flat-float composites (preserves untouched inter-field padding if any)
+            if (!isArray && StructuredCompositeValue.TryGetContract(nodes, nextSibling, i, out var flatContract))
+            {
+                int nodeIndex = i;
+                if (!TryCaptureCompositeField(
+                        nodes,
+                        nextSibling,
+                        reader,
+                        ref i,
+                        nodeIndex,
+                        flatContract,
+                        out var layout,
+                        out string layoutError))
+                {
+                    throw new InvalidDataException(
+                        $"Composite field '{currentPath}' has an invalid serialized layout: {layoutError}");
+                }
+
+                WriteCompositeValue(
+                    outMs,
+                    sourceBytes,
+                    layout,
+                    flatContract,
+                    atomicPatch.ValueText,
+                    currentPath);
+                appliedPaths.Add(currentPath);
+                return;
+            }
+
+            if (!StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, i, currentPath, out var contract, out var rejection)
+                || contract == null)
+            {
+                throw new NotSupportedException(
+                    rejection?.Message ?? $"Composite field '{currentPath}' ({node.m_Type}) does not satisfy an explicit verified TypeTree contract.");
+            }
+
+            var parseIssues = new List<AssetEditValidationIssue>();
+            if (!StructuredContractValueCodec.TryParseAndValidate(
+                    atomicPatch.ValueText,
+                    contract,
+                    currentPath,
+                    sourceFile,
+                    ownerInfo,
+                    parseIssues,
+                    out var parsedValue)
+                || parsedValue == null)
+            {
+                string errText = string.Join("; ", parseIssues.Select(static issue => issue.Message));
+                throw new InvalidDataException($"Cannot parse contract value for '{currentPath}' ({node.m_Type}): {errText}");
+            }
+
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+            StructuredContractValueCodec.WriteBinary(outMs, contract, parsedValue, currentPath);
+            appliedPaths.Add(currentPath);
             return;
         }
 
-        int nodeEnd = nextSibling[i];
-        if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
+        if (isArray)
         {
             var arrayNode = nodes[i + 1];
             bool arrayAlign = (arrayNode.m_MetaFlag & 0x4000) != 0;
@@ -4519,7 +4578,7 @@ internal static class TypeTreeFieldPatcher
             {
                 int tmp = elemNodeIdx;
                 string elemPath = $"{currentPath}[{elem}]";
-                RewriteArrayElement(nodes, nextSibling, reader, sourceBytes, outMs, ref tmp, elemPath, patchMap, appliedPaths, depth + 1);
+                RewriteArrayElement(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref tmp, elemPath, patchMap, appliedPaths, depth + 1);
             }
 
             if (align || arrayAlign)
@@ -4543,7 +4602,7 @@ internal static class TypeTreeFieldPatcher
 
         for (int child = i + 1; child < nodeEnd; child++)
         {
-            RewriteNode(nodes, nextSibling, reader, sourceBytes, outMs, ref child, currentPath, patchMap, appliedPaths, depth + 1);
+            RewriteNode(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref child, currentPath, patchMap, appliedPaths, depth + 1);
         }
 
         if (align)
@@ -4553,176 +4612,6 @@ internal static class TypeTreeFieldPatcher
         }
 
         i = nodeEnd - 1;
-    }
-
-    private static void RewriteArrayElement(
-        List<TypeTreeNode> nodes,
-        int[] nextSibling,
-        ObjectReader reader,
-        byte[] sourceBytes,
-        MemoryStream outMs,
-        ref int elemIndex,
-        string elemPath,
-        Dictionary<string, GenericSerializedFieldPatch> patchMap,
-        HashSet<string> appliedPaths,
-        int depth)
-    {
-        var node = nodes[elemIndex];
-        bool align = (node.m_MetaFlag & 0x4000) != 0;
-
-        if (IsPPtrType(node.m_Type))
-        {
-            int nodeIndex = elemIndex;
-            long fieldStart = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            long fieldEnd = reader.Position;
-
-            if (patchMap.TryGetValue(elemPath, out var patch))
-            {
-                if (!TryGetPPtrLayout(nodes, nextSibling, nodeIndex, fieldStart, out var layout, out string layoutError))
-                {
-                    throw new NotSupportedException($"PPtr field '{elemPath}' has an unsupported TypeTree layout: {layoutError}");
-                }
-
-                if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
-                    && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
-                {
-                    throw new InvalidDataException($"Field '{elemPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
-                }
-
-                WritePPtrValue(outMs, sourceBytes, fieldStart, fieldEnd, layout, patch.ValueText, elemPath);
-                appliedPaths.Add(elemPath);
-            }
-            else
-            {
-                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
-            }
-
-            foreach (string componentPath in patchMap.Keys.Where(k =>
-                         k.StartsWith(elemPath + ".", StringComparison.Ordinal)
-                         || k.StartsWith(elemPath + "[", StringComparison.Ordinal)))
-            {
-                throw new NotSupportedException($"PPtr field '{elemPath}' must be edited as a complete value. Component path '{componentPath}' is not supported.");
-            }
-
-            return;
-        }
-
-        if (IsScalarOrStringType(node.m_Type))
-        {
-            long startPos = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            long endPos = reader.Position;
-
-            if (patchMap.TryGetValue(elemPath, out var patch))
-            {
-                if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
-                    && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
-                {
-                    throw new InvalidDataException($"Field '{elemPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
-                }
-                WriteScalarValue(outMs, node, patch.ValueText, elemPath);
-                if (node.m_Type != "string" && align)
-                {
-                    AlignStream4(outMs);
-                }
-                appliedPaths.Add(elemPath);
-            }
-            else
-            {
-                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(endPos - startPos)));
-            }
-            return;
-        }
-
-        if (IsManagedReferenceType(node.m_Type))
-        {
-            if (patchMap.Keys.Any(k => k == elemPath
-                || k.StartsWith(elemPath + ".", StringComparison.Ordinal)
-                || k.StartsWith(elemPath + "[", StringComparison.Ordinal)))
-            {
-                throw new NotSupportedException(
-                    $"Direct editing of '{node.m_Type}' field '{elemPath}' requires an explicit managed-reference contract.");
-            }
-
-            long startPos = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
-            return;
-        }
-
-        if (patchMap.TryGetValue(elemPath, out var compositePatch))
-        {
-            if (!StructuredCompositeValue.TryGetContract(nodes, nextSibling, elemIndex, out var contract))
-            {
-                throw new NotSupportedException(
-                    $"Composite field '{elemPath}' ({node.m_Type}) does not match a supported flat-float layout.");
-            }
-
-            int nodeIndex = elemIndex;
-            if (!TryCaptureCompositeField(
-                    nodes,
-                    nextSibling,
-                    reader,
-                    ref elemIndex,
-                    nodeIndex,
-                    contract,
-                    out var layout,
-                    out string layoutError))
-            {
-                throw new InvalidDataException(
-                    $"Composite field '{elemPath}' has an invalid serialized layout: {layoutError}");
-            }
-
-            if (!string.IsNullOrWhiteSpace(compositePatch.ExpectedTypeTreeType)
-                && !string.Equals(compositePatch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
-            {
-                throw new InvalidDataException(
-                    $"Field '{elemPath}' has TypeTree type '{node.m_Type}', expected '{compositePatch.ExpectedTypeTreeType}'.");
-            }
-
-            WriteCompositeValue(
-                outMs,
-                sourceBytes,
-                layout,
-                contract,
-                compositePatch.ValueText,
-                elemPath);
-            appliedPaths.Add(elemPath);
-
-            foreach (string componentPath in patchMap.Keys.Where(k =>
-                         k.StartsWith(elemPath + ".", StringComparison.Ordinal)
-                         || k.StartsWith(elemPath + "[", StringComparison.Ordinal)))
-            {
-                throw new NotSupportedException(
-                    $"Composite field '{elemPath}' must be edited as a complete value. Component path '{componentPath}' is not supported together with the composite value.");
-            }
-
-            return;
-        }
-
-        int nodeEnd = nextSibling[elemIndex];
-        string prefix = elemPath + ".";
-        if (!patchMap.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)))
-        {
-            long startPos = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref elemIndex);
-            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
-            return;
-        }
-
-        for (int child = elemIndex + 1; child < nodeEnd; child++)
-        {
-            RewriteNode(nodes, nextSibling, reader, sourceBytes, outMs, ref child, elemPath, patchMap, appliedPaths, depth + 1);
-        }
-
-        if (align)
-        {
-            reader.AlignStream();
-            AlignStream4(outMs);
-        }
-
-        elemIndex = nodeEnd - 1;
     }
 
     private readonly record struct PPtrLayout(
@@ -4894,13 +4783,10 @@ internal static class TypeTreeFieldPatcher
     }
 
     private static bool IsPPtrType(string? typeName) =>
-        !string.IsNullOrWhiteSpace(typeName)
-        && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
-        && typeName.EndsWith('>');
+        StructuredTypeContractBuilder.IsPPtrType(typeName);
 
     private static bool IsManagedReferenceType(string? typeName) =>
-        string.Equals(typeName, "ManagedReference", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(typeName, "ManagedReferencesRegistry", StringComparison.OrdinalIgnoreCase);
+        StructuredTypeContractBuilder.IsManagedReferenceType(typeName);
 
     private static bool TryGetPPtrLayout(
         List<TypeTreeNode> nodes,
@@ -4983,6 +4869,8 @@ internal static class TypeTreeFieldPatcher
         PPtrLayout layout,
         GenericSerializedFieldPatch patch,
         string fieldPath,
+        SerializedFile sourceFile,
+        ObjectInfo ownerInfo,
         List<AssetEditValidationIssue> issues)
     {
         if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
@@ -4996,14 +4884,24 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
-        if (!TryParsePPtrText(patch.ValueText, layout.PathIdByteSize, out _, out _, out string error))
+        if (!TryParsePPtrText(patch.ValueText, layout.PathIdByteSize, out int fileId, out long pathId, out string error))
         {
             issues.Add(new AssetEditValidationIssue(
                 "INVALID_FIELD_VALUE",
                 AssetEditValidationSeverity.Error,
                 $"Cannot parse PPtr value for '{fieldPath}': {error}",
                 fieldPath));
+            return;
         }
+
+        StructuredReferenceValidator.ValidatePPtrReference(
+            sourceFile,
+            ownerInfo,
+            fieldPath,
+            StructuredTypeContractBuilder.ExtractPPtrTargetTypeName(node.m_Type),
+            fileId,
+            pathId,
+            issues);
     }
 
     private static void ReportPPtrComponentTargets(
@@ -5317,21 +5215,7 @@ internal static class TypeTreeFieldPatcher
         object? current = root;
         foreach (var segment in SplitPathSegments(fieldPath))
         {
-            if (segment.Index.HasValue)
-            {
-                if (current is not OrderedDictionary dict || !dict.Contains(segment.Name))
-                {
-                    value = null;
-                    return false;
-                }
-                if (dict[segment.Name] is not IList arr || segment.Index.Value < 0 || segment.Index.Value >= arr.Count)
-                {
-                    value = null;
-                    return false;
-                }
-                current = arr[segment.Index.Value];
-            }
-            else
+            if (segment.Name.Length > 0)
             {
                 if (current is not OrderedDictionary dict || !dict.Contains(segment.Name))
                 {
@@ -5340,10 +5224,87 @@ internal static class TypeTreeFieldPatcher
                 }
                 current = dict[segment.Name];
             }
+
+            if (segment.Indices != null)
+            {
+                foreach (int idx in segment.Indices)
+                {
+                    if (current is not IList arr || idx < 0 || idx >= arr.Count)
+                    {
+                        value = null;
+                        return false;
+                    }
+                    current = arr[idx];
+                }
+            }
         }
 
         value = current;
         return true;
+    }
+
+    private static bool TryFindContractForPath(TypeTree typeTree, string fieldPath, out StructuredTypeContract? contract)
+    {
+        contract = null;
+        var nodes = typeTree.m_Nodes;
+        if (nodes.Count <= 1 || string.IsNullOrWhiteSpace(fieldPath))
+        {
+            return false;
+        }
+
+        var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+        int currentContainerStart = 1;
+        int currentContainerEnd = nodes.Count;
+        int matchedNode = -1;
+
+        foreach (var segment in SplitPathSegments(fieldPath))
+        {
+            if (segment.Name.Length > 0)
+            {
+                int found = -1;
+                for (int idx = currentContainerStart; idx < currentContainerEnd; idx = nextSibling[idx])
+                {
+                    if (string.Equals(nodes[idx].m_Name, segment.Name, StringComparison.Ordinal))
+                    {
+                        found = idx;
+                        break;
+                    }
+                }
+                if (found < 0)
+                {
+                    return false;
+                }
+                matchedNode = found;
+            }
+
+            if (matchedNode < 0)
+            {
+                return false;
+            }
+
+            if (segment.Indices != null)
+            {
+                foreach (int _ in segment.Indices)
+                {
+                    int mEnd = nextSibling[matchedNode];
+                    if (matchedNode + 1 >= mEnd || nodes[matchedNode + 1].m_Type != "Array" || matchedNode + 3 >= nextSibling[matchedNode + 1])
+                    {
+                        return false;
+                    }
+                    matchedNode = matchedNode + 3;
+                }
+            }
+
+            currentContainerStart = matchedNode + 1;
+            currentContainerEnd = nextSibling[matchedNode];
+        }
+
+        if (matchedNode < 1)
+        {
+            return false;
+        }
+
+        return StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, matchedNode, fieldPath, out contract, out _);
     }
 
     private static string? FormatParsedValue(object? value)
@@ -5383,11 +5344,20 @@ internal static class TypeTreeFieldPatcher
         }
     }
 
-    private static void VerifyPatchedValue(OrderedDictionary root, string fieldPath, string expectedText)
+    private static void VerifyPatchedValue(TypeTree typeTree, OrderedDictionary root, string fieldPath, string expectedText)
     {
         if (!TryResolveParsedValue(root, fieldPath, out object? current))
         {
             throw new InvalidDataException($"Verification could not find field '{fieldPath}'.");
+        }
+
+        if (TryFindContractForPath(typeTree, fieldPath, out var contract) && contract != null)
+        {
+            if (!StructuredContractValueCodec.VerifyParsedValue(current, contract, expectedText, fieldPath, out string verifyErr))
+            {
+                throw new InvalidDataException($"Verification mismatch at '{fieldPath}': {verifyErr}");
+            }
+            return;
         }
 
         var inv = CultureInfo.InvariantCulture;
@@ -5399,9 +5369,9 @@ internal static class TypeTreeFieldPatcher
             matches = actualFileId == expectedFileId && actualPathId == expectedPathId;
         }
         else if (current is IDictionary compositeDict
-            && TryCreateCompositeContractFromText(compositeDict, expectedText, out var contract))
+            && TryCreateCompositeContractFromText(compositeDict, expectedText, out var flatContract))
         {
-            matches = StructuredCompositeValue.Matches(compositeDict, contract, expectedText);
+            matches = StructuredCompositeValue.Matches(compositeDict, flatContract, expectedText);
         }
         else
         {
@@ -5469,21 +5439,36 @@ internal static class TypeTreeFieldPatcher
         return StructuredCompositeValue.TryGetContractByComponentNames(names, out contract);
     }
 
-    private static IEnumerable<(string Name, int? Index)> SplitPathSegments(string path)
+    private static IEnumerable<(string Name, List<int>? Indices)> SplitPathSegments(string path)
     {
         foreach (var raw in path.Split('.'))
         {
-            int bracket = raw.IndexOf('[');
-            if (bracket >= 0 && raw.EndsWith(']'))
-            {
-                string name = raw[..bracket];
-                int idx = int.Parse(raw[(bracket + 1)..^1], CultureInfo.InvariantCulture);
-                yield return (name, idx);
-            }
-            else
+            int firstBracket = raw.IndexOf('[');
+            if (firstBracket < 0)
             {
                 yield return (raw, null);
+                continue;
             }
+
+            string name = raw[..firstBracket];
+            var indices = new List<int>();
+            int cursor = firstBracket;
+            while (cursor < raw.Length)
+            {
+                if (raw[cursor] != '[')
+                {
+                    throw new FormatException($"Invalid indexed field path segment '{raw}'.");
+                }
+                int close = raw.IndexOf(']', cursor + 1);
+                if (close < 0)
+                {
+                    throw new FormatException($"Unclosed array index bracket in '{raw}'.");
+                }
+                int idx = int.Parse(raw.AsSpan(cursor + 1, close - cursor - 1), NumberStyles.Integer, CultureInfo.InvariantCulture);
+                indices.Add(idx);
+                cursor = close + 1;
+            }
+            yield return (name, indices);
         }
     }
 

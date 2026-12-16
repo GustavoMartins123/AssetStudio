@@ -770,4 +770,111 @@ public sealed class StructuredInspectorTests
 
         return rows;
     }
+
+    [Fact]
+    public void GameObjectInspectorService_DoesNotArtificiallyCapRendererMaterials_AndExposesLinkedMaterials()
+    {
+        var sourceFile = CreateSyntheticSerializedFile("level_many_mats", "6000.0.1f1");
+        const int totalMaterials = 40;
+        var matPtrs = new PPtr<Material>[totalMaterials];
+        for (int i = 0; i < totalMaterials; i++)
+        {
+            var mat = CreateUninitialized<Material>();
+            mat.assetsFile = sourceFile;
+            mat.m_PathID = 5000 + i;
+            mat.type = ClassIDType.Material;
+            mat.m_Name = $"Mat_{i:00}";
+            sourceFile.AddObject(mat);
+            matPtrs[i] = new PPtr<Material>(0, mat.m_PathID, sourceFile);
+        }
+
+        var go = CreateUninitialized<GameObject>();
+        go.assetsFile = sourceFile;
+        go.m_PathID = 100;
+        go.type = ClassIDType.GameObject;
+        go.m_Name = "MultiMatMesh";
+        go.m_IsActive = true;
+
+        var renderer = CreateUninitialized<MeshRenderer>();
+        renderer.assetsFile = sourceFile;
+        renderer.m_PathID = 101;
+        renderer.type = ClassIDType.MeshRenderer;
+        renderer.m_GameObject = new PPtr<GameObject>(0, 100, sourceFile);
+        renderer.m_Enabled = true;
+        renderer.m_Materials = matPtrs;
+        sourceFile.AddObject(renderer);
+
+        go.m_Components = new[] { new PPtr<Component>(0, 101, sourceFile) };
+        sourceFile.AddObject(go);
+
+        var snapshot = GameObjectInspectorService.BuildFromGameObject(go);
+        Assert.Equal(totalMaterials, snapshot.LinkedMaterials.Count);
+        Assert.Single(snapshot.Components);
+        Assert.Equal(totalMaterials, snapshot.Components[0].LinkedAssets.Count);
+        Assert.Equal("6000.0.1f1", snapshot.UnityVersion);
+    }
+
+    [Fact]
+    public void UnifiedInspector_OnlyEditableFilterAndJsonExport_PreservesProvenanceAndOriginMetadata()
+    {
+        var doc = new StructuredInspectorDocument
+        {
+            ObjectName = "ConfigAsset",
+            ClassName = "MonoBehaviour",
+            ClassId = (int)ClassIDType.MonoBehaviour,
+            ClassType = ClassIDType.MonoBehaviour,
+            SerializedFileName = "sharedassets0.assets",
+            SourceFilePath = "/assets/sharedassets0.assets",
+            PathId = 42,
+            AssetIdentity = "sharedassets0.assets#42",
+            UniqueId = "sharedassets0.assets#42",
+            UnityVersion = "6000.5.0f1",
+            SourceOrigin = StructuredInspectorSourceOrigin.ReferenceGraph,
+            HierarchyPath = "Root / ConfigAsset",
+            EditSupportLevel = AssetStudio.Editing.EditSupportLevel.Supported,
+            EditableFieldCount = 1,
+            TotalFieldCount = 2,
+            Roots = new[]
+            {
+                new StructuredInspectorNode
+                {
+                    DisplayName = "speed",
+                    CanonicalFieldPath = "speed",
+                    EditableFieldPath = "speed",
+                    TypeName = "float",
+                    ValueText = "3.5",
+                    RawValue = 3.5f,
+                    IsEditableField = true,
+                    EditContractKind = AssetStudio.Editing.StructuredContractKind.Primitive,
+                    EditValueText = "3.5"
+                },
+                new StructuredInspectorNode
+                {
+                    DisplayName = "managedList",
+                    CanonicalFieldPath = "managedList",
+                    EditableFieldPath = "managedList",
+                    TypeName = "Array",
+                    ValueText = "[1 item]",
+                    IsEditableField = false,
+                    ReadOnlyReason = "[MANAGED_REFERENCE_UNSUPPORTED] Polymorphic managed reference cannot be edited."
+                }
+            }
+        };
+
+        using var vm = new StructuredInspectorViewModel(doc);
+        Assert.Equal("Origin: Reference Graph", vm.SourceOriginText);
+        Assert.Equal("Root / ConfigAsset", vm.HierarchyPath);
+        Assert.Equal(2, vm.VisibleRoots.Count);
+
+        vm.OnlyEditableFields = true;
+        Assert.Single(vm.VisibleRoots);
+        Assert.Equal("speed", vm.VisibleRoots[0].DisplayName);
+
+        string json = StructuredInspectorService.ExportJson(doc);
+        using var parsed = JsonDocument.Parse(json);
+        Assert.Equal("ReferenceGraph", parsed.RootElement.GetProperty("sourceOrigin").GetString());
+        Assert.Equal("Root / ConfigAsset", parsed.RootElement.GetProperty("hierarchyPath").GetString());
+        Assert.Equal("Supported", parsed.RootElement.GetProperty("editSupportLevel").GetString());
+        Assert.Equal(1, parsed.RootElement.GetProperty("editableFieldCount").GetInt32());
+    }
 }

@@ -3,10 +3,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Editing;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
@@ -48,6 +50,19 @@ public sealed class StructuredInspectorNodeViewModel : ViewModelBase
     public string PPtrTargetFileName => Model.PPtrTargetFileName;
     public string PPtrTargetUniqueId => Model.PPtrTargetUniqueId;
     public string PPtrIdentity => Model.PPtrIdentity;
+    public long OwnerObjectPathId => Model.OwnerObjectPathId;
+    public string OwnerSerializedFileName => Model.OwnerSerializedFileName;
+    public ClassIDType OwnerClassId => Model.OwnerClassId;
+    public string EditableFieldPath => Model.EditableFieldPath;
+    public string TypeTreeTypeName => Model.TypeTreeTypeName;
+    public bool IsEditableField => Model.IsEditableField;
+    public StructuredContractKind? EditContractKind => Model.EditContractKind;
+    public string EditValueText => Model.EditValueText;
+    public string ReadOnlyReason => Model.ReadOnlyReason;
+    public bool HasReadOnlyReason => !string.IsNullOrWhiteSpace(Model.ReadOnlyReason);
+    public string EditContractBadgeText => Model.IsEditableField && Model.EditContractKind.HasValue
+        ? $"Editable ({Model.EditContractKind.Value})"
+        : (Model.EditContractKind.HasValue ? $"Read-Only ({Model.EditContractKind.Value})" : string.Empty);
 
     public bool HasTypeName => !string.IsNullOrWhiteSpace(TypeName);
     public bool HasValuePreview => !IsPPtr && !string.IsNullOrEmpty(TreeValuePreview);
@@ -118,23 +133,41 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     private StructuredInspectorNodeViewModel? _selectedNode;
     private string _searchQuery = string.Empty;
     private bool _onlyPPtrs;
+    private bool _onlyEditableFields;
     private int _matchCount;
     private int _visibleNodeCount;
     private string _statusMessage = string.Empty;
     private string _lastCopiedText = string.Empty;
     private bool _disposed;
 
+    // Unified in-inspector navigation history (GameObject <-> Transform <-> Renderer <-> Material <-> MonoBehaviour)
+    private readonly Stack<StructuredInspectorDocument> _navigationBackStack = new();
+    private readonly Stack<StructuredInspectorDocument> _navigationForwardStack = new();
+    private bool _isNavigating;
+
+    // Inline staged structured editing (fail-closed, non-blocking async I/O, live preview + undo/redo)
+    private readonly AssetEditCommandHistory _inlineEditHistory = new();
+    private string _editableValueInput = string.Empty;
+    private string _inlineValidationMessage = string.Empty;
+    private bool _isInlineEditBusy;
+
     public StructuredInspectorViewModel(
         StructuredInspectorDocument? document = null,
         Func<StructuredInspectorNode, Task>? navigateToPPtrAsync = null,
         Func<string, Task<bool>>? copyTextAsync = null,
         Func<string, string, string, string, Task<string?>>? pickSaveFileAsync = null,
-        Func<Task>? openWorkbenchAsync = null)
+        Func<Task>? openWorkbenchAsync = null,
+        Func<AssetReferenceItem, Task<StructuredInspectorDocument?>>? inspectReferenceAsync = null,
+        Func<AssetReferenceItem, Task>? revealReferenceInMainWindowAsync = null,
+        Func<IReadOnlyList<AssetEditCommand>, Task>? livePreviewChangedAsync = null)
     {
         NavigateToPPtrAsync = navigateToPPtrAsync;
         CopyTextAsync = copyTextAsync;
         PickSaveFileAsync = pickSaveFileAsync;
         OpenWorkbenchAsync = openWorkbenchAsync;
+        InspectReferenceAsync = inspectReferenceAsync;
+        RevealReferenceInMainWindowAsync = revealReferenceInMainWindowAsync;
+        LivePreviewChangedAsync = livePreviewChangedAsync;
 
         CopyIdentityCommand = new AsyncRelayCommand(CopyIdentityAsync, () => !string.IsNullOrEmpty(StructuredInspectorService.FormatCopyIdentity(_document)));
         ExportJsonCommand = new AsyncRelayCommand(ExportJsonAsync, () => _document != null);
@@ -144,17 +177,49 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
             () => OpenWorkbenchAsync != null && _document.HasSourceFilePath);
         ExpandAllCommand = new RelayCommand(() => SetAllExpanded(true), () => _visibleRoots.Count > 0);
         CollapseAllCommand = new RelayCommand(() => SetAllExpanded(false), () => _visibleRoots.Count > 0);
-        ClearFilterCommand = new RelayCommand(ClearFilter, () => !string.IsNullOrEmpty(_searchQuery) || _onlyPPtrs);
+        ClearFilterCommand = new RelayCommand(ClearFilter, () => !string.IsNullOrEmpty(_searchQuery) || _onlyPPtrs || _onlyEditableFields);
 
         CopyFieldPathCommand = new AsyncRelayCommand(() => CopyNodePathAsync(_selectedNode), () => _selectedNode != null);
         CopyFieldValueCommand = new AsyncRelayCommand(() => CopyNodeValueAsync(_selectedNode), () => _selectedNode != null);
         CopyPathAndValueCommand = new AsyncRelayCommand(() => CopyNodePathAndValueAsync(_selectedNode), () => _selectedNode != null);
         NavigateSelectedPPtrCommand = new AsyncRelayCommand(() => NavigateNodePPtrAsync(_selectedNode), () => _selectedNode?.IsPPtrNavigable == true);
+        InspectSelectedPPtrInPlaceCommand = new AsyncRelayCommand(
+            () => InspectReferenceInPlaceAsync(_selectedNode?.Model.ToReferenceItem()),
+            () => InspectReferenceAsync != null && _selectedNode?.IsPPtrNavigable == true);
 
         NavigateNodePPtrCommand = new AsyncRelayCommand<StructuredInspectorNodeViewModel>(NavigateNodePPtrAsync, node => node?.IsPPtrNavigable == true);
         CopyNodePathCommand = new AsyncRelayCommand<StructuredInspectorNodeViewModel>(CopyNodePathAsync, node => node != null);
         CopyNodeValueCommand = new AsyncRelayCommand<StructuredInspectorNodeViewModel>(CopyNodeValueAsync, node => node != null);
         CopyNodePathAndValueCommand = new AsyncRelayCommand<StructuredInspectorNodeViewModel>(CopyNodePathAndValueAsync, node => node != null);
+
+        NavigateInspectorBackCommand = new RelayCommand(NavigateInspectorBack, () => !_isNavigating && _navigationBackStack.Count > 0);
+        NavigateInspectorForwardCommand = new RelayCommand(NavigateInspectorForward, () => !_isNavigating && _navigationForwardStack.Count > 0);
+        InspectOwningGameObjectCommand = new AsyncRelayCommand(
+            () => InspectReferenceInPlaceAsync(_document.OwningGameObject),
+            () => !_isNavigating && InspectReferenceAsync != null && _document.HasOwningGameObject);
+        InspectReferenceCommand = new AsyncRelayCommand<AssetReferenceItem>(
+            InspectReferenceInPlaceAsync,
+            item => !_isNavigating && InspectReferenceAsync != null && item != null && item.IsNavigable);
+        RevealReferenceCommand = new AsyncRelayCommand<AssetReferenceItem>(
+            RevealReferenceAsync,
+            item => item != null && item.IsNavigable && (RevealReferenceInMainWindowAsync != null || NavigateToPPtrAsync != null));
+
+        StageSelectedFieldEditCommand = new AsyncRelayCommand(
+            StageSelectedFieldEditAsync,
+            () => !_isInlineEditBusy && CanEditSelectedNode);
+        UndoInlineEditCommand = new AsyncRelayCommand(
+            UndoInlineEditAsync,
+            () => !_isInlineEditBusy && _inlineEditHistory.CanUndo);
+        RedoInlineEditCommand = new AsyncRelayCommand(
+            RedoInlineEditAsync,
+            () => !_isInlineEditBusy && _inlineEditHistory.CanRedo);
+        ClearInlineEditsCommand = new AsyncRelayCommand(
+            ClearInlineEditsAsync,
+            () => !_isInlineEditBusy && (_inlineEditHistory.CanUndo || _inlineEditHistory.CanRedo));
+        CommitInlineEditsCopyCommand = new AsyncRelayCommand(
+            CommitInlineEditsCopyAsync,
+            () => !_isInlineEditBusy && _document.HasSourceFilePath && _inlineEditHistory.CanUndo && PickSaveFileAsync != null);
+
         CloseCommand = new RelayCommand(() => RequestClose?.Invoke());
 
         LoadDocument(document ?? StructuredInspectorDocument.Empty);
@@ -167,6 +232,9 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public Func<string, string, string, string, Task<string?>>? PickSaveFileAsync { get; set; }
     public Func<string, string, Task>? ShowErrorAsync { get; set; }
     public Func<Task>? OpenWorkbenchAsync { get; set; }
+    public Func<AssetReferenceItem, Task<StructuredInspectorDocument?>>? InspectReferenceAsync { get; set; }
+    public Func<AssetReferenceItem, Task>? RevealReferenceInMainWindowAsync { get; set; }
+    public Func<IReadOnlyList<AssetEditCommand>, Task>? LivePreviewChangedAsync { get; set; }
 
     public AsyncRelayCommand CopyIdentityCommand { get; }
     public AsyncRelayCommand ExportJsonCommand { get; }
@@ -179,10 +247,21 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public AsyncRelayCommand CopyFieldValueCommand { get; }
     public AsyncRelayCommand CopyPathAndValueCommand { get; }
     public AsyncRelayCommand NavigateSelectedPPtrCommand { get; }
+    public AsyncRelayCommand InspectSelectedPPtrInPlaceCommand { get; }
     public AsyncRelayCommand<StructuredInspectorNodeViewModel> NavigateNodePPtrCommand { get; }
     public AsyncRelayCommand<StructuredInspectorNodeViewModel> CopyNodePathCommand { get; }
     public AsyncRelayCommand<StructuredInspectorNodeViewModel> CopyNodeValueCommand { get; }
     public AsyncRelayCommand<StructuredInspectorNodeViewModel> CopyNodePathAndValueCommand { get; }
+    public RelayCommand NavigateInspectorBackCommand { get; }
+    public RelayCommand NavigateInspectorForwardCommand { get; }
+    public AsyncRelayCommand InspectOwningGameObjectCommand { get; }
+    public AsyncRelayCommand<AssetReferenceItem> InspectReferenceCommand { get; }
+    public AsyncRelayCommand<AssetReferenceItem> RevealReferenceCommand { get; }
+    public AsyncRelayCommand StageSelectedFieldEditCommand { get; }
+    public AsyncRelayCommand UndoInlineEditCommand { get; }
+    public AsyncRelayCommand RedoInlineEditCommand { get; }
+    public AsyncRelayCommand ClearInlineEditsCommand { get; }
+    public AsyncRelayCommand CommitInlineEditsCopyCommand { get; }
     public RelayCommand CloseCommand { get; }
 
     public StructuredInspectorDocument Document => _document;
@@ -224,6 +303,59 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public string ComponentsBadgeText => $"{_document.TotalComponentCount.ToString("N0", CultureInfo.InvariantCulture)} {(_document.TotalComponentCount == 1 ? "component" : "components")}";
     public string FieldsBadgeText => $"{_document.TotalFieldCount.ToString("N0", CultureInfo.InvariantCulture)} {(_document.TotalFieldCount == 1 ? "field" : "fields")}";
     public string PPtrsBadgeText => $"{_document.TotalPPtrCount.ToString("N0", CultureInfo.InvariantCulture)} {(_document.TotalPPtrCount == 1 ? "PPtr" : "PPtrs")}";
+
+    public string SourceOriginText => _document.SourceOrigin switch
+    {
+        StructuredInspectorSourceOrigin.SceneHierarchy => "Origin: Hierarchy",
+        StructuredInspectorSourceOrigin.ReferenceGraph => "Origin: Reference Graph",
+        StructuredInspectorSourceOrigin.AssetList => "Origin: Asset List",
+        _ => "Origin: Object"
+    };
+    public string HierarchyPath => _document.HierarchyPath;
+    public bool HasHierarchyPath => _document.HasHierarchyPath;
+    public AssetReferenceItem? OwningGameObject => _document.OwningGameObject;
+    public bool HasOwningGameObject => _document.HasOwningGameObject;
+    public string OwningGameObjectLabel => _document.OwningGameObject != null
+        ? $"GameObject: {_document.OwningGameObject.Name}"
+        : string.Empty;
+    public IReadOnlyList<AssetReferenceItem> LinkedMaterials => _document.LinkedMaterials;
+    public bool HasLinkedMaterials => _document.HasLinkedMaterials;
+    public IReadOnlyList<AssetReferenceItem> OutgoingDependencies => _document.OutgoingDependencies;
+    public bool HasOutgoingDependencies => _document.HasOutgoingDependencies;
+    public string OutgoingDependenciesHeader => $"Dependencies ({_document.OutgoingDependencies.Count.ToString("N0", CultureInfo.InvariantCulture)})";
+    public IReadOnlyList<AssetReferenceItem> IncomingConsumers => _document.IncomingConsumers;
+    public bool HasIncomingConsumers => _document.HasIncomingConsumers;
+    public string IncomingConsumersHeader => $"Used By ({_document.IncomingConsumers.Count.ToString("N0", CultureInfo.InvariantCulture)})";
+    public bool HasReferenceGraphLinks => _document.HasOutgoingDependencies || _document.HasIncomingConsumers || _document.HasLinkedMaterials;
+    public bool IsDocumentEditable => _document.IsEditable;
+    public string EditSupportBadgeText => _document.EditableFieldCount > 0
+        ? $"{_document.EditSupportLevel} • {_document.EditableFieldCount.ToString("N0", CultureInfo.InvariantCulture)} editable"
+        : _document.EditSupportLevel.ToString();
+    public string EditSupportReason => _document.EditSupportReason;
+    public bool HasContractSummary => _document.ContractSummary != null;
+    public string ContractSummaryText => _document.ContractSummary is { } cs
+        ? string.Create(
+            CultureInfo.InvariantCulture,
+            $"Contracts: {cs.EditablePrimitiveCount + cs.EditableStringCount + cs.EditablePPtrCount + cs.EditableFlatCompositeCount + cs.EditableCompositeStructCount + cs.EditableTypedArrayCount} verified ({cs.EditableCompositeStructCount} nested struct, {cs.EditableTypedArrayCount} array), {cs.RejectedNodeCount} fail-closed")
+        : string.Empty;
+
+    public bool CanNavigateInspectorBack => _navigationBackStack.Count > 0;
+    public bool CanNavigateInspectorForward => _navigationForwardStack.Count > 0;
+
+    public bool OnlyEditableFields
+    {
+        get => _onlyEditableFields;
+        set
+        {
+            if (!SetProperty(ref _onlyEditableFields, value))
+            {
+                return;
+            }
+
+            ApplyFilter();
+            ClearFilterCommand.NotifyCanExecuteChanged();
+        }
+    }
 
     public string SearchQuery
     {
@@ -301,7 +433,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     {
         get
         {
-            var isFiltered = !string.IsNullOrWhiteSpace(_searchQuery) || _onlyPPtrs;
+            var isFiltered = !string.IsNullOrWhiteSpace(_searchQuery) || _onlyPPtrs || _onlyEditableFields;
             if (!isFiltered)
             {
                 return $"{_visibleNodeCount.ToString("N0", CultureInfo.InvariantCulture)} {(_visibleNodeCount == 1 ? "node" : "nodes")}";
@@ -344,6 +476,42 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public bool HasSelectedPPtrIdentity => !string.IsNullOrWhiteSpace(SelectedPPtrIdentity);
     public bool SelectedIsPPtr => _selectedNode?.IsPPtr == true;
     public bool CanNavigateSelectedPPtr => _selectedNode?.IsPPtrNavigable == true;
+    public bool CanInspectSelectedPPtrInPlace => InspectReferenceAsync != null && _selectedNode?.IsPPtrNavigable == true;
+    public bool CanEditSelectedNode => _selectedNode?.IsEditableField == true && _document.HasSourceFilePath;
+    public string SelectedEditContractBadge => _selectedNode?.EditContractBadgeText ?? string.Empty;
+    public bool HasSelectedEditContractBadge => !string.IsNullOrWhiteSpace(SelectedEditContractBadge);
+    public string SelectedReadOnlyReason => _selectedNode?.ReadOnlyReason ?? string.Empty;
+    public bool HasSelectedReadOnlyReason => !CanEditSelectedNode && !string.IsNullOrWhiteSpace(SelectedReadOnlyReason);
+    public string SelectedEditableFieldPath => _selectedNode?.EditableFieldPath ?? string.Empty;
+
+    public string EditableValueInput
+    {
+        get => _editableValueInput;
+        set => SetProperty(ref _editableValueInput, value ?? string.Empty);
+    }
+
+    public string InlineValidationMessage
+    {
+        get => _inlineValidationMessage;
+        private set
+        {
+            if (SetProperty(ref _inlineValidationMessage, value ?? string.Empty))
+            {
+                OnPropertyChanged(nameof(HasInlineValidationMessage));
+            }
+        }
+    }
+
+    public bool HasInlineValidationMessage => !string.IsNullOrWhiteSpace(_inlineValidationMessage);
+    public int InlineStagedEditCount => _inlineEditHistory.ActiveCount;
+    public bool HasInlineStagedEdits => _inlineEditHistory.ActiveCount > 0;
+    public bool CanUndoInlineEdit => _inlineEditHistory.CanUndo;
+    public bool CanRedoInlineEdit => _inlineEditHistory.CanRedo;
+    public string InlineStagedSummaryText => InlineStagedEditCount == 0
+        ? "No inline edits staged."
+        : string.Create(CultureInfo.InvariantCulture, $"{InlineStagedEditCount} inline edit(s) staged (live preview active).");
+
+    public IReadOnlyList<AssetEditCommand> GetInlineStagedCommands() => _inlineEditHistory.GetCoalescedCommands();
 
     public string StatusMessage
     {
@@ -386,11 +554,39 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(ComponentsBadgeText));
         OnPropertyChanged(nameof(FieldsBadgeText));
         OnPropertyChanged(nameof(PPtrsBadgeText));
+        OnPropertyChanged(nameof(SourceOriginText));
+        OnPropertyChanged(nameof(HierarchyPath));
+        OnPropertyChanged(nameof(HasHierarchyPath));
+        OnPropertyChanged(nameof(OwningGameObject));
+        OnPropertyChanged(nameof(HasOwningGameObject));
+        OnPropertyChanged(nameof(OwningGameObjectLabel));
+        OnPropertyChanged(nameof(LinkedMaterials));
+        OnPropertyChanged(nameof(HasLinkedMaterials));
+        OnPropertyChanged(nameof(OutgoingDependencies));
+        OnPropertyChanged(nameof(HasOutgoingDependencies));
+        OnPropertyChanged(nameof(OutgoingDependenciesHeader));
+        OnPropertyChanged(nameof(IncomingConsumers));
+        OnPropertyChanged(nameof(HasIncomingConsumers));
+        OnPropertyChanged(nameof(IncomingConsumersHeader));
+        OnPropertyChanged(nameof(HasReferenceGraphLinks));
+        OnPropertyChanged(nameof(IsDocumentEditable));
+        OnPropertyChanged(nameof(EditSupportBadgeText));
+        OnPropertyChanged(nameof(EditSupportReason));
+        OnPropertyChanged(nameof(HasContractSummary));
+        OnPropertyChanged(nameof(ContractSummaryText));
+        OnPropertyChanged(nameof(CanNavigateInspectorBack));
+        OnPropertyChanged(nameof(CanNavigateInspectorForward));
 
         CopyIdentityCommand.NotifyCanExecuteChanged();
         ExportJsonCommand.NotifyCanExecuteChanged();
         ExportCsvCommand.NotifyCanExecuteChanged();
         OpenWorkbenchCommand.NotifyCanExecuteChanged();
+        NavigateInspectorBackCommand.NotifyCanExecuteChanged();
+        NavigateInspectorForwardCommand.NotifyCanExecuteChanged();
+        InspectOwningGameObjectCommand.NotifyCanExecuteChanged();
+        InspectReferenceCommand.NotifyCanExecuteChanged();
+        RevealReferenceCommand.NotifyCanExecuteChanged();
+        CommitInlineEditsCopyCommand.NotifyCanExecuteChanged();
 
         ApplyFilter();
 
@@ -443,10 +639,256 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
             changed = true;
         }
 
+        if (_onlyEditableFields)
+        {
+            _onlyEditableFields = false;
+            OnPropertyChanged(nameof(OnlyEditableFields));
+            changed = true;
+        }
+
         if (changed)
         {
             ApplyFilter();
             ClearFilterCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    public void NavigateInspectorBack()
+    {
+        if (_navigationBackStack.Count == 0)
+        {
+            return;
+        }
+
+        var previous = _navigationBackStack.Pop();
+        if (!ReferenceEquals(_document, StructuredInspectorDocument.Empty))
+        {
+            _navigationForwardStack.Push(_document);
+        }
+
+        LoadDocument(previous);
+        StatusMessage = $"Navigated back to {previous.ObjectName} [{previous.ClassName}].";
+    }
+
+    public void NavigateInspectorForward()
+    {
+        if (_navigationForwardStack.Count == 0)
+        {
+            return;
+        }
+
+        var next = _navigationForwardStack.Pop();
+        if (!ReferenceEquals(_document, StructuredInspectorDocument.Empty))
+        {
+            _navigationBackStack.Push(_document);
+        }
+
+        LoadDocument(next);
+        StatusMessage = $"Navigated forward to {next.ObjectName} [{next.ClassName}].";
+    }
+
+    public async Task<bool> InspectReferenceInPlaceAsync(AssetReferenceItem? item)
+    {
+        if (item == null || !item.IsNavigable || InspectReferenceAsync == null)
+        {
+            return false;
+        }
+
+        _isNavigating = true;
+        NotifyNavigationCommandStates();
+        try
+        {
+            var nextDoc = await InspectReferenceAsync(item);
+            if (nextDoc == null || ReferenceEquals(nextDoc, StructuredInspectorDocument.Empty))
+            {
+                StatusMessage = $"Could not materialize '{item.Name}' for in-place inspection.";
+                return false;
+            }
+
+            if (!ReferenceEquals(_document, StructuredInspectorDocument.Empty))
+            {
+                _navigationBackStack.Push(_document);
+                _navigationForwardStack.Clear();
+            }
+
+            LoadDocument(nextDoc);
+            StatusMessage = $"Inspected {nextDoc.ObjectName} [{nextDoc.ClassName}] from {item.Relation}.";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Inspection failed for '{item.Name}': {ex.Message}";
+            return false;
+        }
+        finally
+        {
+            _isNavigating = false;
+            NotifyNavigationCommandStates();
+        }
+    }
+
+    public async Task<bool> StageSelectedFieldEditAsync()
+    {
+        var node = _selectedNode;
+        if (node == null || !node.IsEditableField)
+        {
+            InlineValidationMessage = node?.ReadOnlyReason ?? "Select an editable field before staging.";
+            StatusMessage = InlineValidationMessage;
+            return false;
+        }
+
+        if (!_document.HasSourceFilePath || !File.Exists(_document.SourceFilePath))
+        {
+            InlineValidationMessage = "Source container file is unavailable on disk.";
+            StatusMessage = InlineValidationMessage;
+            return false;
+        }
+
+        long targetPathId = node.OwnerObjectPathId != 0 ? node.OwnerObjectPathId : _document.PathId;
+        string targetSfName = !string.IsNullOrWhiteSpace(node.OwnerSerializedFileName)
+            ? node.OwnerSerializedFileName
+            : _document.SerializedFileName;
+        string fieldPath = !string.IsNullOrWhiteSpace(node.EditableFieldPath)
+            ? node.EditableFieldPath
+            : node.CanonicalFieldPath;
+        string valueText = EditableValueInput ?? string.Empty;
+        string sourcePath = _document.SourceFilePath;
+
+        _isInlineEditBusy = true;
+        NotifyInlineEditStates();
+        try
+        {
+            var (command, validation) = await Task.Run(() => BuildAndValidateInlineFieldCommand(
+                sourcePath,
+                targetSfName,
+                targetPathId,
+                fieldPath,
+                valueText,
+                node.TypeTreeTypeName)).ConfigureAwait(true);
+
+            if (command == null || !validation.IsValid)
+            {
+                InlineValidationMessage = validation.ToSummaryString();
+                StatusMessage = $"Inline edit blocked: {InlineValidationMessage}";
+                return false;
+            }
+
+            _inlineEditHistory.Stage(command);
+            InlineValidationMessage = string.Empty;
+            StatusMessage = $"Staged inline edit on '{fieldPath}' ({_inlineEditHistory.ActiveCount} staged).";
+            NotifyInlineEditStates();
+            await NotifyLivePreviewChangedSafeAsync().ConfigureAwait(true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            InlineValidationMessage = ex.Message;
+            StatusMessage = $"Inline edit failed: {ex.Message}";
+            return false;
+        }
+        finally
+        {
+            _isInlineEditBusy = false;
+            NotifyInlineEditStates();
+        }
+    }
+
+    public async Task<bool> UndoInlineEditAsync()
+    {
+        if (_isInlineEditBusy || _inlineEditHistory.Undo() == null)
+        {
+            return false;
+        }
+
+        InlineValidationMessage = string.Empty;
+        NotifyInlineEditStates();
+        await NotifyLivePreviewChangedSafeAsync().ConfigureAwait(true);
+        StatusMessage = $"Undid inline edit ({InlineStagedEditCount} staged).";
+        return true;
+    }
+
+    public async Task<bool> RedoInlineEditAsync()
+    {
+        if (_isInlineEditBusy || _inlineEditHistory.Redo() == null)
+        {
+            return false;
+        }
+
+        InlineValidationMessage = string.Empty;
+        NotifyInlineEditStates();
+        await NotifyLivePreviewChangedSafeAsync().ConfigureAwait(true);
+        StatusMessage = $"Redid inline edit ({InlineStagedEditCount} staged).";
+        return true;
+    }
+
+    public async Task ClearInlineEditsAsync()
+    {
+        if (_isInlineEditBusy || (!_inlineEditHistory.CanUndo && !_inlineEditHistory.CanRedo))
+        {
+            return;
+        }
+
+        _inlineEditHistory.Clear();
+        InlineValidationMessage = string.Empty;
+        NotifyInlineEditStates();
+        await NotifyLivePreviewChangedSafeAsync().ConfigureAwait(true);
+        StatusMessage = "Cleared inline staged edits.";
+    }
+
+    public async Task<EditRoundTripVerificationReport?> CommitInlineEditsToCopyAsync(
+        string outputPath,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath) || !_document.HasSourceFilePath || !_inlineEditHistory.CanUndo)
+        {
+            return null;
+        }
+
+        string sourcePath = Path.GetFullPath(_document.SourceFilePath);
+        string fullOutputPath = Path.GetFullPath(outputPath);
+        var commands = _inlineEditHistory.GetCoalescedCommands();
+
+        _isInlineEditBusy = true;
+        NotifyInlineEditStates();
+        try
+        {
+            var report = await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                EditRoundTripVerifier.WritePatchedContainerCopy(
+                    sourcePath,
+                    fullOutputPath,
+                    commands,
+                    bundleCompression: null,
+                    registry: AssetEditCapabilityRegistry.Default);
+
+                var expectations = commands
+                    .GroupBy(static c => (c.Target.SerializedFileName ?? string.Empty, c.Target.PathId))
+                    .Select(static g =>
+                    {
+                        var last = g.Last();
+                        return new EditedObjectExpectation
+                        {
+                            SerializedFileName = last.Target.SerializedFileName,
+                            PathId = last.Target.PathId,
+                            ExpectedClassId = last.Target.ClassId,
+                            Description = last.Description
+                        };
+                    })
+                    .ToArray();
+
+                return EditRoundTripVerifier.VerifyRoundTrip(sourcePath, fullOutputPath, expectations);
+            }, cancellationToken).ConfigureAwait(true);
+
+            StatusMessage = report.Passed
+                ? $"Verified Copy written to '{Path.GetFileName(fullOutputPath)}' ({report.TotalObjectsVerified} object(s) verified, {report.UntouchedObjectsVerified} untouched bit-identical)."
+                : $"Verified Copy verification failed: {report.ToSummaryString()}";
+            return report;
+        }
+        finally
+        {
+            _isInlineEditBusy = false;
+            NotifyInlineEditStates();
         }
     }
 
@@ -502,18 +944,28 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         CopyNodePathCommand.Cancel();
         CopyNodeValueCommand.Cancel();
         CopyNodePathAndValueCommand.Cancel();
+        InspectSelectedPPtrInPlaceCommand.Cancel();
+        InspectOwningGameObjectCommand.Cancel();
+        InspectReferenceCommand.Cancel();
+        RevealReferenceCommand.Cancel();
+        StageSelectedFieldEditCommand.Cancel();
+        UndoInlineEditCommand.Cancel();
+        RedoInlineEditCommand.Cancel();
+        ClearInlineEditsCommand.Cancel();
+        CommitInlineEditsCopyCommand.Cancel();
     }
 
     private void ApplyFilter()
     {
         var previousSelectedPath = _selectedNode?.CanonicalFieldPath;
-        var isFiltered = !string.IsNullOrWhiteSpace(_searchQuery) || _onlyPPtrs;
+        var isFiltered = !string.IsNullOrWhiteSpace(_searchQuery) || _onlyPPtrs || _onlyEditableFields;
 
         var filterResult = StructuredInspectorService.FilterTree(
             _document.Roots,
             _searchQuery,
             _onlyPPtrs,
-            CancellationToken.None);
+            CancellationToken.None,
+            onlyEditable: _onlyEditableFields);
 
         var wrappedRoots = WrapNodes(filterResult.Roots, depth: 0, autoExpandAll: isFiltered);
         MatchCount = filterResult.MatchCount;
@@ -594,11 +1046,185 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(HasSelectedPPtrIdentity));
         OnPropertyChanged(nameof(SelectedIsPPtr));
         OnPropertyChanged(nameof(CanNavigateSelectedPPtr));
+        OnPropertyChanged(nameof(CanInspectSelectedPPtrInPlace));
+        OnPropertyChanged(nameof(CanEditSelectedNode));
+        OnPropertyChanged(nameof(SelectedEditContractBadge));
+        OnPropertyChanged(nameof(HasSelectedEditContractBadge));
+        OnPropertyChanged(nameof(SelectedReadOnlyReason));
+        OnPropertyChanged(nameof(HasSelectedReadOnlyReason));
+        OnPropertyChanged(nameof(SelectedEditableFieldPath));
+
+        EditableValueInput = _selectedNode?.IsEditableField == true
+            ? _selectedNode.EditValueText
+            : string.Empty;
+        InlineValidationMessage = string.Empty;
 
         CopyFieldPathCommand.NotifyCanExecuteChanged();
         CopyFieldValueCommand.NotifyCanExecuteChanged();
         CopyPathAndValueCommand.NotifyCanExecuteChanged();
         NavigateSelectedPPtrCommand.NotifyCanExecuteChanged();
+        InspectSelectedPPtrInPlaceCommand.NotifyCanExecuteChanged();
+        StageSelectedFieldEditCommand.NotifyCanExecuteChanged();
+    }
+
+    private void NotifyNavigationCommandStates()
+    {
+        OnPropertyChanged(nameof(CanNavigateInspectorBack));
+        OnPropertyChanged(nameof(CanNavigateInspectorForward));
+        NavigateInspectorBackCommand.NotifyCanExecuteChanged();
+        NavigateInspectorForwardCommand.NotifyCanExecuteChanged();
+        InspectOwningGameObjectCommand.NotifyCanExecuteChanged();
+        InspectReferenceCommand.NotifyCanExecuteChanged();
+        RevealReferenceCommand.NotifyCanExecuteChanged();
+        InspectSelectedPPtrInPlaceCommand.NotifyCanExecuteChanged();
+    }
+
+    private void NotifyInlineEditStates()
+    {
+        OnPropertyChanged(nameof(InlineStagedEditCount));
+        OnPropertyChanged(nameof(HasInlineStagedEdits));
+        OnPropertyChanged(nameof(CanUndoInlineEdit));
+        OnPropertyChanged(nameof(CanRedoInlineEdit));
+        OnPropertyChanged(nameof(InlineStagedSummaryText));
+        StageSelectedFieldEditCommand.NotifyCanExecuteChanged();
+        UndoInlineEditCommand.NotifyCanExecuteChanged();
+        RedoInlineEditCommand.NotifyCanExecuteChanged();
+        ClearInlineEditsCommand.NotifyCanExecuteChanged();
+        CommitInlineEditsCopyCommand.NotifyCanExecuteChanged();
+    }
+
+    private async Task NotifyLivePreviewChangedSafeAsync()
+    {
+        if (LivePreviewChangedAsync == null)
+        {
+            return;
+        }
+
+        try
+        {
+            await LivePreviewChangedAsync(_inlineEditHistory.GetCoalescedCommands()).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Live preview update error: {ex.Message}";
+        }
+    }
+
+    private async Task RevealReferenceAsync(AssetReferenceItem? item)
+    {
+        if (item == null || !item.IsNavigable)
+        {
+            return;
+        }
+
+        if (RevealReferenceInMainWindowAsync != null)
+        {
+            await RevealReferenceInMainWindowAsync(item).ConfigureAwait(true);
+            StatusMessage = $"Revealed '{item.Name}' in main window.";
+            return;
+        }
+
+        if (NavigateToPPtrAsync != null)
+        {
+            var syntheticNode = new StructuredInspectorNode
+            {
+                DisplayName = item.Relation,
+                CanonicalFieldPath = item.Relation,
+                TypeName = "PPtr",
+                IsPPtr = true,
+                PPtrPathId = item.PathId,
+                PPtrTargetName = item.Name,
+                PPtrTargetLabel = item.Name,
+                PPtrTargetFileName = item.SerializedFileName,
+                PPtrTargetUniqueId = item.AssetUniqueId,
+                PPtrTargetType = item.AssetType
+            };
+            await NavigateToPPtrAsync(syntheticNode).ConfigureAwait(true);
+        }
+    }
+
+    private async Task CommitInlineEditsCopyAsync()
+    {
+        if (PickSaveFileAsync == null || !_document.HasSourceFilePath || !_inlineEditHistory.CanUndo)
+        {
+            return;
+        }
+
+        string ext = Path.GetExtension(_document.SourceFilePath);
+        string suggested = Path.GetFileNameWithoutExtension(_document.SourceFilePath) + "_edited" + ext;
+        string? outputPath = await PickSaveFileAsync(
+            "Save Verified Edited Copy",
+            suggested,
+            "Unity Container Files",
+            string.IsNullOrEmpty(ext) ? "*" : "*" + ext).ConfigureAwait(true);
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            return;
+        }
+
+        try
+        {
+            await CommitInlineEditsToCopyAsync(outputPath).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            InlineValidationMessage = ex.Message;
+            StatusMessage = $"Commit failed: {ex.Message}";
+            if (ShowErrorAsync != null)
+            {
+                await ShowErrorAsync("Verified Copy Commit Failed", ex.Message).ConfigureAwait(true);
+            }
+        }
+    }
+
+    private static (AssetEditCommand? Command, AssetEditValidationResult Validation) BuildAndValidateInlineFieldCommand(
+        string containerPath,
+        string serializedFileName,
+        long pathId,
+        string fieldPath,
+        string valueText,
+        string? expectedTypeName)
+    {
+        var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(containerPath);
+        using var isolated = new AssetsManager
+        {
+            AutoLoadExternalDependencies = false,
+            AutoLoadCatalogDependencies = false,
+            ReportInputFailures = true,
+            LazyLoading = false
+        };
+        isolated.LoadFiles(containerPath);
+
+        var sf = isolated.assetsFileList.FirstOrDefault(f =>
+            string.Equals(f.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase))
+            ?? (isolated.assetsFileList.Count == 1 ? isolated.assetsFileList[0] : null);
+        if (sf == null)
+        {
+            return (null, new AssetEditValidationResult(
+                isValid: false,
+                supportLevel: EditSupportLevel.ReadOnly,
+                issues: new[] { new AssetEditValidationIssue("SERIALIZED_FILE_NOT_FOUND", AssetEditValidationSeverity.Error, $"SerializedFile '{serializedFileName}' was not found in container.", fieldPath) },
+                capabilityAssessment: null));
+        }
+
+        if (!sf.TryGetObject(pathId, out var obj) || obj == null)
+        {
+            return (null, new AssetEditValidationResult(
+                isValid: false,
+                supportLevel: EditSupportLevel.ReadOnly,
+                issues: new[] { new AssetEditValidationIssue("OBJECT_NOT_FOUND", AssetEditValidationSeverity.Error, $"Object PathID {pathId} was not found in '{sf.fileName}'.", fieldPath) },
+                capabilityAssessment: null));
+        }
+
+        var patch = new GenericSerializedFieldPatch(fieldPath, valueText, expectedTypeName);
+        var command = AssetEditCommand.CreateGenericSerializedField(obj, new[] { patch }, containerFilePath: containerPath);
+        var validation = command.Validate(
+            obj,
+            sf,
+            AssetEditCapabilityRegistry.Default,
+            probe.CompressionKind,
+            probe.StorageKind);
+        return (validation.IsValid ? command : null, validation);
     }
 
     private async Task CopyIdentityAsync()

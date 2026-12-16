@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using AssetStudio;
 
@@ -94,6 +95,9 @@ namespace AssetStudio.Avalonia.Services
         public ushort Tag { get; init; }
         public string HierarchyPath { get; init; } = string.Empty;
         public string SourceFileName { get; init; } = string.Empty;
+        public string SourceFilePath { get; init; } = string.Empty;
+        public string UnityVersion { get; init; } = string.Empty;
+        public string PayloadSha256 { get; init; } = string.Empty;
         public long PathId { get; init; }
         public string AssetUniqueId { get; init; } = string.Empty;
         public AssetReferenceItem? GameObjectTarget { get; init; }
@@ -106,19 +110,22 @@ namespace AssetStudio.Avalonia.Services
         public bool ShowParticlePreviewAction => HasParticleComponents || !HasGameObjectData;
         public GameObjectTransformSnapshot Transform { get; init; } = GameObjectTransformSnapshot.None;
         public IReadOnlyList<GameObjectComponentInfo> Components { get; init; } = Array.Empty<GameObjectComponentInfo>();
+        public IReadOnlyList<AssetReferenceItem> LinkedMaterials { get; init; } = Array.Empty<AssetReferenceItem>();
 
         public string ActiveStateText => HasGameObjectData ? (IsActive ? "Active" : "Inactive") : "Scene Node";
         public string PathIdText => PathId != 0 ? PathId.ToString(CultureInfo.InvariantCulture) : "-";
         public bool HasGameObjectTarget => GameObjectTarget?.IsNavigable == true;
         public bool HasHierarchyPath => !string.IsNullOrWhiteSpace(HierarchyPath);
+        public bool HasSourceFilePath => !string.IsNullOrWhiteSpace(SourceFilePath);
+        public bool HasUnityVersion => !string.IsNullOrWhiteSpace(UnityVersion);
+        public bool HasPayloadSha256 => !string.IsNullOrWhiteSpace(PayloadSha256);
+        public bool HasLinkedMaterials => LinkedMaterials.Count > 0;
         public bool HasLazyNotice => !string.IsNullOrWhiteSpace(LazyNoticeText);
         public string ComponentsHeader => $"Components ({Components.Count.ToString(CultureInfo.InvariantCulture)})";
     }
 
     public static class GameObjectInspectorService
     {
-        private const int MaxLinkedMaterialsPerRenderer = 32;
-        private const int MaxLinkedClipsPerAnimation = 32;
 
         public static GameObjectInspectorSnapshot BuildFromNode(
             GameObjectNode? node,
@@ -254,9 +261,12 @@ namespace AssetStudio.Avalonia.Services
 
             var hasUiComponents = transformSnapshot.IsRectTransform;
             var hasParticleComponents = false;
+            var linkedMaterials = new List<AssetReferenceItem>();
+            var seenMaterialKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (var c = 0; c < components.Count; c++)
             {
-                var ct = components[c].ComponentType;
+                var comp = components[c];
+                var ct = comp.ComponentType;
                 if (ct is ClassIDType.Canvas or ClassIDType.RectTransform or ClassIDType.CanvasGroup or ClassIDType.CanvasRenderer)
                 {
                     hasUiComponents = true;
@@ -265,7 +275,26 @@ namespace AssetStudio.Avalonia.Services
                 {
                     hasParticleComponents = true;
                 }
+
+                for (var l = 0; l < comp.LinkedAssets.Count; l++)
+                {
+                    var assetRef = comp.LinkedAssets[l];
+                    if (assetRef.AssetType == ClassIDType.Material)
+                    {
+                        string key = !string.IsNullOrWhiteSpace(assetRef.AssetUniqueId)
+                            ? assetRef.AssetUniqueId
+                            : $"{assetRef.SerializedFileName}#{assetRef.PathId.ToString(CultureInfo.InvariantCulture)}";
+                        if (seenMaterialKeys.Add(key))
+                        {
+                            linkedMaterials.Add(assetRef);
+                        }
+                    }
+                }
             }
+
+            var sourceFilePath = ResolveSourceFilePath(sourceFile);
+            var unityVersion = ResolveUnityVersion(gameObject, sourceFile);
+            var payloadSha256 = TryComputePayloadSha256(gameObject);
 
             return new GameObjectInspectorSnapshot
             {
@@ -276,6 +305,9 @@ namespace AssetStudio.Avalonia.Services
                 Tag = gameObject.m_Tag,
                 HierarchyPath = !string.IsNullOrWhiteSpace(hierarchyPath) ? hierarchyPath! : goName,
                 SourceFileName = sourceFileName,
+                SourceFilePath = sourceFilePath,
+                UnityVersion = unityVersion,
+                PayloadSha256 = payloadSha256,
                 PathId = gameObject.m_PathID,
                 HasUiComponents = hasUiComponents,
                 HasParticleComponents = hasParticleComponents,
@@ -285,7 +317,8 @@ namespace AssetStudio.Avalonia.Services
                 HeaderMetadataLine = string.Join(" • ", metadataParts),
                 LazyNoticeText = lazyNotice,
                 Transform = transformSnapshot,
-                Components = components
+                Components = components,
+                LinkedMaterials = linkedMaterials
             };
         }
 
@@ -445,8 +478,7 @@ namespace AssetStudio.Avalonia.Services
                     }
                     if (smr.m_Materials != null)
                     {
-                        var matLimit = Math.Min(smr.m_Materials.Length, MaxLinkedMaterialsPerRenderer);
-                        for (var m = 0; m < matLimit; m++)
+                        for (var m = 0; m < smr.m_Materials.Length; m++)
                         {
                             var mp = smr.m_Materials[m];
                             if (mp != null && !mp.IsNull)
@@ -466,8 +498,7 @@ namespace AssetStudio.Avalonia.Services
                     isEnabled = renderer.m_Enabled;
                     if (renderer.m_Materials != null)
                     {
-                        var matLimit = Math.Min(renderer.m_Materials.Length, MaxLinkedMaterialsPerRenderer);
-                        for (var m = 0; m < matLimit; m++)
+                        for (var m = 0; m < renderer.m_Materials.Length; m++)
                         {
                             var mp = renderer.m_Materials[m];
                             if (mp != null && !mp.IsNull)
@@ -499,8 +530,7 @@ namespace AssetStudio.Avalonia.Services
                     isEnabled = legacyAnim.m_Enabled != 0;
                     if (legacyAnim.m_Animations != null)
                     {
-                        var clipLimit = Math.Min(legacyAnim.m_Animations.Length, MaxLinkedClipsPerAnimation);
-                        for (var c = 0; c < clipLimit; c++)
+                        for (var c = 0; c < legacyAnim.m_Animations.Length; c++)
                         {
                             var cp = legacyAnim.m_Animations[c];
                             if (cp != null && !cp.IsNull)
@@ -883,6 +913,53 @@ namespace AssetStudio.Avalonia.Services
             var normalized = candidate.Replace('\\', '/').TrimEnd('/');
             var slash = normalized.LastIndexOf('/');
             return slash >= 0 ? normalized.Substring(slash + 1) : normalized;
+        }
+
+        private static string ResolveSourceFilePath(SerializedFile? sourceFile)
+        {
+            if (sourceFile == null)
+            {
+                return string.Empty;
+            }
+
+            if (!string.IsNullOrWhiteSpace(sourceFile.originalPath))
+            {
+                return sourceFile.originalPath.Trim();
+            }
+
+            return sourceFile.fullName?.Trim() ?? string.Empty;
+        }
+
+        private static string ResolveUnityVersion(AssetStudio.Object target, SerializedFile? sourceFile)
+        {
+            if (sourceFile != null && !string.IsNullOrWhiteSpace(sourceFile.unityVersion) && !sourceFile.IsVersionStripped)
+            {
+                return sourceFile.unityVersion;
+            }
+
+            if (target.version != null && target.version.Length > 0 && target.version.Any(v => v != 0))
+            {
+                return string.Join(".", target.version.Select(v => v.ToString(CultureInfo.InvariantCulture)));
+            }
+
+            return sourceFile?.unityVersion ?? string.Empty;
+        }
+
+        private static string TryComputePayloadSha256(AssetStudio.Object target)
+        {
+            if (target.assetsFile == null || target.reader == null)
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                return Convert.ToHexString(SHA256.HashData(target.GetRawData())).ToLowerInvariant();
+            }
+            catch
+            {
+                return string.Empty;
+            }
         }
 
         private static string FormatVector3(Vector3 v)
