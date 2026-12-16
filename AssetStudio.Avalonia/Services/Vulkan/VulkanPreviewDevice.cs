@@ -1614,7 +1614,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             reflection,
             legacyStage,
             resolved.WasTranslated,
-            resolved.SourceFormat == PreviewShaderIrFormat.Dxbc);
+            resolved.SourceFormat is PreviewShaderIrFormat.Dxbc or PreviewShaderIrFormat.Dxil);
     }
 
     private void PrecompilePrimaryGraphicsPipelineVariant(VkGraphicsPipelineResource pipeline)

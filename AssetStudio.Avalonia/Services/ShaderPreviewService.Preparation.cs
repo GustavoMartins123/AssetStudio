@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Dxil;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsVector4 = System.Numerics.Vector4;
 
@@ -1373,5 +1375,149 @@ internal static partial class ShaderPreviewService
             }
             return false;
         }
+    }
+
+    private static ShaderPreviewScene PrepareD3d12DxilCore(
+        Shader shader,
+        Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        IReadOnlyList<ShaderPreviewLight>? lights,
+        ShaderPreviewSceneCache cache)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lights ??= PreviewLights;
+        if (lights.Count == 0 || lights.Count > 8)
+        {
+            throw new ArgumentException("The preview scene requires between one and eight directional lights.", nameof(lights));
+        }
+
+        var extracted = MultiIrShaderExtractor.Extract(shader, ShaderCompilerPlatform.D3D12);
+        var candidate = extracted.FirstOrDefault(p => p.Vertex != null && p.Fragment != null)
+            ?? throw new NotSupportedException($"'{shader.DisplayName}' has no executable D3D12 vertex/pixel shader pass for Vulkan routing.");
+
+        var vsStage = BuildMergedD3d12Stage(candidate.Vertex!, ShaderPreviewProgramKind.Vertex);
+        var psStage = BuildMergedD3d12Stage(candidate.Fragment!, ShaderPreviewProgramKind.Pixel);
+
+        var values = new Dictionary<string, NumericsVector4>(StringComparer.Ordinal);
+        var textureSlots = new Dictionary<string, UnityTexEnv>(StringComparer.Ordinal);
+        var textureDefaults = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (shader.m_ParsedForm?.m_PropInfo?.m_Props is { } props)
+        {
+            foreach (var prop in props)
+            {
+                if (prop.m_Type == SerializedPropertyType.Texture)
+                {
+                    textureDefaults[prop.m_Name] = prop.m_DefTexture?.m_DefaultName ?? "white";
+                }
+                else if (prop.m_DefValue is { Length: >= 4 })
+                {
+                    values[prop.m_Name] = prop.m_Type is SerializedPropertyType.Color or SerializedPropertyType.Vector
+                        ? new NumericsVector4(prop.m_DefValue[0], prop.m_DefValue[1], prop.m_DefValue[2], prop.m_DefValue[3])
+                        : new NumericsVector4(prop.m_DefValue[0], 0f, 0f, 0f);
+                }
+            }
+        }
+        if (material != null)
+        {
+            foreach (var (name, value) in material.m_SavedProperties.m_Floats)
+                values[name] = new NumericsVector4(value, 0f, 0f, 0f);
+            foreach (var (name, value) in material.m_SavedProperties.m_Ints)
+                values[name] = new NumericsVector4(value, 0f, 0f, 0f);
+            foreach (var (name, value) in material.m_SavedProperties.m_Colors)
+                values[name] = new NumericsVector4(value.R, value.G, value.B, value.A);
+            foreach (var (name, slot) in material.m_SavedProperties.m_TexEnvs)
+                textureSlots[name] = slot;
+        }
+        foreach (string name in textureDefaults.Keys.Concat(textureSlots.Keys).Distinct(StringComparer.Ordinal))
+        {
+            values[name + "_ST"] = textureSlots.TryGetValue(name, out var slot)
+                ? BuildTextureScaleOffset(slot)
+                : new NumericsVector4(1f, 1f, 0f, 0f);
+        }
+
+        var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
+        foreach (var binding in vsStage.Textures.Concat(psStage.Textures))
+        {
+            if (textures.ContainsKey(binding.Name)) continue;
+            if (material != null && textureSlots.TryGetValue(binding.Name, out var slot) && !slot.m_Texture.IsNull)
+            {
+                var texAsset = ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
+                textures[binding.Name] = ReadTexture(texAsset, binding.Dimension, linearColorSpace: false, cache: cache);
+            }
+            else
+            {
+                string defName = textureDefaults.GetValueOrDefault(binding.Name, "white");
+                textures[binding.Name] = CreateDeclaredTexture(binding.Name, defName, binding.Dimension, linearColorSpace: false,
+                    BuiltInRenderPipelineProvider.Instance, reversedZ: false);
+            }
+        }
+
+        var pass = new LegacyShaderPreviewPass(
+            shader.DisplayName,
+            candidate.PassName,
+            string.IsNullOrEmpty(candidate.LightMode) ? "Always" : candidate.LightMode,
+            candidate.Keywords,
+            new ShaderPreviewState(),
+            vsStage,
+            psStage);
+
+        return new ShaderPreviewScene(
+            shader.DisplayName,
+            ShaderPreviewGeometry.Sphere,
+            IsAnimated: false,
+            [new ShaderPreviewDraw(pass, lights[0])],
+            PreviewAmbientLinear,
+            lights,
+            values,
+            textures,
+            UnusedMaterialKeywords: [],
+            BuiltInLightingPass.None,
+            ImageEffect: null,
+            CameraTextures: new HashSet<string>(StringComparer.Ordinal))
+        {
+            SerializedShader = true
+        };
+    }
+
+    private static ShaderPreviewStage BuildMergedD3d12Stage(ExtractedShaderStageIr extracted, ShaderPreviewProgramKind expectedStage)
+    {
+        if (extracted.Format == ShaderIrFormat.Dxil)
+        {
+            var program = DxilProgramParser.Parse(extracted.Payload);
+            if (program.Reflection.Stage != (DxbcShaderStage)expectedStage)
+            {
+                throw new InvalidDataException($"D3D12 DXIL stage ({program.Reflection.Stage}) does not match expected {expectedStage}.");
+            }
+            var reflected = program.Reflection.ToShaderPreviewStage(extracted.Payload, "main");
+            return new ShaderPreviewStage(
+                extracted.Payload,
+                extracted.Buffers.Length > 0 ? extracted.Buffers : reflected.Buffers,
+                extracted.Textures.Length > 0 ? extracted.Textures : reflected.Textures)
+            {
+                StructuredBuffers = extracted.StructuredBuffers.Length > 0 ? extracted.StructuredBuffers : reflected.StructuredBuffers,
+                InlineSamplers = extracted.InlineSamplers.Length > 0 ? extracted.InlineSamplers : reflected.InlineSamplers,
+                Uavs = extracted.Uavs.Length > 0 ? extracted.Uavs : reflected.Uavs,
+                SpecializationConstants = extracted.SpecializationConstants,
+                VertexChannels = extracted.VertexChannels,
+                EntryPoint = "main"
+            };
+        }
+
+        if (extracted.Format == ShaderIrFormat.Dxbc)
+        {
+            return new ShaderPreviewStage(extracted.Payload, extracted.Buffers, extracted.Textures)
+            {
+                StructuredBuffers = extracted.StructuredBuffers,
+                InlineSamplers = extracted.InlineSamplers,
+                Uavs = extracted.Uavs,
+                SpecializationConstants = extracted.SpecializationConstants,
+                VertexChannels = extracted.VertexChannels,
+                EntryPoint = "main"
+            };
+        }
+
+        throw new NotSupportedException($"Unsupported D3D12 shader IR format '{extracted.Format}'.");
     }
 }

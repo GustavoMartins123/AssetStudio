@@ -1,0 +1,489 @@
+using System;
+using System.Collections.Generic;
+using AssetStudio;
+using AssetStudio.Avalonia.Services.Dxbc;
+
+namespace AssetStudio.Avalonia.Services.Dxil;
+
+internal enum DxilShaderKind : ushort
+{
+    Pixel = 0,
+    Vertex = 1,
+    Geometry = 2,
+    Hull = 3,
+    Domain = 4,
+    Compute = 5,
+    Library = 6,
+    RayGeneration = 7,
+    Intersection = 8,
+    AnyHit = 9,
+    ClosestHit = 10,
+    Miss = 11,
+    Callable = 12,
+    Mesh = 13,
+    Amplification = 14,
+    Node = 15,
+    Invalid = 16
+}
+
+internal enum DxilResourceClass : uint
+{
+    Srv = 0,
+    Uav = 1,
+    CBuffer = 2,
+    Sampler = 3
+}
+
+internal enum DxilResourceKind : uint
+{
+    Invalid = 0,
+    Texture1D = 1,
+    Texture2D = 2,
+    Texture2DMS = 3,
+    Texture3D = 4,
+    TextureCube = 5,
+    Texture1DArray = 6,
+    Texture2DArray = 7,
+    Texture2DMSArray = 8,
+    TextureCubeArray = 9,
+    TypedBuffer = 10,
+    RawBuffer = 11,
+    StructuredBuffer = 12,
+    CBuffer = 13,
+    Sampler = 14,
+    TBuffer = 15,
+    RTAccelerationStructure = 16,
+    FeedbackTexture2D = 17,
+    FeedbackTexture2DArray = 18
+}
+
+internal enum DxilComponentType : uint
+{
+    Invalid = 0,
+    I1 = 1,
+    I16 = 2,
+    U16 = 3,
+    I32 = 4,
+    U32 = 5,
+    I64 = 6,
+    U64 = 7,
+    F16 = 8,
+    F32 = 9,
+    F64 = 10,
+    SNormF16 = 11,
+    UNormF16 = 12,
+    SNormF32 = 13,
+    UNormF32 = 14,
+    SNormF64 = 15,
+    UNormF64 = 16,
+    PackedS8x32 = 17,
+    PackedU8x32 = 18
+}
+
+internal enum DxilSemanticKind : uint
+{
+    Arbitrary = 0,
+    VertexID = 1,
+    InstanceID = 2,
+    Position = 3,
+    RenderTargetArrayIndex = 4,
+    ViewportArrayIndex = 5,
+    ClipDistance = 6,
+    CullDistance = 7,
+    OutputControlPointID = 8,
+    DomainLocation = 9,
+    PrimitiveID = 10,
+    GSInstanceID = 11,
+    SampleIndex = 12,
+    IsFrontFace = 13,
+    Coverage = 14,
+    InnerCoverage = 15,
+    Target = 16,
+    Depth = 17,
+    DepthLessEqual = 18,
+    DepthGreaterEqual = 19,
+    StencilRef = 20,
+    DispatchThreadID = 21,
+    GroupID = 22,
+    GroupIndex = 23,
+    GroupThreadID = 24,
+    TessFactor = 25,
+    InsideTessFactor = 26,
+    ViewID = 27,
+    Barycentrics = 28,
+    ShadingRate = 29,
+    CullPrimitive = 30
+}
+
+internal enum DxilInterpolationMode : uint
+{
+    Undefined = 0,
+    Constant = 1,
+    Linear = 2,
+    LinearCentroid = 3,
+    LinearNoperspective = 4,
+    LinearNoperspectiveCentroid = 5,
+    LinearSample = 6,
+    LinearNoperspectiveSample = 7
+}
+
+internal enum DxilSamplerKind : uint
+{
+    Default = 0,
+    Comparison = 1,
+    Mono = 2,
+    Invalid = 3
+}
+
+internal static class DxilShaderKindExtensions
+{
+    internal static DxbcShaderStage ToDxbcStage(this DxilShaderKind kind) => kind switch
+    {
+        DxilShaderKind.Pixel => DxbcShaderStage.Pixel,
+        DxilShaderKind.Vertex => DxbcShaderStage.Vertex,
+        DxilShaderKind.Geometry => DxbcShaderStage.Geometry,
+        DxilShaderKind.Hull => DxbcShaderStage.Hull,
+        DxilShaderKind.Domain => DxbcShaderStage.Domain,
+        DxilShaderKind.Compute => DxbcShaderStage.Compute,
+        _ => throw new NotSupportedException($"DXIL shader kind '{kind}' is not supported.")
+    };
+}
+
+internal readonly record struct DxilProgramHeader(
+    DxilShaderKind ShaderKind,
+    int ShaderModelMajor,
+    int ShaderModelMinor,
+    uint ProgramSizeInUInts,
+    int DxilMajor,
+    int DxilMinor,
+    uint BitcodeOffset,
+    uint BitcodeSize)
+{
+    internal bool IsSupportedGraphicsOrComputeStage =>
+        ShaderKind is DxilShaderKind.Pixel or DxilShaderKind.Vertex or DxilShaderKind.Geometry
+            or DxilShaderKind.Hull or DxilShaderKind.Domain or DxilShaderKind.Compute;
+
+    internal DxbcShaderStage ToDxbcStage() => ShaderKind switch
+    {
+        DxilShaderKind.Pixel => DxbcShaderStage.Pixel,
+        DxilShaderKind.Vertex => DxbcShaderStage.Vertex,
+        DxilShaderKind.Geometry => DxbcShaderStage.Geometry,
+        DxilShaderKind.Hull => DxbcShaderStage.Hull,
+        DxilShaderKind.Domain => DxbcShaderStage.Domain,
+        DxilShaderKind.Compute => DxbcShaderStage.Compute,
+        _ => throw new NotSupportedException($"DXIL shader kind '{ShaderKind}' is not supported.")
+    };
+
+    internal ShaderPreviewProgramKind ToPreviewProgramKind() => ShaderKind switch
+    {
+        DxilShaderKind.Pixel => ShaderPreviewProgramKind.Pixel,
+        DxilShaderKind.Vertex => ShaderPreviewProgramKind.Vertex,
+        DxilShaderKind.Geometry => ShaderPreviewProgramKind.Geometry,
+        DxilShaderKind.Hull => ShaderPreviewProgramKind.Hull,
+        DxilShaderKind.Domain => ShaderPreviewProgramKind.Domain,
+        DxilShaderKind.Compute => ShaderPreviewProgramKind.Compute,
+        _ => throw new NotSupportedException($"DXIL shader kind '{ShaderKind}' is not supported.")
+    };
+}
+
+internal sealed record DxilPsvResourceBinding(
+    uint ResType,
+    uint Space,
+    uint LowerBound,
+    uint UpperBound,
+    uint ResKind = 0,
+    uint ResFlags = 0);
+
+internal sealed record DxilPsvInfo(
+    uint RuntimeInfoSize,
+    byte ShaderStage,
+    uint SigInputElements,
+    uint SigOutputElements,
+    uint SigPatchConstOrPrimElements,
+    bool UsesViewId,
+    uint NumThreadsX,
+    uint NumThreadsY,
+    uint NumThreadsZ,
+    bool OutputPositionPresent,
+    bool DepthOutput,
+    uint MinimumExpectedWaveLaneCount,
+    uint MaximumExpectedWaveLaneCount,
+    string? EntryFunctionName,
+    IReadOnlyList<DxilPsvResourceBinding> Resources);
+
+internal sealed record DxilCBufferField(
+    string Name,
+    int ByteOffset,
+    int ByteSize,
+    int Rows,
+    int Columns,
+    bool IsMatrix,
+    int ArraySize,
+    int ParameterType);
+
+internal sealed record DxilRdefConstantBuffer(
+    string Name,
+    int SizeBytes,
+    IReadOnlyList<DxilCBufferField> Fields);
+
+internal sealed record DxilRdefResourceBinding(
+    string Name,
+    uint ShaderInputType,
+    uint ReturnType,
+    uint Dimension,
+    uint SampleCount,
+    uint BindPoint,
+    uint BindCount,
+    uint Flags,
+    uint Space = 0,
+    uint RangeId = 0);
+
+internal sealed record DxilRdefInfo(
+    int MajorVersion,
+    int MinorVersion,
+    string Creator,
+    IReadOnlyList<DxilRdefConstantBuffer> ConstantBuffers,
+    IReadOnlyList<DxilRdefResourceBinding> ResourceBindings);
+
+internal sealed record DxilStatInfo(
+    uint InstructionCount,
+    uint TempRegisterCount,
+    uint DefCount,
+    uint DclCount,
+    uint FloatInstructionCount,
+    uint IntInstructionCount,
+    uint UintInstructionCount,
+    uint StaticFlowControlCount,
+    uint DynamicFlowControlCount,
+    uint TextureNormalInstructions,
+    uint TextureLoadInstructions,
+    uint TextureCompInstructions,
+    uint TextureBiasInstructions,
+    uint TextureGradientInstructions);
+
+internal sealed record DxilContainer(
+    DxilProgramHeader Header,
+    byte[] BitcodeBytes,
+    IReadOnlyList<DxbcSignatureElement> InputSignatures,
+    IReadOnlyList<DxbcSignatureElement> OutputSignatures,
+    IReadOnlyList<DxbcSignatureElement> PatchConstantSignatures,
+    DxilPsvInfo? Psv,
+    DxilRdefInfo? Rdef,
+    DxilStatInfo? Stat,
+    ulong FeatureFlags,
+    byte[]? ShaderHash);
+
+internal sealed record DxilSignatureElement(
+    int Id,
+    string SemanticName,
+    DxilComponentType ComponentType,
+    DxilSemanticKind SemanticKind,
+    int[] SemanticIndices,
+    DxilInterpolationMode InterpMode,
+    int Rows,
+    int Cols,
+    int StartRow,
+    int StartCol,
+    int OutputStream = 0);
+
+internal sealed record DxilResourceDecl(
+    DxilResourceClass ResourceClass,
+    uint RangeId,
+    string Name,
+    uint Space,
+    uint LowerBound,
+    uint RangeSize,
+    DxilResourceKind Kind,
+    uint SampleCount,
+    DxilComponentType ElementType,
+    bool GloballyCoherent,
+    bool HasCounter,
+    bool IsRov,
+    uint StrideBytes,
+    uint SizeBytes,
+    DxilSamplerKind SamplerKind,
+    IReadOnlyList<DxilCBufferField> Fields);
+
+internal sealed record DxilReflectionInfo(
+    DxilShaderKind ShaderKind,
+    DxbcShaderStage Stage,
+    int ShaderModelMajor,
+    int ShaderModelMinor,
+    int DxilMajor,
+    int DxilMinor,
+    string EntryPoint,
+    uint ThreadsX,
+    uint ThreadsY,
+    uint ThreadsZ,
+    ulong ShaderFlags,
+    IReadOnlyList<DxilSignatureElement> Inputs,
+    IReadOnlyList<DxilSignatureElement> Outputs,
+    IReadOnlyList<DxilSignatureElement> PatchConstants,
+    IReadOnlyList<DxilResourceDecl> ConstantBuffers,
+    IReadOnlyList<DxilResourceDecl> ShaderResourceViews,
+    IReadOnlyList<DxilResourceDecl> UnorderedAccessViews,
+    IReadOnlyList<DxilResourceDecl> Samplers)
+{
+    internal ShaderPreviewBuffer[] ToPreviewBuffers()
+    {
+        var result = new ShaderPreviewBuffer[ConstantBuffers.Count];
+        for (int i = 0; i < ConstantBuffers.Count; i++)
+        {
+            var cb = ConstantBuffers[i];
+            int size = cb.SizeBytes > 0 ? checked((int)cb.SizeBytes) : 16;
+            size = (size + 15) & ~15;
+            var parameters = new ShaderPreviewParameter[cb.Fields.Count];
+            for (int f = 0; f < cb.Fields.Count; f++)
+            {
+                var field = cb.Fields[f];
+                parameters[f] = new ShaderPreviewParameter(
+                    field.Name,
+                    field.ByteOffset,
+                    field.Rows,
+                    field.Columns,
+                    field.IsMatrix,
+                    field.ArraySize,
+                    field.ParameterType);
+            }
+            string name = string.IsNullOrEmpty(cb.Name) ? $"cb{cb.LowerBound}" : cb.Name;
+            result[i] = new ShaderPreviewBuffer(name, checked((int)cb.LowerBound), size, parameters)
+            {
+                DescriptorSet = checked((int)cb.Space)
+            };
+        }
+        return result;
+    }
+
+    internal ShaderPreviewTextureBinding[] ToPreviewTextures()
+    {
+        var list = new List<ShaderPreviewTextureBinding>();
+        foreach (var srv in ShaderResourceViews)
+        {
+            if (!TryMapTextureDimension(srv.Kind, out var dim, out bool isMs))
+            {
+                continue;
+            }
+            int samplerSlot = FindMatchingSamplerSlot(srv.Name, srv.LowerBound);
+            string name = string.IsNullOrEmpty(srv.Name) ? $"t{srv.LowerBound}" : srv.Name;
+            list.Add(new ShaderPreviewTextureBinding(name, checked((int)srv.LowerBound), samplerSlot, dim)
+            {
+                IsMultiSampled = isMs,
+                DescriptorSet = checked((int)srv.Space)
+            });
+        }
+        return list.ToArray();
+    }
+
+    internal ShaderPreviewStructuredBufferBinding[] ToPreviewStructuredBuffers()
+    {
+        var list = new List<ShaderPreviewStructuredBufferBinding>();
+        foreach (var srv in ShaderResourceViews)
+        {
+            if (srv.Kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer or DxilResourceKind.TypedBuffer)
+            {
+                string name = string.IsNullOrEmpty(srv.Name) ? $"t{srv.LowerBound}" : srv.Name;
+                list.Add(new ShaderPreviewStructuredBufferBinding(name, checked((int)srv.LowerBound))
+                {
+                    DescriptorSet = checked((int)srv.Space)
+                });
+            }
+        }
+        return list.ToArray();
+    }
+
+    internal ShaderPreviewUavBinding[] ToPreviewUavs()
+    {
+        var list = new List<ShaderPreviewUavBinding>(UnorderedAccessViews.Count);
+        foreach (var uav in UnorderedAccessViews)
+        {
+            string name = string.IsNullOrEmpty(uav.Name) ? $"u{uav.LowerBound}" : uav.Name;
+            list.Add(new ShaderPreviewUavBinding(name, checked((int)uav.LowerBound), checked((int)uav.LowerBound))
+            {
+                DescriptorSet = checked((int)uav.Space)
+            });
+        }
+        return list.ToArray();
+    }
+
+    internal ShaderPreviewSamplerBinding[] ToPreviewSamplers()
+    {
+        var list = new List<ShaderPreviewSamplerBinding>(Samplers.Count);
+        foreach (var s in Samplers)
+        {
+            list.Add(new ShaderPreviewSamplerBinding(checked((int)s.LowerBound), Filter: 1, Wrap: 1)
+            {
+                WrapU = 1,
+                WrapV = 1,
+                WrapW = 1,
+                CompareMode = s.SamplerKind == DxilSamplerKind.Comparison ? 4 : 0
+            });
+        }
+        return list.ToArray();
+    }
+
+    internal ShaderPreviewStage ToShaderPreviewStage(byte[] bytecode, string? entryPointOverride = null) =>
+        new(bytecode, ToPreviewBuffers(), ToPreviewTextures())
+        {
+            StructuredBuffers = ToPreviewStructuredBuffers(),
+            Uavs = ToPreviewUavs(),
+            InlineSamplers = ToPreviewSamplers(),
+            EntryPoint = string.IsNullOrWhiteSpace(entryPointOverride) ? "main" : entryPointOverride
+        };
+
+    private int FindMatchingSamplerSlot(string texName, uint texSlot)
+    {
+        if (!string.IsNullOrEmpty(texName))
+        {
+            string expectedSamplerName = "sampler" + texName;
+            foreach (var s in Samplers)
+            {
+                if (s.Name.Equals(expectedSamplerName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return checked((int)s.LowerBound);
+                }
+            }
+        }
+        foreach (var s in Samplers)
+        {
+            if (s.LowerBound == texSlot)
+            {
+                return checked((int)s.LowerBound);
+            }
+        }
+        return Samplers.Count > 0 ? checked((int)Samplers[0].LowerBound) : -1;
+    }
+
+    internal static bool TryMapTextureDimension(DxilResourceKind kind, out ShaderPreviewTextureDimension dim, out bool isMultiSampled)
+    {
+        isMultiSampled = false;
+        switch (kind)
+        {
+            case DxilResourceKind.Texture2D:
+                dim = ShaderPreviewTextureDimension.Texture2D;
+                return true;
+            case DxilResourceKind.Texture2DMS:
+                dim = ShaderPreviewTextureDimension.Texture2D;
+                isMultiSampled = true;
+                return true;
+            case DxilResourceKind.Texture3D:
+                dim = ShaderPreviewTextureDimension.Texture3D;
+                return true;
+            case DxilResourceKind.TextureCube:
+                dim = ShaderPreviewTextureDimension.Cube;
+                return true;
+            case DxilResourceKind.Texture2DArray:
+                dim = ShaderPreviewTextureDimension.Texture2DArray;
+                return true;
+            case DxilResourceKind.Texture2DMSArray:
+                dim = ShaderPreviewTextureDimension.Texture2DArray;
+                isMultiSampled = true;
+                return true;
+            case DxilResourceKind.TextureCubeArray:
+                dim = ShaderPreviewTextureDimension.TextureCubeArray;
+                return true;
+            default:
+                dim = ShaderPreviewTextureDimension.Texture2D;
+                return false;
+        }
+    }
+}

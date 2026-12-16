@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Dxil;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
 
@@ -184,6 +185,7 @@ internal sealed class VulkanShaderTranslator
         }
 
         DxbcProgram? dxbc = null;
+        DxilProgram? dxil = null;
         if (format == PreviewShaderIrFormat.Dxbc)
         {
             dxbc = DxbcParser.Parse(source);
@@ -192,8 +194,16 @@ internal sealed class VulkanShaderTranslator
                 throw new InvalidDataException($"DXBC shader stage ({dxbc.Stage}) does not match requested Vulkan stage ({stage}).");
             }
         }
+        else if (format == PreviewShaderIrFormat.Dxil)
+        {
+            dxil = DxilProgramParser.Parse(source);
+            if (dxil.Reflection.Stage != (DxbcShaderStage)stage)
+            {
+                throw new InvalidDataException($"DXIL shader stage ({dxil.Reflection.Stage}) does not match requested Vulkan stage ({stage}).");
+            }
+        }
 
-        byte[] translated = TranslateUncached(source, format, stage, dxbc, profile);
+        byte[] translated = TranslateUncached(source, format, stage, dxbc, dxil, profile);
         ValidateSpirV(translated, stage, entry, profile.MaxSpirVVersion);
 
         Interlocked.Increment(ref _translationCount);
@@ -220,7 +230,9 @@ internal sealed class VulkanShaderTranslator
             return MultiIrShaderExtractor.DetectDxContainerFormat(source) switch
             {
                 ShaderIrFormat.Dxbc => PreviewShaderIrFormat.Dxbc,
-                ShaderIrFormat.Dxil => throw new NotSupportedException("DXIL cannot be translated by the DXBC-to-SPIR-V translator."),
+                ShaderIrFormat.Dxil => DxilContainerParser.TryPeekProgramHeader(source, out _)
+                    ? PreviewShaderIrFormat.Dxil
+                    : throw new NotSupportedException("Unsupported or truncated DXIL container (missing valid DXIL program header)."),
                 _ => throw new InvalidDataException("Invalid Direct3D shader container.")
             };
         }
@@ -332,6 +344,7 @@ internal sealed class VulkanShaderTranslator
         PreviewShaderIrFormat format,
         ShaderPreviewProgramKind stage,
         DxbcProgram? dxbc,
+        DxilProgram? dxil,
         VulkanShaderTargetProfile profile)
     {
         if (_customCompile != null)
@@ -346,6 +359,11 @@ internal sealed class VulkanShaderTranslator
                 MapDxbcRegisters(compiled, dxbc);
             }
             return compiled;
+        }
+
+        if (format == PreviewShaderIrFormat.Dxil)
+        {
+            return DxilToSpirVTranslator.Translate(dxil!, profile);
         }
 
         if (format == PreviewShaderIrFormat.Dxbc)
