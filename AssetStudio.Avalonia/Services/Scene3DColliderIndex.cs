@@ -1,0 +1,3533 @@
+#nullable enable
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using AssetStudio.Models;
+
+namespace AssetStudio.Avalonia.Services;
+
+using Matrix4x4 = System.Numerics.Matrix4x4;
+using Vector3 = System.Numerics.Vector3;
+
+internal static class Scene3DMemoryLessPool
+{
+    public const int MaxPooledBytes = 256 * 1024;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int GetMaxPooledLength<T>() where T : unmanaged
+    {
+        int elemSize = Unsafe.SizeOf<T>();
+        if (elemSize <= 0 || elemSize > MaxPooledBytes)
+            return 0;
+        int raw = MaxPooledBytes / elemSize;
+        if (raw < 16)
+            return 0;
+        return 1 << (31 - BitOperations.LeadingZeroCount((uint)raw));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T[] Rent<T>(int minLength) where T : unmanaged
+    {
+        if (minLength <= 0)
+            return Array.Empty<T>();
+        if (minLength <= GetMaxPooledLength<T>())
+            return ArrayPool<T>.Shared.Rent(minLength);
+        return GC.AllocateUninitializedArray<T>(minLength);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Return<T>(T[]? array) where T : unmanaged
+    {
+        if (array == null || array.Length == 0)
+            return;
+        if (array.Length <= GetMaxPooledLength<T>())
+            ArrayPool<T>.Shared.Return(array, clearArray: false);
+    }
+}
+
+public enum Scene3DColliderShapeType : byte
+{
+    Box = 0,
+    Sphere = 1,
+    Capsule = 2,
+    Mesh = 3,
+    Terrain = 4
+}
+
+[Flags]
+public enum Scene3DColliderFlags : byte
+{
+    None = 0,
+    IsTrigger = 1 << 0,
+    IsActive = 1 << 1,
+    IsVisualFallback = 1 << 2,
+    HasNonUniformScale = 1 << 3
+}
+
+public readonly struct ColliderQueryFilter
+{
+    public uint LayerMask { get; init; }
+    public bool IncludeTriggers { get; init; }
+    public bool IncludeInactive { get; init; }
+    public bool IncludeVisualFallback { get; init; }
+
+    public static ColliderQueryFilter SolidWalkDefault => new()
+    {
+        LayerMask = uint.MaxValue,
+        IncludeTriggers = false,
+        IncludeInactive = false,
+        IncludeVisualFallback = true
+    };
+
+    public static ColliderQueryFilter All => new()
+    {
+        LayerMask = uint.MaxValue,
+        IncludeTriggers = true,
+        IncludeInactive = true,
+        IncludeVisualFallback = true
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Matches(Scene3DColliderFlags flags, byte layer)
+    {
+        if (!IncludeInactive && (flags & Scene3DColliderFlags.IsActive) == 0) return false;
+        if (!IncludeTriggers && (flags & Scene3DColliderFlags.IsTrigger) != 0) return false;
+        if (!IncludeVisualFallback && (flags & Scene3DColliderFlags.IsVisualFallback) != 0) return false;
+        uint mask = LayerMask == 0 ? uint.MaxValue : LayerMask;
+        return (mask & (1u << (layer & 31))) != 0;
+    }
+}
+
+public readonly struct ColliderContact
+{
+    public readonly Vector3 Point;
+    public readonly Vector3 Normal; // Outward push normal separating capsule from collider
+    public readonly float PenetrationDepth;
+    public readonly int ColliderIndex;
+    public readonly Scene3DColliderShapeType ShapeType;
+
+    public ColliderContact(Vector3 point, Vector3 normal, float penetrationDepth, int colliderIndex, Scene3DColliderShapeType shapeType)
+    {
+        Point = point;
+        Normal = normal;
+        PenetrationDepth = penetrationDepth;
+        ColliderIndex = colliderIndex;
+        ShapeType = shapeType;
+    }
+}
+
+public readonly struct ColliderRaycastHit
+{
+    public readonly float Distance;
+    public readonly Vector3 Point;
+    public readonly Vector3 Normal;
+    public readonly int ColliderIndex;
+    public readonly Scene3DColliderShapeType ShapeType;
+
+    public ColliderRaycastHit(float distance, Vector3 point, Vector3 normal, int colliderIndex, Scene3DColliderShapeType shapeType)
+    {
+        Distance = distance;
+        Point = point;
+        Normal = normal;
+        ColliderIndex = colliderIndex;
+        ShapeType = shapeType;
+    }
+}
+
+public readonly struct ColliderSweepHit
+{
+    public readonly float Fraction;
+    public readonly Vector3 Point;
+    public readonly Vector3 Normal;
+    public readonly int ColliderIndex;
+    public readonly Scene3DColliderShapeType ShapeType;
+
+    public ColliderSweepHit(float fraction, Vector3 point, Vector3 normal, int colliderIndex, Scene3DColliderShapeType shapeType)
+    {
+        Fraction = fraction;
+        Point = point;
+        Normal = normal;
+        ColliderIndex = colliderIndex;
+        ShapeType = shapeType;
+    }
+}
+
+/// <summary>
+/// Compact local-space collider descriptors kept in flat typed arrays (zero per-collider object headers).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct Scene3DBoxColliderData
+{
+    public readonly Vector3 LocalCenter;
+    public readonly Vector3 LocalHalfExtents;
+    public readonly Matrix4x4 WorldMatrix;
+    public readonly Matrix4x4 InvWorldMatrix;
+
+    public Scene3DBoxColliderData(Vector3 localCenter, Vector3 localHalfExtents, in Matrix4x4 worldMatrix, in Matrix4x4 invWorldMatrix)
+    {
+        LocalCenter = localCenter;
+        LocalHalfExtents = localHalfExtents;
+        WorldMatrix = worldMatrix;
+        InvWorldMatrix = invWorldMatrix;
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct Scene3DSphereColliderData
+{
+    public readonly Vector3 LocalCenter;
+    public readonly float LocalRadius;
+    public readonly Vector3 WorldCenter;
+    public readonly float WorldRadius;
+    public readonly Matrix4x4 WorldMatrix;
+    public readonly Matrix4x4 InvWorldMatrix;
+
+    public Scene3DSphereColliderData(
+        Vector3 localCenter,
+        float localRadius,
+        Vector3 worldCenter,
+        float worldRadius,
+        in Matrix4x4 worldMatrix,
+        in Matrix4x4 invWorldMatrix)
+    {
+        LocalCenter = localCenter;
+        LocalRadius = localRadius;
+        WorldCenter = worldCenter;
+        WorldRadius = worldRadius;
+        WorldMatrix = worldMatrix;
+        InvWorldMatrix = invWorldMatrix;
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct Scene3DCapsuleColliderData
+{
+    public readonly Vector3 LocalP0;
+    public readonly Vector3 LocalP1;
+    public readonly float LocalRadius;
+    public readonly byte Direction; // 0=X, 1=Y, 2=Z
+    public readonly Matrix4x4 WorldMatrix;
+    public readonly Matrix4x4 InvWorldMatrix;
+
+    public Scene3DCapsuleColliderData(
+        Vector3 localP0,
+        Vector3 localP1,
+        float localRadius,
+        byte direction,
+        in Matrix4x4 worldMatrix,
+        in Matrix4x4 invWorldMatrix)
+    {
+        LocalP0 = localP0;
+        LocalP1 = localP1;
+        LocalRadius = localRadius;
+        Direction = direction;
+        WorldMatrix = worldMatrix;
+        InvWorldMatrix = invWorldMatrix;
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct Scene3DMeshColliderInstanceData
+{
+    public readonly int BvhAssetIndex;
+    public readonly float MaxWorldScale;
+    public readonly float MinWorldScale;
+    public readonly Matrix4x4 WorldMatrix;
+    public readonly Matrix4x4 InvWorldMatrix;
+
+    public Scene3DMeshColliderInstanceData(
+        int bvhAssetIndex,
+        float maxWorldScale,
+        float minWorldScale,
+        in Matrix4x4 worldMatrix,
+        in Matrix4x4 invWorldMatrix)
+    {
+        BvhAssetIndex = bvhAssetIndex;
+        MaxWorldScale = maxWorldScale;
+        MinWorldScale = minWorldScale;
+        WorldMatrix = worldMatrix;
+        InvWorldMatrix = invWorldMatrix;
+    }
+}
+
+/// <summary>
+/// Direct O(1) bilinear heightfield collider entry with zero triangle tessellation.
+/// Coordinates follow Scene 3D's right-handed X-mirrored local convention:
+/// localRH = (-gx * ScaleX, height, gz * ScaleZ).
+/// </summary>
+public sealed class Scene3DTerrainColliderAsset : IDisposable
+{
+    private short[]? _heights;
+    private byte[]? _holes;
+    private readonly bool _ownsPooledHeights;
+    private readonly bool _ownsPooledHoles;
+    private bool _disposed;
+
+    public int Width { get; }
+    public int Height { get; }
+    public float ScaleX { get; }
+    public float ScaleZ { get; }
+    public float HeightUnit { get; }
+    public float Thickness { get; }
+    public Vector3 LocalMin { get; }
+    public Vector3 LocalMax { get; }
+    public bool HasHoles => _holes != null && _holes.Length >= (Width - 1) * (Height - 1);
+
+    public long EstimatedRetainedBytes => _disposed
+        ? 0L
+        : (_ownsPooledHeights && _heights != null ? (long)_heights.Length * sizeof(short) : 0L)
+          + (_ownsPooledHoles && _holes != null ? (long)_holes.Length : 0L)
+          + 96L;
+
+    public Scene3DTerrainColliderAsset(
+        short[] heights,
+        byte[]? holes,
+        int width,
+        int height,
+        float scaleX,
+        float scaleZ,
+        float heightUnit,
+        float thickness = 2.0f,
+        bool copyIntoPool = false)
+    {
+        if (width < 2 || height < 2)
+            throw new ArgumentOutOfRangeException(nameof(width), "Terrain heightfield must be at least 2x2.");
+        int expected = checked(width * height);
+        if (heights == null || heights.Length < expected)
+            throw new ArgumentException("Height array is smaller than width * height.", nameof(heights));
+
+        Width = width;
+        Height = height;
+        ScaleX = float.IsFinite(scaleX) && scaleX > 1e-6f ? scaleX : 1f;
+        ScaleZ = float.IsFinite(scaleZ) && scaleZ > 1e-6f ? scaleZ : 1f;
+        HeightUnit = float.IsFinite(heightUnit) ? heightUnit : 1f / 32766f;
+        Thickness = float.IsFinite(thickness) && thickness > 0.05f ? thickness : 2.0f;
+
+        if (copyIntoPool)
+        {
+            _heights = Scene3DMemoryLessPool.Rent<short>(expected);
+            Array.Copy(heights, 0, _heights, 0, expected);
+            _ownsPooledHeights = true;
+        }
+        else
+        {
+            _heights = heights;
+            _ownsPooledHeights = false;
+        }
+
+        int holeExpected = (width - 1) * (height - 1);
+        if (holes != null && holes.Length >= holeExpected)
+        {
+            if (copyIntoPool)
+            {
+                _holes = Scene3DMemoryLessPool.Rent<byte>(holeExpected);
+                Array.Copy(holes, 0, _holes, 0, holeExpected);
+                _ownsPooledHoles = true;
+            }
+            else
+            {
+                _holes = holes;
+                _ownsPooledHoles = false;
+            }
+        }
+
+        short minH = short.MaxValue;
+        short maxH = 0;
+        var hSpan = _heights.AsSpan(0, expected);
+        for (int i = 0; i < hSpan.Length; i++)
+        {
+            short v = hSpan[i];
+            if (v < minH) minH = v;
+            if (v > maxH) maxH = v;
+        }
+
+        float yMin = Math.Max((short)0, minH) * HeightUnit;
+        float yMax = Math.Max((short)0, maxH) * HeightUnit;
+        if (yMin > yMax) (yMin, yMax) = (yMax, yMin);
+
+        float maxX = (width - 1) * ScaleX;
+        float maxZ = (height - 1) * ScaleZ;
+        // Right-handed X-mirrored local coordinates: x in [-maxX, 0], z in [0, maxZ]
+        LocalMin = new Vector3(-maxX, yMin - Thickness, 0f);
+        LocalMax = new Vector3(0f, yMax, maxZ);
+    }
+
+    public static Scene3DTerrainColliderAsset? TryCreateFromTerrainData(TerrainData? data, bool copyIntoPool = false)
+    {
+        if (data == null || !data.HasValidHeightmap || data.IsTruncated)
+        {
+            return null;
+        }
+
+        var map = data.m_Heightmap;
+        int w = map.EffectiveWidth;
+        int h = map.EffectiveHeight;
+        if (w < 2 || h < 2 || map.m_Heights.Length < w * h)
+        {
+            return null;
+        }
+
+        float unit = TerrainMeshConverter.HeightUnit(map);
+        return new Scene3DTerrainColliderAsset(
+            map.m_Heights,
+            map.m_Holes.Length >= (w - 1) * (h - 1) ? map.m_Holes : null,
+            w,
+            h,
+            map.m_Scale.X,
+            map.m_Scale.Z,
+            unit,
+            map.m_Thickness > 0.05f ? map.m_Thickness : 2.0f,
+            copyIntoPool);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public float GetGridHeight(int gx, int gz)
+    {
+        var heights = _heights!;
+        short raw = heights[gz * Width + gx];
+        return (raw > 0 ? raw : 0) * HeightUnit;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsCellHole(int cellX, int cellZ)
+    {
+        var holes = _holes;
+        if (holes == null) return false;
+        return holes[cellZ * (Width - 1) + cellX] == 0;
+    }
+
+    /// <summary>
+    /// O(1) bilinear/triangulated heightfield evaluation at RH local coordinates (localX in [-maxX..0], localZ in [0..maxZ]).
+    /// Zero allocations.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TrySampleLocalHeight(float localX, float localZ, out float heightY, out Vector3 localNormal)
+    {
+        heightY = 0f;
+        localNormal = Vector3.UnitY;
+        if (_disposed || _heights == null) return false;
+
+        float fx = -localX / ScaleX;
+        float fz = localZ / ScaleZ;
+        int cellsX = Width - 1;
+        int cellsZ = Height - 1;
+        if (fx < 0f || fx > cellsX || fz < 0f || fz > cellsZ)
+        {
+            return false;
+        }
+
+        int gx = Math.Min((int)MathF.Floor(fx), cellsX - 1);
+        int gz = Math.Min((int)MathF.Floor(fz), cellsZ - 1);
+        if (gx < 0) gx = 0;
+        if (gz < 0) gz = 0;
+
+        if (IsCellHole(gx, gz))
+        {
+            return false;
+        }
+
+        float tx = fx - gx;
+        float tz = fz - gz;
+
+        float h00 = GetGridHeight(gx, gz);
+        float h10 = GetGridHeight(gx + 1, gz);
+        float h01 = GetGridHeight(gx, gz + 1);
+        float h11 = GetGridHeight(gx + 1, gz + 1);
+
+        // Exact triangle interpolation matching Unity's diagonal split (00-11)
+        float dhdx;
+        float dhdz;
+        if (tx + tz <= 1f)
+        {
+            heightY = h00 + tx * (h10 - h00) + tz * (h01 - h00);
+            // Since x_rh = -gx * ScaleX, d/dx_rh = -(1/ScaleX) * d/dgx
+            dhdx = -(h10 - h00) / ScaleX;
+            dhdz = (h01 - h00) / ScaleZ;
+        }
+        else
+        {
+            heightY = h11 + (1f - tx) * (h01 - h11) + (1f - tz) * (h10 - h11);
+            dhdx = -(h11 - h01) / ScaleX;
+            dhdz = (h11 - h10) / ScaleZ;
+        }
+
+        var n = new Vector3(-dhdx, 1f, -dhdz);
+        float lenSq = n.LengthSquared();
+        localNormal = lenSq > 1e-10f ? n / MathF.Sqrt(lenSq) : Vector3.UnitY;
+        return true;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_ownsPooledHeights && _heights != null)
+        {
+            Scene3DMemoryLessPool.Return(_heights);
+        }
+        if (_ownsPooledHoles && _holes != null)
+        {
+            Scene3DMemoryLessPool.Return(_holes);
+        }
+        _heights = null;
+        _holes = null;
+    }
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct Scene3DTerrainColliderInstanceData
+{
+    public readonly int TerrainAssetIndex;
+    public readonly Matrix4x4 WorldMatrix;
+    public readonly Matrix4x4 InvWorldMatrix;
+
+    public Scene3DTerrainColliderInstanceData(int terrainAssetIndex, in Matrix4x4 worldMatrix, in Matrix4x4 invWorldMatrix)
+    {
+        TerrainAssetIndex = terrainAssetIndex;
+        WorldMatrix = worldMatrix;
+        InvWorldMatrix = invWorldMatrix;
+    }
+}
+
+/// <summary>
+/// Compact memory-less flat 30-bit Morton LBVH over deduplicated collider triangle geometry
+/// in right-handed local space. Every array is rented from <see cref="ArrayPool{T}.Shared"/>
+/// and returned deterministically on <see cref="Dispose"/>.
+/// </summary>
+public sealed class CompactMeshColliderBvh : IDisposable
+{
+    public const int DefaultLeafSize = 8;
+
+    private float[]? _positions;        // [x0,y0,z0, ...] length >= VertexCount * 3
+    private int[]? _indices;            // [i0,i1,i2, ...] length >= TriangleCount * 3
+    private int[]? _orderedTriangles;   // length >= TriangleCount
+    private Scene3DLbvhNode[]? _nodes;  // length >= NodeCount
+    private int _vertexCount;
+    private int _triangleCount;
+    private int _nodeCount;
+    private bool _disposed;
+
+    public int VertexCount => _vertexCount;
+    public int TriangleCount => _triangleCount;
+    public int NodeCount => _nodeCount;
+    public Vector3 LocalMin { get; private set; }
+    public Vector3 LocalMax { get; private set; }
+    public bool IsDisposed => _disposed;
+
+    public long EstimatedRetainedBytes => _disposed
+        ? 0L
+        : (long)_vertexCount * 3 * sizeof(float)
+          + (long)_triangleCount * 3 * sizeof(int)
+          + (long)_triangleCount * sizeof(int)
+          + (long)_nodeCount * Unsafe.SizeOf<Scene3DLbvhNode>();
+
+    internal ReadOnlySpan<float> Positions => _disposed || _positions == null ? ReadOnlySpan<float>.Empty : _positions.AsSpan(0, _vertexCount * 3);
+    internal ReadOnlySpan<int> Indices => _disposed || _indices == null ? ReadOnlySpan<int>.Empty : _indices.AsSpan(0, _triangleCount * 3);
+
+    private CompactMeshColliderBvh()
+    {
+    }
+
+    public static CompactMeshColliderBvh? BuildFromRightHandedTriangles(
+        ReadOnlySpan<float> positionsRgb3,
+        ReadOnlySpan<int> indices,
+        int floatStride = 3,
+        int leafSize = DefaultLeafSize)
+    {
+        if (floatStride < 3 || positionsRgb3.Length < floatStride * 3 || indices.Length < 3)
+        {
+            return null;
+        }
+
+        int srcVertCount = positionsRgb3.Length / floatStride;
+        int rawTriCount = indices.Length / 3;
+        if (rawTriCount <= 0)
+        {
+            return null;
+        }
+
+        // First pass: validate triangles and compute tight vertex compaction (strip unused vertices on static batches).
+        int[] remap = Scene3DMemoryLessPool.Rent<int>(srcVertCount);
+        int[] triIndicesTemp = Scene3DMemoryLessPool.Rent<int>(rawTriCount * 3);
+        try
+        {
+            remap.AsSpan(0, srcVertCount).Fill(-1);
+            int usedVerts = 0;
+            int validTris = 0;
+
+            for (int t = 0; t < rawTriCount; t++)
+            {
+                int i0 = indices[t * 3 + 0];
+                int i1 = indices[t * 3 + 1];
+                int i2 = indices[t * 3 + 2];
+                if ((uint)i0 >= (uint)srcVertCount || (uint)i1 >= (uint)srcVertCount || (uint)i2 >= (uint)srcVertCount)
+                    continue;
+                if (i0 == i1 || i1 == i2 || i2 == i0)
+                    continue;
+
+                int o0 = i0 * floatStride;
+                int o1 = i1 * floatStride;
+                int o2 = i2 * floatStride;
+                float x0 = positionsRgb3[o0], y0 = positionsRgb3[o0 + 1], z0 = positionsRgb3[o0 + 2];
+                float x1 = positionsRgb3[o1], y1 = positionsRgb3[o1 + 1], z1 = positionsRgb3[o1 + 2];
+                float x2 = positionsRgb3[o2], y2 = positionsRgb3[o2 + 1], z2 = positionsRgb3[o2 + 2];
+                if (!float.IsFinite(x0) || !float.IsFinite(y0) || !float.IsFinite(z0)
+                    || !float.IsFinite(x1) || !float.IsFinite(y1) || !float.IsFinite(z1)
+                    || !float.IsFinite(x2) || !float.IsFinite(y2) || !float.IsFinite(z2))
+                    continue;
+
+                int r0 = remap[i0];
+                if (r0 < 0) { r0 = usedVerts++; remap[i0] = r0; }
+                int r1 = remap[i1];
+                if (r1 < 0) { r1 = usedVerts++; remap[i1] = r1; }
+                int r2 = remap[i2];
+                if (r2 < 0) { r2 = usedVerts++; remap[i2] = r2; }
+
+                int dst = validTris * 3;
+                triIndicesTemp[dst] = r0;
+                triIndicesTemp[dst + 1] = r1;
+                triIndicesTemp[dst + 2] = r2;
+                validTris++;
+            }
+
+            if (validTris == 0 || usedVerts < 3)
+            {
+                return null;
+            }
+
+            float[] compactPositions = Scene3DMemoryLessPool.Rent<float>(usedVerts * 3);
+            int[] compactIndices = Scene3DMemoryLessPool.Rent<int>(validTris * 3);
+            Array.Copy(triIndicesTemp, 0, compactIndices, 0, validTris * 3);
+
+            var lMin = new Vector3(float.PositiveInfinity);
+            var lMax = new Vector3(float.NegativeInfinity);
+            for (int v = 0; v < srcVertCount; v++)
+            {
+                int r = remap[v];
+                if (r < 0) continue;
+                int so = v * floatStride;
+                int d = r * 3;
+                float px = positionsRgb3[so];
+                float py = positionsRgb3[so + 1];
+                float pz = positionsRgb3[so + 2];
+                compactPositions[d] = px;
+                compactPositions[d + 1] = py;
+                compactPositions[d + 2] = pz;
+                if (px < lMin.X) lMin.X = px;
+                if (py < lMin.Y) lMin.Y = py;
+                if (pz < lMin.Z) lMin.Z = pz;
+                if (px > lMax.X) lMax.X = px;
+                if (py > lMax.Y) lMax.Y = py;
+                if (pz > lMax.Z) lMax.Z = pz;
+            }
+
+            var bvh = new CompactMeshColliderBvh
+            {
+                _positions = compactPositions,
+                _indices = compactIndices,
+                _vertexCount = usedVerts,
+                _triangleCount = validTris,
+                LocalMin = lMin,
+                LocalMax = lMax
+            };
+            bvh.BuildLbvh(Math.Max(1, leafSize));
+            return bvh;
+        }
+        finally
+        {
+            Scene3DMemoryLessPool.Return(remap);
+            Scene3DMemoryLessPool.Return(triIndicesTemp);
+        }
+    }
+
+    public static CompactMeshColliderBvh? BuildFromUnityColliderMesh(ColliderMeshGeometry? geom, int leafSize = DefaultLeafSize)
+    {
+        if (geom == null || geom.Positions.Length < 3 || geom.TriangleIndices.Length < 3)
+        {
+            return null;
+        }
+
+        int vCount = geom.Positions.Length;
+        int idxCount = (geom.TriangleIndices.Length / 3) * 3;
+        float[] rhPositions = Scene3DMemoryLessPool.Rent<float>(vCount * 3);
+        int[] rhIndices = Scene3DMemoryLessPool.Rent<int>(idxCount);
+        try
+        {
+            for (int i = 0; i < vCount; i++)
+            {
+                var p = geom.Positions[i];
+                rhPositions[i * 3 + 0] = -p.X;
+                rhPositions[i * 3 + 1] = p.Y;
+                rhPositions[i * 3 + 2] = p.Z;
+            }
+            for (int i = 0; i < idxCount; i += 3)
+            {
+                rhIndices[i + 0] = geom.TriangleIndices[i + 0];
+                rhIndices[i + 1] = geom.TriangleIndices[i + 2];
+                rhIndices[i + 2] = geom.TriangleIndices[i + 1];
+            }
+            return BuildFromRightHandedTriangles(rhPositions.AsSpan(0, vCount * 3), rhIndices.AsSpan(0, idxCount), 3, leafSize);
+        }
+        finally
+        {
+            Scene3DMemoryLessPool.Return(rhPositions);
+            Scene3DMemoryLessPool.Return(rhIndices);
+        }
+    }
+
+    public static CompactMeshColliderBvh? BuildFromOccluderMesh(Scene3DOccluderMesh? occluder, int leafSize = DefaultLeafSize)
+    {
+        if (occluder == null || !occluder.IsValid)
+        {
+            return null;
+        }
+
+        return BuildFromRightHandedTriangles(occluder.Positions, occluder.Indices, 3, leafSize);
+    }
+
+    private void BuildLbvh(int leafSize)
+    {
+        int triCount = _triangleCount;
+        var positions = _positions!;
+        var indices = _indices!;
+
+        int[] ordered = Scene3DMemoryLessPool.Rent<int>(triCount);
+        uint[] mortonCodes = Scene3DMemoryLessPool.Rent<uint>(triCount);
+        uint[] scratchCodes = Scene3DMemoryLessPool.Rent<uint>(triCount);
+        int[] scratchSlots = Scene3DMemoryLessPool.Rent<int>(triCount);
+        try
+        {
+            float cMinX = float.PositiveInfinity, cMinY = float.PositiveInfinity, cMinZ = float.PositiveInfinity;
+            float cMaxX = float.NegativeInfinity, cMaxY = float.NegativeInfinity, cMaxZ = float.NegativeInfinity;
+
+            for (int t = 0; t < triCount; t++)
+            {
+                int i0 = indices[t * 3] * 3;
+                int i1 = indices[t * 3 + 1] * 3;
+                int i2 = indices[t * 3 + 2] * 3;
+                float cx = (positions[i0] + positions[i1] + positions[i2]) * (1f / 3f);
+                float cy = (positions[i0 + 1] + positions[i1 + 1] + positions[i2 + 1]) * (1f / 3f);
+                float cz = (positions[i0 + 2] + positions[i1 + 2] + positions[i2 + 2]) * (1f / 3f);
+                if (cx < cMinX) cMinX = cx;
+                if (cy < cMinY) cMinY = cy;
+                if (cz < cMinZ) cMinZ = cz;
+                if (cx > cMaxX) cMaxX = cx;
+                if (cy > cMaxY) cMaxY = cy;
+                if (cz > cMaxZ) cMaxZ = cz;
+            }
+
+            float extX = cMaxX - cMinX;
+            float extY = cMaxY - cMinY;
+            float extZ = cMaxZ - cMinZ;
+            float invX = extX > 1e-6f ? 1023f / extX : 0f;
+            float invY = extY > 1e-6f ? 1023f / extY : 0f;
+            float invZ = extZ > 1e-6f ? 1023f / extZ : 0f;
+
+            for (int t = 0; t < triCount; t++)
+            {
+                int i0 = indices[t * 3] * 3;
+                int i1 = indices[t * 3 + 1] * 3;
+                int i2 = indices[t * 3 + 2] * 3;
+                float cx = (positions[i0] + positions[i1] + positions[i2]) * (1f / 3f);
+                float cy = (positions[i0 + 1] + positions[i1 + 1] + positions[i2 + 1]) * (1f / 3f);
+                float cz = (positions[i0 + 2] + positions[i1 + 2] + positions[i2 + 2]) * (1f / 3f);
+                uint qx = (uint)Math.Clamp((int)((cx - cMinX) * invX), 0, 1023);
+                uint qy = (uint)Math.Clamp((int)((cy - cMinY) * invY), 0, 1023);
+                uint qz = (uint)Math.Clamp((int)((cz - cMinZ) * invZ), 0, 1023);
+                mortonCodes[t] = Scene3DColliderIndex.EncodeMorton30(qx, qy, qz);
+                ordered[t] = t;
+            }
+
+            Scene3DColliderIndex.RadixSortMorton30(mortonCodes, ordered, scratchCodes, scratchSlots, triCount);
+
+            _orderedTriangles = ordered;
+            ordered = null!; // ownership transferred
+
+            int maxNodes = Math.Max(4, (triCount / Math.Max(1, leafSize)) * 2 + 64);
+            _nodes = Scene3DMemoryLessPool.Rent<Scene3DLbvhNode>(maxNodes);
+            _nodeCount = 0;
+            BuildNodeRecursive(mortonCodes, 0, triCount, leafSize);
+        }
+        finally
+        {
+            if (ordered != null) Scene3DMemoryLessPool.Return(ordered);
+            Scene3DMemoryLessPool.Return(mortonCodes);
+            Scene3DMemoryLessPool.Return(scratchCodes);
+            Scene3DMemoryLessPool.Return(scratchSlots);
+        }
+    }
+
+    private int BuildNodeRecursive(uint[] mortonCodes, int first, int count, int leafSize)
+    {
+        int nodeIdx = _nodeCount++;
+        if (nodeIdx >= _nodes!.Length)
+        {
+            var grown = Scene3DMemoryLessPool.Rent<Scene3DLbvhNode>(_nodes.Length * 2);
+            Array.Copy(_nodes, 0, grown, 0, nodeIdx);
+            Scene3DMemoryLessPool.Return(_nodes);
+            _nodes = grown;
+        }
+
+        if (count <= leafSize)
+        {
+            var positions = _positions!;
+            var indices = _indices!;
+            var ordered = _orderedTriangles!;
+            float mnX = float.PositiveInfinity, mnY = float.PositiveInfinity, mnZ = float.PositiveInfinity;
+            float mxX = float.NegativeInfinity, mxY = float.NegativeInfinity, mxZ = float.NegativeInfinity;
+            int end = first + count;
+            for (int i = first; i < end; i++)
+            {
+                int t = ordered[i] * 3;
+                for (int k = 0; k < 3; k++)
+                {
+                    int vo = indices[t + k] * 3;
+                    float x = positions[vo];
+                    float y = positions[vo + 1];
+                    float z = positions[vo + 2];
+                    if (x < mnX) mnX = x;
+                    if (y < mnY) mnY = y;
+                    if (z < mnZ) mnZ = z;
+                    if (x > mxX) mxX = x;
+                    if (y > mxY) mxY = y;
+                    if (z > mxZ) mxZ = z;
+                }
+            }
+
+            _nodes[nodeIdx] = new Scene3DLbvhNode
+            {
+                MinX = mnX, MinY = mnY, MinZ = mnZ,
+                MaxX = mxX, MaxY = mxY, MaxZ = mxZ,
+                FirstOrRight = first,
+                Count = count
+            };
+            return nodeIdx;
+        }
+
+        int split = Scene3DColliderIndex.FindMortonSplit(mortonCodes, first, first + count - 1);
+        int leftIdx = BuildNodeRecursive(mortonCodes, first, split - first, leafSize);
+        int rightIdx = BuildNodeRecursive(mortonCodes, split, first + count - split, leafSize);
+
+        ref readonly var left = ref _nodes[leftIdx];
+        ref readonly var right = ref _nodes[rightIdx];
+        _nodes[nodeIdx] = new Scene3DLbvhNode
+        {
+            MinX = left.MinX < right.MinX ? left.MinX : right.MinX,
+            MinY = left.MinY < right.MinY ? left.MinY : right.MinY,
+            MinZ = left.MinZ < right.MinZ ? left.MinZ : right.MinZ,
+            MaxX = left.MaxX > right.MaxX ? left.MaxX : right.MaxX,
+            MaxY = left.MaxY > right.MaxY ? left.MaxY : right.MaxY,
+            MaxZ = left.MaxZ > right.MaxZ ? left.MaxZ : right.MaxZ,
+            FirstOrRight = rightIdx,
+            Count = 0
+        };
+        return nodeIdx;
+    }
+
+    /// <summary>
+    /// Zero-allocation local-space ray intersection against the compact triangle LBVH.
+    /// </summary>
+    public bool RaycastLocal(
+        Vector3 localOrigin,
+        Vector3 localDir,
+        float maxDist,
+        out float hitT,
+        out Vector3 hitNormal)
+    {
+        hitT = maxDist;
+        hitNormal = Vector3.UnitY;
+        if (_disposed || _nodeCount <= 0 || _nodes == null || _positions == null || _indices == null || _orderedTriangles == null)
+            return false;
+
+        var nodes = _nodes;
+        var positions = _positions;
+        var indices = _indices;
+        var ordered = _orderedTriangles;
+
+        float invDirX = MathF.Abs(localDir.X) > 1e-8f ? 1f / localDir.X : float.PositiveInfinity;
+        float invDirY = MathF.Abs(localDir.Y) > 1e-8f ? 1f / localDir.Y : float.PositiveInfinity;
+        float invDirZ = MathF.Abs(localDir.Z) > 1e-8f ? 1f / localDir.Z : float.PositiveInfinity;
+
+        Span<int> stack = stackalloc int[128];
+        int sp = 0;
+        stack[sp++] = 0;
+        bool hitAny = false;
+        float bestT = maxDist;
+        Vector3 bestNormal = Vector3.UnitY;
+
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            ref readonly var node = ref nodes[nodeIdx];
+            if (!Scene3DColliderIndex.RayIntersectsAabbFast(
+                localOrigin, invDirX, invDirY, invDirZ,
+                node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
+                bestT, out _))
+            {
+                continue;
+            }
+
+            if (node.Count > 0)
+            {
+                int end = node.FirstOrRight + node.Count;
+                for (int i = node.FirstOrRight; i < end; i++)
+                {
+                    int t = ordered[i] * 3;
+                    int o0 = indices[t] * 3;
+                    int o1 = indices[t + 1] * 3;
+                    int o2 = indices[t + 2] * 3;
+                    var v0 = new Vector3(positions[o0], positions[o0 + 1], positions[o0 + 2]);
+                    var v1 = new Vector3(positions[o1], positions[o1 + 1], positions[o1 + 2]);
+                    var v2 = new Vector3(positions[o2], positions[o2 + 1], positions[o2 + 2]);
+                    if (Scene3DRayPicker.TryIntersectRayTriangle(localOrigin, localDir, v0, v1, v2, out float hitDist, out float det)
+                        && hitDist >= 0f && hitDist < bestT)
+                    {
+                        bestT = hitDist;
+                        var n = Vector3.Cross(v1 - v0, v2 - v0);
+                        float lenSq = n.LengthSquared();
+                        if (lenSq > 1e-12f)
+                        {
+                            n /= MathF.Sqrt(lenSq);
+                            if (Vector3.Dot(n, localDir) > 0f) n = -n;
+                            bestNormal = n;
+                        }
+                        else
+                        {
+                            bestNormal = -localDir;
+                        }
+                        hitAny = true;
+                    }
+                }
+            }
+            else
+            {
+                int leftIdx = nodeIdx + 1;
+                int rightIdx = node.FirstOrRight;
+                bool hitLeft = Scene3DColliderIndex.RayIntersectsAabbFast(
+                    localOrigin, invDirX, invDirY, invDirZ,
+                    nodes[leftIdx].MinX, nodes[leftIdx].MinY, nodes[leftIdx].MinZ,
+                    nodes[leftIdx].MaxX, nodes[leftIdx].MaxY, nodes[leftIdx].MaxZ,
+                    bestT, out float tLeft);
+                bool hitRight = Scene3DColliderIndex.RayIntersectsAabbFast(
+                    localOrigin, invDirX, invDirY, invDirZ,
+                    nodes[rightIdx].MinX, nodes[rightIdx].MinY, nodes[rightIdx].MinZ,
+                    nodes[rightIdx].MaxX, nodes[rightIdx].MaxY, nodes[rightIdx].MaxZ,
+                    bestT, out float tRight);
+
+                if (hitLeft && hitRight)
+                {
+                    // Push farther child first so nearer child pops first and tightens bestT faster.
+                    if (tLeft < tRight)
+                    {
+                        if (sp + 2 <= stack.Length) { stack[sp++] = rightIdx; stack[sp++] = leftIdx; }
+                    }
+                    else
+                    {
+                        if (sp + 2 <= stack.Length) { stack[sp++] = leftIdx; stack[sp++] = rightIdx; }
+                    }
+                }
+                else if (hitLeft)
+                {
+                    if (sp < stack.Length) stack[sp++] = leftIdx;
+                }
+                else if (hitRight)
+                {
+                    if (sp < stack.Length) stack[sp++] = rightIdx;
+                }
+            }
+        }
+
+        if (hitAny)
+        {
+            hitT = bestT;
+            hitNormal = bestNormal;
+        }
+        return hitAny;
+    }
+
+    /// <summary>
+    /// Zero-allocation local-space AABB query invoking a capsule-triangle contact test directly on every leaf triangle.
+    /// </summary>
+    public void CollectCapsuleContactsWorld(
+        Vector3 worldP0,
+        Vector3 worldP1,
+        float worldRadius,
+        in Matrix4x4 worldMatrix,
+        in Matrix4x4 invWorldMatrix,
+        int colliderIndex,
+        Span<ColliderContact> outContacts,
+        ref int contactCount)
+    {
+        if (_disposed || _nodeCount <= 0 || _nodes == null || _positions == null || _indices == null || _orderedTriangles == null)
+            return;
+
+        // Compute world AABB of the capsule and transform into local space for exact BVH pruning.
+        var wMin = Vector3.Min(worldP0, worldP1) - new Vector3(worldRadius);
+        var wMax = Vector3.Max(worldP0, worldP1) + new Vector3(worldRadius);
+        Scene3DSceneBuilder.TransformAabb(wMin, wMax, invWorldMatrix, out var qMin, out var qMax);
+
+        var nodes = _nodes;
+        var positions = _positions;
+        var indices = _indices;
+        var ordered = _orderedTriangles;
+
+        Span<int> stack = stackalloc int[128];
+        int sp = 0;
+        stack[sp++] = 0;
+        float radiusSq = worldRadius * worldRadius;
+
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            ref readonly var node = ref nodes[nodeIdx];
+            if (node.MaxX < qMin.X || node.MinX > qMax.X
+                || node.MaxY < qMin.Y || node.MinY > qMax.Y
+                || node.MaxZ < qMin.Z || node.MinZ > qMax.Z)
+            {
+                continue;
+            }
+
+            if (node.Count > 0)
+            {
+                int end = node.FirstOrRight + node.Count;
+                for (int i = node.FirstOrRight; i < end; i++)
+                {
+                    int t = ordered[i] * 3;
+                    int o0 = indices[t] * 3;
+                    int o1 = indices[t + 1] * 3;
+                    int o2 = indices[t + 2] * 3;
+                    var v0 = Vector3.Transform(new Vector3(positions[o0], positions[o0 + 1], positions[o0 + 2]), worldMatrix);
+                    var v1 = Vector3.Transform(new Vector3(positions[o1], positions[o1 + 1], positions[o1 + 2]), worldMatrix);
+                    var v2 = Vector3.Transform(new Vector3(positions[o2], positions[o2 + 1], positions[o2 + 2]), worldMatrix);
+
+                    if (Scene3DColliderIndex.TestCapsuleTriangleWorld(
+                        worldP0, worldP1, worldRadius, radiusSq, v0, v1, v2,
+                        out var contactPt, out var contactNormal, out float penDepth))
+                    {
+                        Scene3DColliderIndex.InsertContact(
+                            outContacts,
+                            ref contactCount,
+                            new ColliderContact(contactPt, contactNormal, penDepth, colliderIndex, Scene3DColliderShapeType.Mesh));
+                    }
+                }
+            }
+            else
+            {
+                if (sp + 2 <= stack.Length)
+                {
+                    stack[sp++] = node.FirstOrRight;
+                    stack[sp++] = nodeIdx + 1;
+                }
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_positions != null)
+        {
+            Scene3DMemoryLessPool.Return(_positions);
+            _positions = null;
+        }
+        if (_indices != null)
+        {
+            Scene3DMemoryLessPool.Return(_indices);
+            _indices = null;
+        }
+        if (_orderedTriangles != null)
+        {
+            Scene3DMemoryLessPool.Return(_orderedTriangles);
+            _orderedTriangles = null;
+        }
+        if (_nodes != null)
+        {
+            Scene3DMemoryLessPool.Return(_nodes);
+            _nodes = null;
+        }
+        _vertexCount = 0;
+        _triangleCount = 0;
+        _nodeCount = 0;
+    }
+}
+
+/// <summary>
+/// Memory-less flat SoA + 30-bit Morton LBVH spatial index covering Unity's 5 3D collider types
+/// (<see cref="BoxCollider"/>, <see cref="SphereCollider"/>, <see cref="CapsuleCollider"/>,
+/// <see cref="MeshCollider"/>, and <see cref="TerrainCollider"/>) plus optional visual-mesh fallback.
+/// Built on demand when Walk Mode or Collider Overlay is activated and freed deterministically
+/// on <see cref="Dispose"/> returning all pooled buffers with ~0 retained heap delta.
+/// </summary>
+public sealed class Scene3DColliderIndex : IDisposable
+{
+    public const int DefaultLeafSize = 8;
+
+    private float[]? _minX;
+    private float[]? _minY;
+    private float[]? _minZ;
+    private float[]? _maxX;
+    private float[]? _maxY;
+    private float[]? _maxZ;
+    private byte[]? _shapeTypes;
+    private byte[]? _flags;
+    private byte[]? _layers;
+    private int[]? _payloadIndices;
+    private int[]? _sourceItemIndices;
+
+    private Scene3DBoxColliderData[]? _boxes;
+    private Scene3DSphereColliderData[]? _spheres;
+    private Scene3DCapsuleColliderData[]? _capsules;
+    private Scene3DMeshColliderInstanceData[]? _meshInstances;
+    private Scene3DTerrainColliderInstanceData[]? _terrainInstances;
+
+    private CompactMeshColliderBvh[]? _meshBvhs;
+    private Scene3DTerrainColliderAsset[]? _terrainAssets;
+
+    private Scene3DLbvhNode[]? _nodes;
+    private int[]? _orderedSlots;
+
+    private int _colliderCount;
+    private int _boxCount;
+    private int _sphereCount;
+    private int _capsuleCount;
+    private int _meshInstanceCount;
+    private int _terrainInstanceCount;
+    private int _meshBvhCount;
+    private int _terrainAssetCount;
+    private int _nodeCount;
+    private long _totalMeshTriangles;
+    private bool _disposed;
+
+    public int ColliderCount => _colliderCount;
+    public int BoxCount => _boxCount;
+    public int SphereCount => _sphereCount;
+    public int CapsuleCount => _capsuleCount;
+    public int MeshColliderCount => _meshInstanceCount;
+    public int TerrainColliderCount => _terrainInstanceCount;
+    public int UniqueMeshColliderBvhCount => _meshBvhCount;
+    public int UniqueTerrainAssetCount => _terrainAssetCount;
+    public long TotalMeshColliderTriangles => _totalMeshTriangles;
+    public int LbvhNodeCount => _nodeCount;
+    public bool IsDisposed => _disposed;
+    public Vector3 BoundsMin { get; private set; }
+    public Vector3 BoundsMax { get; private set; }
+
+    public long EstimatedRetainedBytes
+    {
+        get
+        {
+            if (_disposed) return 0L;
+            long bytes =
+                (long)_colliderCount * (6 * sizeof(float) + 3 * sizeof(byte) + 2 * sizeof(int))
+                + (long)_boxCount * Unsafe.SizeOf<Scene3DBoxColliderData>()
+                + (long)_sphereCount * Unsafe.SizeOf<Scene3DSphereColliderData>()
+                + (long)_capsuleCount * Unsafe.SizeOf<Scene3DCapsuleColliderData>()
+                + (long)_meshInstanceCount * Unsafe.SizeOf<Scene3DMeshColliderInstanceData>()
+                + (long)_terrainInstanceCount * Unsafe.SizeOf<Scene3DTerrainColliderInstanceData>()
+                + (long)_nodeCount * Unsafe.SizeOf<Scene3DLbvhNode>()
+                + (long)_colliderCount * sizeof(int);
+
+            if (_meshBvhs != null)
+            {
+                for (int i = 0; i < _meshBvhCount; i++)
+                {
+                    bytes += _meshBvhs[i]?.EstimatedRetainedBytes ?? 0L;
+                }
+            }
+            if (_terrainAssets != null)
+            {
+                for (int i = 0; i < _terrainAssetCount; i++)
+                {
+                    bytes += _terrainAssets[i]?.EstimatedRetainedBytes ?? 0L;
+                }
+            }
+            return bytes;
+        }
+    }
+
+    internal Scene3DColliderIndex(
+        float[] minX, float[] minY, float[] minZ,
+        float[] maxX, float[] maxY, float[] maxZ,
+        byte[] shapeTypes, byte[] flags, byte[] layers,
+        int[] payloadIndices, int[] sourceItemIndices, int colliderCount,
+        Scene3DBoxColliderData[]? boxes, int boxCount,
+        Scene3DSphereColliderData[]? spheres, int sphereCount,
+        Scene3DCapsuleColliderData[]? capsules, int capsuleCount,
+        Scene3DMeshColliderInstanceData[]? meshInstances, int meshInstanceCount,
+        Scene3DTerrainColliderInstanceData[]? terrainInstances, int terrainInstanceCount,
+        CompactMeshColliderBvh[]? meshBvhs, int meshBvhCount, long totalMeshTriangles,
+        Scene3DTerrainColliderAsset[]? terrainAssets, int terrainAssetCount,
+        Vector3 boundsMin, Vector3 boundsMax)
+    {
+        _minX = minX; _minY = minY; _minZ = minZ;
+        _maxX = maxX; _maxY = maxY; _maxZ = maxZ;
+        _shapeTypes = shapeTypes; _flags = flags; _layers = layers;
+        _payloadIndices = payloadIndices; _sourceItemIndices = sourceItemIndices;
+        _colliderCount = colliderCount;
+        _boxes = boxes; _boxCount = boxCount;
+        _spheres = spheres; _sphereCount = sphereCount;
+        _capsules = capsules; _capsuleCount = capsuleCount;
+        _meshInstances = meshInstances; _meshInstanceCount = meshInstanceCount;
+        _terrainInstances = terrainInstances; _terrainInstanceCount = terrainInstanceCount;
+        _meshBvhs = meshBvhs; _meshBvhCount = meshBvhCount;
+        _totalMeshTriangles = totalMeshTriangles;
+        _terrainAssets = terrainAssets; _terrainAssetCount = terrainAssetCount;
+        BoundsMin = boundsMin;
+        BoundsMax = boundsMax;
+
+        if (_colliderCount > 0)
+        {
+            BuildBroadPhaseLbvh(DefaultLeafSize);
+        }
+    }
+
+    // Read-only accessors for zero-copy spatial overlay rendering
+    internal Scene3DColliderShapeType GetShapeType(int index) => (Scene3DColliderShapeType)_shapeTypes![index];
+    internal Scene3DColliderFlags GetFlags(int index) => (Scene3DColliderFlags)_flags![index];
+    internal byte GetLayer(int index) => _layers![index];
+    internal int GetSourceItemIndex(int index) => _sourceItemIndices![index];
+    internal ref readonly Scene3DBoxColliderData GetBox(int index) => ref _boxes![_payloadIndices![index]];
+    internal ref readonly Scene3DSphereColliderData GetSphere(int index) => ref _spheres![_payloadIndices![index]];
+    internal ref readonly Scene3DCapsuleColliderData GetCapsule(int index) => ref _capsules![_payloadIndices![index]];
+    internal ref readonly Scene3DMeshColliderInstanceData GetMeshInstance(int index) => ref _meshInstances![_payloadIndices![index]];
+    internal ref readonly Scene3DTerrainColliderInstanceData GetTerrainInstance(int index) => ref _terrainInstances![_payloadIndices![index]];
+    internal CompactMeshColliderBvh GetMeshBvh(int bvhAssetIndex) => _meshBvhs![bvhAssetIndex];
+    internal Scene3DTerrainColliderAsset GetTerrainAsset(int terrainAssetIndex) => _terrainAssets![terrainAssetIndex];
+
+    internal void GetWorldBounds(int index, out Vector3 min, out Vector3 max)
+    {
+        min = new Vector3(_minX![index], _minY![index], _minZ![index]);
+        max = new Vector3(_maxX![index], _maxY![index], _maxZ![index]);
+    }
+
+    /// <summary>
+    /// Builds a memory-less collider index on demand from an existing <see cref="Scene3DPreviewSnapshot"/>.
+    /// Reuses existing collider and terrain metadata without retaining full Unity Mesh objects.
+    /// </summary>
+    public static Scene3DColliderIndex BuildFromSnapshot(
+        Scene3DPreviewSnapshot snapshot,
+        bool includeVisualMeshFallbackWhenNoColliders = false,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes = null,
+        Func<string, long, TerrainData?>? resolveTerrainData = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        using var builder = new Scene3DColliderIndexBuilder(Math.Max(16, snapshot.ColliderItemCount));
+
+        var items = snapshot.Items;
+        var uniqueMeshes = snapshot.UniqueMeshes;
+
+        // Deduplicate MeshCollider BVHs by UniqueMesh index or ColliderGeometry reference.
+        Dictionary<int, int>? meshBvhByUniqueIdx = null;
+        Dictionary<ColliderMeshGeometry, int>? meshBvhByGeomRef = null;
+        Dictionary<(string TerrainId, Matrix4x4 World), int>? seenTerrainInstances = null;
+        Dictionary<string, int>? terrainAssetById = null;
+
+        int explicitColliderCount = 0;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null) continue;
+
+            // 1. Check Terrain render items that carry a TerrainData heightmap (O(1) heightfield collider!)
+            if (!item.IsCollider && !string.IsNullOrEmpty(item.TerrainDataId))
+            {
+                var uMesh = (uint)item.MeshIndex < (uint)uniqueMeshes.Count ? uniqueMeshes[item.MeshIndex] : null;
+                seenTerrainInstances ??= new Dictionary<(string, Matrix4x4), int>();
+                var instKey = (item.TerrainDataId, item.WorldMatrix);
+                if (!seenTerrainInstances.ContainsKey(instKey))
+                {
+                    terrainAssetById ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    if (!terrainAssetById.TryGetValue(item.TerrainDataId, out int terrainAssetIdx))
+                    {
+                        var td = uMesh?.SourceTerrain;
+                        if (td == null && uMesh != null && resolveTerrainData != null && uMesh.MeshPathId != 0)
+                        {
+                            td = resolveTerrainData(uMesh.MeshSourceFileName, uMesh.MeshPathId);
+                        }
+
+                        var asset = Scene3DTerrainColliderAsset.TryCreateFromTerrainData(td, copyIntoPool: false);
+                        if (asset != null)
+                        {
+                            terrainAssetIdx = builder.RegisterTerrainAsset(asset);
+                            terrainAssetById[item.TerrainDataId] = terrainAssetIdx;
+                        }
+                        else
+                        {
+                            terrainAssetIdx = -1;
+                            terrainAssetById[item.TerrainDataId] = -1;
+                        }
+                    }
+
+                    if (terrainAssetIdx >= 0)
+                    {
+                        builder.AddTerrainColliderInstance(
+                            terrainAssetIdx,
+                            item.WorldMatrix,
+                            layer: item.Layer,
+                            isActive: item.IsActive,
+                            isTrigger: false,
+                            sourceItemIndex: item.Index);
+                        seenTerrainInstances[instKey] = terrainAssetIdx;
+                        explicitColliderCount++;
+                    }
+                }
+                continue;
+            }
+
+            if (!item.IsCollider) continue;
+
+            var geom = item.ColliderGeometry
+                ?? ((uint)item.MeshIndex < (uint)uniqueMeshes.Count ? uniqueMeshes[item.MeshIndex].ColliderGeometry : null);
+            var kind = item.ColliderKind ?? geom?.ColliderKind ?? ColliderKind.Box;
+
+            switch (kind)
+            {
+                case ColliderKind.Box:
+                {
+                    ResolveColliderLocalBounds(item, uniqueMeshes, geom, out var lMin, out var lMax);
+                    var center = (lMin + lMax) * 0.5f;
+                    var half = Vector3.Max((lMax - lMin) * 0.5f, new Vector3(1e-4f));
+                    builder.AddBoxCollider(center, half, item.WorldMatrix, item.Layer, item.IsActive, item.IsTrigger, item.Index);
+                    explicitColliderCount++;
+                    break;
+                }
+                case ColliderKind.Sphere:
+                {
+                    ResolveColliderLocalBounds(item, uniqueMeshes, geom, out var lMin, out var lMax);
+                    var center = (lMin + lMax) * 0.5f;
+                    var ext = (lMax - lMin) * 0.5f;
+                    float radius = MathF.Max(1e-4f, MathF.Max(ext.X, MathF.Max(ext.Y, ext.Z)));
+                    builder.AddSphereCollider(center, radius, item.WorldMatrix, item.Layer, item.IsActive, item.IsTrigger, item.Index);
+                    explicitColliderCount++;
+                    break;
+                }
+                case ColliderKind.Capsule:
+                {
+                    ResolveColliderLocalBounds(item, uniqueMeshes, geom, out var lMin, out var lMax);
+                    var center = (lMin + lMax) * 0.5f;
+                    var size = lMax - lMin;
+                    byte dir = 1;
+                    float radius;
+                    float height;
+                    if (size.X >= size.Y && size.X >= size.Z)
+                    {
+                        dir = 0;
+                        height = MathF.Max(1e-4f, size.X);
+                        radius = MathF.Max(1e-4f, MathF.Min(size.Y, size.Z) * 0.5f);
+                    }
+                    else if (size.Z >= size.Y && size.Z >= size.X)
+                    {
+                        dir = 2;
+                        height = MathF.Max(1e-4f, size.Z);
+                        radius = MathF.Max(1e-4f, MathF.Min(size.X, size.Y) * 0.5f);
+                    }
+                    else
+                    {
+                        dir = 1;
+                        height = MathF.Max(1e-4f, size.Y);
+                        radius = MathF.Max(1e-4f, MathF.Min(size.X, size.Z) * 0.5f);
+                    }
+                    builder.AddCapsuleCollider(center, radius, height, dir, item.WorldMatrix, item.Layer, item.IsActive, item.IsTrigger, item.Index);
+                    explicitColliderCount++;
+                    break;
+                }
+                case ColliderKind.Mesh:
+                {
+                    int bvhIdx = -1;
+                    meshBvhByUniqueIdx ??= new Dictionary<int, int>();
+                    if (item.MeshIndex >= 0 && meshBvhByUniqueIdx.TryGetValue(item.MeshIndex, out int cachedIdx))
+                    {
+                        bvhIdx = cachedIdx;
+                    }
+                    else if (geom != null)
+                    {
+                        meshBvhByGeomRef ??= new Dictionary<ColliderMeshGeometry, int>(ReferenceEqualityComparer.Instance);
+                        if (!meshBvhByGeomRef.TryGetValue(geom, out bvhIdx))
+                        {
+                            var bvh = CompactMeshColliderBvh.BuildFromUnityColliderMesh(geom);
+                            bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
+                            meshBvhByGeomRef[geom] = bvhIdx;
+                        }
+                        if (item.MeshIndex >= 0) meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
+                    }
+                    else if (item.MeshIndex >= 0)
+                    {
+                        var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes);
+                        bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
+                        meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
+                    }
+
+                    if (bvhIdx >= 0)
+                    {
+                        builder.AddMeshColliderInstance(bvhIdx, item.WorldMatrix, item.Layer, item.IsActive, item.IsTrigger, isVisualFallback: false, item.Index);
+                        explicitColliderCount++;
+                    }
+                    else
+                    {
+                        // Fallback to tight box if mesh collider triangles are missing
+                        ResolveColliderLocalBounds(item, uniqueMeshes, geom, out var lMin, out var lMax);
+                        var center = (lMin + lMax) * 0.5f;
+                        var half = Vector3.Max((lMax - lMin) * 0.5f, new Vector3(1e-4f));
+                        builder.AddBoxCollider(center, half, item.WorldMatrix, item.Layer, item.IsActive, item.IsTrigger, item.Index);
+                        explicitColliderCount++;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Optional visual-mesh fallback when a scene has zero colliders
+        if (explicitColliderCount == 0 && includeVisualMeshFallbackWhenNoColliders)
+        {
+            meshBvhByUniqueIdx ??= new Dictionary<int, int>();
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (item == null || item.IsCollider || item.IsShadowsOnly || !item.IsActive || item.MeshIndex < 0)
+                    continue;
+
+                if (!meshBvhByUniqueIdx.TryGetValue(item.MeshIndex, out int bvhIdx))
+                {
+                    var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes);
+                    bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
+                    meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
+                }
+
+                if (bvhIdx >= 0)
+                {
+                    builder.AddMeshColliderInstance(bvhIdx, item.WorldMatrix, item.Layer, item.IsActive, isTrigger: false, isVisualFallback: true, item.Index);
+                }
+                else
+                {
+                    var center = (item.WorldMin + item.WorldMax) * 0.5f;
+                    var half = Vector3.Max((item.WorldMax - item.WorldMin) * 0.5f, new Vector3(1e-4f));
+                    builder.AddBoxCollider(center, half, Matrix4x4.Identity, item.Layer, item.IsActive, isTrigger: false, item.Index, isVisualFallback: true);
+                }
+            }
+        }
+
+        return builder.Build();
+    }
+
+    private static CompactMeshColliderBvh? TryBuildMeshBvhForUniqueMesh(
+        int meshIndex,
+        IReadOnlyList<Scene3DUniqueMesh> uniqueMeshes,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes)
+    {
+        if (occluderMeshes != null && occluderMeshes.TryGetValue(meshIndex, out var occ) && occ.IsValid)
+        {
+            return CompactMeshColliderBvh.BuildFromOccluderMesh(occ);
+        }
+
+        if ((uint)meshIndex >= (uint)uniqueMeshes.Count)
+            return null;
+
+        var uMesh = uniqueMeshes[meshIndex];
+        if (uMesh.ColliderGeometry != null)
+            return CompactMeshColliderBvh.BuildFromUnityColliderMesh(uMesh.ColliderGeometry);
+
+        if (uMesh.PreparedGeometry is { IsValid: true } prepared)
+        {
+            if (prepared.OccluderMesh is { IsValid: true } prepOcc)
+                return CompactMeshColliderBvh.BuildFromOccluderMesh(prepOcc);
+            return CompactMeshColliderBvh.BuildFromRightHandedTriangles(
+                prepared.InterleavedPosNormUv,
+                prepared.Indices,
+                Scene3DMeshGeometryPayload.VertexFloatStride);
+        }
+
+        if (uMesh.SourceMesh != null)
+        {
+            var occluder = Scene3DOccluderMesh.FromUnityMesh(uMesh.SourceMesh, uMesh.FirstSubMesh, uMesh.SubMeshCount);
+            if (occluder.IsValid)
+                return CompactMeshColliderBvh.BuildFromOccluderMesh(occluder);
+        }
+
+        return null;
+    }
+
+    private static void ResolveColliderLocalBounds(
+        Scene3DRenderItem item,
+        IReadOnlyList<Scene3DUniqueMesh> uniqueMeshes,
+        ColliderMeshGeometry? geom,
+        out Vector3 localMin,
+        out Vector3 localMax)
+    {
+        if ((uint)item.MeshIndex < (uint)uniqueMeshes.Count)
+        {
+            var um = uniqueMeshes[item.MeshIndex];
+            if ((um.LocalMax - um.LocalMin).LengthSquared() > 1e-10f)
+            {
+                localMin = um.LocalMin;
+                localMax = um.LocalMax;
+                return;
+            }
+        }
+
+        if (geom != null && geom.Positions.Length > 0)
+        {
+            Scene3DSceneBuilder.ComputeLocalBoundsFromPoints(geom.Positions, out localMin, out localMax);
+            return;
+        }
+
+        if (Matrix4x4.Invert(item.WorldMatrix, out var inv))
+        {
+            Scene3DSceneBuilder.TransformAabb(item.WorldMin, item.WorldMax, inv, out localMin, out localMax);
+            return;
+        }
+
+        localMin = new Vector3(-0.5f);
+        localMax = new Vector3(0.5f);
+    }
+
+    private void BuildBroadPhaseLbvh(int leafSize)
+    {
+        int count = _colliderCount;
+        var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
+        var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
+
+        int[] ordered = Scene3DMemoryLessPool.Rent<int>(count);
+        uint[] mortonCodes = Scene3DMemoryLessPool.Rent<uint>(count);
+        uint[] scratchCodes = Scene3DMemoryLessPool.Rent<uint>(count);
+        int[] scratchSlots = Scene3DMemoryLessPool.Rent<int>(count);
+        try
+        {
+            float cMinX = float.PositiveInfinity, cMinY = float.PositiveInfinity, cMinZ = float.PositiveInfinity;
+            float cMaxX = float.NegativeInfinity, cMaxY = float.NegativeInfinity, cMaxZ = float.NegativeInfinity;
+
+            for (int i = 0; i < count; i++)
+            {
+                float cx = (minX[i] + maxX[i]) * 0.5f;
+                float cy = (minY[i] + maxY[i]) * 0.5f;
+                float cz = (minZ[i] + maxZ[i]) * 0.5f;
+                if (cx < cMinX) cMinX = cx;
+                if (cy < cMinY) cMinY = cy;
+                if (cz < cMinZ) cMinZ = cz;
+                if (cx > cMaxX) cMaxX = cx;
+                if (cy > cMaxY) cMaxY = cy;
+                if (cz > cMaxZ) cMaxZ = cz;
+            }
+
+            float extX = cMaxX - cMinX;
+            float extY = cMaxY - cMinY;
+            float extZ = cMaxZ - cMinZ;
+            float invX = extX > 1e-6f ? 1023f / extX : 0f;
+            float invY = extY > 1e-6f ? 1023f / extY : 0f;
+            float invZ = extZ > 1e-6f ? 1023f / extZ : 0f;
+
+            for (int i = 0; i < count; i++)
+            {
+                float cx = (minX[i] + maxX[i]) * 0.5f;
+                float cy = (minY[i] + maxY[i]) * 0.5f;
+                float cz = (minZ[i] + maxZ[i]) * 0.5f;
+                uint qx = (uint)Math.Clamp((int)((cx - cMinX) * invX), 0, 1023);
+                uint qy = (uint)Math.Clamp((int)((cy - cMinY) * invY), 0, 1023);
+                uint qz = (uint)Math.Clamp((int)((cz - cMinZ) * invZ), 0, 1023);
+                mortonCodes[i] = EncodeMorton30(qx, qy, qz);
+                ordered[i] = i;
+            }
+
+            RadixSortMorton30(mortonCodes, ordered, scratchCodes, scratchSlots, count);
+
+            _orderedSlots = ordered;
+            ordered = null!;
+
+            int maxNodes = Math.Max(4, (count / Math.Max(1, leafSize)) * 2 + 64);
+            _nodes = Scene3DMemoryLessPool.Rent<Scene3DLbvhNode>(maxNodes);
+            _nodeCount = 0;
+            BuildBroadPhaseNodeRecursive(mortonCodes, 0, count, leafSize);
+        }
+        finally
+        {
+            if (ordered != null) Scene3DMemoryLessPool.Return(ordered);
+            Scene3DMemoryLessPool.Return(mortonCodes);
+            Scene3DMemoryLessPool.Return(scratchCodes);
+            Scene3DMemoryLessPool.Return(scratchSlots);
+        }
+    }
+
+    private int BuildBroadPhaseNodeRecursive(uint[] mortonCodes, int first, int count, int leafSize)
+    {
+        int nodeIdx = _nodeCount++;
+        if (nodeIdx >= _nodes!.Length)
+        {
+            var grown = Scene3DMemoryLessPool.Rent<Scene3DLbvhNode>(_nodes.Length * 2);
+            Array.Copy(_nodes, 0, grown, 0, nodeIdx);
+            Scene3DMemoryLessPool.Return(_nodes);
+            _nodes = grown;
+        }
+
+        if (count <= leafSize)
+        {
+            var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
+            var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
+            var ordered = _orderedSlots!;
+            float mnX = float.PositiveInfinity, mnY = float.PositiveInfinity, mnZ = float.PositiveInfinity;
+            float mxX = float.NegativeInfinity, mxY = float.NegativeInfinity, mxZ = float.NegativeInfinity;
+            int end = first + count;
+            for (int i = first; i < end; i++)
+            {
+                int slot = ordered[i];
+                if (minX[slot] < mnX) mnX = minX[slot];
+                if (minY[slot] < mnY) mnY = minY[slot];
+                if (minZ[slot] < mnZ) mnZ = minZ[slot];
+                if (maxX[slot] > mxX) mxX = maxX[slot];
+                if (maxY[slot] > mxY) mxY = maxY[slot];
+                if (maxZ[slot] > mxZ) mxZ = maxZ[slot];
+            }
+            _nodes[nodeIdx] = new Scene3DLbvhNode
+            {
+                MinX = mnX, MinY = mnY, MinZ = mnZ,
+                MaxX = mxX, MaxY = mxY, MaxZ = mxZ,
+                FirstOrRight = first,
+                Count = count
+            };
+            return nodeIdx;
+        }
+
+        int split = FindMortonSplit(mortonCodes, first, first + count - 1);
+        int leftIdx = BuildBroadPhaseNodeRecursive(mortonCodes, first, split - first, leafSize);
+        int rightIdx = BuildBroadPhaseNodeRecursive(mortonCodes, split, first + count - split, leafSize);
+
+        ref readonly var left = ref _nodes[leftIdx];
+        ref readonly var right = ref _nodes[rightIdx];
+        _nodes[nodeIdx] = new Scene3DLbvhNode
+        {
+            MinX = left.MinX < right.MinX ? left.MinX : right.MinX,
+            MinY = left.MinY < right.MinY ? left.MinY : right.MinY,
+            MinZ = left.MinZ < right.MinZ ? left.MinZ : right.MinZ,
+            MaxX = left.MaxX > right.MaxX ? left.MaxX : right.MaxX,
+            MaxY = left.MaxY > right.MaxY ? left.MaxY : right.MaxY,
+            MaxZ = left.MaxZ > right.MaxZ ? left.MaxZ : right.MaxZ,
+            FirstOrRight = rightIdx,
+            Count = 0
+        };
+        return nodeIdx;
+    }
+
+    /// <summary>
+    /// Zero-allocation AABB broad-phase query into caller-owned <paramref name="results"/> span.
+    /// </summary>
+    public int QueryAabb(Vector3 min, Vector3 max, Span<int> results, ColliderQueryFilter filter)
+    {
+        if (_disposed || _nodeCount <= 0 || results.IsEmpty) return 0;
+
+        var nodes = _nodes!;
+        var ordered = _orderedSlots!;
+        var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
+        var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
+        var flags = _flags!; var layers = _layers!;
+
+        Span<int> stack = stackalloc int[128];
+        int sp = 0;
+        stack[sp++] = 0;
+        int written = 0;
+
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            ref readonly var node = ref nodes[nodeIdx];
+            if (node.MaxX < min.X || node.MinX > max.X
+                || node.MaxY < min.Y || node.MinY > max.Y
+                || node.MaxZ < min.Z || node.MinZ > max.Z)
+            {
+                continue;
+            }
+
+            if (node.Count > 0)
+            {
+                int end = node.FirstOrRight + node.Count;
+                for (int i = node.FirstOrRight; i < end; i++)
+                {
+                    int slot = ordered[i];
+                    if (maxX[slot] < min.X || minX[slot] > max.X
+                        || maxY[slot] < min.Y || minY[slot] > max.Y
+                        || maxZ[slot] < min.Z || minZ[slot] > max.Z)
+                    {
+                        continue;
+                    }
+                    if (!filter.Matches((Scene3DColliderFlags)flags[slot], layers[slot]))
+                    {
+                        continue;
+                    }
+                    results[written++] = slot;
+                    if (written >= results.Length) return written;
+                }
+            }
+            else
+            {
+                if (sp + 2 <= stack.Length)
+                {
+                    stack[sp++] = node.FirstOrRight;
+                    stack[sp++] = nodeIdx + 1;
+                }
+            }
+        }
+
+        return written;
+    }
+
+    /// <summary>
+    /// Zero-allocation O(1) direct terrain heightfield lookup at world XZ without mesh tessellation.
+    /// </summary>
+    public bool SampleTerrainHeight(
+        Vector3 worldPos,
+        out float terrainY,
+        out Vector3 terrainNormal,
+        ColliderQueryFilter filter)
+    {
+        terrainY = float.NegativeInfinity;
+        terrainNormal = Vector3.UnitY;
+        if (_disposed || _terrainInstanceCount <= 0 || _terrainInstances == null || _terrainAssets == null)
+            return false;
+
+        bool hit = false;
+        float bestY = float.NegativeInfinity;
+        Vector3 bestNormal = Vector3.UnitY;
+
+        for (int i = 0; i < _colliderCount; i++)
+        {
+            if ((Scene3DColliderShapeType)_shapeTypes![i] != Scene3DColliderShapeType.Terrain)
+                continue;
+            if (!filter.Matches((Scene3DColliderFlags)_flags![i], _layers![i]))
+                continue;
+            if (worldPos.X < _minX![i] || worldPos.X > _maxX![i] || worldPos.Z < _minZ![i] || worldPos.Z > _maxZ![i])
+                continue;
+
+            ref readonly var inst = ref _terrainInstances[_payloadIndices![i]];
+            var asset = _terrainAssets[inst.TerrainAssetIndex];
+            var localPos = Vector3.Transform(worldPos, inst.InvWorldMatrix);
+            if (asset.TrySampleLocalHeight(localPos.X, localPos.Z, out float localY, out var localN))
+            {
+                var worldPt = Vector3.Transform(new Vector3(localPos.X, localY, localPos.Z), inst.WorldMatrix);
+                if (worldPt.Y > bestY)
+                {
+                    bestY = worldPt.Y;
+                    bestNormal = TransformNormalInverseTranspose(localN, in inst.InvWorldMatrix);
+                    hit = true;
+                }
+            }
+        }
+
+        if (hit)
+        {
+            terrainY = bestY;
+            terrainNormal = bestNormal;
+        }
+        return hit;
+    }
+
+    /// <summary>
+    /// Zero-allocation exact raycast against all 5 collider types (Box, Sphere, Capsule, Mesh, Terrain).
+    /// </summary>
+    public bool Raycast(
+        Vector3 origin,
+        Vector3 direction,
+        float maxDistance,
+        out ColliderRaycastHit hit,
+        ColliderQueryFilter filter)
+    {
+        hit = default;
+        if (_disposed || _nodeCount <= 0 || maxDistance <= 0f)
+            return false;
+
+        float dirLenSq = direction.LengthSquared();
+        if (!float.IsFinite(dirLenSq) || dirLenSq < 1e-12f)
+            return false;
+
+        var dir = direction / MathF.Sqrt(dirLenSq);
+        float invDirX = MathF.Abs(dir.X) > 1e-8f ? 1f / dir.X : float.PositiveInfinity;
+        float invDirY = MathF.Abs(dir.Y) > 1e-8f ? 1f / dir.Y : float.PositiveInfinity;
+        float invDirZ = MathF.Abs(dir.Z) > 1e-8f ? 1f / dir.Z : float.PositiveInfinity;
+
+        var nodes = _nodes!;
+        var ordered = _orderedSlots!;
+        var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
+        var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
+        var shapes = _shapeTypes!; var flags = _flags!; var layers = _layers!;
+        var payloads = _payloadIndices!;
+
+        Span<int> stack = stackalloc int[128];
+        int sp = 0;
+        stack[sp++] = 0;
+
+        bool hitAny = false;
+        float bestDist = maxDistance;
+        Vector3 bestPoint = default;
+        Vector3 bestNormal = Vector3.UnitY;
+        int bestIdx = -1;
+        Scene3DColliderShapeType bestShape = default;
+
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            ref readonly var node = ref nodes[nodeIdx];
+            if (!RayIntersectsAabbFast(
+                origin, invDirX, invDirY, invDirZ,
+                node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
+                bestDist, out _))
+            {
+                continue;
+            }
+
+            if (node.Count > 0)
+            {
+                int end = node.FirstOrRight + node.Count;
+                for (int i = node.FirstOrRight; i < end; i++)
+                {
+                    int slot = ordered[i];
+                    if (!filter.Matches((Scene3DColliderFlags)flags[slot], layers[slot]))
+                        continue;
+
+                    if (!RayIntersectsAabbFast(
+                        origin, invDirX, invDirY, invDirZ,
+                        minX[slot], minY[slot], minZ[slot], maxX[slot], maxY[slot], maxZ[slot],
+                        bestDist, out _))
+                    {
+                        continue;
+                    }
+
+                    var shape = (Scene3DColliderShapeType)shapes[slot];
+                    int payloadIdx = payloads[slot];
+                    bool shapeHit = false;
+                    float dist = bestDist;
+                    Vector3 pt = default;
+                    Vector3 nrm = Vector3.UnitY;
+
+                    switch (shape)
+                    {
+                        case Scene3DColliderShapeType.Box:
+                            shapeHit = RaycastBox(origin, dir, bestDist, in _boxes![payloadIdx], out dist, out pt, out nrm);
+                            break;
+                        case Scene3DColliderShapeType.Sphere:
+                            shapeHit = RaycastSphere(origin, dir, bestDist, in _spheres![payloadIdx], out dist, out pt, out nrm);
+                            break;
+                        case Scene3DColliderShapeType.Capsule:
+                            shapeHit = RaycastCapsule(origin, dir, bestDist, in _capsules![payloadIdx], out dist, out pt, out nrm);
+                            break;
+                        case Scene3DColliderShapeType.Mesh:
+                            shapeHit = RaycastMesh(origin, dir, bestDist, in _meshInstances![payloadIdx], out dist, out pt, out nrm);
+                            break;
+                        case Scene3DColliderShapeType.Terrain:
+                            shapeHit = RaycastTerrain(origin, dir, bestDist, in _terrainInstances![payloadIdx], out dist, out pt, out nrm);
+                            break;
+                    }
+
+                    if (shapeHit && dist >= 0f && dist < bestDist)
+                    {
+                        bestDist = dist;
+                        bestPoint = pt;
+                        bestNormal = nrm;
+                        bestIdx = slot;
+                        bestShape = shape;
+                        hitAny = true;
+                    }
+                }
+            }
+            else
+            {
+                int leftIdx = nodeIdx + 1;
+                int rightIdx = node.FirstOrRight;
+                bool hitLeft = RayIntersectsAabbFast(
+                    origin, invDirX, invDirY, invDirZ,
+                    nodes[leftIdx].MinX, nodes[leftIdx].MinY, nodes[leftIdx].MinZ,
+                    nodes[leftIdx].MaxX, nodes[leftIdx].MaxY, nodes[leftIdx].MaxZ,
+                    bestDist, out float tLeft);
+                bool hitRight = RayIntersectsAabbFast(
+                    origin, invDirX, invDirY, invDirZ,
+                    nodes[rightIdx].MinX, nodes[rightIdx].MinY, nodes[rightIdx].MinZ,
+                    nodes[rightIdx].MaxX, nodes[rightIdx].MaxY, nodes[rightIdx].MaxZ,
+                    bestDist, out float tRight);
+
+                if (hitLeft && hitRight)
+                {
+                    if (tLeft < tRight)
+                    {
+                        if (sp + 2 <= stack.Length) { stack[sp++] = rightIdx; stack[sp++] = leftIdx; }
+                    }
+                    else
+                    {
+                        if (sp + 2 <= stack.Length) { stack[sp++] = leftIdx; stack[sp++] = rightIdx; }
+                    }
+                }
+                else if (hitLeft)
+                {
+                    if (sp < stack.Length) stack[sp++] = leftIdx;
+                }
+                else if (hitRight)
+                {
+                    if (sp < stack.Length) stack[sp++] = rightIdx;
+                }
+            }
+        }
+
+        if (hitAny)
+        {
+            hit = new ColliderRaycastHit(bestDist, bestPoint, bestNormal, bestIdx, bestShape);
+        }
+        return hitAny;
+    }
+
+    /// <summary>
+    /// Zero-allocation exact capsule overlap &amp; depenetration contact collector against all 5 collider types.
+    /// Contacts are sorted deepest-first inside <paramref name="outContacts"/>.
+    /// </summary>
+    public int ComputeCapsuleContacts(
+        Vector3 capsuleP0,
+        Vector3 capsuleP1,
+        float capsuleRadius,
+        Span<ColliderContact> outContacts,
+        ColliderQueryFilter filter)
+    {
+        if (_disposed || _nodeCount <= 0 || outContacts.IsEmpty || capsuleRadius <= 0f)
+            return 0;
+
+        var pad = new Vector3(capsuleRadius + 1e-4f);
+        var qMin = Vector3.Min(capsuleP0, capsuleP1) - pad;
+        var qMax = Vector3.Max(capsuleP0, capsuleP1) + pad;
+
+        var nodes = _nodes!;
+        var ordered = _orderedSlots!;
+        var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
+        var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
+        var shapes = _shapeTypes!; var flags = _flags!; var layers = _layers!;
+        var payloads = _payloadIndices!;
+
+        Span<int> stack = stackalloc int[128];
+        int sp = 0;
+        stack[sp++] = 0;
+        int contactCount = 0;
+
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            ref readonly var node = ref nodes[nodeIdx];
+            if (node.MaxX < qMin.X || node.MinX > qMax.X
+                || node.MaxY < qMin.Y || node.MinY > qMax.Y
+                || node.MaxZ < qMin.Z || node.MinZ > qMax.Z)
+            {
+                continue;
+            }
+
+            if (node.Count > 0)
+            {
+                int end = node.FirstOrRight + node.Count;
+                for (int i = node.FirstOrRight; i < end; i++)
+                {
+                    int slot = ordered[i];
+                    if (maxX[slot] < qMin.X || minX[slot] > qMax.X
+                        || maxY[slot] < qMin.Y || minY[slot] > qMax.Y
+                        || maxZ[slot] < qMin.Z || minZ[slot] > qMax.Z)
+                    {
+                        continue;
+                    }
+                    if (!filter.Matches((Scene3DColliderFlags)flags[slot], layers[slot]))
+                    {
+                        continue;
+                    }
+
+                    var shape = (Scene3DColliderShapeType)shapes[slot];
+                    int payloadIdx = payloads[slot];
+                    switch (shape)
+                    {
+                        case Scene3DColliderShapeType.Box:
+                            if (TestCapsuleBox(capsuleP0, capsuleP1, capsuleRadius, in _boxes![payloadIdx], out var bp, out var bn, out float bd))
+                            {
+                                InsertContact(outContacts, ref contactCount, new ColliderContact(bp, bn, bd, slot, Scene3DColliderShapeType.Box));
+                            }
+                            break;
+                        case Scene3DColliderShapeType.Sphere:
+                            if (TestCapsuleSphere(capsuleP0, capsuleP1, capsuleRadius, in _spheres![payloadIdx], out var spPt, out var spN, out float spD))
+                            {
+                                InsertContact(outContacts, ref contactCount, new ColliderContact(spPt, spN, spD, slot, Scene3DColliderShapeType.Sphere));
+                            }
+                            break;
+                        case Scene3DColliderShapeType.Capsule:
+                            if (TestCapsuleCapsule(capsuleP0, capsuleP1, capsuleRadius, in _capsules![payloadIdx], out var cpPt, out var cpN, out float cpD))
+                            {
+                                InsertContact(outContacts, ref contactCount, new ColliderContact(cpPt, cpN, cpD, slot, Scene3DColliderShapeType.Capsule));
+                            }
+                            break;
+                        case Scene3DColliderShapeType.Mesh:
+                        {
+                            ref readonly var inst = ref _meshInstances![payloadIdx];
+                            _meshBvhs![inst.BvhAssetIndex].CollectCapsuleContactsWorld(
+                                capsuleP0, capsuleP1, capsuleRadius,
+                                in inst.WorldMatrix, in inst.InvWorldMatrix,
+                                slot, outContacts, ref contactCount);
+                            break;
+                        }
+                        case Scene3DColliderShapeType.Terrain:
+                            CollectCapsuleTerrainContacts(
+                                capsuleP0, capsuleP1, capsuleRadius,
+                                in _terrainInstances![payloadIdx],
+                                slot, outContacts, ref contactCount);
+                            break;
+                    }
+                }
+            }
+            else
+            {
+                if (sp + 2 <= stack.Length)
+                {
+                    stack[sp++] = node.FirstOrRight;
+                    stack[sp++] = nodeIdx + 1;
+                }
+            }
+        }
+
+        return contactCount;
+    }
+
+    // =========================================================================
+    // Narrow-phase Raycast Implementations (Zero-Allocation)
+    // =========================================================================
+
+    private static bool RaycastBox(
+        Vector3 worldOrigin,
+        Vector3 worldDir,
+        float maxDist,
+        in Scene3DBoxColliderData box,
+        out float hitDist,
+        out Vector3 hitPoint,
+        out Vector3 hitNormal)
+    {
+        hitDist = maxDist;
+        hitPoint = default;
+        hitNormal = Vector3.UnitY;
+
+        var localOrigin = Vector3.Transform(worldOrigin, box.InvWorldMatrix) - box.LocalCenter;
+        var localDirRaw = Vector3.TransformNormal(worldDir, box.InvWorldMatrix);
+        float dirLenSq = localDirRaw.LengthSquared();
+        if (dirLenSq < 1e-12f) return false;
+
+        var h = box.LocalHalfExtents;
+        float tMin = 0f;
+        float tMax = maxDist;
+        int hitAxis = -1;
+        float hitSign = 1f;
+
+        if (!SlabTestAxis(localOrigin.X, localDirRaw.X, -h.X, h.X, 0, ref tMin, ref tMax, ref hitAxis, ref hitSign)) return false;
+        if (!SlabTestAxis(localOrigin.Y, localDirRaw.Y, -h.Y, h.Y, 1, ref tMin, ref tMax, ref hitAxis, ref hitSign)) return false;
+        if (!SlabTestAxis(localOrigin.Z, localDirRaw.Z, -h.Z, h.Z, 2, ref tMin, ref tMax, ref hitAxis, ref hitSign)) return false;
+
+        if (tMin < 0f || tMin >= maxDist) return false;
+
+        var localNormal = hitAxis switch
+        {
+            0 => new Vector3(hitSign, 0f, 0f),
+            1 => new Vector3(0f, hitSign, 0f),
+            2 => new Vector3(0f, 0f, hitSign),
+            _ => -Vector3.Normalize(localDirRaw)
+        };
+
+        var worldNormal = TransformNormalInverseTranspose(localNormal, in box.InvWorldMatrix);
+        hitDist = tMin;
+        hitPoint = worldOrigin + worldDir * tMin;
+        hitNormal = worldNormal;
+        return true;
+    }
+
+    private static bool RaycastSphere(
+        Vector3 worldOrigin,
+        Vector3 worldDir,
+        float maxDist,
+        in Scene3DSphereColliderData sphere,
+        out float hitDist,
+        out Vector3 hitPoint,
+        out Vector3 hitNormal)
+    {
+        hitDist = maxDist;
+        hitPoint = default;
+        hitNormal = Vector3.UnitY;
+
+        var localOrigin = Vector3.Transform(worldOrigin, sphere.InvWorldMatrix) - sphere.LocalCenter;
+        var localDir = Vector3.TransformNormal(worldDir, sphere.InvWorldMatrix);
+        float a = localDir.LengthSquared();
+        if (a < 1e-12f) return false;
+
+        float b = Vector3.Dot(localOrigin, localDir);
+        float c = localOrigin.LengthSquared() - sphere.LocalRadius * sphere.LocalRadius;
+        float disc = b * b - a * c;
+        if (disc < 0f) return false;
+
+        float sqrtD = MathF.Sqrt(disc);
+        float t = (-b - sqrtD) / a;
+        if (t < 0f)
+        {
+            t = (-b + sqrtD) / a;
+            if (t < 0f) return false;
+        }
+        if (t >= maxDist) return false;
+
+        var localHit = localOrigin + localDir * t;
+        var localN = localHit.LengthSquared() > 1e-12f ? Vector3.Normalize(localHit) : Vector3.UnitY;
+        hitDist = t;
+        hitPoint = worldOrigin + worldDir * t;
+        hitNormal = TransformNormalInverseTranspose(localN, in sphere.InvWorldMatrix);
+        return true;
+    }
+
+    private static bool RaycastCapsule(
+        Vector3 worldOrigin,
+        Vector3 worldDir,
+        float maxDist,
+        in Scene3DCapsuleColliderData cap,
+        out float hitDist,
+        out Vector3 hitPoint,
+        out Vector3 hitNormal)
+    {
+        hitDist = maxDist;
+        hitPoint = default;
+        hitNormal = Vector3.UnitY;
+
+        var ro = Vector3.Transform(worldOrigin, cap.InvWorldMatrix);
+        var rd = Vector3.TransformNormal(worldDir, cap.InvWorldMatrix);
+        float rdLenSq = rd.LengthSquared();
+        if (rdLenSq < 1e-12f) return false;
+
+        var pa = cap.LocalP0;
+        var pb = cap.LocalP1;
+        float r = cap.LocalRadius;
+        var ba = pb - pa;
+        float baba = Vector3.Dot(ba, ba);
+
+        float bestT = maxDist;
+        Vector3 bestLocalN = Vector3.UnitY;
+        bool hit = false;
+
+        if (baba > 1e-8f)
+        {
+            var oa = ro - pa;
+            float bard = Vector3.Dot(ba, rd);
+            float baoa = Vector3.Dot(ba, oa);
+            float rdoa = Vector3.Dot(rd, oa);
+            float oaoa = Vector3.Dot(oa, oa);
+
+            float a = baba * rdLenSq - bard * bard;
+            float b = baba * rdoa - baoa * bard;
+            float c = baba * oaoa - baoa * baoa - r * r * baba;
+            float h = b * b - a * c;
+            if (h >= 0f && a > 1e-12f)
+            {
+                float t = (-b - MathF.Sqrt(h)) / a;
+                float y = baoa + t * bard;
+                if (t >= 0f && t < bestT && y >= 0f && y <= baba)
+                {
+                    bestT = t;
+                    var pHit = ro + rd * t;
+                    var axisPt = pa + ba * (y / baba);
+                    bestLocalN = Vector3.Normalize(pHit - axisPt);
+                    hit = true;
+                }
+            }
+        }
+
+        // Test both spherical endcaps
+        TestLocalSphereRay(ro, rd, pa, r, ref bestT, ref bestLocalN, ref hit);
+        if (baba > 1e-8f)
+        {
+            TestLocalSphereRay(ro, rd, pb, r, ref bestT, ref bestLocalN, ref hit);
+        }
+
+        if (!hit) return false;
+        hitDist = bestT;
+        hitPoint = worldOrigin + worldDir * bestT;
+        hitNormal = TransformNormalInverseTranspose(bestLocalN, in cap.InvWorldMatrix);
+        return true;
+    }
+
+    private static void TestLocalSphereRay(
+        Vector3 ro, Vector3 rd, Vector3 center, float r,
+        ref float bestT, ref Vector3 bestN, ref bool hit)
+    {
+        var oc = ro - center;
+        float a = rd.LengthSquared();
+        float b = Vector3.Dot(oc, rd);
+        float c = oc.LengthSquared() - r * r;
+        float disc = b * b - a * c;
+        if (disc < 0f) return;
+        float t = (-b - MathF.Sqrt(disc)) / a;
+        if (t >= 0f && t < bestT)
+        {
+            bestT = t;
+            var p = ro + rd * t - center;
+            bestN = p.LengthSquared() > 1e-12f ? Vector3.Normalize(p) : Vector3.UnitY;
+            hit = true;
+        }
+    }
+
+    private bool RaycastMesh(
+        Vector3 worldOrigin,
+        Vector3 worldDir,
+        float maxDist,
+        in Scene3DMeshColliderInstanceData inst,
+        out float hitDist,
+        out Vector3 hitPoint,
+        out Vector3 hitNormal)
+    {
+        hitDist = maxDist;
+        hitPoint = default;
+        hitNormal = Vector3.UnitY;
+
+        var localOrigin = Vector3.Transform(worldOrigin, inst.InvWorldMatrix);
+        var localDirRaw = Vector3.TransformNormal(worldDir, inst.InvWorldMatrix);
+        float dirLenSq = localDirRaw.LengthSquared();
+        if (dirLenSq < 1e-12f) return false;
+
+        float dirLen = MathF.Sqrt(dirLenSq);
+        var localDir = localDirRaw / dirLen;
+        float localMaxDist = maxDist * dirLen;
+
+        var bvh = _meshBvhs![inst.BvhAssetIndex];
+        if (!bvh.RaycastLocal(localOrigin, localDir, localMaxDist, out float localT, out var localN))
+            return false;
+
+        float wDist = localT / dirLen;
+        if (wDist < 0f || wDist >= maxDist) return false;
+
+        hitDist = wDist;
+        hitPoint = worldOrigin + worldDir * wDist;
+        hitNormal = TransformNormalInverseTranspose(localN, in inst.InvWorldMatrix);
+        return true;
+    }
+
+    private bool RaycastTerrain(
+        Vector3 worldOrigin,
+        Vector3 worldDir,
+        float maxDist,
+        in Scene3DTerrainColliderInstanceData inst,
+        out float hitDist,
+        out Vector3 hitPoint,
+        out Vector3 hitNormal)
+    {
+        hitDist = maxDist;
+        hitPoint = default;
+        hitNormal = Vector3.UnitY;
+
+        var asset = _terrainAssets![inst.TerrainAssetIndex];
+        var localOrigin = Vector3.Transform(worldOrigin, inst.InvWorldMatrix);
+        var localDirRaw = Vector3.TransformNormal(worldDir, inst.InvWorldMatrix);
+        float dirLenSq = localDirRaw.LengthSquared();
+        if (dirLenSq < 1e-12f) return false;
+
+        float dirLen = MathF.Sqrt(dirLenSq);
+        var localDir = localDirRaw / dirLen;
+        float localMax = maxDist * dirLen;
+
+        if (!Scene3DRayPicker.TryIntersectRayAabb(localOrigin, localDir, asset.LocalMin, asset.LocalMax, out float tEnter, out float tExit))
+            return false;
+
+        float tStart = MathF.Max(0f, tEnter);
+        float tEnd = MathF.Min(localMax, tExit);
+        if (tStart > tEnd) return false;
+
+        // Fast vertical probe path (e.g. ground check rays) -> O(1)!
+        float horizLen = MathF.Sqrt(localDir.X * localDir.X + localDir.Z * localDir.Z);
+        if (horizLen < 1e-5f)
+        {
+            if (asset.TrySampleLocalHeight(localOrigin.X, localOrigin.Z, out float surfY, out var surfN)
+                && MathF.Abs(localDir.Y) > 1e-6f)
+            {
+                float t = (surfY - localOrigin.Y) / localDir.Y;
+                if (t >= 0f && t < localMax)
+                {
+                    hitDist = t / dirLen;
+                    hitPoint = worldOrigin + worldDir * hitDist;
+                    hitNormal = TransformNormalInverseTranspose(surfN, in inst.InvWorldMatrix);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Exact 2D DDA grid traversal through heightfield cells testing the 2 exact cell triangles per cell.
+        int cellsX = asset.Width - 1;
+        int cellsZ = asset.Height - 1;
+        float invSx = 1f / asset.ScaleX;
+        float invSz = 1f / asset.ScaleZ;
+
+        var pStart = localOrigin + localDir * tStart;
+        float gxFloat = -pStart.X * invSx;
+        float gzFloat = pStart.Z * invSz;
+        int gx = Math.Clamp((int)MathF.Floor(gxFloat), 0, cellsX - 1);
+        int gz = Math.Clamp((int)MathF.Floor(gzFloat), 0, cellsZ - 1);
+
+        float dGx = -localDir.X * invSx;
+        float dGz = localDir.Z * invSz;
+        int stepX = dGx >= 0f ? 1 : -1;
+        int stepZ = dGz >= 0f ? 1 : -1;
+        float tDeltaX = MathF.Abs(dGx) > 1e-8f ? MathF.Abs(1f / dGx) : float.PositiveInfinity;
+        float tDeltaZ = MathF.Abs(dGz) > 1e-8f ? MathF.Abs(1f / dGz) : float.PositiveInfinity;
+
+        float nextBoundaryX = stepX > 0 ? gx + 1 : gx;
+        float nextBoundaryZ = stepZ > 0 ? gz + 1 : gz;
+        float tMaxX = MathF.Abs(dGx) > 1e-8f ? tStart + (nextBoundaryX - gxFloat) / dGx : float.PositiveInfinity;
+        float tMaxZ = MathF.Abs(dGz) > 1e-8f ? tStart + (nextBoundaryZ - gzFloat) / dGz : float.PositiveInfinity;
+
+        int maxSteps = cellsX + cellsZ + 4;
+        float tCur = tStart;
+        for (int step = 0; step < maxSteps && tCur <= tEnd; step++)
+        {
+            if ((uint)gx < (uint)cellsX && (uint)gz < (uint)cellsZ && !asset.IsCellHole(gx, gz))
+            {
+                if (TestRayTerrainCell(localOrigin, localDir, asset, gx, gz, localMax, out float hitLocalT, out var hitLocalN))
+                {
+                    hitDist = hitLocalT / dirLen;
+                    hitPoint = worldOrigin + worldDir * hitDist;
+                    hitNormal = TransformNormalInverseTranspose(hitLocalN, in inst.InvWorldMatrix);
+                    return true;
+                }
+            }
+
+            if (tMaxX < tMaxZ)
+            {
+                tCur = tMaxX;
+                tMaxX += tDeltaX;
+                gx += stepX;
+                if ((uint)gx >= (uint)cellsX) break;
+            }
+            else
+            {
+                tCur = tMaxZ;
+                tMaxZ += tDeltaZ;
+                gz += stepZ;
+                if ((uint)gz >= (uint)cellsZ) break;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TestRayTerrainCell(
+        Vector3 localOrigin,
+        Vector3 localDir,
+        Scene3DTerrainColliderAsset asset,
+        int gx,
+        int gz,
+        float maxT,
+        out float hitT,
+        out Vector3 hitNormal)
+    {
+        float x0 = -gx * asset.ScaleX;
+        float x1 = -(gx + 1) * asset.ScaleX;
+        float z0 = gz * asset.ScaleZ;
+        float z1 = (gz + 1) * asset.ScaleZ;
+
+        var v00 = new Vector3(x0, asset.GetGridHeight(gx, gz), z0);
+        var v10 = new Vector3(x1, asset.GetGridHeight(gx + 1, gz), z0);
+        var v01 = new Vector3(x0, asset.GetGridHeight(gx, gz + 1), z1);
+        var v11 = new Vector3(x1, asset.GetGridHeight(gx + 1, gz + 1), z1);
+
+        bool hit = false;
+        float bestT = maxT;
+        Vector3 bestN = Vector3.UnitY;
+
+        if (Scene3DRayPicker.TryIntersectRayTriangle(localOrigin, localDir, v00, v10, v01, out float t0) && t0 >= 0f && t0 < bestT)
+        {
+            bestT = t0;
+            var n = Vector3.Cross(v10 - v00, v01 - v00);
+            if (n.Y < 0f) n = -n;
+            bestN = n.LengthSquared() > 1e-12f ? Vector3.Normalize(n) : Vector3.UnitY;
+            hit = true;
+        }
+        if (Scene3DRayPicker.TryIntersectRayTriangle(localOrigin, localDir, v10, v11, v01, out float t1) && t1 >= 0f && t1 < bestT)
+        {
+            bestT = t1;
+            var n = Vector3.Cross(v11 - v10, v01 - v10);
+            if (n.Y < 0f) n = -n;
+            bestN = n.LengthSquared() > 1e-12f ? Vector3.Normalize(n) : Vector3.UnitY;
+            hit = true;
+        }
+
+        hitT = bestT;
+        hitNormal = bestN;
+        return hit;
+    }
+
+    // =========================================================================
+    // Narrow-phase Capsule Contact Implementations (Zero-Allocation)
+    // =========================================================================
+
+    private static bool TestCapsuleBox(
+        Vector3 worldP0,
+        Vector3 worldP1,
+        float worldRadius,
+        in Scene3DBoxColliderData box,
+        out Vector3 contactPoint,
+        out Vector3 contactNormal,
+        out float penetrationDepth)
+    {
+        contactPoint = default;
+        contactNormal = Vector3.UnitY;
+        penetrationDepth = 0f;
+
+        // Extract orthonormal OBB basis + scaled half extents in world space so capsule distance is exact in meters
+        // even when the BoxCollider has non-uniform scale!
+        var m = box.WorldMatrix;
+        var ax = new Vector3(m.M11, m.M12, m.M13);
+        var ay = new Vector3(m.M21, m.M22, m.M23);
+        var az = new Vector3(m.M31, m.M32, m.M33);
+        float sx = ax.Length();
+        float sy = ay.Length();
+        float sz = az.Length();
+        if (sx < 1e-6f || sy < 1e-6f || sz < 1e-6f) return false;
+
+        ax /= sx;
+        ay /= sy;
+        az /= sz;
+
+        var worldCenter = Vector3.Transform(box.LocalCenter, m);
+        var half = new Vector3(box.LocalHalfExtents.X * sx, box.LocalHalfExtents.Y * sy, box.LocalHalfExtents.Z * sz);
+
+        // Project capsule segment into OBB's orthonormal frame (unit scale = meters!).
+        var d0 = worldP0 - worldCenter;
+        var d1 = worldP1 - worldCenter;
+        var lp0 = new Vector3(Vector3.Dot(d0, ax), Vector3.Dot(d0, ay), Vector3.Dot(d0, az));
+        var lp1 = new Vector3(Vector3.Dot(d1, ax), Vector3.Dot(d1, ay), Vector3.Dot(d1, az));
+
+        ClosestPointSegmentAabb(lp0, lp1, -half, half, out var segPt, out var boxPt);
+
+        var diff = segPt - boxPt;
+        float distSq = diff.LengthSquared();
+        if (distSq >= worldRadius * worldRadius)
+        {
+            return false;
+        }
+
+        Vector3 localNormal;
+        float depth;
+        if (distSq > 1e-10f)
+        {
+            float dist = MathF.Sqrt(distSq);
+            localNormal = diff / dist;
+            depth = worldRadius - dist;
+        }
+        else
+        {
+            // Segment point is strictly inside the box: push out along minimum penetration axis.
+            float px = half.X - MathF.Abs(segPt.X);
+            float py = half.Y - MathF.Abs(segPt.Y);
+            float pz = half.Z - MathF.Abs(segPt.Z);
+            if (py <= px && py <= pz)
+            {
+                float sign = segPt.Y >= 0f ? 1f : -1f;
+                localNormal = new Vector3(0f, sign, 0f);
+                boxPt = new Vector3(segPt.X, sign * half.Y, segPt.Z);
+                depth = py + worldRadius;
+            }
+            else if (px <= pz)
+            {
+                float sign = segPt.X >= 0f ? 1f : -1f;
+                localNormal = new Vector3(sign, 0f, 0f);
+                boxPt = new Vector3(sign * half.X, segPt.Y, segPt.Z);
+                depth = px + worldRadius;
+            }
+            else
+            {
+                float sign = segPt.Z >= 0f ? 1f : -1f;
+                localNormal = new Vector3(0f, 0f, sign);
+                boxPt = new Vector3(segPt.X, segPt.Y, sign * half.Z);
+                depth = pz + worldRadius;
+            }
+        }
+
+        contactNormal = Vector3.Normalize(ax * localNormal.X + ay * localNormal.Y + az * localNormal.Z);
+        contactPoint = worldCenter + ax * boxPt.X + ay * boxPt.Y + az * boxPt.Z;
+        penetrationDepth = depth;
+        return depth > 0f;
+    }
+
+    private static bool TestCapsuleSphere(
+        Vector3 worldP0,
+        Vector3 worldP1,
+        float worldRadius,
+        in Scene3DSphereColliderData sphere,
+        out Vector3 contactPoint,
+        out Vector3 contactNormal,
+        out float penetrationDepth)
+    {
+        contactPoint = default;
+        contactNormal = Vector3.UnitY;
+        penetrationDepth = 0f;
+
+        var closestOnSeg = ClosestPointOnSegment(worldP0, worldP1, sphere.WorldCenter);
+        var diff = closestOnSeg - sphere.WorldCenter;
+        float sumR = worldRadius + sphere.WorldRadius;
+        float distSq = diff.LengthSquared();
+        if (distSq >= sumR * sumR) return false;
+
+        if (distSq > 1e-10f)
+        {
+            float dist = MathF.Sqrt(distSq);
+            contactNormal = diff / dist;
+            penetrationDepth = sumR - dist;
+            contactPoint = sphere.WorldCenter + contactNormal * sphere.WorldRadius;
+        }
+        else
+        {
+            contactNormal = Vector3.UnitY;
+            penetrationDepth = sumR;
+            contactPoint = sphere.WorldCenter + Vector3.UnitY * sphere.WorldRadius;
+        }
+        return true;
+    }
+
+    private static bool TestCapsuleCapsule(
+        Vector3 worldP0,
+        Vector3 worldP1,
+        float worldRadius,
+        in Scene3DCapsuleColliderData cap,
+        out Vector3 contactPoint,
+        out Vector3 contactNormal,
+        out float penetrationDepth)
+    {
+        contactPoint = default;
+        contactNormal = Vector3.UnitY;
+        penetrationDepth = 0f;
+
+        var b0 = Vector3.Transform(cap.LocalP0, cap.WorldMatrix);
+        var b1 = Vector3.Transform(cap.LocalP1, cap.WorldMatrix);
+        float maxScale = ExtractMaxScale(in cap.WorldMatrix);
+        float otherRadius = cap.LocalRadius * maxScale;
+
+        ClosestPointsBetweenSegments(worldP0, worldP1, b0, b1, out var cA, out var cB);
+        var diff = cA - cB;
+        float sumR = worldRadius + otherRadius;
+        float distSq = diff.LengthSquared();
+        if (distSq >= sumR * sumR) return false;
+
+        if (distSq > 1e-10f)
+        {
+            float dist = MathF.Sqrt(distSq);
+            contactNormal = diff / dist;
+            penetrationDepth = sumR - dist;
+            contactPoint = cB + contactNormal * otherRadius;
+        }
+        else
+        {
+            contactNormal = Vector3.UnitY;
+            penetrationDepth = sumR;
+            contactPoint = cB + Vector3.UnitY * otherRadius;
+        }
+        return true;
+    }
+
+    private void CollectCapsuleTerrainContacts(
+        Vector3 worldP0,
+        Vector3 worldP1,
+        float worldRadius,
+        in Scene3DTerrainColliderInstanceData inst,
+        int colliderIndex,
+        Span<ColliderContact> outContacts,
+        ref int contactCount)
+    {
+        var asset = _terrainAssets![inst.TerrainAssetIndex];
+        var pad = new Vector3(worldRadius + 1e-3f);
+        var wMin = Vector3.Min(worldP0, worldP1) - pad;
+        var wMax = Vector3.Max(worldP0, worldP1) + pad;
+        Scene3DSceneBuilder.TransformAabb(wMin, wMax, inst.InvWorldMatrix, out var lMin, out var lMax);
+
+        int cellsX = asset.Width - 1;
+        int cellsZ = asset.Height - 1;
+        // localRH.X = -gx * ScaleX => gx = -localRH.X / ScaleX
+        int gx0 = Math.Clamp((int)MathF.Floor(-lMax.X / asset.ScaleX), 0, cellsX - 1);
+        int gx1 = Math.Clamp((int)MathF.Ceiling(-lMin.X / asset.ScaleX), 0, cellsX - 1);
+        int gz0 = Math.Clamp((int)MathF.Floor(lMin.Z / asset.ScaleZ), 0, cellsZ - 1);
+        int gz1 = Math.Clamp((int)MathF.Ceiling(lMax.Z / asset.ScaleZ), 0, cellsZ - 1);
+
+        if (gx0 > gx1) (gx0, gx1) = (gx1, gx0);
+        if (gz0 > gz1) (gz0, gz1) = (gz1, gz0);
+
+        float radiusSq = worldRadius * worldRadius;
+        bool anyTriContact = false;
+
+        for (int gz = gz0; gz <= gz1; gz++)
+        {
+            float z0 = gz * asset.ScaleZ;
+            float z1 = (gz + 1) * asset.ScaleZ;
+            for (int gx = gx0; gx <= gx1; gx++)
+            {
+                if (asset.IsCellHole(gx, gz)) continue;
+
+                float x0 = -gx * asset.ScaleX;
+                float x1 = -(gx + 1) * asset.ScaleX;
+
+                var v00 = Vector3.Transform(new Vector3(x0, asset.GetGridHeight(gx, gz), z0), inst.WorldMatrix);
+                var v10 = Vector3.Transform(new Vector3(x1, asset.GetGridHeight(gx + 1, gz), z0), inst.WorldMatrix);
+                var v01 = Vector3.Transform(new Vector3(x0, asset.GetGridHeight(gx, gz + 1), z1), inst.WorldMatrix);
+                var v11 = Vector3.Transform(new Vector3(x1, asset.GetGridHeight(gx + 1, gz + 1), z1), inst.WorldMatrix);
+
+                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v00, v10, v01, out var pt0, out var n0, out float d0, forceUpwardTerrainNormal: true))
+                {
+                    InsertContact(outContacts, ref contactCount, new ColliderContact(pt0, n0, d0, colliderIndex, Scene3DColliderShapeType.Terrain));
+                    anyTriContact = true;
+                }
+                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v10, v11, v01, out var pt1, out var n1, out float d1, forceUpwardTerrainNormal: true))
+                {
+                    InsertContact(outContacts, ref contactCount, new ColliderContact(pt1, n1, d1, colliderIndex, Scene3DColliderShapeType.Terrain));
+                    anyTriContact = true;
+                }
+            }
+        }
+
+        // Solid heightfield thickness guarantee: if capsule bottom sank below terrain surface (within Thickness), push upward!
+        var bottomCenter = worldP0.Y <= worldP1.Y ? worldP0 : worldP1;
+        var localBottom = Vector3.Transform(bottomCenter, inst.InvWorldMatrix);
+        if (asset.TrySampleLocalHeight(localBottom.X, localBottom.Z, out float surfLocalY, out var surfLocalN))
+        {
+            var surfWorldPt = Vector3.Transform(new Vector3(localBottom.X, surfLocalY, localBottom.Z), inst.WorldMatrix);
+            float feetY = bottomCenter.Y - worldRadius;
+            float below = surfWorldPt.Y - feetY;
+            if (below > 0f && below <= asset.Thickness + worldRadius * 2f)
+            {
+                var wn = TransformNormalInverseTranspose(surfLocalN, in inst.InvWorldMatrix);
+                if (wn.Y < 0f) wn = -wn;
+                if (!anyTriContact || below > 1e-4f)
+                {
+                    InsertContact(outContacts, ref contactCount, new ColliderContact(surfWorldPt, wn, below, colliderIndex, Scene3DColliderShapeType.Terrain));
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Geometry & Morton Math Primitives (Zero-Allocation)
+    // =========================================================================
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void InsertContact(Span<ColliderContact> contacts, ref int count, in ColliderContact candidate)
+    {
+        if (candidate.PenetrationDepth <= 1e-6f || !float.IsFinite(candidate.PenetrationDepth))
+            return;
+
+        int insertAt = count;
+        if (insertAt == contacts.Length)
+        {
+            if (candidate.PenetrationDepth <= contacts[insertAt - 1].PenetrationDepth)
+                return;
+            insertAt--;
+        }
+        else
+        {
+            count++;
+        }
+
+        while (insertAt > 0 && candidate.PenetrationDepth > contacts[insertAt - 1].PenetrationDepth)
+        {
+            contacts[insertAt] = contacts[insertAt - 1];
+            insertAt--;
+        }
+        contacts[insertAt] = candidate;
+    }
+
+    internal static bool TestCapsuleTriangleWorld(
+        Vector3 p0,
+        Vector3 p1,
+        float radius,
+        float radiusSq,
+        Vector3 a,
+        Vector3 b,
+        Vector3 c,
+        out Vector3 contactPoint,
+        out Vector3 contactNormal,
+        out float penetrationDepth,
+        bool forceUpwardTerrainNormal = false)
+    {
+        contactPoint = default;
+        contactNormal = Vector3.UnitY;
+        penetrationDepth = 0f;
+
+        // Fast triangle AABB reject
+        float minX = MathF.Min(a.X, MathF.Min(b.X, c.X));
+        float maxX = MathF.Max(a.X, MathF.Max(b.X, c.X));
+        if (MathF.Max(p0.X, p1.X) + radius < minX || MathF.Min(p0.X, p1.X) - radius > maxX) return false;
+        float minY = MathF.Min(a.Y, MathF.Min(b.Y, c.Y));
+        float maxY = MathF.Max(a.Y, MathF.Max(b.Y, c.Y));
+        if (MathF.Max(p0.Y, p1.Y) + radius < minY || MathF.Min(p0.Y, p1.Y) - radius > maxY) return false;
+        float minZ = MathF.Min(a.Z, MathF.Min(b.Z, c.Z));
+        float maxZ = MathF.Max(a.Z, MathF.Max(b.Z, c.Z));
+        if (MathF.Max(p0.Z, p1.Z) + radius < minZ || MathF.Min(p0.Z, p1.Z) - radius > maxZ) return false;
+
+        var ab = b - a;
+        var ac = c - a;
+        var faceCross = Vector3.Cross(ab, ac);
+        float faceLenSq = faceCross.LengthSquared();
+        if (faceLenSq < 1e-12f) return false;
+        var faceN = faceCross / MathF.Sqrt(faceLenSq);
+        if (forceUpwardTerrainNormal && faceN.Y < 0f)
+        {
+            faceN = -faceN;
+        }
+
+        // Exact closest point pair between capsule segment [p0, p1] and triangle (a, b, c):
+        // Check: (1) segment-plane intersection projected inside triangle,
+        //        (2) p0 and p1 closest point to triangle,
+        //        (3) segment vs all 3 triangle edges.
+        Vector3 bestSeg = p0;
+        Vector3 bestTri = ClosestPointOnTriangle(p0, a, b, c);
+        float bestDistSq = Vector3.DistanceSquared(bestSeg, bestTri);
+
+        var t1 = ClosestPointOnTriangle(p1, a, b, c);
+        float d1Sq = Vector3.DistanceSquared(p1, t1);
+        if (d1Sq < bestDistSq) { bestDistSq = d1Sq; bestSeg = p1; bestTri = t1; }
+
+        var segDir = p1 - p0;
+        float denom = Vector3.Dot(faceN, segDir);
+        if (MathF.Abs(denom) > 1e-7f)
+        {
+            float tPlane = Vector3.Dot(a - p0, faceN) / denom;
+            if (tPlane >= 0f && tPlane <= 1f)
+            {
+                var planePt = p0 + segDir * tPlane;
+                var projTri = ClosestPointOnTriangle(planePt, a, b, c);
+                float dPlaneSq = Vector3.DistanceSquared(planePt, projTri);
+                if (dPlaneSq < bestDistSq)
+                {
+                    bestDistSq = dPlaneSq;
+                    bestSeg = planePt;
+                    bestTri = projTri;
+                }
+            }
+        }
+
+        // Test segment against the 3 edges (covers grazing/skew edge contacts missed by endpoints)
+        ClosestPointsBetweenSegments(p0, p1, a, b, out var sE0, out var tE0);
+        float dE0 = Vector3.DistanceSquared(sE0, tE0);
+        if (dE0 < bestDistSq) { bestDistSq = dE0; bestSeg = sE0; bestTri = tE0; }
+
+        ClosestPointsBetweenSegments(p0, p1, b, c, out var sE1, out var tE1);
+        float dE1 = Vector3.DistanceSquared(sE1, tE1);
+        if (dE1 < bestDistSq) { bestDistSq = dE1; bestSeg = sE1; bestTri = tE1; }
+
+        ClosestPointsBetweenSegments(p0, p1, c, a, out var sE2, out var tE2);
+        float dE2 = Vector3.DistanceSquared(sE2, tE2);
+        if (dE2 < bestDistSq) { bestDistSq = dE2; bestSeg = sE2; bestTri = tE2; }
+
+        if (bestDistSq >= radiusSq)
+        {
+            return false;
+        }
+
+        if (bestDistSq > 1e-10f)
+        {
+            float dist = MathF.Sqrt(bestDistSq);
+            var normal = (bestSeg - bestTri) / dist;
+            if (forceUpwardTerrainNormal && normal.Y < 0f)
+            {
+                normal = faceN;
+            }
+            contactNormal = normal;
+            contactPoint = bestTri;
+            penetrationDepth = radius - dist;
+        }
+        else
+        {
+            // Capsule centerline touches/crosses triangle plane
+            var mid = (p0 + p1) * 0.5f;
+            float side = Vector3.Dot(mid - a, faceN);
+            var n = (!forceUpwardTerrainNormal && side < 0f) ? -faceN : faceN;
+            contactNormal = n;
+            contactPoint = bestTri;
+            penetrationDepth = radius;
+        }
+
+        return penetrationDepth > 0f;
+    }
+
+    /// <summary>
+    /// Ericson's exact closest point on triangle (a, b, c) to point p (Voronoi regions, zero allocations).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector3 ClosestPointOnTriangle(Vector3 p, Vector3 a, Vector3 b, Vector3 c)
+    {
+        var ab = b - a;
+        var ac = c - a;
+        var ap = p - a;
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0f && d2 <= 0f) return a;
+
+        var bp = p - b;
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0f && d4 <= d3) return b;
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0f && d1 >= 0f && d3 <= 0f)
+        {
+            float v = d1 / (d1 - d3);
+            return a + v * ab;
+        }
+
+        var cp = p - c;
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0f && d5 <= d6) return c;
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0f && d2 >= 0f && d6 <= 0f)
+        {
+            float w = d2 / (d2 - d6);
+            return a + w * ac;
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0f && (d4 - d3) >= 0f && (d5 - d6) >= 0f)
+        {
+            float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            return b + w * (c - b);
+        }
+
+        float denom = 1f / (va + vb + vc);
+        float vv = vb * denom;
+        float ww = vc * denom;
+        return a + ab * vv + ac * ww;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector3 ClosestPointOnSegment(Vector3 a, Vector3 b, Vector3 p)
+    {
+        var ab = b - a;
+        float lenSq = ab.LengthSquared();
+        if (lenSq < 1e-12f) return a;
+        float t = Math.Clamp(Vector3.Dot(p - a, ab) / lenSq, 0f, 1f);
+        return a + ab * t;
+    }
+
+    /// <summary>
+    /// Ericson's robust closest points between 3D line segments [p1,q1] and [p2,q2].
+    /// </summary>
+    internal static void ClosestPointsBetweenSegments(
+        Vector3 p1, Vector3 q1, Vector3 p2, Vector3 q2,
+        out Vector3 c1, out Vector3 c2)
+    {
+        const float eps = 1e-7f;
+        var d1 = q1 - p1;
+        var d2 = q2 - p2;
+        var r = p1 - p2;
+        float a = Vector3.Dot(d1, d1);
+        float e = Vector3.Dot(d2, d2);
+        float f = Vector3.Dot(d2, r);
+        float s, t;
+
+        if (a <= eps && e <= eps)
+        {
+            c1 = p1; c2 = p2;
+            return;
+        }
+        if (a <= eps)
+        {
+            s = 0f;
+            t = Math.Clamp(f / e, 0f, 1f);
+        }
+        else
+        {
+            float c = Vector3.Dot(d1, r);
+            if (e <= eps)
+            {
+                t = 0f;
+                s = Math.Clamp(-c / a, 0f, 1f);
+            }
+            else
+            {
+                float b = Vector3.Dot(d1, d2);
+                float denom = a * e - b * b;
+                s = denom > eps ? Math.Clamp((b * f - c * e) / denom, 0f, 1f) : 0f;
+                t = (b * s + f) / e;
+                if (t < 0f)
+                {
+                    t = 0f;
+                    s = Math.Clamp(-c / a, 0f, 1f);
+                }
+                else if (t > 1f)
+                {
+                    t = 1f;
+                    s = Math.Clamp((b - c) / a, 0f, 1f);
+                }
+            }
+        }
+
+        c1 = p1 + d1 * s;
+        c2 = p2 + d2 * t;
+    }
+
+    /// <summary>
+    /// Exact closest point pair between a 3D segment [p0, p1] and an axis-aligned box [bMin, bMax].
+    /// Uses closed-form critical parameters (axis boundary crossings + endpoints + midpoint) with golden-section refinement
+    /// to guarantee exact global minimum distance with zero heap allocations.
+    /// </summary>
+    internal static void ClosestPointSegmentAabb(
+        Vector3 p0, Vector3 p1, Vector3 bMin, Vector3 bMax,
+        out Vector3 segPoint, out Vector3 boxPoint)
+    {
+        var d = p1 - p0;
+        if (d.LengthSquared() < 1e-12f)
+        {
+            segPoint = p0;
+            boxPoint = Vector3.Clamp(p0, bMin, bMax);
+            return;
+        }
+
+        // Squared distance f(t) = ||clamp(p0 + t*d, bMin, bMax) - (p0 + t*d)||^2 is convex & piecewise quadratic
+        // with breakpoints ONLY where p0 + t*d crosses any of the 6 box face planes.
+        Span<float> ts = stackalloc float[8];
+        int count = 0;
+        ts[count++] = 0f;
+        ts[count++] = 1f;
+        AddCrossing(p0.X, d.X, bMin.X, bMax.X, ts, ref count);
+        AddCrossing(p0.Y, d.Y, bMin.Y, bMax.Y, ts, ref count);
+        AddCrossing(p0.Z, d.Z, bMin.Z, bMax.Z, ts, ref count);
+
+        // Sort small stackalloc array (<= 8 elements)
+        for (int i = 1; i < count; i++)
+        {
+            float key = ts[i];
+            int j = i - 1;
+            while (j >= 0 && ts[j] > key)
+            {
+                ts[j + 1] = ts[j];
+                j--;
+            }
+            ts[j + 1] = key;
+        }
+
+        float bestT = 0f;
+        float bestDistSq = float.PositiveInfinity;
+
+        for (int i = 0; i < count; i++)
+        {
+            EvaluateT(ts[i], p0, d, bMin, bMax, ref bestT, ref bestDistSq);
+            if (i + 1 < count && ts[i + 1] - ts[i] > 1e-6f)
+            {
+                // On interval (ts[i], ts[i+1]), the set of clamped axes is constant, so f(t) is a pure quadratic!
+                float mid = (ts[i] + ts[i + 1]) * 0.5f;
+                var pm = p0 + d * mid;
+                float num = 0f;
+                float den = 0f;
+                if (pm.X < bMin.X) { num += (bMin.X - p0.X) * d.X; den += d.X * d.X; }
+                else if (pm.X > bMax.X) { num += (bMax.X - p0.X) * d.X; den += d.X * d.X; }
+                if (pm.Y < bMin.Y) { num += (bMin.Y - p0.Y) * d.Y; den += d.Y * d.Y; }
+                else if (pm.Y > bMax.Y) { num += (bMax.Y - p0.Y) * d.Y; den += d.Y * d.Y; }
+                if (pm.Z < bMin.Z) { num += (bMin.Z - p0.Z) * d.Z; den += d.Z * d.Z; }
+                else if (pm.Z > bMax.Z) { num += (bMax.Z - p0.Z) * d.Z; den += d.Z * d.Z; }
+
+                float tCand = den > 1e-12f ? Math.Clamp(num / den, ts[i], ts[i + 1]) : mid;
+                EvaluateT(tCand, p0, d, bMin, bMax, ref bestT, ref bestDistSq);
+                if (bestDistSq <= 0f) break;
+            }
+        }
+
+        segPoint = p0 + d * bestT;
+        boxPoint = Vector3.Clamp(segPoint, bMin, bMax);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void AddCrossing(float o, float dir, float mn, float mx, Span<float> dst, ref int n)
+        {
+            if (MathF.Abs(dir) <= 1e-8f) return;
+            float t0 = (mn - o) / dir;
+            if (t0 > 0f && t0 < 1f) dst[n++] = t0;
+            float t1 = (mx - o) / dir;
+            if (t1 > 0f && t1 < 1f) dst[n++] = t1;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void EvaluateT(float t, Vector3 origin, Vector3 dir, Vector3 mn, Vector3 mx, ref float bestTVal, ref float bestD2)
+        {
+            var pt = origin + dir * t;
+            var cl = Vector3.Clamp(pt, mn, mx);
+            float d2 = Vector3.DistanceSquared(pt, cl);
+            if (d2 < bestD2)
+            {
+                bestD2 = d2;
+                bestTVal = t;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SlabTestAxis(
+        float origin, float dir, float min, float max, int axis,
+        ref float tMin, ref float tMax, ref int hitAxis, ref float hitSign)
+    {
+        if (MathF.Abs(dir) < 1e-8f)
+        {
+            return origin >= min && origin <= max;
+        }
+
+        float invD = 1f / dir;
+        float t0 = (min - origin) * invD;
+        float t1 = (max - origin) * invD;
+        float sign = -1f;
+        if (t0 > t1)
+        {
+            (t0, t1) = (t1, t0);
+            sign = 1f;
+        }
+        if (t0 > tMin)
+        {
+            tMin = t0;
+            hitAxis = axis;
+            hitSign = sign;
+        }
+        if (t1 < tMax)
+        {
+            tMax = t1;
+        }
+        return tMax >= tMin;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool RayIntersectsAabbFast(
+        Vector3 origin, float invDirX, float invDirY, float invDirZ,
+        float minX, float minY, float minZ, float maxX, float maxY, float maxZ,
+        float maxDist, out float tEnter)
+    {
+        float t0x = (minX - origin.X) * invDirX;
+        float t1x = (maxX - origin.X) * invDirX;
+        if (float.IsNaN(t0x)) t0x = origin.X >= minX && origin.X <= maxX ? float.NegativeInfinity : float.PositiveInfinity;
+        if (float.IsNaN(t1x)) t1x = origin.X >= minX && origin.X <= maxX ? float.PositiveInfinity : float.NegativeInfinity;
+        float tMin = MathF.Min(t0x, t1x);
+        float tMax = MathF.Max(t0x, t1x);
+
+        float t0y = (minY - origin.Y) * invDirY;
+        float t1y = (maxY - origin.Y) * invDirY;
+        if (float.IsNaN(t0y)) t0y = origin.Y >= minY && origin.Y <= maxY ? float.NegativeInfinity : float.PositiveInfinity;
+        if (float.IsNaN(t1y)) t1y = origin.Y >= minY && origin.Y <= maxY ? float.PositiveInfinity : float.NegativeInfinity;
+        tMin = MathF.Max(tMin, MathF.Min(t0y, t1y));
+        tMax = MathF.Min(tMax, MathF.Max(t0y, t1y));
+
+        float t0z = (minZ - origin.Z) * invDirZ;
+        float t1z = (maxZ - origin.Z) * invDirZ;
+        if (float.IsNaN(t0z)) t0z = origin.Z >= minZ && origin.Z <= maxZ ? float.NegativeInfinity : float.PositiveInfinity;
+        if (float.IsNaN(t1z)) t1z = origin.Z >= minZ && origin.Z <= maxZ ? float.PositiveInfinity : float.NegativeInfinity;
+        tMin = MathF.Max(tMin, MathF.Min(t0z, t1z));
+        tMax = MathF.Min(tMax, MathF.Max(t0z, t1z));
+
+        tEnter = tMin;
+        return tMax >= MathF.Max(tMin, 0f) && tMin <= maxDist;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector3 TransformNormalInverseTranspose(Vector3 localNormal, in Matrix4x4 invWorld)
+    {
+        // Row-vector convention: worldNormal = localNormal * transpose(invWorld)
+        float x = localNormal.X * invWorld.M11 + localNormal.Y * invWorld.M12 + localNormal.Z * invWorld.M13;
+        float y = localNormal.X * invWorld.M21 + localNormal.Y * invWorld.M22 + localNormal.Z * invWorld.M23;
+        float z = localNormal.X * invWorld.M31 + localNormal.Y * invWorld.M32 + localNormal.Z * invWorld.M33;
+        var n = new Vector3(x, y, z);
+        float lenSq = n.LengthSquared();
+        return lenSq > 1e-12f ? n / MathF.Sqrt(lenSq) : Vector3.UnitY;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static float ExtractMaxScale(in Matrix4x4 m)
+    {
+        float sx = MathF.Sqrt(m.M11 * m.M11 + m.M12 * m.M12 + m.M13 * m.M13);
+        float sy = MathF.Sqrt(m.M21 * m.M21 + m.M22 * m.M22 + m.M23 * m.M23);
+        float sz = MathF.Sqrt(m.M31 * m.M31 + m.M32 * m.M32 + m.M33 * m.M33);
+        float mx = MathF.Max(sx, MathF.Max(sy, sz));
+        return float.IsFinite(mx) && mx > 1e-6f ? mx : 1f;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static float ExtractMinScale(in Matrix4x4 m)
+    {
+        float sx = MathF.Sqrt(m.M11 * m.M11 + m.M12 * m.M12 + m.M13 * m.M13);
+        float sy = MathF.Sqrt(m.M21 * m.M21 + m.M22 * m.M22 + m.M23 * m.M23);
+        float sz = MathF.Sqrt(m.M31 * m.M31 + m.M32 * m.M32 + m.M33 * m.M33);
+        float mn = MathF.Min(sx, MathF.Min(sy, sz));
+        return float.IsFinite(mn) && mn > 1e-6f ? mn : 1f;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint EncodeMorton30(uint x, uint y, uint z) =>
+        (ExpandBits10(x) << 2) | (ExpandBits10(y) << 1) | ExpandBits10(z);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ExpandBits10(uint v)
+    {
+        v = (v | (v << 16)) & 0x030000FFu;
+        v = (v | (v << 8)) & 0x0300F00Fu;
+        v = (v | (v << 4)) & 0x030C30C3u;
+        v = (v | (v << 2)) & 0x09249249u;
+        return v;
+    }
+
+    internal static void RadixSortMorton30(uint[] codes, int[] slots, uint[] scratchCodes, int[] scratchSlots, int count)
+    {
+        Span<int> counts = stackalloc int[1024];
+        uint[] srcCodes = codes;
+        int[] srcSlots = slots;
+        uint[] dstCodes = scratchCodes;
+        int[] dstSlots = scratchSlots;
+
+        for (int pass = 0; pass < 3; pass++)
+        {
+            int shift = pass * 10;
+            counts.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                counts[(int)((srcCodes[i] >> shift) & 1023u)]++;
+            }
+
+            int sum = 0;
+            for (int b = 0; b < 1024; b++)
+            {
+                int c = counts[b];
+                counts[b] = sum;
+                sum += c;
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                uint code = srcCodes[i];
+                int bucket = (int)((code >> shift) & 1023u);
+                int dst = counts[bucket]++;
+                dstCodes[dst] = code;
+                dstSlots[dst] = srcSlots[i];
+            }
+
+            (srcCodes, dstCodes) = (dstCodes, srcCodes);
+            (srcSlots, dstSlots) = (dstSlots, srcSlots);
+        }
+
+        if (!ReferenceEquals(srcCodes, codes))
+        {
+            Array.Copy(srcCodes, 0, codes, 0, count);
+            Array.Copy(srcSlots, 0, slots, 0, count);
+        }
+    }
+
+    internal static int FindMortonSplit(uint[] mortonCodes, int first, int last)
+    {
+        uint firstCode = mortonCodes[first];
+        uint lastCode = mortonCodes[last];
+        if (firstCode == lastCode)
+        {
+            return (first + last + 1) >> 1;
+        }
+
+        int commonPrefix = BitOperations.LeadingZeroCount(firstCode ^ lastCode);
+        int split = first;
+        int step = last - first;
+        do
+        {
+            step = (step + 1) >> 1;
+            int newSplit = split + step;
+            if (newSplit < last)
+            {
+                uint splitCode = mortonCodes[newSplit];
+                int splitPrefix = BitOperations.LeadingZeroCount(firstCode ^ splitCode);
+                if (splitPrefix > commonPrefix)
+                {
+                    split = newSplit;
+                }
+            }
+        }
+        while (step > 1);
+
+        int result = split + 1;
+        if (result <= first || result > last)
+        {
+            return (first + last + 1) >> 1;
+        }
+        return result;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        ReturnPool(ref _minX);
+        ReturnPool(ref _minY);
+        ReturnPool(ref _minZ);
+        ReturnPool(ref _maxX);
+        ReturnPool(ref _maxY);
+        ReturnPool(ref _maxZ);
+        ReturnPool(ref _shapeTypes);
+        ReturnPool(ref _flags);
+        ReturnPool(ref _layers);
+        ReturnPool(ref _payloadIndices);
+        ReturnPool(ref _sourceItemIndices);
+
+        ReturnPool(ref _boxes);
+        ReturnPool(ref _spheres);
+        ReturnPool(ref _capsules);
+        ReturnPool(ref _meshInstances);
+        ReturnPool(ref _terrainInstances);
+
+        if (_meshBvhs != null)
+        {
+            for (int i = 0; i < _meshBvhCount; i++)
+            {
+                _meshBvhs[i]?.Dispose();
+                _meshBvhs[i] = null!;
+            }
+            _meshBvhs = null;
+        }
+
+        if (_terrainAssets != null)
+        {
+            for (int i = 0; i < _terrainAssetCount; i++)
+            {
+                _terrainAssets[i]?.Dispose();
+                _terrainAssets[i] = null!;
+            }
+            _terrainAssets = null;
+        }
+
+        ReturnPool(ref _nodes);
+        ReturnPool(ref _orderedSlots);
+
+        _colliderCount = 0;
+        _boxCount = 0;
+        _sphereCount = 0;
+        _capsuleCount = 0;
+        _meshInstanceCount = 0;
+        _terrainInstanceCount = 0;
+        _meshBvhCount = 0;
+        _terrainAssetCount = 0;
+        _nodeCount = 0;
+        _totalMeshTriangles = 0;
+    }
+
+    private static void ReturnPool<T>(ref T[]? arr) where T : unmanaged
+    {
+        if (arr != null)
+        {
+            Scene3DMemoryLessPool.Return(arr);
+            arr = null;
+        }
+    }
+}
+
+/// <summary>
+/// Pooled builder for constructing a <see cref="Scene3DColliderIndex"/> with zero artificial caps.
+/// Transfers pooled buffers directly to the built index; if disposed before <see cref="Build"/>,
+/// all rented buffers are cleanly returned to <see cref="ArrayPool{T}.Shared"/>.
+/// </summary>
+public sealed class Scene3DColliderIndexBuilder : IDisposable
+{
+    private float[]? _minX;
+    private float[]? _minY;
+    private float[]? _minZ;
+    private float[]? _maxX;
+    private float[]? _maxY;
+    private float[]? _maxZ;
+    private byte[]? _shapeTypes;
+    private byte[]? _flags;
+    private byte[]? _layers;
+    private int[]? _payloadIndices;
+    private int[]? _sourceItemIndices;
+    private int _count;
+
+    private Scene3DBoxColliderData[]? _boxes;
+    private int _boxCount;
+    private Scene3DSphereColliderData[]? _spheres;
+    private int _sphereCount;
+    private Scene3DCapsuleColliderData[]? _capsules;
+    private int _capsuleCount;
+    private Scene3DMeshColliderInstanceData[]? _meshInstances;
+    private int _meshInstanceCount;
+    private Scene3DTerrainColliderInstanceData[]? _terrainInstances;
+    private int _terrainInstanceCount;
+
+    private readonly List<CompactMeshColliderBvh> _meshBvhs = new();
+    private readonly List<Scene3DTerrainColliderAsset> _terrainAssets = new();
+    private long _totalMeshTriangles;
+
+    private Vector3 _boundsMin = new(float.PositiveInfinity);
+    private Vector3 _boundsMax = new(float.NegativeInfinity);
+    private bool _built;
+
+    public Scene3DColliderIndexBuilder(int initialCapacity = 64)
+    {
+        int cap = Math.Max(16, initialCapacity);
+        _minX = Scene3DMemoryLessPool.Rent<float>(cap);
+        _minY = Scene3DMemoryLessPool.Rent<float>(cap);
+        _minZ = Scene3DMemoryLessPool.Rent<float>(cap);
+        _maxX = Scene3DMemoryLessPool.Rent<float>(cap);
+        _maxY = Scene3DMemoryLessPool.Rent<float>(cap);
+        _maxZ = Scene3DMemoryLessPool.Rent<float>(cap);
+        _shapeTypes = Scene3DMemoryLessPool.Rent<byte>(cap);
+        _flags = Scene3DMemoryLessPool.Rent<byte>(cap);
+        _layers = Scene3DMemoryLessPool.Rent<byte>(cap);
+        _payloadIndices = Scene3DMemoryLessPool.Rent<int>(cap);
+        _sourceItemIndices = Scene3DMemoryLessPool.Rent<int>(cap);
+    }
+
+    public int RegisterMeshColliderBvh(CompactMeshColliderBvh bvh)
+    {
+        ArgumentNullException.ThrowIfNull(bvh);
+        int idx = _meshBvhs.Count;
+        _meshBvhs.Add(bvh);
+        _totalMeshTriangles += bvh.TriangleCount;
+        return idx;
+    }
+
+    public int RegisterTerrainAsset(Scene3DTerrainColliderAsset asset)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        int idx = _terrainAssets.Count;
+        _terrainAssets.Add(asset);
+        return idx;
+    }
+
+    public void AddBoxCollider(
+        Vector3 localCenter,
+        Vector3 localHalfExtents,
+        in Matrix4x4 worldMatrix,
+        int layer = 0,
+        bool isActive = true,
+        bool isTrigger = false,
+        int sourceItemIndex = -1,
+        bool isVisualFallback = false)
+    {
+        if (!Matrix4x4.Invert(worldMatrix, out var invWorld))
+            return;
+        var half = Vector3.Max(Vector3.Abs(localHalfExtents), new Vector3(1e-4f));
+        Scene3DSceneBuilder.TransformAabb(localCenter - half, localCenter + half, worldMatrix, out var wMin, out var wMax);
+        if (!IsFiniteAabb(wMin, wMax)) return;
+
+        EnsureTypedCapacity(ref _boxes, _boxCount + 1);
+        int payloadIdx = _boxCount++;
+        _boxes![payloadIdx] = new Scene3DBoxColliderData(localCenter, half, in worldMatrix, in invWorld);
+        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Box, BuildFlags(isActive, isTrigger, isVisualFallback), layer, payloadIdx, sourceItemIndex);
+    }
+
+    public void AddSphereCollider(
+        Vector3 localCenter,
+        float localRadius,
+        in Matrix4x4 worldMatrix,
+        int layer = 0,
+        bool isActive = true,
+        bool isTrigger = false,
+        int sourceItemIndex = -1)
+    {
+        if (!float.IsFinite(localRadius) || localRadius <= 1e-5f || !Matrix4x4.Invert(worldMatrix, out var invWorld))
+            return;
+        var worldCenter = Vector3.Transform(localCenter, worldMatrix);
+        float maxScale = Scene3DColliderIndex.ExtractMaxScale(in worldMatrix);
+        float worldRadius = localRadius * maxScale;
+        var rVec = new Vector3(worldRadius);
+        var wMin = worldCenter - rVec;
+        var wMax = worldCenter + rVec;
+        if (!IsFiniteAabb(wMin, wMax)) return;
+
+        EnsureTypedCapacity(ref _spheres, _sphereCount + 1);
+        int payloadIdx = _sphereCount++;
+        _spheres![payloadIdx] = new Scene3DSphereColliderData(localCenter, localRadius, worldCenter, worldRadius, in worldMatrix, in invWorld);
+        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Sphere, BuildFlags(isActive, isTrigger, false), layer, payloadIdx, sourceItemIndex);
+    }
+
+    public void AddCapsuleCollider(
+        Vector3 localCenter,
+        float localRadius,
+        float localHeight,
+        byte direction,
+        in Matrix4x4 worldMatrix,
+        int layer = 0,
+        bool isActive = true,
+        bool isTrigger = false,
+        int sourceItemIndex = -1)
+    {
+        if (!float.IsFinite(localRadius) || localRadius <= 1e-5f || !float.IsFinite(localHeight) || !Matrix4x4.Invert(worldMatrix, out var invWorld))
+            return;
+
+        float halfCyl = MathF.Max(0f, localHeight * 0.5f - localRadius);
+        var axis = direction switch
+        {
+            0 => Vector3.UnitX,
+            2 => Vector3.UnitZ,
+            _ => Vector3.UnitY
+        };
+        var p0 = localCenter - axis * halfCyl;
+        var p1 = localCenter + axis * halfCyl;
+        var lMin = Vector3.Min(p0, p1) - new Vector3(localRadius);
+        var lMax = Vector3.Max(p0, p1) + new Vector3(localRadius);
+        Scene3DSceneBuilder.TransformAabb(lMin, lMax, worldMatrix, out var wMin, out var wMax);
+        if (!IsFiniteAabb(wMin, wMax)) return;
+
+        EnsureTypedCapacity(ref _capsules, _capsuleCount + 1);
+        int payloadIdx = _capsuleCount++;
+        _capsules![payloadIdx] = new Scene3DCapsuleColliderData(p0, p1, localRadius, direction, in worldMatrix, in invWorld);
+        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Capsule, BuildFlags(isActive, isTrigger, false), layer, payloadIdx, sourceItemIndex);
+    }
+
+    public void AddMeshColliderInstance(
+        int bvhAssetIndex,
+        in Matrix4x4 worldMatrix,
+        int layer = 0,
+        bool isActive = true,
+        bool isTrigger = false,
+        bool isVisualFallback = false,
+        int sourceItemIndex = -1)
+    {
+        if ((uint)bvhAssetIndex >= (uint)_meshBvhs.Count || !Matrix4x4.Invert(worldMatrix, out var invWorld))
+            return;
+        var bvh = _meshBvhs[bvhAssetIndex];
+        Scene3DSceneBuilder.TransformAabb(bvh.LocalMin, bvh.LocalMax, worldMatrix, out var wMin, out var wMax);
+        if (!IsFiniteAabb(wMin, wMax)) return;
+
+        float maxScale = Scene3DColliderIndex.ExtractMaxScale(in worldMatrix);
+        float minScale = Scene3DColliderIndex.ExtractMinScale(in worldMatrix);
+        EnsureTypedCapacity(ref _meshInstances, _meshInstanceCount + 1);
+        int payloadIdx = _meshInstanceCount++;
+        _meshInstances![payloadIdx] = new Scene3DMeshColliderInstanceData(bvhAssetIndex, maxScale, minScale, in worldMatrix, in invWorld);
+        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Mesh, BuildFlags(isActive, isTrigger, isVisualFallback), layer, payloadIdx, sourceItemIndex);
+    }
+
+    public void AddTerrainColliderInstance(
+        int terrainAssetIndex,
+        in Matrix4x4 worldMatrix,
+        int layer = 0,
+        bool isActive = true,
+        bool isTrigger = false,
+        int sourceItemIndex = -1)
+    {
+        if ((uint)terrainAssetIndex >= (uint)_terrainAssets.Count || !Matrix4x4.Invert(worldMatrix, out var invWorld))
+            return;
+        var asset = _terrainAssets[terrainAssetIndex];
+        Scene3DSceneBuilder.TransformAabb(asset.LocalMin, asset.LocalMax, worldMatrix, out var wMin, out var wMax);
+        if (!IsFiniteAabb(wMin, wMax)) return;
+
+        EnsureTypedCapacity(ref _terrainInstances, _terrainInstanceCount + 1);
+        int payloadIdx = _terrainInstanceCount++;
+        _terrainInstances![payloadIdx] = new Scene3DTerrainColliderInstanceData(terrainAssetIndex, in worldMatrix, in invWorld);
+        AddBroadPhaseEntry(wMin, wMax, Scene3DColliderShapeType.Terrain, BuildFlags(isActive, isTrigger, false), layer, payloadIdx, sourceItemIndex);
+    }
+
+    public Scene3DColliderIndex Build()
+    {
+        if (_built) throw new InvalidOperationException("Scene3DColliderIndexBuilder.Build() can only be called once.");
+        _built = true;
+
+        var bMin = _count > 0 ? _boundsMin : Vector3.Zero;
+        var bMax = _count > 0 ? _boundsMax : Vector3.Zero;
+
+        var index = new Scene3DColliderIndex(
+            _minX!, _minY!, _minZ!,
+            _maxX!, _maxY!, _maxZ!,
+            _shapeTypes!, _flags!, _layers!,
+            _payloadIndices!, _sourceItemIndices!, _count,
+            _boxes, _boxCount,
+            _spheres, _sphereCount,
+            _capsules, _capsuleCount,
+            _meshInstances, _meshInstanceCount,
+            _terrainInstances, _terrainInstanceCount,
+            _meshBvhs.Count > 0 ? _meshBvhs.ToArray() : null, _meshBvhs.Count, _totalMeshTriangles,
+            _terrainAssets.Count > 0 ? _terrainAssets.ToArray() : null, _terrainAssets.Count,
+            bMin, bMax);
+
+        // Ownership transferred to Scene3DColliderIndex
+        _minX = _minY = _minZ = _maxX = _maxY = _maxZ = null;
+        _shapeTypes = _flags = _layers = null;
+        _payloadIndices = _sourceItemIndices = null;
+        _boxes = null; _spheres = null; _capsules = null; _meshInstances = null; _terrainInstances = null;
+        _meshBvhs.Clear();
+        _terrainAssets.Clear();
+        return index;
+    }
+
+    private void AddBroadPhaseEntry(
+        Vector3 wMin, Vector3 wMax, Scene3DColliderShapeType shape,
+        Scene3DColliderFlags flags, int layer, int payloadIdx, int sourceItemIndex)
+    {
+        EnsureBroadPhaseCapacity(_count + 1);
+        int i = _count++;
+        _minX![i] = wMin.X; _minY![i] = wMin.Y; _minZ![i] = wMin.Z;
+        _maxX![i] = wMax.X; _maxY![i] = wMax.Y; _maxZ![i] = wMax.Z;
+        _shapeTypes![i] = (byte)shape;
+        _flags![i] = (byte)flags;
+        _layers![i] = (byte)Math.Clamp(layer, 0, 31);
+        _payloadIndices![i] = payloadIdx;
+        _sourceItemIndices![i] = sourceItemIndex;
+        _boundsMin = Vector3.Min(_boundsMin, wMin);
+        _boundsMax = Vector3.Max(_boundsMax, wMax);
+    }
+
+    private static Scene3DColliderFlags BuildFlags(bool isActive, bool isTrigger, bool isVisualFallback)
+    {
+        var f = Scene3DColliderFlags.None;
+        if (isActive) f |= Scene3DColliderFlags.IsActive;
+        if (isTrigger) f |= Scene3DColliderFlags.IsTrigger;
+        if (isVisualFallback) f |= Scene3DColliderFlags.IsVisualFallback;
+        return f;
+    }
+
+    private static bool IsFiniteAabb(Vector3 min, Vector3 max) =>
+        float.IsFinite(min.X) && float.IsFinite(min.Y) && float.IsFinite(min.Z)
+        && float.IsFinite(max.X) && float.IsFinite(max.Y) && float.IsFinite(max.Z);
+
+    private void EnsureBroadPhaseCapacity(int required)
+    {
+        if (required <= _minX!.Length) return;
+        int nextCap = Math.Max(required, _minX.Length * 2);
+        GrowPool(ref _minX, _count, nextCap);
+        GrowPool(ref _minY, _count, nextCap);
+        GrowPool(ref _minZ, _count, nextCap);
+        GrowPool(ref _maxX, _count, nextCap);
+        GrowPool(ref _maxY, _count, nextCap);
+        GrowPool(ref _maxZ, _count, nextCap);
+        GrowPool(ref _shapeTypes, _count, nextCap);
+        GrowPool(ref _flags, _count, nextCap);
+        GrowPool(ref _layers, _count, nextCap);
+        GrowPool(ref _payloadIndices, _count, nextCap);
+        GrowPool(ref _sourceItemIndices, _count, nextCap);
+    }
+
+    private static void EnsureTypedCapacity<T>(ref T[]? arr, int required) where T : unmanaged
+    {
+        if (arr == null)
+        {
+            arr = Scene3DMemoryLessPool.Rent<T>(Math.Max(16, required));
+            return;
+        }
+        if (required <= arr.Length) return;
+        int nextCap = Math.Max(required, arr.Length * 2);
+        GrowPool(ref arr, required - 1, nextCap);
+    }
+
+    private static void GrowPool<T>(ref T[]? arr, int copyCount, int newCap) where T : unmanaged
+    {
+        var next = Scene3DMemoryLessPool.Rent<T>(newCap);
+        if (arr != null)
+        {
+            if (copyCount > 0) Array.Copy(arr, 0, next, 0, copyCount);
+            Scene3DMemoryLessPool.Return(arr);
+        }
+        arr = next;
+    }
+
+    public void Dispose()
+    {
+        if (_built) return;
+        _built = true;
+        ReturnPool(ref _minX); ReturnPool(ref _minY); ReturnPool(ref _minZ);
+        ReturnPool(ref _maxX); ReturnPool(ref _maxY); ReturnPool(ref _maxZ);
+        ReturnPool(ref _shapeTypes); ReturnPool(ref _flags); ReturnPool(ref _layers);
+        ReturnPool(ref _payloadIndices); ReturnPool(ref _sourceItemIndices);
+        ReturnPool(ref _boxes); ReturnPool(ref _spheres); ReturnPool(ref _capsules);
+        ReturnPool(ref _meshInstances); ReturnPool(ref _terrainInstances);
+        for (int i = 0; i < _meshBvhs.Count; i++) _meshBvhs[i].Dispose();
+        for (int i = 0; i < _terrainAssets.Count; i++) _terrainAssets[i].Dispose();
+        _meshBvhs.Clear();
+        _terrainAssets.Clear();
+    }
+
+    private static void ReturnPool<T>(ref T[]? arr) where T : unmanaged
+    {
+        if (arr != null)
+        {
+            Scene3DMemoryLessPool.Return(arr);
+            arr = null;
+        }
+    }
+}

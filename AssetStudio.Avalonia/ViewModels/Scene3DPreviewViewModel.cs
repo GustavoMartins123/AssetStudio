@@ -103,6 +103,19 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private string _selectedItemFeaturesText = string.Empty;
     private bool _isTransformGizmoActive;
     private Scene3DGizmoSpace _gizmoSpace = Scene3DGizmoSpace.World;
+    private bool _isWalkModeEnabled;
+    private bool _isThirdPersonWalkCamera = true;
+    private double _walkCapsuleHeight = 1.75;
+    private double _walkCapsuleRadius = 0.35;
+    private double _walkMoveSpeed = 4.5;
+    private double _walkStepOffset = 0.35;
+    private bool _walkUseVisualMeshFallback = true;
+    private bool _showColliderOverlay;
+    private bool _showVolumeOverlay;
+    private bool _showCameraOverlay;
+    private bool _showLightOverlay;
+    private int _selectedMeshDebugModeIndex;
+    private string _walkStatusText = string.Empty;
 
     public Scene3DPreviewViewModel()
         : this(isShaderViewAvailable: null)
@@ -267,6 +280,12 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ToggleGizmoSpaceCommand = new RelayCommand(
             () => GizmoSpaceChangedRequested?.Invoke(_gizmoSpace == Scene3DGizmoSpace.Local ? Scene3DGizmoSpace.World : Scene3DGizmoSpace.Local),
             () => _isTransformGizmoActive);
+        ToggleWalkModeCommand = new RelayCommand(
+            () => IsWalkModeEnabled = !IsWalkModeEnabled,
+            () => CanUseWalkMode);
+        ToggleWalkPerspectiveCommand = new RelayCommand(
+            () => IsThirdPersonWalkCamera = !IsThirdPersonWalkCamera,
+            () => IsWalkModeEnabled);
     }
 
     public event Action? FiltersChanged;
@@ -293,6 +312,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action<bool>? ShaderViewToggled;
     public event Action? ShaderViewSceneResetRequested;
     public event Action? ShaderOptionsChanged;
+    public event Action<bool>? WalkModeChanged;
+    public event Action? WalkSettingsChanged;
+    public event Action? SpatialOverlaysChanged;
+    public event Action<Scene3DMeshDebugMode>? MeshDebugModeChanged;
 
     private bool? _useOriginalShaders;
     private bool _enableShadows = true;
@@ -671,6 +694,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     private void ExitSceneModeCore()
     {
+        ResetWalkAndOverlayState();
         ClearSelectionCore(raiseClearedEvent: true);
         IsLoading = false;
         IsSceneModeActive = false;
@@ -688,6 +712,17 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         "Normals",
         "Shading Heatmap"
     };
+
+    public IReadOnlyList<string> MeshDebugModeOptions { get; } = new[]
+    {
+        "Debug: Off",
+        "UVs",
+        "Tangents",
+        "Bone Weights"
+    };
+
+    public RelayCommand ToggleWalkModeCommand { get; }
+    public RelayCommand ToggleWalkPerspectiveCommand { get; }
 
     public ICommand ResetCameraCommand { get; }
     public ICommand SelectAllLayersCommand { get; }
@@ -820,6 +855,273 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public string CameraRendererOverrideText => IsSceneModeActive && SelectedCamera.Camera?.Renderer is { Length: > 0 } name &&
         name != _currentSnapshot?.Environment?.DefaultRenderer ? $"  • Camera renderer: {name}" : string.Empty;
     public bool CanUseFreeCamera => (IsStudioCamera || ForcePerspective) && !UsesPlanarNavigation;
+    public bool CanUseWalkMode => CanUseFreeCamera;
+
+    public bool IsWalkModeEnabled
+    {
+        get => _isWalkModeEnabled;
+        set
+        {
+            bool effective = value && CanUseWalkMode;
+            if (SetProperty(ref _isWalkModeEnabled, effective))
+            {
+                OnPropertyChanged(nameof(CameraModeBadgeText));
+                OnPropertyChanged(nameof(WalkPerspectiveLabel));
+                ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
+                WalkModeChanged?.Invoke(effective);
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool IsThirdPersonWalkCamera
+    {
+        get => _isThirdPersonWalkCamera;
+        set
+        {
+            if (SetProperty(ref _isThirdPersonWalkCamera, value))
+            {
+                OnPropertyChanged(nameof(WalkPerspectiveLabel));
+                OnPropertyChanged(nameof(CameraModeBadgeText));
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public string WalkPerspectiveLabel => _isThirdPersonWalkCamera ? "3rd Person" : "1st Person";
+
+    public double WalkCapsuleHeight
+    {
+        get => _walkCapsuleHeight;
+        set
+        {
+            double clamped = Math.Clamp(double.IsFinite(value) ? value : 1.75, 0.6, 5.0);
+            if (SetProperty(ref _walkCapsuleHeight, clamped))
+            {
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public double WalkCapsuleRadius
+    {
+        get => _walkCapsuleRadius;
+        set
+        {
+            double clamped = Math.Clamp(double.IsFinite(value) ? value : 0.35, 0.12, 1.5);
+            if (SetProperty(ref _walkCapsuleRadius, clamped))
+            {
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public double WalkMoveSpeed
+    {
+        get => _walkMoveSpeed;
+        set
+        {
+            double clamped = Math.Clamp(double.IsFinite(value) ? value : 4.5, 0.5, 40.0);
+            if (SetProperty(ref _walkMoveSpeed, clamped))
+            {
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public double WalkStepOffset
+    {
+        get => _walkStepOffset;
+        set
+        {
+            double clamped = Math.Clamp(double.IsFinite(value) ? value : 0.35, 0.0, 1.2);
+            if (SetProperty(ref _walkStepOffset, clamped))
+            {
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool WalkUseVisualMeshFallback
+    {
+        get => _walkUseVisualMeshFallback;
+        set
+        {
+            if (SetProperty(ref _walkUseVisualMeshFallback, value))
+            {
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public string WalkStatusText
+    {
+        get => _walkStatusText;
+        private set
+        {
+            if (SetProperty(ref _walkStatusText, value ?? string.Empty))
+            {
+                OnPropertyChanged(nameof(HasWalkStatusText));
+            }
+        }
+    }
+
+    public bool HasWalkStatusText => _isWalkModeEnabled && !string.IsNullOrEmpty(_walkStatusText);
+
+    public void UpdateWalkStatus(string text)
+    {
+        WalkStatusText = text ?? string.Empty;
+        OnPropertyChanged(nameof(HasWalkStatusText));
+    }
+
+    public bool ShowColliderOverlay
+    {
+        get => _showColliderOverlay;
+        set
+        {
+            if (SetProperty(ref _showColliderOverlay, value))
+            {
+                OnPropertyChanged(nameof(ActiveSpatialOverlayFlags));
+                OnPropertyChanged(nameof(HasActiveSpatialOverlays));
+                SpatialOverlaysChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool ShowVolumeOverlay
+    {
+        get => _showVolumeOverlay;
+        set
+        {
+            if (SetProperty(ref _showVolumeOverlay, value))
+            {
+                OnPropertyChanged(nameof(ActiveSpatialOverlayFlags));
+                OnPropertyChanged(nameof(HasActiveSpatialOverlays));
+                SpatialOverlaysChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool ShowCameraOverlay
+    {
+        get => _showCameraOverlay;
+        set
+        {
+            if (SetProperty(ref _showCameraOverlay, value))
+            {
+                OnPropertyChanged(nameof(ActiveSpatialOverlayFlags));
+                OnPropertyChanged(nameof(HasActiveSpatialOverlays));
+                SpatialOverlaysChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public bool ShowLightOverlay
+    {
+        get => _showLightOverlay;
+        set
+        {
+            if (SetProperty(ref _showLightOverlay, value))
+            {
+                OnPropertyChanged(nameof(ActiveSpatialOverlayFlags));
+                OnPropertyChanged(nameof(HasActiveSpatialOverlays));
+                SpatialOverlaysChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public Scene3DSpatialOverlayFlags ActiveSpatialOverlayFlags
+    {
+        get
+        {
+            var flags = Scene3DSpatialOverlayFlags.None;
+            if (_showColliderOverlay) flags |= Scene3DSpatialOverlayFlags.Colliders;
+            if (_showVolumeOverlay) flags |= Scene3DSpatialOverlayFlags.Volumes;
+            if (_showCameraOverlay) flags |= Scene3DSpatialOverlayFlags.Cameras;
+            if (_showLightOverlay) flags |= Scene3DSpatialOverlayFlags.Lights;
+            return flags;
+        }
+    }
+
+    public bool HasActiveSpatialOverlays => ActiveSpatialOverlayFlags != Scene3DSpatialOverlayFlags.None;
+
+    public int SelectedMeshDebugModeIndex
+    {
+        get => _selectedMeshDebugModeIndex;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, MeshDebugModeOptions.Count - 1);
+            if (SetProperty(ref _selectedMeshDebugModeIndex, clamped))
+            {
+                OnPropertyChanged(nameof(MeshDebugMode));
+                OnPropertyChanged(nameof(IsMeshDebugModeActive));
+                OnPropertyChanged(nameof(MeshDebugLegendText));
+                MeshDebugModeChanged?.Invoke(MeshDebugMode);
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public Scene3DMeshDebugMode MeshDebugMode => (Scene3DMeshDebugMode)_selectedMeshDebugModeIndex;
+    public bool IsMeshDebugModeActive => _selectedMeshDebugModeIndex != 0;
+
+    public string MeshDebugLegendText => MeshDebugMode switch
+    {
+        Scene3DMeshDebugMode.Uvs => "UV Debug: R=U · G=V · Checkerboard = UV0 tiling & stretching",
+        Scene3DMeshDebugMode.Tangents => "Tangents Debug: RGB = World Tangent [-1..1] → [0..1] (brighter = +handedness)",
+        Scene3DMeshDebugMode.BoneWeights => "Bone Weights Debug: Per-bone color blend on skinned meshes · Slate = unskinned",
+        _ => string.Empty
+    };
+
+    private void ResetWalkAndOverlayState()
+    {
+        if (_isWalkModeEnabled)
+        {
+            _isWalkModeEnabled = false;
+            OnPropertyChanged(nameof(IsWalkModeEnabled));
+            OnPropertyChanged(nameof(CameraModeBadgeText));
+            OnPropertyChanged(nameof(HasWalkStatusText));
+            ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
+            WalkModeChanged?.Invoke(false);
+        }
+        WalkStatusText = string.Empty;
+
+        bool hadOverlays = HasActiveSpatialOverlays;
+        _showColliderOverlay = false;
+        _showVolumeOverlay = false;
+        _showCameraOverlay = false;
+        _showLightOverlay = false;
+        if (hadOverlays)
+        {
+            OnPropertyChanged(nameof(ShowColliderOverlay));
+            OnPropertyChanged(nameof(ShowVolumeOverlay));
+            OnPropertyChanged(nameof(ShowCameraOverlay));
+            OnPropertyChanged(nameof(ShowLightOverlay));
+            OnPropertyChanged(nameof(ActiveSpatialOverlayFlags));
+            OnPropertyChanged(nameof(HasActiveSpatialOverlays));
+            SpatialOverlaysChanged?.Invoke();
+        }
+
+        if (_selectedMeshDebugModeIndex != 0)
+        {
+            _selectedMeshDebugModeIndex = 0;
+            OnPropertyChanged(nameof(SelectedMeshDebugModeIndex));
+            OnPropertyChanged(nameof(MeshDebugMode));
+            OnPropertyChanged(nameof(IsMeshDebugModeActive));
+            OnPropertyChanged(nameof(MeshDebugLegendText));
+            MeshDebugModeChanged?.Invoke(Scene3DMeshDebugMode.None);
+        }
+    }
 
     public Scene3DCameraChoice SelectedCamera
     {
@@ -834,7 +1136,17 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     private void NotifyViewChanged()
     {
+        if (!CanUseWalkMode && _isWalkModeEnabled)
+        {
+            _isWalkModeEnabled = false;
+            OnPropertyChanged(nameof(IsWalkModeEnabled));
+            OnPropertyChanged(nameof(HasWalkStatusText));
+            ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
+            WalkModeChanged?.Invoke(false);
+        }
         OnPropertyChanged(nameof(CanUseFreeCamera));
+        OnPropertyChanged(nameof(CanUseWalkMode));
+        ToggleWalkModeCommand.NotifyCanExecuteChanged();
         OnPropertyChanged(nameof(CameraRendererOverrideText));
         OnPropertyChanged(nameof(CameraModeBadgeText));
         CameraChanged?.Invoke();
@@ -842,7 +1154,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public bool IsStudioCamera => SelectedCamera.Camera == null;
     public string CameraModeBadgeText => UsesPlanarNavigation ? "2D · Pan / Zoom" :
-        SelectedCamera.Camera?.Name ?? (_isFreeCameraEnabled ? "Free Cam (WASD+QE)" : "Orbit Cam");
+        _isWalkModeEnabled
+            ? (_isThirdPersonWalkCamera ? "Walk 3rd-Person (WASD+Space+V)" : "Walk 1st-Person (WASD+Space+V)")
+            : (SelectedCamera.Camera?.Name ?? (_isFreeCameraEnabled ? "Free Cam (WASD+QE)" : "Orbit Cam"));
 
     public bool EnableFrustumCulling
     {
@@ -1373,6 +1687,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public void ClearScene(bool clearProjectCameras = false)
     {
+        ResetWalkAndOverlayState();
         ClearSelectionCore(raiseClearedEvent: false);
         _currentSnapshot = null;
         if (clearProjectCameras) _projectCameras.Clear();

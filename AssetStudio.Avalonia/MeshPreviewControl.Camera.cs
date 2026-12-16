@@ -318,6 +318,25 @@ namespace AssetStudio.Avalonia
                             RequestNextFrameRendering();
                         }
                     }
+                    else if (IsWalkModeActive)
+                    {
+                        if (isLeft || isRight)
+                        {
+                            float sens = NavigationCamera.LookSensitivity;
+                            sceneWalkController.RotateLook(dx * sens, dy * sens);
+                            sceneWalkController.ComputeCameraPose(sceneColliderIndex, GetActiveWalkColliderFilter(), out var eye, out _, out _);
+                            activeSceneViewModel?.UpdateCameraReadout(eye);
+                            if (sceneWalkController.IsPhysicsActive)
+                            {
+                                EnsureSceneFlyTimerRunning();
+                            }
+                            if (dx != 0f || dy != 0f)
+                            {
+                                NotifySceneCameraMoved(pointerDrag: true);
+                            }
+                            RequestNextFrameRendering();
+                        }
+                    }
                     else if (IsFreeCameraActive)
                     {
                         if (isLeft || isRight)
@@ -397,6 +416,28 @@ namespace AssetStudio.Avalonia
                     scenePlanarCamera.Zoom(delta);
                     NotifySceneCameraMoved();
                 }
+                else if (IsWalkModeActive)
+                {
+                    if (sceneWalkController.IsThirdPerson)
+                    {
+                        sceneWalkController.AdjustThirdPersonDistance(delta);
+                        sceneWalkController.ComputeCameraPose(sceneColliderIndex, GetActiveWalkColliderFilter(), out var eye, out _, out _);
+                        activeSceneViewModel?.UpdateCameraReadout(eye);
+                        if (sceneWalkController.IsPhysicsActive)
+                        {
+                            EnsureSceneFlyTimerRunning();
+                        }
+                        if (delta != 0f)
+                        {
+                            NotifySceneCameraMoved();
+                        }
+                    }
+                    else if (activeSceneViewModel != null)
+                    {
+                        float factor = delta > 0 ? 1.15f : 0.87f;
+                        activeSceneViewModel.WalkMoveSpeed = Math.Clamp(activeSceneViewModel.WalkMoveSpeed * factor, 0.5, 40.0);
+                    }
+                }
                 else if (IsFreeCameraActive)
                 {
                     float factor = delta > 0 ? 1.15f : 0.87f;
@@ -429,6 +470,7 @@ namespace AssetStudio.Avalonia
         private readonly System.Collections.Generic.HashSet<Key> pressedFlyKeys = new();
         private bool flyShiftHeld;
         private bool flyAltHeld;
+        private bool walkJumpPending;
         private global::Avalonia.Threading.DispatcherTimer? sceneFlyTimer;
         private DateTime sceneFlyLastTickUtc;
 
@@ -438,7 +480,7 @@ namespace AssetStudio.Avalonia
             {
                 sceneFlyTimer = new global::Avalonia.Threading.DispatcherTimer
                 {
-                    Interval = TimeSpan.FromMilliseconds(16) // smooth ~60 FPS fly-through
+                    Interval = TimeSpan.FromMilliseconds(16) // smooth ~60 FPS fly-through & walk physics
                 };
                 sceneFlyTimer.Tick += OnSceneFlyTimerTick;
             }
@@ -455,6 +497,7 @@ namespace AssetStudio.Avalonia
             pressedFlyKeys.Clear();
             flyShiftHeld = false;
             flyAltHeld = false;
+            walkJumpPending = false;
             isSceneCameraPointerDragging = false;
             if (sceneFlyTimer != null && sceneFlyTimer.IsEnabled)
             {
@@ -464,6 +507,38 @@ namespace AssetStudio.Avalonia
 
         private void OnSceneFlyTimerTick(object? sender, EventArgs e)
         {
+            if (IsWalkModeActive)
+            {
+                var nowWalk = DateTime.UtcNow;
+                float walkDt = (float)Math.Clamp((nowWalk - sceneFlyLastTickUtc).TotalSeconds, 0.004, 0.05);
+                sceneFlyLastTickUtc = nowWalk;
+
+                float walkFwd = 0f, walkRight = 0f;
+                if (pressedFlyKeys.Contains(Key.W) || pressedFlyKeys.Contains(Key.Up)) walkFwd += 1f;
+                if (pressedFlyKeys.Contains(Key.S) || pressedFlyKeys.Contains(Key.Down)) walkFwd -= 1f;
+                if (pressedFlyKeys.Contains(Key.D) || pressedFlyKeys.Contains(Key.Right)) walkRight += 1f;
+                if (pressedFlyKeys.Contains(Key.A) || pressedFlyKeys.Contains(Key.Left)) walkRight -= 1f;
+                bool jumpHeld = pressedFlyKeys.Contains(Key.Space);
+                bool jumpPressed = walkJumpPending;
+                walkJumpPending = false;
+
+                bool hasInput = walkFwd != 0f || walkRight != 0f || jumpPressed || jumpHeld;
+                if (!hasInput && !sceneWalkController.IsPhysicsActive)
+                {
+                    StopSceneFlyTimer();
+                    if (isScene3DMode && !scene3DSuspendedByHiddenTab)
+                    {
+                        RefreshScene3DShaderCameraNow();
+                        MarkSceneShaderDirty();
+                        SceneShaderLiveUpdateRequested?.Invoke();
+                    }
+                    return;
+                }
+
+                StepWalkControllerFromTimer(walkDt, walkFwd, walkRight, jumpPressed, jumpHeld, flyShiftHeld, flyAltHeld);
+                return;
+            }
+
             if (!IsFreeCameraActive || pressedFlyKeys.Count == 0)
             {
                 StopSceneFlyTimer();
@@ -499,7 +574,7 @@ namespace AssetStudio.Avalonia
             base.OnKeyUp(e);
             if (e.Key is Key.LeftShift or Key.RightShift) flyShiftHeld = false;
             if (e.Key is Key.LeftAlt or Key.RightAlt) flyAltHeld = false;
-            if (pressedFlyKeys.Remove(e.Key) && pressedFlyKeys.Count == 0)
+            if (pressedFlyKeys.Remove(e.Key) && pressedFlyKeys.Count == 0 && !(IsWalkModeActive && sceneWalkController.IsPhysicsActive))
             {
                 StopSceneFlyTimer();
                 if (isScene3DMode && !scene3DSuspendedByHiddenTab)
@@ -556,6 +631,30 @@ namespace AssetStudio.Avalonia
                     }
                     e.Handled = true;
                     return;
+                }
+
+                if (IsWalkModeActive)
+                {
+                    flyShiftHeld = (e.KeyModifiers & KeyModifiers.Shift) != 0;
+                    flyAltHeld = (e.KeyModifiers & KeyModifiers.Alt) != 0;
+                    if (e.Key == Key.V)
+                    {
+                        ToggleWalkPerspectiveFromShortcut();
+                        e.Handled = true;
+                        return;
+                    }
+                    if (e.Key is Key.W or Key.A or Key.S or Key.D or Key.Space
+                        or Key.Up or Key.Down or Key.Left or Key.Right)
+                    {
+                        bool firstPress = pressedFlyKeys.Add(e.Key);
+                        if (firstPress && e.Key == Key.Space)
+                        {
+                            walkJumpPending = true;
+                        }
+                        EnsureSceneFlyTimerRunning();
+                        e.Handled = true;
+                        return;
+                    }
                 }
 
                 if (IsFreeCameraActive)

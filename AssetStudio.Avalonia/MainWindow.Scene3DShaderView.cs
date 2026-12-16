@@ -756,6 +756,14 @@ public partial class MainWindow
 
         ViewModel.Scene3DPreview.ShaderViewSceneResetRequested += OnScene3DShaderViewSceneResetRequested;
         ViewModel.Scene3DPreview.ShaderOptionsChanged += OnScene3DShaderOptionsChanged;
+        ViewModel.Scene3DPreview.MeshDebugModeChanged += _ => OnScene3DShaderOptionsChanged();
+        ViewModel.Scene3DPreview.WalkModeChanged += _ =>
+        {
+            if (ViewModel.Scene3DPreview.IsShaderViewEnabled)
+            {
+                OnScene3DShaderOptionsChanged();
+            }
+        };
         EnsureScene3DShaderGlHooksAttached();
 
         if (ViewModel.Scene3DPreview.IsSceneModeActive && ViewModel.Scene3DPreview.IsShaderViewEnabled)
@@ -776,6 +784,54 @@ public partial class MainWindow
         GLPreviewControl.Scene3DMeshBatchReceived += OnScene3DShaderStreamedMeshBatch;
         GLPreviewControl.Scene3DGlFallbackSyncRequested += OnScene3DGlFallbackSyncRequested;
         GLPreviewControl.Scene3DGpuPickAsync = PickScene3DItemOnGpuAsync;
+        GLPreviewControl.Scene3DResolveTerrainData = ResolveScene3DTerrainDataEphemeral;
+        GLPreviewControl.Scene3DResolveMeshForDebug = ResolveScene3DMeshForDebugEphemeral;
+    }
+
+    private TerrainData? ResolveScene3DTerrainDataEphemeral(string sourceFileName, long pathId)
+    {
+        if (string.IsNullOrEmpty(sourceFileName) || pathId == 0)
+        {
+            return null;
+        }
+
+        var files = assetsManager.assetsFileList;
+        for (int i = 0; i < files.Count; i++)
+        {
+            var sf = files[i];
+            if (!string.Equals(sf.fileName, sourceFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (sf.ObjectsDic != null && sf.ObjectsDic.TryGetValue(pathId, out var obj) && obj is TerrainData td)
+            {
+                return td;
+            }
+        }
+        return null;
+    }
+
+    private Mesh? ResolveScene3DMeshForDebugEphemeral(Scene3DUniqueMesh unique)
+    {
+        if (unique == null || string.IsNullOrEmpty(unique.MeshSourceFileName) || unique.MeshPathId == 0)
+        {
+            return null;
+        }
+
+        var files = assetsManager.assetsFileList;
+        for (int i = 0; i < files.Count; i++)
+        {
+            var sf = files[i];
+            if (!string.Equals(sf.fileName, unique.MeshSourceFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (sf.ObjectsDic != null && sf.ObjectsDic.TryGetValue(unique.MeshPathId, out var obj) && obj is Mesh m)
+            {
+                return m;
+            }
+        }
+        return null;
     }
 
     private async Task<MeshPreviewControl.Scene3DGpuPickOutcome?> PickScene3DItemOnGpuAsync(
@@ -1910,13 +1966,14 @@ public partial class MainWindow
         }
 
         var activeDisplayMode = GetActiveScene3DDisplayMode();
+        bool meshDebugBlocksComposite = ViewModel.Scene3DPreview.IsMeshDebugModeActive;
         bool displayModeChanged = activeDisplayMode != _scene3DShaderLastDisplayMode;
-        if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(activeDisplayMode))
+        if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(activeDisplayMode) || meshDebugBlocksComposite)
         {
             _scene3DShaderLastDisplayMode = activeDisplayMode;
             _scene3DShaderNeedsFrameRefresh = true;
             Volatile.Write(ref _scene3DShaderLastRenderedSignature, 0);
-            if (displayModeChanged || _scene3DShaderLastRenderedCount != 0 || _scene3DShaderHasRenderedUnifiedFrame)
+            if (displayModeChanged || meshDebugBlocksComposite || _scene3DShaderLastRenderedCount != 0 || _scene3DShaderHasRenderedUnifiedFrame)
             {
                 _scene3DShaderHasRenderedUnifiedFrame = false;
                 GLPreviewControl.SetScene3DShaderFrame(null);
@@ -2146,7 +2203,8 @@ public partial class MainWindow
                             return;
                         }
 
-                        if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode()))
+                        if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode())
+                            || ViewModel.Scene3DPreview.IsMeshDebugModeActive)
                         {
                             _scene3DShaderNeedsFrameRefresh = true;
                             return;

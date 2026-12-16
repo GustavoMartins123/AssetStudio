@@ -35,6 +35,7 @@ namespace AssetStudio.Avalonia
 layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 normalDirection;
 layout(location = 2) in vec2 vertexTexCoord;
+layout(location = 3) in vec4 aDebugAttr;
 layout(location = 4) in vec4 iModelCol0;
 layout(location = 5) in vec4 iModelCol1;
 layout(location = 6) in vec4 iModelCol2;
@@ -53,6 +54,8 @@ out vec4 vUvScaleOffset;
 out vec4 vPbrParams;
 out vec4 vEmissionAndMode;
 out float vDetSign;
+out vec4 vDebugAttr;
+out vec3 vWorldTangentDebug;
 void main()
 {
 	mat4 modelMat = mat4(iModelCol0, iModelCol1, iModelCol2, iModelCol3);
@@ -70,6 +73,9 @@ void main()
 	vUvScaleOffset = iUvScaleOffset;
 	vPbrParams = iPbrParams;
 	vEmissionAndMode = iEmissionAndMode;
+	vDebugAttr = aDebugAttr;
+	vec3 wt = m3 * aDebugAttr.xyz;
+	vWorldTangentDebug = length(wt) > 1e-5 ? normalize(wt) : vec3(0.0);
 }";
 
         private const string fsScenePbrInstancedSource = @"
@@ -81,6 +87,8 @@ in vec4 vUvScaleOffset;
 in vec4 vPbrParams;
 in vec4 vEmissionAndMode;
 in float vDetSign;
+in vec4 vDebugAttr;
+in vec3 vWorldTangentDebug;
 uniform sampler2D uBaseMap;
 uniform sampler2D uNormalMap;
 uniform sampler2D uMaskMap;
@@ -95,6 +103,7 @@ uniform float uHasEmissionMap;
 uniform float uIsDoubleSided;
 uniform float uIsToon;
 uniform int uDisplayMode;
+uniform int uMeshDebugMode;
 uniform int uShadingMode;
 uniform vec3 uKeyLightDir;
 uniform vec3 uKeyLightColor;
@@ -254,6 +263,79 @@ void main()
 	}
 
 	vec3 keyDir = length(uKeyLightDir) > 1e-5 ? normalize(uKeyLightDir) : normalize(vec3(0.50, 0.78, 0.38));
+
+	if (uMeshDebugMode != 0)
+	{
+		if (uMeshDebugMode == 1)
+		{
+			vec2 uvWrap = fract(uv);
+			vec2 tile = floor(uv * 8.0);
+			float checker = mod(tile.x + tile.y, 2.0);
+			vec3 uvRg = vec3(uvWrap.x, uvWrap.y, 0.16);
+			vec3 uvVis = mix(uvRg * 0.58 + vec3(0.06), uvRg * 0.96 + vec3(0.18), checker);
+			outputColor = vec4(clamp(uvVis, 0.0, 1.0), outAlpha);
+			return;
+		}
+		else if (uMeshDebugMode == 2)
+		{
+			vec3 T = vWorldTangentDebug;
+			float hand = vDebugAttr.w;
+			if (length(T) < 0.1)
+			{
+				vec3 dp1 = dFdx(vWorldPos);
+				vec3 dp2 = dFdy(vWorldPos);
+				vec2 duv1 = dFdx(uv);
+				vec2 duv2 = dFdy(uv);
+				vec3 dp2perp = cross(dp2, N);
+				vec3 dp1perp = cross(N, dp1);
+				vec3 tDeriv = dp2perp * duv1.x + dp1perp * duv2.x;
+				vec3 tOrtho = tDeriv - N * dot(N, tDeriv);
+				float tOrthoLenSq = dot(tOrtho, tOrtho);
+				if (tOrthoLenSq > 1e-8)
+				{
+					T = tOrtho * inversesqrt(tOrthoLenSq);
+				}
+				else
+				{
+					vec3 refAxis = abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+					T = normalize(cross(refAxis, N));
+				}
+				hand = 1.0;
+			}
+			else
+			{
+				vec3 tOrtho = T - N * dot(N, T);
+				float tOrthoLenSq = dot(tOrtho, tOrtho);
+				if (tOrthoLenSq > 1e-8)
+				{
+					T = tOrtho * inversesqrt(tOrthoLenSq);
+				}
+				else
+				{
+					vec3 refAxis = abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+					T = normalize(cross(refAxis, N));
+				}
+			}
+			vec3 tCol = clamp(T * 0.5 + 0.5, 0.0, 1.0);
+			float handTint = hand < 0.0 ? 0.82 : 1.0;
+			outputColor = vec4(tCol * handTint, outAlpha);
+			return;
+		}
+		else if (uMeshDebugMode == 3)
+		{
+			float soft = 0.42 + 0.58 * max(dot(N, keyDir), 0.0);
+			if (vDebugAttr.w > 0.01)
+			{
+				vec3 boneCol = clamp(vDebugAttr.rgb, 0.0, 1.0) * (0.58 + 0.42 * soft);
+				outputColor = vec4(clamp(boneCol, 0.0, 1.0), outAlpha);
+			}
+			else
+			{
+				outputColor = vec4(vec3(0.22, 0.25, 0.30) * soft, outAlpha);
+			}
+			return;
+		}
+	}
 
 	if (uDisplayMode == 4)
 	{
@@ -470,10 +552,61 @@ void main()
             public int Vao;
             public int VertexVbo;
             public int ElementEbo;
+            public int VertexCount;
             public int IndexCount;
             public int WireframeEbo { get; init; }
             public int WireframeIndexCount { get; init; }
+            public int DebugAttrVbo;
+            public Scene3DMeshDebugMode DebugAttrMode;
+            public bool DebugAttrPopulated;
         }
+
+        private const string vsSceneOverlayLinesSource = @"
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aColor;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+out vec3 vColor;
+void main()
+{
+	gl_Position = projMatrix * viewMatrix * vec4(aPos, 1.0);
+	vColor = aColor;
+}";
+
+        private const string fsSceneOverlayLinesSource = @"
+in vec3 vColor;
+layout(location = 0) out vec4 outputColor;
+void main()
+{
+	outputColor = vec4(vColor, 0.92);
+}";
+
+        private const string vsSceneWalkAvatarSource = @"
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+out vec3 vWorldNormal;
+void main()
+{
+	vec4 wp = modelMatrix * vec4(aPos, 1.0);
+	gl_Position = projMatrix * viewMatrix * wp;
+	vWorldNormal = normalize(mat3(modelMatrix) * aNormal);
+}";
+
+        private const string fsSceneWalkAvatarSource = @"
+in vec3 vWorldNormal;
+uniform vec3 uColor;
+layout(location = 0) out vec4 outputColor;
+void main()
+{
+	vec3 n = length(vWorldNormal) > 1e-5 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
+	float key = max(dot(n, normalize(vec3(0.45, 0.80, 0.40))), 0.0);
+	float hemi = n.y * 0.5 + 0.5;
+	vec3 shade = uColor * (0.36 + 0.52 * key + 0.18 * hemi);
+	outputColor = vec4(clamp(shade, 0.0, 1.0), 0.96);
+}";
 
         internal static int[] BuildTriangleEdgeLineIndices(int[]? triangleIndices)
         {
@@ -617,12 +750,59 @@ void main()
         private int uniformScenePbrIsDoubleSided;
         private int uniformScenePbrIsToon;
         private int uniformScenePbrDisplayMode;
+        private int uniformScenePbrMeshDebugMode = -1;
         private int uniformScenePbrShadingMode;
         private int uniformScenePbrKeyLightDir;
         private int uniformScenePbrKeyLightColor;
         private int uniformScenePbrFillLightDir;
         private int uniformScenePbrFillLightColor;
         private int uniformScenePbrAmbientColor;
+
+        // Lazy spatial overlays & 3rd-person avatar GL resources (0 allocated when OFF)
+        private int pgmSceneOverlayLinesID;
+        private bool sceneOverlayLinesCompileAttempted;
+        private int uniformViewMatrixSceneOverlay = -1;
+        private int uniformProjMatrixSceneOverlay = -1;
+        private int sceneOverlayLinesVao;
+        private int sceneOverlayLinesVbo;
+        private int sceneOverlayLinesVboCapacityFloats;
+        private int sceneOverlayLinesUploadedVertexCount;
+
+        private int pgmSceneWalkAvatarID;
+        private bool sceneWalkAvatarCompileAttempted;
+        private int uniformModelMatrixWalkAvatar = -1;
+        private int uniformViewMatrixWalkAvatar = -1;
+        private int uniformProjMatrixWalkAvatar = -1;
+        private int uniformColorWalkAvatar = -1;
+        private int sceneWalkAvatarVao;
+        private int sceneWalkAvatarVbo;
+        private int sceneWalkAvatarEbo;
+        private int sceneWalkAvatarIndexCount;
+        private int sceneWalkAvatarUploadedVersion = -1;
+
+        // Memory-less Walk Controller, on-demand Collider Index, Spatial Overlay Buffer, & Mesh Debug state
+        private readonly Scene3DWalkController sceneWalkController = new();
+        private Scene3DColliderIndex? sceneColliderIndex;
+        private Scene3DPreviewSnapshot? sceneColliderIndexSnapshot;
+        private bool sceneColliderIndexUsedVisualFallback;
+        private bool walkModeWasActive;
+        private bool walkStatusInitialized;
+        private bool walkStatusLastThirdPerson;
+        private bool walkStatusLastGrounded;
+        private int walkStatusLastColliderCount = -1;
+        private Scene3DSpatialOverlayBuffer? sceneSpatialOverlayBuffer;
+        private Scene3DSpatialOverlayFlags sceneSpatialOverlayBuiltFlags;
+        private Scene3DPreviewSnapshot? sceneSpatialOverlayBuiltSnapshot;
+        private bool sceneSpatialOverlayBuiltTriggers;
+        private bool sceneSpatialOverlayBuiltInactive;
+        private bool sceneSpatialOverlayDirty;
+        private bool pendingReleaseOverlayGlBuffers;
+        private bool pendingReleaseWalkAvatarGlBuffers;
+        private Scene3DMeshDebugMode _scene3DMeshDebugMode = Scene3DMeshDebugMode.None;
+        private bool pendingReleaseMeshDebugVbos;
+
+        internal Func<string, long, TerrainData?>? Scene3DResolveTerrainData { get; set; }
+        internal Func<Scene3DUniqueMesh, Mesh?>? Scene3DResolveMeshForDebug { get; set; }
 
         private Scene3DDisplayMode _scene3DDisplayMode = Scene3DDisplayMode.LitPbr;
         private bool _scene3DUseSceneLights = true;
@@ -679,9 +859,17 @@ void main()
         public bool IsUnifiedAssetPreviewActive => isUnifiedAssetPreviewMode;
         private Scene3DCameraInfo? SelectedSceneCamera => isScene3DMode && !isUnifiedAssetPreviewMode ? activeSceneViewModel?.SelectedCamera.Camera : null;
         private bool IsPlanarCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel?.UsesPlanarNavigation == true;
-        internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel is { CanUseFreeCamera: true, IsFreeCameraEnabled: true };
+        internal bool IsWalkModeActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel is { CanUseWalkMode: true, IsWalkModeEnabled: true };
+        internal bool IsFreeCameraActive => isScene3DMode && !isUnifiedAssetPreviewMode && activeSceneViewModel is { CanUseFreeCamera: true, IsFreeCameraEnabled: true, IsWalkModeEnabled: false };
+        internal Scene3DWalkController WalkController => sceneWalkController;
+        internal Scene3DColliderIndex? ActiveSceneColliderIndex => sceneColliderIndex;
+        internal Scene3DSpatialOverlayBuffer? ActiveSpatialOverlayBuffer => sceneSpatialOverlayBuffer;
+        public Scene3DMeshDebugMode Scene3DMeshDebugMode => _scene3DMeshDebugMode;
         private float SceneAspect => Bounds.Width > 0 && Bounds.Height > 0 ? (float)(Bounds.Width / Bounds.Height) : 1f;
         internal bool IsScene3DSuspendedByHiddenTab => scene3DSuspendedByHiddenTab;
+
+        internal bool IsSceneShaderCompositeAllowedForCurrentModes(Scene3DDisplayMode displayMode)
+            => IsSceneShaderCompositeAllowed(displayMode) && _scene3DMeshDebugMode == Scene3DMeshDebugMode.None;
 
         internal bool ShouldRenderUnifiedScene3DPass() =>
             IsUnifiedSceneRendererActive
@@ -700,7 +888,7 @@ void main()
             && isScene3DMode
             && !isUnifiedAssetPreviewMode
             && activeSceneViewModel?.IsShaderViewEnabled == true
-            && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode());
+            && IsSceneShaderCompositeAllowedForCurrentModes(ResolveCurrentScene3DDisplayMode());
 
         internal bool IsSceneShaderGpuHiZActive => sceneShaderGpuHiZActive;
 
@@ -709,7 +897,7 @@ void main()
               && isScene3DMode
               && !isUnifiedAssetPreviewMode
               && activeSceneViewModel?.IsShaderViewEnabled == true
-              && IsSceneShaderCompositeAllowed(ResolveCurrentScene3DDisplayMode()));
+              && IsSceneShaderCompositeAllowedForCurrentModes(ResolveCurrentScene3DDisplayMode()));
 
         internal int RetainedCpuOccluderCount
         {
@@ -875,6 +1063,10 @@ void main()
             sceneOpaqueCullableSpansScratch.Clear();
             sceneOpaqueDoubleSidedSpansScratch.Clear();
             sceneOverlaySpansScratch.Clear();
+            ReleaseWalkAndOverlayCpuResources();
+            pendingReleaseOverlayGlBuffers = true;
+            pendingReleaseWalkAvatarGlBuffers = true;
+            pendingReleaseMeshDebugVbos = true;
             System.Threading.Volatile.Write(ref uploadedScene3DShaderFrame, null);
         }
 
@@ -1738,6 +1930,18 @@ void main()
                 sysProj = camera.Projection(aspect);
                 activeCamPos = camera.PositionRH;
             }
+            else if (vm.CanUseWalkMode && vm.IsWalkModeEnabled)
+            {
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                sceneWalkController.ComputeCameraPose(
+                    sceneColliderIndex,
+                    GetActiveWalkColliderFilter(),
+                    out activeCamPos,
+                    out var lookTarget,
+                    out _);
+                sysView = System.Numerics.Matrix4x4.CreateLookAt(activeCamPos, lookTarget, System.Numerics.Vector3.UnitY);
+                sysProj = ComputeWalkProjection(aspect);
+            }
             else if (vm.IsFreeCameraEnabled)
             {
                 NavigationCamera.MoveSpeed = (float)vm.CameraMoveSpeed;
@@ -1762,6 +1966,16 @@ void main()
             IsInspectingIn3D && inspectionSource is { NearClip: > 0 } source
                 ? source.Projection(aspect, forcePerspective: true) : NavigationCamera.ComputeProjectionMatrix(aspect);
 
+        private System.Numerics.Matrix4x4 ComputeWalkProjection(float aspect)
+        {
+            float savedNear = NavigationCamera.NearPlane;
+            float walkNear = MathF.Min(MathF.Max(0.03f, savedNear), 0.08f);
+            NavigationCamera.NearPlane = walkNear;
+            var proj = InspectionProjection(aspect);
+            NavigationCamera.NearPlane = savedNear;
+            return proj;
+        }
+
         internal void GetEffectiveScene3DClipPlanes(out float nearPlane, out float farPlane)
         {
             if (IsPlanarCameraActive)
@@ -1774,6 +1988,12 @@ void main()
             {
                 nearPlane = camera.NearClip;
                 farPlane = camera.FarClip;
+                return;
+            }
+            if (IsWalkModeActive)
+            {
+                nearPlane = MathF.Min(MathF.Max(0.03f, NavigationCamera.NearPlane), 0.08f);
+                farPlane = Math.Max(nearPlane + 10f, NavigationCamera.FarPlane);
                 return;
             }
             nearPlane = Math.Max(0.02f, NavigationCamera.NearPlane);
@@ -2447,19 +2667,35 @@ void main()
         public void SyncScene3DSettingsFromViewModel()
         {
             if (!isScene3DMode || activeSceneViewModel == null) return;
-            NavigationCamera.MoveSpeed = (float)activeSceneViewModel.CameraMoveSpeed;
-            int modeIndex = Math.Clamp(activeSceneViewModel.SelectedDisplayModeIndex, 0, (int)Scene3DDisplayMode.ShadingHeatmap);
+            var vm = activeSceneViewModel;
+            NavigationCamera.MoveSpeed = (float)vm.CameraMoveSpeed;
+            int modeIndex = Math.Clamp(vm.SelectedDisplayModeIndex, 0, (int)Scene3DDisplayMode.ShadingHeatmap);
             lastSyncedVmDisplayModeIndex = modeIndex;
             _scene3DDisplayMode = (Scene3DDisplayMode)modeIndex;
-            lastSyncedVmUseSceneLights = activeSceneViewModel.UseSceneLights;
-            _scene3DUseSceneLights = activeSceneViewModel.UseSceneLights;
-            ComputeActiveScene3DMatrices(activeSceneViewModel, SceneAspect, out _, out _, out var eye);
+            lastSyncedVmUseSceneLights = vm.UseSceneLights;
+            _scene3DUseSceneLights = vm.UseSceneLights;
+
+            // Sync Mesh Debug Inspection Mode (0 cost when None)
+            var nextDebugMode = vm.MeshDebugMode;
+            if (_scene3DMeshDebugMode != nextDebugMode)
+            {
+                _scene3DMeshDebugMode = nextDebugMode;
+                pendingReleaseMeshDebugVbos = true;
+            }
+
+            // Sync Walk Mode transitions & config (preserves Free Cam 100% when OFF)
+            SyncWalkModeStateFromViewModel(vm);
+
+            // Sync Spatial Overlays (0 bytes / 0 draws when all OFF)
+            SyncSpatialOverlayStateFromViewModel(vm);
+
+            ComputeActiveScene3DMatrices(vm, SceneAspect, out _, out _, out var eye);
             var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(
                 activeSceneSnapshot?.SceneLights,
                 _scene3DUseSceneLights,
                 activeSceneSnapshot?.Environment, eye);
-            activeSceneViewModel.UpdateLightingSummary(lighting.SummaryText);
-            if (!activeSceneViewModel.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(_scene3DDisplayMode))
+            vm.UpdateLightingSummary(lighting.SummaryText);
+            if (!vm.IsShaderViewEnabled || !IsSceneShaderCompositeAllowedForCurrentModes(_scene3DDisplayMode))
             {
                 EnsureDeferredGlMeshesWhenCpuOccludersNeeded();
                 RequestDeferredGlFallbackSyncIfNeeded();
@@ -2489,6 +2725,10 @@ void main()
             InvalidateSceneOcclusionCuller();
             activeSceneSnapshot?.ReleaseRetainedUnityAssets();
             activeSceneSnapshot?.ReleasePreparedMeshGeometries();
+            ReleaseWalkAndOverlayCpuResources();
+            _scene3DMeshDebugMode = Scene3DMeshDebugMode.None;
+            pendingReleaseOverlayGlBuffers = true;
+            pendingReleaseMeshDebugVbos = true;
             activeSceneSnapshot = null;
             activeSceneViewModel = null;
             ++scene3DLoadCounter;
@@ -2616,6 +2856,7 @@ void main()
                     if (m.VertexVbo != 0) GL.DeleteBuffer(m.VertexVbo);
                     if (m.ElementEbo != 0) GL.DeleteBuffer(m.ElementEbo);
                     if (m.WireframeEbo != 0) GL.DeleteBuffer(m.WireframeEbo);
+                    if (m.DebugAttrVbo != 0) GL.DeleteBuffer(m.DebugAttrVbo);
                 }
                 sceneUniqueGpuMeshes = null;
             }
@@ -2695,6 +2936,7 @@ void main()
             }
             DeleteProgramIfCreated(ref pgmScenePbrInstancedID);
             scenePbrShaderCompileAttempted = false;
+            CleanupSceneWalkAndOverlayGlResources();
             CleanupScene3DGizmoResources();
         }
 
@@ -2733,6 +2975,7 @@ void main()
                 uniformScenePbrIsDoubleSided = GL.GetUniformLocation(pgmScenePbrInstancedID, "uIsDoubleSided");
                 uniformScenePbrIsToon = GL.GetUniformLocation(pgmScenePbrInstancedID, "uIsToon");
                 uniformScenePbrDisplayMode = GL.GetUniformLocation(pgmScenePbrInstancedID, "uDisplayMode");
+                uniformScenePbrMeshDebugMode = GL.GetUniformLocation(pgmScenePbrInstancedID, "uMeshDebugMode");
                 uniformScenePbrShadingMode = GL.GetUniformLocation(pgmScenePbrInstancedID, "uShadingMode");
                 uniformScenePbrKeyLightDir = GL.GetUniformLocation(pgmScenePbrInstancedID, "uKeyLightDir");
                 uniformScenePbrKeyLightColor = GL.GetUniformLocation(pgmScenePbrInstancedID, "uKeyLightColor");
@@ -3103,6 +3346,7 @@ void main()
                 if (existing.VertexVbo != 0) GL.DeleteBuffer(existing.VertexVbo);
                 if (existing.ElementEbo != 0) GL.DeleteBuffer(existing.ElementEbo);
                 if (existing.WireframeEbo != 0) GL.DeleteBuffer(existing.WireframeEbo);
+                if (existing.DebugAttrVbo != 0) GL.DeleteBuffer(existing.DebugAttrVbo);
             }
 
             lock (scene3DUploadLock)
@@ -3174,6 +3418,7 @@ void main()
                 Vao = meshVao,
                 VertexVbo = vbo,
                 ElementEbo = ebo,
+                VertexCount = interleavedPosNormUv.Length / SceneVertexFloatStride,
                 IndexCount = indices.Length,
                 WireframeEbo = wireframeEbo,
                 WireframeIndexCount = wireframeIndexCount
@@ -3224,23 +3469,40 @@ void main()
             bool waitingForShaderFrame = false;
             if (!isUnifiedSingle)
             {
+                if (pendingReleaseMeshDebugVbos)
+                {
+                    pendingReleaseMeshDebugVbos = false;
+                    ReleaseSceneMeshDebugAttributeVbos();
+                }
+                if (pendingReleaseOverlayGlBuffers && (vm == null || !vm.HasActiveSpatialOverlays))
+                {
+                    pendingReleaseOverlayGlBuffers = false;
+                    ReleaseSceneOverlayLineGlBuffers();
+                }
+                if (pendingReleaseWalkAvatarGlBuffers && !IsWalkModeActive)
+                {
+                    pendingReleaseWalkAvatarGlBuffers = false;
+                    ReleaseSceneWalkAvatarGlBuffers();
+                }
+
                 var activeDisplayMode = ResolveCurrentScene3DDisplayMode();
                 _ = ResolveCurrentScene3DUseSceneLights(vm);
                 GetEffectiveScene3DClipPlanes(out float activeNearPlane, out float activeFarPlane);
-                if (IsSceneShaderCompositeAllowed(activeDisplayMode))
+                bool shaderCompositeAllowed = IsSceneShaderCompositeAllowedForCurrentModes(activeDisplayMode);
+                if (shaderCompositeAllowed)
                 {
                     sceneShaderFrame = CompositeScene3DShaderFrame(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane, out unifiedPresented);
                     waitingForShaderFrame = ShouldWaitForSceneShaderFrame(vm!, unifiedPresented);
                 }
                 else
                 {
-                    // Diagnostic modes (Wireframe / Albedo / Normals / Shading Heatmap) render 100% via
-                    // OpenGL without compositing or hiding real-shader items, while keeping camera state fresh.
+                    // Diagnostic modes (Wireframe / Albedo / Normals / Shading Heatmap / UVs / Tangents / Bone Weights)
+                    // render 100% via OpenGL without compositing or hiding real-shader items, while keeping camera state fresh.
                     UpdateScene3DShaderCameraSnapshot(sysView, sysProj, activeCamPos, activeNearPlane, activeFarPlane);
                     TryReleasePendingSceneShaderTextures();
                 }
 
-                if ((!vm!.IsShaderViewEnabled || !IsSceneShaderCompositeAllowed(activeDisplayMode))
+                if ((!vm!.IsShaderViewEnabled || !shaderCompositeAllowed)
                     && (scene3DGlMeshesDeferred || scene3DGlTexturesDeferred))
                 {
                     Dispatcher.UIThread.Post(RequestDeferredGlFallbackSyncIfNeeded, DispatcherPriority.Background);
@@ -3305,6 +3567,14 @@ void main()
             {
                 var fastGlView = ToOpenTkMatrix(sysView);
                 var fastGlProj = ToOpenTkMatrix(sysProj);
+                if (vm != null && vm.HasActiveSpatialOverlays)
+                {
+                    RenderScene3DSpatialOverlays(snapshot, vm, ref fastGlView, ref fastGlProj);
+                }
+                if (IsWalkModeActive && sceneWalkController.IsThirdPerson)
+                {
+                    RenderScene3DWalkAvatar(ref fastGlView, ref fastGlProj);
+                }
                 if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
                 {
                     var selectedItem = items[scene3DSelectedItemIndex];
@@ -3894,6 +4164,11 @@ void main()
                 if (uniformScenePbrMaskMap >= 0) GL.Uniform1(uniformScenePbrMaskMap, 2);
                 if (uniformScenePbrEmissionMap >= 0) GL.Uniform1(uniformScenePbrEmissionMap, 3);
                 if (uniformScenePbrDisplayMode >= 0) GL.Uniform1(uniformScenePbrDisplayMode, (int)primaryDisplayMode);
+                if (uniformScenePbrMeshDebugMode >= 0) GL.Uniform1(uniformScenePbrMeshDebugMode, isUnifiedSingle ? 0 : (int)_scene3DMeshDebugMode);
+                if (!isUnifiedSingle && _scene3DMeshDebugMode != Scene3DMeshDebugMode.None)
+                {
+                    GL.VertexAttrib4(3, 0f, 0f, 0f, 0f);
+                }
                 if (uniformScenePbrKeyLightDir >= 0) GL.Uniform3(uniformScenePbrKeyLightDir, lighting.KeyLightDirection.X, lighting.KeyLightDirection.Y, lighting.KeyLightDirection.Z);
                 if (uniformScenePbrKeyLightColor >= 0) GL.Uniform3(uniformScenePbrKeyLightColor, lighting.KeyLightColor.X, lighting.KeyLightColor.Y, lighting.KeyLightColor.Z);
                 if (uniformScenePbrFillLightDir >= 0) GL.Uniform3(uniformScenePbrFillLightDir, lighting.FillLightDirection.X, lighting.FillLightDirection.Y, lighting.FillLightDirection.Z);
@@ -4096,7 +4371,12 @@ void main()
                     {
                         var span = sceneOpaqueCullableSpansScratch[i];
                         BindBatchMaterialState(span.Key);
-                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count, drawLines);
+                        var meshGpu = gpuMeshes[span.Key.MeshIndex];
+                        if (!isUnifiedSingle && _scene3DMeshDebugMode is Scene3DMeshDebugMode.Tangents or Scene3DMeshDebugMode.BoneWeights)
+                        {
+                            EnsureMeshDebugAttributeVboForMesh(snapshot, span.Key.MeshIndex, meshGpu, _scene3DMeshDebugMode);
+                        }
+                        DrawInstancedMeshSpan(meshGpu, span.BaseInstance, span.Count, drawLines);
                     }
                 }
 
@@ -4108,7 +4388,12 @@ void main()
                     {
                         var span = sceneOpaqueDoubleSidedSpansScratch[i];
                         BindBatchMaterialState(span.Key);
-                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count, drawLines);
+                        var meshGpu = gpuMeshes[span.Key.MeshIndex];
+                        if (!isUnifiedSingle && _scene3DMeshDebugMode is Scene3DMeshDebugMode.Tangents or Scene3DMeshDebugMode.BoneWeights)
+                        {
+                            EnsureMeshDebugAttributeVboForMesh(snapshot, span.Key.MeshIndex, meshGpu, _scene3DMeshDebugMode);
+                        }
+                        DrawInstancedMeshSpan(meshGpu, span.BaseInstance, span.Count, drawLines);
                     }
                 }
 
@@ -4130,7 +4415,12 @@ void main()
                     {
                         var span = sceneOverlaySpansScratch[i];
                         BindBatchMaterialState(span.Key);
-                        DrawInstancedMeshSpan(gpuMeshes[span.Key.MeshIndex], span.BaseInstance, span.Count, drawLines);
+                        var meshGpu = gpuMeshes[span.Key.MeshIndex];
+                        if (!isUnifiedSingle && _scene3DMeshDebugMode is Scene3DMeshDebugMode.Tangents or Scene3DMeshDebugMode.BoneWeights)
+                        {
+                            EnsureMeshDebugAttributeVboForMesh(snapshot, span.Key.MeshIndex, meshGpu, _scene3DMeshDebugMode);
+                        }
+                        DrawInstancedMeshSpan(meshGpu, span.BaseInstance, span.Count, drawLines);
                     }
                     if (!drawLines)
                     {
@@ -4211,9 +4501,21 @@ void main()
             }
             }
 
-            if (!isUnifiedSingle && !unifiedPresented && IsSceneShaderCompositeAllowed(_scene3DDisplayMode) && sceneShaderFrame != null)
+            if (!isUnifiedSingle && !unifiedPresented && IsSceneShaderCompositeAllowedForCurrentModes(_scene3DDisplayMode) && sceneShaderFrame != null)
             {
                 CompositeScene3DShaderTransparentFrame(sceneShaderFrame);
+            }
+
+            // 3.5) Optional batched Spatial Wireframe Overlays (0 draws & 0 bytes when OFF)
+            if (!isUnifiedSingle && vm != null && vm.HasActiveSpatialOverlays)
+            {
+                RenderScene3DSpatialOverlays(snapshot, vm, ref glView, ref glProj);
+            }
+
+            // 3.6) 3rd-person Walk Mode Capsule Avatar (0 draws when Walk Mode is OFF or 1st-person)
+            if (!isUnifiedSingle && IsWalkModeActive && sceneWalkController.IsThirdPerson)
+            {
+                RenderScene3DWalkAvatar(ref glView, ref glProj);
             }
 
             // 4) Selection highlight wireframe bounding box for currently picked 3D object
@@ -4468,5 +4770,647 @@ void main()
             m.M21, m.M22, m.M23, m.M24,
             m.M31, m.M32, m.M33, m.M34,
             m.M41, m.M42, m.M43, m.M44);
+
+        // =========================================================================
+        // Walk Mode Avatar & Memory-Less Spatial Overlays / Mesh Debug Helpers
+        // =========================================================================
+
+        private ColliderQueryFilter GetActiveWalkColliderFilter()
+        {
+            return new ColliderQueryFilter
+            {
+                LayerMask = uint.MaxValue,
+                IncludeTriggers = false,
+                IncludeInactive = activeSceneViewModel?.ShowInactiveObjects == true,
+                IncludeVisualFallback = activeSceneViewModel?.WalkUseVisualMeshFallback ?? true
+            };
+        }
+
+        private void EnsureWalkColliderIndexIfNeeded(Scene3DPreviewSnapshot? snapshot, Scene3DPreviewViewModel? vm)
+        {
+            if (snapshot == null || vm == null)
+            {
+                ReleaseSceneColliderIndex();
+                return;
+            }
+
+            bool needIndex = (vm.CanUseWalkMode && vm.IsWalkModeEnabled) || vm.ShowColliderOverlay;
+            if (!needIndex)
+            {
+                ReleaseSceneColliderIndex();
+                return;
+            }
+
+            bool wantFallback = vm.WalkUseVisualMeshFallback;
+            if (sceneColliderIndex != null
+                && !sceneColliderIndex.IsDisposed
+                && ReferenceEquals(sceneColliderIndexSnapshot, snapshot)
+                && sceneColliderIndexUsedVisualFallback == wantFallback)
+            {
+                return;
+            }
+
+            ReleaseSceneColliderIndex();
+
+            // Reuse any already-built CPU occluder meshes without duplicating arrays
+            Dictionary<int, Scene3DOccluderMesh>? occMap = null;
+            var occArr = sceneOccluderMeshes;
+            if (occArr != null)
+            {
+                for (int i = 0; i < occArr.Length; i++)
+                {
+                    if (occArr[i] is { IsValid: true } occ)
+                    {
+                        occMap ??= new Dictionary<int, Scene3DOccluderMesh>();
+                        occMap[i] = occ;
+                    }
+                }
+            }
+
+            sceneColliderIndex = Scene3DColliderIndex.BuildFromSnapshot(
+                snapshot,
+                includeVisualMeshFallbackWhenNoColliders: wantFallback,
+                occluderMeshes: occMap,
+                resolveTerrainData: Scene3DResolveTerrainData);
+            sceneColliderIndexSnapshot = snapshot;
+            sceneColliderIndexUsedVisualFallback = wantFallback;
+            sceneSpatialOverlayDirty = true;
+        }
+
+        private void ReleaseSceneColliderIndex()
+        {
+            if (sceneColliderIndex != null)
+            {
+                sceneColliderIndex.Dispose();
+                sceneColliderIndex = null;
+            }
+            sceneColliderIndexSnapshot = null;
+            sceneColliderIndexUsedVisualFallback = false;
+        }
+
+        private void ReleaseWalkAndOverlayCpuResources()
+        {
+            walkModeWasActive = false;
+            walkStatusInitialized = false;
+            walkStatusLastColliderCount = -1;
+            ReleaseSceneColliderIndex();
+            if (sceneSpatialOverlayBuffer != null)
+            {
+                sceneSpatialOverlayBuffer.Dispose();
+                sceneSpatialOverlayBuffer = null;
+            }
+            sceneSpatialOverlayBuiltFlags = Scene3DSpatialOverlayFlags.None;
+            sceneSpatialOverlayBuiltSnapshot = null;
+            sceneSpatialOverlayDirty = false;
+        }
+
+        private void SyncWalkModeStateFromViewModel(Scene3DPreviewViewModel vm)
+        {
+            bool walkNow = vm.CanUseWalkMode && vm.IsWalkModeEnabled;
+
+            // Update capsule & camera config unconditionally (pure value-type writes, zero allocs)
+            ref var cfg = ref sceneWalkController.Config;
+            cfg.Height = (float)vm.WalkCapsuleHeight;
+            cfg.Radius = (float)vm.WalkCapsuleRadius;
+            cfg.WalkSpeed = (float)vm.WalkMoveSpeed;
+            cfg.StepOffset = (float)vm.WalkStepOffset;
+            sceneWalkController.IsThirdPerson = vm.IsThirdPersonWalkCamera;
+
+            if (walkNow && !walkModeWasActive)
+            {
+                walkModeWasActive = true;
+                walkStatusInitialized = false;
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                if (!vm.IsFreeCameraEnabled)
+                {
+                    Scene3DWalkController.SyncFreeCameraFromOrbit(
+                        NavigationCamera,
+                        NavigationOrbit.Target,
+                        NavigationOrbit.Yaw,
+                        NavigationOrbit.Pitch,
+                        NavigationOrbit.Distance);
+                }
+                var filter = GetActiveWalkColliderFilter();
+                sceneWalkController.SyncFromFreeCamera(NavigationCamera, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
+                sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
+                vm.UpdateCameraReadout(eye);
+                UpdateWalkStatusReadout(vm);
+                if (sceneWalkController.IsPhysicsActive)
+                {
+                    EnsureSceneFlyTimerRunning();
+                }
+            }
+            else if (!walkNow && walkModeWasActive)
+            {
+                walkModeWasActive = false;
+                walkStatusInitialized = false;
+                walkStatusLastColliderCount = -1;
+                var filter = GetActiveWalkColliderFilter();
+                sceneWalkController.SyncToFreeCamera(NavigationCamera, sceneColliderIndex, filter);
+                if (!vm.IsFreeCameraEnabled)
+                {
+                    float desiredOrbitDist = sceneWalkController.IsThirdPerson
+                        ? MathF.Max(0.5f, sceneWalkController.CurrentSpringArmDistance)
+                        : NavigationOrbit.Distance;
+                    Scene3DWalkController.SyncOrbitFromFreeCamera(
+                        NavigationCamera,
+                        desiredOrbitDist,
+                        out var orbitTarget,
+                        out float orbitYaw,
+                        out float orbitPitch,
+                        out float orbitDist);
+                    NavigationOrbit.Target = orbitTarget;
+                    NavigationOrbit.Yaw = orbitYaw;
+                    NavigationOrbit.Pitch = orbitPitch;
+                    NavigationOrbit.Distance = orbitDist;
+                }
+                StopSceneFlyTimer();
+                vm.UpdateCameraReadout(NavigationCamera.Position);
+                vm.UpdateWalkStatus(string.Empty);
+                pendingReleaseWalkAvatarGlBuffers = true;
+                if (!vm.ShowColliderOverlay)
+                {
+                    ReleaseSceneColliderIndex();
+                }
+            }
+            else if (walkNow)
+            {
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                UpdateWalkStatusReadout(vm);
+            }
+        }
+
+        private void SyncSpatialOverlayStateFromViewModel(Scene3DPreviewViewModel vm)
+        {
+            var flags = vm.ActiveSpatialOverlayFlags;
+            if (flags == Scene3DSpatialOverlayFlags.None)
+            {
+                if (sceneSpatialOverlayBuffer != null)
+                {
+                    sceneSpatialOverlayBuffer.Dispose();
+                    sceneSpatialOverlayBuffer = null;
+                }
+                sceneSpatialOverlayBuiltFlags = Scene3DSpatialOverlayFlags.None;
+                sceneSpatialOverlayBuiltSnapshot = null;
+                sceneSpatialOverlayDirty = false;
+                pendingReleaseOverlayGlBuffers = true;
+                if (!walkModeWasActive)
+                {
+                    ReleaseSceneColliderIndex();
+                }
+                return;
+            }
+
+            if ((flags & Scene3DSpatialOverlayFlags.Colliders) != 0)
+            {
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+            }
+            else if (!walkModeWasActive)
+            {
+                ReleaseSceneColliderIndex();
+            }
+
+            if (sceneSpatialOverlayBuiltFlags != flags
+                || !ReferenceEquals(sceneSpatialOverlayBuiltSnapshot, activeSceneSnapshot)
+                || sceneSpatialOverlayBuiltTriggers != vm.ShowTriggers
+                || sceneSpatialOverlayBuiltInactive != vm.ShowInactiveObjects)
+            {
+                sceneSpatialOverlayDirty = true;
+            }
+        }
+
+        internal void StepWalkControllerFromTimer(
+            float dt,
+            float fwd,
+            float right,
+            bool jumpPressed,
+            bool jumpHeld,
+            bool sprintHeld,
+            bool slowHeld)
+        {
+            var vm = activeSceneViewModel;
+            if (!IsWalkModeActive || vm == null)
+            {
+                return;
+            }
+
+            EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+            var filter = GetActiveWalkColliderFilter();
+            var input = new WalkInputState(fwd, right, jumpPressed, jumpHeld, sprintHeld, slowHeld);
+            sceneWalkController.Step(sceneColliderIndex, in input, dt, filter);
+            sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
+            vm.UpdateCameraReadout(eye);
+            UpdateWalkStatusReadout(vm);
+            NotifySceneCameraMoved();
+            RequestNextFrameRendering();
+        }
+
+        internal void ToggleWalkPerspectiveFromShortcut()
+        {
+            var vm = activeSceneViewModel;
+            if (!IsWalkModeActive || vm == null) return;
+            vm.IsThirdPersonWalkCamera = !vm.IsThirdPersonWalkCamera;
+        }
+
+        private void UpdateWalkStatusReadout(Scene3DPreviewViewModel vm)
+        {
+            if (!vm.IsWalkModeEnabled) return;
+            int colCount = sceneColliderIndex?.ColliderCount ?? 0;
+            bool grounded = sceneWalkController.IsGrounded;
+            bool isThird = sceneWalkController.IsThirdPerson;
+            if (walkStatusInitialized
+                && walkStatusLastThirdPerson == isThird
+                && walkStatusLastGrounded == grounded
+                && walkStatusLastColliderCount == colCount)
+            {
+                return;
+            }
+
+            walkStatusInitialized = true;
+            walkStatusLastThirdPerson = isThird;
+            walkStatusLastGrounded = grounded;
+            walkStatusLastColliderCount = colCount;
+            string ground = grounded ? "Grounded" : "Air";
+            string persp = isThird ? "3rd" : "1st";
+            vm.UpdateWalkStatus($"Walk ({persp}) · {ground} · {colCount} colliders");
+        }
+
+        private void EnsureSceneOverlayLinesShaderReady()
+        {
+            if (pgmSceneOverlayLinesID != 0 || sceneOverlayLinesCompileAttempted)
+            {
+                return;
+            }
+
+            sceneOverlayLinesCompileAttempted = true;
+            try
+            {
+                string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
+                string precision = isGles ? "precision mediump float;" : "";
+                pgmSceneOverlayLinesID = CreateShaderProgram(
+                    glslVersion,
+                    precision,
+                    vsSceneOverlayLinesSource,
+                    fsSceneOverlayLinesSource,
+                    nameof(pgmSceneOverlayLinesID));
+                uniformViewMatrixSceneOverlay = GL.GetUniformLocation(pgmSceneOverlayLinesID, "viewMatrix");
+                uniformProjMatrixSceneOverlay = GL.GetUniformLocation(pgmSceneOverlayLinesID, "projMatrix");
+            }
+            catch
+            {
+                pgmSceneOverlayLinesID = 0;
+            }
+        }
+
+        private void EnsureSceneWalkAvatarShaderReady()
+        {
+            if (pgmSceneWalkAvatarID != 0 || sceneWalkAvatarCompileAttempted)
+            {
+                return;
+            }
+
+            sceneWalkAvatarCompileAttempted = true;
+            try
+            {
+                string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
+                string precision = isGles ? "precision mediump float;" : "";
+                pgmSceneWalkAvatarID = CreateShaderProgram(
+                    glslVersion,
+                    precision,
+                    vsSceneWalkAvatarSource,
+                    fsSceneWalkAvatarSource,
+                    nameof(pgmSceneWalkAvatarID));
+                uniformModelMatrixWalkAvatar = GL.GetUniformLocation(pgmSceneWalkAvatarID, "modelMatrix");
+                uniformViewMatrixWalkAvatar = GL.GetUniformLocation(pgmSceneWalkAvatarID, "viewMatrix");
+                uniformProjMatrixWalkAvatar = GL.GetUniformLocation(pgmSceneWalkAvatarID, "projMatrix");
+                uniformColorWalkAvatar = GL.GetUniformLocation(pgmSceneWalkAvatarID, "uColor");
+            }
+            catch
+            {
+                pgmSceneWalkAvatarID = 0;
+            }
+        }
+
+        private void RenderScene3DSpatialOverlays(
+            Scene3DPreviewSnapshot snapshot,
+            Scene3DPreviewViewModel vm,
+            ref Matrix4 glView,
+            ref Matrix4 glProj)
+        {
+            var flags = vm.ActiveSpatialOverlayFlags;
+            if (flags == Scene3DSpatialOverlayFlags.None)
+            {
+                return;
+            }
+
+            bool needRebuild = sceneSpatialOverlayBuffer == null
+                || sceneSpatialOverlayDirty
+                || sceneSpatialOverlayBuiltFlags != flags
+                || !ReferenceEquals(sceneSpatialOverlayBuiltSnapshot, snapshot)
+                || sceneSpatialOverlayBuiltTriggers != vm.ShowTriggers
+                || sceneSpatialOverlayBuiltInactive != vm.ShowInactiveObjects;
+
+            if (needRebuild)
+            {
+                if ((flags & Scene3DSpatialOverlayFlags.Colliders) != 0)
+                {
+                    EnsureWalkColliderIndexIfNeeded(snapshot, vm);
+                }
+
+                sceneSpatialOverlayBuffer ??= new Scene3DSpatialOverlayBuffer();
+                sceneSpatialOverlayBuffer.Build(
+                    flags,
+                    snapshot,
+                    sceneColliderIndex,
+                    includeTriggerColliders: vm.ShowTriggers,
+                    includeInactiveColliders: vm.ShowInactiveObjects);
+
+                sceneSpatialOverlayBuiltFlags = flags;
+                sceneSpatialOverlayBuiltSnapshot = snapshot;
+                sceneSpatialOverlayBuiltTriggers = vm.ShowTriggers;
+                sceneSpatialOverlayBuiltInactive = vm.ShowInactiveObjects;
+                sceneSpatialOverlayDirty = false;
+                sceneOverlayLinesUploadedVertexCount = -1;
+            }
+
+            if (sceneSpatialOverlayBuffer == null || sceneSpatialOverlayBuffer.IsEmpty)
+            {
+                return;
+            }
+
+            EnsureSceneOverlayLinesShaderReady();
+            if (pgmSceneOverlayLinesID == 0)
+            {
+                return;
+            }
+
+            if (sceneOverlayLinesVao == 0)
+            {
+                sceneOverlayLinesVao = GL.GenVertexArray();
+                sceneOverlayLinesVbo = GL.GenBuffer();
+                GL.BindVertexArray(sceneOverlayLinesVao);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, sceneOverlayLinesVbo);
+                int strideBytes = Scene3DSpatialOverlayBuffer.VertexFloatStride * sizeof(float);
+                GL.EnableVertexAttribArray(0);
+                GL.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, strideBytes, 0);
+                GL.EnableVertexAttribArray(1);
+                GL.VertexAttribPointer(1, 3, VertexAttribPointerType.Float, false, strideBytes, 3 * sizeof(float));
+                sceneOverlayLinesVboCapacityFloats = 0;
+            }
+            else
+            {
+                GL.BindVertexArray(sceneOverlayLinesVao);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, sceneOverlayLinesVbo);
+            }
+
+            if (sceneOverlayLinesUploadedVertexCount != sceneSpatialOverlayBuffer.VertexCount)
+            {
+                var span = sceneSpatialOverlayBuffer.VertexData;
+                unsafe
+                {
+                    fixed (float* ptr = span)
+                    {
+                        if (span.Length > sceneOverlayLinesVboCapacityFloats)
+                        {
+                            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(span.Length * sizeof(float)), (IntPtr)ptr, BufferUsageHint.DynamicDraw);
+                            sceneOverlayLinesVboCapacityFloats = span.Length;
+                        }
+                        else
+                        {
+                            GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)(span.Length * sizeof(float)), (IntPtr)ptr);
+                        }
+                    }
+                }
+                sceneOverlayLinesUploadedVertexCount = sceneSpatialOverlayBuffer.VertexCount;
+            }
+
+            GL.UseProgram(pgmSceneOverlayLinesID);
+            if (uniformViewMatrixSceneOverlay >= 0) GL.UniformMatrix4(uniformViewMatrixSceneOverlay, false, ref glView);
+            if (uniformProjMatrixSceneOverlay >= 0) GL.UniformMatrix4(uniformProjMatrixSceneOverlay, false, ref glProj);
+
+            GL.Enable(EnableCap.DepthTest);
+            GL.DepthMask(false);
+            GL.DrawArrays(PrimitiveType.Lines, 0, sceneOverlayLinesUploadedVertexCount);
+            GL.DepthMask(true);
+            GL.BindVertexArray(0);
+        }
+
+        private void RenderScene3DWalkAvatar(ref Matrix4 glView, ref Matrix4 glProj)
+        {
+            EnsureSceneWalkAvatarShaderReady();
+            if (pgmSceneWalkAvatarID == 0)
+            {
+                return;
+            }
+
+            var visual = sceneWalkController.AvatarVisual;
+            ref readonly var cfg = ref sceneWalkController.Config;
+            visual.EnsureDimensions(cfg.SafeRadius(), cfg.SafeHeight());
+
+            if (sceneWalkAvatarVao == 0 || sceneWalkAvatarUploadedVersion != visual.GeometryVersion)
+            {
+                if (sceneWalkAvatarVao == 0)
+                {
+                    sceneWalkAvatarVao = GL.GenVertexArray();
+                    sceneWalkAvatarVbo = GL.GenBuffer();
+                    sceneWalkAvatarEbo = GL.GenBuffer();
+                }
+
+                GL.BindVertexArray(sceneWalkAvatarVao);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, sceneWalkAvatarVbo);
+                var verts = visual.InterleavedPositionsAndNormals;
+                unsafe
+                {
+                    fixed (float* vPtr = verts)
+                    {
+                        GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(verts.Length * sizeof(float)), (IntPtr)vPtr, BufferUsageHint.StaticDraw);
+                    }
+                }
+                GL.EnableVertexAttribArray(0);
+                GL.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, 6 * sizeof(float), 0);
+                GL.EnableVertexAttribArray(1);
+                GL.VertexAttribPointer(1, 3, VertexAttribPointerType.Float, false, 6 * sizeof(float), 3 * sizeof(float));
+
+                GL.BindBuffer(BufferTarget.ElementArrayBuffer, sceneWalkAvatarEbo);
+                var indices = visual.TriangleIndices;
+                unsafe
+                {
+                    fixed (int* iPtr = indices)
+                    {
+                        GL.BufferData(BufferTarget.ElementArrayBuffer, (IntPtr)(indices.Length * sizeof(int)), (IntPtr)iPtr, BufferUsageHint.StaticDraw);
+                    }
+                }
+                sceneWalkAvatarIndexCount = indices.Length;
+                sceneWalkAvatarUploadedVersion = visual.GeometryVersion;
+            }
+            else
+            {
+                GL.BindVertexArray(sceneWalkAvatarVao);
+            }
+
+            if (sceneWalkAvatarIndexCount <= 0)
+            {
+                GL.BindVertexArray(0);
+                return;
+            }
+
+            var glModel = ToOpenTkMatrix(sceneWalkController.ComputeAvatarWorldMatrix());
+            GL.UseProgram(pgmSceneWalkAvatarID);
+            if (uniformModelMatrixWalkAvatar >= 0) GL.UniformMatrix4(uniformModelMatrixWalkAvatar, false, ref glModel);
+            if (uniformViewMatrixWalkAvatar >= 0) GL.UniformMatrix4(uniformViewMatrixWalkAvatar, false, ref glView);
+            if (uniformProjMatrixWalkAvatar >= 0) GL.UniformMatrix4(uniformProjMatrixWalkAvatar, false, ref glProj);
+            if (uniformColorWalkAvatar >= 0)
+            {
+                if (sceneWalkController.IsGrounded)
+                {
+                    GL.Uniform3(uniformColorWalkAvatar, 0.28f, 0.78f, 0.96f);
+                }
+                else
+                {
+                    GL.Uniform3(uniformColorWalkAvatar, 0.96f, 0.72f, 0.28f);
+                }
+            }
+
+            GL.Enable(EnableCap.DepthTest);
+            GL.DepthMask(true);
+            GL.Enable(EnableCap.CullFace);
+            GL.CullFace(CullFaceMode.Back);
+            GL.FrontFace(FrontFaceDirection.Ccw);
+            GL.DrawElements(PrimitiveType.Triangles, sceneWalkAvatarIndexCount, DrawElementsType.UnsignedInt, IntPtr.Zero);
+            GL.Disable(EnableCap.CullFace);
+            GL.BindVertexArray(0);
+        }
+
+        private void EnsureMeshDebugAttributeVboForMesh(
+            Scene3DPreviewSnapshot snapshot,
+            int meshIndex,
+            SceneUniqueGpuMesh gpuMesh,
+            Scene3DMeshDebugMode mode)
+        {
+            if (gpuMesh.DebugAttrPopulated && gpuMesh.DebugAttrMode == mode)
+            {
+                return;
+            }
+
+            // Release any prior debug attribute VBO if switching modes
+            if (gpuMesh.DebugAttrVbo != 0)
+            {
+                GL.BindVertexArray(gpuMesh.Vao);
+                GL.DisableVertexAttribArray(3);
+                GL.DeleteBuffer(gpuMesh.DebugAttrVbo);
+                gpuMesh.DebugAttrVbo = 0;
+            }
+
+            gpuMesh.DebugAttrMode = mode;
+            gpuMesh.DebugAttrPopulated = true;
+
+            if ((uint)meshIndex >= (uint)snapshot.UniqueMeshes.Count)
+            {
+                return;
+            }
+
+            var unique = snapshot.UniqueMeshes[meshIndex];
+            var srcMesh = unique.SourceMesh ?? Scene3DResolveMeshForDebug?.Invoke(unique);
+            if (srcMesh == null)
+            {
+                return;
+            }
+
+            using var debugBuf = mode == Scene3DMeshDebugMode.Tangents
+                ? Scene3DMeshDebugAttributeBuffer.TryBuildTangentsFromUnityMesh(srcMesh, unique.FirstSubMesh, unique.SubMeshCount, gpuMesh.VertexCount)
+                : Scene3DMeshDebugAttributeBuffer.TryBuildBoneWeightsFromUnityMesh(srcMesh, unique.FirstSubMesh, unique.SubMeshCount, gpuMesh.VertexCount);
+            if (debugBuf == null || !debugBuf.IsValid || debugBuf.VertexCount != gpuMesh.VertexCount)
+            {
+                return;
+            }
+
+            int attrVbo = GL.GenBuffer();
+            GL.BindVertexArray(gpuMesh.Vao);
+            GL.BindBuffer(BufferTarget.ArrayBuffer, attrVbo);
+            var vals = debugBuf.Values;
+            unsafe
+            {
+                fixed (float* ptr = vals)
+                {
+                    GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(vals.Length * sizeof(float)), (IntPtr)ptr, BufferUsageHint.StaticDraw);
+                }
+            }
+            GL.EnableVertexAttribArray(3);
+            GL.VertexAttribPointer(3, 4, VertexAttribPointerType.Float, false, 4 * sizeof(float), 0);
+            GL.VertexAttribDivisor(3, 0);
+            gpuMesh.DebugAttrVbo = attrVbo;
+        }
+
+        private void ReleaseSceneMeshDebugAttributeVbos()
+        {
+            var meshes = sceneUniqueGpuMeshes;
+            if (meshes == null) return;
+            for (int i = 0; i < meshes.Length; i++)
+            {
+                var m = meshes[i];
+                if (m == null) continue;
+                if (m.DebugAttrVbo != 0)
+                {
+                    if (m.Vao != 0)
+                    {
+                        GL.BindVertexArray(m.Vao);
+                        GL.DisableVertexAttribArray(3);
+                    }
+                    GL.DeleteBuffer(m.DebugAttrVbo);
+                    m.DebugAttrVbo = 0;
+                }
+                m.DebugAttrPopulated = false;
+                m.DebugAttrMode = Scene3DMeshDebugMode.None;
+            }
+            GL.BindVertexArray(0);
+        }
+
+        private void ReleaseSceneOverlayLineGlBuffers()
+        {
+            if (sceneOverlayLinesVao != 0)
+            {
+                GL.DeleteVertexArray(sceneOverlayLinesVao);
+                sceneOverlayLinesVao = 0;
+            }
+            if (sceneOverlayLinesVbo != 0)
+            {
+                GL.DeleteBuffer(sceneOverlayLinesVbo);
+                sceneOverlayLinesVbo = 0;
+            }
+            sceneOverlayLinesVboCapacityFloats = 0;
+            sceneOverlayLinesUploadedVertexCount = 0;
+        }
+
+        private void ReleaseSceneWalkAvatarGlBuffers()
+        {
+            if (sceneWalkAvatarVao != 0)
+            {
+                GL.DeleteVertexArray(sceneWalkAvatarVao);
+                sceneWalkAvatarVao = 0;
+            }
+            if (sceneWalkAvatarVbo != 0)
+            {
+                GL.DeleteBuffer(sceneWalkAvatarVbo);
+                sceneWalkAvatarVbo = 0;
+            }
+            if (sceneWalkAvatarEbo != 0)
+            {
+                GL.DeleteBuffer(sceneWalkAvatarEbo);
+                sceneWalkAvatarEbo = 0;
+            }
+            sceneWalkAvatarIndexCount = 0;
+            sceneWalkAvatarUploadedVersion = -1;
+        }
+
+        private void CleanupSceneWalkAndOverlayGlResources()
+        {
+            ReleaseSceneOverlayLineGlBuffers();
+            DeleteProgramIfCreated(ref pgmSceneOverlayLinesID);
+            sceneOverlayLinesCompileAttempted = false;
+
+            ReleaseSceneWalkAvatarGlBuffers();
+            DeleteProgramIfCreated(ref pgmSceneWalkAvatarID);
+            sceneWalkAvatarCompileAttempted = false;
+        }
     }
 }
