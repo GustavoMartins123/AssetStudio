@@ -421,6 +421,92 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Theory]
+        [InlineData("6000.3.18f1", UnityProjectRenderPipelineMode.Urp, "com.unity.render-pipelines.universal", "17.3.0", "ExportedUrpAsset.asset")]
+        [InlineData("6000.0.85f2", UnityProjectRenderPipelineMode.Urp, "com.unity.render-pipelines.universal", "17.0.4", "ExportedUrpAsset.asset")]
+        [InlineData("2022.3.62f3", UnityProjectRenderPipelineMode.Urp, "com.unity.render-pipelines.universal", "14.0.12", "ExportedUrpAsset.asset")]
+        [InlineData("6000.3.18f1", UnityProjectRenderPipelineMode.Hdrp, "com.unity.render-pipelines.high-definition", "17.3.0", "ExportedHdrpAsset.asset")]
+        [InlineData("6000.0.85f2", UnityProjectRenderPipelineMode.Hdrp, "com.unity.render-pipelines.high-definition", "17.0.4", "ExportedHdrpAsset.asset")]
+        [InlineData("2022.3.62f3", UnityProjectRenderPipelineMode.Hdrp, "com.unity.render-pipelines.high-definition", "14.0.12", "ExportedHdrpAsset.asset")]
+        public void UnityEditor_SrpProjectRoundtrip_WiresActivePipelineAssetsManifestAndShaderGuidsAcrossUnityGenerations(
+            string editorVersion,
+            UnityProjectRenderPipelineMode pipelineMode,
+            string expectedPackageName,
+            string expectedPackageVersion,
+            string expectedPipelineAssetFile)
+        {
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"AssetStudio_UnitySrpRt_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempRoot);
+            try
+            {
+                using var am = new AssetsManager();
+                var sf = CreateSyntheticSerializedFile(am, "level0", editorVersion);
+
+                var shaderName = pipelineMode == UnityProjectRenderPipelineMode.Urp
+                    ? "Universal Render Pipeline/Lit"
+                    : "HDRP/Lit";
+                var srpShader = CreateSyntheticShader(sf, 10, shaderName);
+                var albedoTex = CreateSolidRgbaTexture2D(sf, 20, "T_Srp_Albedo", 210, 140, 80, 255);
+                var normalTex = CreateSolidRgbaTexture2D(sf, 21, "T_Srp_Normal", 128, 128, 255, 255);
+                var srpMat = CreateSyntheticMaterial(
+                    sf, 30, "Mat_Srp_Roundtrip", srpShader,
+                    texEnvs: pipelineMode == UnityProjectRenderPipelineMode.Urp
+                        ? new[] { ("_BaseMap", albedoTex), ("_BumpMap", normalTex) }
+                        : new[] { ("_BaseColorMap", albedoTex), ("_NormalMap", normalTex) },
+                    colors: new[] { ("_BaseColor", new Color(0.9f, 0.7f, 0.5f, 1f)) },
+                    floats: new[] { ("_Smoothness", 0.65f) },
+                    renderQueue: pipelineMode == UnityProjectRenderPipelineMode.Urp ? 2000 : 2225,
+                    tags: new[] { ("RenderType", "Opaque") });
+
+                var mesh = CreateSyntheticTwoSubmeshMesh(sf, 40, "SM_Srp_Tower");
+                var rootGo = CreateSyntheticGameObject(sf, 100, "SrpRoundtripRoot", true, 0);
+                var rootTr = CreateSyntheticTransform(sf, 101, rootGo, null, Vector3.Zero);
+                var mf = CreateSyntheticMeshFilter(sf, 102, rootGo, 0, mesh.m_PathID);
+                var mr = CreateSyntheticMeshRenderer(sf, 103, rootGo, true, new[]
+                {
+                    CreatePPtr<Material>(sf, 0, srpMat.m_PathID),
+                    CreatePPtr<Material>(sf, 0, srpMat.m_PathID)
+                });
+                AttachComponents(rootGo, rootTr, mf, mr);
+
+                var res = new UnityProjectExporterService().ExportSceneToUnityProject(
+                    new[] { rootGo },
+                    new UnityProjectExportOptions
+                    {
+                        OutputDirectory = tempRoot,
+                        SceneName = "SrpRoundtripScene",
+                        UnityVersion = editorVersion,
+                        TargetRenderPipeline = pipelineMode,
+                        WriteManifest = true
+                    });
+
+                Assert.True(res.Success, res.ErrorMessage);
+                Assert.Equal(pipelineMode == UnityProjectRenderPipelineMode.Urp ? "URP" : "HDRP", res.Manifest!.EffectiveRenderPipeline);
+
+                var pkgManifest = File.ReadAllText(Path.Combine(tempRoot, "Packages", "manifest.json"));
+                Assert.Contains($"\"{expectedPackageName}\": \"{expectedPackageVersion}\"", pkgManifest);
+
+                var assetPath = Path.Combine(tempRoot, "Assets", "Settings", expectedPipelineAssetFile);
+                var graphicsPath = Path.Combine(tempRoot, "ProjectSettings", "GraphicsSettings.asset");
+                var qualityPath = Path.Combine(tempRoot, "ProjectSettings", "QualitySettings.asset");
+                Assert.True(File.Exists(assetPath));
+                Assert.True(File.Exists(assetPath + ".meta"));
+                Assert.True(File.Exists(graphicsPath));
+                Assert.True(File.Exists(qualityPath));
+
+                var expectedGuid = pipelineMode == UnityProjectRenderPipelineMode.Urp
+                    ? UnityProjectExporterService.UrpLitShaderGuid
+                    : UnityProjectExporterService.HdrpLitShaderGuid;
+                var matYaml = File.ReadAllText(Path.Combine(tempRoot, "Assets", "Materials", "Mat_Srp_Roundtrip.mat"));
+                Assert.Contains($"m_Shader: {{fileID: 4800000, guid: {expectedGuid}, type: 3}}", matYaml);
+                Assert.DoesNotContain("{fileID: 46,", matYaml);
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+            }
+        }
+
         private static SortedDictionary<string, string> ReadPackageContents(string packagePath)
         {
             var entries = new Dictionary<string, byte[]>(StringComparer.Ordinal);

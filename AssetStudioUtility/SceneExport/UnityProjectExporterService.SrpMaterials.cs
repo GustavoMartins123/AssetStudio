@@ -54,6 +54,12 @@ public sealed partial class UnityProjectExporterService
     internal const string HdrpTerrainLitShaderGuid = "eb607f5e8fc16e140b732f33d26c8c31";
     internal const string HdrpDecalShaderGuid = "1d64af84bdc970c4fae0c1e06dd95b73";
     internal const string HdrpAxfShaderGuid = "6510c57cccce5674092bdc0dd1ae98c1";
+    internal const string HdrpAssetVersionScriptGuid = "da692e001514ec24dbc4cca1949ff7e8";
+
+    internal const string UrpPipelineAssetScriptGuid = "bf2edee5c58d82540a51f03df9d42094";
+    internal const string UrpRendererDataScriptGuid = "de640fe3d0db1804a85f9fc8f5cadab6";
+    internal const string UrpDefaultPostProcessDataGuid = "41439944d30ece34e96484bdb6645b55";
+    internal const string HdrpPipelineAssetScriptGuid = "0cf1dab834d4ec34195b920ea7bbf9ec";
 
     private static readonly Dictionary<string, (string CanonicalName, string Guid)> UrpPackageShaders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -128,7 +134,7 @@ public sealed partial class UnityProjectExporterService
         {
             if (major >= 6000)
             {
-                return minor >= 3 ? "17.3.0" : "17.0.4";
+                return minor >= 5 ? "17.5.0" : minor >= 3 ? "17.3.0" : "17.0.4";
             }
             if (major == 2023)
             {
@@ -156,15 +162,21 @@ public sealed partial class UnityProjectExporterService
 
         return string.Equals(propName, "_MaskMap", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_MaskMap0", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MaskAtlas", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MixMap", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_MetallicGlossMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MetallicMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MetallicTex", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_SpecGlossMap", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_OcclusionMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_OcclusionTex", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_ParallaxMap", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_HeightMap", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_DetailMask", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_CoatMaskMap", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_SmoothnessMap", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_RoughnessMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_RoughnessTex", StringComparison.OrdinalIgnoreCase)
             || string.Equals(propName, "_BentNormalMap", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -248,11 +260,30 @@ public sealed partial class UnityProjectExporterService
         if (effective == UnityProjectRenderPipelineMode.Urp)
         {
             state.RequiresUrpPackage = true;
+            WriteSrpPipelineAssetsAndProjectSettings(state);
         }
         else if (effective == UnityProjectRenderPipelineMode.Hdrp)
         {
             state.RequiresHdrpPackage = true;
+            WriteSrpPipelineAssetsAndProjectSettings(state);
         }
+    }
+
+    private static bool IsUnityTerrainShaderName(string shaderName)
+    {
+        if (string.IsNullOrWhiteSpace(shaderName))
+        {
+            return false;
+        }
+
+        return shaderName.StartsWith("Nature/Terrain/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Universal Render Pipeline/Terrain/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Lightweight Render Pipeline/Terrain/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("HDRP/Terrain", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("High Definition Render Pipeline/Terrain", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Hidden/TerrainEngine/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.EndsWith("/Terrain/Lit", StringComparison.OrdinalIgnoreCase)
+            || shaderName.EndsWith("/TerrainLit", StringComparison.OrdinalIgnoreCase);
     }
 
     private static ResolvedMaterialShaderTarget ResolveMaterialShaderTarget(
@@ -344,7 +375,7 @@ public sealed partial class UnityProjectExporterService
                 };
             }
 
-            if (origName.Contains("Terrain", StringComparison.OrdinalIgnoreCase))
+            if (IsUnityTerrainShaderName(origName))
             {
                 return new ResolvedMaterialShaderTarget
                 {
@@ -400,7 +431,7 @@ public sealed partial class UnityProjectExporterService
             };
         }
 
-        if (origName.Contains("Terrain", StringComparison.OrdinalIgnoreCase))
+        if (IsUnityTerrainShaderName(origName))
         {
             return new ResolvedMaterialShaderTarget
             {
@@ -444,13 +475,19 @@ public sealed partial class UnityProjectExporterService
         var props = mat.m_SavedProperties;
         bool isUrp = effectivePipeline == UnityProjectRenderPipelineMode.Urp;
         bool isHdrp = effectivePipeline == UnityProjectRenderPipelineMode.Hdrp;
+        bool isHdrpUnlit = isHdrp && string.Equals(target.PackageGuid, HdrpUnlitShaderGuid, StringComparison.Ordinal);
+        bool isUrpSpriteLit = isUrp && string.Equals(target.PackageGuid, UrpSpriteLitShaderGuid, StringComparison.Ordinal);
+        bool isUrpSpriteUnlit = isUrp && string.Equals(target.PackageGuid, UrpSpriteUnlitShaderGuid, StringComparison.Ordinal);
+        bool isUrpSprite = isUrpSpriteLit || isUrpSpriteUnlit;
+        var origShaderName = asset.OriginalShaderName ?? string.Empty;
+        var matBaseName = string.IsNullOrEmpty(mat.m_Name) ? asset.SafeName : mat.m_Name;
 
         // Build effective texture slots preserving all originals + ensuring native target SRP slots are bound.
-        var effectiveTexEnvs = new List<(string PropName, ExportedTextureAsset? Texture, Vector2 Scale, Vector2 Offset)>(asset.ResolvedTexEnvs.Count + 6);
+        var effectiveTexEnvs = new List<(string PropName, ExportedTextureAsset? Texture, Vector2 Scale, Vector2 Offset)>(asset.ResolvedTexEnvs.Count + 8);
         var boundTexByProp = new Dictionary<string, (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset)>(StringComparer.Ordinal);
         (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset, int Priority)? bestAlbedo = null;
-        (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset)? bestNormal = null;
-        (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset)? bestMetallic = null;
+        (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset, int Priority)? bestNormal = null;
+        (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset, int Priority)? bestMetallic = null;
         (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset)? bestOcclusion = null;
         (ExportedTextureAsset Texture, Vector2 Scale, Vector2 Offset)? bestEmission = null;
 
@@ -461,6 +498,9 @@ public sealed partial class UnityProjectExporterService
             if (entry.Texture != null && entry.Texture.Exported)
             {
                 boundTexByProp[entry.PropName] = (entry.Texture, entry.Scale, entry.Offset);
+                var texName = !string.IsNullOrWhiteSpace(entry.Texture.Texture.m_Name)
+                    ? entry.Texture.Texture.m_Name
+                    : entry.Texture.SafeName;
                 int dest = ModelConverter.GetTextureDestination(entry.PropName);
                 if (dest == 0 && !entry.Texture.IsNormalMap)
                 {
@@ -470,13 +510,25 @@ public sealed partial class UnityProjectExporterService
                         bestAlbedo = (entry.Texture, entry.Scale, entry.Offset, prio);
                     }
                 }
-                else if (dest == 1 && !bestNormal.HasValue)
+                else if (dest == 1)
                 {
-                    bestNormal = (entry.Texture, entry.Scale, entry.Offset);
+                    int prio = string.Equals(entry.PropName, "_BumpMap", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(entry.PropName, "_NormalMap", StringComparison.OrdinalIgnoreCase)
+                        ? 0 : 5;
+                    if (!bestNormal.HasValue || prio < bestNormal.Value.Priority)
+                    {
+                        bestNormal = (entry.Texture, entry.Scale, entry.Offset, prio);
+                    }
                 }
-                else if (dest == 3 && !bestMetallic.HasValue)
+                else if (dest == 3 || IsExplicitMetallicOrMaskSlot(entry.PropName))
                 {
-                    bestMetallic = (entry.Texture, entry.Scale, entry.Offset);
+                    int prio = string.Equals(entry.PropName, "_MetallicGlossMap", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(entry.PropName, "_MaskMap", StringComparison.OrdinalIgnoreCase)
+                        ? 0 : 5;
+                    if (!bestMetallic.HasValue || prio < bestMetallic.Value.Priority)
+                    {
+                        bestMetallic = (entry.Texture, entry.Scale, entry.Offset, prio);
+                    }
                 }
                 else if (dest == 5 && !bestOcclusion.HasValue)
                 {
@@ -485,6 +537,52 @@ public sealed partial class UnityProjectExporterService
                 else if (dest == 4 && !bestEmission.HasValue)
                 {
                     bestEmission = (entry.Texture, entry.Scale, entry.Offset);
+                }
+                else if (IsExplicitAlbedoAtlasSlot(entry.PropName) && !entry.Texture.IsNormalMap)
+                {
+                    const int prio = 12;
+                    if (!bestAlbedo.HasValue || prio < bestAlbedo.Value.Priority)
+                    {
+                        bestAlbedo = (entry.Texture, entry.Scale, entry.Offset, prio);
+                    }
+                }
+                else if (IsExplicitNormalAtlasSlot(entry.PropName))
+                {
+                    const int prio = 6;
+                    if (!bestNormal.HasValue || prio < bestNormal.Value.Priority)
+                    {
+                        bestNormal = (entry.Texture, entry.Scale, entry.Offset, prio);
+                    }
+                }
+                else if (dest < 0 && !IsNonSemanticAuxiliarySlot(entry.PropName))
+                {
+                    // Fallback for ShaderGraph auto-generated slots (e.g. Texture2D_7A4467E) using texture asset naming.
+                    int nameAffinityBonus = SharesMaterialNamePrefix(texName, matBaseName) ? 0 : 5;
+                    if (entry.Texture.IsNormalMap || ModelConverter.IsLikelyNormalMapTextureAssetName(texName))
+                    {
+                        int prio = 20 + nameAffinityBonus;
+                        if (!bestNormal.HasValue || prio < bestNormal.Value.Priority)
+                        {
+                            bestNormal = (entry.Texture, entry.Scale, entry.Offset, prio);
+                        }
+                    }
+                    else if (IsLikelyMaskOrMixTextureAssetName(texName))
+                    {
+                        int prio = 20 + nameAffinityBonus;
+                        if (!bestMetallic.HasValue || prio < bestMetallic.Value.Priority)
+                        {
+                            bestMetallic = (entry.Texture, entry.Scale, entry.Offset, prio);
+                        }
+                    }
+                    else if (ShaderPropertyMetadata.HasExplicitDiffuseTextureAssetSuffix(texName)
+                        && !ModelConverter.IsLikelyNonDiffuseTextureAssetName(texName))
+                    {
+                        int prio = 20 + nameAffinityBonus;
+                        if (!bestAlbedo.HasValue || prio < bestAlbedo.Value.Priority)
+                        {
+                            bestAlbedo = (entry.Texture, entry.Scale, entry.Offset, prio);
+                        }
+                    }
                 }
             }
         }
@@ -503,22 +601,44 @@ public sealed partial class UnityProjectExporterService
             boundTexByProp[propName] = source.Value;
         }
 
+        var albedo = bestAlbedo.HasValue ? (bestAlbedo.Value.Texture, bestAlbedo.Value.Scale, bestAlbedo.Value.Offset) : ((ExportedTextureAsset, Vector2, Vector2)?)null;
+        var normal = bestNormal.HasValue ? (bestNormal.Value.Texture, bestNormal.Value.Scale, bestNormal.Value.Offset) : ((ExportedTextureAsset, Vector2, Vector2)?)null;
+        var metallic = bestMetallic.HasValue ? (bestMetallic.Value.Texture, bestMetallic.Value.Scale, bestMetallic.Value.Offset) : ((ExportedTextureAsset, Vector2, Vector2)?)null;
+
         if (isUrp)
         {
-            var albedo = bestAlbedo.HasValue ? (bestAlbedo.Value.Texture, bestAlbedo.Value.Scale, bestAlbedo.Value.Offset) : ((ExportedTextureAsset, Vector2, Vector2)?)null;
-            EnsureTextureSlot("_BaseMap", albedo, insertAtStart: true);
-            EnsureTextureSlot("_BumpMap", bestNormal);
-            EnsureTextureSlot("_MetallicGlossMap", bestMetallic);
-            EnsureTextureSlot("_OcclusionMap", bestOcclusion);
-            EnsureTextureSlot("_EmissionMap", bestEmission);
+            if (isUrpSprite)
+            {
+                EnsureTextureSlot("_MainTex", albedo, insertAtStart: true);
+                if (isUrpSpriteLit)
+                {
+                    EnsureTextureSlot("_NormalMap", normal);
+                }
+            }
+            else
+            {
+                EnsureTextureSlot("_BaseMap", albedo, insertAtStart: true);
+                EnsureTextureSlot("_BumpMap", normal);
+                EnsureTextureSlot("_MetallicGlossMap", metallic);
+                EnsureTextureSlot("_OcclusionMap", bestOcclusion);
+                EnsureTextureSlot("_EmissionMap", bestEmission);
+            }
         }
         else if (isHdrp)
         {
-            var albedo = bestAlbedo.HasValue ? (bestAlbedo.Value.Texture, bestAlbedo.Value.Scale, bestAlbedo.Value.Offset) : ((ExportedTextureAsset, Vector2, Vector2)?)null;
-            EnsureTextureSlot("_BaseColorMap", albedo, insertAtStart: true);
-            EnsureTextureSlot("_NormalMap", bestNormal);
-            EnsureTextureSlot("_MaskMap", bestMetallic);
-            EnsureTextureSlot("_EmissiveColorMap", bestEmission);
+            if (isHdrpUnlit)
+            {
+                EnsureTextureSlot("_UnlitColorMap", albedo, insertAtStart: true);
+                EnsureTextureSlot("_BaseColorMap", albedo);
+                EnsureTextureSlot("_EmissiveColorMap", bestEmission);
+            }
+            else
+            {
+                EnsureTextureSlot("_BaseColorMap", albedo, insertAtStart: true);
+                EnsureTextureSlot("_NormalMap", normal);
+                EnsureTextureSlot("_MaskMap", metallic);
+                EnsureTextureSlot("_EmissiveColorMap", bestEmission);
+            }
         }
 
         // Build effective floats preserving all originals + synthesizing coherent SRP surface/blend/alpha-clip/cull/PBR states.
@@ -543,21 +663,57 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
-        bool isTransparent = DetermineTransparentSurface(mat, floatLookup);
-        bool isAlphaClip = DetermineAlphaClip(mat, floatLookup);
+        void SetOrAddFloat(string key, float value)
+        {
+            if (floatLookup.ContainsKey(key))
+            {
+                for (int i = 0; i < effectiveFloats.Count; i++)
+                {
+                    if (string.Equals(effectiveFloats[i].Key, key, StringComparison.Ordinal))
+                    {
+                        effectiveFloats[i] = new KeyValuePair<string, float>(key, value);
+                    }
+                }
+                floatLookup[key] = value;
+            }
+            else
+            {
+                effectiveFloats.Add(new KeyValuePair<string, float>(key, value));
+                floatLookup[key] = value;
+            }
+        }
+
+        var legacyHint = ClassifyLegacyShaderTransparency(origShaderName);
+        bool isTransparent = DetermineTransparentSurface(mat, floatLookup, legacyHint);
+        bool isAlphaClip = DetermineAlphaClip(mat, floatLookup, legacyHint);
         float alphaCutoff = ResolveAlphaCutoff(floatLookup);
         bool isDoubleSided = DetermineDoubleSided(floatLookup);
+        bool overrideRemappedBlend = !target.PreservedNative && (isTransparent || legacyHint.IsTransparent);
+
+        float resolvedUrpBlend = 0f;
+        float resolvedHdrpBlend = 0f;
 
         if (isUrp)
         {
-            EnsureFloat("_Surface", isTransparent ? 1f : 0f);
-            if (!floatLookup.ContainsKey("_Blend"))
+            if (overrideRemappedBlend)
             {
-                float urpBlend = floatLookup.TryGetValue("_BlendMode", out var hdrpBlend)
-                    ? (hdrpBlend >= 3.5f ? 2f : hdrpBlend >= 0.5f ? 1f : 0f)
-                    : 0f;
-                EnsureFloat("_Blend", urpBlend);
+                SetOrAddFloat("_Surface", isTransparent ? 1f : 0f);
             }
+            else
+            {
+                EnsureFloat("_Surface", isTransparent ? 1f : 0f);
+            }
+
+            resolvedUrpBlend = ResolveUrpBlendMode(floatLookup, legacyHint, !target.PreservedNative);
+            if (overrideRemappedBlend && legacyHint.BlendMode.HasValue)
+            {
+                SetOrAddFloat("_Blend", resolvedUrpBlend);
+            }
+            else
+            {
+                EnsureFloat("_Blend", resolvedUrpBlend);
+            }
+
             EnsureFloat("_AlphaClip", isAlphaClip ? 1f : 0f);
             EnsureFloat("_Cutoff", alphaCutoff);
             EnsureFloat("_Cull", isDoubleSided ? 0f : 2f);
@@ -569,27 +725,57 @@ public sealed partial class UnityProjectExporterService
             {
                 EnsureFloat("_BumpScale", nScale);
             }
+
             if (isTransparent)
             {
-                EnsureFloat("_SrcBlend", 5f);
-                EnsureFloat("_DstBlend", 10f);
-                EnsureFloat("_ZWrite", 0f);
+                var (srcB, dstB, srcA, dstA) = ResolveUrpBlendFactors(resolvedUrpBlend);
+                if (overrideRemappedBlend)
+                {
+                    SetOrAddFloat("_SrcBlend", srcB);
+                    SetOrAddFloat("_DstBlend", dstB);
+                    SetOrAddFloat("_SrcBlendAlpha", srcA);
+                    SetOrAddFloat("_DstBlendAlpha", dstA);
+                    SetOrAddFloat("_ZWrite", 0f);
+                }
+                else
+                {
+                    EnsureFloat("_SrcBlend", srcB);
+                    EnsureFloat("_DstBlend", dstB);
+                    EnsureFloat("_SrcBlendAlpha", srcA);
+                    EnsureFloat("_DstBlendAlpha", dstA);
+                    EnsureFloat("_ZWrite", 0f);
+                }
             }
         }
         else if (isHdrp)
         {
-            EnsureFloat("_SurfaceType", isTransparent ? 1f : 0f);
-            if (!floatLookup.ContainsKey("_BlendMode"))
+            if (overrideRemappedBlend)
             {
-                float hdrpBlend = floatLookup.TryGetValue("_Blend", out var urpBlend)
-                    ? (urpBlend >= 1.5f ? 4f : urpBlend >= 0.5f ? 1f : 0f)
-                    : 0f;
-                EnsureFloat("_BlendMode", hdrpBlend);
+                SetOrAddFloat("_SurfaceType", isTransparent ? 1f : 0f);
             }
+            else
+            {
+                EnsureFloat("_SurfaceType", isTransparent ? 1f : 0f);
+            }
+
+            resolvedHdrpBlend = ResolveHdrpBlendMode(floatLookup, legacyHint, !target.PreservedNative);
+            if (overrideRemappedBlend && legacyHint.BlendMode.HasValue)
+            {
+                SetOrAddFloat("_BlendMode", resolvedHdrpBlend);
+            }
+            else
+            {
+                EnsureFloat("_BlendMode", resolvedHdrpBlend);
+            }
+
             EnsureFloat("_AlphaCutoffEnable", isAlphaClip ? 1f : 0f);
             EnsureFloat("_AlphaCutoff", alphaCutoff);
             EnsureFloat("_DoubleSidedEnable", isDoubleSided ? 1f : 0f);
-            EnsureFloat("_CullMode", isDoubleSided ? 0f : 2f);
+            float cullVal = isDoubleSided ? 0f : 2f;
+            EnsureFloat("_CullMode", cullVal);
+            EnsureFloat("_CullModeForward", cullVal);
+            EnsureFloat("_OpaqueCullMode", cullVal);
+            EnsureFloat("_TransparentCullMode", cullVal);
             if (!floatLookup.ContainsKey("_Smoothness") && floatLookup.TryGetValue("_Glossiness", out var gloss))
             {
                 EnsureFloat("_Smoothness", gloss);
@@ -598,9 +784,43 @@ public sealed partial class UnityProjectExporterService
             {
                 EnsureFloat("_NormalScale", bScale);
             }
+
+            if (isTransparent)
+            {
+                var (srcB, dstB, srcA, dstA) = ResolveHdrpBlendFactors(resolvedHdrpBlend);
+                if (overrideRemappedBlend)
+                {
+                    SetOrAddFloat("_SrcBlend", srcB);
+                    SetOrAddFloat("_DstBlend", dstB);
+                    SetOrAddFloat("_AlphaSrcBlend", srcA);
+                    SetOrAddFloat("_AlphaDstBlend", dstA);
+                    SetOrAddFloat("_ZWrite", 0f);
+                    SetOrAddFloat("_TransparentZWrite", 0f);
+                    SetOrAddFloat("_RenderQueueType", 5f);
+                }
+                else
+                {
+                    EnsureFloat("_SrcBlend", srcB);
+                    EnsureFloat("_DstBlend", dstB);
+                    EnsureFloat("_AlphaSrcBlend", srcA);
+                    EnsureFloat("_AlphaDstBlend", dstA);
+                    EnsureFloat("_ZWrite", 0f);
+                    EnsureFloat("_TransparentZWrite", 0f);
+                    EnsureFloat("_RenderQueueType", 5f);
+                }
+            }
+            else
+            {
+                EnsureFloat("_SrcBlend", 1f);
+                EnsureFloat("_DstBlend", 0f);
+                EnsureFloat("_AlphaSrcBlend", 1f);
+                EnsureFloat("_AlphaDstBlend", 0f);
+                EnsureFloat("_ZWrite", 1f);
+                EnsureFloat("_RenderQueueType", isAlphaClip ? 2f : 1f);
+            }
         }
 
-        // Build effective colors preserving all originals + ensuring _BaseColor / _EmissiveColor / _EmissionColor.
+        // Build effective colors preserving all originals + ensuring _BaseColor / _UnlitColor / _Color / _EmissiveColor / _EmissionColor.
         var effectiveColors = new List<KeyValuePair<string, Color>>();
         var colorLookup = new Dictionary<string, Color>(StringComparer.Ordinal);
         if (props?.m_Colors != null)
@@ -622,10 +842,20 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
-        if (!colorLookup.ContainsKey("_BaseColor") && colorLookup.TryGetValue("_Color", out var mainColor))
+        bool isLegacyParticles = !target.PreservedNative && origShaderName.Contains("Particles/", StringComparison.OrdinalIgnoreCase);
+        if (TryResolvePrimaryAlbedoColor(colorLookup, preferTintColor: isLegacyParticles, out var primaryAlbedoColor))
         {
-            EnsureColor("_BaseColor", mainColor);
+            EnsureColor("_BaseColor", primaryAlbedoColor);
+            if (isHdrpUnlit)
+            {
+                EnsureColor("_UnlitColor", primaryAlbedoColor);
+            }
+            if (isUrpSprite)
+            {
+                EnsureColor("_Color", primaryAlbedoColor);
+            }
         }
+
         if (isUrp && !colorLookup.ContainsKey("_EmissionColor") && colorLookup.TryGetValue("_EmissiveColor", out var hdrpEm))
         {
             EnsureColor("_EmissionColor", hdrpEm);
@@ -666,7 +896,12 @@ public sealed partial class UnityProjectExporterService
             if (boundTexByProp.ContainsKey("_OcclusionMap")) EnsureKeyword("_OCCLUSIONMAP");
             if (boundTexByProp.ContainsKey("_EmissionMap") || hasNonBlackEmission) EnsureKeyword("_EMISSION");
             if (isAlphaClip) EnsureKeyword("_ALPHATEST_ON");
-            if (isTransparent) EnsureKeyword("_SURFACE_TYPE_TRANSPARENT");
+            if (isTransparent)
+            {
+                EnsureKeyword("_SURFACE_TYPE_TRANSPARENT");
+                if (MathF.Abs(resolvedUrpBlend - 1f) < 0.25f) EnsureKeyword("_ALPHAPREMULTIPLY_ON");
+                else if (MathF.Abs(resolvedUrpBlend - 3f) < 0.25f) EnsureKeyword("_ALPHAMODULATE_ON");
+            }
         }
         else if (isHdrp)
         {
@@ -678,13 +913,35 @@ public sealed partial class UnityProjectExporterService
             if (boundTexByProp.ContainsKey("_MaskMap")) EnsureKeyword("_MASKMAP");
             if (boundTexByProp.ContainsKey("_EmissiveColorMap")) EnsureKeyword("_EMISSIVE_COLOR_MAP");
             if (isAlphaClip) EnsureKeyword("_ALPHATEST_ON");
-            if (isTransparent) EnsureKeyword("_SURFACE_TYPE_TRANSPARENT");
+            if (isTransparent)
+            {
+                EnsureKeyword("_SURFACE_TYPE_TRANSPARENT");
+                if (MathF.Abs(resolvedHdrpBlend - 1f) < 0.25f) EnsureKeyword("_BLENDMODE_ADD");
+                else if (MathF.Abs(resolvedHdrpBlend - 4f) < 0.25f) EnsureKeyword("_BLENDMODE_PRE_MULTIPLY");
+            }
             if (isDoubleSided) EnsureKeyword("_DOUBLESIDED_ON");
         }
 
-        // Preserve stringTagMap + ensure RenderType reflects surface/alpha-clip state if missing.
+        // Deduplicate m_InvalidKeywords against effectiveKeywords so no keyword appears in both lists.
+        string[]? effectiveInvalidKeywords = null;
+        if (mat.m_InvalidKeywords is { Length: > 0 })
+        {
+            var filteredInvalid = new List<string>(mat.m_InvalidKeywords.Length);
+            var invalidSet = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < mat.m_InvalidKeywords.Length; i++)
+            {
+                var kw = mat.m_InvalidKeywords[i];
+                if (!string.IsNullOrWhiteSpace(kw) && !keywordSet.Contains(kw) && invalidSet.Add(kw))
+                {
+                    filteredInvalid.Add(kw);
+                }
+            }
+            effectiveInvalidKeywords = filteredInvalid.Count > 0 ? filteredInvalid.ToArray() : Array.Empty<string>();
+        }
+
+        // Preserve stringTagMap + ensure RenderType reflects surface/alpha-clip state if missing (or stale Opaque on remapped transparent).
         var effectiveTags = new List<KeyValuePair<string, string>>();
-        bool hasRenderTypeTag = false;
+        int renderTypeIndex = -1;
         if (mat.stringTagMap != null)
         {
             for (int i = 0; i < mat.stringTagMap.Length; i++)
@@ -692,20 +949,44 @@ public sealed partial class UnityProjectExporterService
                 effectiveTags.Add(mat.stringTagMap[i]);
                 if (string.Equals(mat.stringTagMap[i].Key, "RenderType", StringComparison.OrdinalIgnoreCase))
                 {
-                    hasRenderTypeTag = true;
+                    renderTypeIndex = i;
                 }
             }
         }
-        if (!hasRenderTypeTag && (isTransparent || isAlphaClip))
+        if (isTransparent || isAlphaClip)
         {
-            effectiveTags.Add(new KeyValuePair<string, string>("RenderType", isTransparent ? "Transparent" : "TransparentCutout"));
+            var desiredRenderType = isTransparent ? "Transparent" : "TransparentCutout";
+            if (renderTypeIndex < 0)
+            {
+                effectiveTags.Add(new KeyValuePair<string, string>("RenderType", desiredRenderType));
+            }
+            else if (overrideRemappedBlend
+                && string.Equals(effectiveTags[renderTypeIndex].Value, "Opaque", StringComparison.OrdinalIgnoreCase))
+            {
+                effectiveTags[renderTypeIndex] = new KeyValuePair<string, string>("RenderType", desiredRenderType);
+            }
         }
+
+        int effectiveRenderQueue = ResolveEffectiveSrpRenderQueue(
+            mat.m_CustomRenderQueue,
+            target,
+            isHdrp,
+            isTransparent,
+            isAlphaClip);
 
         // Record tracking flags for ExportManifest.json diagnostics.
         asset.HadKeywords = effectiveKeywords.Count > 0;
         asset.HadNativeTextureSlots = isUrp
-            ? (boundTexByProp.ContainsKey("_BaseMap") || boundTexByProp.ContainsKey("_BumpMap") || boundTexByProp.ContainsKey("_MetallicGlossMap") || boundTexByProp.ContainsKey("_EmissionMap"))
-            : (boundTexByProp.ContainsKey("_BaseColorMap") || boundTexByProp.ContainsKey("_NormalMap") || boundTexByProp.ContainsKey("_MaskMap") || boundTexByProp.ContainsKey("_EmissiveColorMap"));
+            ? (boundTexByProp.ContainsKey("_BaseMap")
+                || boundTexByProp.ContainsKey("_MainTex")
+                || boundTexByProp.ContainsKey("_BumpMap")
+                || boundTexByProp.ContainsKey("_MetallicGlossMap")
+                || boundTexByProp.ContainsKey("_EmissionMap"))
+            : (boundTexByProp.ContainsKey("_BaseColorMap")
+                || boundTexByProp.ContainsKey("_UnlitColorMap")
+                || boundTexByProp.ContainsKey("_NormalMap")
+                || boundTexByProp.ContainsKey("_MaskMap")
+                || boundTexByProp.ContainsKey("_EmissiveColorMap"));
 
         // Stream YAML 1.1 Material document.
         sw.WriteLine("%YAML 1.1");
@@ -718,7 +999,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
         sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
         sw.Write("  m_Name: ");
-        WriteYamlScalarString(sw, string.IsNullOrEmpty(mat.m_Name) ? asset.SafeName : mat.m_Name);
+        WriteYamlScalarString(sw, matBaseName);
         sw.WriteLine();
         if (!string.IsNullOrEmpty(asset.OriginalShaderName))
         {
@@ -740,7 +1021,7 @@ public sealed partial class UnityProjectExporterService
         }
 
         WriteYamlStringArray(sw, "  m_ValidKeywords", effectiveKeywords.ToArray());
-        WriteYamlStringArray(sw, "  m_InvalidKeywords", mat.m_InvalidKeywords);
+        WriteYamlStringArray(sw, "  m_InvalidKeywords", effectiveInvalidKeywords);
 
         sw.Write("  m_LightmapFlags: ");
         WriteInvariant(sw, mat.m_LightmapFlags);
@@ -750,7 +1031,7 @@ public sealed partial class UnityProjectExporterService
         sw.Write("  m_DoubleSidedGI: ");
         sw.WriteLine(mat.m_DoubleSidedGI ? "1" : "0");
         sw.Write("  m_CustomRenderQueue: ");
-        WriteInvariant(sw, mat.m_CustomRenderQueue);
+        WriteInvariant(sw, effectiveRenderQueue);
         sw.WriteLine();
 
         if (effectiveTags.Count == 0)
@@ -864,6 +1145,10 @@ public sealed partial class UnityProjectExporterService
         {
             WriteUrpAssetVersionSubObject(sw);
         }
+        else if (target.IsHdrpPackageShader)
+        {
+            WriteHdrpAssetVersionSubObject(sw);
+        }
     }
 
     private static void WriteUrpAssetVersionSubObject(StreamWriter sw)
@@ -883,6 +1168,619 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  m_Name: ");
         sw.WriteLine("  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Editor::UnityEditor.Rendering.Universal.AssetVersion");
         sw.WriteLine("  version: 10");
+    }
+
+    private static void WriteHdrpAssetVersionSubObject(StreamWriter sw)
+    {
+        sw.WriteLine("--- !u!114 &7452381904628150317");
+        sw.WriteLine("MonoBehaviour:");
+        sw.WriteLine("  m_ObjectHideFlags: 11");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 0}");
+        sw.WriteLine("  m_Enabled: 1");
+        sw.WriteLine("  m_EditorHideFlags: 0");
+        sw.Write("  m_Script: {fileID: 11500000, guid: ");
+        sw.Write(HdrpAssetVersionScriptGuid);
+        sw.WriteLine(", type: 3}");
+        sw.WriteLine("  m_Name: ");
+        sw.WriteLine("  m_EditorClassIdentifier: ");
+        sw.WriteLine("  version: 13");
+        sw.WriteLine("  hdPluginSubTargetMaterialVersions:");
+        sw.WriteLine("    m_Keys: []");
+        sw.WriteLine("    m_Values: ");
+    }
+
+    private enum LegacyBlendKind
+    {
+        Alpha = 0,
+        Premultiply = 1,
+        Additive = 2,
+        Multiply = 3
+    }
+
+    private readonly struct LegacyShaderTransparencyHint
+    {
+        public bool IsTransparent { get; init; }
+        public bool IsAlphaClip { get; init; }
+        public LegacyBlendKind? BlendMode { get; init; }
+    }
+
+    private static LegacyShaderTransparencyHint ClassifyLegacyShaderTransparency(string shaderName)
+    {
+        if (string.IsNullOrWhiteSpace(shaderName))
+        {
+            return default;
+        }
+
+        if (shaderName.Contains("Particles/", StringComparison.OrdinalIgnoreCase))
+        {
+            if (shaderName.Contains("Additive", StringComparison.OrdinalIgnoreCase))
+            {
+                return new LegacyShaderTransparencyHint { IsTransparent = true, BlendMode = LegacyBlendKind.Additive };
+            }
+            if (shaderName.Contains("Multiply", StringComparison.OrdinalIgnoreCase))
+            {
+                return new LegacyShaderTransparencyHint { IsTransparent = true, BlendMode = LegacyBlendKind.Multiply };
+            }
+            if (shaderName.Contains("Premultiply", StringComparison.OrdinalIgnoreCase))
+            {
+                return new LegacyShaderTransparencyHint { IsTransparent = true, BlendMode = LegacyBlendKind.Premultiply };
+            }
+            if (shaderName.Contains("Alpha Blended", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("AlphaBlended", StringComparison.OrdinalIgnoreCase))
+            {
+                return new LegacyShaderTransparencyHint { IsTransparent = true, BlendMode = LegacyBlendKind.Alpha };
+            }
+        }
+
+        if (shaderName.Contains("Cutout", StringComparison.OrdinalIgnoreCase))
+        {
+            return new LegacyShaderTransparencyHint { IsAlphaClip = true };
+        }
+
+        if (string.Equals(shaderName, "Unlit/Transparent", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Legacy Shaders/Transparent/", StringComparison.OrdinalIgnoreCase)
+            || shaderName.StartsWith("Transparent/", StringComparison.OrdinalIgnoreCase))
+        {
+            return new LegacyShaderTransparencyHint { IsTransparent = true, BlendMode = LegacyBlendKind.Alpha };
+        }
+
+        return default;
+    }
+
+    private static bool IsExplicitMetallicOrMaskSlot(string propName)
+    {
+        return string.Equals(propName, "_MaskMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MaskMap0", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MaskAtlas", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MixMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MetallicGlossMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MetallicMap", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_MetallicTex", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsExplicitAlbedoAtlasSlot(string propName)
+    {
+        return string.Equals(propName, "_DiffuseAtlas", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_AlbedoAtlas", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_ColorAtlas", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsExplicitNormalAtlasSlot(string propName)
+    {
+        return string.Equals(propName, "_NormalAtlas", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_BaseNormalMap", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsNonSemanticAuxiliarySlot(string propName)
+    {
+        if (string.IsNullOrWhiteSpace(propName)) return true;
+        return propName.StartsWith("unity_", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("Dissolve", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("Noise", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("Flow", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("MotionVector", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_Control", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "_Mask", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsLikelyMaskOrMixTextureAssetName(string? texName)
+    {
+        if (string.IsNullOrWhiteSpace(texName)) return false;
+        var s = texName.Trim();
+        return s.EndsWith("_Mix", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("_Mix_", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_Mask", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_MaskMap", StringComparison.OrdinalIgnoreCase)
+            || s.Contains("_MaskMap", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_Metallic", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_MetallicSmoothness", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_ORM", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_ARM", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_MRA", StringComparison.OrdinalIgnoreCase)
+            || s.EndsWith("_RMA", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool SharesMaterialNamePrefix(string? texName, string? matName)
+    {
+        if (string.IsNullOrWhiteSpace(texName) || string.IsNullOrWhiteSpace(matName)) return false;
+        int minLen = Math.Min(texName.Length, matName.Length);
+        int match = 0;
+        while (match < minLen && char.ToLowerInvariant(texName[match]) == char.ToLowerInvariant(matName[match]))
+        {
+            match++;
+        }
+        return match >= Math.Min(8, matName.Length);
+    }
+
+    private static bool TryResolvePrimaryAlbedoColor(
+        Dictionary<string, Color> colorLookup,
+        bool preferTintColor,
+        out Color color)
+    {
+        if (colorLookup.TryGetValue("_BaseColor", out color)) return true;
+        if (preferTintColor && colorLookup.TryGetValue("_TintColor", out color)) return true;
+        if (colorLookup.TryGetValue("_UnlitColor", out color)) return true;
+        if (colorLookup.TryGetValue("_Color", out color)) return true;
+        if (colorLookup.TryGetValue("_TintColor", out color)) return true;
+        if (colorLookup.TryGetValue("_MainColor", out color)) return true;
+        if (colorLookup.TryGetValue("_DiffuseColor", out color)) return true;
+        if (colorLookup.TryGetValue("_AlbedoColor", out color)) return true;
+        color = default;
+        return false;
+    }
+
+    private static float ResolveUrpBlendMode(
+        Dictionary<string, float> floats,
+        LegacyShaderTransparencyHint legacyHint,
+        bool isRemapped)
+    {
+        if (isRemapped && legacyHint.BlendMode.HasValue)
+        {
+            return (float)legacyHint.BlendMode.Value;
+        }
+        if (floats.TryGetValue("_Blend", out var existingUrpBlend))
+        {
+            return existingUrpBlend;
+        }
+        if (floats.TryGetValue("_BlendMode", out var hdrpBlend))
+        {
+            // HDRP: 0=Alpha, 1=Additive, 4=Premultiply -> URP: 0=Alpha, 1=Premultiply, 2=Additive, 3=Multiply
+            if (hdrpBlend >= 3.5f) return 1f;
+            if (hdrpBlend >= 0.5f && hdrpBlend < 1.5f) return 2f;
+            return 0f;
+        }
+        if (floats.TryGetValue("_Mode", out var stdMode))
+        {
+            // Built-in Standard/Particles: 2=Fade(Alpha), 3=Transparent(Premultiply), 4=Additive, 6=Multiply
+            if (stdMode >= 5.5f && stdMode < 6.5f) return 3f;
+            if (stdMode >= 3.5f && stdMode < 4.5f) return 2f;
+            if (stdMode >= 2.5f && stdMode < 3.5f) return 1f;
+            return 0f;
+        }
+        return legacyHint.BlendMode.HasValue ? (float)legacyHint.BlendMode.Value : 0f;
+    }
+
+    private static float ResolveHdrpBlendMode(
+        Dictionary<string, float> floats,
+        LegacyShaderTransparencyHint legacyHint,
+        bool isRemapped)
+    {
+        if (isRemapped && legacyHint.BlendMode.HasValue)
+        {
+            return legacyHint.BlendMode.Value switch
+            {
+                LegacyBlendKind.Additive => 1f,
+                LegacyBlendKind.Premultiply => 4f,
+                _ => 0f
+            };
+        }
+        if (floats.TryGetValue("_BlendMode", out var existingHdrpBlend))
+        {
+            return existingHdrpBlend;
+        }
+        if (floats.TryGetValue("_Blend", out var urpBlend))
+        {
+            // URP: 0=Alpha, 1=Premultiply, 2=Additive, 3=Multiply -> HDRP: 0=Alpha, 1=Additive, 4=Premultiply
+            if (urpBlend >= 1.5f && urpBlend < 2.5f) return 1f;
+            if (urpBlend >= 0.5f && urpBlend < 1.5f) return 4f;
+            return 0f;
+        }
+        if (floats.TryGetValue("_Mode", out var stdMode))
+        {
+            if (stdMode >= 3.5f && stdMode < 4.5f) return 1f;
+            if (stdMode >= 2.5f && stdMode < 3.5f) return 4f;
+            return 0f;
+        }
+        return 0f;
+    }
+
+    private static (float SrcBlend, float DstBlend, float SrcBlendAlpha, float DstBlendAlpha) ResolveUrpBlendFactors(float urpBlend)
+    {
+        if (urpBlend >= 2.5f) return (2f, 0f, 2f, 0f);       // Multiply: DstColor / Zero
+        if (urpBlend >= 1.5f) return (5f, 1f, 1f, 1f);       // Additive: SrcAlpha / One
+        if (urpBlend >= 0.5f) return (1f, 10f, 1f, 10f);     // Premultiply: One / OneMinusSrcAlpha
+        return (5f, 10f, 1f, 10f);                           // Alpha: SrcAlpha / OneMinusSrcAlpha
+    }
+
+    private static (float SrcBlend, float DstBlend, float AlphaSrcBlend, float AlphaDstBlend) ResolveHdrpBlendFactors(float hdrpBlend)
+    {
+        if (hdrpBlend >= 0.5f && hdrpBlend < 1.5f) return (1f, 1f, 1f, 1f); // Additive: One / One
+        return (1f, 10f, 1f, 10f);                                          // Alpha & Premultiply: One / OneMinusSrcAlpha
+    }
+
+    private static int ResolveEffectiveSrpRenderQueue(
+        int sourceQueue,
+        ResolvedMaterialShaderTarget target,
+        bool isHdrp,
+        bool isTransparent,
+        bool isAlphaClip)
+    {
+        bool isHdrpLitFamily = isHdrp
+            && !string.Equals(target.PackageGuid, HdrpUnlitShaderGuid, StringComparison.Ordinal)
+            && !string.Equals(target.PackageGuid, HdrpDecalShaderGuid, StringComparison.Ordinal);
+
+        if (sourceQueue > 0)
+        {
+            if (!target.PreservedNative)
+            {
+                if (isTransparent && sourceQueue < 2500) return 3000;
+                if (!isTransparent && isAlphaClip && sourceQueue < 2400) return isHdrp ? 2475 : 2450;
+                if (isHdrpLitFamily && !isTransparent && !isAlphaClip && sourceQueue == 2000) return 2225;
+            }
+            return sourceQueue;
+        }
+
+        if (isTransparent) return 3000;
+        if (isAlphaClip) return isHdrp ? 2475 : 2450;
+        if (isHdrpLitFamily) return 2225;
+        return sourceQueue;
+    }
+
+    private static void WriteSrpPipelineAssetsAndProjectSettings(ExportState state)
+    {
+        bool isUrp = state.EffectiveRenderPipeline == UnityProjectRenderPipelineMode.Urp;
+        bool isHdrp = state.EffectiveRenderPipeline == UnityProjectRenderPipelineMode.Hdrp;
+        if (!isUrp && !isHdrp)
+        {
+            return;
+        }
+
+        var rootDir = state.RootDirWithSep.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var assetsDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(rootDir, "Assets"));
+        var settingsDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(assetsDir, "Settings"));
+        var projectSettingsDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(rootDir, "ProjectSettings"));
+
+        WriteFolderMeta(state.RootDirWithSep, Path.Combine(assetsDir, "Settings.meta"), "Settings");
+
+        string pipelineAssetGuid;
+        if (isUrp)
+        {
+            var rendererGuid = ComputeUnityAssetGuid("srp-asset", string.Empty, 0, "ExportedUrpRenderer");
+            pipelineAssetGuid = ComputeUnityAssetGuid("srp-asset", string.Empty, 0, "ExportedUrpAsset");
+
+            var rendererPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(settingsDir, "ExportedUrpRenderer.asset"));
+            WriteUrpRendererDataAsset(rendererPath);
+            WriteNativeAssetMetaFile(EnsureConfinedPath(state.RootDirWithSep, rendererPath + ".meta"), rendererGuid);
+
+            var pipelinePath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(settingsDir, "ExportedUrpAsset.asset"));
+            WriteUrpPipelineAsset(pipelinePath, rendererGuid, state.UnityVersion);
+            WriteNativeAssetMetaFile(EnsureConfinedPath(state.RootDirWithSep, pipelinePath + ".meta"), pipelineAssetGuid);
+        }
+        else
+        {
+            pipelineAssetGuid = ComputeUnityAssetGuid("srp-asset", string.Empty, 0, "ExportedHdrpAsset");
+            var pipelinePath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(settingsDir, "ExportedHdrpAsset.asset"));
+            WriteHdrpPipelineAsset(pipelinePath);
+            WriteNativeAssetMetaFile(EnsureConfinedPath(state.RootDirWithSep, pipelinePath + ".meta"), pipelineAssetGuid);
+        }
+
+        WriteSrpGraphicsSettingsAsset(
+            EnsureConfinedPath(state.RootDirWithSep, Path.Combine(projectSettingsDir, "GraphicsSettings.asset")),
+            pipelineAssetGuid);
+        WriteSrpQualitySettingsAsset(
+            EnsureConfinedPath(state.RootDirWithSep, Path.Combine(projectSettingsDir, "QualitySettings.asset")),
+            pipelineAssetGuid);
+    }
+
+    private static int ResolveUrpPipelineAssetVersion(string? unityVersion)
+    {
+        if (!string.IsNullOrWhiteSpace(unityVersion))
+        {
+            var parts = unityVersion.Split('.');
+            if (parts.Length >= 2
+                && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int major)
+                && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int minor))
+            {
+                if (major >= 6000) return minor >= 3 ? 13 : 12;
+            }
+        }
+        return 11;
+    }
+
+    private static void WriteNativeAssetMetaFile(string metaPath, string guid)
+    {
+        using var fs = new FileStream(metaPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096);
+        using var sw = new StreamWriter(fs, Utf8NoBom, 4096) { NewLine = "\n" };
+
+        sw.WriteLine("fileFormatVersion: 2");
+        sw.Write("guid: ");
+        sw.WriteLine(guid);
+        sw.WriteLine("NativeFormatImporter:");
+        sw.WriteLine("  externalObjects: {}");
+        sw.WriteLine("  mainObjectFileID: 11400000");
+        sw.WriteLine("  userData: ");
+        sw.WriteLine("  assetBundleName: ");
+        sw.WriteLine("  assetBundleVariant: ");
+    }
+
+    private static void WriteUrpRendererDataAsset(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.WriteLine("%YAML 1.1");
+        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+        sw.WriteLine("--- !u!114 &11400000");
+        sw.WriteLine("MonoBehaviour:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 0}");
+        sw.WriteLine("  m_Enabled: 1");
+        sw.WriteLine("  m_EditorHideFlags: 0");
+        sw.Write("  m_Script: {fileID: 11500000, guid: ");
+        sw.Write(UrpRendererDataScriptGuid);
+        sw.WriteLine(", type: 3}");
+        sw.WriteLine("  m_Name: ExportedUrpRenderer");
+        sw.WriteLine("  m_EditorClassIdentifier: ");
+        sw.WriteLine("  m_RendererFeatures: []");
+        sw.WriteLine("  m_RendererFeatureMap: ");
+        sw.WriteLine("  m_UseNativeRenderPass: 0");
+        sw.Write("  postProcessData: {fileID: 11400000, guid: ");
+        sw.Write(UrpDefaultPostProcessDataGuid);
+        sw.WriteLine(", type: 2}");
+        sw.WriteLine("  m_AssetVersion: 2");
+        sw.WriteLine("  m_OpaqueLayerMask:");
+        sw.WriteLine("    serializedVersion: 2");
+        sw.WriteLine("    m_Bits: 4294967295");
+        sw.WriteLine("  m_TransparentLayerMask:");
+        sw.WriteLine("    serializedVersion: 2");
+        sw.WriteLine("    m_Bits: 4294967295");
+        sw.WriteLine("  m_DefaultStencilState:");
+        sw.WriteLine("    overrideStencilState: 0");
+        sw.WriteLine("    stencilReference: 0");
+        sw.WriteLine("    stencilCompareFunction: 8");
+        sw.WriteLine("    passOperation: 2");
+        sw.WriteLine("    failOperation: 0");
+        sw.WriteLine("    zFailOperation: 0");
+        sw.WriteLine("  m_ShadowTransparentReceive: 1");
+        sw.WriteLine("  m_RenderingMode: 0");
+        sw.WriteLine("  m_DepthPrimingMode: 0");
+        sw.WriteLine("  m_CopyDepthMode: 0");
+        sw.WriteLine("  m_AccurateGbufferNormals: 0");
+    }
+
+    private static void WriteUrpPipelineAsset(string path, string rendererGuid, string? unityVersion)
+    {
+        int assetVer = ResolveUrpPipelineAssetVersion(unityVersion);
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.WriteLine("%YAML 1.1");
+        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+        sw.WriteLine("--- !u!114 &11400000");
+        sw.WriteLine("MonoBehaviour:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 0}");
+        sw.WriteLine("  m_Enabled: 1");
+        sw.WriteLine("  m_EditorHideFlags: 0");
+        sw.Write("  m_Script: {fileID: 11500000, guid: ");
+        sw.Write(UrpPipelineAssetScriptGuid);
+        sw.WriteLine(", type: 3}");
+        sw.WriteLine("  m_Name: ExportedUrpAsset");
+        sw.WriteLine("  m_EditorClassIdentifier: ");
+        sw.Write("  k_AssetVersion: ");
+        WriteInvariant(sw, assetVer);
+        sw.WriteLine();
+        sw.Write("  k_AssetPreviousVersion: ");
+        WriteInvariant(sw, assetVer);
+        sw.WriteLine();
+        sw.WriteLine("  m_RendererType: 1");
+        sw.WriteLine("  m_RendererData: {fileID: 0}");
+        sw.WriteLine("  m_RendererDataList:");
+        sw.Write("  - {fileID: 11400000, guid: ");
+        sw.Write(rendererGuid);
+        sw.WriteLine(", type: 2}");
+        sw.WriteLine("  m_DefaultRendererIndex: 0");
+        sw.WriteLine("  m_RequireDepthTexture: 1");
+        sw.WriteLine("  m_RequireOpaqueTexture: 1");
+        sw.WriteLine("  m_OpaqueDownsampling: 1");
+        sw.WriteLine("  m_SupportsTerrainHoles: 1");
+        sw.WriteLine("  m_SupportsHDR: 1");
+        sw.WriteLine("  m_HDRColorBufferPrecision: 0");
+        sw.WriteLine("  m_MSAA: 1");
+        sw.WriteLine("  m_RenderScale: 1");
+        sw.WriteLine("  m_MainLightRenderingMode: 1");
+        sw.WriteLine("  m_MainLightShadowsSupported: 1");
+        sw.WriteLine("  m_MainLightShadowmapResolution: 2048");
+        sw.WriteLine("  m_AdditionalLightsRenderingMode: 1");
+        sw.WriteLine("  m_AdditionalLightsPerObjectLimit: 4");
+        sw.WriteLine("  m_AdditionalLightShadowsSupported: 1");
+        sw.WriteLine("  m_AdditionalLightsShadowmapResolution: 2048");
+        sw.WriteLine("  m_ShadowDistance: 50");
+        sw.WriteLine("  m_ShadowCascadeCount: 4");
+        sw.WriteLine("  m_Cascade2Split: 0.25");
+        sw.WriteLine("  m_Cascade3Split: {x: 0.1, y: 0.3}");
+        sw.WriteLine("  m_Cascade4Split: {x: 0.067, y: 0.2, z: 0.467}");
+        sw.WriteLine("  m_CascadeBorder: 0.2");
+        sw.WriteLine("  m_ShadowDepthBias: 1");
+        sw.WriteLine("  m_ShadowNormalBias: 1");
+        sw.WriteLine("  m_AnyShadowsSupported: 1");
+        sw.WriteLine("  m_SoftShadowsSupported: 1");
+        sw.WriteLine("  m_UseSRPBatcher: 1");
+        sw.WriteLine("  m_SupportsDynamicBatching: 0");
+        sw.WriteLine("  m_MixedLightingSupported: 1");
+        sw.WriteLine("  m_SupportsLightCookies: 1");
+        sw.WriteLine("  m_ColorGradingMode: 0");
+        sw.WriteLine("  m_ColorGradingLutSize: 32");
+    }
+
+    private static void WriteHdrpPipelineAsset(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.WriteLine("%YAML 1.1");
+        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+        sw.WriteLine("--- !u!114 &11400000");
+        sw.WriteLine("MonoBehaviour:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 0}");
+        sw.WriteLine("  m_Enabled: 1");
+        sw.WriteLine("  m_EditorHideFlags: 0");
+        sw.Write("  m_Script: {fileID: 11500000, guid: ");
+        sw.Write(HdrpPipelineAssetScriptGuid);
+        sw.WriteLine(", type: 3}");
+        sw.WriteLine("  m_Name: ExportedHdrpAsset");
+        sw.WriteLine("  m_EditorClassIdentifier: ");
+    }
+
+    private static void WriteSrpGraphicsSettingsAsset(string path, string pipelineAssetGuid)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.WriteLine("%YAML 1.1");
+        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+        sw.WriteLine("--- !u!30 &1");
+        sw.WriteLine("GraphicsSettings:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  serializedVersion: 15");
+        sw.WriteLine("  m_Deferred:");
+        sw.WriteLine("    m_Mode: 1");
+        sw.WriteLine("    m_Shader: {fileID: 69, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_DeferredReflections:");
+        sw.WriteLine("    m_Mode: 1");
+        sw.WriteLine("    m_Shader: {fileID: 74, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_ScreenSpaceShadows:");
+        sw.WriteLine("    m_Mode: 1");
+        sw.WriteLine("    m_Shader: {fileID: 64, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_DepthNormals:");
+        sw.WriteLine("    m_Mode: 1");
+        sw.WriteLine("    m_Shader: {fileID: 62, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_MotionVectors:");
+        sw.WriteLine("    m_Mode: 1");
+        sw.WriteLine("    m_Shader: {fileID: 75, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_LightHalo:");
+        sw.WriteLine("    m_Mode: 1");
+        sw.WriteLine("    m_Shader: {fileID: 105, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_LensFlare:");
+        sw.WriteLine("    m_Mode: 1");
+        sw.WriteLine("    m_Shader: {fileID: 102, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_VideoShadersIncludeMode: 2");
+        sw.WriteLine("  m_AlwaysIncludedShaders:");
+        sw.WriteLine("  - {fileID: 7, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  - {fileID: 15104, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  - {fileID: 15105, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  - {fileID: 15106, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  - {fileID: 10753, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  - {fileID: 10770, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  - {fileID: 10783, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_PreloadedShaders: []");
+        sw.WriteLine("  m_PreloadShadersBatchTimeLimit: -1");
+        sw.WriteLine("  m_SpritesDefaultMaterial: {fileID: 10754, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.Write("  m_CustomRenderPipeline: {fileID: 11400000, guid: ");
+        sw.Write(pipelineAssetGuid);
+        sw.WriteLine(", type: 2}");
+        sw.WriteLine("  m_TransparencySortMode: 0");
+        sw.WriteLine("  m_TransparencySortAxis: {x: 0, y: 0, z: 1}");
+        sw.WriteLine("  m_DefaultRenderingPath: 1");
+        sw.WriteLine("  m_DefaultMobileRenderingPath: 1");
+        sw.WriteLine("  m_TierSettings: []");
+        sw.WriteLine("  m_LightmapStripping: 0");
+        sw.WriteLine("  m_FogStripping: 0");
+        sw.WriteLine("  m_InstancingStripping: 0");
+        sw.WriteLine("  m_BrgStripping: 0");
+        sw.WriteLine("  m_LightmapKeepPlain: 1");
+        sw.WriteLine("  m_LightmapKeepDirCombined: 1");
+        sw.WriteLine("  m_LightmapKeepDynamicPlain: 1");
+        sw.WriteLine("  m_LightmapKeepDynamicDirCombined: 1");
+        sw.WriteLine("  m_LightmapKeepShadowMask: 1");
+        sw.WriteLine("  m_LightmapKeepSubtractive: 1");
+        sw.WriteLine("  m_FogKeepLinear: 1");
+        sw.WriteLine("  m_FogKeepExp: 1");
+        sw.WriteLine("  m_FogKeepExp2: 1");
+        sw.WriteLine("  m_AlbedoSwatchInfos: []");
+        sw.WriteLine("  m_LightsUseLinearIntensity: 1");
+        sw.WriteLine("  m_LightsUseColorTemperature: 1");
+        sw.WriteLine("  m_DefaultRenderingLayerMask: 1");
+        sw.WriteLine("  m_LogWhenShaderIsCompiled: 0");
+        sw.WriteLine("  m_LightProbeOutsideHullStrategy: 0");
+        sw.WriteLine("  m_CameraRelativeLightCulling: 0");
+        sw.WriteLine("  m_CameraRelativeShadowCulling: 0");
+    }
+
+    private static void WriteSrpQualitySettingsAsset(string path, string pipelineAssetGuid)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.WriteLine("%YAML 1.1");
+        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+        sw.WriteLine("--- !u!47 &1");
+        sw.WriteLine("QualitySettings:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  serializedVersion: 5");
+        sw.WriteLine("  m_CurrentQuality: 0");
+        sw.WriteLine("  m_QualitySettings:");
+        sw.WriteLine("  - serializedVersion: 2");
+        sw.WriteLine("    name: Default");
+        sw.WriteLine("    pixelLightCount: 4");
+        sw.WriteLine("    shadows: 2");
+        sw.WriteLine("    shadowResolution: 2");
+        sw.WriteLine("    shadowProjection: 1");
+        sw.WriteLine("    shadowCascades: 4");
+        sw.WriteLine("    shadowDistance: 50");
+        sw.WriteLine("    shadowNearPlaneOffset: 3");
+        sw.WriteLine("    shadowCascade2Split: 0.33333334");
+        sw.WriteLine("    shadowCascade4Split: {x: 0.06666667, y: 0.2, z: 0.46666667}");
+        sw.WriteLine("    shadowmaskMode: 1");
+        sw.WriteLine("    skinWeights: 4");
+        sw.WriteLine("    textureQuality: 0");
+        sw.WriteLine("    anisotropicTextures: 2");
+        sw.WriteLine("    antiAliasing: 0");
+        sw.WriteLine("    softParticles: 0");
+        sw.WriteLine("    softVegetation: 1");
+        sw.WriteLine("    realtimeReflectionProbes: 1");
+        sw.WriteLine("    billboardsFaceCameraPosition: 1");
+        sw.WriteLine("    vSyncCount: 1");
+        sw.WriteLine("    lodBias: 2");
+        sw.WriteLine("    maximumLODLevel: 0");
+        sw.WriteLine("    streamingMipmapsActive: 0");
+        sw.WriteLine("    streamingMipmapsAddAllCameras: 1");
+        sw.WriteLine("    streamingMipmapsMemoryBudget: 512");
+        sw.WriteLine("    streamingMipmapsRenderersPerFrame: 512");
+        sw.WriteLine("    streamingMipmapsMaxLevelReduction: 2");
+        sw.WriteLine("    streamingMipmapsMaxFileIORequests: 1024");
+        sw.WriteLine("    particleRaycastBudget: 4096");
+        sw.WriteLine("    asyncUploadTimeSlice: 2");
+        sw.WriteLine("    asyncUploadBufferSize: 16");
+        sw.WriteLine("    asyncUploadPersistentBuffer: 1");
+        sw.WriteLine("    resolutionScalingFixedDPIFactor: 1");
+        sw.Write("    customRenderPipeline: {fileID: 11400000, guid: ");
+        sw.Write(pipelineAssetGuid);
+        sw.WriteLine(", type: 2}");
+        sw.WriteLine("    excludedTargetPlatforms: []");
     }
 
     private static bool HasFloatProperty(UnityPropertySheet props, string key)
@@ -911,11 +1809,33 @@ public sealed partial class UnityProjectExporterService
         return false;
     }
 
-    private static bool DetermineTransparentSurface(Material mat, Dictionary<string, float> floats)
+    private static bool DetermineTransparentSurface(
+        Material mat,
+        Dictionary<string, float> floats,
+        LegacyShaderTransparencyHint legacyHint)
     {
-        if (floats.TryGetValue("_Surface", out var urpSurf) && urpSurf >= 0.5f) return true;
-        if (floats.TryGetValue("_SurfaceType", out var hdrpSurf) && hdrpSurf >= 0.5f) return true;
-        if (floats.TryGetValue("_Mode", out var stdMode) && stdMode >= 1.5f) return true;
+        if (legacyHint.IsTransparent) return true;
+        if (floats.TryGetValue("_Surface", out var urpSurf)) return urpSurf >= 0.5f;
+        if (floats.TryGetValue("_SurfaceType", out var hdrpSurf)) return hdrpSurf >= 0.5f;
+        if (floats.TryGetValue("_Mode", out var stdMode)) return stdMode >= 1.5f;
+
+        if (mat.stringTagMap != null)
+        {
+            for (int i = 0; i < mat.stringTagMap.Length; i++)
+            {
+                if (string.Equals(mat.stringTagMap[i].Key, "RenderType", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(mat.stringTagMap[i].Value, "Transparent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                    if (string.Equals(mat.stringTagMap[i].Value, "TransparentCutout", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         if (mat.m_ValidKeywords != null)
         {
             for (int i = 0; i < mat.m_ValidKeywords.Length; i++)
@@ -929,24 +1849,17 @@ public sealed partial class UnityProjectExporterService
                 }
             }
         }
-        if (mat.stringTagMap != null)
-        {
-            for (int i = 0; i < mat.stringTagMap.Length; i++)
-            {
-                if (string.Equals(mat.stringTagMap[i].Key, "RenderType", StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(mat.stringTagMap[i].Value, "Transparent", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
         return false;
     }
 
-    private static bool DetermineAlphaClip(Material mat, Dictionary<string, float> floats)
+    private static bool DetermineAlphaClip(
+        Material mat,
+        Dictionary<string, float> floats,
+        LegacyShaderTransparencyHint legacyHint)
     {
-        if (floats.TryGetValue("_AlphaClip", out var urpClip) && urpClip >= 0.5f) return true;
-        if (floats.TryGetValue("_AlphaCutoffEnable", out var hdrpClip) && hdrpClip >= 0.5f) return true;
+        if (legacyHint.IsAlphaClip) return true;
+        if (floats.TryGetValue("_AlphaClip", out var urpClip)) return urpClip >= 0.5f;
+        if (floats.TryGetValue("_AlphaCutoffEnable", out var hdrpClip)) return hdrpClip >= 0.5f;
         if (floats.TryGetValue("_Mode", out var stdMode) && stdMode >= 0.5f && stdMode < 1.5f) return true;
         if (mat.m_ValidKeywords != null)
         {
