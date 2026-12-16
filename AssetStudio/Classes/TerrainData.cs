@@ -27,10 +27,86 @@ namespace AssetStudio
         public bool m_MaterialRequiresSmoothness;
     }
 
+    public sealed class TerrainDetailPatch
+    {
+        public static readonly TerrainDetailPatch Empty = new TerrainDetailPatch();
+        public byte[] layerIndices = Array.Empty<byte>();
+        public byte[] numberOfObjects = Array.Empty<byte>();
+    }
+
+    public sealed class TerrainDetailPrototype
+    {
+        public PPtr<GameObject>? prototype;
+        public PPtr<Texture2D>? prototypeTexture;
+        public float minWidth = 1f;
+        public float maxWidth = 2f;
+        public float minHeight = 1f;
+        public float maxHeight = 2f;
+        public float noiseSeed;
+        public float noiseSpread = 0.1f;
+        public float holeEdgePadding;
+        public float bendFactor = 0.1f;
+        public Color healthyColor = new Color(0.2627f, 0.9765f, 0.1686f, 1f);
+        public Color dryColor = new Color(0.8039f, 0.7373f, 0.102f, 1f);
+        public float lightmapFactor = 1f;
+        public int renderMode;
+        public int usePrototypeMesh;
+        public int useInstancing;
+        public int useDensityScaling;
+        public float alignToGround;
+        public float positionJitter;
+        public float density = 1f;
+    }
+
+    public sealed class TerrainTreePrototype
+    {
+        public PPtr<GameObject>? prefab;
+        public float bendFactor;
+        public int navMeshLod;
+    }
+
+    public struct TerrainTreeInstance
+    {
+        public Vector3 position;
+        public float widthScale;
+        public float heightScale;
+        public float rotation;
+        public uint color;
+        public uint lightmapColor;
+        public int index;
+    }
+
+    public sealed class TerrainDetailDatabase
+    {
+        public List<TerrainDetailPatch> m_Patches = new List<TerrainDetailPatch>();
+        public List<TerrainDetailPrototype> m_DetailPrototypes = new List<TerrainDetailPrototype>();
+        public int m_PatchCount;
+        public int m_PatchSamples;
+        public Color WavingGrassTint = new Color(0.69803923f, 0.6f, 0.5019608f, 0f);
+        public float m_WavingGrassStrength = 0.5f;
+        public float m_WavingGrassAmount = 0.5f;
+        public float m_WavingGrassSpeed = 0.5f;
+        public int m_DetailScatterMode;
+        public List<TerrainTreeInstance> m_TreeInstances = new List<TerrainTreeInstance>();
+        public List<TerrainTreePrototype> m_TreePrototypes = new List<TerrainTreePrototype>();
+
+        public void Clear()
+        {
+            m_Patches.Clear();
+            m_DetailPrototypes.Clear();
+            m_PatchCount = 0;
+            m_PatchSamples = 0;
+            m_DetailScatterMode = 0;
+            m_TreeInstances.Clear();
+            m_TreePrototypes.Clear();
+        }
+    }
+
     public sealed class TerrainHeightmap
     {
         public short[] m_Heights = Array.Empty<short>();
         public byte[] m_Holes = Array.Empty<byte>();
+        public bool m_EnableHolesTextureCompression = true;
         public int m_Resolution;
         public int m_Width;
         public int m_Height;
@@ -64,6 +140,7 @@ namespace AssetStudio
         private const int MaxReasonableAlphaTextures = 256;
 
         public TerrainSplatDatabase m_SplatDatabase = new TerrainSplatDatabase();
+        public TerrainDetailDatabase m_DetailDatabase = new TerrainDetailDatabase();
         public TerrainHeightmap m_Heightmap = new TerrainHeightmap();
         public bool IsTruncated { get; private set; }
 
@@ -217,7 +294,7 @@ namespace AssetStudio
                 //    the mathematically verified binary tail).
                 try
                 {
-                    SkipDetailDatabaseBinary(reader, pptrBytes);
+                    ReadDetailDatabaseBinary(reader, pptrBytes);
                     ReadHeightmapSequentialBinary(reader, is2019_3OrUp, is5_0OrUp);
                     NormalizeHeightmapDimensions();
                     if (HasValidHeightmap)
@@ -227,6 +304,7 @@ namespace AssetStudio
                 }
                 catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
                 {
+                    m_DetailDatabase.Clear();
                     // Fall through to tail-anchored binary recovery below.
                     Logger.Debug($"TerrainData (PathID {m_PathID}): sequential binary read fallback triggered ({ex.GetType().Name}: {ex.Message}).");
                 }
@@ -291,7 +369,7 @@ namespace AssetStudio
                 reader.AlignStream();
 
                 EnsureRemainingBytes(reader, 1);
-                _ = reader.ReadBoolean(); // m_EnableHolesTextureCompression
+                m_Heightmap.m_EnableHolesTextureCompression = reader.ReadBoolean();
                 reader.AlignStream();
 
                 // Unity 2019.3–6000.x still serializes m_PrecomputedError + m_MinMaxPatchHeights
@@ -649,10 +727,11 @@ namespace AssetStudio
                 && float.IsFinite(scale.Z) && scale.Z > 0f && scale.Z < 1_000_000f;
         }
 
-        private void SkipDetailDatabaseBinary(ObjectReader reader, int pptrBytes)
+        private void ReadDetailDatabaseBinary(ObjectReader reader, int pptrBytes)
         {
             bool is2020_2OrUp = IsVersionAtLeast(2020, 2);
             bool is2022_2OrUp = IsVersionAtLeast(2022, 2);
+            bool is5_0OrUp = IsVersionAtLeast(5, 0);
 
             // m_Patches
             EnsureRemainingBytes(reader, 4);
@@ -660,6 +739,11 @@ namespace AssetStudio
             if (patchCount < 0 || patchCount > 1_000_000)
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_Patches count: {patchCount}.");
+            }
+
+            if (patchCount > 0)
+            {
+                m_DetailDatabase.m_Patches.Capacity = Math.Min(patchCount, 65_536);
             }
 
             for (int i = 0; i < patchCount; i++)
@@ -679,7 +763,7 @@ namespace AssetStudio
                     throw new OverflowException($"Invalid DetailPatch.layerIndices count: {layerIdxCount}.");
                 }
                 EnsureRemainingBytes(reader, layerIdxCount);
-                reader.Position += layerIdxCount;
+                byte[] layerIndices = layerIdxCount == 0 ? Array.Empty<byte>() : reader.ReadBytes(layerIdxCount);
                 reader.AlignStream();
 
                 EnsureRemainingBytes(reader, 4);
@@ -689,8 +773,13 @@ namespace AssetStudio
                     throw new OverflowException($"Invalid DetailPatch.numberOfObjects count: {numObjCount}.");
                 }
                 EnsureRemainingBytes(reader, numObjCount);
-                reader.Position += numObjCount;
+                byte[] numberOfObjects = numObjCount == 0 ? Array.Empty<byte>() : reader.ReadBytes(numObjCount);
                 reader.AlignStream();
+
+                m_DetailDatabase.m_Patches.Add(
+                    layerIndices.Length == 0 && numberOfObjects.Length == 0
+                        ? TerrainDetailPatch.Empty
+                        : new TerrainDetailPatch { layerIndices = layerIndices, numberOfObjects = numberOfObjects });
             }
 
             // m_DetailPrototypes
@@ -706,9 +795,33 @@ namespace AssetStudio
                 if (is2022_2OrUp && !IsVersionAtLeast(6000, 0))
                 {
                     // Unity 2022.2–2022.3 DetailPrototype is fixed-size (2 PPtrs + 92 bytes = 116 bytes for 12-byte PPtrs).
-                    long detailProtoBytes = (long)detailProtoCount * (2L * pptrBytes + 92L);
+                    long stride = 2L * pptrBytes + 92L;
+                    long detailProtoBytes = (long)detailProtoCount * stride;
                     EnsureRemainingBytes(reader, detailProtoBytes);
-                    reader.Position += detailProtoBytes;
+                    for (int p = 0; p < detailProtoCount; p++)
+                    {
+                        long protoEnd = reader.Position + stride;
+                        var proto = new TerrainDetailPrototype
+                        {
+                            prototype = new PPtr<GameObject>(reader),
+                            prototypeTexture = new PPtr<Texture2D>(reader),
+                            minWidth = reader.ReadSingle(),
+                            maxWidth = reader.ReadSingle(),
+                            minHeight = reader.ReadSingle(),
+                            maxHeight = reader.ReadSingle(),
+                            noiseSeed = reader.ReadSingle(),
+                            noiseSpread = reader.ReadSingle(),
+                            holeEdgePadding = reader.ReadSingle(),
+                            healthyColor = reader.ReadColor4(),
+                            dryColor = reader.ReadColor4(),
+                            lightmapFactor = reader.ReadSingle(),
+                            renderMode = reader.ReadInt32(),
+                            usePrototypeMesh = reader.ReadInt32(),
+                            useInstancing = reader.ReadInt32()
+                        };
+                        reader.Position = protoEnd;
+                        m_DetailDatabase.m_DetailPrototypes.Add(proto);
+                    }
                 }
                 else
                 {
@@ -719,8 +832,8 @@ namespace AssetStudio
 
             // m_PatchCount (4) + m_PatchSamples (4)
             EnsureRemainingBytes(reader, 8);
-            _ = reader.ReadInt32();
-            _ = reader.ReadInt32();
+            m_DetailDatabase.m_PatchCount = reader.ReadInt32();
+            m_DetailDatabase.m_PatchSamples = reader.ReadInt32();
 
             // m_RandomRotations (vector<Vector3f>) existed on Unity < 2020.2 and was removed in Unity 2020.2+.
             if (!is2020_2OrUp)
@@ -737,25 +850,45 @@ namespace AssetStudio
 
             // WavingGrassTint (16) + Strength (4) + Amount (4) + Speed (4) = 28 bytes
             EnsureRemainingBytes(reader, 28);
-            reader.Position += 28;
+            m_DetailDatabase.WavingGrassTint = reader.ReadColor4();
+            m_DetailDatabase.m_WavingGrassStrength = reader.ReadSingle();
+            m_DetailDatabase.m_WavingGrassAmount = reader.ReadSingle();
+            m_DetailDatabase.m_WavingGrassSpeed = reader.ReadSingle();
 
             // Unity 2022.2+: m_DetailScatterMode (int32) is serialized right after WavingGrass and before m_TreeInstances.
             if (is2022_2OrUp)
             {
                 EnsureRemainingBytes(reader, 4);
-                _ = reader.ReadInt32();
+                m_DetailDatabase.m_DetailScatterMode = reader.ReadInt32();
             }
 
-            // m_TreeInstances
+            // m_TreeInstances (compact value-type struct: zero per-tree heap allocations)
             EnsureRemainingBytes(reader, 4);
             int treeInstCount = reader.ReadInt32();
             if (treeInstCount < 0 || treeInstCount > 5_000_000)
             {
                 throw new OverflowException($"Invalid DetailDatabase.m_TreeInstances count: {treeInstCount}.");
             }
-            int treeInstSize = IsVersionAtLeast(5, 0) ? 36 : 32;
+            int treeInstSize = is5_0OrUp ? 36 : 32;
             EnsureRemainingBytes(reader, (long)treeInstCount * treeInstSize);
-            reader.Position += (long)treeInstCount * treeInstSize;
+            if (treeInstCount > 0)
+            {
+                m_DetailDatabase.m_TreeInstances.Capacity = treeInstCount;
+                for (int t = 0; t < treeInstCount; t++)
+                {
+                    var inst = new TerrainTreeInstance
+                    {
+                        position = reader.ReadVector3(),
+                        widthScale = reader.ReadSingle(),
+                        heightScale = reader.ReadSingle(),
+                        rotation = is5_0OrUp ? reader.ReadSingle() : 0f,
+                        color = reader.ReadUInt32(),
+                        lightmapColor = reader.ReadUInt32(),
+                        index = reader.ReadInt32()
+                    };
+                    m_DetailDatabase.m_TreeInstances.Add(inst);
+                }
+            }
 
             // m_TreePrototypes
             EnsureRemainingBytes(reader, 4);
@@ -766,7 +899,16 @@ namespace AssetStudio
             }
             int treeProtoSize = pptrBytes + 4 + (is2020_2OrUp ? 4 : 0);
             EnsureRemainingBytes(reader, (long)treeProtoCount * treeProtoSize);
-            reader.Position += (long)treeProtoCount * treeProtoSize;
+            for (int t = 0; t < treeProtoCount; t++)
+            {
+                var tp = new TerrainTreePrototype
+                {
+                    prefab = new PPtr<GameObject>(reader),
+                    bendFactor = reader.ReadSingle(),
+                    navMeshLod = is2020_2OrUp ? reader.ReadInt32() : 0
+                };
+                m_DetailDatabase.m_TreePrototypes.Add(tp);
+            }
 
             // m_PreloadTextureAtlasData (vector<PPtr<Texture2D>>)
             EnsureRemainingBytes(reader, 4);
@@ -847,12 +989,15 @@ namespace AssetStudio
                             ReadSplatDatabaseStreaming(nodes, nextSibling, reader, ref i);
                             foundHeightmapOrSplat = true;
                             break;
+                        case "m_DetailDatabase":
+                            ReadDetailDatabaseStreaming(nodes, nextSibling, reader, ref i);
+                            break;
                         case "m_Heightmap":
                             ReadHeightmapStreaming(nodes, nextSibling, reader, ref i);
                             foundHeightmapOrSplat = true;
                             break;
                         default:
-                            // Skips m_DetailDatabase, m_PreloadShaders, etc. in O(1) without boxing!
+                            // Skips m_PreloadShaders, etc. in O(1) without boxing!
                             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 0);
                             break;
                     }
@@ -996,6 +1141,439 @@ namespace AssetStudio
             return proto;
         }
 
+        private void ReadDetailDatabaseStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth: 1);
+                return;
+            }
+
+            bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            for (int j = childStart; j < childEnd; j++)
+            {
+                switch (nodes[j].m_Name)
+                {
+                    case "m_Patches":
+                        ReadDetailPatchVectorStreaming(nodes, nextSibling, reader, ref j);
+                        break;
+                    case "m_DetailPrototypes":
+                        ReadDetailPrototypeVectorStreaming(nodes, nextSibling, reader, ref j);
+                        break;
+                    case "m_PatchCount":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int patchCount, depth: 2))
+                            m_DetailDatabase.m_PatchCount = patchCount;
+                        break;
+                    case "m_PatchSamples":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int patchSamples, depth: 2))
+                            m_DetailDatabase.m_PatchSamples = patchSamples;
+                        break;
+                    case "WavingGrassTint":
+                        m_DetailDatabase.WavingGrassTint = ReadColorStreaming(nodes, nextSibling, reader, ref j, depth: 2);
+                        break;
+                    case "m_WavingGrassStrength":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float wStr, depth: 2))
+                            m_DetailDatabase.m_WavingGrassStrength = wStr;
+                        break;
+                    case "m_WavingGrassAmount":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float wAmt, depth: 2))
+                            m_DetailDatabase.m_WavingGrassAmount = wAmt;
+                        break;
+                    case "m_WavingGrassSpeed":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float wSpd, depth: 2))
+                            m_DetailDatabase.m_WavingGrassSpeed = wSpd;
+                        break;
+                    case "m_DetailScatterMode":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int scatterMode, depth: 2))
+                            m_DetailDatabase.m_DetailScatterMode = scatterMode;
+                        break;
+                    case "m_TreeInstances":
+                        ReadTreeInstanceVectorStreaming(nodes, nextSibling, reader, ref j);
+                        break;
+                    case "m_TreePrototypes":
+                        ReadTreePrototypeVectorStreaming(nodes, nextSibling, reader, ref j);
+                        break;
+                    default:
+                        TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 2);
+                        break;
+                }
+            }
+
+            if (align) reader.AlignStream();
+        }
+
+        private void ReadDetailPatchVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 1_000_000, out int count, out int elemIndex, out bool align))
+            {
+                return;
+            }
+
+            if (count > 0)
+            {
+                m_DetailDatabase.m_Patches.Capacity = Math.Min(count, 65_536);
+            }
+
+            for (int k = 0; k < count; k++)
+            {
+                int eIdx = elemIndex;
+                m_DetailDatabase.m_Patches.Add(ReadDetailPatchStreaming(nodes, nextSibling, reader, ref eIdx));
+            }
+
+            if (align) reader.AlignStream();
+        }
+
+        private static TerrainDetailPatch ReadDetailPatchStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth: 3);
+                return TerrainDetailPatch.Empty;
+            }
+
+            bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            byte[] layerIndices = Array.Empty<byte>();
+            byte[] numberOfObjects = Array.Empty<byte>();
+
+            for (int j = childStart; j < childEnd; j++)
+            {
+                switch (nodes[j].m_Name)
+                {
+                    case "layerIndices":
+                        layerIndices = ReadByteVectorStreaming(nodes, nextSibling, reader, ref j);
+                        break;
+                    case "numberOfObjects":
+                        numberOfObjects = ReadByteVectorStreaming(nodes, nextSibling, reader, ref j);
+                        break;
+                    default:
+                        TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                }
+            }
+
+            if (align) reader.AlignStream();
+            return layerIndices.Length == 0 && numberOfObjects.Length == 0
+                ? TerrainDetailPatch.Empty
+                : new TerrainDetailPatch { layerIndices = layerIndices, numberOfObjects = numberOfObjects };
+        }
+
+        private void ReadDetailPrototypeVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 10_000, out int count, out int elemIndex, out bool align))
+            {
+                return;
+            }
+
+            for (int k = 0; k < count; k++)
+            {
+                int eIdx = elemIndex;
+                m_DetailDatabase.m_DetailPrototypes.Add(ReadDetailPrototypeStreaming(nodes, nextSibling, reader, ref eIdx));
+            }
+
+            if (align) reader.AlignStream();
+        }
+
+        private TerrainDetailPrototype ReadDetailPrototypeStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            var proto = new TerrainDetailPrototype();
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth: 3);
+                return proto;
+            }
+
+            bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            for (int j = childStart; j < childEnd; j++)
+            {
+                switch (nodes[j].m_Name)
+                {
+                    case "prototype":
+                        proto.prototype = ReadPPtrStreaming<GameObject>(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "prototypeTexture":
+                        proto.prototypeTexture = ReadPPtrStreaming<Texture2D>(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "minWidth":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float minW, depth: 4)) proto.minWidth = minW;
+                        break;
+                    case "maxWidth":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float maxW, depth: 4)) proto.maxWidth = maxW;
+                        break;
+                    case "minHeight":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float minH, depth: 4)) proto.minHeight = minH;
+                        break;
+                    case "maxHeight":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float maxH, depth: 4)) proto.maxHeight = maxH;
+                        break;
+                    case "noiseSeed":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float nSeed, depth: 4)) proto.noiseSeed = nSeed;
+                        break;
+                    case "noiseSpread":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float nSpread, depth: 4)) proto.noiseSpread = nSpread;
+                        break;
+                    case "holeEdgePadding":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float holePad, depth: 4)) proto.holeEdgePadding = holePad;
+                        break;
+                    case "bendFactor":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float bend, depth: 4)) proto.bendFactor = bend;
+                        break;
+                    case "healthyColor":
+                        proto.healthyColor = ReadColorStreaming(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "dryColor":
+                        proto.dryColor = ReadColorStreaming(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "lightmapFactor":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float lmf, depth: 4)) proto.lightmapFactor = lmf;
+                        break;
+                    case "renderMode":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int rm, depth: 4)) proto.renderMode = rm;
+                        break;
+                    case "usePrototypeMesh":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int upm, depth: 4)) proto.usePrototypeMesh = upm;
+                        break;
+                    case "useInstancing":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int ui, depth: 4)) proto.useInstancing = ui;
+                        break;
+                    case "useDensityScaling":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int uds, depth: 4)) proto.useDensityScaling = uds;
+                        break;
+                    case "alignToGround":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float atg, depth: 4)) proto.alignToGround = atg;
+                        break;
+                    case "positionJitter":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float pj, depth: 4)) proto.positionJitter = pj;
+                        break;
+                    case "density":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float den, depth: 4)) proto.density = den;
+                        break;
+                    default:
+                        TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                }
+            }
+
+            if (align) reader.AlignStream();
+            return proto;
+        }
+
+        private void ReadTreePrototypeVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 100_000, out int count, out int elemIndex, out bool align))
+            {
+                return;
+            }
+
+            for (int k = 0; k < count; k++)
+            {
+                int eIdx = elemIndex;
+                m_DetailDatabase.m_TreePrototypes.Add(ReadTreePrototypeStreaming(nodes, nextSibling, reader, ref eIdx));
+            }
+
+            if (align) reader.AlignStream();
+        }
+
+        private TerrainTreePrototype ReadTreePrototypeStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            var tp = new TerrainTreePrototype();
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth: 3);
+                return tp;
+            }
+
+            bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            for (int j = childStart; j < childEnd; j++)
+            {
+                switch (nodes[j].m_Name)
+                {
+                    case "prefab":
+                        tp.prefab = ReadPPtrStreaming<GameObject>(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "bendFactor":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float bend, depth: 4)) tp.bendFactor = bend;
+                        break;
+                    case "navMeshLod":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int lod, depth: 4)) tp.navMeshLod = lod;
+                        break;
+                    default:
+                        TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                }
+            }
+
+            if (align) reader.AlignStream();
+            return tp;
+        }
+
+        private void ReadTreeInstanceVectorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            if (!TryBeginVector(nodes, nextSibling, reader, ref index, 5_000_000, out int count, out int elemIndex, out bool align))
+            {
+                return;
+            }
+
+            if (count > 0)
+            {
+                m_DetailDatabase.m_TreeInstances.Capacity = count;
+            }
+
+            for (int k = 0; k < count; k++)
+            {
+                int eIdx = elemIndex;
+                m_DetailDatabase.m_TreeInstances.Add(ReadTreeInstanceStreaming(nodes, nextSibling, reader, ref eIdx));
+            }
+
+            if (align) reader.AlignStream();
+        }
+
+        private static TerrainTreeInstance ReadTreeInstanceStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            var inst = new TerrainTreeInstance
+            {
+                widthScale = 1f,
+                heightScale = 1f,
+                color = 0xFFFFFFFFu,
+                lightmapColor = 0xFFFFFFFFu
+            };
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth: 3);
+                return inst;
+            }
+
+            bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            for (int j = childStart; j < childEnd; j++)
+            {
+                switch (nodes[j].m_Name)
+                {
+                    case "position":
+                        inst.position = ReadVector3Streaming(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "widthScale":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float ws, depth: 4)) inst.widthScale = ws;
+                        break;
+                    case "heightScale":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float hs, depth: 4)) inst.heightScale = hs;
+                        break;
+                    case "rotation":
+                        if (TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out float rot, depth: 4)) inst.rotation = rot;
+                        break;
+                    case "color":
+                        inst.color = ReadColor32Streaming(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "lightmapColor":
+                        inst.lightmapColor = ReadColor32Streaming(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                    case "index":
+                        if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int idx, depth: 4)) inst.index = idx;
+                        break;
+                    default:
+                        TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth: 4);
+                        break;
+                }
+            }
+
+            if (align) reader.AlignStream();
+            return inst;
+        }
+
+        private static Color ReadColorStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, int depth)
+        {
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth + 1);
+                return default;
+            }
+
+            bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            float r = 0f, g = 0f, b = 0f, a = 1f;
+            for (int j = childStart; j < childEnd; j++)
+            {
+                switch (nodes[j].m_Name)
+                {
+                    case "r":
+                        TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out r, depth + 1);
+                        break;
+                    case "g":
+                        TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out g, depth + 1);
+                        break;
+                    case "b":
+                        TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out b, depth + 1);
+                        break;
+                    case "a":
+                        TypeTreeHelper.TryReadSingle(nodes, nextSibling, reader, ref j, out a, depth + 1);
+                        break;
+                    default:
+                        TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth + 1);
+                        break;
+                }
+            }
+
+            if (align) reader.AlignStream();
+            return new Color(r, g, b, a);
+        }
+
+        private static uint ReadColor32Streaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, int depth)
+        {
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref index, out int raw, depth + 1))
+                {
+                    return unchecked((uint)raw);
+                }
+                return 0xFFFFFFFFu;
+            }
+
+            bool align = (nodes[index].m_MetaFlag & 0x4000) != 0;
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            uint rgba = 0xFFFFFFFFu;
+            for (int j = childStart; j < childEnd; j++)
+            {
+                if (nodes[j].m_Name == "rgba")
+                {
+                    if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int rawVal, depth + 1))
+                    {
+                        rgba = unchecked((uint)rawVal);
+                    }
+                }
+                else
+                {
+                    TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref j, depth + 1);
+                }
+            }
+
+            if (align) reader.AlignStream();
+            return rgba;
+        }
+
         private void ReadHeightmapStreaming(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
         {
             if (!TypeTreeHelper.IsClassNode(nodes, index))
@@ -1018,6 +1596,12 @@ namespace AssetStudio
                         break;
                     case "m_Holes":
                         m_Heightmap.m_Holes = ReadByteVectorStreaming(nodes, nextSibling, reader, ref j);
+                        break;
+                    case "m_EnableHolesTextureCompression" when nodes[j].m_Type == "bool":
+                        EnsureRemainingBytes(reader, 1);
+                        m_Heightmap.m_EnableHolesTextureCompression = reader.ReadBoolean();
+                        if ((nodes[j].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+                        j = nextSibling[j] - 1;
                         break;
                     case "m_Resolution":
                         if (TypeTreeHelper.TryReadInt32(nodes, nextSibling, reader, ref j, out int res, depth: 2))

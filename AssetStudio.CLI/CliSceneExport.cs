@@ -14,7 +14,7 @@ namespace AssetStudio.CLI
         public const string CommandName = "export-scene";
 
         public const string Usage =
-            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--render-pipeline builtin|auto|urp|hdrp] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
+            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--additive-scene <file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--render-pipeline builtin|auto|urp|hdrp] [--terrain-mode mesh|native] [--native-terrain] [--include-physics] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
 
         internal enum SceneTargetMode
         {
@@ -71,12 +71,16 @@ namespace AssetStudio.CLI
             stdout.WriteLine("  --material <file> <id>         Additional Material to embed/export (repeatable)");
             stdout.WriteLine("  --texture <file> <id>          Additional Texture2D to embed/export (repeatable)");
             stdout.WriteLine("  --dependency <file>            Additional serialized file dependency (repeatable)");
+            stdout.WriteLine("  --additive-scene <file>        Additional chunk/additive scene file to export in the same Unity project (repeatable)");
             stdout.WriteLine("  --assemblies <Managed dir>     Managed assemblies directory for MonoBehaviour decoding");
             stdout.WriteLine("  --also-package [path]          Also build a .unitypackage alongside unity-project/prefab export");
             stdout.WriteLine("  --include-inactive             Include inactive GameObjects (default for unity-project/prefab)");
             stdout.WriteLine("  --active-only                  Exclude inactive GameObjects (default for glb/gltf when active roots exist)");
             stdout.WriteLine("  --lod lod0|all                 LOD filtering mode (default: lod0)");
             stdout.WriteLine("  --render-pipeline <mode>       Target Unity project material pipeline: builtin | auto | urp | hdrp (default: builtin)");
+            stdout.WriteLine("  --terrain-mode mesh|native     Unity project terrain export mode: mesh (default) or native (.asset + .terrainlayer)");
+            stdout.WriteLine("  --native-terrain               Shorthand for --terrain-mode native");
+            stdout.WriteLine("  --include-physics              Export Rigidbody and Joint physics components in unity-project/prefab");
             stdout.WriteLine("  --no-ui                        Disable UI Canvas component export in unity-project/prefab");
             stdout.WriteLine("  --no-particles                 Disable ParticleSystem component export in unity-project/prefab");
             stdout.WriteLine("  --no-cameras-lights            Exclude Camera and Light components in glb/gltf");
@@ -110,8 +114,10 @@ namespace AssetStudio.CLI
             bool? includeInactiveOverride = null;
             SceneLodExportMode lodMode = SceneLodExportMode.Lod0Only;
             UnityProjectRenderPipelineMode renderPipelineMode = UnityProjectRenderPipelineMode.BuiltIn;
+            UnityTerrainExportMode terrainExportMode = UnityTerrainExportMode.ConvertedMesh;
             bool exportUi = true;
             bool exportParticles = true;
+            bool exportPhysics = false;
             bool exportCamerasAndLights = true;
             bool writeManifest = true;
             bool asciiFbx = false;
@@ -126,6 +132,7 @@ namespace AssetStudio.CLI
             var explicitMaterials = new List<(string File, long Id)>();
             var explicitTextures = new List<(string File, long Id)>();
             var explicitDependencies = new List<string>();
+            var additiveSceneInputs = new List<string>();
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -202,6 +209,14 @@ namespace AssetStudio.CLI
                     }
                     explicitDependencies.Add(depVal);
                 }
+                else if (string.Equals(arg, "--additive-scene", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? addSceneVal) || string.IsNullOrWhiteSpace(addSceneVal))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                    additiveSceneInputs.Add(addSceneVal);
+                }
                 else if (string.Equals(arg, "--assemblies", StringComparison.Ordinal))
                 {
                     if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out assembliesDir) || string.IsNullOrWhiteSpace(assembliesDir))
@@ -256,6 +271,22 @@ namespace AssetStudio.CLI
                     {
                         return CliRunner.InvalidArg(stderr, $"Unsupported --render-pipeline '{rawPipeline}'. Supported: builtin, auto, urp, hdrp.");
                     }
+                }
+                else if (string.Equals(arg, "--terrain-mode", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? rawTerrainMode)
+                        || !TryParseTerrainExportMode(rawTerrainMode!, out terrainExportMode))
+                    {
+                        return CliRunner.InvalidArg(stderr, $"Unsupported --terrain-mode '{rawTerrainMode}'. Supported: mesh, native.");
+                    }
+                }
+                else if (string.Equals(arg, "--native-terrain", StringComparison.Ordinal))
+                {
+                    terrainExportMode = UnityTerrainExportMode.NativeTerrainData;
+                }
+                else if (string.Equals(arg, "--include-physics", StringComparison.Ordinal))
+                {
+                    exportPhysics = true;
                 }
                 else if (string.Equals(arg, "--no-ui", StringComparison.Ordinal))
                 {
@@ -377,6 +408,18 @@ namespace AssetStudio.CLI
             {
                 reportOptions["renderPipeline"] = renderPipelineMode.ToString().ToLowerInvariant();
             }
+            if (terrainExportMode != UnityTerrainExportMode.ConvertedMesh)
+            {
+                reportOptions["terrainMode"] = "native";
+            }
+            if (exportPhysics)
+            {
+                reportOptions["includePhysics"] = "true";
+            }
+            if (additiveSceneInputs.Count > 0)
+            {
+                reportOptions["additiveScenes"] = additiveSceneInputs.Count.ToString(CultureInfo.InvariantCulture);
+            }
 
             var sw = Stopwatch.StartNew();
 
@@ -421,6 +464,23 @@ namespace AssetStudio.CLI
 
                 using var manager = CliRunner.CreateHeadlessAssetsManager(useDecompressionCache, inputPath, stderr, lazyLoading: true);
                 CliRunner.LoadPath(manager, inputPath, cancellationToken);
+                int primaryLoadedCount = manager.assetsFileList.Count;
+                var additiveSeedGroups = new List<(string InputPath, List<SerializedFile> Files)>();
+                foreach (var addPath in additiveSceneInputs)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!File.Exists(addPath) && !Directory.Exists(addPath))
+                    {
+                        throw new FileNotFoundException($"Additive scene input path does not exist: '{addPath}'.", addPath);
+                    }
+                    int beforeCount = manager.assetsFileList.Count;
+                    CliRunner.LoadPath(manager, addPath, cancellationToken);
+                    var addedFiles = manager.assetsFileList.Skip(beforeCount).ToList();
+                    if (addedFiles.Count > 0)
+                    {
+                        additiveSeedGroups.Add((addPath, addedFiles));
+                    }
+                }
                 cancellationToken.ThrowIfCancellationRequested();
 
                 if (manager.assetsFileList.Count == 0)
@@ -450,7 +510,9 @@ namespace AssetStudio.CLI
                 }
                 else
                 {
-                    seedFiles.AddRange(manager.assetsFileList);
+                    seedFiles.AddRange(additiveSeedGroups.Count > 0
+                        ? manager.assetsFileList.Take(primaryLoadedCount)
+                        : manager.assetsFileList);
                 }
 
                 // Resolve explicit references and dependencies before materializing the graph.
@@ -495,9 +557,13 @@ namespace AssetStudio.CLI
                     includeUi: exportUi,
                     includeParticles: exportParticles);
 
+                var allSeedFilesForClosure = additiveSeedGroups.Count > 0
+                    ? seedFiles.Concat(additiveSeedGroups.SelectMany(static g => g.Files)).Distinct().ToList()
+                    : seedFiles;
+
                 var closure = SceneGlbExporter.ResolveAndLoadSceneDependencies(
                     manager,
-                    seedFiles,
+                    allSeedFilesForClosure,
                     projectRoot: manager.ProjectRoot,
                     resolveSourcePathByFileName: fileName => ResolveSourcePathFromProjectIndex(manager, fileName),
                     cancellationToken: cancellationToken);
@@ -519,6 +585,21 @@ namespace AssetStudio.CLI
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     SceneGlbExporter.MaterializeSceneObjectsForFile(manager, file, requiredTypes, cancellationToken);
+                }
+
+                // Materialize scene-level NavMeshData & PrefabInstance only on seed scene files (never across external shared bundles).
+                if (isUnityProjectFamily)
+                {
+                    var sceneLevelTypes = new HashSet<ClassIDType>
+                    {
+                        ClassIDType.NavMeshData,
+                        ClassIDType.PrefabInstance
+                    };
+                    foreach (var seedFile in allSeedFilesForClosure)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        SceneGlbExporter.MaterializeSceneObjectsForFile(manager, seedFile, sceneLevelTypes, cancellationToken);
+                    }
                 }
 
                 using var resolverContext = new HeadlessSceneResolverContext(manager);
@@ -832,10 +913,12 @@ namespace AssetStudio.CLI
                                 TargetRenderPipeline = renderPipelineMode,
                                 ExportMonoBehaviours = true,
                                 ExportTerrains = true,
+                                TerrainExportMode = terrainExportMode,
                                 ExportColliders = true,
                                 ExportColliderAuxiliaryMeshes = true,
                                 ExportUiComponents = exportUi,
                                 ExportParticleSystems = exportParticles,
+                                ExportPhysicsComponents = exportPhysics,
                                 TargetLodLevel = lodMode == SceneLodExportMode.Lod0Only ? 0 : null,
                                 AlsoBuildUnityPackage = buildPackage,
                                 UnityPackageOutputPath = packageOutPath,
@@ -856,9 +939,62 @@ namespace AssetStudio.CLI
                             };
 
                             var exporterService = new UnityProjectExporterService();
-                            UnityProjectExportResult unityResult = (isPrefab || (isPackageOnly && hasExplicitSelection && roots.Count == 1))
-                                ? exporterService.ExportPrefabToUnityProject(roots[0], unityOptions, progressCallback: null, cancellationToken: cancellationToken)
-                                : exporterService.ExportSceneToUnityProject(roots, unityOptions, progressCallback: null, cancellationToken: cancellationToken);
+                            UnityProjectExportResult unityResult;
+                            if (!isPrefab && additiveSeedGroups.Count > 0)
+                            {
+                                var additiveDescriptors = new List<UnityAdditiveSceneDescriptor>(1 + additiveSeedGroups.Count)
+                                {
+                                    new UnityAdditiveSceneDescriptor
+                                    {
+                                        SceneName = defaultName,
+                                        ScenePath = Path.GetFullPath(inputPath),
+                                        RootGameObjects = roots,
+                                        IsPrimary = true
+                                    }
+                                };
+                                for (int g = 0; g < additiveSeedGroups.Count; g++)
+                                {
+                                    var (addPath, addFiles) = additiveSeedGroups[g];
+                                    var addGos = new List<GameObject>();
+                                    foreach (var asf in addFiles)
+                                    {
+                                        foreach (var obj in asf.Objects)
+                                        {
+                                            if (obj is GameObject ago)
+                                            {
+                                                SceneGlbExporter.EnsureGameObjectComponentsLinked(ago);
+                                                addGos.Add(ago);
+                                            }
+                                        }
+                                    }
+                                    var addRoots = SceneGlbExporter.GetTopLevelGameObjects(addGos);
+                                    if (addRoots.Count == 0) addRoots = addGos;
+                                    if (addRoots.Count > 0)
+                                    {
+                                        string addName = Path.GetFileNameWithoutExtension(Path.GetFullPath(addPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                                        additiveDescriptors.Add(new UnityAdditiveSceneDescriptor
+                                        {
+                                            SceneName = string.IsNullOrWhiteSpace(addName) ? $"Chunk_{g + 1}" : addName,
+                                            ScenePath = Path.GetFullPath(addPath),
+                                            RootGameObjects = addRoots,
+                                            IsPrimary = false,
+                                            ChunkId = $"chunk_{g + 1}"
+                                        });
+                                    }
+                                }
+
+                                unityResult = exporterService.ExportAdditiveScenesToUnityProject(
+                                    additiveDescriptors,
+                                    unityOptions,
+                                    progressCallback: null,
+                                    cancellationToken: cancellationToken);
+                            }
+                            else
+                            {
+                                unityResult = (isPrefab || (isPackageOnly && hasExplicitSelection && roots.Count == 1))
+                                    ? exporterService.ExportPrefabToUnityProject(roots[0], unityOptions, progressCallback: null, cancellationToken: cancellationToken)
+                                    : exporterService.ExportSceneToUnityProject(roots, unityOptions, progressCallback: null, cancellationToken: cancellationToken);
+                            }
                             resolverContext.ReleasePooledReaders();
 
                             string effectiveDestination = isPackageOnly && !string.IsNullOrWhiteSpace(packageOutPath)
@@ -1377,6 +1513,27 @@ namespace AssetStudio.CLI
                 case "jpg": format = ImageFormat.Jpeg; return true;
                 case "bmp": format = ImageFormat.Bmp; return true;
                 default: format = ImageFormat.Png; return false;
+            }
+        }
+
+        private static bool TryParseTerrainExportMode(string raw, out UnityTerrainExportMode mode)
+        {
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "mesh":
+                case "fbx":
+                case "converted":
+                case "converted-mesh":
+                    mode = UnityTerrainExportMode.ConvertedMesh;
+                    return true;
+                case "native":
+                case "terraindata":
+                case "terrain-data":
+                    mode = UnityTerrainExportMode.NativeTerrainData;
+                    return true;
+                default:
+                    mode = UnityTerrainExportMode.ConvertedMesh;
+                    return false;
             }
         }
 

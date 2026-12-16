@@ -29,7 +29,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
 
-        WriteSceneSettingsHeader(sw);
+        WriteSceneSettingsHeader(sw, state);
 
         for (int i = 0; i < state.SceneNodes.Count; i++)
         {
@@ -46,6 +46,8 @@ public sealed partial class UnityProjectExporterService
                 WriteComponentYaml(sw, node, node.Components[c], state);
             }
         }
+
+        WritePrefabInstancesYaml(sw, state, cancellationToken);
     }
 
     private static void WriteUnityPrefabFile(string prefabPath, ExportState state, CancellationToken cancellationToken)
@@ -71,9 +73,11 @@ public sealed partial class UnityProjectExporterService
                 WriteComponentYaml(sw, node, node.Components[c], state);
             }
         }
+
+        WritePrefabInstancesYaml(sw, state, cancellationToken);
     }
 
-    private static void WriteSceneSettingsHeader(StreamWriter sw)
+    private static void WriteSceneSettingsHeader(StreamWriter sw, ExportState state)
     {
         sw.WriteLine("--- !u!29 &1");
         sw.WriteLine("OcclusionCullingSettings:");
@@ -146,7 +150,18 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("    agentHeight: 2");
         sw.WriteLine("    agentSlope: 45");
         sw.WriteLine("    agentClimb: 0.4");
-        sw.WriteLine("  m_NavMeshData: {fileID: 0}");
+        if (state.PrimaryNavMeshData != null && state.PrimaryNavMeshData.Exported)
+        {
+            sw.Write("  m_NavMeshData: {fileID: ");
+            WriteInvariant(sw, NavMeshDataMainObjectFileId);
+            sw.Write(", guid: ");
+            sw.Write(state.PrimaryNavMeshData.Guid);
+            sw.WriteLine(", type: 2}");
+        }
+        else
+        {
+            sw.WriteLine("  m_NavMeshData: {fileID: 0}");
+        }
     }
 
     private static void WriteGameObjectYaml(StreamWriter sw, SceneNodeRecord node)
@@ -157,9 +172,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine("GameObject:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        WritePrefabHeaderFields(sw, node);
         sw.WriteLine("  serializedVersion: 6");
         if (node.Components.Count == 0)
         {
@@ -244,6 +257,12 @@ public sealed partial class UnityProjectExporterService
             case ExportedComponentKind.TerrainMeshRenderer:
                 WriteTerrainMeshRendererYaml(sw, comp);
                 break;
+            case ExportedComponentKind.TerrainNative:
+                WriteNativeTerrainComponentYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.TerrainCollider:
+                WriteTerrainColliderYaml(sw, comp, state);
+                break;
             case ExportedComponentKind.Canvas:
                 WriteCanvasYaml(sw, comp, state);
                 break;
@@ -259,6 +278,24 @@ public sealed partial class UnityProjectExporterService
             case ExportedComponentKind.ParticleSystemRenderer:
                 WriteParticleSystemRendererYaml(sw, comp, state);
                 break;
+            case ExportedComponentKind.Rigidbody:
+                WriteRigidbodyYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.FixedJoint:
+            case ExportedComponentKind.HingeJoint:
+            case ExportedComponentKind.SpringJoint:
+            case ExportedComponentKind.CharacterJoint:
+            case ExportedComponentKind.ConfigurableJoint:
+                WriteJointYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.NavMeshAgent:
+            case ExportedComponentKind.NavMeshObstacle:
+            case ExportedComponentKind.OffMeshLink:
+                WriteNavMeshComponentYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.VisualEffect:
+                WriteVisualEffectYaml(sw, comp, state);
+                break;
         }
     }
 
@@ -272,9 +309,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine(isRect ? "RectTransform:" : "Transform:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        WritePrefabHeaderFields(sw, node, comp.SourceObject);
         sw.Write("  m_GameObject: {fileID: ");
         WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
@@ -1091,6 +1126,12 @@ public sealed partial class UnityProjectExporterService
             sw.Write("{fileID: 11500000, guid: ");
             sw.Write(comp.MonoScriptGuid);
             sw.WriteLine(", type: 3}");
+        }
+        else if (comp.IsBuiltInUiDocument)
+        {
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, BuiltInUiDocumentScriptFileId);
+            sw.WriteLine(", guid: 0000000000000000e000000000000000, type: 0}");
         }
         else
         {
@@ -2188,6 +2229,56 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
+        if (state.NativeTerrainsByKey.TryGetValue(key, out var nativeTd) && nativeTd.Exported)
+        {
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, TerrainDataMainObjectFileId);
+            sw.Write(", guid: ");
+            sw.Write(nativeTd.TerrainDataGuid);
+            sw.Write(", type: 2}");
+            return;
+        }
+
+        if (state.TerrainLayersByKey.TryGetValue(key, out var tlAsset) && tlAsset.Exported)
+        {
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, TerrainLayerMainObjectFileId);
+            sw.Write(", guid: ");
+            sw.Write(tlAsset.Guid);
+            sw.Write(", type: 2}");
+            return;
+        }
+
+        if (state.NavMeshDataByKey.TryGetValue(key, out var navDataAsset) && navDataAsset.Exported)
+        {
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, NavMeshDataMainObjectFileId);
+            sw.Write(", guid: ");
+            sw.Write(navDataAsset.Guid);
+            sw.Write(", type: 2}");
+            return;
+        }
+
+        if (state.VfxAssetsByKey.TryGetValue(key, out var vfxAsset) && vfxAsset.Exported)
+        {
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, VisualEffectAssetMainObjectFileId);
+            sw.Write(", guid: ");
+            sw.Write(vfxAsset.Guid);
+            sw.Write(", type: 3}");
+            return;
+        }
+
+        if (state.UiToolkitAssetsByKey.TryGetValue(key, out var uiAsset) && uiAsset.Exported)
+        {
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, GetUiToolkitMainObjectFileId(uiAsset.Kind));
+            sw.Write(", guid: ");
+            sw.Write(uiAsset.Guid);
+            sw.Write(uiAsset.Kind == UiToolkitAssetKind.PanelSettings ? ", type: 2}" : ", type: 3}");
+            return;
+        }
+
         string? resolvedTypeName = null;
         if (ownerFile != null)
         {
@@ -2235,6 +2326,33 @@ public sealed partial class UnityProjectExporterService
                     sw.Write("{fileID: 4300000, guid: ");
                     sw.Write(mshByRef.Guid);
                     sw.Write(", type: 3}");
+                    return;
+                }
+                if (state.NavMeshDataByRef.TryGetValue(resolved, out var navByRef) && navByRef.Exported)
+                {
+                    sw.Write("{fileID: ");
+                    WriteInvariant(sw, NavMeshDataMainObjectFileId);
+                    sw.Write(", guid: ");
+                    sw.Write(navByRef.Guid);
+                    sw.Write(", type: 2}");
+                    return;
+                }
+                if (state.VfxAssetsByRef.TryGetValue(resolved, out var vfxByRef) && vfxByRef.Exported)
+                {
+                    sw.Write("{fileID: ");
+                    WriteInvariant(sw, VisualEffectAssetMainObjectFileId);
+                    sw.Write(", guid: ");
+                    sw.Write(vfxByRef.Guid);
+                    sw.Write(", type: 3}");
+                    return;
+                }
+                if (state.UiToolkitAssetsByRef.TryGetValue(resolved, out var uiByRef) && uiByRef.Exported)
+                {
+                    sw.Write("{fileID: ");
+                    WriteInvariant(sw, GetUiToolkitMainObjectFileId(uiByRef.Kind));
+                    sw.Write(", guid: ");
+                    sw.Write(uiByRef.Guid);
+                    sw.Write(uiByRef.Kind == UiToolkitAssetKind.PanelSettings ? ", type: 2}" : ", type: 3}");
                     return;
                 }
             }

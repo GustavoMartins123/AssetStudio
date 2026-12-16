@@ -42,10 +42,23 @@ public sealed class UnityProjectExportOptions
     public UnityProjectRenderPipelineMode TargetRenderPipeline { get; init; } = UnityProjectRenderPipelineMode.BuiltIn;
     public bool ExportMonoBehaviours { get; init; } = true;
     public bool ExportTerrains { get; init; } = true;
+    public UnityTerrainExportMode TerrainExportMode { get; init; } = UnityTerrainExportMode.ConvertedMesh;
     public bool ExportColliders { get; init; } = true;
     public bool ExportColliderAuxiliaryMeshes { get; init; } = false;
     public bool ExportUiComponents { get; init; } = true;
     public bool ExportParticleSystems { get; init; } = true;
+    /// <summary>
+    /// Opt-in export for physics components (<c>Rigidbody</c> and Unity Joint components).
+    /// Defaults to <c>false</c> to preserve lazy local-component filtering and byte-pinned roundtrip fixtures.
+    /// </summary>
+    public bool ExportPhysicsComponents { get; init; } = false;
+    public bool ExportNavigationComponents { get; init; } = true;
+    public bool ExportVfxGraphComponents { get; init; } = true;
+    public bool ExportUiToolkitComponents { get; init; } = true;
+    public bool ExportPrefabInstances { get; init; } = true;
+    public IReadOnlyList<UnityPrefabInstanceDescriptor>? PrefabInstances { get; init; }
+    public UnityPrefabVariantSource? PrefabVariantSource { get; init; }
+    public IReadOnlyList<AssetStudio.Object>? NavMeshDataObjects { get; init; }
     public int? TargetLodLevel { get; init; } = null;
     public bool AlsoBuildUnityPackage { get; init; } = false;
     public string? UnityPackageOutputPath { get; init; } = null;
@@ -157,6 +170,18 @@ public sealed class UnityProjectExportStatistics
     public int LODGroups { get; init; }
     public int Colliders { get; init; }
     public int Terrains { get; init; }
+    public int NativeTerrains { get; init; }
+    public int TerrainLayers { get; init; }
+    public int PrefabInstances { get; init; }
+    public int PrefabVariants { get; init; }
+    public int Rigidbodies { get; init; }
+    public int Joints { get; init; }
+    public int NavMeshDataAssets { get; init; }
+    public int NavMeshComponents { get; init; }
+    public int VisualEffects { get; init; }
+    public int VisualEffectAssets { get; init; }
+    public int UiDocuments { get; init; }
+    public int UiToolkitAssets { get; init; }
     public int MonoBehaviours { get; init; }
     public int Canvases { get; init; }
     public int CanvasGroups { get; init; }
@@ -190,6 +215,9 @@ public sealed class UnityProjectExportManifest
     public string? UnityPackagePath { get; init; }
     public SortedDictionary<string, string> Options { get; init; } = new(StringComparer.Ordinal);
     public List<string> AdditionalScenes { get; init; } = new();
+    public List<UnityAdditiveSceneManifestEntry> AdditiveScenes { get; init; } = new();
+    public SortedDictionary<string, List<string>> SharedCrossSceneDependencies { get; init; } = new(StringComparer.Ordinal);
+    public List<UnityProjectTerrainExportEntry> TerrainExports { get; init; } = new();
     public UnityProjectExportStatistics Statistics { get; init; } = new();
     public SortedDictionary<int, string> LayersUsed { get; init; } = new();
     public string DetectedRenderPipeline { get; init; } = "BuiltIn";
@@ -516,6 +544,7 @@ public sealed partial class UnityProjectExporterService
             // Pass 1: Traverse hierarchy iteratively, assign deterministic positive fileIDs, and index all unique assets.
             progressCallback?.Invoke(8, 100, $"Indexing {(isPrefabExport ? "prefab" : "scene")} '{safePrimaryName}' hierarchy...");
             CollectSceneGraph(rootGameObjects, state, cancellationToken);
+            DiscoverSceneLevelExtendedAssets(rootGameObjects, state, cancellationToken);
             if ((!options.ExportMaterials && options.SelectedMaterials.Count > 0)
                 || (!options.ExportTextures && options.SelectedTextures.Count > 0))
                 throw new InvalidDataException("Selected materials or textures cannot be included with their export disabled.");
@@ -555,11 +584,11 @@ public sealed partial class UnityProjectExporterService
             progressCallback?.Invoke(15, 100, "Writing ProjectSettings and folder metadata...");
             WriteProjectVersionTxt(rootDirWithSep, Path.Combine(projectSettingsDir, "ProjectVersion.txt"), unityVersion);
             WriteTagManagerAsset(rootDirWithSep, Path.Combine(projectSettingsDir, "TagManager.asset"), state);
-            if (state.RequiresUguiPackage || state.RequiresTextMeshProPackage || state.RequiresParticleSystemModule
-                || state.RequiresUrpPackage || state.RequiresHdrpPackage)
+            if (RequiresPackagesManifest(state))
             {
                 var packagesDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(rootDirFull, "Packages"));
                 WritePackagesManifestJson(rootDirWithSep, packagesDir, state);
+                WriteExtendedPackagesManifestEntries(rootDirWithSep, packagesDir, state);
             }
             WriteFolderMeta(rootDirWithSep, Path.Combine(assetsDir, primaryContainerFolderName + ".meta"), primaryContainerFolderName);
             WriteFolderMeta(rootDirWithSep, Path.Combine(assetsDir, "Materials.meta"), "Materials");
@@ -567,7 +596,7 @@ public sealed partial class UnityProjectExporterService
             WriteFolderMeta(rootDirWithSep, Path.Combine(assetsDir, "Textures.meta"), "Textures");
 
             // Pass 2b: Export unique Textures (.png + .png.meta), Sprites (.png + Sprite .meta), and Fonts (.ttf/.otf).
-            if (options.ExportTextures && (state.TexturesToExport.Count > 0 || state.TerrainAssets.Count > 0))
+            if (options.ExportTextures && (state.TexturesToExport.Count > 0 || state.TerrainAssets.Count > 0 || state.NativeTerrainAssets.Count > 0))
             {
                 progressCallback?.Invoke(25, 100, $"Exporting {state.TexturesToExport.Count:N0} texture(s)...");
                 ExportTextures(state, texturesDir, cancellationToken);
@@ -594,12 +623,17 @@ public sealed partial class UnityProjectExporterService
                 ExportMeshes(state, meshesDir, cancellationToken);
             }
 
-            // Pass 2d: Export unique Terrains (mesh .obj + baked splatmap .png + terrain .mat).
+            // Pass 2d: Export unique Terrains (converted mesh .fbx + baked splatmap .png + .mat, and/or streaming native TerrainData .asset + .terrainlayer).
             if (options.ExportTerrains && state.TerrainAssets.Count > 0)
             {
                 progressCallback?.Invoke(58, 100, $"Exporting {state.TerrainAssets.Count:N0} terrain(s)...");
                 ExportTerrains(state, meshesDir, texturesDir, materialsDir, cancellationToken);
                 SkiaSharp.SKGraphics.PurgeAllCaches();
+            }
+            if (options.ExportTerrains && (state.NativeTerrainAssets.Count > 0 || state.TerrainLayersToExport.Count > 0))
+            {
+                progressCallback?.Invoke(62, 100, $"Streaming {state.NativeTerrainAssets.Count:N0} native TerrainData asset(s)...");
+                ExportNativeTerrains(state, assetsDir, texturesDir, cancellationToken);
             }
 
             // Pass 2e: Export unique Materials (.mat + .mat.meta).
@@ -608,6 +642,9 @@ public sealed partial class UnityProjectExporterService
                 progressCallback?.Invoke(68, 100, $"Exporting {state.MaterialsToExport.Count:N0} material(s)...");
                 ExportMaterials(state, materialsDir, cancellationToken);
             }
+
+            // Pass 2e1: Export extended assets (nested base Prefabs, NavMeshData, VFX Graph .vfx, UI Toolkit .asset/.uxml/.uss).
+            ExportExtendedUnityAssets(state, assetsDir, texturesDir, meshesDir, materialsDir, cancellationToken);
 
             // Pass 2e2: Optional Collider Auxiliary Meshes (Assets/Colliders/*.obj + .obj.meta).
             if (options.ExportColliders && options.ExportColliderAuxiliaryMeshes && state.ColliderAuxiliaryTargets.Count > 0)
@@ -1015,6 +1052,10 @@ public sealed partial class UnityProjectExporterService
         public Quaternion? OverrideLocalRotation { get; init; }
         public Vector3? OverrideLocalScale { get; init; }
         public List<long>? ExtraChildTransformFileIds { get; set; }
+        public long? PrefabInstanceFileId { get; set; }
+        public string? PrefabAssetGuid { get; set; }
+        public string? CorrespondingSourceGuid { get; set; }
+        public long CorrespondingSourceFileId { get; set; }
         public List<ExportedComponentRecord> Components { get; } = new();
     }
 
@@ -1032,14 +1073,26 @@ public sealed partial class UnityProjectExporterService
         SphereCollider,
         CapsuleCollider,
         MeshCollider,
+        TerrainCollider,
         MonoBehaviour,
         TerrainMeshFilter,
         TerrainMeshRenderer,
+        TerrainNative,
         Canvas,
         CanvasGroup,
         CanvasRenderer,
         ParticleSystem,
-        ParticleSystemRenderer
+        ParticleSystemRenderer,
+        Rigidbody,
+        FixedJoint,
+        HingeJoint,
+        SpringJoint,
+        CharacterJoint,
+        ConfigurableJoint,
+        NavMeshAgent,
+        NavMeshObstacle,
+        OffMeshLink,
+        VisualEffect
     }
 
     private sealed class ExportedComponentRecord
@@ -1048,12 +1101,16 @@ public sealed partial class UnityProjectExporterService
         public required long FileId { get; init; }
         public required long OwnerGameObjectFileId { get; init; }
         public string OwnerGameObjectName { get; init; } = string.Empty;
+        public SceneNodeRecord? OwnerNode { get; init; }
         public AssetStudio.Object? SourceObject { get; init; }
         public ExportedMeshAsset? ResolvedMesh { get; init; }
         public ExportedMeshAsset?[]? ExtraResolvedMeshes { get; init; }
         public List<ExportedMaterialAsset?>? ResolvedMaterials { get; init; }
         public ExportedTerrainAsset? ResolvedTerrain { get; init; }
+        public ExportedNativeTerrainAsset? ResolvedNativeTerrain { get; set; }
+        public ExportedVfxAsset? ResolvedVfxAsset { get; init; }
         public string? MonoScriptGuid { get; init; }
+        public bool IsBuiltInUiDocument { get; init; }
     }
 
     private sealed class ExportedMeshAsset
@@ -1107,6 +1164,8 @@ public sealed partial class UnityProjectExporterService
         public bool HasBakedTexture { get; set; }
         public bool HasBakedNormalTexture { get; set; }
         public bool HasBakedMaskTexture { get; set; }
+        public bool IsFallbackFromNative { get; set; }
+        public string? FallbackReason { get; set; }
     }
 
     private sealed class ScriptUsageCounter
@@ -1167,7 +1226,37 @@ public sealed partial class UnityProjectExporterService
         public List<ExportedMaterialAsset> MaterialsToExport { get; } = new();
 
         public Dictionary<(string FileName, long PathId), ExportedTerrainAsset> TerrainsByKey { get; } = new();
+        public Dictionary<TerrainData, ExportedTerrainAsset> TerrainsByRef { get; } = new(ReferenceEqualityComparer.Instance);
         public List<ExportedTerrainAsset> TerrainAssets { get; } = new();
+
+        public Dictionary<(string FileName, long PathId), ExportedNativeTerrainAsset> NativeTerrainsByKey { get; } = new();
+        public Dictionary<TerrainData, ExportedNativeTerrainAsset> NativeTerrainsByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedNativeTerrainAsset> NativeTerrainAssets { get; } = new();
+
+        public Dictionary<(string FileName, long PathId), ExportedTerrainLayerAsset> TerrainLayersByKey { get; } = new();
+        public Dictionary<TerrainLayer, ExportedTerrainLayerAsset> TerrainLayersByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedTerrainLayerAsset> TerrainLayersToExport { get; } = new();
+
+        public List<ExportedPrefabInstanceRecord> PrefabInstances { get; } = new();
+        public Dictionary<(string FileName, long PathId), string> PrefabAssetGuidsByKey { get; } = new();
+        public List<(GameObject Root, string Guid, string SafeName)> NestedBasePrefabsToExport { get; } = new();
+
+        public Dictionary<(string FileName, long PathId), ExportedNavMeshDataAsset> NavMeshDataByKey { get; } = new();
+        public Dictionary<AssetStudio.Object, ExportedNavMeshDataAsset> NavMeshDataByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedNavMeshDataAsset> NavMeshDataToExport { get; } = new();
+        public ExportedNavMeshDataAsset? PrimaryNavMeshData { get; set; }
+
+        public Dictionary<(string FileName, long PathId), ExportedVfxAsset> VfxAssetsByKey { get; } = new();
+        public Dictionary<AssetStudio.Object, ExportedVfxAsset> VfxAssetsByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedVfxAsset> VfxAssetsToExport { get; } = new();
+
+        public Dictionary<(string FileName, long PathId), ExportedUiToolkitAsset> UiToolkitAssetsByKey { get; } = new();
+        public Dictionary<AssetStudio.Object, ExportedUiToolkitAsset> UiToolkitAssetsByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedUiToolkitAsset> UiToolkitAssetsToExport { get; } = new();
+
+        public List<UnityAdditiveSceneManifestEntry> AdditiveSceneEntries { get; } = new();
+        public SortedDictionary<string, List<string>> SharedCrossSceneDependencies { get; } = new(StringComparer.Ordinal);
+        public int? TotalAdditiveGameObjectsOverride { get; set; }
 
         public List<ColliderAuxiliaryTarget> ColliderAuxiliaryTargets { get; } = new();
 
@@ -1177,6 +1266,11 @@ public sealed partial class UnityProjectExporterService
         public HashSet<string> UsedSpriteFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedFontFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedColliderFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedTerrainDataFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedTerrainLayerFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedNavMeshFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedVfxFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedUiToolkitFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public SortedSet<int> UsedLayers { get; } = new();
         public SortedSet<string> UsedCustomTags { get; } = new(StringComparer.Ordinal);
@@ -1202,6 +1296,15 @@ public sealed partial class UnityProjectExporterService
         public int LodGroupCount;
         public int ColliderCount;
         public int TerrainCount;
+        public int NativeTerrainCount;
+        public int TerrainHolesMasksExported;
+        public int PrefabInstanceCount;
+        public int PrefabVariantCount;
+        public int RigidbodyCount;
+        public int JointCount;
+        public int NavMeshComponentCount;
+        public int VisualEffectCount;
+        public int UiDocumentCount;
         public int MonoBehaviourCount;
         public int CanvasCount;
         public int CanvasGroupCount;
@@ -1213,6 +1316,9 @@ public sealed partial class UnityProjectExporterService
         public bool RequiresParticleSystemModule;
         public bool RequiresUrpPackage;
         public bool RequiresHdrpPackage;
+        public bool RequiresVfxGraphPackage;
+        public bool RequiresUiToolkitPackage;
+        public bool RequiresAiNavigationPackage;
         public UnityProjectRenderPipelineMode DetectedRenderPipeline = UnityProjectRenderPipelineMode.BuiltIn;
         public UnityProjectRenderPipelineMode EffectiveRenderPipeline = UnityProjectRenderPipelineMode.BuiltIn;
         public string UnityVersion = DefaultFallbackUnityVersion;
@@ -1260,6 +1366,60 @@ public sealed partial class UnityProjectExporterService
         }
 
         public long AllocateFileId() => _nextFileId++;
+
+        public void ResetForNextAdditiveScene()
+        {
+            _nextFileId = 1000;
+            SceneNodes.Clear();
+            LocalFileIdByObject.Clear();
+            LocalFileIdByKey.Clear();
+            SceneNodeByGameObject.Clear();
+            SceneNodeByTransform.Clear();
+            SceneNodeByGameObjectPathId.Clear();
+            SceneNodeByTransformPathId.Clear();
+            PrefabInstances.Clear();
+            PrimaryNavMeshData = null;
+        }
+
+        public void ResetPerSceneAccumulatorsAfterAdditivePrepass()
+        {
+            ActiveGameObjects = 0;
+            InactiveGameObjects = 0;
+            TransformCount = 0;
+            MeshFilterCount = 0;
+            MeshRendererCount = 0;
+            SkinnedMeshRendererCount = 0;
+            ShadowsOnlyRendererCount = 0;
+            CameraCount = 0;
+            LightCount = 0;
+            LodGroupCount = 0;
+            ColliderCount = 0;
+            TerrainCount = 0;
+            NativeTerrainCount = 0;
+            PrefabInstanceCount = 0;
+            PrefabVariantCount = 0;
+            RigidbodyCount = 0;
+            JointCount = 0;
+            NavMeshComponentCount = 0;
+            VisualEffectCount = 0;
+            UiDocumentCount = 0;
+            MonoBehaviourCount = 0;
+            CanvasCount = 0;
+            CanvasGroupCount = 0;
+            CanvasRendererCount = 0;
+            ParticleSystemCount = 0;
+            ParticleSystemRendererCount = 0;
+            RenderersSkippedByLodFilter = 0;
+            ScriptUsage.Clear();
+            MissingAssetKeys.Clear();
+            MissingAssets.Clear();
+            TruncationDiagnostics.Clear();
+            lock (_diagnosticsLock)
+            {
+                Diagnostics.Clear();
+                _recordedDiagnosticKeys.Clear();
+            }
+        }
 
         public void RegisterLocalObject(AssetStudio.Object? obj, long fileId)
         {
@@ -1896,6 +2056,91 @@ public sealed partial class UnityProjectExporterService
             case Terrain terrain when state.Options.ExportTerrains:
             {
                 var terrainData = ResolveTerrainData(terrain);
+                if (state.Options.TerrainExportMode == UnityTerrainExportMode.NativeTerrainData)
+                {
+                    if (terrainData != null && terrainData.HasValidHeightmap)
+                    {
+                        var nativeTerrain = RegisterNativeTerrainAsset(terrain, terrainData, go.m_Name, state);
+                        state.TerrainCount++;
+                        state.NativeTerrainCount++;
+
+                        var terrainCompId = state.AllocateFileId();
+                        state.RegisterLocalObject(terrain, terrainCompId);
+                        node.Components.Add(new ExportedComponentRecord
+                        {
+                            Kind = ExportedComponentKind.TerrainNative,
+                            FileId = terrainCompId,
+                            OwnerGameObjectFileId = node.GameObjectFileId,
+                            OwnerGameObjectName = go.m_Name ?? string.Empty,
+                            OwnerNode = node,
+                            SourceObject = terrain,
+                            ResolvedNativeTerrain = nativeTerrain
+                        });
+
+                        // Back-link any TerrainCollider already registered on this GameObject.
+                        for (int ci = 0; ci < node.Components.Count; ci++)
+                        {
+                            if (node.Components[ci].Kind == ExportedComponentKind.TerrainCollider
+                                && node.Components[ci].ResolvedNativeTerrain == null)
+                            {
+                                node.Components[ci].ResolvedNativeTerrain = nativeTerrain;
+                            }
+                        }
+                        break;
+                    }
+
+                    // Explicit fallback to converted mesh + baked splatmap when TerrainData heightmap is missing or corrupt!
+                    string fallbackReason = terrainData == null ? "MissingTerrainData" : "HeightmapMissingOrCorrupt";
+                    if (terrainData == null)
+                    {
+                        if (terrain.m_TerrainData != null && !terrain.m_TerrainData.IsNull)
+                        {
+                            state.RecordMissingAsset("TerrainData", terrain.m_TerrainData.m_PathID, ResolvePPtrFileName(terrain.assetsFile, terrain.m_TerrainData.m_FileID), go.m_Name ?? string.Empty);
+                        }
+                        break;
+                    }
+
+                    var fallbackTd = BuildSafeFallbackTerrainDataForCorruptHeightmap(terrainData);
+                    var fallbackAsset = RegisterTerrainAsset(terrain, fallbackTd, go.m_Name, state);
+                    fallbackAsset.IsFallbackFromNative = true;
+                    fallbackAsset.FallbackReason = fallbackReason;
+                    state.RecordAssetPartial(
+                        "TerrainData",
+                        terrainData.m_Name ?? fallbackAsset.SafeName,
+                        terrainData.assetsFile?.fileName,
+                        terrainData.m_PathID,
+                        "NativeTerrainFallbackToMesh",
+                        "m_Heightmap",
+                        $"TerrainData '{fallbackAsset.SafeName}' had missing or corrupt heightmap; fell back explicitly to converted mesh .fbx + baked splatmap.");
+                    state.TerrainCount++;
+
+                    var fmfId = state.AllocateFileId();
+                    var fmrId = state.AllocateFileId();
+                    state.RegisterLocalObject(terrain, fmrId);
+                    state.MeshFilterCount++;
+                    state.MeshRendererCount++;
+
+                    node.Components.Add(new ExportedComponentRecord
+                    {
+                        Kind = ExportedComponentKind.TerrainMeshFilter,
+                        FileId = fmfId,
+                        OwnerGameObjectFileId = node.GameObjectFileId,
+                        OwnerNode = node,
+                        SourceObject = terrain,
+                        ResolvedTerrain = fallbackAsset
+                    });
+                    node.Components.Add(new ExportedComponentRecord
+                    {
+                        Kind = ExportedComponentKind.TerrainMeshRenderer,
+                        FileId = fmrId,
+                        OwnerGameObjectFileId = node.GameObjectFileId,
+                        OwnerNode = node,
+                        SourceObject = terrain,
+                        ResolvedTerrain = fallbackAsset
+                    });
+                    break;
+                }
+
                 if (terrainData == null || !terrainData.HasValidHeightmap)
                 {
                     if (terrain.m_TerrainData != null && !terrain.m_TerrainData.IsNull)
@@ -1941,10 +2186,15 @@ public sealed partial class UnityProjectExporterService
                 state.MonoBehaviourCount++;
 
                 string? scriptGuid = null;
+                bool isBuiltInUiDocument = false;
                 var monoScript = ResolveMonoScript(mb, state);
                 if (monoScript != null)
                 {
-                    if (TryResolveOfficialUnityPackageScriptGuid(monoScript, out var officialGuid, out var isTmp))
+                    if (TryIndexUiToolkitMonoBehaviour(mb, monoScript, state, out isBuiltInUiDocument))
+                    {
+                        scriptGuid = null;
+                    }
+                    else if (TryResolveOfficialUnityPackageScriptGuid(monoScript, out var officialGuid, out var isTmp))
                     {
                         scriptGuid = officialGuid;
                         state.RequiresUguiPackage = true;
@@ -1958,18 +2208,21 @@ public sealed partial class UnityProjectExporterService
                         scriptGuid = ComputeMonoScriptGuid(monoScript.m_AssemblyName, monoScript.m_Namespace, monoScript.m_ClassName);
                     }
 
-                    if (!state.ScriptUsage.TryGetValue(scriptGuid, out var counter))
+                    if (!string.IsNullOrEmpty(scriptGuid))
                     {
-                        counter = new ScriptUsageCounter
+                        if (!state.ScriptUsage.TryGetValue(scriptGuid, out var counter))
                         {
-                            Assembly = monoScript.m_AssemblyName ?? string.Empty,
-                            Namespace = monoScript.m_Namespace ?? string.Empty,
-                            ClassName = monoScript.m_ClassName ?? string.Empty,
-                            Guid = scriptGuid
-                        };
-                        state.ScriptUsage[scriptGuid] = counter;
+                            counter = new ScriptUsageCounter
+                            {
+                                Assembly = monoScript.m_AssemblyName ?? string.Empty,
+                                Namespace = monoScript.m_Namespace ?? string.Empty,
+                                ClassName = monoScript.m_ClassName ?? string.Empty,
+                                Guid = scriptGuid
+                            };
+                            state.ScriptUsage[scriptGuid] = counter;
+                        }
+                        counter.Count++;
                     }
-                    counter.Count++;
                 }
                 else if (mb.m_Script != null && !mb.m_Script.IsNull)
                 {
@@ -1984,8 +2237,10 @@ public sealed partial class UnityProjectExporterService
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
                     OwnerGameObjectName = go.m_Name ?? string.Empty,
+                    OwnerNode = node,
                     SourceObject = mb,
-                    MonoScriptGuid = scriptGuid
+                    MonoScriptGuid = scriptGuid,
+                    IsBuiltInUiDocument = isBuiltInUiDocument
                 });
                 break;
             }
@@ -1993,6 +2248,11 @@ public sealed partial class UnityProjectExporterService
             default:
             {
                 if (TryRegisterUiOrParticleComponent(go, node, compObj, state))
+                {
+                    return;
+                }
+
+                if (TryRegisterExtendedUnityComponent(go, node, compObj, state))
                 {
                     return;
                 }
@@ -2229,10 +2489,16 @@ public sealed partial class UnityProjectExporterService
         string? ownerGoName,
         ExportState state)
     {
+        if (state.TerrainsByRef.TryGetValue(terrainData, out var byRef))
+        {
+            return byRef;
+        }
+
         var sfName = terrainData.assetsFile?.fileName ?? string.Empty;
         var key = (sfName, terrainData.m_PathID);
         if (terrainData.m_PathID != 0 && state.TerrainsByKey.TryGetValue(key, out var existing))
         {
+            state.TerrainsByRef[terrainData] = existing;
             return existing;
         }
 
@@ -2261,6 +2527,7 @@ public sealed partial class UnityProjectExporterService
             MaskTextureGuid = maskGuid
         };
 
+        state.TerrainsByRef[terrainData] = asset;
         if (terrainData.m_PathID != 0)
         {
             state.TerrainsByKey[key] = asset;
@@ -3764,7 +4031,7 @@ public sealed partial class UnityProjectExporterService
     {
         return new UnityProjectExportStatistics
         {
-            GameObjects = state.SceneNodes.Count,
+            GameObjects = state.TotalAdditiveGameObjectsOverride ?? state.SceneNodes.Count,
             ActiveGameObjects = state.ActiveGameObjects,
             InactiveGameObjects = state.InactiveGameObjects,
             Transforms = state.TransformCount,
@@ -3777,6 +4044,18 @@ public sealed partial class UnityProjectExporterService
             LODGroups = state.LodGroupCount,
             Colliders = state.ColliderCount,
             Terrains = state.TerrainCount,
+            NativeTerrains = state.NativeTerrainAssets.Count(static t => t.Exported),
+            TerrainLayers = state.TerrainLayersToExport.Count(static l => l.Exported),
+            PrefabInstances = state.PrefabInstanceCount,
+            PrefabVariants = state.PrefabVariantCount,
+            Rigidbodies = state.RigidbodyCount,
+            Joints = state.JointCount,
+            NavMeshDataAssets = state.NavMeshDataToExport.Count(static n => n.Exported),
+            NavMeshComponents = state.NavMeshComponentCount,
+            VisualEffects = state.VisualEffectCount,
+            VisualEffectAssets = state.VfxAssetsToExport.Count(static v => v.Exported),
+            UiDocuments = state.UiDocumentCount,
+            UiToolkitAssets = state.UiToolkitAssetsToExport.Count(static u => u.Exported),
             MonoBehaviours = state.MonoBehaviourCount,
             Canvases = state.CanvasCount,
             CanvasGroups = state.CanvasGroupCount,
@@ -3788,7 +4067,8 @@ public sealed partial class UnityProjectExporterService
             UniqueTextures = state.TexturesToExport.Count(static t => t.Exported)
                 + state.TerrainAssets.Count(static t => t.HasBakedTexture)
                 + state.TerrainAssets.Count(static t => t.HasBakedNormalTexture)
-                + state.TerrainAssets.Count(static t => t.HasBakedMaskTexture),
+                + state.TerrainAssets.Count(static t => t.HasBakedMaskTexture)
+                + state.TerrainHolesMasksExported,
             UniqueSprites = state.SpritesToExport.Count(static s => s.Exported),
             UniqueFonts = state.FontsToExport.Count(static f => f.Exported),
             ColliderMeshesExported = state.ColliderMeshesExported,
@@ -3894,9 +4174,14 @@ public sealed partial class UnityProjectExporterService
             PrefabFilePath = prefabFilePath == null ? null : ManifestPath(prefabFilePath),
             UnityPackagePath = unityPackagePath == null ? null : ManifestPath(unityPackagePath),
             Options = BuildExportOptionsDictionary(options),
-            AdditionalScenes = options.AdditionalSceneNames != null
-                ? options.AdditionalSceneNames.Where(static n => !string.IsNullOrWhiteSpace(n)).ToList()
-                : new List<string>(),
+            AdditionalScenes = state.AdditiveSceneEntries.Count > 0
+                ? state.AdditiveSceneEntries.Select(static a => a.SceneName).ToList()
+                : (options.AdditionalSceneNames != null
+                    ? options.AdditionalSceneNames.Where(static n => !string.IsNullOrWhiteSpace(n)).ToList()
+                    : new List<string>()),
+            AdditiveScenes = new List<UnityAdditiveSceneManifestEntry>(state.AdditiveSceneEntries),
+            SharedCrossSceneDependencies = new SortedDictionary<string, List<string>>(state.SharedCrossSceneDependencies, StringComparer.Ordinal),
+            TerrainExports = BuildTerrainExportManifestEntries(state),
             Statistics = stats,
             LayersUsed = layersUsed,
             DetectedRenderPipeline = FormatRenderPipelineLabel(state.DetectedRenderPipeline),
@@ -3930,7 +4215,13 @@ public sealed partial class UnityProjectExporterService
             ["exportTextures"] = options.ExportTextures.ToString(CultureInfo.InvariantCulture),
             ["exportMonoBehaviours"] = options.ExportMonoBehaviours.ToString(CultureInfo.InvariantCulture),
             ["exportTerrains"] = options.ExportTerrains.ToString(CultureInfo.InvariantCulture),
+            ["terrainExportMode"] = options.TerrainExportMode.ToString(),
             ["exportColliders"] = options.ExportColliders.ToString(CultureInfo.InvariantCulture),
+            ["exportPhysicsComponents"] = options.ExportPhysicsComponents.ToString(CultureInfo.InvariantCulture),
+            ["exportNavigationComponents"] = options.ExportNavigationComponents.ToString(CultureInfo.InvariantCulture),
+            ["exportVfxGraphComponents"] = options.ExportVfxGraphComponents.ToString(CultureInfo.InvariantCulture),
+            ["exportUiToolkitComponents"] = options.ExportUiToolkitComponents.ToString(CultureInfo.InvariantCulture),
+            ["exportPrefabInstances"] = options.ExportPrefabInstances.ToString(CultureInfo.InvariantCulture),
             ["exportColliderAuxiliaryMeshes"] = options.ExportColliderAuxiliaryMeshes.ToString(CultureInfo.InvariantCulture),
             ["alsoBuildUnityPackage"] = options.AlsoBuildUnityPackage.ToString(CultureInfo.InvariantCulture),
             ["maxYamlDepth"] = options.MaxYamlSerializationDepth.ToString(CultureInfo.InvariantCulture),
@@ -4082,6 +4373,17 @@ public sealed partial class UnityProjectExporterService
             or ClassIDType.SphereCollider
             or ClassIDType.CapsuleCollider
             or ClassIDType.MeshCollider => options?.ExportColliders ?? true,
+            ClassIDType.TerrainCollider => (options?.ExportColliders ?? true) && ((options?.TerrainExportMode ?? UnityTerrainExportMode.ConvertedMesh) == UnityTerrainExportMode.NativeTerrainData || (options?.ExportPhysicsComponents ?? false)),
+            ClassIDType.Rigidbody
+            or ClassIDType.FixedJoint
+            or ClassIDType.HingeJoint
+            or ClassIDType.SpringJoint
+            or ClassIDType.CharacterJoint
+            or ClassIDType.ConfigurableJoint => options?.ExportPhysicsComponents ?? false,
+            ClassIDType.NavMeshAgent
+            or ClassIDType.NavMeshObstacle
+            or ClassIDType.OffMeshLink => options?.ExportNavigationComponents ?? true,
+            ClassIDType.VisualEffect => options?.ExportVfxGraphComponents ?? true,
             _ => false
         };
     }
