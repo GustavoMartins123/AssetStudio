@@ -93,7 +93,9 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         PPtr<MonoBehaviour>[] renderers = [];
         int defaultIndex = 0;
         bool strippedUniversalPipeline = false;
+        bool isLightweightPipeline = false;
         PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData = null;
+        PlayerRenderPipelineSettings.StrippedLightweightPipelineData? strippedLwrpData = null;
         var rendererNames = new Dictionary<int, string>();
         if (settings != null && PlayerRenderPipelineSettings.ReadActivePipeline(settings, typeTrees) is { } pipeline)
         {
@@ -102,34 +104,71 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             pipelineScript = Script(pipelineAsset);
             if (PlayerRenderPipelineSettings.PipelineName(pipelineScript) == PlayerRenderPipelineSettings.HighDefinition)
                 return ReadHdrpScene(files, sources, cameras, sceneLights, reflectionProbes, settings, pipelineAsset, pipelineScript);
-            if (pipelineScript is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
+            isLightweightPipeline = pipelineScript is { m_ClassName: "LightweightRenderPipelineAsset" }
+                && PlayerRenderPipelineSettings.IsLwrpNamespace(pipelineScript.m_Namespace);
+            if (!isLightweightPipeline && pipelineScript is not { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
                 return new(cameras, null, [], [], ActiveRenderPipeline: PlayerRenderPipelineSettings.PipelineName(pipelineScript));
             try
             {
                 pipelineFields = Fields(pipelineAsset, pipelineScript);
-                (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, pipelineFields);
-            }
-            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(pipelineAsset))
-            {
-                strippedUniversalPipeline = true;
-                if (PlayerRenderPipelineSettings.TryReadStrippedUniversalPipeline(pipelineAsset, pipelineScript, out var decoded))
+                if (pipelineFields.Contains("m_RendererDataList"))
                 {
+                    (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, pipelineFields);
+                }
+                else if (pipelineFields.Contains("m_RendererData"))
+                {
+                    var singleRenderer = Pointer<MonoBehaviour>(pipelineFields["m_RendererData"], pipelineAsset.assetsFile);
+                    renderers = singleRenderer.IsNull ? [] : [singleRenderer];
+                    defaultIndex = 0;
+                }
+                else if (isLightweightPipeline)
+                {
+                    renderers = [];
+                    defaultIndex = 0;
+                }
+                else
+                {
+                    (renderers, defaultIndex) = PlayerRenderPipelineSettings.ReadRendererList(pipelineAsset, pipelineFields);
+                }
+            }
+            catch (Exception ex) when (HasNoTypeTreeSchema(pipelineAsset) && ex is InvalidDataException or AssemblyResolutionException)
+            {
+                if (isLightweightPipeline
+                    && PlayerRenderPipelineSettings.TryReadStrippedLightweightPipeline(pipelineAsset, pipelineScript, out var decodedLwrp))
+                {
+                    strippedUniversalPipeline = true;
+                    strippedLwrpData = decodedLwrp;
+                    renderers = decodedLwrp.Renderers;
+                    defaultIndex = decodedLwrp.DefaultRendererIndex;
+                }
+                else if (!isLightweightPipeline
+                    && PlayerRenderPipelineSettings.TryReadStrippedUniversalPipeline(pipelineAsset, pipelineScript, out var decoded))
+                {
+                    strippedUniversalPipeline = true;
                     strippedPipelineData = decoded;
                     renderers = decoded.Renderers;
                     defaultIndex = decoded.DefaultRendererIndex;
+                }
+                else if (IsStrippedBehaviourWithoutSchema(pipelineAsset))
+                {
+                    strippedUniversalPipeline = true;
+                }
+                else
+                {
+                    throw;
                 }
             }
         }
         string RendererAt(int index, bool allowFallbackToDefault = false)
         {
             if (pipelineAsset == null) return string.Empty;
-            if (strippedUniversalPipeline && renderers.Length == 0)
+            if ((strippedUniversalPipeline || isLightweightPipeline) && renderers.Length == 0)
                 return PlayerRenderPipelineSettings.UniversalRenderer;
             if ((uint)index >= (uint)renderers.Length || renderers[index].IsNull)
             {
                 if (allowFallbackToDefault && (uint)defaultIndex < (uint)renderers.Length && !renderers[defaultIndex].IsNull)
                     return RendererAt(defaultIndex);
-                if (strippedUniversalPipeline)
+                if (strippedUniversalPipeline || isLightweightPipeline)
                     return PlayerRenderPipelineSettings.UniversalRenderer;
                 throw new InvalidDataException($"Missing URP renderer at index {index} in '{pipelineAsset.m_Name}'.");
             }
@@ -139,7 +178,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 {
                     name = PlayerRenderPipelineSettings.RendererName(Script(Resolve(pipelineAsset.assetsFile, renderers[index])));
                 }
-                catch (Exception ex) when (strippedUniversalPipeline && ex is InvalidDataException or IOException)
+                catch (Exception ex) when ((strippedUniversalPipeline || isLightweightPipeline) && ex is InvalidDataException or IOException)
                 {
                     name = PlayerRenderPipelineSettings.UniversalRenderer;
                 }
@@ -182,14 +221,31 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         var bases = cameras.Where(c => c.IsActive && !c.IsOverlay).ToArray();
         var tagged = bases.Where(c => c.IsMain).ToArray();
         var inspection = tagged.Length == 1 ? tagged[0] : bases.Length == 1 ? bases[0] : null;
-        bool hdr = post && ReadHdrGrading(pipelineAsset, strippedPipelineData, strippedUniversalPipeline);
-        var urpSettings = ReadUrpRendererSettings(
-            pipelineAsset,
-            pipelineFields,
-            strippedPipelineData,
-            renderers,
-            inspectionRendererIndex ?? defaultIndex);
-        var defaultVolumeProfile = ReadUrpDefaultVolumeProfile(settings, pipelineAsset, pipelineFields, strippedPipelineData);
+        bool hdr = post && !isLightweightPipeline && ReadHdrGrading(pipelineAsset, strippedPipelineData, strippedUniversalPipeline);
+        var urpSettings = isLightweightPipeline
+            ? new Scene3DUrpRendererSettings(
+                RenderingMode: 0,
+                DecalTechnique: 0,
+                DBufferSurfaceData: 0,
+                DecalLayers: false,
+                DecalNormalBlend: 0,
+                DecalMaxDrawDistance: 1000f,
+                SsaoEnabled: false,
+                SsaoIntensity: 0f,
+                SsaoRadius: 0.35f,
+                SsaoDirectLightingStrength: 0.25f,
+                ReflectionProbeBlending: true,
+                ReflectionProbeBoxProjection: true,
+                ReflectionProbeAtlas: false)
+            : ReadUrpRendererSettings(
+                pipelineAsset,
+                pipelineFields,
+                strippedPipelineData,
+                renderers,
+                inspectionRendererIndex ?? defaultIndex);
+        var defaultVolumeProfile = isLightweightPipeline
+            ? null
+            : ReadUrpDefaultVolumeProfile(settings, pipelineAsset, pipelineFields, strippedPipelineData);
 
         var selectors = new List<Scene3DNearestGroupSelector>();
         var volumes = new List<MonoBehaviour>();
@@ -197,10 +253,12 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal);
         foreach (var file in files)
             CollectSceneComponents(file, layers != 0, volumes, urpDecalComponents, selectors, vectors);
-        var stack = new Scene3DCameraVolumeStack(hdr, inspection?.Grading, ReadVolumes(layers, volumes))
-        {
-            DefaultProfile = defaultVolumeProfile
-        };
+        var stack = isLightweightPipeline
+            ? null
+            : new Scene3DCameraVolumeStack(hdr, inspection?.Grading, ReadVolumes(layers, volumes))
+            {
+                DefaultProfile = defaultVolumeProfile
+            };
         var urpDecalProjectors = urpDecalComponents.Count > 0
             ? ReadUrpDecalProjectors(urpDecalComponents)
             : null;
@@ -210,9 +268,12 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             ApplyLightGroups(grouped, files);
             for (int i = 0; i < grouped.Count; i++) sceneLights[i] = grouped[i];
         }
+        _ = strippedLwrpData;
         return new(cameras, stack, selectors.ToArray(), vectors,
             DefaultRenderer: defaultRenderer,
-            ActiveRenderPipeline: PlayerRenderPipelineSettings.Universal,
+            ActiveRenderPipeline: isLightweightPipeline
+                ? PlayerRenderPipelineSettings.Lightweight
+                : PlayerRenderPipelineSettings.Universal,
             UrpSettings: urpSettings,
             UrpDecalProjectors: urpDecalProjectors);
     }
@@ -273,15 +334,28 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             if (ptr.m_FileID != 0 || !owner.assetsFile.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info) ||
                 info.classID != (int)ClassIDType.MonoBehaviour) continue;
             var data = ObjectAt<MonoBehaviour>(owner.assetsFile, info.m_PathID);
-            if (data.m_Enabled == 0 || data.m_Script.IsNull ||
-                Script(data) is not { m_Namespace: Universal, m_ClassName: "UniversalAdditionalCameraData" } script) continue;
+            if (data.m_Enabled == 0 || data.m_Script.IsNull) continue;
+            var script = Script(data);
+            bool isUrpCam = script is { m_Namespace: Universal, m_ClassName: "UniversalAdditionalCameraData" };
+            bool isLwrpCam = !isUrpCam
+                && script is { m_ClassName: "LWRPAdditionalCameraData" or "LightweightAdditionalCameraData" }
+                && PlayerRenderPipelineSettings.IsLwrpNamespace(script.m_Namespace);
+            if (!isUrpCam && !isLwrpCam) continue;
             IDictionary fields;
             try
             {
                 fields = Fields(data, script);
             }
-            catch (InvalidDataException) when (IsStrippedBehaviourWithoutSchema(data))
+            catch (Exception ex) when (HasNoTypeTreeSchema(data) && ex is InvalidDataException or AssemblyResolutionException)
             {
+                if (isLwrpCam)
+                {
+                    if (PlayerRenderPipelineSettings.TryReadStrippedLightweightCameraData(data, script, out var lwrpCam))
+                        return (false, null, true, lwrpCam.RendererIndex);
+                    if (IsStrippedBehaviourWithoutSchema(data))
+                        return (false, null, true, null);
+                    throw;
+                }
                 if (PlayerRenderPipelineSettings.TryReadStrippedUniversalCameraData(data, script, out var cameraData))
                 {
                     Scene3DCameraGrading? strippedGrading = null;
@@ -296,7 +370,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                                 if (anchor.assetsFile != transform.assetsFile || anchor.m_PathID != transform.m_PathID)
                                     strippedTrigger = World(anchor).Translation;
                             }
-                            catch (Exception ex) when (ex is InvalidDataException or IOException)
+                            catch (Exception resolveEx) when (resolveEx is InvalidDataException or IOException)
                             {
                                 strippedTrigger = null;
                             }
@@ -305,9 +379,22 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     }
                     return (cameraData.IsOverlay, strippedGrading, true, cameraData.RendererIndex);
                 }
-                return (false, null, true, null);
+                if (IsStrippedBehaviourWithoutSchema(data))
+                    return (false, null, true, null);
+                throw;
             }
-            if (fields["m_CameraType"] is not int kind || kind is not (0 or 1)) throw Missing(data, "m_CameraType");
+            if (isLwrpCam)
+            {
+                int? lwrpRendererIndex = fields.Contains("m_RendererIndex") ? fields["m_RendererIndex"] as int? : null;
+                return (false, null, true, lwrpRendererIndex);
+            }
+            int kind = 0;
+            if (fields.Contains("m_CameraType"))
+            {
+                if (fields["m_CameraType"] is not int parsedKind || parsedKind is not (0 or 1))
+                    throw Missing(data, "m_CameraType");
+                kind = parsedKind;
+            }
             int? rendererIndex = fields["m_RendererIndex"] as int?;
             if (fields.Contains("m_RendererIndex") && rendererIndex == null) throw Missing(data, "m_RendererIndex");
             if (!Flag(fields, "m_RenderPostProcessing")) return (kind == 1, null, true, rendererIndex);
@@ -695,9 +782,11 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP ColorAdjustments:
+        // URP 7-9 (Core RP 7-9): active(4), displayName(str), postExposure(8), contrast(16), colorFilter(32), hueShift(16), saturation(16).
         // URP 12-17 (56B): active(4), postExposure(8), contrast(8), colorFilter(20), hueShift(8), saturation(8).
         // URP 10 (84B-96B): ClampedFloatParameter includes min/max (+8B each), ColorParameter includes flags.
-        var parsed = ReadBinaryBody(comp, static (reader, end) =>
+        bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
+        var parsed = ReadBinaryBody(comp, (reader, end) =>
         {
             long bodyStart = reader.Position;
             long bodySize = end - bodyStart;
@@ -705,6 +794,21 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 return ((float? Pe, float? Ct, Vec3? Cf, float? Hs, float? Sat)?)null;
             if (!ReadAlignedBool(reader, end))
                 return null;
+
+            if (isLegacyCoreRp && bodySize >= 96)
+            {
+                SkipBinaryString(reader, end); // displayName
+                if (end - reader.Position == 88)
+                {
+                    float? pe = ReadBinaryFloatParam(reader, end);
+                    float? ct = ReadBinaryClampedFloatParam8(reader, end);
+                    Vec3? cf = ReadBinaryColorRgbParam8(reader, end);
+                    float? hs = ReadBinaryClampedFloatParam8(reader, end);
+                    float? sat = ReadBinaryClampedFloatParam8(reader, end);
+                    return (pe, ct, cf, hs, sat);
+                }
+                reader.Position = bodyStart + 4;
+            }
 
             if (bodySize == 56)
             {
@@ -766,14 +870,19 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             return (Scene3DTonemapping)valueMode;
         }
 
-        // Stripped IL2CPP Tonemapping: 12B (URP 12) or 76B (URP 14-17), identical first 12B.
-        return ReadBinaryBody(comp, static (reader, end) =>
+        // Stripped IL2CPP Tonemapping: URP 7-9 (+displayName), 12B (URP 12), or 76B (URP 14-17).
+        bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
+        return ReadBinaryBody(comp, (reader, end) =>
         {
             long bodySize = end - reader.Position;
-            if (bodySize < 12 || bodySize > 128)
+            if (bodySize < 12 || bodySize > 160)
                 return (Scene3DTonemapping?)null;
             if (!ReadAlignedBool(reader, end))
                 return null;
+            if (isLegacyCoreRp && bodySize >= 16)
+            {
+                SkipBinaryString(reader, end); // displayName
+            }
             return ReadBinaryEnumParam<Scene3DTonemapping>(reader, end);
         });
     }
@@ -795,12 +904,33 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         }
 
         // Stripped IL2CPP Bloom:
+        // URP 7-9 (Core RP 7-9): active(4), displayName(str), threshold(12), intensity(12), scatter(16), clamp(12), tint(32), ...
         // URP 12 (100B): active(4), threshold(8), intensity(8), scatter(8), clamp(8), tint(20), highQualityFiltering(8), skipIterations(8), dirtTexture(20), dirtIntensity(8).
         // URP 14/17.0 (116B) & URP 17.3-17.4 (124B, adds filter(8) after highQualityFiltering):
         //   active(4), skipIterations(8), threshold(8), intensity(8), scatter(8), clamp(8), tint(20), ...
-        return ReadBinaryBody(comp, static (reader, end) =>
+        bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
+        return ReadBinaryBody(comp, (reader, end) =>
         {
-            long bodySize = end - reader.Position;
+            long bodyStart = reader.Position;
+            long bodySize = end - bodyStart;
+            if (isLegacyCoreRp && bodySize >= 92)
+            {
+                if (!ReadAlignedBool(reader, end))
+                    return null;
+                SkipBinaryString(reader, end); // displayName
+                if (end - reader.Position >= 84)
+                {
+                    float? lThreshold = ReadBinaryMinFloatParam8(reader, end);
+                    float? lIntensity = ReadBinaryMinFloatParam8(reader, end);
+                    float? lScatter = ReadBinaryClampedFloatParam8(reader, end);
+                    float? lClamp = ReadBinaryMinFloatParam8(reader, end);
+                    Vec3? lTint = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
+                    if (!lThreshold.HasValue && !lIntensity.HasValue && !lScatter.HasValue && !lClamp.HasValue && !lTint.HasValue)
+                        return null;
+                    return new Scene3DUrpBloomOverride(true, lThreshold, lIntensity, lScatter, lClamp, lTint);
+                }
+                reader.Position = bodyStart;
+            }
             if (bodySize is not (100 or 116 or 124))
                 return null;
             if (!ReadAlignedBool(reader, end))
@@ -836,11 +966,30 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                 ? ov : null;
         }
 
-        // Stripped IL2CPP Vignette (60B across URP 12-17):
-        // active(4), color(20), center(12), intensity(8), smoothness(8), rounded(8).
-        return ReadBinaryBody(comp, static (reader, end) =>
+        // Stripped IL2CPP Vignette:
+        // URP 7-9: active(4), displayName(str), color(32), center(12), intensity(16), smoothness(16), rounded(8).
+        // URP 12-17 (60B): active(4), color(20), center(12), intensity(8), smoothness(8), rounded(8).
+        bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
+        return ReadBinaryBody(comp, (reader, end) =>
         {
-            if (end - reader.Position != 60)
+            long bodySize = end - reader.Position;
+            if (isLegacyCoreRp && bodySize >= 92)
+            {
+                if (!ReadAlignedBool(reader, end))
+                    return null;
+                SkipBinaryString(reader, end); // displayName
+                if (end - reader.Position != 84)
+                    return null;
+                Vec3? lColor = ReadBinaryColorRgbSrgbToLinearParam8(reader, end);
+                Vec2? lCenter = ReadBinaryVec2Param(reader, end);
+                float? lIntensity = ReadBinaryClampedFloatParam8(reader, end);
+                float? lSmoothness = ReadBinaryClampedFloatParam8(reader, end);
+                bool? lRounded = ReadBinaryBoolParam(reader, end);
+                if (!lColor.HasValue && !lCenter.HasValue && !lIntensity.HasValue && !lSmoothness.HasValue && !lRounded.HasValue)
+                    return null;
+                return new Scene3DUrpVignetteOverride(true, lColor, lCenter, lIntensity, lSmoothness, lRounded);
+            }
+            if (bodySize != 60)
                 return null;
             if (!ReadAlignedBool(reader, end))
                 return null;
@@ -866,10 +1015,26 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             return ov.HasAnyOverride ? ov : null;
         }
 
-        // Stripped IL2CPP WhiteBalance (20B across URP 12-17): active(4), temperature(8), tint(8).
-        return ReadBinaryBody(comp, static (reader, end) =>
+        // Stripped IL2CPP WhiteBalance:
+        // URP 7-9: active(4), displayName(str), temperature(16), tint(16).
+        // URP 12-17 (20B): active(4), temperature(8), tint(8).
+        bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
+        return ReadBinaryBody(comp, (reader, end) =>
         {
-            if (end - reader.Position != 20)
+            long bodySize = end - reader.Position;
+            if (isLegacyCoreRp && bodySize >= 40)
+            {
+                if (!ReadAlignedBool(reader, end))
+                    return null;
+                SkipBinaryString(reader, end); // displayName
+                if (end - reader.Position != 32)
+                    return null;
+                var lov = new Scene3DUrpWhiteBalanceOverride(
+                    ReadBinaryClampedFloatParam8(reader, end),
+                    ReadBinaryClampedFloatParam8(reader, end));
+                return lov.HasAnyOverride ? lov : null;
+            }
+            if (bodySize != 20)
                 return null;
             if (!ReadAlignedBool(reader, end))
                 return null;
@@ -892,10 +1057,27 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             return ov.HasAnyOverride ? ov : null;
         }
 
-        // Stripped IL2CPP LiftGammaGain (64B across URP 12-17): active(4), lift(20), gamma(20), gain(20).
-        return ReadBinaryBody(comp, static (reader, end) =>
+        // Stripped IL2CPP LiftGammaGain:
+        // URP 7-9: active(4), displayName(str), lift(20), gamma(20), gain(20).
+        // URP 12-17 (64B): active(4), lift(20), gamma(20), gain(20).
+        bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
+        return ReadBinaryBody(comp, (reader, end) =>
         {
-            if (end - reader.Position != 64)
+            long bodySize = end - reader.Position;
+            if (isLegacyCoreRp && bodySize >= 68)
+            {
+                if (!ReadAlignedBool(reader, end))
+                    return null;
+                SkipBinaryString(reader, end); // displayName
+                if (end - reader.Position != 60)
+                    return null;
+                var lov = new Scene3DUrpLiftGammaGainOverride(
+                    ReadBinaryVec4Param(reader, end),
+                    ReadBinaryVec4Param(reader, end),
+                    ReadBinaryVec4Param(reader, end));
+                return lov.HasAnyOverride ? lov : null;
+            }
+            if (bodySize != 64)
                 return null;
             if (!ReadAlignedBool(reader, end))
                 return null;
@@ -923,11 +1105,31 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             return ov.HasAnyOverride ? ov : null;
         }
 
-        // Stripped IL2CPP ShadowsMidtonesHighlights (96B across URP 12-17):
-        // active(4), shadows(20), midtones(20), highlights(20), shadowsStart(8), shadowsEnd(8), highlightsStart(8), highlightsEnd(8).
-        return ReadBinaryBody(comp, static (reader, end) =>
+        // Stripped IL2CPP ShadowsMidtonesHighlights:
+        // URP 7-9: active(4), displayName(str), shadows(20), midtones(20), highlights(20), 4x MinFloat(12).
+        // URP 12-17 (96B): active(4), shadows(20), midtones(20), highlights(20), shadowsStart(8), shadowsEnd(8), highlightsStart(8), highlightsEnd(8).
+        bool isLegacyCoreRp = IsLegacyCoreRp7To9VolumeComponent(comp);
+        return ReadBinaryBody(comp, (reader, end) =>
         {
-            if (end - reader.Position != 96)
+            long bodySize = end - reader.Position;
+            if (isLegacyCoreRp && bodySize >= 116)
+            {
+                if (!ReadAlignedBool(reader, end))
+                    return null;
+                SkipBinaryString(reader, end); // displayName
+                if (end - reader.Position != 108)
+                    return null;
+                var lov = new Scene3DUrpShadowsMidtonesHighlightsOverride(
+                    ReadBinaryVec4Param(reader, end),
+                    ReadBinaryVec4Param(reader, end),
+                    ReadBinaryVec4Param(reader, end),
+                    ReadBinaryMinFloatParam8(reader, end),
+                    ReadBinaryMinFloatParam8(reader, end),
+                    ReadBinaryMinFloatParam8(reader, end),
+                    ReadBinaryMinFloatParam8(reader, end));
+                return lov.HasAnyOverride ? lov : null;
+            }
+            if (bodySize != 96)
                 return null;
             if (!ReadAlignedBool(reader, end))
                 return null;
@@ -1522,9 +1724,15 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         return Flag(fields, "m_SupportsHDR") && mode == 1;
     }
 
+    private bool HasNoTypeTreeSchema(MonoBehaviour behaviour) =>
+        typeTrees.GetExactTypeTree(behaviour.serializedType)?.m_Nodes is not { Count: > 0 };
+
     private bool IsStrippedBehaviourWithoutSchema(MonoBehaviour behaviour) =>
-        typeTrees.GetExactTypeTree(behaviour.serializedType)?.m_Nodes is not { Count: > 0 }
+        HasNoTypeTreeSchema(behaviour)
         && !behaviourFields.OpenManagedDirectory(behaviour.assetsFile);
+
+    private static bool IsLegacyCoreRp7To9VolumeComponent(MonoBehaviour comp) =>
+        comp.assetsFile?.version is { Length: >= 2 } v && v[0] > 0 && (v[0] < 2020 || (v[0] == 2020 && v[1] <= 1));
 
     private Scene3DVolumeCollider[] ReadLocalColliders(GameObject owner)
     {

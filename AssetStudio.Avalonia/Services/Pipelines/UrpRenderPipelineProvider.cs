@@ -172,8 +172,6 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         "DecalGBufferProjector"
     ];
 
-    private static readonly Lazy<(byte[] Vertex, byte[] Pixel)> DeferredResolveBytecode = new(BuildDeferredResolveDxbc);
-
     internal static UrpRenderPipelineProvider Instance { get; } = new();
 
     private UrpRenderPipelineProvider() { }
@@ -238,13 +236,22 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 || (IsMode(pass, "SRPDefaultUnlit") && IsExplicitSecondaryPass(pass));
         }
 
+        bool hasGBuffer = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "UniversalGBuffer"));
+        bool hasPrimarySrpUnlit = allPasses.Any(p =>
+            p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "SRPDefaultUnlit") && !IsExplicitSecondaryPass(p));
+        if (hasGBuffer && !hasPrimarySrpUnlit)
+        {
+            // Deferred-only shader (no UniversalForward): select UniversalGBuffer plus any explicit outline/additive pass.
+            return IsMode(pass, "UniversalGBuffer")
+                || (IsMode(pass, "SRPDefaultUnlit") && IsExplicitSecondaryPass(pass));
+        }
+
         bool hasSrpUnlit = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "SRPDefaultUnlit"));
         if (hasSrpUnlit)
         {
             return IsMode(pass, "SRPDefaultUnlit");
         }
 
-        bool hasGBuffer = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "UniversalGBuffer"));
         if (hasGBuffer)
         {
             return IsMode(pass, "UniversalGBuffer");
@@ -298,6 +305,210 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return false;
         }
         return !IsShadowOnly(reader, pass);
+    }
+
+    internal static bool IsDeferredRenderingMode(Scene3DUrpRendererSettings? settings) =>
+        settings is { RenderingMode: 1 };
+
+    internal static bool IsDeferredGBufferPass(ShaderPreviewPassDefinition pass) =>
+        pass.Type == PassType.Normal && pass.HasGraphicsProgram && IsMode(pass, "UniversalGBuffer");
+
+    internal static bool IsDeferredGBufferPass(LegacyShaderPreviewPass pass) =>
+        IsMode(pass.LightMode, "UniversalGBuffer");
+
+    internal static bool IsTransparentSurface(
+        ShaderPreviewSubShader subShader,
+        Material? material = null,
+        IReadOnlyDictionary<string, NumericsVector4>? values = null,
+        int renderQueue = 2000)
+    {
+        if (renderQueue > 2500)
+        {
+            return true;
+        }
+        if (values != null && values.TryGetValue("_Surface", out var surface) && surface.X >= 0.5f)
+        {
+            return true;
+        }
+        if (material?.stringTagMap is { Length: > 0 } tagMap)
+        {
+            for (int i = 0; i < tagMap.Length; i++)
+            {
+                if (string.Equals(tagMap[i].Key, "RenderType", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(tagMap[i].Value?.Trim(), "Transparent", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        return subShader.Tags.TryGetValue("RenderType", out string? renderType)
+            && string.Equals(renderType.Trim(), "Transparent", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Selects URP color passes with explicit awareness of the active URP renderer mode (<c>RenderingMode == 1</c> Deferred)
+    /// and surface transparency. In URP Deferred mode, opaque shaders exposing <c>UniversalGBuffer</c> (and not marked
+    /// <c>UniversalForwardOnly</c>) route to the dedicated GBuffer MRT pass, while transparent and forward-only materials
+    /// continue through the forward pass composited over the resolved deferred buffer.
+    /// </summary>
+    internal bool IsColorPass(
+        ShaderPreviewReader reader,
+        ShaderPreviewPassDefinition pass,
+        IReadOnlyList<ShaderPreviewPassDefinition> allPasses,
+        BuiltInLightingPass lightingPass,
+        int lightCount,
+        Scene3DUrpRendererSettings? urpSettings,
+        bool isTransparent = false)
+    {
+        if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram || AuxiliaryPassModes.Contains(pass.LightMode))
+        {
+            return false;
+        }
+
+        if (IsDeferredRenderingMode(urpSettings) && !isTransparent)
+        {
+            bool hasForwardOnly = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "UniversalForwardOnly"));
+            bool hasGBuffer = allPasses.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "UniversalGBuffer"));
+            if (hasGBuffer && !hasForwardOnly)
+            {
+                return IsMode(pass, "UniversalGBuffer")
+                    || (IsMode(pass, "SRPDefaultUnlit") && IsExplicitSecondaryPass(pass));
+            }
+        }
+
+        return IsColorPass(reader, pass, allPasses, lightingPass, lightCount);
+    }
+
+    internal static ShaderPreviewPassDefinition? SelectDeferredOrForwardColorPass(
+        ShaderPreviewReader reader,
+        ShaderPreviewSubShader subShader,
+        IReadOnlyList<ShaderPreviewPassDefinition> passes,
+        Scene3DUrpRendererSettings? urpSettings,
+        bool isTransparent = false,
+        Material? material = null)
+    {
+        if (IsDeferredRenderingMode(urpSettings) && !isTransparent)
+        {
+            bool hasForwardOnly = passes.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram
+                && IsMode(p, "UniversalForwardOnly") && !IsPassDisabledByMaterial(material, p));
+            if (!hasForwardOnly)
+            {
+                var gbuffer = passes.FirstOrDefault(p => IsDeferredGBufferPass(p) && !IsPassDisabledByMaterial(material, p));
+                if (gbuffer != null)
+                {
+                    return gbuffer;
+                }
+            }
+        }
+
+        foreach (var pass in passes)
+        {
+            if (!IsPassDisabledByMaterial(material, pass)
+                && Instance.IsColorPass(reader, pass, passes, BuiltInLightingPass.None, 1, urpSettings, isTransparent))
+            {
+                return pass;
+            }
+        }
+
+        return null;
+    }
+
+    internal static (HashSet<string> Keywords, HashSet<string> AllowedRuntime) BuildDeferredGBufferPassKeywords(
+        ShaderPreviewReader reader,
+        ShaderPreviewPassDefinition pass,
+        IReadOnlySet<string> baseKeywords,
+        Scene3DUrpRendererSettings? settings,
+        bool preferOctahedralNormals = true,
+        bool hasMainLightShadows = false,
+        bool softShadows = false,
+        bool hasLightmaps = false)
+    {
+        var declared = reader.GetDeclaredKeywords(pass);
+        var keywords = new HashSet<string>(baseKeywords, StringComparer.Ordinal);
+        var allowed = new HashSet<string>(StringComparer.Ordinal);
+
+        if (preferOctahedralNormals && declared.Contains("_GBUFFER_NORMALS_OCT"))
+        {
+            keywords.Add("_GBUFFER_NORMALS_OCT");
+            allowed.Add("_GBUFFER_NORMALS_OCT");
+        }
+        else
+        {
+            keywords.Remove("_GBUFFER_NORMALS_OCT");
+        }
+
+        keywords.Remove("_MAIN_LIGHT_SHADOWS");
+        keywords.Remove("_MAIN_LIGHT_SHADOWS_CASCADE");
+        keywords.Remove("_MAIN_LIGHT_SHADOWS_SCREEN");
+        keywords.Remove("_SHADOWS_SOFT");
+        if (hasMainLightShadows)
+        {
+            if (declared.Contains("_MAIN_LIGHT_SHADOWS_CASCADE"))
+            {
+                keywords.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+                allowed.Add("_MAIN_LIGHT_SHADOWS_CASCADE");
+            }
+            else if (declared.Contains("_MAIN_LIGHT_SHADOWS"))
+            {
+                keywords.Add("_MAIN_LIGHT_SHADOWS");
+                allowed.Add("_MAIN_LIGHT_SHADOWS");
+            }
+            if (softShadows && declared.Contains("_SHADOWS_SOFT"))
+            {
+                keywords.Add("_SHADOWS_SOFT");
+                allowed.Add("_SHADOWS_SOFT");
+            }
+        }
+
+        if (!hasLightmaps)
+        {
+            keywords.Remove("LIGHTMAP_ON");
+            keywords.Remove("DIRLIGHTMAP_COMBINED");
+            keywords.Remove("SHADOWS_SHADOWMASK");
+        }
+        else
+        {
+            if (declared.Contains("LIGHTMAP_ON")) allowed.Add("LIGHTMAP_ON");
+            if (declared.Contains("DIRLIGHTMAP_COMBINED")) allowed.Add("DIRLIGHTMAP_COMBINED");
+            if (declared.Contains("SHADOWS_SHADOWMASK")) allowed.Add("SHADOWS_SHADOWMASK");
+        }
+
+        keywords.Remove("_DBUFFER_MRT1");
+        keywords.Remove("_DBUFFER_MRT2");
+        keywords.Remove("_DBUFFER_MRT3");
+        keywords.Remove("_DECAL_LAYERS");
+        if (settings is { DecalTechnique: 1 } decalSettings)
+        {
+            string mrtKw = decalSettings.DBufferSurfaceData switch
+            {
+                1 => "_DBUFFER_MRT2",
+                2 => "_DBUFFER_MRT3",
+                _ => "_DBUFFER_MRT1"
+            };
+            if (declared.Contains(mrtKw))
+            {
+                keywords.Add(mrtKw);
+                allowed.Add(mrtKw);
+            }
+            if (decalSettings.DecalLayers && declared.Contains("_DECAL_LAYERS"))
+            {
+                keywords.Add("_DECAL_LAYERS");
+                allowed.Add("_DECAL_LAYERS");
+            }
+        }
+
+        if (settings is { ReflectionProbeBlending: true } && declared.Contains("_REFLECTION_PROBE_BLENDING"))
+        {
+            keywords.Add("_REFLECTION_PROBE_BLENDING");
+            allowed.Add("_REFLECTION_PROBE_BLENDING");
+        }
+        if (settings is { ReflectionProbeBoxProjection: true } && declared.Contains("_REFLECTION_PROBE_BOX_PROJECTION"))
+        {
+            keywords.Add("_REFLECTION_PROBE_BOX_PROJECTION");
+            allowed.Add("_REFLECTION_PROBE_BOX_PROJECTION");
+        }
+
+        return (keywords, allowed);
     }
 
     internal static ShaderPreviewPassDefinition? FindDepthNormalsPass(
@@ -1045,7 +1256,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 case "URP_ZBins":
                 case "urp_Tiles":
                 case "unity_CameraWorldClipPlanes":
-                case "_CascadeShadowSplitSpheres0":
+                case "_UrpDeferredParams":
+                value = NumericsVector4.Zero;
+                return true;
+            case "_CascadeShadowSplitSpheres0":
                 case "_CascadeShadowSplitSpheres1":
                 case "_CascadeShadowSplitSpheres2":
                 case "_CascadeShadowSplitSpheres3":
@@ -1407,6 +1621,9 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "_BlitMipLevel":
                 value = NumericsVector4.Zero;
                 return true;
+            case "_UrpDeferredParams":
+                value = NumericsVector4.Zero;
+                return true;
             case "_CascadeShadowSplitSpheres0":
             case "_CascadeShadowSplitSpheres1":
             case "_CascadeShadowSplitSpheres2":
@@ -1441,9 +1658,20 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             return strideAligned;
         }
 
+        bool usesOctNormals = draws.Any(d => UrpDeferredLighting.UsesOctahedralNormals(d.Pass));
+        bool writesBakedGi = draws.Any(d => UrpDeferredLighting.WritesBakedGiOrIbl(d.Pass));
+        values["_UrpDeferredParams"] = new NumericsVector4(
+            usesOctNormals ? UrpDeferredLighting.NormalEncodingOctahedral888 : UrpDeferredLighting.NormalEncodingRawSigned,
+            writesBakedGi ? 0f : 1f,
+            0f,
+            0f);
+
+        var clearNormal = usesOctNormals
+            ? new NumericsVector4(UrpDeferredLighting.PackOctNormal888(NumericsVector3.UnitZ), 0f)
+            : new NumericsVector4(0f, 0f, 1f, 0f);
         var gbuffer0 = new ShaderPreviewRenderTarget("_GBuffer0", renderSize) { Format = PreviewTextureFormat.Rgba8Unorm, ClearColor = new(0.18f, 0.18f, 0.18f, 0f) };
-        var gbuffer1 = new ShaderPreviewRenderTarget("_GBuffer1", renderSize) { Format = PreviewTextureFormat.Rgba8Unorm, ClearColor = NumericsVector4.Zero };
-        var gbuffer2 = new ShaderPreviewRenderTarget("_GBuffer2", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = new(0f, 0f, 1f, 0f) };
+        var gbuffer1 = new ShaderPreviewRenderTarget("_GBuffer1", renderSize) { Format = PreviewTextureFormat.Rgba8Unorm, ClearColor = new(0.04f, 0.04f, 0.04f, 1f) };
+        var gbuffer2 = new ShaderPreviewRenderTarget("_GBuffer2", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = clearNormal };
         var gbuffer3 = new ShaderPreviewRenderTarget("_GBuffer3", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = NumericsVector4.Zero };
 
         var updated = new List<ShaderPreviewOperation>(strideAligned.Count + 1);
@@ -1464,7 +1692,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             }
         }
 
-        updated.Add(CreateDeferredResolveDraw(reader.Name, lights[0], gbuffer0, gbuffer2, gbuffer3));
+        updated.Add(UrpDeferredLighting.CreatePreviewResolveDraw(reader.Name, lights[0], gbuffer0, gbuffer1, gbuffer2, gbuffer3));
         return updated;
     }
 
@@ -1609,211 +1837,6 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         byte[] bytes = MemoryMarshal.AsBytes(rgba.AsSpan()).ToArray();
         return new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba32Float, 16, false, bytes, 1, 1, 1, 0,
             ArraySize: 1, VolumeDepth: 1, Dimension: ShaderPreviewTextureDimension.Texture3D);
-    }
-
-    private static ShaderPreviewDraw CreateDeferredResolveDraw(
-        string shaderName,
-        ShaderPreviewLight light,
-        ShaderPreviewRenderTarget gbuffer0,
-        ShaderPreviewRenderTarget gbuffer2,
-        ShaderPreviewRenderTarget gbuffer3)
-    {
-        var (vs, ps) = DeferredResolveBytecode.Value;
-        var cb = new ShaderPreviewBuffer("DeferredResolveGlobals", Slot: 0, Size: 32,
-        [
-            new ShaderPreviewParameter("_MainLightPosition", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 0),
-            new ShaderPreviewParameter("_MainLightColor", Type: 0, Rows: 1, Columns: 4, IsMatrix: false, ArraySize: 1, Offset: 16)
-        ]);
-        var vertexStage = new ShaderPreviewStage(vs, [], []);
-        var pixelStage = new ShaderPreviewStage(ps, [cb],
-        [
-            new ShaderPreviewTextureBinding("_GBuffer0", Slot: 0, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
-            new ShaderPreviewTextureBinding("_GBuffer2", Slot: 1, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D),
-            new ShaderPreviewTextureBinding("_GBuffer3", Slot: 2, SamplerSlot: 0, ShaderPreviewTextureDimension.Texture2D)
-        ]);
-        var state = new ShaderPreviewState
-        {
-            Cull = ShaderPreviewCull.Off,
-            ZTest = ShaderPreviewDepth.Always,
-            ZWrite = false,
-            Blend = false
-        };
-        var pass = new LegacyShaderPreviewPass(shaderName, "URP Deferred Resolve", "Always", [], state, vertexStage, pixelStage);
-        return new ShaderPreviewDraw(pass, light)
-        {
-            Geometry = ShaderPreviewGeometry.ScreenQuad,
-            Inputs = new Dictionary<string, ShaderPreviewRenderTarget>(StringComparer.Ordinal)
-            {
-                ["_GBuffer0"] = gbuffer0,
-                ["_GBuffer2"] = gbuffer2,
-                ["_GBuffer3"] = gbuffer3
-            }
-        };
-    }
-
-    /// <summary>
-    /// Synthesizes a minimal, valid SM 4.0 DXBC vertex + pixel pair that resolves URP GBuffer
-    /// RT0 (albedo), RT2 (normal), and RT3 (GI/emission) with directional Lambert lighting.
-    /// </summary>
-    private static (byte[] Vertex, byte[] Pixel) BuildDeferredResolveDxbc()
-    {
-        // Vertex shader: o0 = v0 (POSITION -> SV_Position), o1 = v1 (TEXCOORD0 -> TEXCOORD0).
-        byte[] vsIsgn = BuildSignatureChunk([("POSITION", 0, 0, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
-        byte[] vsOsgn = BuildSignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
-        uint[] vsWords =
-        [
-            ((uint)ShaderPreviewProgramKind.Vertex << 16) | 0x0040u, 0u,
-            // dcl_input v0.xyzw
-            (3u << 24) | 95u, EncodeDst(1, 0xF), 0u,
-            // dcl_input v1.xyzw
-            (3u << 24) | 95u, EncodeDst(1, 0xF), 1u,
-            // dcl_output_siv o0.xyzw, position (1)
-            (4u << 24) | 103u, EncodeDst(2, 0xF), 0u, 1u,
-            // dcl_output o1.xyzw
-            (3u << 24) | 101u, EncodeDst(2, 0xF), 1u,
-            // mov o0.xyzw, v0.xyzw
-            (5u << 24) | 54u, EncodeDst(2, 0xF), 0u, EncodeSrc(1, 0xE4), 0u,
-            // mov o1.xyzw, v1.xyzw
-            (5u << 24) | 54u, EncodeDst(2, 0xF), 1u, EncodeSrc(1, 0xE4), 1u,
-            // ret
-            (1u << 24) | 62u
-        ];
-        vsWords[1] = (uint)vsWords.Length;
-        byte[] vs = PackDxbc([("ISGN", vsIsgn), ("OSGN", vsOsgn), ("SHDR", ToBytes(vsWords))]);
-
-        // Pixel shader:
-        //   r0 = sample(t0, s0, v1.xy)  (albedo)
-        //   r1 = sample(t1, s0, v1.xy)  (normal)
-        //   r2 = sample(t2, s0, v1.xy)  (emission/GI)
-        //   r3.x = dp3(r1.xyz, cb0[0].xyz)
-        //   r3.x = max(r3.x, 0.25)
-        //   r3.xyz = mul(cb0[1].xyz, r3.xxx)
-        //   r3.xyz = add(r3.xyz, l(0.25, 0.25, 0.25, 0.0))
-        //   o0.xyz = mad(r0.xyz, r3.xyz, r2.xyz)
-        //   o0.w = mov(l(1.0))
-        byte[] psIsgn = BuildSignatureChunk([("SV_Position", 0, 1, 3, 0, 15), ("TEXCOORD", 0, 0, 3, 1, 15)]);
-        byte[] psOsgn = BuildSignatureChunk([("SV_Target", 0, 0, 3, 0, 15)]);
-        uint oneF = BitConverter.SingleToUInt32Bits(1.0f);
-        uint quarterF = BitConverter.SingleToUInt32Bits(0.25f);
-        uint zeroF = 0u;
-
-        uint[] psWords =
-        [
-            ((uint)ShaderPreviewProgramKind.Pixel << 16) | 0x0040u, 0u,
-            // dcl_constantbuffer cb0[2], immediateIndexed
-            (4u << 24) | 89u, (2u << 20) | (8u << 12), 0u, 2u,
-            // dcl_sampler s0, mode_default
-            (3u << 24) | 90u, (1u << 20) | (6u << 12), 0u,
-            // dcl_resource_texture2d (float,float,float,float) t0, t1, t2
-            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 0u, 0x5555u,
-            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 1u, 0x5555u,
-            (4u << 24) | (3u << 11) | 88u, (1u << 20) | (7u << 12), 2u, 0x5555u,
-            // dcl_input_ps linear v1.xy
-            (3u << 24) | (2u << 11) | 98u, EncodeDst(1, 0x3), 1u,
-            // dcl_output o0.xyzw
-            (3u << 24) | 101u, EncodeDst(2, 0xF), 0u,
-            // dcl_temps 4
-            (2u << 24) | 104u, 4u,
-            // sample r0.xyzw, v1.xyxx, t0.xyzw, s0
-            (9u << 24) | 69u, EncodeDst(0, 0xF), 0u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 0u, (1u << 20) | (6u << 12), 0u,
-            // sample r1.xyzw, v1.xyxx, t1.xyzw, s0
-            (9u << 24) | 69u, EncodeDst(0, 0xF), 1u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 1u, (1u << 20) | (6u << 12), 0u,
-            // sample r2.xyzw, v1.xyxx, t2.xyzw, s0
-            (9u << 24) | 69u, EncodeDst(0, 0xF), 2u, EncodeSrc(1, 0x04), 1u, EncodeSrc(7, 0xE4), 2u, (1u << 20) | (6u << 12), 0u,
-            // dp3 r3.x, r1.xyzx, cb0[0].xyzx
-            (8u << 24) | 16u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x24), 1u, EncodeCbSrc(0x24), 0u, 0u,
-            // max r3.x, r3.x, l(0.25)
-            (7u << 24) | 52u, EncodeDst(0, 0x1), 3u, EncodeSrc(0, 0x00), 3u, (1u << 0) | (4u << 12), quarterF,
-            // mul r3.xyz, cb0[1].xyzx, r3.xxxx
-            (8u << 24) | 56u, EncodeDst(0, 0x7), 3u, EncodeCbSrc(0x24), 0u, 1u, EncodeSrc(0, 0x00), 3u,
-            // add r3.xyz, r3.xyzx, l(0.25, 0.25, 0.25, 0.0)
-            (10u << 24) | 0u, EncodeDst(0, 0x7), 3u, EncodeSrc(0, 0x24), 3u, (2u << 0) | (4u << 12), quarterF, quarterF, quarterF, zeroF,
-            // mad o0.xyz, r0.xyzx, r3.xyzx, r2.xyzx
-            (9u << 24) | 50u, EncodeDst(2, 0x7), 0u, EncodeSrc(0, 0x24), 0u, EncodeSrc(0, 0x24), 3u, EncodeSrc(0, 0x24), 2u,
-            // mov o0.w, l(1.0)
-            (5u << 24) | 54u, EncodeDst(2, 0x8), 0u, (1u << 0) | (4u << 12), oneF,
-            // ret
-            (1u << 24) | 62u
-        ];
-        psWords[1] = (uint)psWords.Length;
-        byte[] ps = PackDxbc([("ISGN", psIsgn), ("OSGN", psOsgn), ("SHDR", ToBytes(psWords))]);
-
-        return (vs, ps);
-
-        static uint EncodeDst(uint regType, uint writeMask) =>
-            (1u << 20) | (regType << 12) | (writeMask << 4) | 2u;
-
-        static uint EncodeSrc(uint regType, uint swizzle) =>
-            (1u << 20) | (regType << 12) | (swizzle << 4) | (1u << 2) | 2u;
-
-        static uint EncodeCbSrc(uint swizzle) =>
-            (2u << 20) | (8u << 12) | (swizzle << 4) | (1u << 2) | 2u;
-
-        static byte[] ToBytes(uint[] words)
-        {
-            var bytes = new byte[words.Length * 4];
-            for (int i = 0; i < words.Length; i++)
-            {
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4), words[i]);
-            }
-            return bytes;
-        }
-    }
-
-    private static byte[] BuildSignatureChunk((string Semantic, uint Index, uint SysVal, uint CompType, uint Reg, byte Mask)[] entries)
-    {
-        using var ms = new MemoryStream();
-        using var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
-        bw.Write((uint)entries.Length);
-        bw.Write(8u);
-        int stringBase = 8 + entries.Length * 24;
-        var strings = new List<byte>();
-        var offsets = new uint[entries.Length];
-        for (int i = 0; i < entries.Length; i++)
-        {
-            offsets[i] = (uint)(stringBase + strings.Count);
-            strings.AddRange(Encoding.ASCII.GetBytes(entries[i].Semantic));
-            strings.Add(0);
-        }
-        for (int i = 0; i < entries.Length; i++)
-        {
-            bw.Write(offsets[i]);
-            bw.Write(entries[i].Index);
-            bw.Write(entries[i].SysVal);
-            bw.Write(entries[i].CompType);
-            bw.Write(entries[i].Reg);
-            bw.Write(entries[i].Mask);
-            bw.Write(entries[i].Mask);
-            bw.Write((ushort)0);
-        }
-        bw.Write(strings.ToArray());
-        while (ms.Length % 4 != 0)
-        {
-            bw.Write((byte)0);
-        }
-        return ms.ToArray();
-    }
-
-    private static byte[] PackDxbc((string FourCc, byte[] Data)[] chunks)
-    {
-        int headerSize = 32 + chunks.Length * 4;
-        int totalSize = headerSize + chunks.Sum(c => 8 + c.Data.Length);
-        var bytes = new byte[totalSize];
-        Encoding.ASCII.GetBytes("DXBC", bytes.AsSpan(0, 4));
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), 1u);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(24), (uint)totalSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(28), (uint)chunks.Length);
-        int offset = headerSize;
-        for (int i = 0; i < chunks.Length; i++)
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(32 + i * 4), (uint)offset);
-            Encoding.ASCII.GetBytes(chunks[i].FourCc, bytes.AsSpan(offset, 4));
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(offset + 4), (uint)chunks[i].Data.Length);
-            chunks[i].Data.CopyTo(bytes.AsSpan(offset + 8));
-            offset += 8 + chunks[i].Data.Length;
-        }
-        ComputeDxbcChecksum(bytes, bytes.AsSpan(4, 16));
-        return bytes;
     }
 
     private static readonly uint[] DxbcMd5K =

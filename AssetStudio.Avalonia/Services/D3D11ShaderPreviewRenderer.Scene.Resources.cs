@@ -2301,6 +2301,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         private readonly GpuTextureHandle[] _gbufferExtraTargets = new GpuTextureHandle[2];
+        private GpuGraphicsPipelineHandle _urpGbufferResolvePipeline;
+        private GpuBufferHandle _urpGbufferResolveCb;
+        private GpuSamplerHandle _urpGbufferResolveSampler;
+        private bool _urpGbufferResolveInitialized;
+        private readonly List<Scene3DShaderDraw> _urpDeferredBatchScratch = new();
 
         private void EnsureGBufferTargets(int width, int height, bool lightLayers)
         {
@@ -2352,6 +2357,22 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _gbufferResolveCb = _device.CreateBuffer<NumericsVector4>([default, default, default], PreviewBufferKind.Constant, mutable: true);
             _gbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
             _gbufferResolveInitialized = true;
+        }
+
+        private void EnsureUrpDeferredResolveResources()
+        {
+            if (_urpGbufferResolveInitialized)
+            {
+                return;
+            }
+
+            _urpGbufferResolvePipeline = CreateDeferredResolvePipeline(UrpDeferredLighting.SceneFragment.Value);
+            _urpGbufferResolveCb = _device.CreateBuffer<NumericsVector4>(
+                stackalloc NumericsVector4[UrpDeferredLighting.SceneConstantVectorCount],
+                PreviewBufferKind.Constant,
+                mutable: true);
+            _urpGbufferResolveSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+            _urpGbufferResolveInitialized = true;
         }
 
         private GpuGraphicsPipelineHandle CreateDeferredResolvePipeline(ShaderPreviewStage fragment) =>
@@ -2767,6 +2788,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ReleaseGBufferTargets();
                     ReleaseHdrpDBuffer();
                     ReleaseBuffer(_gbufferResolveCb);
+                    ReleaseBuffer(_urpGbufferResolveCb);
                     ReleaseBuffer(_builtinGbufferResolveCb);
                     ReleaseBuffer(_hdrpResolveCb);
                     ReleaseBuffer(_hdrpLightBuffer);
@@ -2777,6 +2799,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _hdrpLtcLutImage = default;
                     _hdrpFgdLutImage = default;
                     ReleaseSampler(_gbufferResolveSampler);
+                    ReleaseSampler(_urpGbufferResolveSampler);
 
                     foreach (var entry in _dynamicAdditionalLightsByStride.Values)
                     {
@@ -2923,6 +2946,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _opaqueGammaScratch.Clear();
                 _dynamicAdditionalLightsByStride.Clear();
                 _gbufferResolveCb = default;
+                _urpGbufferResolveCb = default;
+                _urpGbufferResolvePipeline = default;
+                _urpGbufferResolveSampler = default;
+                _urpGbufferResolveInitialized = false;
+                _urpDeferredBatchScratch.Clear();
                 _builtinGbufferResolveCb = default;
                 _builtinGbufferResolvePipeline = default;
                 _gbufferResolveSampler = default;

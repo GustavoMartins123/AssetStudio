@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.IO;
 using System.Text;
+using Mono.Cecil;
 
 namespace AssetStudio.Avalonia.Services.Pipelines;
 
@@ -9,6 +10,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
 {
     private const int LightLayerBit = 30, DecalBit = 12, DecalLayerBitInData2 = 96 - 64;
     internal const string PipelineType = "UnityEngine.Rendering.HighDefinition.HDRenderPipeline";
+    internal const string LegacyPipelineType = "UnityEngine.Experimental.Rendering.HDPipeline.HDRenderPipeline";
     internal const string Hdrp12PipelineHash = "C79ACEF3BF6214F505489EC57E3B64CA";
     internal const string Hdrp13PipelineHash = "0ABB9CB736C08B77CA97FA55C3407CE0";
     internal const string Hdrp14PipelineHash = "E04B3D7EFB7B6B41B6C1FF110D89E84C";
@@ -149,8 +151,14 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         int major = pipeline.assetsFile.version is { Length: > 0 } pv && pv[0] > 0
             ? pv[0]
             : (globals.assetsFile.version is { Length: > 0 } gv ? gv[0] : 0);
+        int minor = pipeline.assetsFile.version is { Length: > 1 } pv2 && pv2[0] > 0
+            ? pv2[1]
+            : (globals.assetsFile.version is { Length: > 1 } gv2 ? gv2[1] : 0);
         if (major >= 6000) return 17;
-        if (major > 0 && major <= 2021) return 12;
+        if (major >= 2022) return 14;
+        if (major == 2021) return 12;
+        if (major == 2020) return minor < 2 ? 8 : 10;
+        if (major > 0 && major < 2020) return 7;
         return 14;
     }
 
@@ -208,7 +216,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             result = fields.Read(behaviour, script);
             return true;
         }
-        catch (InvalidDataException)
+        catch (Exception ex) when (ex is InvalidDataException or AssemblyResolutionException)
         {
             result = null;
             return false;

@@ -2300,15 +2300,36 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.View = view;
                 frameCtx.RenderProjection = renderProjection;
                 frameCtx.ViewProj = view * renderProjection;
+                frameCtx.InvViewProj = NumericsMatrix4x4.Invert(frameCtx.ViewProj, out var invVp) ? invVp : NumericsMatrix4x4.Identity;
                 frameCtx.Eye = eye;
                 frameCtx.SceneLighting = sceneLighting;
                 frameCtx.HeightFog = options.EnableFog ? (sceneLighting?.Environment?.HeightFog?.SelectVolume(eye) ?? default) : default;
                 frameCtx.Options = options;
                 frameCtx.ShadowActive = false;
                 frameCtx.ScreenSpaceShadowReady = false;
+                frameCtx.MainLightShadowStrength = 0f;
+                frameCtx.MainLightSoftShadows = false;
+                frameCtx.MainLightShadowBias = 0.05f;
+                frameCtx.MainLightShadowNormalBias = 0.4f;
+                frameCtx.WorldToShadow0 = NumericsMatrix4x4.Identity;
+                frameCtx.PackedShadows = default;
                 frameCtx.HasDynamicAdditionalLights = false;
                 frameCtx.ReflectionAtlas = null;
                 frameCtx.PackedAdditionalLinear = SceneFrameContext.EmptyUrpLights;
+                frameCtx.UrpSsaoReady = false;
+                frameCtx.UrpSsaoDirectLightingStrength = 0f;
+                frameCtx.ActiveFogMode = 0;
+                frameCtx.FogColorLinear = NumericsVector4.Zero;
+                frameCtx.FogParamsLinear = NumericsVector4.Zero;
+                frameCtx.DefaultSpecCube = default;
+                frameCtx.DefaultSpecCubeHdrLinear = NumericsVector4.Zero;
+                frameCtx.AdvancedPostFx = EvaluatedAdvancedPostFxState.Disabled;
+                frameCtx.HasAdvancedPostFx = false;
+                frameCtx.PlanarReflectionReady = false;
+                frameCtx.ActivePlanarProbe = null;
+                frameCtx.PlanarReflViewProj = NumericsMatrix4x4.Identity;
+                frameCtx.ApvActive = false;
+                frameCtx.ApvBaseSh = default;
                 frameCtx.MainLightDirLH = sceneLighting != null
                     ? NormalizeDirectionOrDefault(
                         new NumericsVector3(-sceneLighting.KeyLightDirection.X, sceneLighting.KeyLightDirection.Y, sceneLighting.KeyLightDirection.Z),
@@ -2317,9 +2338,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.MainLightColorLinear = sceneLighting != null
                     ? SanitizeColor(sceneLighting.KeyLightColor * (sceneLighting.UsingSceneLights ? 1f : 0.55f), maxChannel: 4f)
                     : new NumericsVector3(1.1f, 1.06f, 0.98f);
+                frameCtx.MainLightColorGamma = ToSrgbVector(SanitizeColor(frameCtx.MainLightColorLinear, maxChannel: 1f));
                 frameCtx.AmbientEquatorLinear = sceneLighting != null
                     ? SanitizeColor(sceneLighting.AmbientColor, maxChannel: 2f)
                     : new NumericsVector3(0.28f, 0.30f, 0.34f);
+                frameCtx.AmbientSkyLinear = frameCtx.AmbientEquatorLinear;
+                frameCtx.AmbientGroundLinear = frameCtx.AmbientEquatorLinear;
 
                 bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
                 frameCtx.IsHdrpScene = isHdrp;
@@ -2908,8 +2932,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (_opaqueDeferredScratch.Count > 0)
             {
-                DrawDeferredGBufferList(_opaqueDeferredScratch, frame, rendered, token);
-                ResolveUrpGBuffer(frame);
+                DrawAndResolveUrpDeferredOpaques(frame, rendered, token);
             }
             if (_builtinDeferredScratch.Count > 0)
             {
@@ -2928,6 +2951,79 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 ResolveHdrpGBuffer(frame);
             }
+        }
+
+        private (bool UsesOctNormals, bool NeedsFallbackIbl) ClassifyUrpDeferredMaterial(SceneMaterial mat)
+        {
+            bool usesOct = false;
+            bool writesBakedGi = false;
+            var passes = mat.Passes;
+            for (int i = 0; i < passes.Length; i++)
+            {
+                var pass = passes[i].Operation.Pass;
+                if (UrpDeferredLighting.UsesOctahedralNormals(pass))
+                {
+                    usesOct = true;
+                }
+                if (UrpDeferredLighting.WritesBakedGiOrIbl(pass))
+                {
+                    writesBakedGi = true;
+                }
+            }
+            return (usesOct, !writesBakedGi);
+        }
+
+        private void DrawAndResolveUrpDeferredOpaques(SceneFrameContext frame, BitsetReadOnlySet rendered, CancellationToken token)
+        {
+            var firstKey = ClassifyUrpDeferredMaterial(GetMaterialByKey(_opaqueDeferredScratch[0].MaterialKey));
+            bool mixed = false;
+            for (int i = 1; i < _opaqueDeferredScratch.Count; i++)
+            {
+                if (ClassifyUrpDeferredMaterial(GetMaterialByKey(_opaqueDeferredScratch[i].MaterialKey)) != firstKey)
+                {
+                    mixed = true;
+                    break;
+                }
+            }
+
+            if (!mixed)
+            {
+                DrawDeferredGBufferList(_opaqueDeferredScratch, frame, rendered, token);
+                ResolveUrpGBuffer(frame, firstKey.UsesOctNormals, firstKey.NeedsFallbackIbl);
+                return;
+            }
+
+            // Mixed URP deferred scenes (e.g., _GBUFFER_NORMALS_OCT materials alongside non-oct or custom GBuffer shaders)
+            // partition cleanly by (UsesOctNormals, NeedsFallbackIbl). Shared reversed-Z depth ensures occluded pixels are
+            // rejected and GBuffer2 (-2 sentinel) discards untouched pixels during each resolve pass.
+            Span<(bool UsesOct, bool NeedsFallback)> groups =
+            [
+                (false, false),
+                (false, true),
+                (true, false),
+                (true, true)
+            ];
+            for (int g = 0; g < groups.Length; g++)
+            {
+                var targetKey = groups[g];
+                _urpDeferredBatchScratch.Clear();
+                for (int i = 0; i < _opaqueDeferredScratch.Count; i++)
+                {
+                    var draw = _opaqueDeferredScratch[i];
+                    if (ClassifyUrpDeferredMaterial(GetMaterialByKey(draw.MaterialKey)) == targetKey)
+                    {
+                        _urpDeferredBatchScratch.Add(draw);
+                    }
+                }
+                if (_urpDeferredBatchScratch.Count == 0)
+                {
+                    continue;
+                }
+
+                DrawDeferredGBufferList(_urpDeferredBatchScratch, frame, rendered, token);
+                ResolveUrpGBuffer(frame, targetKey.UsesOct, targetKey.NeedsFallback);
+            }
+            _urpDeferredBatchScratch.Clear();
         }
 
         private void DrawDeferredGBufferList(
@@ -3465,14 +3561,79 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private void ResolveUrpGBuffer(SceneFrameContext frame)
+        private void ResolveUrpGBuffer(SceneFrameContext frame, bool usesOctahedralNormals, bool needsFallbackIbl)
         {
-            EnsureSceneDeferredResolveResources();
-            ReadOnlySpan<NumericsVector4> cb =
-                [new(frame.MainLightDirLH, 0), new(frame.MainLightColorLinear, 1), new(frame.AmbientEquatorLinear, 1)];
-            _device.UpdateBuffer<NumericsVector4>(_gbufferResolveCb, cb);
-            DrawDeferredResolve(frame, _gbufferResolvePipeline, _gbufferResolveCb,
-                [_gbuffer0, _gbuffer2, _gbuffer3], _gbufferResolveSampler);
+            EnsureUrpDeferredResolveResources();
+            EnsureFallbackPbrResources();
+
+            bool shadowActive = frame.ShadowActive && _shadowMap.IsValid && frame.MainLightShadowStrength > 1e-4f;
+            bool ssaoActive = frame.UrpSsaoReady && _urpAoTexture.IsValid;
+            bool hasSpecCube = frame.DefaultSpecCube.Image.IsValid;
+            int additionalCount = frame.PackedAdditionalLinear.Count;
+            int fogMode = UrpDeferredLighting.ComputeFogMode(frame.ActiveFogMode, frame.Options.EnableFog);
+            float ssaoDirectStrength = frame.UrpSsaoReady
+                ? frame.UrpSsaoDirectLightingStrength
+                : (frame.SceneLighting?.Environment?.UrpSettings?.SsaoDirectLightingStrength ?? 0.25f);
+
+            Span<NumericsVector4> cb = stackalloc NumericsVector4[UrpDeferredLighting.SceneConstantVectorCount];
+            UrpDeferredLighting.WriteSceneResolveConstants(
+                cb,
+                in frame.InvViewProj,
+                in frame.WorldToShadow0,
+                frame.Eye,
+                frame.MainLightDirLH,
+                frame.MainLightColorLinear,
+                frame.MainLightShadowStrength,
+                frame.MainLightSoftShadows,
+                frame.MainLightShadowNormalBias,
+                shadowActive,
+                frame.PackedShadows.ShadowmapSize,
+                frame.AmbientSkyLinear,
+                frame.AmbientGroundLinear,
+                frame.AmbientEquatorLinear,
+                needsFallbackIbl ? 1f : 0f,
+                ssaoActive,
+                ssaoDirectStrength,
+                usesOctahedralNormals
+                    ? UrpDeferredLighting.NormalEncodingOctahedral888
+                    : UrpDeferredLighting.NormalEncodingRawSigned,
+                additionalCount,
+                frame.FogColorLinear,
+                frame.FogParamsLinear,
+                fogMode,
+                frame.DefaultSpecCubeHdrLinear,
+                hasSpecCube);
+            _device.UpdateBuffer<NumericsVector4>(_urpGbufferResolveCb, cb);
+
+            var shadowTex = shadowActive ? _shadowMap : _fallbackEmptyShadowMap;
+            var shadowCmp = shadowActive && _shadowComparisonSampler.IsValid
+                ? _shadowComparisonSampler
+                : _fallbackShadowCmpSampler;
+            var ssaoTex = ssaoActive ? _urpAoTexture : EnsureHdrpWhite2D();
+            var specCubeTex = hasSpecCube ? frame.DefaultSpecCube.Image : EnsureHdrpBlackCube();
+            var additionalLightsSb = GetOrUpdateDynamicAdditionalLightsBuffer(
+                frame, UrpRenderPipelineProvider.AdditionalLightStructBytesLegacy);
+
+            ReadOnlySpan<GpuTextureHandle> inputs =
+            [
+                _gbuffer0,
+                _gbuffer1,
+                _gbuffer2,
+                _gbuffer3,
+                _depthTexture,
+                shadowTex,
+                ssaoTex,
+                specCubeTex
+            ];
+            ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured = [(8, additionalLightsSb)];
+            DrawDeferredResolve(
+                frame,
+                _urpGbufferResolvePipeline,
+                _urpGbufferResolveCb,
+                inputs,
+                sampler: _urpGbufferResolveSampler,
+                structuredInputs: structured,
+                secondarySampler: shadowCmp);
         }
 
         private void ResolveBuiltInGBuffer(SceneFrameContext frame)
