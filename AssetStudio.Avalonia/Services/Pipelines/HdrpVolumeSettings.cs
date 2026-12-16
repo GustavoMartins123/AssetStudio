@@ -379,6 +379,36 @@ internal static class HdrpVolumeSettings
         _ => 12.5f  // TargetMidGray.Grey125
     };
 
+    internal static EvaluatedAdvancedVolumetricFog ComputeVolumetricFogParameters(in EvaluatedHdrpFog fog) =>
+        EvaluatedAdvancedVolumetricFog.FromHdrpFog(in fog);
+
+    internal static EvaluatedAdvancedPostFxState EvaluateAdvancedPostFx(
+        AdvancedPostFxVolumeStack? stack,
+        Vec3 eyeUnity,
+        Scene3DCameraInfo? camera,
+        in EvaluatedHdrpFog hdrpFog,
+        bool hasHdrpFog)
+    {
+        var anchor = camera?.Hdrp?.VolumeAnchorOverrideUnity ?? eyeUnity;
+        uint layerMask = camera?.Hdrp?.VolumeLayerMask ?? stack?.DefaultVolumeLayerMask ?? uint.MaxValue;
+        var state = stack != null
+            ? AdvancedPostFxEvaluator.Evaluate(stack, anchor, layerMask)
+            : EvaluatedAdvancedPostFxState.Disabled;
+
+        if (!state.HasVolumetricFog && hasHdrpFog && hdrpFog.Enabled && hdrpFog.EnableVolumetricFog)
+        {
+            state = state with { VolumetricFog = EvaluatedAdvancedVolumetricFog.FromHdrpFog(in hdrpFog) };
+        }
+
+        return state;
+    }
+
+    internal static float EvaluatePlanarProbeWeight(
+        Scene3DPlanarReflectionProbe probe,
+        Vec3 eyeUnity,
+        uint lightLayerMask = uint.MaxValue) =>
+        Scene3DPlanarReflectionProbe.EvaluateWeight(probe, eyeUnity, lightLayerMask);
+
     internal static float EvaluateProbeWeight(
         Scene3DReflectionProbeInfo probe,
         Vec3 positionUnity,

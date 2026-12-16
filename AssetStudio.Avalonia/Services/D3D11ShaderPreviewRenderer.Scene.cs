@@ -1456,6 +1456,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private long _frameId;
         private float _lastFrameTime;
         private bool _hasLastFrameTime;
+        private AdvancedPostFxVolumeStack? _advancedPostFxStack;
+        private EvaluatedAdvancedPostFxState? _advancedPostFxOverride;
+        private NumericsMatrix4x4 _prevFrameViewProj;
+        private NumericsVector3 _prevFrameEye;
+        private bool _hasPrevFrameViewProj;
         private GpuTextureHandle _target, _depthTexture, _transparentDepthTexture;
         private ShaderPreviewRenderer.GpuTexture _opaqueCopy, _depthCopy;
         private GpuTextureHandle _depthArrayCopy;
@@ -1643,6 +1648,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector4 DefaultSpecCubeHdrLinear;
             public NumericsVector4 DefaultSpecCubeHdrGamma;
             public NumericsVector4 DefaultSpecCubeHdrFallback;
+
+            public EvaluatedAdvancedPostFxState AdvancedPostFx;
+            public bool HasAdvancedPostFx;
+            public bool PlanarReflectionReady;
+            public NumericsMatrix4x4 PlanarReflViewProj;
+            public Scene3DPlanarReflectionProbe? ActivePlanarProbe;
+            public bool ApvActive;
+            public UnityShaderShVectors ApvBaseSh;
         }
 
         private struct DrawContext
@@ -1790,6 +1803,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal bool UsesIndex16Buffers => _deviceSupportsIndex16 && !ForceDisableIndex16;
         internal bool UsesIndexBufferOffsets => _deviceSupportsIndexBufferOffset;
 
+        internal void SetAdvancedPostFxStack(AdvancedPostFxVolumeStack? stack)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _advancedPostFxStack = stack;
+        }
+
+        internal void SetAdvancedPostFxState(EvaluatedAdvancedPostFxState? state)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _advancedPostFxOverride = state;
+        }
+
+        internal void ResetMotionBlurHistory()
+        {
+            _hasPrevFrameViewProj = false;
+        }
+
         private static bool ImplementsDeviceMethod(Type deviceType, string methodName, int expectedParameterCount = -1)
         {
             var map = deviceType.GetInterfaceMap(typeof(IShaderPreviewDevice));
@@ -1867,6 +1897,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LastGpuHiZBuildActive = false;
             LastIndirectDrawCount = 0;
             LastGpuPhase2RescueDispatched = false;
+            LastFrameAdvancedPostFxPassCount = 0;
+            LastFramePlanarReflectionActive = false;
+            LastFrameVolumetricFogActive = false;
+            LastFrameVolumetricFogUsedCompute = false;
+            LastFrameSsrActive = false;
+            LastFrameApvActive = false;
 
             if (!options.UnifiedMode)
             {
@@ -2062,6 +2098,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             // Resolve Fog, L2 SH, Environment Reflection, and bake Skybox Cubemap IBL if needed.
             ResolveFrameEnvironmentAndBakeIbl(ctx, token);
+
+            // Evaluate optional advanced post-processing & rendering overrides (zero cost when none active).
+            ctx.PlanarReflectionReady = false;
+            ctx.ActivePlanarProbe = null;
+            ctx.PlanarReflViewProj = NumericsMatrix4x4.Identity;
+            if (_advancedPostFxOverride.HasValue)
+            {
+                var ov = _advancedPostFxOverride.Value;
+                if (!options.EnableFog && ov.HasVolumetricFog)
+                {
+                    ov = ov with { VolumetricFog = EvaluatedAdvancedVolumetricFog.Default };
+                }
+                ctx.AdvancedPostFx = ov;
+            }
+            else if (_advancedPostFxStack != null
+                || (ctx.HasHdrpVolumeState && options.EnableFog && ctx.HdrpVolumeState.Fog.Enabled && ctx.HdrpVolumeState.Fog.EnableVolumetricFog))
+            {
+                var hdrpFog = ctx.HdrpVolumeState.Fog;
+                var evaluatedAdv = HdrpVolumeSettings.EvaluateAdvancedPostFx(
+                    _advancedPostFxStack,
+                    eye,
+                    sceneLighting?.Camera,
+                    in hdrpFog,
+                    ctx.HasHdrpVolumeState && options.EnableFog);
+                if (!options.EnableFog && evaluatedAdv.HasVolumetricFog)
+                {
+                    evaluatedAdv = evaluatedAdv with { VolumetricFog = EvaluatedAdvancedVolumetricFog.Default };
+                }
+                ctx.AdvancedPostFx = evaluatedAdv;
+            }
+            else
+            {
+                ctx.AdvancedPostFx = EvaluatedAdvancedPostFxState.Disabled;
+            }
+            ctx.HasAdvancedPostFx = ctx.AdvancedPostFx.HasAnyActiveEffect;
         }
 
         private PackedUrpAdditionalLights GetOrPackAdditionalLights(
@@ -2412,6 +2483,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ExecuteDirectionalShadowPass(frameCtx, rendered, token);
                 }
 
+                // 1.5 Optional Planar Reflection Probe Mirrored Camera Pass (0 cost when no planar probes exist)
+                if (HasAnyPlanarReflectionProbe())
+                {
+                    RenderPlanarReflectionPass(frameCtx, token);
+                }
+
                 // 2. Clear Depth (& Color, or draw skybox early only if an opaque material samples _CameraOpaqueTexture)
                 _device.ClearBindings();
                 _device.ClearDepth(_depthTexture, 0f, clearStencil: true);
@@ -2592,6 +2669,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     RenderUrpPostOpaqueDecals(frameCtx, token);
                 }
 
+                // 5.7 Optional Post-Opaque Advanced Effects: APV Spatial SH, Planar Reflection Composite, SSR, Volumetric Fog
+                bool needPostOpaqueApv = frameCtx.ApvActive && _adaptiveProbeVolume is { IsValid: true, HasSpatialVariation: true };
+                bool needPostOpaquePlanar = frameCtx.PlanarReflectionReady;
+                bool needPostOpaqueSsr = frameCtx.AdvancedPostFx.HasSsr;
+                bool needPostOpaqueVolumetricFog = frameCtx.AdvancedPostFx.HasVolumetricFog && options.EnableFog;
+                bool copiedDepthForAdvanced = false;
+                if (needPostOpaqueApv || needPostOpaquePlanar || needPostOpaqueSsr || needPostOpaqueVolumetricFog)
+                {
+                    _device.ClearBindings();
+                    CopyCameraDepth(CameraDepthViews.Texture2D);
+                    copiedDepthForAdvanced = true;
+                    if (needPostOpaqueApv)
+                    {
+                        RenderAdaptiveProbeVolumePass(frameCtx);
+                    }
+                    if (needPostOpaquePlanar)
+                    {
+                        RenderPlanarReflectionCompositePass(frameCtx);
+                    }
+                    if (needPostOpaqueSsr)
+                    {
+                        RenderAdvancedSsrPass(frameCtx);
+                    }
+                    if (needPostOpaqueVolumetricFog)
+                    {
+                        RenderVolumetricFogPass(frameCtx);
+                    }
+                }
+
                 // 6. Optional single GPU-to-GPU copy for refractive transparents/water (now contains Real Shaders + Fallback PBR + Skybox!)
                 if (anyTransparentSamplesCamera)
                 {
@@ -2612,6 +2718,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     RenderHdrpDistortion(frameCtx, rendered, token);
                 }
 
+                // 7.55 Optional Post-Transparent Advanced HDR PostFX: Depth of Field & Camera Motion Blur
+                if (frameCtx.AdvancedPostFx.HasDof || frameCtx.AdvancedPostFx.HasMotionBlur)
+                {
+                    if (!copiedDepthForAdvanced || _transparentScratch.Count > 0)
+                    {
+                        _device.ClearBindings();
+                        CopyCameraDepth(CameraDepthViews.Texture2D);
+                    }
+                    if (frameCtx.AdvancedPostFx.HasDof)
+                    {
+                        RenderAdvancedDofPass(frameCtx);
+                    }
+                    if (frameCtx.AdvancedPostFx.HasMotionBlur)
+                    {
+                        RenderAdvancedMotionBlurPass(frameCtx);
+                    }
+                }
+
                 // 7.6 HDRP / URP Shared 5-Level Bloom Pyramid & GPU Auto-Exposure (HDRP)
                 Scene3DCameraColor? urpEvaluatedColor = null;
                 bool useUrpExtendedPostFx = false;
@@ -2623,6 +2747,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 else
                 {
                     urpEvaluatedColor = sceneLighting?.Environment?.EvaluateCameraColor(eye, sceneLighting.Camera);
+                    if (frameCtx.AdvancedPostFx.HasHdrpExtendedColorGrading)
+                    {
+                        var baseColor = urpEvaluatedColor ?? new Scene3DCameraColor(0f, 0f, 0f, Scene3DTonemapping.Aces, HdrGrading: true);
+                        urpEvaluatedColor = baseColor with
+                        {
+                            WhiteBalanceState = frameCtx.AdvancedPostFx.WhiteBalance ?? baseColor.WhiteBalanceState,
+                            LiftGammaGainState = frameCtx.AdvancedPostFx.LiftGammaGain ?? baseColor.LiftGammaGainState,
+                            ShadowsMidtonesHighlightsState = frameCtx.AdvancedPostFx.ShadowsMidtonesHighlights ?? baseColor.ShadowsMidtonesHighlightsState
+                        };
+                    }
                     if (urpEvaluatedColor is { HasExtendedPostFx: true } urpExt)
                     {
                         useUrpExtendedPostFx = true;
@@ -2630,37 +2764,67 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
+                // 7.65 Optional Split Toning (URP + HDRP parity, HDR space prior to tonemap)
+                if (frameCtx.AdvancedPostFx.HasSplitToning)
+                {
+                    RenderAdvancedSplitToningPass(frameCtx);
+                }
+
                 // Resolve the camera color after transparents into the shared or readback present target.
-                byte[] presentPixels = frameCtx.HasHdrpVolumeState
-                    ? ExecuteGpuHdrpTonemapAndPresent(
+                nint sharedHandle;
+                int presentSlotIndex;
+                byte[] presentPixels;
+                if (frameCtx.AdvancedPostFx.HasFinalUberPostFx)
+                {
+                    presentPixels = ExecuteGpuTonemapWithFinalPostFxAndPresent(
                         _target,
                         width,
                         height,
                         frameId,
                         options,
                         frameCtx,
-                        out nint sharedHandle,
-                        out int presentSlotIndex)
-                    : useUrpExtendedPostFx
-                        ? ExecuteGpuUrpPostFxTonemapAndPresent(
+                        useUrpExtendedPostFx,
+                        urpEvaluatedColor,
+                        out sharedHandle,
+                        out presentSlotIndex);
+                }
+                else
+                {
+                    presentPixels = frameCtx.HasHdrpVolumeState
+                        ? ExecuteGpuHdrpTonemapAndPresent(
                             _target,
                             width,
                             height,
                             frameId,
                             options,
                             frameCtx,
-                            urpEvaluatedColor!.Value,
                             out sharedHandle,
                             out presentSlotIndex)
-                        : ExecuteGpuAcesTonemapAndPresent(
-                            _target,
-                            width,
-                            height,
-                            frameId,
-                            options,
-                            urpEvaluatedColor,
-                            out sharedHandle,
-                            out presentSlotIndex);
+                        : useUrpExtendedPostFx
+                            ? ExecuteGpuUrpPostFxTonemapAndPresent(
+                                _target,
+                                width,
+                                height,
+                                frameId,
+                                options,
+                                frameCtx,
+                                urpEvaluatedColor!.Value,
+                                out sharedHandle,
+                                out presentSlotIndex)
+                            : ExecuteGpuAcesTonemapAndPresent(
+                                _target,
+                                width,
+                                height,
+                                frameId,
+                                options,
+                                urpEvaluatedColor,
+                                out sharedHandle,
+                                out presentSlotIndex);
+                }
+
+                _prevFrameViewProj = frameCtx.ViewProj;
+                _prevFrameEye = frameCtx.Eye;
+                _hasPrevFrameViewProj = true;
 
                 return new Scene3DShaderFrame(
                     Width: width,

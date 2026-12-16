@@ -238,6 +238,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             values["unity_SpecCube0_HDR"] = defaultSpecHdr;
             values["unity_SpecCube1_HDR"] = defaultSpecHdr;
             values["_GlossyEnvironmentCubeMap_HDR"] = isLinear ? frameCtx.DefaultSpecCubeHdrLinear : frameCtx.DefaultSpecCubeHdrGamma;
+
+            if (frameCtx.PlanarReflectionReady && frameCtx.ActivePlanarProbe is { } planarProbe)
+            {
+                var n = planarProbe.PlaneNormalUnity;
+                float d = -NumericsVector3.Dot(n, planarProbe.PlaneOriginUnity);
+                values["_PlanarReflectionPlane"] = new NumericsVector4(n, d);
+                values["_PlanarReflectionParams"] = new NumericsVector4(
+                    planarProbe.Intensity,
+                    planarProbe.Weight,
+                    planarProbe.HalfExtents.X,
+                    planarProbe.HalfExtents.Y);
+            }
+            if (frameCtx.ApvActive)
+            {
+                values["_ApvBaseShAr"] = frameCtx.ApvBaseSh.ShAr;
+                values["_ApvBaseShAg"] = frameCtx.ApvBaseSh.ShAg;
+                values["_ApvBaseShAb"] = frameCtx.ApvBaseSh.ShAb;
+            }
         }
 
         private static void ApplyLegacyDynamicLightingValues(

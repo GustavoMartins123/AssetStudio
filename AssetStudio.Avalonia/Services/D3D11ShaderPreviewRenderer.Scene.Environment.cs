@@ -111,9 +111,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private NumericsVector3 _bakedSunDir;
         private NumericsVector3 _bakedSunColor;
 
-        // Environment reflection, ReflectionProbes, and Lightmaps
+        // Environment reflection, ReflectionProbes, Planar Probes, APV, and Lightmaps
         private CustomEnvReflectionEntry? _customEnvReflection;
         private readonly List<CompiledReflectionProbe> _reflectionProbes = new();
+        private readonly List<Scene3DPlanarReflectionProbe> _planarReflectionProbes = new();
+        private readonly List<Scene3DPlanarReflectionProbe> _autoPlanarReflectionProbes = new();
+        private AdaptiveProbeVolumeData? _adaptiveProbeVolume;
+        private long _adaptiveProbeVolumeGeneration;
         private Scene3DReflectionProbeInfo[] _hdrpProbeInfos = [];
         private readonly Dictionary<int, CompiledLightmap> _lightmaps = new();
         private ShaderPreviewRenderer.GpuTexture _defaultEnvSpecCube;
@@ -122,6 +126,72 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         public bool HasEnvironmentReflection => _customEnvReflection.HasValue || _skyboxCubemapBaked;
         public int LightmapCount => _lightmaps.Count;
         public int ReflectionProbeCount => _reflectionProbes.Count;
+        internal int PlanarReflectionProbeCount => _planarReflectionProbes.Count + _autoPlanarReflectionProbes.Count;
+        internal bool HasAdaptiveProbeVolume => _adaptiveProbeVolume is { IsValid: true };
+
+        internal void SetPlanarReflectionProbes(IReadOnlyList<Scene3DPlanarReflectionProbe>? probes)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _planarReflectionProbes.Clear();
+            if (probes is not { Count: > 0 })
+            {
+                return;
+            }
+            for (int i = 0; i < probes.Count; i++)
+            {
+                if (probes[i] is { IsEnabled: true } p)
+                {
+                    _planarReflectionProbes.Add(p);
+                }
+            }
+        }
+
+        internal void SetAdaptiveProbeVolume(AdaptiveProbeVolumeData? apv)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _adaptiveProbeVolume = apv is { IsValid: true } ? apv : null;
+            _adaptiveProbeVolumeGeneration++;
+        }
+
+        private bool HasAnyPlanarReflectionProbe() =>
+            _planarReflectionProbes.Count > 0 || _autoPlanarReflectionProbes.Count > 0;
+
+        private bool TrySelectActivePlanarProbe(NumericsVector3 eyeUnity, uint lightLayerMask, out Scene3DPlanarReflectionProbe probe)
+        {
+            if (_planarReflectionProbes.Count > 0
+                && Scene3DPlanarReflectionProbe.TrySelectBest(_planarReflectionProbes, eyeUnity, out probe, lightLayerMask))
+            {
+                return true;
+            }
+            if (_autoPlanarReflectionProbes.Count > 0
+                && Scene3DPlanarReflectionProbe.TrySelectBest(_autoPlanarReflectionProbes, eyeUnity, out probe, lightLayerMask))
+            {
+                return true;
+            }
+            probe = null!;
+            return false;
+        }
+
+        private void ApplyAdaptiveProbeVolumeToFrame(SceneFrameContext frameCtx)
+        {
+            if (_adaptiveProbeVolume is not { IsValid: true } apv)
+            {
+                frameCtx.ApvActive = false;
+                frameCtx.ApvBaseSh = default;
+                return;
+            }
+
+            frameCtx.ApvActive = true;
+            frameCtx.ApvBaseSh = apv.AverageShUnscaled;
+            frameCtx.AmbientSh = apv.AverageSh;
+            var avgL0 = new NumericsVector3(
+                MathF.Max(0f, apv.AverageSh.ShAr.W),
+                MathF.Max(0f, apv.AverageSh.ShAg.W),
+                MathF.Max(0f, apv.AverageSh.ShAb.W));
+            frameCtx.AmbientSkyLinear = avgL0;
+            frameCtx.AmbientEquatorLinear = avgL0;
+            frameCtx.AmbientGroundLinear = avgL0;
+        }
 
         public void SetSkyboxMaterial(ShaderPreviewScene? skyboxScene)
         {
@@ -267,6 +337,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 InvalidateProbeAtlas();
                 ClearHdrpPrefilteredProbes();
                 _reflectionProbes.Clear();
+                _autoPlanarReflectionProbes.Clear();
                 _hdrpProbeInfos = [];
                 if (probes is null or { Count: 0 })
                 {
@@ -277,6 +348,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 for (int i = 0; i < probes.Count; i++)
                 {
                     var probe = probes[i];
+                    if (probe?.SourceProbeInfo is { IsEnabled: true, ProbeType: 1 } planarSource)
+                    {
+                        var planar = Scene3DPlanarReflectionProbe.FromReflectionProbeInfo(planarSource);
+                        if (planar != null)
+                        {
+                            _autoPlanarReflectionProbes.Add(planar);
+                        }
+                    }
                     if (probe?.Cubemap == null || probe.Cubemap.Dimension != ShaderPreviewTextureDimension.Cube)
                     {
                         continue;
@@ -705,6 +784,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ResolveHdrpFrameEnvironment(frameCtx, token);
                 return;
             }
+
+            ApplyAdaptiveProbeVolumeToFrame(frameCtx);
 
             // Environment Reflection Priority:
             // 1. Custom / Generated baked cubemap set via SetEnvironmentReflection
@@ -1344,6 +1425,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _defaultEnvSpecCube = default;
             _skyboxPipelines.Clear();
             _reflectionProbes.Clear();
+            _planarReflectionProbes.Clear();
+            _autoPlanarReflectionProbes.Clear();
+            _adaptiveProbeVolume = null;
+            _adaptiveProbeVolumeGeneration++;
             _hdrpProbeInfos = [];
             _lightmaps.Clear();
         }

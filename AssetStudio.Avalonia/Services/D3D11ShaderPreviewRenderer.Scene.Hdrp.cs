@@ -2020,6 +2020,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
+            ApplyAdaptiveProbeVolumeToFrame(frameCtx);
+
             float reflectionMult = frameCtx.HasHdrpVolumeState
                 ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionLightingMultiplier
                 : 1f;
@@ -3393,28 +3395,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpTonemapInitialized = true;
         }
 
-        private byte[] ExecuteGpuHdrpTonemapAndPresent(
-            GpuTextureHandle hdrTarget,
+        private HdrpCameraColorCb BuildHdrpTonemapCb(
+            SceneFrameContext frameCtx,
             int width,
             int height,
-            long frameId,
-            Scene3DShaderRenderOptions options,
-            SceneFrameContext frameCtx,
-            out nint sharedHandle,
-            out int presentSlotIndex)
+            out GpuTextureHandle bloomTex,
+            out GpuTextureHandle autoExpTex)
         {
-            EnsureHdrpTonemapPipeline();
-
             ref readonly var state = ref frameCtx.HdrpVolumeState;
             var cameraColor = state.ToCameraColor(hdrGrading: true);
             var filter = state.ColorAdjustments.ColorFilter;
             float hue = float.IsFinite(state.ColorAdjustments.HueShift) ? state.ColorAdjustments.HueShift / 360f : 0f;
 
             bool useAutoExp = frameCtx.HdrpAutoExposureActive && frameCtx.HdrpAutoExposureStateTex.IsValid;
-            var autoExpTex = useAutoExp ? frameCtx.HdrpAutoExposureStateTex : EnsureHdrpNeutralAutoExpTexture();
+            autoExpTex = useAutoExp ? frameCtx.HdrpAutoExposureStateTex : EnsureHdrpNeutralAutoExpTexture();
 
             bool bloomActive = state.Bloom.Intensity > 0.001f && frameCtx.HdrpBloomTexture.IsValid;
-            var bloomTex = bloomActive ? frameCtx.HdrpBloomTexture : EnsureHdrpBlack2D();
+            bloomTex = bloomActive ? frameCtx.HdrpBloomTexture : EnsureHdrpBlack2D();
             Vec4 bloomCurve = default;
             Vec4 bloomTintInt = default;
             if (bloomActive)
@@ -3447,7 +3444,82 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 vigColor = new Vec4(vc, 0f);
             }
 
-            var cb = new HdrpCameraColorCb
+            bool hasWhiteBalance = false;
+            Vec4 wbCoeffs = default;
+            bool hasLgg = false;
+            Vec4 lggLift = default;
+            Vec4 lggGamma = default;
+            Vec4 lggGain = default;
+            bool hasSmh = false;
+            Vec4 smhShadows = default;
+            Vec4 smhMidtones = default;
+            Vec4 smhHighlights = default;
+            Vec4 smhRanges = default;
+            Vec4 postFxFlags = default;
+
+            if (frameCtx.AdvancedPostFx.HasHdrpExtendedColorGrading)
+            {
+                wbCoeffs = new Vec4(1f, 1f, 1f, 0f);
+                lggGamma = new Vec4(1f, 1f, 1f, 0f);
+                lggGain = new Vec4(1f, 1f, 1f, 0f);
+                smhShadows = new Vec4(1f, 1f, 1f, 0f);
+                smhMidtones = new Vec4(1f, 1f, 1f, 0f);
+                smhHighlights = new Vec4(1f, 1f, 1f, 0f);
+                smhRanges = new Vec4(0f, 0.3f, 0.55f, 1f);
+
+                if (frameCtx.AdvancedPostFx.WhiteBalance is { } wb)
+                {
+                    float temp = float.IsFinite(wb.Temperature) ? Math.Clamp(wb.Temperature, -100f, 100f) : 0f;
+                    float tint = float.IsFinite(wb.Tint) ? Math.Clamp(wb.Tint, -100f, 100f) : 0f;
+                    if (MathF.Abs(temp) > 1e-4f || MathF.Abs(tint) > 1e-4f)
+                    {
+                        wbCoeffs = new Vec4(ComputeWhiteBalanceLmsCoeffs(temp, tint), 0f);
+                        hasWhiteBalance = true;
+                    }
+                }
+                if (frameCtx.AdvancedPostFx.LiftGammaGain is { } lgg)
+                {
+                    PrepareUrpLiftGammaGain(lgg, out var lift, out var invGamma, out var gain);
+                    if (lift.LengthSquared() > 1e-8f
+                        || Vec3.DistanceSquared(invGamma, Vec3.One) > 1e-8f
+                        || Vec3.DistanceSquared(gain, Vec3.One) > 1e-8f)
+                    {
+                        lggLift = new Vec4(lift, 0f);
+                        lggGamma = new Vec4(invGamma, 0f);
+                        lggGain = new Vec4(gain, 0f);
+                        hasLgg = true;
+                    }
+                }
+                if (frameCtx.AdvancedPostFx.ShadowsMidtonesHighlights is { } smh)
+                {
+                    PrepareUrpShadowsMidtonesHighlights(smh, out var shadows, out var midtones, out var highlights, out smhRanges);
+                    if (Vec3.DistanceSquared(shadows, Vec3.One) > 1e-8f
+                        || Vec3.DistanceSquared(midtones, Vec3.One) > 1e-8f
+                        || Vec3.DistanceSquared(highlights, Vec3.One) > 1e-8f)
+                    {
+                        smhShadows = new Vec4(shadows, 0f);
+                        smhMidtones = new Vec4(midtones, 0f);
+                        smhHighlights = new Vec4(highlights, 0f);
+                        hasSmh = true;
+                    }
+                }
+                if (hasWhiteBalance || hasLgg || hasSmh)
+                {
+                    postFxFlags = new Vec4(0f, hasWhiteBalance ? 1f : 0f, hasLgg ? 1f : 0f, hasSmh ? 1f : 0f);
+                }
+                else
+                {
+                    wbCoeffs = default;
+                    lggGamma = default;
+                    lggGain = default;
+                    smhShadows = default;
+                    smhMidtones = default;
+                    smhHighlights = default;
+                    smhRanges = default;
+                }
+            }
+
+            return new HdrpCameraColorCb
             {
                 CameraColor = cameraColor.ShaderParameters,
                 ColorFilterAndHue = new Vec4(
@@ -3459,36 +3531,53 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 BloomTintAndIntensity = bloomTintInt,
                 VignetteParams0 = vigParams0,
                 VignetteParams1 = vigParams1,
-                VignetteColor = vigColor
+                VignetteColor = vigColor,
+                WhiteBalanceCoeffs = wbCoeffs,
+                LggLift = lggLift,
+                LggGamma = lggGamma,
+                LggGain = lggGain,
+                SmhShadows = smhShadows,
+                SmhMidtones = smhMidtones,
+                SmhHighlights = smhHighlights,
+                SmhRanges = smhRanges,
+                PostFxFlags = postFxFlags
             };
-
-            return ExecuteGpuPostFxTonemapAndPresentCore(
-                hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, out sharedHandle, out presentSlotIndex);
         }
 
-        private byte[] ExecuteGpuUrpPostFxTonemapAndPresent(
+        private byte[] ExecuteGpuHdrpTonemapAndPresent(
             GpuTextureHandle hdrTarget,
             int width,
             int height,
             long frameId,
             Scene3DShaderRenderOptions options,
             SceneFrameContext frameCtx,
-            Scene3DCameraColor urpColor,
             out nint sharedHandle,
             out int presentSlotIndex)
         {
             EnsureHdrpTonemapPipeline();
+            var cb = BuildHdrpTonemapCb(frameCtx, width, height, out var bloomTex, out var autoExpTex);
+            return ExecuteGpuPostFxTonemapAndPresentCore(
+                hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, out sharedHandle, out presentSlotIndex);
+        }
 
+        private HdrpCameraColorCb BuildUrpTonemapCb(
+            SceneFrameContext frameCtx,
+            Scene3DCameraColor urpColor,
+            int width,
+            int height,
+            out GpuTextureHandle bloomTex,
+            out GpuTextureHandle autoExpTex)
+        {
             var filter = urpColor.ColorFilter;
             float hue = float.IsFinite(urpColor.HueShift) ? urpColor.HueShift / 360f : 0f;
-            var autoExpTex = EnsureHdrpNeutralAutoExpTexture();
+            autoExpTex = EnsureHdrpNeutralAutoExpTexture();
 
             var urpBloom = urpColor.Bloom;
             bool bloomActive = urpBloom.Enabled
                 && float.IsFinite(urpBloom.Intensity)
                 && urpBloom.Intensity > 0.001f
                 && frameCtx.HdrpBloomTexture.IsValid;
-            var bloomTex = bloomActive ? frameCtx.HdrpBloomTexture : EnsureHdrpBlack2D();
+            bloomTex = bloomActive ? frameCtx.HdrpBloomTexture : EnsureHdrpBlack2D();
             Vec4 bloomTintInt = default;
             if (bloomActive)
             {
@@ -3566,7 +3655,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
             }
 
-            var cb = new HdrpCameraColorCb
+            return new HdrpCameraColorCb
             {
                 CameraColor = urpColor.ShaderParameters,
                 ColorFilterAndHue = new Vec4(
@@ -3593,7 +3682,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     hasLgg ? 1f : 0f,
                     hasSmh ? 1f : 0f)
             };
+        }
 
+        private byte[] ExecuteGpuUrpPostFxTonemapAndPresent(
+            GpuTextureHandle hdrTarget,
+            int width,
+            int height,
+            long frameId,
+            Scene3DShaderRenderOptions options,
+            SceneFrameContext frameCtx,
+            Scene3DCameraColor urpColor,
+            out nint sharedHandle,
+            out int presentSlotIndex)
+        {
+            EnsureHdrpTonemapPipeline();
+            var cb = BuildUrpTonemapCb(frameCtx, urpColor, width, height, out var bloomTex, out var autoExpTex);
             return ExecuteGpuPostFxTonemapAndPresentCore(
                 hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, out sharedHandle, out presentSlotIndex);
         }

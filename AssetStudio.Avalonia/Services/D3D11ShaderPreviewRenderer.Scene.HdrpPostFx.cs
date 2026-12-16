@@ -79,6 +79,68 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _hdrpBlack2D;
         private bool _hdrpBloomPipelinesInitialized;
 
+        // --- 5. Advanced Secondary PostFX, SSR, Planar Reflections, Volumetric Fog, and APV ---
+        private const int VolumetricFogGridW = 64;
+        private const int VolumetricFogGridH = 36;
+        private const int VolumetricFogGridD = 32;
+
+        internal int LastFrameAdvancedPostFxPassCount { get; private set; }
+        internal bool LastFramePlanarReflectionActive { get; private set; }
+        internal bool LastFrameVolumetricFogActive { get; private set; }
+        internal bool LastFrameVolumetricFogUsedCompute { get; private set; }
+        internal bool LastFrameSsrActive { get; private set; }
+        internal bool LastFrameApvActive { get; private set; }
+
+        private GpuGraphicsPipelineHandle _advDofPipeline;
+        private GpuBufferHandle _advDofCb;
+        private bool _advDofInitialized;
+
+        private GpuGraphicsPipelineHandle _advMotionBlurPipeline;
+        private GpuBufferHandle _advMotionBlurCb;
+        private bool _advMotionBlurInitialized;
+
+        private GpuGraphicsPipelineHandle _advSplitToningPipeline;
+        private GpuBufferHandle _advSplitToningCb;
+        private bool _advSplitToningInitialized;
+
+        private GpuGraphicsPipelineHandle _advFinalPostFxPipeline;
+        private GpuBufferHandle _advFinalPostFxCb;
+        private GpuTextureHandle _advPostFxLdrScratch;
+        private int _advPostFxLdrWidth;
+        private int _advPostFxLdrHeight;
+        private bool _advFinalPostFxInitialized;
+
+        private GpuGraphicsPipelineHandle _advSsrPipeline;
+        private GpuBufferHandle _advSsrCb;
+        private bool _advSsrInitialized;
+
+        private GpuTextureHandle _planarReflColor;
+        private GpuTextureHandle _planarReflDepth;
+        private int _planarReflSize;
+        private GpuGraphicsPipelineHandle _advPlanarCompositePipeline;
+        private GpuBufferHandle _advPlanarCompositeCb;
+        private bool _advPlanarInitialized;
+        private readonly List<Scene3DShaderDraw> _planarDrawsScratch = new();
+        private readonly List<Scene3DShaderDraw> _planarTransparentScratch = new();
+        private readonly BitsetReadOnlySet _planarRenderedScratch = new();
+
+        private GpuTextureHandle _volumetricFogFroxel3D;
+        private GpuComputePipelineHandle _volumetricFogInjectPipeline;
+        private GpuGraphicsPipelineHandle _volumetricFogApplyPipeline;
+        private GpuGraphicsPipelineHandle _volumetricFogRaymarchPipeline;
+        private GpuBufferHandle _volumetricFogCb;
+        private bool _volumetricFogComputeInitialized;
+        private bool _volumetricFogRaymarchInitialized;
+
+        private GpuGraphicsPipelineHandle _advApvApplyPipeline;
+        private GpuBufferHandle _advApvApplyCb;
+        private GpuTextureHandle _apvShL0Tex;
+        private GpuTextureHandle _apvShL1XTex;
+        private GpuTextureHandle _apvShL1YTex;
+        private GpuTextureHandle _apvShL1ZTex;
+        private long _apvUploadedGeneration = -1;
+        private bool _advApvInitialized;
+
         private static bool IsHdrpSsaoActive(SceneFrameContext frameCtx) =>
             frameCtx.IsHdrpScene
             && frameCtx.HasHdrpVolumeState
@@ -1044,6 +1106,1070 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpBloomCb = default;
             _hdrpBlack2D = default;
             _hdrpBloomPipelinesInitialized = false;
+
+            DisposeAdvancedPostFxAndEffectsResources();
+        }
+
+        // =========================================================================
+        // 5. Advanced Post-Processing, SSR, Planar Reflections, Volumetric Fog, APV
+        // =========================================================================
+
+        private static ShaderPreviewState CreateFullscreenPassState() => new()
+        {
+            Cull = ShaderPreviewCull.Off,
+            ZTest = ShaderPreviewDepth.Always,
+            ZWrite = false,
+            Blend = false
+        };
+
+        private GpuGraphicsPipelineHandle CreateFullscreenEffectPipeline(byte[] pixelBytecode) =>
+            _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
+                Fragment: SceneRendererBuiltinShaders.CreateStage(pixelBytecode),
+                State: CreateFullscreenPassState(),
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+        // --- 5A. Planar Reflection Probe Pass + Composite ---
+
+        private void EnsurePlanarReflectionResources(int resolution)
+        {
+            EnsureFullscreenPostPipelines();
+            int size = Math.Clamp(resolution, 64, 1024);
+            if (!_advPlanarInitialized)
+            {
+                _advPlanarCompositePipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedPlanarReflectionCompositePsBytecode);
+                _advPlanarCompositeCb = _device.CreateBuffer<AdvancedPlanarCompositeCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _advPlanarInitialized = true;
+            }
+            if (!_planarReflColor.IsValid || _planarReflSize != size)
+            {
+                ReleaseTexture(_planarReflColor);
+                ReleaseTexture(_planarReflDepth);
+                _planarReflColor = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: size,
+                    Height: size,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _planarReflDepth = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: size,
+                    Height: size,
+                    Format: PreviewTextureFormat.Depth32Float,
+                    Usage: PreviewTextureUsage.DepthStencil,
+                    IncludeStencil: _device.BackendKind == ShaderPreviewBackendKind.Direct3D11));
+                _planarReflSize = size;
+            }
+        }
+
+        private void RenderPlanarReflectionPass(SceneFrameContext frameCtx, CancellationToken token)
+        {
+            frameCtx.PlanarReflectionReady = false;
+            frameCtx.ActivePlanarProbe = null;
+            frameCtx.PlanarReflViewProj = Mat4.Identity;
+
+            uint lightLayers = frameCtx.SceneLighting?.Camera?.Hdrp?.ProbeLayerMask ?? uint.MaxValue;
+            if (!TrySelectActivePlanarProbe(frameCtx.Eye, lightLayers, out var probe))
+            {
+                return;
+            }
+
+            EnsurePlanarReflectionResources(probe.Resolution);
+
+            var origin = probe.PlaneOriginUnity;
+            var normal = probe.PlaneNormalUnity;
+            float nLenSq = normal.LengthSquared();
+            normal = float.IsFinite(nLenSq) && nLenSq > 1e-8f ? normal / MathF.Sqrt(nLenSq) : Vec3.UnitY;
+
+            var reflMatrix = Scene3DPlanarReflectionProbe.ComputeReflectionMatrix(origin, normal);
+            var viewRefl = reflMatrix * frameCtx.View;
+            var projRefl = frameCtx.RenderProjection * Mat4.CreateScale(-1f, 1f, 1f);
+            var vpRefl = viewRefl * projRefl;
+            var invVpRefl = Mat4.Invert(vpRefl, out var inv) ? inv : Mat4.Identity;
+            var eyeRefl = Scene3DPlanarReflectionProbe.ReflectPoint(frameCtx.Eye, origin, normal);
+
+            // Filter draws that extend onto the positive (reflective) side of the mirror plane.
+            float clipBias = MathF.Max(0.01f, probe.ClipPlaneOffset) + 0.02f;
+            _planarDrawsScratch.Clear();
+            for (int i = 0; i < _opaqueLinearScratch.Count; i++)
+            {
+                var d = _opaqueLinearScratch[i];
+                if (IsDrawAbovePlanarMirror(in d, origin, normal, clipBias))
+                {
+                    _planarDrawsScratch.Add(d);
+                }
+            }
+            _planarTransparentScratch.Clear();
+            for (int i = 0; i < _transparentScratch.Count; i++)
+            {
+                var d = _transparentScratch[i];
+                if (IsDrawAbovePlanarMirror(in d, origin, normal, clipBias))
+                {
+                    _planarTransparentScratch.Add(d);
+                }
+            }
+
+            var savedFrameId = frameCtx.FrameId;
+            var savedWidth = frameCtx.Width;
+            var savedHeight = frameCtx.Height;
+            var savedView = frameCtx.View;
+            var savedProj = frameCtx.RenderProjection;
+            var savedVp = frameCtx.ViewProj;
+            var savedInvVp = frameCtx.InvViewProj;
+            var savedEye = frameCtx.Eye;
+            var savedDepth = _depthTexture;
+            bool anyFallbackInPlanar = false;
+            for (int i = 0; i < _planarDrawsScratch.Count; i++)
+            {
+                if (_planarDrawsScratch[i].IsFallbackPbr) { anyFallbackInPlanar = true; break; }
+            }
+            if (!anyFallbackInPlanar)
+            {
+                for (int i = 0; i < _planarTransparentScratch.Count; i++)
+                {
+                    if (_planarTransparentScratch[i].IsFallbackPbr) { anyFallbackInPlanar = true; break; }
+                }
+            }
+
+            try
+            {
+                _depthTexture = _planarReflDepth;
+                frameCtx.FrameId = ++_frameId;
+                frameCtx.Width = _planarReflSize;
+                frameCtx.Height = _planarReflSize;
+                frameCtx.View = viewRefl;
+                frameCtx.RenderProjection = projRefl;
+                frameCtx.ViewProj = vpRefl;
+                frameCtx.InvViewProj = invVpRefl;
+                frameCtx.Eye = eyeRefl;
+
+                _device.ClearBindings();
+                _device.ClearDepth(_planarReflDepth, 0f, clearStencil: true);
+                _device.ClearColor(_planarReflColor, new Vec4(0f, 0f, 0f, 1f));
+
+                if (anyFallbackInPlanar)
+                {
+                    PrepareFallbackSceneFrameCb(frameCtx);
+                }
+
+                _planarRenderedScratch.Reset();
+                if (_planarDrawsScratch.Count > 0)
+                {
+                    DrawUnifiedList(_planarReflColor, _planarDrawsScratch, frameCtx, _planarRenderedScratch, unifiedTransparentPass: false, token);
+                }
+
+                // Draw reflected skybox into uncovered pixels with Reversed-Z depth test.
+                if (frameCtx.IsHdrpScene)
+                {
+                    DrawHdrpSkyBackdrop(_planarReflColor, _planarReflDepth, frameCtx);
+                }
+                else
+                {
+                    bool skyRendered = false;
+                    if (frameCtx.Options.EnableSkybox && _skyboxMaterial != null)
+                    {
+                        skyRendered = DrawRealSkybox(_planarReflColor, _planarReflDepth, frameCtx, token);
+                    }
+                    if (!skyRendered)
+                    {
+                        DrawSkyBackdrop(viewRefl, projRefl, _planarReflSize, _planarReflSize, frameCtx.SceneLighting, linearOutput: true, depthTarget: _planarReflDepth);
+                    }
+                }
+
+                if (_planarTransparentScratch.Count > 0)
+                {
+                    DrawUnifiedList(_planarReflColor, _planarTransparentScratch, frameCtx, _planarRenderedScratch, unifiedTransparentPass: true, token);
+                }
+                _device.ClearBindings();
+            }
+            finally
+            {
+                _depthTexture = savedDepth;
+                frameCtx.FrameId = savedFrameId;
+                frameCtx.Width = savedWidth;
+                frameCtx.Height = savedHeight;
+                frameCtx.View = savedView;
+                frameCtx.RenderProjection = savedProj;
+                frameCtx.ViewProj = savedVp;
+                frameCtx.InvViewProj = savedInvVp;
+                frameCtx.Eye = savedEye;
+            }
+
+            frameCtx.ActivePlanarProbe = probe;
+            frameCtx.PlanarReflViewProj = vpRefl;
+            frameCtx.PlanarReflectionReady = true;
+            LastFramePlanarReflectionActive = true;
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        private bool IsDrawAbovePlanarMirror(in Scene3DShaderDraw draw, Vec3 origin, Vec3 normal, float clipBias)
+        {
+            ComputeDrawWorldAabb(in draw, out var low, out var high);
+            var center = (low + high) * 0.5f;
+            var extent = (high - low) * 0.5f;
+            float signedCenter = Vec3.Dot(center - origin, normal);
+            float projectedExtent = MathF.Abs(normal.X) * extent.X
+                + MathF.Abs(normal.Y) * extent.Y
+                + MathF.Abs(normal.Z) * extent.Z;
+            return (signedCenter + projectedExtent) > clipBias;
+        }
+
+        private void RenderPlanarReflectionCompositePass(SceneFrameContext frameCtx)
+        {
+            if (!frameCtx.PlanarReflectionReady || frameCtx.ActivePlanarProbe is not { } probe || !_planarReflColor.IsValid)
+            {
+                return;
+            }
+
+            EnsurePlanarReflectionResources(probe.Resolution);
+            _device.ClearBindings();
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+
+            var normal = probe.PlaneNormalUnity;
+            float nLenSq = normal.LengthSquared();
+            normal = float.IsFinite(nLenSq) && nLenSq > 1e-8f ? normal / MathF.Sqrt(nLenSq) : Vec3.UnitY;
+
+            var right = probe.PlaneRightUnity;
+            float rLenSq = right.LengthSquared();
+            right = float.IsFinite(rLenSq) && rLenSq > 1e-8f ? right / MathF.Sqrt(rLenSq) : Vec3.UnitX;
+
+            var fwd = probe.PlaneForwardUnity;
+            float fLenSq = fwd.LengthSquared();
+            fwd = float.IsFinite(fLenSq) && fLenSq > 1e-8f ? fwd / MathF.Sqrt(fLenSq) : Vec3.UnitZ;
+
+            var cb = new AdvancedPlanarCompositeCb
+            {
+                InvViewProj = frameCtx.InvViewProj,
+                PlanarReflViewProj = frameCtx.PlanarReflViewProj,
+                OriginAndThickness = new Vec4(probe.PlaneOriginUnity, MathF.Max(0.05f, probe.PlaneThickness)),
+                NormalAndIntensity = new Vec4(normal, Math.Clamp(probe.Intensity * probe.Weight, 0f, 4f)),
+                RightAndExtentX = new Vec4(right, MathF.Max(0.05f, probe.HalfExtents.X)),
+                ForwardAndExtentZ = new Vec4(fwd, MathF.Max(0.05f, probe.HalfExtents.Y)),
+                CameraAndBlend = new Vec4(frameCtx.Eye, MathF.Max(0.05f, probe.BlendDistance)),
+                ScreenSize = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, 1f / frameCtx.Height)
+            };
+            _device.UpdateBuffer<AdvancedPlanarCompositeCb>(_advPlanarCompositeCb, [cb]);
+
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: _advPlanarCompositePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: frameCtx.Width,
+                ViewportHeight: frameCtx.Height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedPlanarCompositeCb.Slot, _advPlanarCompositeCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _planarReflColor);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        // --- 5B. Adaptive Probe Volume (APV) Spatial 3D SH Brick Pass ---
+
+        private void EnsureAdaptiveProbeVolumeResources(AdaptiveProbeVolumeData apv)
+        {
+            EnsureFullscreenPostPipelines();
+            if (!_advApvInitialized)
+            {
+                _advApvApplyPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdaptiveProbeVolumeApplyPsBytecode);
+                _advApvApplyCb = _device.CreateBuffer<ApvApplyCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _advApvInitialized = true;
+            }
+
+            if (_apvUploadedGeneration == _adaptiveProbeVolumeGeneration && _apvShL0Tex.IsValid)
+            {
+                return;
+            }
+
+            ReleaseTexture(_apvShL0Tex);
+            ReleaseTexture(_apvShL1XTex);
+            ReleaseTexture(_apvShL1YTex);
+            ReleaseTexture(_apvShL1ZTex);
+
+            _apvShL0Tex = CreateApvBandTexture3D(apv, apv.L0);
+            _apvShL1XTex = CreateApvBandTexture3D(apv, apv.L1X);
+            _apvShL1YTex = CreateApvBandTexture3D(apv, apv.L1Y);
+            _apvShL1ZTex = CreateApvBandTexture3D(apv, apv.L1Z);
+            _apvUploadedGeneration = _adaptiveProbeVolumeGeneration;
+        }
+
+        private GpuTextureHandle CreateApvBandTexture3D(AdaptiveProbeVolumeData apv, Vec3[] band)
+        {
+            var packed = apv.PackBandAsRgba16F(band);
+            var bytes = MemoryMarshal.AsBytes(packed.AsSpan());
+            int rowPitch = checked(apv.GridX * 8);
+            int slicePitch = checked(rowPitch * apv.GridY);
+            var sub = new PreviewTextureSubresource(Offset: 0, Length: bytes.Length, RowPitch: rowPitch, SlicePitch: slicePitch);
+            return _device.CreateTexture(
+                new PreviewTextureDesc(
+                    Width: apv.GridX,
+                    Height: apv.GridY,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.ShaderResource,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Dimension: ShaderPreviewTextureDimension.Texture3D,
+                    Depth: apv.GridZ),
+                bytes,
+                [sub]);
+        }
+
+        private void RenderAdaptiveProbeVolumePass(SceneFrameContext frameCtx)
+        {
+            if (!frameCtx.ApvActive || _adaptiveProbeVolume is not { IsValid: true, HasSpatialVariation: true } apv)
+            {
+                return;
+            }
+
+            EnsureAdaptiveProbeVolumeResources(apv);
+            _device.ClearBindings();
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+
+            var size = apv.WorldMaxUnity - apv.WorldMinUnity;
+            var invSize = new Vec3(
+                1f / MathF.Max(size.X, 1e-4f),
+                1f / MathF.Max(size.Y, 1e-4f),
+                1f / MathF.Max(size.Z, 1e-4f));
+            float exposureScale = (frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f) * 0.62f;
+
+            var cb = new ApvApplyCb
+            {
+                InvViewProj = frameCtx.InvViewProj,
+                VolumeMinAndStrength = new Vec4(apv.WorldMinUnity, apv.Intensity),
+                VolumeInvSizeAndExposure = new Vec4(invSize, exposureScale),
+                BaseShAr = frameCtx.ApvBaseSh.ShAr,
+                BaseShAg = frameCtx.ApvBaseSh.ShAg,
+                BaseShAb = frameCtx.ApvBaseSh.ShAb,
+                CameraPos = new Vec4(frameCtx.Eye, 0f),
+                ScreenSize = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, 1f / frameCtx.Height)
+            };
+            _device.UpdateBuffer<ApvApplyCb>(_advApvApplyCb, [cb]);
+
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: _advApvApplyPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: frameCtx.Width,
+                ViewportHeight: frameCtx.Height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, ApvApplyCb.Slot, _advApvApplyCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _apvShL0Tex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, _apvShL1XTex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 4, _apvShL1YTex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 5, _apvShL1ZTex);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            LastFrameApvActive = true;
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        // --- 5C. Screen-Space Reflections (SSR) ---
+
+        private void EnsureAdvancedSsrResources()
+        {
+            EnsureFullscreenPostPipelines();
+            if (_advSsrInitialized)
+            {
+                return;
+            }
+            _advSsrPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedSsrPsBytecode);
+            _advSsrCb = _device.CreateBuffer<AdvancedSsrCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _advSsrInitialized = true;
+        }
+
+        private void RenderAdvancedSsrPass(SceneFrameContext frameCtx)
+        {
+            var ssr = frameCtx.AdvancedPostFx.ScreenSpaceReflection;
+            if (!ssr.IsActive)
+            {
+                return;
+            }
+
+            EnsureAdvancedSsrResources();
+            _device.ClearBindings();
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+
+            bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
+            float defaultSmoothness = 0.85f;
+            var cb = new AdvancedSsrCb
+            {
+                InvViewProj = frameCtx.InvViewProj,
+                ViewProj = frameCtx.ViewProj,
+                CameraPos = new Vec4(frameCtx.Eye, isOrtho ? 1f : 0f),
+                ScreenSize = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, 1f / frameCtx.Height),
+                Params0 = new Vec4(
+                    Math.Clamp(ssr.MaxRaySteps, 8, 64),
+                    Math.Clamp(ssr.ObjectThickness, 0.02f, 2f),
+                    Math.Clamp(ssr.MinSmoothness, 0f, 1f),
+                    Math.Clamp(MathF.Max(ssr.SmoothnessFadeStart, ssr.MinSmoothness + 1e-3f), 0.001f, 1f)),
+                Params1 = new Vec4(
+                    Math.Clamp(ssr.ScreenFadeDistance, 0.02f, 0.5f),
+                    Math.Clamp(ssr.MaxRayDistance, 1f, 250f),
+                    0f,
+                    Math.Clamp(ssr.Intensity, 0f, 2f)),
+                SkyAndDefault = new Vec4(frameCtx.AmbientSkyLinear, defaultSmoothness)
+            };
+            _device.UpdateBuffer<AdvancedSsrCb>(_advSsrCb, [cb]);
+
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: _advSsrPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: frameCtx.Width,
+                ViewportHeight: frameCtx.Height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedSsrCb.Slot, _advSsrCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, EnsureHdrpBlack2D());
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            LastFrameSsrActive = true;
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        // --- 5D. Volumetric Fog (3D Froxel Compute Grid + Trilinear Composite / PS Fallback) ---
+
+        private void EnsureVolumetricFogResources(bool useCompute)
+        {
+            EnsureFullscreenPostPipelines();
+            if (!_volumetricFogCb.IsValid)
+            {
+                _volumetricFogCb = _device.CreateBuffer<VolumetricFogCb>([default], PreviewBufferKind.Constant, mutable: true);
+            }
+
+            if (useCompute)
+            {
+                if (_volumetricFogComputeInitialized)
+                {
+                    return;
+                }
+                _volumetricFogFroxel3D = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: VolumetricFogGridW,
+                    Height: VolumetricFogGridH,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.UnorderedAccess,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Dimension: ShaderPreviewTextureDimension.Texture3D,
+                    Depth: VolumetricFogGridD));
+                _volumetricFogInjectPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
+                    SceneRendererBuiltinShaders.CreateComputeKernel(
+                        "VolumetricFogInjectCs",
+                        AdvancedPostFxShaders.VolumetricFogInjectCsBytecode,
+                        8, 8, 1)));
+                _volumetricFogApplyPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.VolumetricFogApplyPsBytecode);
+                _volumetricFogComputeInitialized = true;
+            }
+            else
+            {
+                if (_volumetricFogRaymarchInitialized)
+                {
+                    return;
+                }
+                _volumetricFogRaymarchPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.VolumetricFogRaymarchPsBytecode);
+                _volumetricFogRaymarchInitialized = true;
+            }
+        }
+
+        private void RenderVolumetricFogPass(SceneFrameContext frameCtx)
+        {
+            var vf = frameCtx.AdvancedPostFx.VolumetricFog;
+            if (!vf.IsActive || !frameCtx.Options.EnableFog)
+            {
+                return;
+            }
+
+            bool useCompute = _device.Capabilities.SupportsCompute;
+            EnsureVolumetricFogResources(useCompute);
+
+            bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
+            float baseExt = 1f / MathF.Max(vf.MeanFreePath, 0.05f);
+            float heightSpan = MathF.Max(vf.MaximumHeight - vf.BaseHeight, 0.01f);
+            float heightFalloffExp = 4.0f / heightSpan;
+            float nearD = MathF.Max(frameCtx.Near, 0.05f);
+            float depthExtent = Math.Clamp(vf.DepthExtent, nearD + 0.5f, MathF.Max(frameCtx.Far, nearD + 1f));
+            float exposureScale = frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f;
+            bool hasUrpShadow = !frameCtx.IsHdrpScene && frameCtx.ShadowActive && _shadowMap.IsValid;
+
+            var cb = new VolumetricFogCb
+            {
+                InvViewProj = frameCtx.InvViewProj,
+                ShadowMatrix = hasUrpShadow ? frameCtx.WorldToShadow0 : Mat4.Identity,
+                CameraPosAndNear = new Vec4(frameCtx.Eye, nearD),
+                Params0 = new Vec4(baseExt, vf.BaseHeight, heightFalloffExp, depthExtent),
+                Params1 = new Vec4(
+                    Math.Clamp(vf.Anisotropy, -0.92f, 0.92f),
+                    Math.Clamp(vf.SliceDistributionUniformity, 0f, 1f),
+                    Math.Clamp(vf.GlobalLightProbeDimmer, 0f, 4f),
+                    hasUrpShadow ? 1f : 0f),
+                AlbedoAndMaxDist = new Vec4(Vec3.Max(vf.AlbedoLinear, Vec3.Zero), MathF.Max(vf.MaxFogDistance, nearD + 0.5f)),
+                MainLightDirAndShadow = new Vec4(frameCtx.MainLightDirLH, frameCtx.MainLightShadowStrength),
+                MainLightColorAndExposure = new Vec4(frameCtx.MainLightColorLinear, exposureScale),
+                AmbientColor = new Vec4(frameCtx.AmbientEquatorLinear, 1f),
+                GridDims = new Vec4(VolumetricFogGridW, VolumetricFogGridH, VolumetricFogGridD, 1f / VolumetricFogGridD),
+                ScreenAndOrtho = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, isOrtho ? 1f : 0f)
+            };
+            _device.UpdateBuffer<VolumetricFogCb>(_volumetricFogCb, [cb]);
+
+            _device.ClearBindings();
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+
+            if (useCompute)
+            {
+                _device.BindComputePipeline(_volumetricFogInjectPipeline);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, VolumetricFogCb.Slot, _volumetricFogCb);
+                _device.SetTexture(ShaderPreviewProgramKind.Compute, 0, hasUrpShadow ? _shadowMap : EnsureHdrpBlack2D());
+                _device.SetSampler(ShaderPreviewProgramKind.Compute, 0, _depthCopy.Sampler);
+                _device.SetComputeOutput(0, _volumetricFogFroxel3D);
+                _device.Dispatch((uint)((VolumetricFogGridW + 7) >> 3), (uint)((VolumetricFogGridH + 7) >> 3), 1u);
+                _device.SetComputeOutput(0, default(GpuTextureHandle));
+                _device.ClearBindings();
+
+                _device.SetRenderPass(new PreviewRenderPassDesc(
+                    ColorTarget: _target,
+                    DepthTarget: default,
+                    Pipeline: _volumetricFogApplyPipeline,
+                    ViewportX: 0,
+                    ViewportY: 0,
+                    ViewportWidth: frameCtx.Width,
+                    ViewportHeight: frameCtx.Height));
+                _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, VolumetricFogCb.Slot, _volumetricFogCb);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _volumetricFogFroxel3D);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
+                _device.DrawVertices(3);
+                _device.ClearBindings();
+                LastFrameVolumetricFogUsedCompute = true;
+            }
+            else
+            {
+                _device.SetRenderPass(new PreviewRenderPassDesc(
+                    ColorTarget: _target,
+                    DepthTarget: default,
+                    Pipeline: _volumetricFogRaymarchPipeline,
+                    ViewportX: 0,
+                    ViewportY: 0,
+                    ViewportWidth: frameCtx.Width,
+                    ViewportHeight: frameCtx.Height));
+                _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, VolumetricFogCb.Slot, _volumetricFogCb);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+                _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
+                _device.DrawVertices(3);
+                _device.ClearBindings();
+                LastFrameVolumetricFogUsedCompute = false;
+            }
+
+            LastFrameVolumetricFogActive = true;
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        // --- 5E. Depth of Field (Gaussian, Physical Bokeh, HDRP Manual) ---
+
+        private void EnsureAdvancedDofResources()
+        {
+            EnsureFullscreenPostPipelines();
+            if (_advDofInitialized)
+            {
+                return;
+            }
+            _advDofPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedDofPsBytecode);
+            _advDofCb = _device.CreateBuffer<AdvancedDofCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _advDofInitialized = true;
+        }
+
+        private void RenderAdvancedDofPass(SceneFrameContext frameCtx)
+        {
+            var dof = frameCtx.AdvancedPostFx.DepthOfField;
+            if (!dof.IsActive)
+            {
+                return;
+            }
+
+            EnsureAdvancedDofResources();
+            _device.ClearBindings();
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+
+            bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
+            Vec4 params0;
+            Vec4 params2 = default;
+            Vec4 params4 = new(0f, 0f, isOrtho ? 1f : 0f, 0f);
+
+            if (dof.Mode == AdvancedDofMode.Gaussian)
+            {
+                float start = MathF.Max(0f, dof.GaussianStart);
+                float end = MathF.Max(start + 1e-3f, dof.GaussianEnd);
+                float maxBlurPx = Math.Clamp(dof.GaussianMaxRadius * 8f, 0.5f, 32f);
+                params0 = new Vec4(1f, start, 1f / (end - start), maxBlurPx);
+            }
+            else if (dof.Mode == AdvancedDofMode.Bokeh)
+            {
+                float focus = MathF.Max(0.05f, dof.FocusDistance);
+                float fMeters = Math.Clamp(dof.FocalLength, 1f, 300f) * 0.001f;
+                float aperture = Math.Clamp(dof.Aperture, 0.5f, 32f);
+                float cocScale = Math.Clamp((fMeters * fMeters) / (aperture * MathF.Max(focus - fMeters, 0.05f) * 0.024f) * 6f, 0.1f, 8f);
+                float maxBlurPx = Math.Clamp(12f * MathF.Min(cocScale, 2f), 2f, 28f);
+                params0 = new Vec4(2f, focus, cocScale, maxBlurPx);
+            }
+            else
+            {
+                float nearMax = Math.Clamp(dof.NearMaxBlur, 0f, 32f);
+                float farMax = Math.Clamp(dof.FarMaxBlur, 0f, 32f);
+                params0 = new Vec4(3f, 0f, 0f, MathF.Max(nearMax, farMax));
+                params2 = new Vec4(dof.NearFocusStart, dof.NearFocusEnd, dof.FarFocusStart, dof.FarFocusEnd);
+                params4 = new Vec4(nearMax, farMax, isOrtho ? 1f : 0f, 0f);
+            }
+
+            var cb = new AdvancedDofCb
+            {
+                Params0 = params0,
+                Params1 = new Vec4(1f / frameCtx.Width, 1f / frameCtx.Height, frameCtx.Near, frameCtx.Far),
+                Params2 = params2,
+                ZBufferParams = ReversedDepthParameters(frameCtx.Near, frameCtx.Far),
+                Params4 = params4
+            };
+            _device.UpdateBuffer<AdvancedDofCb>(_advDofCb, [cb]);
+
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: _advDofPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: frameCtx.Width,
+                ViewportHeight: frameCtx.Height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedDofCb.Slot, _advDofCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        // --- 5F. Camera Velocity Motion Blur ---
+
+        private void EnsureAdvancedMotionBlurResources()
+        {
+            EnsureFullscreenPostPipelines();
+            if (_advMotionBlurInitialized)
+            {
+                return;
+            }
+            _advMotionBlurPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedMotionBlurPsBytecode);
+            _advMotionBlurCb = _device.CreateBuffer<AdvancedMotionBlurCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _advMotionBlurInitialized = true;
+        }
+
+        private void RenderAdvancedMotionBlurPass(SceneFrameContext frameCtx)
+        {
+            var mb = frameCtx.AdvancedPostFx.MotionBlur;
+            if (!mb.IsActive)
+            {
+                return;
+            }
+
+            bool hasExplicit = mb.ExplicitScreenVelocity.LengthSquared() > 1e-8f;
+            if (!_hasPrevFrameViewProj && !hasExplicit)
+            {
+                return;
+            }
+
+            // Skip camera-reprojection velocity on massive teleport cuts (> 100 units) unless explicit velocity is provided.
+            Mat4 prevVp = _hasPrevFrameViewProj && Vec3.DistanceSquared(frameCtx.Eye, _prevFrameEye) < 10000f
+                ? _prevFrameViewProj
+                : frameCtx.ViewProj;
+
+            if (!hasExplicit && prevVp == frameCtx.ViewProj)
+            {
+                return;
+            }
+
+            EnsureAdvancedMotionBlurResources();
+            _device.ClearBindings();
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+
+            var cb = new AdvancedMotionBlurCb
+            {
+                InvViewProj = frameCtx.InvViewProj,
+                PrevViewProj = prevVp,
+                Params0 = new Vec4(
+                    Math.Clamp(mb.Intensity, 0f, 4f),
+                    Math.Clamp(mb.Clamp, 1e-4f, 0.25f),
+                    9f,
+                    Math.Clamp(mb.MinimumVelocity, 0f, 0.1f)),
+                Params1 = new Vec4(
+                    1f / frameCtx.Width,
+                    1f / frameCtx.Height,
+                    Math.Clamp(mb.ExplicitScreenVelocity.X, -0.25f, 0.25f),
+                    Math.Clamp(mb.ExplicitScreenVelocity.Y, -0.25f, 0.25f))
+            };
+            _device.UpdateBuffer<AdvancedMotionBlurCb>(_advMotionBlurCb, [cb]);
+
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: _advMotionBlurPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: frameCtx.Width,
+                ViewportHeight: frameCtx.Height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedMotionBlurCb.Slot, _advMotionBlurCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        // --- 5G. Split Toning (URP + HDRP Parity) ---
+
+        private void EnsureAdvancedSplitToningResources()
+        {
+            EnsureFullscreenPostPipelines();
+            if (_advSplitToningInitialized)
+            {
+                return;
+            }
+            _advSplitToningPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedSplitToningPsBytecode);
+            _advSplitToningCb = _device.CreateBuffer<AdvancedSplitToningCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _advSplitToningInitialized = true;
+        }
+
+        private void RenderAdvancedSplitToningPass(SceneFrameContext frameCtx)
+        {
+            var st = frameCtx.AdvancedPostFx.SplitToning;
+            if (!st.IsActive)
+            {
+                return;
+            }
+
+            EnsureAdvancedSplitToningResources();
+            _device.ClearBindings();
+            _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
+
+            var cb = new AdvancedSplitToningCb
+            {
+                ShadowsAndBalance = new Vec4(
+                    Vec3.Clamp(st.ShadowsColor, Vec3.Zero, Vec3.One),
+                    Math.Clamp(st.Balance * 0.01f, -1f, 1f)),
+                HighlightsAndFlag = new Vec4(
+                    Vec3.Clamp(st.HighlightsColor, Vec3.Zero, Vec3.One),
+                    1f)
+            };
+            _device.UpdateBuffer<AdvancedSplitToningCb>(_advSplitToningCb, [cb]);
+
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _target,
+                DepthTarget: default,
+                Pipeline: _advSplitToningPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: frameCtx.Width,
+                ViewportHeight: frameCtx.Height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedSplitToningCb.Slot, _advSplitToningCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        // --- 5H. Final Secondary Uber PostFX (Lens Distortion + Chromatic Aberration + Film Grain) ---
+
+        private void EnsureAdvancedFinalPostFxResources(int width, int height)
+        {
+            EnsureFullscreenPostPipelines();
+            if (!_advFinalPostFxInitialized)
+            {
+                _advFinalPostFxPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedFinalPostFxPsBytecode);
+                _advFinalPostFxCb = _device.CreateBuffer<AdvancedFinalPostFxCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _advFinalPostFxInitialized = true;
+            }
+            if (!_advPostFxLdrScratch.IsValid || _advPostFxLdrWidth != width || _advPostFxLdrHeight != height)
+            {
+                ReleaseTexture(_advPostFxLdrScratch);
+                _advPostFxLdrScratch = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: width,
+                    Height: height,
+                    Format: PreviewTextureFormat.Rgba8Unorm,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _advPostFxLdrWidth = width;
+                _advPostFxLdrHeight = height;
+            }
+        }
+
+        private void RunAdvancedFinalPostFxPass(
+            GpuTextureHandle ldrSource,
+            GpuTextureHandle presentDestination,
+            int width,
+            int height,
+            SceneFrameContext frameCtx)
+        {
+            var ld = frameCtx.AdvancedPostFx.LensDistortion;
+            var ca = frameCtx.AdvancedPostFx.ChromaticAberration;
+            var fg = frameCtx.AdvancedPostFx.FilmGrain;
+
+            float intensity100 = ld.IsActive ? Math.Clamp(ld.Intensity, -1f, 1f) * 100f : 0f;
+            float amount = 1.6f * MathF.Max(MathF.Abs(intensity100), 1f);
+            float theta = (MathF.PI / 180f) * MathF.Min(160f, amount);
+            float sigma = 2f * MathF.Tan(theta * 0.5f);
+            float invScale = 1f / Math.Clamp(ld.Scale, 0.01f, 5f);
+            float lensP2X = intensity100 >= 0f ? theta : (1f / MathF.Max(theta, 1e-5f));
+
+            float cx = float.IsFinite(ld.Center.X) ? ld.Center.X * 2f - 1f : 0f;
+            float cy = float.IsFinite(ld.Center.Y) ? ld.Center.Y * 2f - 1f : 0f;
+            float xMult = Math.Clamp(ld.XMultiplier, 0f, 1f);
+            float yMult = Math.Clamp(ld.YMultiplier, 0f, 1f);
+            float seed = float.IsFinite(frameCtx.Time) ? MathF.Floor(frameCtx.Time * 24f) * 0.137f : 0f;
+
+            var cb = new AdvancedFinalPostFxCb
+            {
+                LensP1 = new Vec4(cx, cy, MathF.Max(xMult, 1e-4f), MathF.Max(yMult, 1e-4f)),
+                LensP2 = new Vec4(lensP2X, sigma, invScale, intensity100),
+                CaAndGrain0 = new Vec4(
+                    ca.IsActive ? Math.Clamp(ca.Intensity, 0f, 2f) : 0f,
+                    fg.IsActive ? Math.Clamp(fg.Intensity, 0f, 2f) : 0f,
+                    Math.Clamp(fg.Response, 0f, 1f),
+                    fg.GrainScalePixels),
+                ScreenAndSeed = new Vec4(width, height, seed, ld.IsActive ? 1f : 0f)
+            };
+            _device.UpdateBuffer<AdvancedFinalPostFxCb>(_advFinalPostFxCb, [cb]);
+
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: presentDestination,
+                DepthTarget: default,
+                Pipeline: _advFinalPostFxPipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: width,
+                ViewportHeight: height));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedFinalPostFxCb.Slot, _advFinalPostFxCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, ldrSource);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+            LastFrameAdvancedPostFxPassCount++;
+        }
+
+        private byte[] ExecuteGpuTonemapWithFinalPostFxAndPresent(
+            GpuTextureHandle hdrTarget,
+            int width,
+            int height,
+            long frameId,
+            Scene3DShaderRenderOptions options,
+            SceneFrameContext frameCtx,
+            bool useUrpExtendedPostFx,
+            Scene3DCameraColor? urpEvaluatedColor,
+            out nint sharedHandle,
+            out int presentSlotIndex)
+        {
+            EnsureAdvancedFinalPostFxResources(width, height);
+
+            // Step 1: Run exact tonemap resolve into _advPostFxLdrScratch (Rgba8Unorm)
+            if (frameCtx.HasHdrpVolumeState)
+            {
+                EnsureHdrpTonemapPipeline();
+                var cb = BuildHdrpTonemapCb(frameCtx, width, height, out var bloomTex, out var autoExpTex);
+                if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
+                {
+                    _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
+                    _hdrpCameraColorLast = cb;
+                }
+                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, _advPostFxLdrScratch, width, height);
+            }
+            else if (useUrpExtendedPostFx && urpEvaluatedColor.HasValue)
+            {
+                EnsureHdrpTonemapPipeline();
+                var cb = BuildUrpTonemapCb(frameCtx, urpEvaluatedColor.Value, width, height, out var bloomTex, out var autoExpTex);
+                if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
+                {
+                    _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
+                    _hdrpCameraColorLast = cb;
+                }
+                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, _advPostFxLdrScratch, width, height);
+            }
+            else
+            {
+                EnsureFullscreenPostPipelines();
+                var parameters = urpEvaluatedColor?.ShaderParameters ?? default;
+                if (parameters != _cameraColorParameters)
+                {
+                    _device.UpdateBuffer<Vec4>(_cameraColorBuffer, [parameters]);
+                    _cameraColorParameters = parameters;
+                }
+                RunAcesTonemapPass(hdrTarget, _advPostFxLdrScratch, width, height);
+            }
+
+            // Step 2: Run Lens Distortion + Chromatic Aberration + Film Grain directly into present target
+            bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
+
+            sharedHandle = 0;
+            presentSlotIndex = -1;
+
+            if (_presentIsShared)
+            {
+                int slot = _nextPresentSlot;
+                GpuTextureHandle targetSlot = _presentSlots[slot];
+                bool acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
+                if (!acquired)
+                {
+                    slot ^= 1;
+                    targetSlot = _presentSlots[slot];
+                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
+                }
+                if (!acquired)
+                {
+                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 16);
+                }
+
+                if (acquired)
+                {
+                    _nextPresentSlot = slot ^ 1;
+                    try
+                    {
+                        RunAdvancedFinalPostFxPass(_advPostFxLdrScratch, targetSlot, width, height, frameCtx);
+                        sharedHandle = _presentSlotHandles[slot];
+                        presentSlotIndex = slot;
+
+                        if (options.RequireCpuReadback)
+                        {
+                            byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
+                            SwizzleBgraToRgbaInPlace(bgra);
+                            return bgra;
+                        }
+
+                        return Array.Empty<byte>();
+                    }
+                    finally
+                    {
+                        _device.ReleaseSharedTexture(targetSlot);
+                        _device.Flush();
+                    }
+                }
+            }
+
+            if (requestShared)
+            {
+                throw new InvalidOperationException(
+                    "D3D11 shared present could not acquire either keyed-mutex slot. " +
+                    "Zero-copy presentation is fail-closed and will not read pixels back to CPU.");
+            }
+
+            if (!_presentReadbackTarget.IsValid || _presentWidth != width || _presentHeight != height)
+            {
+                ReleaseTexture(_presentReadbackTarget);
+                _presentReadbackTarget = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: width,
+                    Height: height,
+                    Format: PreviewTextureFormat.Rgba8Unorm,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+            }
+
+            RunAdvancedFinalPostFxPass(_advPostFxLdrScratch, _presentReadbackTarget, width, height, frameCtx);
+            return (options.RequireCpuReadback || options.UseSharedPresent)
+                ? ReadPresentPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm, options.ReuseReadbackBuffer)
+                : Array.Empty<byte>();
+        }
+
+        private void DisposeAdvancedPostFxAndEffectsResources()
+        {
+            ReleaseBuffer(_advDofCb);
+            _advDofPipeline = default;
+            _advDofCb = default;
+            _advDofInitialized = false;
+
+            ReleaseBuffer(_advMotionBlurCb);
+            _advMotionBlurPipeline = default;
+            _advMotionBlurCb = default;
+            _advMotionBlurInitialized = false;
+            _hasPrevFrameViewProj = false;
+
+            ReleaseBuffer(_advSplitToningCb);
+            _advSplitToningPipeline = default;
+            _advSplitToningCb = default;
+            _advSplitToningInitialized = false;
+
+            ReleaseTexture(_advPostFxLdrScratch);
+            ReleaseBuffer(_advFinalPostFxCb);
+            _advFinalPostFxPipeline = default;
+            _advFinalPostFxCb = default;
+            _advPostFxLdrScratch = default;
+            _advPostFxLdrWidth = 0;
+            _advPostFxLdrHeight = 0;
+            _advFinalPostFxInitialized = false;
+
+            ReleaseBuffer(_advSsrCb);
+            _advSsrPipeline = default;
+            _advSsrCb = default;
+            _advSsrInitialized = false;
+
+            ReleaseTexture(_planarReflColor);
+            ReleaseTexture(_planarReflDepth);
+            ReleaseBuffer(_advPlanarCompositeCb);
+            _planarReflColor = default;
+            _planarReflDepth = default;
+            _planarReflSize = 0;
+            _advPlanarCompositePipeline = default;
+            _advPlanarCompositeCb = default;
+            _advPlanarInitialized = false;
+            _planarDrawsScratch.Clear();
+            _planarTransparentScratch.Clear();
+            _planarRenderedScratch.Reset();
+
+            ReleaseTexture(_volumetricFogFroxel3D);
+            ReleaseBuffer(_volumetricFogCb);
+            _volumetricFogFroxel3D = default;
+            _volumetricFogInjectPipeline = default;
+            _volumetricFogApplyPipeline = default;
+            _volumetricFogRaymarchPipeline = default;
+            _volumetricFogCb = default;
+            _volumetricFogComputeInitialized = false;
+            _volumetricFogRaymarchInitialized = false;
+
+            ReleaseTexture(_apvShL0Tex);
+            ReleaseTexture(_apvShL1XTex);
+            ReleaseTexture(_apvShL1YTex);
+            ReleaseTexture(_apvShL1ZTex);
+            ReleaseBuffer(_advApvApplyCb);
+            _advApvApplyPipeline = default;
+            _advApvApplyCb = default;
+            _apvShL0Tex = default;
+            _apvShL1XTex = default;
+            _apvShL1YTex = default;
+            _apvShL1ZTex = default;
+            _apvUploadedGeneration = -1;
+            _advApvInitialized = false;
         }
     }
 }

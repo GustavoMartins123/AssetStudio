@@ -154,6 +154,22 @@ internal static class VolumetricCameraPreview
         return shaders;
     }
 
+    internal static NumericsVector4 ComputeHenyeyGreensteinPhase(float anisotropy)
+    {
+        float g = float.IsFinite(anisotropy) ? Math.Clamp(anisotropy, -0.9999f, 0.9999f) : 0f;
+        float g2 = g * g;
+        return new NumericsVector4(1f / (4f * MathF.PI), 1f - g2, 1f + g2, 2f * g);
+    }
+
+    internal static float EvaluateHenyeyGreensteinNormalized(float cosTheta, float anisotropy)
+    {
+        float g = float.IsFinite(anisotropy) ? Math.Clamp(anisotropy, -0.92f, 0.92f) : 0f;
+        float g2 = g * g;
+        float c = float.IsFinite(cosTheta) ? Math.Clamp(cosTheta, -1f, 1f) : 0f;
+        float denom = MathF.Max(1f + g2 - 2f * g * c, 1e-3f);
+        return (1f - g2) / MathF.Pow(denom, 1.5f);
+    }
+
     private static void BindScattering(LegacyShaderPreviewPass pass, Dictionary<string, NumericsVector4> values)
     {
         // Hx exposes one Henyey–Greenstein coefficient vector per lobe. The first has no ordinal.
@@ -169,8 +185,7 @@ internal static class VolumetricCameraPreview
             if (!suffix.IsEmpty && !int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out lobe)) continue;
             if (lobe < 1 || lobe > anisotropies.Length)
                 throw new NotSupportedException($"Unknown scattering lobe '{parameter.Name}' in '{pass.ShaderName}'.");
-            float g = anisotropies[lobe - 1];
-            values[parameter.Name] = new(1 / (4 * MathF.PI), 1 - g * g, 1 + g * g, 2 * g);
+            values[parameter.Name] = ComputeHenyeyGreensteinPhase(anisotropies[lobe - 1]);
         }
     }
 
