@@ -14,7 +14,9 @@ internal readonly record struct VulkanContextOptions(
     bool DisablePartiallyBoundDescriptors = false,
     bool DisableUpdateAfterBindDescriptors = false,
     bool DisableAsyncCompute = false,
-    bool DisableDrawIndirectFirstInstance = false);
+    bool DisableDrawIndirectFirstInstance = false,
+    bool DisableZeroCopyPresentation = false,
+    long? PreferredAdapterLuid = null);
 
 internal readonly record struct VulkanDescriptorCounts(
     uint UniformBuffers,
@@ -61,7 +63,11 @@ internal readonly record struct VulkanContextCapabilities(
     bool SupportsVariableDescriptorCount = false,
     int MaxBindlessTextures = 0,
     uint MaxDrawIndirectCount = 0,
-    bool SupportsShaderOutputLayer = false);
+    bool SupportsShaderOutputLayer = false,
+    bool SupportsZeroCopyPresentation = false,
+    PreviewZeroCopyHandleType ZeroCopyHandleType = PreviewZeroCopyHandleType.None,
+    bool SupportsZeroCopyExternalSemaphores = false,
+    bool SupportsDmaBufExport = false);
 
 /// <summary>
 /// Headless Vulkan 1.1+ logical device context (zero window/surface extensions required).
@@ -74,20 +80,25 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal const string ForceSoftwareEnvVar = "ASSETSTUDIO_VULKAN_SOFTWARE";
     private const int VK_ERROR_FRAGMENTED_POOL = -12;
 
+    private const int CommandRingSlots = 2;
+
     private readonly object _sync = new();
     private readonly List<ulong> _descriptorPools = new();
-    private readonly List<ulong> _transientDescriptorPools = new();
+    private readonly List<ulong>[] _transientDescriptorPoolsBySlot = [new List<ulong>(), new List<ulong>()];
     private readonly List<ulong> _updateAfterBindPools = new();
-    private int _activeTransientPoolIndex;
-    private int _usedTransientPoolCount;
+    private readonly int[] _activeTransientPoolIndexBySlot = new int[CommandRingSlots];
+    private readonly int[] _usedTransientPoolCountBySlot = new int[CommandRingSlots];
     private readonly nint _instance;
     private readonly nint _physicalDevice;
     private readonly nint _device;
     private readonly nint _queue;
     private readonly uint _queueFamilyIndex;
     private readonly ulong _commandPool;
-    private readonly nint _commandBuffer;
-    private readonly ulong _submitFence;
+    private readonly nint[] _commandBuffers;
+    private readonly ulong[] _submitFences;
+    private readonly bool[] _slotInFlight = new bool[CommandRingSlots];
+    private readonly ulong[] _slotBatchSeq = new ulong[CommandRingSlots];
+    private int _activeCommandSlot;
     private readonly ulong _pipelineCache;
     private readonly VkPhysicalDeviceMemoryProperties _memoryProperties;
     private readonly InstanceDispatch _inst;
@@ -106,6 +117,7 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal InstanceDispatch InstanceApi => _inst;
     internal DeviceDispatch Api => _dev;
     internal VulkanContextCapabilities Capabilities { get; }
+    internal VulkanZeroCopyCapabilities ZeroCopyCapabilities { get; }
     internal long SubmissionCount => _submissionCount;
     internal long GpuWaitCount => _gpuWaitCount;
     internal void ResetCounters() { _submissionCount = 0; _gpuWaitCount = 0; }
@@ -119,11 +131,12 @@ internal sealed unsafe class VulkanContext : IDisposable
         nint queue,
         uint queueFamilyIndex,
         ulong commandPool,
-        nint commandBuffer,
-        ulong submitFence,
+        nint[] commandBuffers,
+        ulong[] submitFences,
         ulong pipelineCache,
         VkPhysicalDeviceMemoryProperties memoryProperties,
-        VulkanContextCapabilities capabilities)
+        VulkanContextCapabilities capabilities,
+        VulkanZeroCopyCapabilities zeroCopyCapabilities)
     {
         _instance = instance;
         _inst = inst;
@@ -133,11 +146,12 @@ internal sealed unsafe class VulkanContext : IDisposable
         _queue = queue;
         _queueFamilyIndex = queueFamilyIndex;
         _commandPool = commandPool;
-        _commandBuffer = commandBuffer;
-        _submitFence = submitFence;
+        _commandBuffers = commandBuffers;
+        _submitFences = submitFences;
         _pipelineCache = pipelineCache;
         _memoryProperties = memoryProperties;
         Capabilities = capabilities;
+        ZeroCopyCapabilities = zeroCopyCapabilities;
     }
 
     internal static bool IsAvailable(out string? reason, bool? forceSoftware = null)
@@ -193,6 +207,8 @@ internal sealed unsafe class VulkanContext : IDisposable
 
         bool hasPortabilityEnumeration = false;
         bool hasGetPhysicalDeviceProps2Ext = false;
+        bool hasExtMemCapsExt = false;
+        bool hasExtSemCapsExt = false;
         if (enumerateInstanceExt != null)
         {
             uint extCount = 0;
@@ -214,6 +230,14 @@ internal sealed unsafe class VulkanContext : IDisposable
                             {
                                 hasGetPhysicalDeviceProps2Ext = true;
                             }
+                            else if (extName.Equals(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME, StringComparison.Ordinal))
+                            {
+                                hasExtMemCapsExt = true;
+                            }
+                            else if (extName.Equals(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME, StringComparison.Ordinal))
+                            {
+                                hasExtSemCapsExt = true;
+                            }
                         }
                     }
                 }
@@ -225,9 +249,9 @@ internal sealed unsafe class VulkanContext : IDisposable
         nint device = 0;
         DeviceDispatch? dev = null;
         ulong commandPool = 0;
-        ulong submitFence = 0;
+        var submitFences = new ulong[CommandRingSlots];
         ulong pipelineCache = 0;
-        var stringAllocs = new List<nint>(8);
+        var stringAllocs = new List<nint>(16);
 
         try
         {
@@ -243,11 +267,13 @@ internal sealed unsafe class VulkanContext : IDisposable
                 ApiVersion = targetApiVersion
             };
 
-            var instExtList = new List<string>(2);
+            var instExtList = new List<string>(4);
             if (hasPortabilityEnumeration) instExtList.Add(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-            if (targetApiVersion < VK_API_VERSION_1_1 && hasGetPhysicalDeviceProps2Ext)
+            if (targetApiVersion < VK_API_VERSION_1_1)
             {
-                instExtList.Add(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+                if (hasGetPhysicalDeviceProps2Ext) instExtList.Add(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+                if (hasExtMemCapsExt) instExtList.Add(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
+                if (hasExtSemCapsExt) instExtList.Add(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
             }
             byte** enabledInstExts = null;
             if (instExtList.Count > 0)
@@ -296,6 +322,7 @@ internal sealed unsafe class VulkanContext : IDisposable
                     inst,
                     physicalDevices,
                     preferSoftware,
+                    options.PreferredAdapterLuid,
                     out nint physicalDevice,
                     out uint queueFamilyIndex,
                     out bool supportsComputeQueue,
@@ -475,6 +502,34 @@ internal sealed unsafe class VulkanContext : IDisposable
                 }
             }
 
+            if (!options.DisableZeroCopyPresentation)
+            {
+                void AddDevExtIfPresent(string extName)
+                {
+                    if (deviceExtensions.Contains(extName) && !enabledDeviceExts.Contains(extName))
+                    {
+                        enabledDeviceExts.Add(extName);
+                    }
+                }
+
+                AddDevExtIfPresent(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+                AddDevExtIfPresent(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+                AddDevExtIfPresent(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+                AddDevExtIfPresent(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
+
+                if (OperatingSystem.IsWindows())
+                {
+                    AddDevExtIfPresent(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+                    AddDevExtIfPresent(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+                }
+                else if (OperatingSystem.IsLinux())
+                {
+                    AddDevExtIfPresent(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+                    AddDevExtIfPresent(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+                    AddDevExtIfPresent(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+                }
+            }
+
             byte** ppDevExts = null;
             if (enabledDeviceExts.Count > 0)
             {
@@ -517,16 +572,24 @@ internal sealed unsafe class VulkanContext : IDisposable
                 SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                 CommandPool = commandPool,
                 Level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                CommandBufferCount = 1
+                CommandBufferCount = CommandRingSlots
             };
-            nint commandBuffer = 0;
-            CheckResult(dev.AllocateCommandBuffers(device, &cmdAllocInfo, &commandBuffer), "vkAllocateCommandBuffers");
+            var commandBuffers = new nint[CommandRingSlots];
+            fixed (nint* pCmds = commandBuffers)
+            {
+                CheckResult(dev.AllocateCommandBuffers(device, &cmdAllocInfo, pCmds), "vkAllocateCommandBuffers");
+            }
 
             var fenceInfo = new VkFenceCreateInfo
             {
                 SType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
             };
-            CheckResult(dev.CreateFence(device, &fenceInfo, null, &submitFence), "vkCreateFence");
+            for (int i = 0; i < CommandRingSlots; i++)
+            {
+                ulong f = 0;
+                CheckResult(dev.CreateFence(device, &fenceInfo, null, &f), "vkCreateFence");
+                submitFences[i] = f;
+            }
 
             var cacheInfo = new VkPipelineCacheCreateInfo
             {
@@ -537,9 +600,18 @@ internal sealed unsafe class VulkanContext : IDisposable
             VkPhysicalDeviceMemoryProperties memProps = default;
             inst.GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
 
+            var enabledExtSet = new HashSet<string>(enabledDeviceExts, StringComparer.Ordinal);
+            var zeroCopyCaps = VulkanZeroCopyInterop.ProbeCapabilities(
+                inst,
+                physicalDevice,
+                dev,
+                enabledExtSet,
+                options.DisableZeroCopyPresentation);
+
             var caps = BuildCapabilities(inst, physicalDevice, selectedProps, enabledFeatures, supportsComputeQueue,
                 supportsMirrorClamp, bindless, counted && dev.CmdDrawIndexedIndirectCount != null, asyncCompute,
-                partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer);
+                partiallyBound, updateAfterBind, variableCount, indexingProps, hasIndexingProps, shaderOutputLayer,
+                zeroCopyCaps);
 
             var ctx = new VulkanContext(
                 instance,
@@ -550,15 +622,19 @@ internal sealed unsafe class VulkanContext : IDisposable
                 queue,
                 queueFamilyIndex,
                 commandPool,
-                commandBuffer,
-                submitFence,
+                commandBuffers,
+                submitFences,
                 pipelineCache,
                 memProps,
-                caps);
+                caps,
+                zeroCopyCaps);
 
-            // Create initial descriptor pools eagerly (persistent + fast resettable transient batch pool)
+            // Create initial descriptor pools eagerly (persistent + fast resettable transient batch pools per ring slot)
             ctx.CreateDescriptorPoolInternal(default);
-            ctx.CreateTransientDescriptorPoolInternal(default);
+            for (int i = 0; i < CommandRingSlots; i++)
+            {
+                ctx.CreateTransientDescriptorPoolInternal(i, default);
+            }
             return ctx;
         }
         catch
@@ -567,7 +643,10 @@ internal sealed unsafe class VulkanContext : IDisposable
             {
                 _ = dev.DeviceWaitIdle(device);
                 if (pipelineCache != 0) dev.DestroyPipelineCache(device, pipelineCache, null);
-                if (submitFence != 0) dev.DestroyFence(device, submitFence, null);
+                for (int i = 0; i < submitFences.Length; i++)
+                {
+                    if (submitFences[i] != 0) dev.DestroyFence(device, submitFences[i], null);
+                }
                 if (commandPool != 0) dev.DestroyCommandPool(device, commandPool, null);
                 dev.DestroyDevice(device, null);
             }
@@ -594,6 +673,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         InstanceDispatch inst,
         nint[] physicalDevices,
         bool preferSoftware,
+        long? preferredAdapterLuid,
         out nint selectedDevice,
         out uint selectedQueueFamily,
         out bool selectedSupportsCompute,
@@ -682,6 +762,21 @@ internal sealed unsafe class VulkanContext : IDisposable
             if (features.TessellationShader != 0) score += 20;
             if (features.IndependentBlend != 0) score += 10;
 
+            if (preferredAdapterLuid.HasValue && preferredAdapterLuid.Value != 0L)
+            {
+                VulkanZeroCopyInterop.QueryPhysicalDeviceIdentity(
+                    inst,
+                    candidate,
+                    out _,
+                    out _,
+                    out long candidateLuid,
+                    out bool candidateLuidValid);
+                if (candidateLuidValid && candidateLuid == preferredAdapterLuid.Value)
+                {
+                    score += 10000;
+                }
+            }
+
             if (score > bestScore)
             {
                 bestScore = score;
@@ -730,7 +825,8 @@ internal sealed unsafe class VulkanContext : IDisposable
         bool partiallyBound, bool updateAfterBind, bool variableCount,
         in VkPhysicalDeviceDescriptorIndexingProperties indexingProps,
         bool hasIndexingProps,
-        bool supportsShaderOutputLayer)
+        bool supportsShaderOutputLayer,
+        VulkanZeroCopyCapabilities zeroCopyCaps)
     {
         string deviceName = ReadFixedUtf8(props.DeviceName, 256);
         bool isSoftware = IsSoftwareDevice(props.DeviceType, deviceName);
@@ -792,7 +888,11 @@ internal sealed unsafe class VulkanContext : IDisposable
             SupportsVariableDescriptorCount: effectiveBindless && variableCount,
             MaxBindlessTextures: maxBindlessTextures,
             MaxDrawIndirectCount: maxDrawIndirectCount,
-            SupportsShaderOutputLayer: supportsShaderOutputLayer);
+            SupportsShaderOutputLayer: supportsShaderOutputLayer,
+            SupportsZeroCopyPresentation: zeroCopyCaps.IsSupported,
+            ZeroCopyHandleType: zeroCopyCaps.PrimaryHandleType,
+            SupportsZeroCopyExternalSemaphores: zeroCopyCaps.SupportsExternalSemaphores,
+            SupportsDmaBufExport: zeroCopyCaps.SupportsDmaBufExport);
     }
 
     private static int ComputeMaxBindlessTextures(
@@ -1108,14 +1208,17 @@ internal sealed unsafe class VulkanContext : IDisposable
 
     internal ulong AllocateTransientDescriptorSet(ulong setLayout, VulkanDescriptorCounts required = default)
     {
+        int slot = _activeCommandSlot;
+        var pools = _transientDescriptorPoolsBySlot[slot];
         while (true)
         {
-            if (_activeTransientPoolIndex >= _transientDescriptorPools.Count)
+            int activeIdx = _activeTransientPoolIndexBySlot[slot];
+            if (activeIdx >= pools.Count)
             {
-                CreateTransientDescriptorPoolInternal(required);
+                CreateTransientDescriptorPoolInternal(slot, required);
             }
 
-            ulong pool = _transientDescriptorPools[_activeTransientPoolIndex];
+            ulong pool = pools[activeIdx];
             ulong layoutLocal = setLayout;
             var allocInfo = new VkDescriptorSetAllocateInfo
             {
@@ -1129,29 +1232,33 @@ internal sealed unsafe class VulkanContext : IDisposable
             int res = _dev.AllocateDescriptorSets(_device, &allocInfo, &set);
             if (res == VK_SUCCESS)
             {
-                if (_usedTransientPoolCount <= _activeTransientPoolIndex)
+                if (_usedTransientPoolCountBySlot[slot] <= activeIdx)
                 {
-                    _usedTransientPoolCount = _activeTransientPoolIndex + 1;
+                    _usedTransientPoolCountBySlot[slot] = activeIdx + 1;
                 }
                 return set;
             }
             if (res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL)
             {
-                _activeTransientPoolIndex++;
+                _activeTransientPoolIndexBySlot[slot]++;
                 continue;
             }
             CheckResult(res, "vkAllocateDescriptorSets(Transient)");
         }
     }
 
-    internal void ResetTransientDescriptorPools()
+    internal void ResetTransientDescriptorPools() => ResetTransientDescriptorPoolsForSlot(_activeCommandSlot);
+
+    private void ResetTransientDescriptorPoolsForSlot(int slot)
     {
-        for (int i = 0; i < _usedTransientPoolCount; i++)
+        var pools = _transientDescriptorPoolsBySlot[slot];
+        int used = _usedTransientPoolCountBySlot[slot];
+        for (int i = 0; i < used; i++)
         {
-            CheckResult(_dev.ResetDescriptorPool(_device, _transientDescriptorPools[i], 0), "vkResetDescriptorPool(Transient)");
+            CheckResult(_dev.ResetDescriptorPool(_device, pools[i], 0), "vkResetDescriptorPool(Transient)");
         }
-        _activeTransientPoolIndex = 0;
-        _usedTransientPoolCount = 0;
+        _activeTransientPoolIndexBySlot[slot] = 0;
+        _usedTransientPoolCountBySlot[slot] = 0;
     }
 
     internal void FreeDescriptorSet(ulong pool, ulong set)
@@ -1191,8 +1298,8 @@ internal sealed unsafe class VulkanContext : IDisposable
     private void CreateDescriptorPoolInternal(VulkanDescriptorCounts required) =>
         _descriptorPools.Add(CreateDescriptorPoolWithFlags(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 512u, required));
 
-    private void CreateTransientDescriptorPoolInternal(VulkanDescriptorCounts required) =>
-        _transientDescriptorPools.Add(CreateDescriptorPoolWithFlags(0u, 1024u, required));
+    private void CreateTransientDescriptorPoolInternal(int slot, VulkanDescriptorCounts required) =>
+        _transientDescriptorPoolsBySlot[slot].Add(CreateDescriptorPoolWithFlags(0u, 1024u, required));
 
     private void CreateUpdateAfterBindPoolInternal(VulkanDescriptorCounts required) =>
         _updateAfterBindPools.Add(CreateDescriptorPoolWithFlags(
@@ -1200,38 +1307,121 @@ internal sealed unsafe class VulkanContext : IDisposable
             256u,
             required));
 
+    internal bool IsBatchSeqInFlight(ulong batchSeq)
+    {
+        if (batchSeq == 0)
+        {
+            return false;
+        }
+        for (int i = 0; i < CommandRingSlots; i++)
+        {
+            if (_slotInFlight[i] && _slotBatchSeq[i] == batchSeq)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal void WaitForBatchSeqIfInFlight(ulong batchSeq)
+    {
+        if (batchSeq == 0)
+        {
+            return;
+        }
+        for (int i = 0; i < CommandRingSlots; i++)
+        {
+            if (_slotInFlight[i] && _slotBatchSeq[i] == batchSeq)
+            {
+                WaitSlotFenceIfInFlight(i);
+            }
+        }
+    }
+
+    internal void WaitAllInFlightSubmits()
+    {
+        for (int i = 0; i < CommandRingSlots; i++)
+        {
+            WaitSlotFenceIfInFlight(i);
+        }
+    }
+
+    private void WaitSlotFenceIfInFlight(int slot)
+    {
+        if (!_slotInFlight[slot])
+        {
+            return;
+        }
+        ulong fence = _submitFences[slot];
+        CheckResult(_dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences(RingSlot)");
+        _gpuWaitCount++;
+        _slotInFlight[slot] = false;
+        _slotBatchSeq[slot] = 0;
+        ResetTransientDescriptorPoolsForSlot(slot);
+    }
+
     internal nint BeginOneShot()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        CheckResult(_dev.ResetCommandBuffer(_commandBuffer, 0), "vkResetCommandBuffer");
+        int slot = _activeCommandSlot;
+        WaitSlotFenceIfInFlight(slot);
+
+        nint cmd = _commandBuffers[slot];
+        CheckResult(_dev.ResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
         var beginInfo = new VkCommandBufferBeginInfo
         {
             SType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             Flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
         };
-        CheckResult(_dev.BeginCommandBuffer(_commandBuffer, &beginInfo), "vkBeginCommandBuffer");
-        return _commandBuffer;
+        CheckResult(_dev.BeginCommandBuffer(cmd, &beginInfo), "vkBeginCommandBuffer");
+        return cmd;
     }
 
-    internal void EndAndSubmitOneShot()
-    {
-        CheckResult(_dev.EndCommandBuffer(_commandBuffer), "vkEndCommandBuffer");
+    internal void EndAndSubmitOneShot(ulong batchSeq = 0) =>
+        EndAndSubmitOneShotWithSync(waitSemaphore: 0UL, waitStageMask: 0u, signalSemaphore: 0UL, waitForFence: true, batchSeq: batchSeq);
 
-        ulong fence = _submitFence;
+    internal void EndAndSubmitOneShotWithSync(ulong waitSemaphore, uint waitStageMask, ulong signalSemaphore, bool waitForFence, ulong batchSeq = 0)
+    {
+        int slot = _activeCommandSlot;
+        nint cmd = _commandBuffers[slot];
+        CheckResult(_dev.EndCommandBuffer(cmd), "vkEndCommandBuffer");
+
+        ulong fence = _submitFences[slot];
         CheckResult(_dev.ResetFences(_device, 1, &fence), "vkResetFences");
 
-        nint cmd = _commandBuffer;
+        ulong localWaitSem = waitSemaphore;
+        uint localWaitStage = waitStageMask != 0 ? waitStageMask : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        ulong localSignalSem = signalSemaphore;
+
         var submit = new VkSubmitInfo
         {
             SType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            WaitSemaphoreCount = localWaitSem != 0 ? 1u : 0u,
+            PWaitSemaphores = localWaitSem != 0 ? &localWaitSem : null,
+            PWaitDstStageMask = localWaitSem != 0 ? &localWaitStage : null,
             CommandBufferCount = 1,
-            PCommandBuffers = &cmd
+            PCommandBuffers = &cmd,
+            SignalSemaphoreCount = localSignalSem != 0 ? 1u : 0u,
+            PSignalSemaphores = localSignalSem != 0 ? &localSignalSem : null
         };
         CheckResult(_dev.QueueSubmit(_queue, 1, &submit, fence), "vkQueueSubmit");
         _submissionCount++;
-        CheckResult(_dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences");
-        _gpuWaitCount++;
+
+        if (waitForFence)
+        {
+            CheckResult(_dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences");
+            _gpuWaitCount++;
+            _slotInFlight[slot] = false;
+            _slotBatchSeq[slot] = 0;
+            ResetTransientDescriptorPoolsForSlot(slot);
+        }
+        else
+        {
+            _slotInFlight[slot] = true;
+            _slotBatchSeq[slot] = batchSeq;
+            _activeCommandSlot = (slot + 1) % CommandRingSlots;
+        }
     }
 
     internal void ExecuteOneShot(Action<nint> recordCommands)
@@ -1335,14 +1525,17 @@ internal sealed unsafe class VulkanContext : IDisposable
                 }
                 _descriptorPools.Clear();
 
-                foreach (ulong pool in _transientDescriptorPools)
+                for (int s = 0; s < CommandRingSlots; s++)
                 {
-                    if (pool != 0)
+                    foreach (ulong pool in _transientDescriptorPoolsBySlot[s])
                     {
-                        _dev.DestroyDescriptorPool(_device, pool, null);
+                        if (pool != 0)
+                        {
+                            _dev.DestroyDescriptorPool(_device, pool, null);
+                        }
                     }
+                    _transientDescriptorPoolsBySlot[s].Clear();
                 }
-                _transientDescriptorPools.Clear();
 
                 foreach (ulong pool in _updateAfterBindPools)
                 {
@@ -1354,7 +1547,10 @@ internal sealed unsafe class VulkanContext : IDisposable
                 _updateAfterBindPools.Clear();
 
                 if (_pipelineCache != 0) _dev.DestroyPipelineCache(_device, _pipelineCache, null);
-                if (_submitFence != 0) _dev.DestroyFence(_device, _submitFence, null);
+                for (int i = 0; i < _submitFences.Length; i++)
+                {
+                    if (_submitFences[i] != 0) _dev.DestroyFence(_device, _submitFences[i], null);
+                }
                 if (_commandPool != 0) _dev.DestroyCommandPool(_device, _commandPool, null);
                 _dev.DestroyDevice(_device, null);
             }

@@ -52,6 +52,8 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
     internal GlDispatchTable Gl { get; }
     internal OpenGlContextCapabilities Capabilities { get; }
+    internal nint NativeDisplayHandle => _platform.NativeDisplayHandle;
+    internal nint GetProcAddress(string name) => _platform.GetProcAddress(name);
 
     private OpenGlOffscreenContext(IPlatformContext platform, GlDispatchTable gl, OpenGlContextCapabilities capabilities)
     {
@@ -74,9 +76,13 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         {
             platform = CreateMacOsContext(preferSoftware);
         }
+        else if (OperatingSystem.IsWindows())
+        {
+            platform = CreateWindowsContext();
+        }
         else
         {
-            throw new PlatformNotSupportedException("Offscreen OpenGL shader preview context supports Linux (EGL/GLX) and macOS (CGL).");
+            throw new PlatformNotSupportedException("Offscreen OpenGL shader preview context supports Linux (EGL/GLX), macOS (CGL), and Windows (WGL).");
         }
 
         try
@@ -376,6 +382,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
     private interface IPlatformContext : IDisposable
     {
         string ApiName { get; }
+        nint NativeDisplayHandle => 0;
         void MakeCurrent();
         void ReleaseCurrent();
         nint GetProcAddress(string name);
@@ -462,6 +469,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private readonly delegate* unmanaged<byte*, nint> _eglGetProcAddress;
 
         public string ApiName { get; }
+        public nint NativeDisplayHandle => _display;
 
         private LinuxEglContext(
             nint glLib, nint display, nint surface, nint context, string apiName,
@@ -827,8 +835,16 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
         private static nint GetEglProc(delegate* unmanaged<byte*, nint> eglGetProcAddress, string name)
         {
+            if (string.IsNullOrEmpty(name) || name.Length >= 128)
+            {
+                return 0;
+            }
             Span<byte> buf = stackalloc byte[128];
             int len = Encoding.ASCII.GetBytes(name, buf);
+            if (len >= buf.Length)
+            {
+                return 0;
+            }
             buf[len] = 0;
             fixed (byte* p = buf)
             {
@@ -1176,8 +1192,16 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
         private static nint GetGlxProc(delegate* unmanaged<byte*, nint> glXGetProcAddress, string name)
         {
+            if (string.IsNullOrEmpty(name) || name.Length >= 128)
+            {
+                return 0;
+            }
             Span<byte> buf = stackalloc byte[128];
             int len = Encoding.ASCII.GetBytes(name, buf);
+            if (len >= buf.Length)
+            {
+                return 0;
+            }
             buf[len] = 0;
             fixed (byte* p = buf)
             {
@@ -1391,5 +1415,324 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
             if (_context != 0) _cglDestroyContext(_context);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Windows: WGL Offscreen Core Profile 4.1+ (Zero Avalonia / OpenTK dependency)
+    // -------------------------------------------------------------------------
+
+    private static IPlatformContext CreateWindowsContext() => WindowsWglContext.Create();
+
+    private sealed class WindowsWglContext : IPlatformContext
+    {
+        private const uint PFD_DRAW_TO_WINDOW = 0x00000004;
+        private const uint PFD_SUPPORT_OPENGL = 0x00000020;
+        private const uint PFD_DOUBLEBUFFER = 0x00000001;
+        private const byte PFD_TYPE_RGBA = 0;
+        private const int WGL_CONTEXT_MAJOR_VERSION_ARB = 0x2091;
+        private const int WGL_CONTEXT_MINOR_VERSION_ARB = 0x2092;
+        private const int WGL_CONTEXT_PROFILE_MASK_ARB = 0x9126;
+        private const int WGL_CONTEXT_CORE_PROFILE_BIT_ARB = 0x00000001;
+
+        private readonly record struct SavedWglState(nint Hdc, nint Hglrc);
+
+        private static readonly object s_wglLock = new();
+        private static nint s_opengl32Lib;
+
+        private readonly nint _opengl32Lib;
+        private readonly nint _hwnd;
+        private readonly nint _hdc;
+        private readonly nint _hglrc;
+        private SavedWglState _savedState;
+        private bool _disposed;
+
+        public string ApiName => "WGL Core";
+
+        private WindowsWglContext(nint opengl32Lib, nint hwnd, nint hdc, nint hglrc)
+        {
+            _opengl32Lib = opengl32Lib;
+            _hwnd = hwnd;
+            _hdc = hdc;
+            _hglrc = hglrc;
+        }
+
+        internal static WindowsWglContext Create()
+        {
+            nint opengl32Lib;
+            lock (s_wglLock)
+            {
+                if (s_opengl32Lib == 0 && !NativeLibrary.TryLoad("opengl32.dll", out s_opengl32Lib))
+                {
+                    throw new DllNotFoundException("opengl32.dll could not be loaded.");
+                }
+                opengl32Lib = s_opengl32Lib;
+            }
+
+            nint hwnd = CreateWindowExW(0, "STATIC", "", 0, 0, 0, 1, 1, 0, 0, 0, 0);
+            if (hwnd == 0)
+            {
+                throw new InvalidOperationException("CreateWindowExW failed for offscreen WGL context.");
+            }
+
+            nint hdc = 0;
+            nint bootstrapRc = 0;
+            nint coreRc = 0;
+            var saved = new SavedWglState(WglGetCurrentDC(), WglGetCurrentContext());
+            try
+            {
+                hdc = GetDC(hwnd);
+                if (hdc == 0)
+                {
+                    throw new InvalidOperationException("GetDC failed for offscreen WGL window.");
+                }
+
+                var pfd = new PixelFormatDescriptor
+                {
+                    Size = (ushort)Marshal.SizeOf<PixelFormatDescriptor>(),
+                    Version = 1,
+                    Flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+                    PixelType = PFD_TYPE_RGBA,
+                    ColorBits = 32,
+                    AlphaBits = 8,
+                    DepthBits = 24,
+                    StencilBits = 8
+                };
+
+                int pixelFormat = ChoosePixelFormat(hdc, ref pfd);
+                if (pixelFormat == 0 || !SetPixelFormat(hdc, pixelFormat, ref pfd))
+                {
+                    throw new InvalidOperationException("ChoosePixelFormat/SetPixelFormat failed for offscreen WGL context.");
+                }
+
+                bootstrapRc = WglCreateContext(hdc);
+                if (bootstrapRc == 0)
+                {
+                    throw new InvalidOperationException("wglCreateContext failed for offscreen WGL bootstrap context.");
+                }
+
+                if (!WglMakeCurrent(hdc, bootstrapRc))
+                {
+                    throw new InvalidOperationException("wglMakeCurrent failed for offscreen WGL bootstrap context.");
+                }
+
+                nint createCtxArbPtr = ResolveWglProc("wglCreateContextAttribsARB");
+                if (createCtxArbPtr != 0)
+                {
+                    var createContextAttribs = (delegate* unmanaged[Stdcall]<nint, nint, int*, nint>)createCtxArbPtr;
+                    ReadOnlySpan<(int Maj, int Min)> versions = [(4, 6), (4, 5), (4, 3), (4, 1)];
+                    int* attribs = stackalloc int[7];
+                    attribs[0] = WGL_CONTEXT_MAJOR_VERSION_ARB;
+                    attribs[2] = WGL_CONTEXT_MINOR_VERSION_ARB;
+                    attribs[4] = WGL_CONTEXT_PROFILE_MASK_ARB;
+                    attribs[5] = WGL_CONTEXT_CORE_PROFILE_BIT_ARB;
+                    attribs[6] = 0;
+
+                    foreach (var (reqMaj, reqMin) in versions)
+                    {
+                        attribs[1] = reqMaj;
+                        attribs[3] = reqMin;
+                        coreRc = createContextAttribs(hdc, 0, attribs);
+                        if (coreRc != 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                nint finalRc;
+                if (coreRc != 0)
+                {
+                    WglMakeCurrent(0, 0);
+                    WglDeleteContext(bootstrapRc);
+                    bootstrapRc = 0;
+                    finalRc = coreRc;
+                    coreRc = 0;
+                }
+                else
+                {
+                    WglMakeCurrent(0, 0);
+                    finalRc = bootstrapRc;
+                    bootstrapRc = 0;
+                }
+
+                if (saved.Hdc != 0 && saved.Hglrc != 0)
+                {
+                    WglMakeCurrent(saved.Hdc, saved.Hglrc);
+                }
+
+                return new WindowsWglContext(opengl32Lib, hwnd, hdc, finalRc);
+            }
+            catch
+            {
+                if (WglGetCurrentContext() == bootstrapRc || WglGetCurrentContext() == coreRc)
+                {
+                    WglMakeCurrent(0, 0);
+                }
+                if (coreRc != 0) WglDeleteContext(coreRc);
+                if (bootstrapRc != 0) WglDeleteContext(bootstrapRc);
+                if (hdc != 0) ReleaseDC(hwnd, hdc);
+                if (hwnd != 0) DestroyWindow(hwnd);
+                if (saved.Hdc != 0 && saved.Hglrc != 0)
+                {
+                    WglMakeCurrent(saved.Hdc, saved.Hglrc);
+                }
+                throw;
+            }
+        }
+
+        private static nint ResolveWglProc(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length >= 128)
+            {
+                return 0;
+            }
+            Span<byte> buf = stackalloc byte[128];
+            int len = Encoding.ASCII.GetBytes(name, buf);
+            if (len >= buf.Length)
+            {
+                return 0;
+            }
+            buf[len] = 0;
+            fixed (byte* ptr = buf)
+            {
+                nint proc = WglGetProcAddress(ptr);
+                // Per WGL spec, invalid return sentinels include 0, 1, 2, 3, and -1.
+                if (proc != 0 && proc != 1 && proc != 2 && proc != 3 && proc != -1)
+                {
+                    return proc;
+                }
+                return 0;
+            }
+        }
+
+        public void MakeCurrent()
+        {
+            _savedState = new SavedWglState(WglGetCurrentDC(), WglGetCurrentContext());
+            if (!WglMakeCurrent(_hdc, _hglrc))
+            {
+                var saved = _savedState;
+                _savedState = default;
+                if (saved.Hdc != 0 && saved.Hglrc != 0)
+                {
+                    WglMakeCurrent(saved.Hdc, saved.Hglrc);
+                }
+                throw new InvalidOperationException("wglMakeCurrent failed for offscreen WGL context.");
+            }
+        }
+
+        public void ReleaseCurrent()
+        {
+            var saved = _savedState;
+            _savedState = default;
+            if (WglGetCurrentContext() == _hglrc)
+            {
+                WglMakeCurrent(0, 0);
+            }
+            if (saved.Hdc != 0 && saved.Hglrc != 0)
+            {
+                WglMakeCurrent(saved.Hdc, saved.Hglrc);
+            }
+        }
+
+        public nint GetProcAddress(string name)
+        {
+            nint proc = ResolveWglProc(name);
+            if (proc != 0)
+            {
+                return proc;
+            }
+            return NativeLibrary.TryGetExport(_opengl32Lib, name, out nint export) ? export : 0;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            if (WglGetCurrentContext() == _hglrc)
+            {
+                WglMakeCurrent(0, 0);
+            }
+            if (_hglrc != 0) WglDeleteContext(_hglrc);
+            if (_hdc != 0) ReleaseDC(_hwnd, _hdc);
+            if (_hwnd != 0) DestroyWindow(_hwnd);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PixelFormatDescriptor
+        {
+            public ushort Size;
+            public ushort Version;
+            public uint Flags;
+            public byte PixelType;
+            public byte ColorBits;
+            public byte RedBits, RedShift, GreenBits, GreenShift, BlueBits, BlueShift;
+            public byte AlphaBits, AlphaShift;
+            public byte AccumBits, AccumRedBits, AccumGreenBits, AccumBlueBits, AccumAlphaBits;
+            public byte DepthBits;
+            public byte StencilBits;
+            public byte AuxBuffers;
+            public byte LayerType;
+            public byte Reserved;
+            public uint LayerMask;
+            public uint VisibleMask;
+            public uint DamageMask;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern nint CreateWindowExW(
+            uint exStyle, string className, string windowName, uint style,
+            int x, int y, int width, int height, nint parent, nint menu, nint instance, nint param);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyWindow(nint hwnd);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern nint GetDC(nint hwnd);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int ReleaseDC(nint hwnd, nint hdc);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int ChoosePixelFormat(nint hdc, ref PixelFormatDescriptor pfd);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetPixelFormat(nint hdc, int format, ref PixelFormatDescriptor pfd);
+
+        [DllImport("opengl32.dll", EntryPoint = "wglCreateContext", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern nint WglCreateContext(nint hdc);
+
+        [DllImport("opengl32.dll", EntryPoint = "wglMakeCurrent", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool WglMakeCurrent(nint hdc, nint hglrc);
+
+        [DllImport("opengl32.dll", EntryPoint = "wglDeleteContext", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool WglDeleteContext(nint hglrc);
+
+        [DllImport("opengl32.dll", EntryPoint = "wglGetCurrentContext", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern nint WglGetCurrentContext();
+
+        [DllImport("opengl32.dll", EntryPoint = "wglGetCurrentDC", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern nint WglGetCurrentDC();
+
+        [DllImport("opengl32.dll", EntryPoint = "wglGetProcAddress", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern nint WglGetProcAddress(byte* name);
     }
 }

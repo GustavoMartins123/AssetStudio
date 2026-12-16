@@ -101,6 +101,24 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES = 52;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001;
+    internal const uint VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 = 1000059003;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 = 1000059004;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO = 1000071000;
+    internal const uint VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES = 1000071001;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004;
+    internal const uint VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO = 1000072001;
+    internal const uint VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO = 1000072002;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR = 1000073003;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR = 1000074002;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO = 1000076000;
+    internal const uint VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES = 1000076001;
+    internal const uint VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO = 1000077000;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR = 1000078003;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR = 1000079001;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS = 1000127000;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO = 1000127001;
+    internal const uint VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 = 1000146001;
+    internal const uint VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 = 1000146003;
     internal const uint VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO = 1000161000;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES = 1000161001;
     internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES = 1000161002;
@@ -112,10 +130,39 @@ internal static unsafe class VulkanApi
     internal const string VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME = "VK_KHR_portability_subset";
     internal const string VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME = "VK_KHR_sampler_mirror_clamp_to_edge";
     internal const string VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME = "VK_KHR_get_physical_device_properties2";
+    internal const string VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME = "VK_KHR_external_memory_capabilities";
+    internal const string VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME = "VK_KHR_external_semaphore_capabilities";
+    internal const string VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME = "VK_KHR_external_memory";
+    internal const string VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME = "VK_KHR_external_memory_fd";
+    internal const string VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME = "VK_KHR_external_memory_win32";
+    internal const string VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME = "VK_EXT_external_memory_dma_buf";
+    internal const string VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME = "VK_KHR_external_semaphore";
+    internal const string VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME = "VK_KHR_external_semaphore_fd";
+    internal const string VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME = "VK_KHR_external_semaphore_win32";
+    internal const string VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME = "VK_KHR_dedicated_allocation";
+    internal const string VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME = "VK_KHR_get_memory_requirements2";
     internal const string VK_KHR_MAINTENANCE_3_EXTENSION_NAME = "VK_KHR_maintenance3";
     internal const string VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME = "VK_EXT_descriptor_indexing";
     internal const string VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME = "VK_KHR_draw_indirect_count";
     internal const string VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME = "VK_EXT_shader_viewport_index_layer";
+
+    // External memory & external semaphore handle/feature flags
+    internal const uint VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT = 0x00000001;
+    internal const uint VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT = 0x00000002;
+    internal const uint VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT = 0x00000004;
+    internal const uint VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT = 0x00000200;
+
+    internal const uint VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT = 0x00000001;
+    internal const uint VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT = 0x00000002;
+    internal const uint VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT = 0x00000004;
+
+    internal const uint VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT = 0x00000001;
+    internal const uint VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT = 0x00000002;
+    internal const uint VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT = 0x00000004;
+    internal const uint VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT = 0x00000010;
+
+    internal const uint VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT = 0x00000001;
+    internal const uint VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT = 0x00000002;
 
     // VkPhysicalDeviceType
     internal const uint VK_PHYSICAL_DEVICE_TYPE_OTHER = 0;
@@ -534,6 +581,8 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void> GetPhysicalDeviceMemoryProperties;
         internal readonly delegate* unmanaged<nint, uint, VkFormatProperties*, void> GetPhysicalDeviceFormatProperties;
         internal readonly delegate* unmanaged<nint, uint, uint, uint, uint, uint, VkImageFormatProperties*, int> GetPhysicalDeviceImageFormatProperties;
+        internal readonly delegate* unmanaged<nint, VkPhysicalDeviceImageFormatInfo2*, VkImageFormatProperties2*, int> GetPhysicalDeviceImageFormatProperties2;
+        internal readonly delegate* unmanaged<nint, VkPhysicalDeviceExternalSemaphoreInfo*, VkExternalSemaphoreProperties*, void> GetPhysicalDeviceExternalSemaphoreProperties;
         internal readonly delegate* unmanaged<nint, byte*, uint*, VkExtensionProperties*, int> EnumerateDeviceExtensionProperties;
         internal readonly delegate* unmanaged<nint, VkDeviceCreateInfo*, void*, nint*, int> CreateDevice;
         internal readonly delegate* unmanaged<nint, byte*, nint> GetDeviceProcAddr;
@@ -565,6 +614,12 @@ internal static unsafe class VulkanApi
             GetPhysicalDeviceMemoryProperties = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void>)Load("vkGetPhysicalDeviceMemoryProperties");
             GetPhysicalDeviceFormatProperties = (delegate* unmanaged<nint, uint, VkFormatProperties*, void>)Load("vkGetPhysicalDeviceFormatProperties");
             GetPhysicalDeviceImageFormatProperties = (delegate* unmanaged<nint, uint, uint, uint, uint, uint, VkImageFormatProperties*, int>)Load("vkGetPhysicalDeviceImageFormatProperties");
+            nint imgFmtProps2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceImageFormatProperties2");
+            if (imgFmtProps2 == 0) imgFmtProps2 = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceImageFormatProperties2KHR");
+            GetPhysicalDeviceImageFormatProperties2 = (delegate* unmanaged<nint, VkPhysicalDeviceImageFormatInfo2*, VkImageFormatProperties2*, int>)imgFmtProps2;
+            nint extSemProps = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceExternalSemaphoreProperties");
+            if (extSemProps == 0) extSemProps = GetInstanceProc(getInstanceProcAddr, instance, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR");
+            GetPhysicalDeviceExternalSemaphoreProperties = (delegate* unmanaged<nint, VkPhysicalDeviceExternalSemaphoreInfo*, VkExternalSemaphoreProperties*, void>)extSemProps;
             EnumerateDeviceExtensionProperties = (delegate* unmanaged<nint, byte*, uint*, VkExtensionProperties*, int>)Load("vkEnumerateDeviceExtensionProperties");
             CreateDevice = (delegate* unmanaged<nint, VkDeviceCreateInfo*, void*, nint*, int>)Load("vkCreateDevice");
             GetDeviceProcAddr = (delegate* unmanaged<nint, byte*, nint>)Load("vkGetDeviceProcAddr");
@@ -598,7 +653,13 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, VkImageCreateInfo*, void*, ulong*, int> CreateImage;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyImage;
         internal readonly delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void> GetImageMemoryRequirements;
+        internal readonly delegate* unmanaged<nint, VkImageMemoryRequirementsInfo2*, VkMemoryRequirements2*, void> GetImageMemoryRequirements2;
+        internal readonly delegate* unmanaged<nint, ulong, VkImageSubresource*, VkSubresourceLayout*, void> GetImageSubresourceLayout;
         internal readonly delegate* unmanaged<nint, ulong, ulong, ulong, int> BindImageMemory;
+        internal readonly delegate* unmanaged<nint, VkMemoryGetFdInfoKHR*, int*, int> GetMemoryFdKHR;
+        internal readonly delegate* unmanaged<nint, VkMemoryGetWin32HandleInfoKHR*, nint*, int> GetMemoryWin32HandleKHR;
+        internal readonly delegate* unmanaged<nint, VkSemaphoreGetFdInfoKHR*, int*, int> GetSemaphoreFdKHR;
+        internal readonly delegate* unmanaged<nint, VkSemaphoreGetWin32HandleInfoKHR*, nint*, int> GetSemaphoreWin32HandleKHR;
         internal readonly delegate* unmanaged<nint, VkImageViewCreateInfo*, void*, ulong*, int> CreateImageView;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyImageView;
         internal readonly delegate* unmanaged<nint, VkSamplerCreateInfo*, void*, ulong*, int> CreateSampler;
@@ -706,7 +767,15 @@ internal static unsafe class VulkanApi
             CreateImage = (delegate* unmanaged<nint, VkImageCreateInfo*, void*, ulong*, int>)Load("vkCreateImage");
             DestroyImage = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyImage");
             GetImageMemoryRequirements = (delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void>)Load("vkGetImageMemoryRequirements");
+            nint imgMemReq2 = GetDeviceProc(getDeviceProcAddr, device, "vkGetImageMemoryRequirements2");
+            if (imgMemReq2 == 0) imgMemReq2 = GetDeviceProc(getDeviceProcAddr, device, "vkGetImageMemoryRequirements2KHR");
+            GetImageMemoryRequirements2 = (delegate* unmanaged<nint, VkImageMemoryRequirementsInfo2*, VkMemoryRequirements2*, void>)imgMemReq2;
+            GetImageSubresourceLayout = (delegate* unmanaged<nint, ulong, VkImageSubresource*, VkSubresourceLayout*, void>)Load("vkGetImageSubresourceLayout");
             BindImageMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, int>)Load("vkBindImageMemory");
+            GetMemoryFdKHR = (delegate* unmanaged<nint, VkMemoryGetFdInfoKHR*, int*, int>)GetDeviceProc(getDeviceProcAddr, device, "vkGetMemoryFdKHR");
+            GetMemoryWin32HandleKHR = (delegate* unmanaged<nint, VkMemoryGetWin32HandleInfoKHR*, nint*, int>)GetDeviceProc(getDeviceProcAddr, device, "vkGetMemoryWin32HandleKHR");
+            GetSemaphoreFdKHR = (delegate* unmanaged<nint, VkSemaphoreGetFdInfoKHR*, int*, int>)GetDeviceProc(getDeviceProcAddr, device, "vkGetSemaphoreFdKHR");
+            GetSemaphoreWin32HandleKHR = (delegate* unmanaged<nint, VkSemaphoreGetWin32HandleInfoKHR*, nint*, int>)GetDeviceProc(getDeviceProcAddr, device, "vkGetSemaphoreWin32HandleKHR");
             CreateImageView = (delegate* unmanaged<nint, VkImageViewCreateInfo*, void*, ulong*, int>)Load("vkCreateImageView");
             DestroyImageView = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyImageView");
             CreateSampler = (delegate* unmanaged<nint, VkSamplerCreateInfo*, void*, ulong*, int>)Load("vkCreateSampler");
@@ -1987,6 +2056,196 @@ internal static unsafe class VulkanApi
         public VkRect2D RenderArea;
         public uint ClearValueCount;
         public VkClearValue* PClearValues;
+    }
+
+    // -------------------------------------------------------------------------
+    // External Memory, Dedicated Allocation, External Semaphore & Device ID ABI
+    // -------------------------------------------------------------------------
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceImageFormatInfo2
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Format;
+        public uint Type;
+        public uint Tiling;
+        public uint Usage;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkImageFormatProperties2
+    {
+        public uint SType;
+        public void* PNext;
+        public VkImageFormatProperties ImageFormatProperties;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceExternalImageFormatInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint HandleType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkExternalMemoryProperties
+    {
+        public uint ExternalMemoryFeatures;
+        public uint ExportFromImportedHandleTypes;
+        public uint CompatibleHandleTypes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkExternalImageFormatProperties
+    {
+        public uint SType;
+        public void* PNext;
+        public VkExternalMemoryProperties ExternalMemoryProperties;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceIDProperties
+    {
+        public uint SType;
+        public void* PNext;
+        public fixed byte DeviceUUID[16];
+        public fixed byte DriverUUID[16];
+        public fixed byte DeviceLUID[8];
+        public uint DeviceNodeMask;
+        public uint DeviceLUIDValid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkExternalMemoryImageCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint HandleTypes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkExportMemoryAllocateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint HandleTypes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryDedicatedRequirements
+    {
+        public uint SType;
+        public void* PNext;
+        public uint PrefersDedicatedAllocation;
+        public uint RequiresDedicatedAllocation;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryDedicatedAllocateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Image;
+        public ulong Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkImageMemoryRequirementsInfo2
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Image;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryRequirements2
+    {
+        public uint SType;
+        public void* PNext;
+        public VkMemoryRequirements MemoryRequirements;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryGetFdInfoKHR
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Memory;
+        public uint HandleType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkMemoryGetWin32HandleInfoKHR
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Memory;
+        public uint HandleType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceExternalSemaphoreInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint HandleType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkExternalSemaphoreProperties
+    {
+        public uint SType;
+        public void* PNext;
+        public uint ExportFromImportedHandleTypes;
+        public uint CompatibleHandleTypes;
+        public uint ExternalSemaphoreFeatures;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkExportSemaphoreCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint HandleTypes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSemaphoreGetFdInfoKHR
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Semaphore;
+        public uint HandleType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSemaphoreGetWin32HandleInfoKHR
+    {
+        public uint SType;
+        public void* PNext;
+        public ulong Semaphore;
+        public uint HandleType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkImageSubresource
+    {
+        public uint AspectMask;
+        public uint MipLevel;
+        public uint ArrayLayer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSubresourceLayout
+    {
+        public ulong Offset;
+        public ulong Size;
+        public ulong RowPitch;
+        public ulong ArrayPitch;
+        public ulong DepthPitch;
     }
 
     // -------------------------------------------------------------------------

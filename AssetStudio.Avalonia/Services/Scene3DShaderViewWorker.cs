@@ -4,8 +4,29 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
+
+internal enum Scene3DShaderPresentationPath
+{
+    Unspecified = 0,
+    D3D11AngleZeroCopy = 1,
+    VulkanZeroCopy = 2,
+    CpuReadbackRingFallback = 3
+}
+
+internal sealed record Scene3DShaderWorkerPresentationStats(
+    Scene3DShaderPresentationPath Path,
+    PreviewZeroCopyHandleType HandleType,
+    bool UsesExternalSemaphores,
+    string? FallbackReason,
+    long ZeroCopyFrames,
+    long FallbackFrames,
+    long GpuToCpuBytesCopied,
+    long ResizeCount,
+    long RingBufferAllocations,
+    VulkanZeroCopyHandleSnapshot Handles);
 
 /// <summary>
 /// Single-threaded GPU worker for Scene 3D shader rendering that preserves
@@ -26,6 +47,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private readonly TaskCompletionSource _exitCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private D3D11ShaderPreviewRenderer.SceneRenderer? _renderer;
+    private VulkanPreviewDevice? _vulkanDevice;
+    private VulkanZeroCopyPresentRing? _vulkanPresentRing;
+    private readonly bool _vulkanZeroCopyRequested;
+    private readonly bool _d3d11SharedPresentRequested;
+    private volatile Scene3DShaderPresentationPath _activePresentationPath;
     private RenderWorkItem? _pendingRender;
     private CancellationTokenSource? _activeRenderCts;
     private long _workEpoch;
@@ -39,6 +65,47 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     public Scene3DShaderViewWorker(long? preferredAdapterLuid, bool enableSharedPresent)
         : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent), DefaultUploadBudgetMs)
     {
+        _d3d11SharedPresentRequested = enableSharedPresent;
+        _activePresentationPath = enableSharedPresent
+            ? Scene3DShaderPresentationPath.D3D11AngleZeroCopy
+            : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
+    }
+
+    internal static Scene3DShaderViewWorker CreateForVulkan(
+        VulkanContextOptions? options = null,
+        bool enableZeroCopyPresent = true,
+        double uploadBudgetMs = DefaultUploadBudgetMs)
+    {
+        var effectiveOptions = options ?? new VulkanContextOptions(ForceSoftware: null);
+        return new Scene3DShaderViewWorker(effectiveOptions, enableZeroCopyPresent, uploadBudgetMs);
+    }
+
+    private Scene3DShaderViewWorker(
+        VulkanContextOptions vulkanOptions,
+        bool enableZeroCopyPresent,
+        double uploadBudgetMs)
+    {
+        if (!double.IsFinite(uploadBudgetMs) || uploadBudgetMs < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(uploadBudgetMs), uploadBudgetMs, "Upload budget must be non-negative.");
+        }
+
+        _vulkanZeroCopyRequested = enableZeroCopyPresent;
+        _rendererFactory = () =>
+        {
+            var vkDevice = new VulkanPreviewDevice(vulkanOptions);
+            Volatile.Write(ref _vulkanDevice, vkDevice);
+            var ring = new VulkanZeroCopyPresentRing(vkDevice);
+            Volatile.Write(ref _vulkanPresentRing, ring);
+            bool zeroCopyReady = enableZeroCopyPresent && vkDevice.Capabilities.SupportsZeroCopyPresentation;
+            _activePresentationPath = zeroCopyReady
+                ? Scene3DShaderPresentationPath.VulkanZeroCopy
+                : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
+            return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: zeroCopyReady);
+        };
+        _uploadBudgetMs = uploadBudgetMs;
+        _thread = new Thread(Run) { IsBackground = true, Name = "Scene 3D Vulkan shader view" };
+        _thread.Start();
     }
 
     internal Scene3DShaderViewWorker(
@@ -91,6 +158,155 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     }
 
     internal Task Completion => _exitCompletion.Task;
+
+    internal Scene3DShaderPresentationPath ActivePresentationPath => _activePresentationPath;
+
+    internal VulkanZeroCopyCapabilities? VulkanZeroCopyCapabilities =>
+        Volatile.Read(ref _vulkanDevice)?.ZeroCopyCapabilities;
+
+    internal Scene3DShaderWorkerPresentationStats CapturePresentationStats()
+    {
+        var ring = Volatile.Read(ref _vulkanPresentRing);
+        if (ring != null)
+        {
+            var telemetry = ring.CaptureTelemetry();
+            var path = telemetry.IsZeroCopyActive
+                ? Scene3DShaderPresentationPath.VulkanZeroCopy
+                : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
+            return new Scene3DShaderWorkerPresentationStats(
+                Path: path,
+                HandleType: telemetry.HandleType,
+                UsesExternalSemaphores: telemetry.UsesExternalSemaphores,
+                FallbackReason: telemetry.FallbackReason,
+                ZeroCopyFrames: telemetry.ZeroCopyFramesPresented,
+                FallbackFrames: telemetry.FallbackReadbackFramesPresented,
+                GpuToCpuBytesCopied: telemetry.TotalGpuToCpuBytesCopied,
+                ResizeCount: telemetry.ResizeReallocations,
+                RingBufferAllocations: telemetry.RingBufferAllocations,
+                Handles: telemetry.Handles);
+        }
+
+        return new Scene3DShaderWorkerPresentationStats(
+            Path: _activePresentationPath,
+            HandleType: _d3d11SharedPresentRequested ? PreviewZeroCopyHandleType.D3D11SharedHandle : PreviewZeroCopyHandleType.None,
+            UsesExternalSemaphores: false,
+            FallbackReason: null,
+            ZeroCopyFrames: 0L,
+            FallbackFrames: 0L,
+            GpuToCpuBytesCopied: 0L,
+            ResizeCount: 0L,
+            RingBufferAllocations: 0L,
+            Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot());
+    }
+
+    /// <summary>
+    /// Executes a Vulkan render pass directly into the worker's ping-pong zero-copy present ring
+    /// (zero <c>ReadPixels</c> when external memory interop is supported, or reusable ring-buffer
+    /// readback when the host driver lacks external memory or fallback is explicitly requested).
+    /// </summary>
+    internal Task<VulkanZeroCopyFramePacket> ScheduleVulkanPresentRenderAsync(
+        int width,
+        int height,
+        Action<VulkanPreviewDevice, GpuTextureHandle, int, int, CancellationToken> renderIntoSlot,
+        bool forceFallbackReadback = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(renderIntoSlot);
+        return ScheduleRender((renderer, token) =>
+        {
+            var vkDevice = Volatile.Read(ref _vulkanDevice)
+                ?? throw new InvalidOperationException("Worker was not created with a Vulkan device.");
+            var ring = Volatile.Read(ref _vulkanPresentRing)
+                ?? throw new InvalidOperationException("Vulkan zero-copy present ring is not initialized.");
+
+            bool useFallback = forceFallbackReadback || !_vulkanZeroCopyRequested || !vkDevice.Capabilities.SupportsZeroCopyPresentation;
+            using (vkDevice.EnterContextScope())
+            {
+                ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: useFallback);
+                _activePresentationPath = ring.IsZeroCopyActive
+                    ? Scene3DShaderPresentationPath.VulkanZeroCopy
+                    : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
+
+                GpuTextureHandle targetSlot = ring.AcquireNextWriteSlot(out int slotIndex);
+                renderIntoSlot(vkDevice, targetSlot, width, height, token);
+                return ring.EndFrameAndBuildPacket(slotIndex);
+            }
+        }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Exports OS handles ONCE for a Vulkan present ring slot on the worker thread so the OpenGL
+    /// presentation thread can import the GPU texture &amp; semaphores without per-frame allocations.
+    /// </summary>
+    internal Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)> TryExportVulkanPresentSlotAsync(
+        int slotIndex,
+        CancellationToken cancellationToken = default) =>
+        ScheduleInteractiveAsync(_ =>
+        {
+            var vkDevice = Volatile.Read(ref _vulkanDevice);
+            var ring = Volatile.Read(ref _vulkanPresentRing);
+            if (vkDevice == null || ring == null)
+            {
+                return (false, default(PreviewZeroCopyExportInfo));
+            }
+            using (vkDevice.EnterContextScope())
+            {
+                bool ok = ring.TryExportSlot(slotIndex, out var info);
+                return (ok, info);
+            }
+        }, cancellationToken);
+
+    internal Task SetVulkanConsumerExternalSemaphoreSupportAsync(
+        bool supported,
+        CancellationToken cancellationToken = default) =>
+        ScheduleInteractiveAsync(_ =>
+        {
+            var vkDevice = Volatile.Read(ref _vulkanDevice);
+            var ring = Volatile.Read(ref _vulkanPresentRing);
+            if (vkDevice != null && ring != null)
+            {
+                using (vkDevice.EnterContextScope())
+                {
+                    ring.SetConsumerExternalSemaphoreSupport(supported);
+                }
+            }
+            return true;
+        }, cancellationToken);
+
+    internal Task FlushVulkanPresentSlotForFenceConsumerAsync(
+        int slotIndex,
+        CancellationToken cancellationToken = default) =>
+        ScheduleInteractiveAsync(_ =>
+        {
+            var vkDevice = Volatile.Read(ref _vulkanDevice);
+            var ring = Volatile.Read(ref _vulkanPresentRing);
+            if (vkDevice != null && ring != null)
+            {
+                using (vkDevice.EnterContextScope())
+                {
+                    ring.FlushSlotForNonSemaphoreConsumer(slotIndex);
+                }
+            }
+            return true;
+        }, cancellationToken);
+
+    internal Task NotifyVulkanPresentConsumerCompletedAsync(
+        int slotIndex,
+        bool consumerSignaledExternalSemaphore = false,
+        CancellationToken cancellationToken = default) =>
+        ScheduleInteractiveAsync(_ =>
+        {
+            var vkDevice = Volatile.Read(ref _vulkanDevice);
+            var ring = Volatile.Read(ref _vulkanPresentRing);
+            if (vkDevice != null && ring != null)
+            {
+                using (vkDevice.EnterContextScope())
+                {
+                    ring.NotifyConsumerCompleted(slotIndex, consumerSignaledExternalSemaphore);
+                }
+            }
+            return true;
+        }, cancellationToken);
 
     public ShaderPreviewTexture? TryGetUploadedTextureStub(
         string assetCacheKey,
@@ -341,6 +557,30 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
         finally
         {
+            var vulkanRing = Interlocked.Exchange(ref _vulkanPresentRing, null);
+            var vulkanDevice = Volatile.Read(ref _vulkanDevice);
+            try
+            {
+                if (vulkanRing != null)
+                {
+                    if (vulkanDevice != null)
+                    {
+                        using (vulkanDevice.EnterContextScope())
+                        {
+                            vulkanRing.Dispose();
+                        }
+                    }
+                    else
+                    {
+                        vulkanRing.Dispose();
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            Volatile.Write(ref _vulkanDevice, null);
             var renderer = Interlocked.Exchange(ref _renderer, null);
             try
             {

@@ -158,6 +158,44 @@ internal enum PreviewTextureUsage
     CopyDestination = 1 << 5
 }
 
+internal enum PreviewZeroCopyHandleType
+{
+    None = 0,
+    D3D11SharedHandle = 1,
+    VulkanOpaqueFd = 2,
+    VulkanOpaqueWin32 = 3,
+    VulkanDmaBufFd = 4
+}
+
+internal readonly record struct PreviewZeroCopyExportInfo(
+    PreviewZeroCopyHandleType HandleType,
+    nint MemoryHandle,
+    ulong AllocationSize,
+    int Width,
+    int Height,
+    PreviewTextureFormat Format,
+    bool DedicatedAllocation,
+    bool LinearTiling,
+    bool HasReadySemaphore = false,
+    nint ReadySemaphoreHandle = 0,
+    bool HasCompleteSemaphore = false,
+    nint CompleteSemaphoreHandle = 0,
+    ulong MemoryOffset = 0,
+    uint RowPitchBytes = 0,
+    ulong DrmFormatModifier = 0,
+    bool HandleOwnershipTransfersOnGlImport = false,
+    long GenerationId = 0)
+{
+    internal bool HasValidMemoryHandle => HandleType switch
+    {
+        PreviewZeroCopyHandleType.None => false,
+        PreviewZeroCopyHandleType.VulkanOpaqueFd or PreviewZeroCopyHandleType.VulkanDmaBufFd => MemoryHandle >= 0,
+        _ => MemoryHandle != 0 && MemoryHandle != -1
+    };
+
+    internal bool IsValid => HasValidMemoryHandle && AllocationSize > 0 && Width > 0 && Height > 0;
+}
+
 internal sealed record PreviewDeviceCapabilities(
     bool SupportsCompute,
     bool SupportsAppendBuffer,
@@ -186,7 +224,10 @@ internal sealed record PreviewDeviceCapabilities(
     bool SupportsParallelRecording = false,
     bool SupportsPartiallyBoundDescriptors = false,
     bool SupportsUpdateAfterBindDescriptors = false,
-    bool SupportsVariableDescriptorCount = false)
+    bool SupportsVariableDescriptorCount = false,
+    bool SupportsZeroCopyPresentation = false,
+    PreviewZeroCopyHandleType ZeroCopyHandleType = PreviewZeroCopyHandleType.None,
+    bool SupportsZeroCopyExternalSemaphores = false)
 {
     public bool SupportsMultiDrawIndirect => MaxMultiDrawIndirectCount > 1;
     public bool SupportsBindlessTextures => MaxBindlessTextures > 0;
@@ -419,6 +460,16 @@ internal interface IShaderPreviewDevice : IDisposable
     nint GetTextureSharedHandle(GpuTextureHandle handle) => 0;
     bool AcquireSharedTexture(GpuTextureHandle handle, uint timeoutMs = 100) => true;
     void ReleaseSharedTexture(GpuTextureHandle handle) { }
+    bool TryExportTextureZeroCopy(GpuTextureHandle handle, out PreviewZeroCopyExportInfo exportInfo)
+    {
+        exportInfo = default;
+        return false;
+    }
+    void PrepareSharedTextureForPresent(GpuTextureHandle handle) { }
+    void CompleteSharedTexturePresent(GpuTextureHandle handle) { }
+    void CompleteSharedTexturePresent(GpuTextureHandle handle, bool consumerSignaledExternalSemaphore) =>
+        CompleteSharedTexturePresent(handle);
+    void FlushSharedTextureForFenceConsumer(GpuTextureHandle handle) => Flush();
     void Flush() { }
 
     void SetRenderPass(PreviewRenderPassDesc pass);

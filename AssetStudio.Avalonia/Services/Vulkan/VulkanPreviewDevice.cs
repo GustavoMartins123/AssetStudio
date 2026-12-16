@@ -168,6 +168,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Vulkan;
     public PreviewDeviceCapabilities Capabilities { get; }
     internal VulkanContextCapabilities ContextCapabilities => _caps;
+    internal VulkanZeroCopyCapabilities ZeroCopyCapabilities => _context.ZeroCopyCapabilities;
     internal VulkanShaderTargetProfile ShaderTargetProfile => _shaderTargetProfile;
     internal VulkanShaderTranslator ShaderTranslator => _translator;
 
@@ -257,7 +258,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             SupportsParallelRecording: true,
             SupportsPartiallyBoundDescriptors: _caps.SupportsPartiallyBoundDescriptors,
             SupportsUpdateAfterBindDescriptors: _caps.SupportsUpdateAfterBindSampledImages,
-            SupportsVariableDescriptorCount: _caps.SupportsVariableDescriptorCount);
+            SupportsVariableDescriptorCount: _caps.SupportsVariableDescriptorCount,
+            SupportsZeroCopyPresentation: _caps.SupportsZeroCopyPresentation,
+            ZeroCopyHandleType: _caps.ZeroCopyHandleType,
+            SupportsZeroCopyExternalSemaphores: _caps.SupportsZeroCopyExternalSemaphores);
 
         try
         {
@@ -408,14 +412,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         EndActiveRenderPass();
-        _context.EndAndSubmitOneShot();
+        _context.EndAndSubmitOneShot(_batchSeq);
         _batchOpen = false;
         _batchCmd = 0;
-        _context.ResetTransientDescriptorPools();
         _batchDescriptorCache.Clear();
 
         if (_deferredDestroyTextures.Count > 0)
         {
+            _context.WaitAllInFlightSubmits();
             for (int i = 0; i < _deferredDestroyTextures.Count; i++)
             {
                 DestroyTextureResource(_deferredDestroyTextures[i]);
@@ -429,6 +433,195 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     {
         WaitForCompute();
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
+    }
+
+    public nint GetTextureSharedHandle(GpuTextureHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
+        {
+            return 0;
+        }
+        return (nint)tex.ExportedImage.GenerationId;
+    }
+
+    internal long GetZeroCopyGenerationId(GpuTextureHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
+        {
+            return 0L;
+        }
+        return tex.ExportedImage.GenerationId;
+    }
+
+    public bool TryExportTextureZeroCopy(GpuTextureHandle handle, out PreviewZeroCopyExportInfo exportInfo)
+    {
+        exportInfo = default;
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
+        {
+            return false;
+        }
+        return tex.ExportedImage.TryExportHandles(_context, out exportInfo);
+    }
+
+    public bool AcquireSharedTexture(GpuTextureHandle handle, uint timeoutMs = 100)
+    {
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex))
+        {
+            return false;
+        }
+        if (tex.ExportedImage == null)
+        {
+            return true;
+        }
+        return tex.ExportedImage.State != VulkanPresentSlotState.GlConsuming;
+    }
+
+    public void ReleaseSharedTexture(GpuTextureHandle handle) => PrepareSharedTextureForPresent(handle);
+
+    internal void SetSharedTextureExternalSemaphoreSync(GpuTextureHandle handle, bool enabled)
+    {
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
+        {
+            return;
+        }
+        var exp = tex.ExportedImage;
+        if (!enabled)
+        {
+            exp.DisableExternalSemaphoreSync();
+        }
+        else if (exp.HasExternalSemaphores && !exp.RenderFinishedSemaphorePendingWait)
+        {
+            exp.ExternalSemaphoreSyncActive = true;
+        }
+    }
+
+    internal bool IsSharedTextureUsingExternalSemaphores(GpuTextureHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
+        {
+            return false;
+        }
+        var exp = tex.ExportedImage;
+        return exp.CanUseExternalSemaphoreSync && !exp.RenderFinishedSemaphorePendingWait;
+    }
+
+    public void FlushSharedTextureForFenceConsumer(GpuTextureHandle handle)
+    {
+        WaitForCompute();
+        FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
+        if (!_disposed && handle.IsValid && _textures.TryGetValue(handle.Id, out var tex) && tex.ExportedImage != null)
+        {
+            tex.ExportedImage.DisableExternalSemaphoreSync();
+        }
+    }
+
+    public void PrepareSharedTextureForPresent(GpuTextureHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
+        {
+            Flush();
+            return;
+        }
+
+        WaitForCompute();
+        var exp = tex.ExportedImage;
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+
+        _context.TransitionImageLayout(
+            cmd,
+            tex.Image,
+            tex.Format.AspectMask,
+            tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            (uint)tex.Desc.MipLevels,
+            tex.ArrayLayers);
+        tex.CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        // Never re-signal a binary RenderFinishedSemaphore that a previous consumer did not wait on.
+        bool useSemaphores = exp.CanUseExternalSemaphoreSync;
+        if (useSemaphores && exp.RenderFinishedSemaphorePendingWait)
+        {
+            exp.DisableExternalSemaphoreSync();
+            useSemaphores = false;
+        }
+
+        ulong waitSem = useSemaphores && exp.AwaitPresentCompleteSemaphore ? exp.PresentCompleteSemaphore : 0UL;
+        ulong signalSem = useSemaphores ? exp.RenderFinishedSemaphore : 0UL;
+
+        _context.EndAndSubmitOneShotWithSync(
+            waitSemaphore: waitSem,
+            waitStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            signalSemaphore: signalSem,
+            waitForFence: !useSemaphores,
+            batchSeq: _batchSeq);
+
+        if (waitSem != 0UL)
+        {
+            exp.AwaitPresentCompleteSemaphore = false;
+        }
+        if (signalSem != 0UL)
+        {
+            exp.RenderFinishedSemaphorePendingWait = true;
+        }
+        exp.State = VulkanPresentSlotState.VulkanSubmitted;
+
+        _batchOpen = false;
+        _batchCmd = 0;
+        _batchDescriptorCache.Clear();
+
+        if (_deferredDestroyTextures.Count > 0)
+        {
+            _context.WaitAllInFlightSubmits();
+            for (int i = 0; i < _deferredDestroyTextures.Count; i++)
+            {
+                DestroyTextureResource(_deferredDestroyTextures[i]);
+            }
+            _deferredDestroyTextures.Clear();
+        }
+        _batchSeq++;
+    }
+
+    public void CompleteSharedTexturePresent(GpuTextureHandle handle) =>
+        CompleteSharedTexturePresent(handle, consumerSignaledExternalSemaphore: false);
+
+    public void CompleteSharedTexturePresent(GpuTextureHandle handle, bool consumerSignaledExternalSemaphore)
+    {
+        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
+        {
+            return;
+        }
+        var exp = tex.ExportedImage;
+        exp.State = VulkanPresentSlotState.GlSignaled;
+        if (consumerSignaledExternalSemaphore && exp.CanUseExternalSemaphoreSync)
+        {
+            exp.RenderFinishedSemaphorePendingWait = false;
+            exp.AwaitPresentCompleteSemaphore = true;
+        }
+        else
+        {
+            exp.DisableExternalSemaphoreSync();
+        }
+    }
+
+    internal GpuTextureHandle CreateExportablePresentTexture(
+        int width,
+        int height,
+        PreviewTextureFormat format = PreviewTextureFormat.Rgba8Unorm,
+        PreviewZeroCopyHandleType? handleTypeOverride = null)
+    {
+        var desc = new PreviewTextureDesc(
+            Width: width,
+            Height: height,
+            Format: format,
+            Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
+            SharedKeyedMutex: true);
+        var res = CreateTextureResourceInternal(desc, default, default, handleTypeOverride);
+        int id = _nextHandleId++;
+        _textures.Add(id, res);
+        return new GpuTextureHandle(id);
     }
 
     private void* MapMemoryPersistent(ulong memory, ulong size, string tag)
@@ -489,13 +682,16 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
         if ((ulong)data.Length <= res.AllocatedSize)
         {
-            if (_batchOpen && res.LastUsedInBatchSeq == _batchSeq)
+            bool usedInOpenBatch = _batchOpen && res.LastUsedInBatchSeq == _batchSeq;
+            bool usedInInFlightBatch = _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq);
+            if (usedInOpenBatch || usedInInFlightBatch)
             {
                 bool needsTailZero = res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize;
                 ulong tailBytes = needsTailZero ? res.AllocatedSize - (ulong)data.Length : 0UL;
                 if (data.Length <= 65536 && (data.Length & 3) == 0 && (!needsTailZero || (tailBytes & 3UL) == 0) &&
                     (res.Usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0)
                 {
+                    nint cmd = EnsureBatchRecording();
                     EndActiveRenderPass();
                     var preBarrier = new VkBufferMemoryBarrier
                     {
@@ -508,15 +704,15 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                         Offset = 0,
                         Size = VK_WHOLE_SIZE
                     };
-                    _dev.CmdPipelineBarrier(_batchCmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                         0, 0, null, 1, &preBarrier, 0, null);
                     fixed (byte* pData = data)
                     {
-                        _dev.CmdUpdateBuffer(_batchCmd, res.Buffer, 0, (ulong)data.Length, pData);
+                        _dev.CmdUpdateBuffer(cmd, res.Buffer, 0, (ulong)data.Length, pData);
                     }
                     if (needsTailZero)
                     {
-                        _dev.CmdFillBuffer(_batchCmd, res.Buffer, (ulong)data.Length, tailBytes, 0u);
+                        _dev.CmdFillBuffer(cmd, res.Buffer, (ulong)data.Length, tailBytes, 0u);
                     }
                     var postBarrier = new VkBufferMemoryBarrier
                     {
@@ -529,8 +725,9 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                         Offset = 0,
                         Size = VK_WHOLE_SIZE
                     };
-                    _dev.CmdPipelineBarrier(_batchCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                         0, 0, null, 1, &postBarrier, 0, null);
+                    res.LastUsedInBatchSeq = _batchSeq;
                     int nextByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
                         ? checked((int)res.AllocatedSize)
                         : data.Length;
@@ -541,7 +738,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     }
                     return;
                 }
-                FlushPendingCommands();
+                if (usedInOpenBatch)
+                {
+                    FlushPendingCommands();
+                }
+                if (usedInInFlightBatch)
+                {
+                    _context.WaitForBatchSeqIfInFlight(res.LastUsedInBatchSeq);
+                }
             }
 
             data.CopyTo(new Span<byte>(res.MappedPtr, data.Length));
@@ -562,6 +766,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
         CheckResult(_dev.DeviceWaitIdle(_context.Device), "vkDeviceWaitIdle(UpdateBuffer)");
         InvalidatePersistentBindlessBuffer(res.Buffer);
         UnmapMemoryPersistent(res.Memory, res.MappedPtr);
@@ -592,9 +797,13 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
     {
         var res = GetBuffer(buffer);
-        if (!noOverwrite && _batchOpen && res.LastUsedInBatchSeq == _batchSeq)
+        if (!noOverwrite)
         {
-            FlushPendingCommands();
+            if (_batchOpen && res.LastUsedInBatchSeq == _batchSeq)
+            {
+                FlushPendingCommands();
+            }
+            _context.WaitForBatchSeqIfInFlight(res.LastUsedInBatchSeq);
         }
         return (nint)res.MappedPtr;
     }
@@ -648,6 +857,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
         _ = _dev.DeviceWaitIdle(_context.Device);
         InvalidatePersistentBindlessBuffer(res.Buffer);
         UnmapMemoryPersistent(res.Memory, res.MappedPtr);
@@ -696,6 +906,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     {
         WaitForCompute();
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
         var res = GetComputeBuffer(handle);
         var bytes = new byte[res.ByteSize];
         new ReadOnlySpan<byte>(res.MappedPtr, res.ByteSize).CopyTo(bytes);
@@ -716,7 +927,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     }
 
     private VkTextureResource CreateTextureResourceInternal(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData,
-        ReadOnlySpan<PreviewTextureSubresource> subresources)
+        ReadOnlySpan<PreviewTextureSubresource> subresources,
+        PreviewZeroCopyHandleType? zeroCopyHandleTypeOverride = null)
     {
         if (desc.Width <= 0 || desc.Height <= 0 || desc.MipLevels <= 0 || desc.ArraySize <= 0)
         {
@@ -805,7 +1017,33 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             InitialLayout = VK_IMAGE_LAYOUT_UNDEFINED
         };
 
-        _context.CreateImage(imgInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out ulong image, out ulong memory);
+        ulong image;
+        ulong memory;
+        VulkanExportedImageResource? exportedImage = null;
+        bool createExportable = desc.SharedKeyedMutex
+            && _caps.SupportsZeroCopyPresentation
+            && desc.Dimension == ShaderPreviewTextureDimension.Texture2D
+            && desc.SampleCount <= 1
+            && effectiveMipLevels == 1
+            && !fmt.IsDepth
+            && !fmt.IsCompressed;
+
+        if (createExportable)
+        {
+            exportedImage = VulkanZeroCopyInterop.CreateExportableImage(
+                _context,
+                imgInfo,
+                desc.Width,
+                desc.Height,
+                effectiveFormat,
+                zeroCopyHandleTypeOverride);
+            image = exportedImage.Image;
+            memory = exportedImage.Memory;
+        }
+        else
+        {
+            _context.CreateImage(imgInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out image, out memory);
+        }
 
         ulong sampledView = 0;
         ulong attachmentView = 0;
@@ -865,7 +1103,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 attachmentView = sampledView;
             }
 
-            var res = new VkTextureResource(image, memory, sampledView, attachmentView, effectiveDesc, fmt, arrayLayers, depth, sampleBits, usage);
+            var res = new VkTextureResource(image, memory, sampledView, attachmentView, effectiveDesc, fmt, arrayLayers, depth, sampleBits, usage, exportedImage);
 
             if (!initialData.IsEmpty)
             {
@@ -897,6 +1135,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         {
             if (attachmentView != 0 && attachmentView != sampledView) _dev.DestroyImageView(_context.Device, attachmentView, null);
             if (sampledView != 0) _dev.DestroyImageView(_context.Device, sampledView, null);
+            exportedImage?.DestroySyncObjects(_context);
             _dev.DestroyImage(_context.Device, image, null);
             _dev.FreeMemory(_context.Device, memory, null);
             throw;
@@ -2338,6 +2577,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         {
             FlushPendingCommands();
         }
+        _context.WaitForBatchSeqIfInFlight(args.LastUsedInBatchSeq);
         args.Written = 0;
         ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
         bytes.CopyTo(new Span<byte>(args.MappedPtr, bytes.Length));
@@ -2355,9 +2595,13 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         if (!_caps.DrawIndirectFirstInstance)
             for (int i = 4; i < data.Length; i += 5)
                 if (data[i] != 0) throw new NotSupportedException("drawIndirectFirstInstance is unavailable.");
-        if (!noOverwrite && _batchOpen && args.LastUsedInBatchSeq == _batchSeq)
+        if (!noOverwrite)
         {
-            FlushPendingCommands();
+            if (_batchOpen && args.LastUsedInBatchSeq == _batchSeq)
+            {
+                FlushPendingCommands();
+            }
+            _context.WaitForBatchSeqIfInFlight(args.LastUsedInBatchSeq);
         }
         ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
         bytes.CopyTo(new Span<byte>((byte*)args.MappedPtr + commandOffset * IndirectStride, bytes.Length));
@@ -2377,6 +2621,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         {
             FlushPendingCommands();
         }
+        _context.WaitAllInFlightSubmits();
         _ = _dev.DeviceWaitIdle(_context.Device);
         InvalidatePersistentBindlessBuffer(args.Buffer);
         UnmapMemoryPersistent(args.Memory, args.MappedPtr);
@@ -5978,6 +6223,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
         for (int i = 0; i < _boundVertexStreamCount; i++)
         {
             if (ReferenceEquals(_boundVertexStreams[i].Buffer, resource))
@@ -6014,6 +6260,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
         if (ReferenceEquals(_activeGraphicsPipeline, gp))
         {
             _activeGraphicsPipeline = null;
@@ -6047,6 +6294,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
         _ = _dev.DeviceWaitIdle(_context.Device);
         InvalidateCachedFramebuffersForView(resource.AttachmentView);
         if (resource.SampledView != resource.AttachmentView)
@@ -6105,6 +6353,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         FlushPendingCommands();
+        _context.WaitAllInFlightSubmits();
         _ = _dev.DeviceWaitIdle(_context.Device);
         foreach (var gp in _graphicsPipelines.Values)
         {
@@ -6193,6 +6442,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         {
             _dev.DestroyImageView(_context.Device, tex.SampledView, null);
         }
+        tex.ExportedImage?.DestroySyncObjects(_context);
         if (tex.Image != 0)
         {
             _dev.DestroyImage(_context.Device, tex.Image, null);
@@ -6222,6 +6472,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     _batchOpen = false;
                     _batchCmd = 0;
                 }
+                _context.WaitAllInFlightSubmits();
                 _ = _dev.DeviceWaitIdle(_context.Device);
                 WaitForCompute();
                 _computeLane?.Dispose();
@@ -6653,7 +6904,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         uint arrayLayers,
         uint depth,
         uint sampleCountBits,
-        uint usage)
+        uint usage,
+        VulkanExportedImageResource? exportedImage = null)
     {
         public ulong Image { get; } = image;
         public ulong Memory { get; } = memory;
@@ -6665,6 +6917,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         public uint Depth { get; } = depth;
         public uint SampleCountBits { get; } = sampleCountBits;
         public uint Usage { get; } = usage;
+        public VulkanExportedImageResource? ExportedImage { get; } = exportedImage;
         public uint CurrentLayout { get; set; } = VK_IMAGE_LAYOUT_UNDEFINED;
         public ulong LastUsedInBatchSeq { get; set; }
         public Dictionary<(int ArraySlice, int MipSlice), ulong>? SubresourceAttachmentViews { get; set; }
