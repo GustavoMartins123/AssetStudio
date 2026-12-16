@@ -110,6 +110,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private double _walkMoveSpeed = 4.5;
     private double _walkStepOffset = 0.35;
     private bool _walkUseVisualMeshFallback = true;
+    private bool _useVisualMeshColliders;
+    private uint _visibleLayerMask = uint.MaxValue;
+    private bool _hasAllLayersHidden;
     private bool _showColliderOverlay;
     private bool _showVolumeOverlay;
     private bool _showCameraOverlay;
@@ -960,6 +963,47 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
+    public bool UseVisualMeshColliders
+    {
+        get => _useVisualMeshColliders;
+        set
+        {
+            if (SetProperty(ref _useVisualMeshColliders, value))
+            {
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    internal uint VisibleLayerMask => _visibleLayerMask;
+    internal bool HasAllLayersHidden => _hasAllLayersHidden;
+
+    private void RefreshVisibleLayerMask()
+    {
+        if (LayerFilters.Count == 0)
+        {
+            _visibleLayerMask = uint.MaxValue;
+            _hasAllLayersHidden = false;
+            return;
+        }
+
+        uint mask = 0u;
+        bool anyVisible = false;
+        for (int i = 0; i < LayerFilters.Count; i++)
+        {
+            var layer = LayerFilters[i];
+            if (layer.IsVisible)
+            {
+                mask |= 1u << (layer.Layer & 31);
+                anyVisible = true;
+            }
+        }
+
+        _visibleLayerMask = mask;
+        _hasAllLayersHidden = !anyVisible;
+    }
+
     public string WalkStatusText
     {
         get => _walkStatusText;
@@ -1093,6 +1137,11 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             OnPropertyChanged(nameof(HasWalkStatusText));
             ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
             WalkModeChanged?.Invoke(false);
+        }
+        if (_useVisualMeshColliders)
+        {
+            _useVisualMeshColliders = false;
+            OnPropertyChanged(nameof(UseVisualMeshColliders));
         }
         WalkStatusText = string.Empty;
 
@@ -1662,9 +1711,14 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         CulledByLodCount = 0;
 
         var layerItems = snapshot.Layers
-            .Select(l => new SceneLayerFilterItem(l.Layer, l.Name, l.ItemCount, () => FiltersChanged?.Invoke()))
+            .Select(l => new SceneLayerFilterItem(l.Layer, l.Name, l.ItemCount, () =>
+            {
+                RefreshVisibleLayerMask();
+                FiltersChanged?.Invoke();
+            }))
             .ToList();
         LayerFilters.ReplaceAll(layerItems);
+        RefreshVisibleLayerMask();
         if (snapshot.Items.Count > 0 && snapshot.Items.All(static it => !it.IsActive))
         {
             if (!_showInactiveObjects)
@@ -1703,6 +1757,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         CulledByFilterCount = 0;
         CulledByLodCount = 0;
         LayerFilters.Clear();
+        RefreshVisibleLayerMask();
         _showInactiveAutoEnabled = false;
         SetProperty(ref _showInactiveObjects, false, nameof(ShowInactiveObjects));
         IsLoading = false;
@@ -1809,6 +1864,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         {
             layer.IsVisible = visible;
         }
+        RefreshVisibleLayerMask();
         FiltersChanged?.Invoke();
     }
 }

@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -60,6 +61,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
     private readonly delegate* unmanaged[Stdcall]<int> _getError;
     private readonly delegate* unmanaged[Stdcall]<void> _glFlush;
 
+    private int _activeAcquiredSurfaceCount;
     private bool _disposed;
 
     public D3D11AngleInterop() : this(displayOverride: 0)
@@ -181,6 +183,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
     public nint Display => _display;
     public int LastEglError { get; private set; } = EglSuccess;
     public string? UnavailableReason { get; }
+    internal int ActiveAcquiredSurfaceCount => Volatile.Read(ref _activeAcquiredSurfaceCount);
 
     public static bool TryCreate(out D3D11AngleInterop? interop)
     {
@@ -356,6 +359,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
                     return false;
                 }
                 syncState.IsAcquired = true;
+                Interlocked.Increment(ref _activeAcquiredSurfaceCount);
                 acquiredHere = true;
             }
         }
@@ -368,6 +372,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
             {
                 _ = ((delegate* unmanaged[Stdcall]<nint, ulong, int>)Slot(syncState.KeyedMutex, 9))(syncState.KeyedMutex, 0UL);
                 syncState.IsAcquired = false;
+                Interlocked.Decrement(ref _activeAcquiredSurfaceCount);
             }
             return false;
         }
@@ -398,6 +403,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
         {
             _ = ((delegate* unmanaged[Stdcall]<nint, ulong, int>)Slot(syncState.KeyedMutex, 9))(syncState.KeyedMutex, 0UL);
             syncState.IsAcquired = false;
+            Interlocked.Decrement(ref _activeAcquiredSurfaceCount);
         }
 
         return ok != EglFalse;
@@ -415,6 +421,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
             {
                 _ = ((delegate* unmanaged[Stdcall]<nint, ulong, int>)Slot(syncState.KeyedMutex, 9))(syncState.KeyedMutex, 0UL);
                 syncState.IsAcquired = false;
+                Interlocked.Decrement(ref _activeAcquiredSurfaceCount);
             }
             _ = _destroySurface(_display, eglSurface);
             ReleaseCom(syncState.KeyedMutex);
@@ -447,6 +454,7 @@ internal sealed unsafe class D3D11AngleInterop : IDisposable
                 ReleaseCom(syncState.AngleTexture);
             }
         }
+        Volatile.Write(ref _activeAcquiredSurfaceCount, 0);
         _trackedSurfaces.Clear();
     }
 

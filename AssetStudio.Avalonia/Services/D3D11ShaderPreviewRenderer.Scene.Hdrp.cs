@@ -3831,54 +3831,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             sharedHandle = 0;
             presentSlotIndex = -1;
 
-            if (_presentIsShared)
+            if (TryAcquireSharedPresentSlot(out int slot, out GpuTextureHandle targetSlot))
             {
-                int slot = _nextPresentSlot;
-                GpuTextureHandle targetSlot = _presentSlots[slot];
-                bool acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
-                if (!acquired)
+                try
                 {
-                    slot ^= 1;
-                    targetSlot = _presentSlots[slot];
-                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
-                }
-                if (!acquired)
-                {
-                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 16);
-                }
+                    RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, targetSlot, width, height);
+                    sharedHandle = _presentSlotHandles[slot];
+                    presentSlotIndex = slot;
 
-                if (acquired)
-                {
-                    _nextPresentSlot = slot ^ 1;
-                    try
+                    if (options.RequireCpuReadback)
                     {
-                        RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, targetSlot, width, height);
-                        sharedHandle = _presentSlotHandles[slot];
-                        presentSlotIndex = slot;
-
-                        if (options.RequireCpuReadback)
-                        {
-                            byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
-                            SwizzleBgraToRgbaInPlace(bgra);
-                            return bgra;
-                        }
-
-                        return Array.Empty<byte>();
+                        byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
+                        SwizzleBgraToRgbaInPlace(bgra);
+                        return bgra;
                     }
-                    finally
-                    {
-                        _device.ReleaseSharedTexture(targetSlot);
-                        _device.Flush();
-                    }
+
+                    return Array.Empty<byte>();
+                }
+                finally
+                {
+                    _device.ReleaseSharedTexture(targetSlot);
+                    _device.Flush();
                 }
             }
 
-        if (requestShared)
-        {
-            throw new InvalidOperationException(
-                "D3D11 shared present could not acquire either keyed-mutex slot. " +
-                "Zero-copy presentation is fail-closed and will not read pixels back to CPU.");
-        }
+            if (requestShared)
+            {
+                throw CreateSharedPresentUnavailableException();
+            }
 
             if (!_presentReadbackTarget.IsValid || _presentWidth != width || _presentHeight != height)
             {

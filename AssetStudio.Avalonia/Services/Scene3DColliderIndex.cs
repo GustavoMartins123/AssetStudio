@@ -73,6 +73,7 @@ public readonly struct ColliderQueryFilter
     public bool IncludeTriggers { get; init; }
     public bool IncludeInactive { get; init; }
     public bool IncludeVisualFallback { get; init; }
+    public bool RejectAllLayers { get; init; }
 
     public static ColliderQueryFilter SolidWalkDefault => new()
     {
@@ -93,6 +94,7 @@ public readonly struct ColliderQueryFilter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Matches(Scene3DColliderFlags flags, byte layer)
     {
+        if (RejectAllLayers) return false;
         if (!IncludeInactive && (flags & Scene3DColliderFlags.IsActive) == 0) return false;
         if (!IncludeTriggers && (flags & Scene3DColliderFlags.IsTrigger) != 0) return false;
         if (!IncludeVisualFallback && (flags & Scene3DColliderFlags.IsVisualFallback) != 0) return false;
@@ -105,14 +107,21 @@ public readonly struct ColliderContact
 {
     public readonly Vector3 Point;
     public readonly Vector3 Normal; // Outward push normal separating capsule from collider
+    public readonly Vector3 SurfaceNormal; // Underlying triangle/surface face normal oriented toward Normal
     public readonly float PenetrationDepth;
     public readonly int ColliderIndex;
     public readonly Scene3DColliderShapeType ShapeType;
 
     public ColliderContact(Vector3 point, Vector3 normal, float penetrationDepth, int colliderIndex, Scene3DColliderShapeType shapeType)
+        : this(point, normal, normal, penetrationDepth, colliderIndex, shapeType)
+    {
+    }
+
+    public ColliderContact(Vector3 point, Vector3 normal, Vector3 surfaceNormal, float penetrationDepth, int colliderIndex, Scene3DColliderShapeType shapeType)
     {
         Point = point;
         Normal = normal;
+        SurfaceNormal = surfaceNormal;
         PenetrationDepth = penetrationDepth;
         ColliderIndex = colliderIndex;
         ShapeType = shapeType;
@@ -500,6 +509,8 @@ public readonly struct Scene3DTerrainColliderInstanceData
 public sealed class CompactMeshColliderBvh : IDisposable
 {
     public const int DefaultLeafSize = 8;
+    public const float DefaultVisualMeshBubbleRadius = 48.0f;
+    public const float DefaultVisualMeshBubbleRecenterThreshold = 16.0f;
 
     private float[]? _positions;        // [x0,y0,z0, ...] length >= VertexCount * 3
     private int[]? _indices;            // [i0,i1,i2, ...] length >= TriangleCount * 3
@@ -1005,12 +1016,12 @@ public sealed class CompactMeshColliderBvh : IDisposable
 
                     if (Scene3DColliderIndex.TestCapsuleTriangleWorld(
                         worldP0, worldP1, worldRadius, radiusSq, v0, v1, v2,
-                        out var contactPt, out var contactNormal, out float penDepth))
+                        out var contactPt, out var contactNormal, out var surfaceNormal, out float penDepth))
                     {
                         Scene3DColliderIndex.InsertContact(
                             outContacts,
                             ref contactCount,
-                            new ColliderContact(contactPt, contactNormal, penDepth, colliderIndex, Scene3DColliderShapeType.Mesh));
+                            new ColliderContact(contactPt, contactNormal, surfaceNormal, penDepth, colliderIndex, Scene3DColliderShapeType.Mesh));
                     }
                 }
             }
@@ -1065,6 +1076,8 @@ public sealed class CompactMeshColliderBvh : IDisposable
 public sealed class Scene3DColliderIndex : IDisposable
 {
     public const int DefaultLeafSize = 8;
+    public const float DefaultVisualMeshBubbleRadius = 48.0f;
+    public const float DefaultVisualMeshBubbleRecenterThreshold = 16.0f;
 
     private float[]? _minX;
     private float[]? _minY;
@@ -1102,7 +1115,24 @@ public sealed class Scene3DColliderIndex : IDisposable
     private long _totalMeshTriangles;
     private bool _disposed;
 
+    // On-demand memory-less proximity-windowed visual-mesh collision bubble (0 bytes when OFF)
+    private Scene3DColliderIndex? _visualMeshOverlay;
+    private Scene3DPreviewSnapshot? _visualBubbleSnapshot;
+    private Vector3 _visualBubbleCenter;
+    private float _visualBubbleRadius;
+    private bool _visualBubbleInitialized;
+    private bool _visualBubbleIncludeInactive;
+    private uint _visualBubbleLayerMask;
+
     public int ColliderCount => _colliderCount;
+    public int ExplicitColliderCount => _colliderCount;
+    public int VisualMeshBubbleColliderCount => _visualMeshOverlay?.ColliderCount ?? 0;
+    public int TotalEffectiveColliderCount => _colliderCount + (_visualMeshOverlay?.ColliderCount ?? 0);
+    public bool HasAnyColliders => _colliderCount > 0 || (_visualMeshOverlay != null && _visualMeshOverlay.ColliderCount > 0);
+    public bool HasVisualMeshProximityBubble => _visualMeshOverlay != null;
+    public Vector3 VisualMeshBubbleCenter => _visualBubbleCenter;
+    public float VisualMeshBubbleRadius => _visualBubbleRadius;
+    public long VisualMeshBubbleRetainedBytes => _visualMeshOverlay?.EstimatedRetainedBytes ?? 0L;
     public int BoxCount => _boxCount;
     public int SphereCount => _sphereCount;
     public int CapsuleCount => _capsuleCount;
@@ -1144,6 +1174,10 @@ public sealed class Scene3DColliderIndex : IDisposable
                 {
                     bytes += _terrainAssets[i]?.EstimatedRetainedBytes ?? 0L;
                 }
+            }
+            if (_visualMeshOverlay != null)
+            {
+                bytes += _visualMeshOverlay.EstimatedRetainedBytes;
             }
             return bytes;
         }
@@ -1414,10 +1448,162 @@ public sealed class Scene3DColliderIndex : IDisposable
         return builder.Build();
     }
 
+    /// <summary>
+    /// Zero-allocation check determining whether the proximity-windowed visual-mesh collision bubble
+    /// needs initial build or re-centering around <paramref name="centerPosition"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool NeedsVisualMeshBubbleUpdate(
+        Scene3DPreviewSnapshot? snapshot,
+        Vector3 centerPosition,
+        float recenterThreshold = DefaultVisualMeshBubbleRecenterThreshold,
+        bool includeInactive = false,
+        uint layerMask = uint.MaxValue)
+    {
+        if (_disposed || snapshot == null)
+            return false;
+        if (!_visualBubbleInitialized
+            || !ReferenceEquals(_visualBubbleSnapshot, snapshot)
+            || _visualBubbleIncludeInactive != includeInactive
+            || _visualBubbleLayerMask != layerMask)
+        {
+            return true;
+        }
+        float thresh = float.IsFinite(recenterThreshold) && recenterThreshold > 0.5f
+            ? recenterThreshold
+            : DefaultVisualMeshBubbleRecenterThreshold;
+        return Vector3.DistanceSquared(centerPosition, _visualBubbleCenter) > thresh * thresh;
+    }
+
+    /// <summary>
+    /// Builds or re-centers a strictly memory-less proximity-windowed visual-mesh collision bubble
+    /// indexing ONLY visual mesh instances whose world AABB intersects <c>[center - radius, center + radius]</c>.
+    /// Always restores lazy <see cref="Mesh.ReleaseProcessedData"/> after extracting triangle geometry.
+    /// Returns <see langword="false"/> with zero heap allocations when <paramref name="centerPosition"/>
+    /// remains inside <paramref name="recenterThreshold"/> of the current bubble center.
+    /// </summary>
+    public bool UpdateVisualMeshProximityBubble(
+        Scene3DPreviewSnapshot snapshot,
+        Vector3 centerPosition,
+        float bubbleRadius = DefaultVisualMeshBubbleRadius,
+        float recenterThreshold = DefaultVisualMeshBubbleRecenterThreshold,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes = null,
+        Func<Scene3DUniqueMesh, Mesh?>? resolveMesh = null,
+        bool includeInactive = false,
+        uint layerMask = uint.MaxValue)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (_disposed)
+            return false;
+
+        if (!NeedsVisualMeshBubbleUpdate(snapshot, centerPosition, recenterThreshold, includeInactive, layerMask))
+        {
+            return false;
+        }
+
+        // Release prior bubble FIRST so pooled arrays return immediately before building the new window.
+        ClearVisualMeshProximityBubble();
+
+        float safeRadius = float.IsFinite(bubbleRadius) && bubbleRadius >= 4f
+            ? bubbleRadius
+            : DefaultVisualMeshBubbleRadius;
+        uint effectiveLayerMask = layerMask == 0 ? uint.MaxValue : layerMask;
+        // Keep horizontal footprint strictly within safeRadius (e.g. 48 m) while extending vertical reach
+        // so elevated free-cam spawns immediately include ground meshes underneath.
+        var extent = new Vector3(safeRadius, MathF.Max(safeRadius, 96f), safeRadius);
+        var bMin = centerPosition - extent;
+        var bMax = centerPosition + extent;
+
+        var items = snapshot.Items;
+        var uniqueMeshes = snapshot.UniqueMeshes;
+        using var builder = new Scene3DColliderIndexBuilder(64);
+        Dictionary<int, int>? meshBvhByUniqueIdx = null;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null || item.IsCollider || item.IsShadowsOnly || item.MeshIndex < 0)
+                continue;
+            if (!includeInactive && !item.IsActive)
+                continue;
+            if (!string.IsNullOrEmpty(item.TerrainDataId))
+                continue;
+            if ((effectiveLayerMask & (1u << (item.Layer & 31))) == 0)
+                continue;
+
+            if (item.WorldMax.X < bMin.X || item.WorldMin.X > bMax.X
+                || item.WorldMax.Y < bMin.Y || item.WorldMin.Y > bMax.Y
+                || item.WorldMax.Z < bMin.Z || item.WorldMin.Z > bMax.Z)
+            {
+                continue;
+            }
+
+            meshBvhByUniqueIdx ??= new Dictionary<int, int>();
+            if (!meshBvhByUniqueIdx.TryGetValue(item.MeshIndex, out int bvhIdx))
+            {
+                var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes, resolveMesh);
+                bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
+                meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
+            }
+
+            if (bvhIdx >= 0)
+            {
+                builder.AddMeshColliderInstance(
+                    bvhIdx,
+                    item.WorldMatrix,
+                    item.Layer,
+                    item.IsActive,
+                    isTrigger: false,
+                    isVisualFallback: true,
+                    item.Index);
+            }
+            else if ((uint)item.MeshIndex < (uint)uniqueMeshes.Count
+                && (uniqueMeshes[item.MeshIndex].LocalMax - uniqueMeshes[item.MeshIndex].LocalMin).LengthSquared() > 1e-10f)
+            {
+                var um = uniqueMeshes[item.MeshIndex];
+                var center = (um.LocalMin + um.LocalMax) * 0.5f;
+                var half = Vector3.Max((um.LocalMax - um.LocalMin) * 0.5f, new Vector3(1e-4f));
+                builder.AddBoxCollider(center, half, item.WorldMatrix, item.Layer, item.IsActive, isTrigger: false, item.Index, isVisualFallback: true);
+            }
+            else
+            {
+                var center = (item.WorldMin + item.WorldMax) * 0.5f;
+                var half = Vector3.Max((item.WorldMax - item.WorldMin) * 0.5f, new Vector3(1e-4f));
+                builder.AddBoxCollider(center, half, Matrix4x4.Identity, item.Layer, item.IsActive, isTrigger: false, item.Index, isVisualFallback: true);
+            }
+        }
+
+        _visualMeshOverlay = builder.Build();
+        _visualBubbleSnapshot = snapshot;
+        _visualBubbleCenter = centerPosition;
+        _visualBubbleRadius = safeRadius;
+        _visualBubbleIncludeInactive = includeInactive;
+        _visualBubbleLayerMask = layerMask;
+        _visualBubbleInitialized = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Deterministically releases 100% of visual-mesh proximity collision buffers back to the shared pool.
+    /// </summary>
+    public void ClearVisualMeshProximityBubble()
+    {
+        if (_visualMeshOverlay != null)
+        {
+            _visualMeshOverlay.Dispose();
+            _visualMeshOverlay = null;
+        }
+        _visualBubbleSnapshot = null;
+        _visualBubbleInitialized = false;
+        _visualBubbleRadius = 0f;
+        _visualBubbleCenter = Vector3.Zero;
+    }
+
     private static CompactMeshColliderBvh? TryBuildMeshBvhForUniqueMesh(
         int meshIndex,
         IReadOnlyList<Scene3DUniqueMesh> uniqueMeshes,
-        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes)
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes,
+        Func<Scene3DUniqueMesh, Mesh?>? resolveMesh = null)
     {
         if (occluderMeshes != null && occluderMeshes.TryGetValue(meshIndex, out var occ) && occ.IsValid)
         {
@@ -1441,11 +1627,30 @@ public sealed class Scene3DColliderIndex : IDisposable
                 Scene3DMeshGeometryPayload.VertexFloatStride);
         }
 
-        if (uMesh.SourceMesh != null)
+        var srcMesh = uMesh.SourceMesh ?? resolveMesh?.Invoke(uMesh);
+        if (srcMesh != null)
         {
-            var occluder = Scene3DOccluderMesh.FromUnityMesh(uMesh.SourceMesh, uMesh.FirstSubMesh, uMesh.SubMeshCount);
-            if (occluder.IsValid)
-                return CompactMeshColliderBvh.BuildFromOccluderMesh(occluder);
+            bool wasProcessed = srcMesh.IsDataProcessed;
+            try
+            {
+                if (!wasProcessed && srcMesh.assetsFile != null)
+                {
+                    srcMesh.EnsureProcessed();
+                }
+
+                var occluder = Scene3DOccluderMesh.FromUnityMesh(srcMesh, uMesh.FirstSubMesh, uMesh.SubMeshCount);
+                if (occluder.IsValid)
+                {
+                    return CompactMeshColliderBvh.BuildFromOccluderMesh(occluder);
+                }
+            }
+            finally
+            {
+                if (!wasProcessed && srcMesh.IsDataProcessed && srcMesh.CanReleaseProcessedData)
+                {
+                    srcMesh.ReleaseProcessedData();
+                }
+            }
         }
 
         return null;
@@ -1615,58 +1820,72 @@ public sealed class Scene3DColliderIndex : IDisposable
     /// </summary>
     public int QueryAabb(Vector3 min, Vector3 max, Span<int> results, ColliderQueryFilter filter)
     {
-        if (_disposed || _nodeCount <= 0 || results.IsEmpty) return 0;
+        if (_disposed || results.IsEmpty) return 0;
 
-        var nodes = _nodes!;
-        var ordered = _orderedSlots!;
-        var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
-        var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
-        var flags = _flags!; var layers = _layers!;
-
-        Span<int> stack = stackalloc int[128];
-        int sp = 0;
-        stack[sp++] = 0;
         int written = 0;
-
-        while (sp > 0)
+        if (_nodeCount > 0)
         {
-            int nodeIdx = stack[--sp];
-            ref readonly var node = ref nodes[nodeIdx];
-            if (node.MaxX < min.X || node.MinX > max.X
-                || node.MaxY < min.Y || node.MinY > max.Y
-                || node.MaxZ < min.Z || node.MinZ > max.Z)
-            {
-                continue;
-            }
+            var nodes = _nodes!;
+            var ordered = _orderedSlots!;
+            var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
+            var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
+            var flags = _flags!; var layers = _layers!;
 
-            if (node.Count > 0)
+            Span<int> stack = stackalloc int[128];
+            int sp = 0;
+            stack[sp++] = 0;
+
+            while (sp > 0)
             {
-                int end = node.FirstOrRight + node.Count;
-                for (int i = node.FirstOrRight; i < end; i++)
+                int nodeIdx = stack[--sp];
+                ref readonly var node = ref nodes[nodeIdx];
+                if (node.MaxX < min.X || node.MinX > max.X
+                    || node.MaxY < min.Y || node.MinY > max.Y
+                    || node.MaxZ < min.Z || node.MinZ > max.Z)
                 {
-                    int slot = ordered[i];
-                    if (maxX[slot] < min.X || minX[slot] > max.X
-                        || maxY[slot] < min.Y || minY[slot] > max.Y
-                        || maxZ[slot] < min.Z || minZ[slot] > max.Z)
+                    continue;
+                }
+
+                if (node.Count > 0)
+                {
+                    int end = node.FirstOrRight + node.Count;
+                    for (int i = node.FirstOrRight; i < end; i++)
                     {
-                        continue;
+                        int slot = ordered[i];
+                        if (maxX[slot] < min.X || minX[slot] > max.X
+                            || maxY[slot] < min.Y || minY[slot] > max.Y
+                            || maxZ[slot] < min.Z || minZ[slot] > max.Z)
+                        {
+                            continue;
+                        }
+                        if (!filter.Matches((Scene3DColliderFlags)flags[slot], layers[slot]))
+                        {
+                            continue;
+                        }
+                        results[written++] = slot;
+                        if (written >= results.Length) return written;
                     }
-                    if (!filter.Matches((Scene3DColliderFlags)flags[slot], layers[slot]))
+                }
+                else
+                {
+                    if (sp + 2 <= stack.Length)
                     {
-                        continue;
+                        stack[sp++] = node.FirstOrRight;
+                        stack[sp++] = nodeIdx + 1;
                     }
-                    results[written++] = slot;
-                    if (written >= results.Length) return written;
                 }
             }
-            else
+        }
+
+        var overlay = _visualMeshOverlay;
+        if (overlay != null && filter.IncludeVisualFallback && written < results.Length)
+        {
+            int overlayWritten = overlay.QueryAabb(min, max, results.Slice(written), filter);
+            for (int i = 0; i < overlayWritten; i++)
             {
-                if (sp + 2 <= stack.Length)
-                {
-                    stack[sp++] = node.FirstOrRight;
-                    stack[sp++] = nodeIdx + 1;
-                }
+                results[written + i] += _colliderCount;
             }
+            written += overlayWritten;
         }
 
         return written;
@@ -1733,7 +1952,12 @@ public sealed class Scene3DColliderIndex : IDisposable
         ColliderQueryFilter filter)
     {
         hit = default;
-        if (_disposed || _nodeCount <= 0 || maxDistance <= 0f)
+        if (_disposed || maxDistance <= 0f)
+            return false;
+
+        bool hasPrimary = _nodeCount > 0;
+        var overlay = filter.IncludeVisualFallback ? _visualMeshOverlay : null;
+        if (!hasPrimary && (overlay == null || overlay._nodeCount <= 0))
             return false;
 
         float dirLenSq = direction.LengthSquared();
@@ -1745,17 +1969,6 @@ public sealed class Scene3DColliderIndex : IDisposable
         float invDirY = MathF.Abs(dir.Y) > 1e-8f ? 1f / dir.Y : float.PositiveInfinity;
         float invDirZ = MathF.Abs(dir.Z) > 1e-8f ? 1f / dir.Z : float.PositiveInfinity;
 
-        var nodes = _nodes!;
-        var ordered = _orderedSlots!;
-        var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
-        var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
-        var shapes = _shapeTypes!; var flags = _flags!; var layers = _layers!;
-        var payloads = _payloadIndices!;
-
-        Span<int> stack = stackalloc int[128];
-        int sp = 0;
-        stack[sp++] = 0;
-
         bool hitAny = false;
         float bestDist = maxDistance;
         Vector3 bestPoint = default;
@@ -1763,107 +1976,131 @@ public sealed class Scene3DColliderIndex : IDisposable
         int bestIdx = -1;
         Scene3DColliderShapeType bestShape = default;
 
-        while (sp > 0)
+        if (hasPrimary)
         {
-            int nodeIdx = stack[--sp];
-            ref readonly var node = ref nodes[nodeIdx];
-            if (!RayIntersectsAabbFast(
-                origin, invDirX, invDirY, invDirZ,
-                node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
-                bestDist, out _))
-            {
-                continue;
-            }
+            var nodes = _nodes!;
+            var ordered = _orderedSlots!;
+            var minX = _minX!; var minY = _minY!; var minZ = _minZ!;
+            var maxX = _maxX!; var maxY = _maxY!; var maxZ = _maxZ!;
+            var shapes = _shapeTypes!; var flags = _flags!; var layers = _layers!;
+            var payloads = _payloadIndices!;
 
-            if (node.Count > 0)
+            Span<int> stack = stackalloc int[128];
+            int sp = 0;
+            stack[sp++] = 0;
+
+            while (sp > 0)
             {
-                int end = node.FirstOrRight + node.Count;
-                for (int i = node.FirstOrRight; i < end; i++)
+                int nodeIdx = stack[--sp];
+                ref readonly var node = ref nodes[nodeIdx];
+                if (!RayIntersectsAabbFast(
+                    origin, invDirX, invDirY, invDirZ,
+                    node.MinX, node.MinY, node.MinZ, node.MaxX, node.MaxY, node.MaxZ,
+                    bestDist, out _))
                 {
-                    int slot = ordered[i];
-                    if (!filter.Matches((Scene3DColliderFlags)flags[slot], layers[slot]))
-                        continue;
+                    continue;
+                }
 
-                    if (!RayIntersectsAabbFast(
+                if (node.Count > 0)
+                {
+                    int end = node.FirstOrRight + node.Count;
+                    for (int i = node.FirstOrRight; i < end; i++)
+                    {
+                        int slot = ordered[i];
+                        if (!filter.Matches((Scene3DColliderFlags)flags[slot], layers[slot]))
+                            continue;
+
+                        if (!RayIntersectsAabbFast(
+                            origin, invDirX, invDirY, invDirZ,
+                            minX[slot], minY[slot], minZ[slot], maxX[slot], maxY[slot], maxZ[slot],
+                            bestDist, out _))
+                        {
+                            continue;
+                        }
+
+                        var shape = (Scene3DColliderShapeType)shapes[slot];
+                        int payloadIdx = payloads[slot];
+                        bool shapeHit = false;
+                        float dist = bestDist;
+                        Vector3 pt = default;
+                        Vector3 nrm = Vector3.UnitY;
+
+                        switch (shape)
+                        {
+                            case Scene3DColliderShapeType.Box:
+                                shapeHit = RaycastBox(origin, dir, bestDist, in _boxes![payloadIdx], out dist, out pt, out nrm);
+                                break;
+                            case Scene3DColliderShapeType.Sphere:
+                                shapeHit = RaycastSphere(origin, dir, bestDist, in _spheres![payloadIdx], out dist, out pt, out nrm);
+                                break;
+                            case Scene3DColliderShapeType.Capsule:
+                                shapeHit = RaycastCapsule(origin, dir, bestDist, in _capsules![payloadIdx], out dist, out pt, out nrm);
+                                break;
+                            case Scene3DColliderShapeType.Mesh:
+                                shapeHit = RaycastMesh(origin, dir, bestDist, in _meshInstances![payloadIdx], out dist, out pt, out nrm);
+                                break;
+                            case Scene3DColliderShapeType.Terrain:
+                                shapeHit = RaycastTerrain(origin, dir, bestDist, in _terrainInstances![payloadIdx], out dist, out pt, out nrm);
+                                break;
+                        }
+
+                        if (shapeHit && dist >= 0f && dist < bestDist)
+                        {
+                            bestDist = dist;
+                            bestPoint = pt;
+                            bestNormal = nrm;
+                            bestIdx = slot;
+                            bestShape = shape;
+                            hitAny = true;
+                        }
+                    }
+                }
+                else
+                {
+                    int leftIdx = nodeIdx + 1;
+                    int rightIdx = node.FirstOrRight;
+                    bool hitLeft = RayIntersectsAabbFast(
                         origin, invDirX, invDirY, invDirZ,
-                        minX[slot], minY[slot], minZ[slot], maxX[slot], maxY[slot], maxZ[slot],
-                        bestDist, out _))
+                        nodes[leftIdx].MinX, nodes[leftIdx].MinY, nodes[leftIdx].MinZ,
+                        nodes[leftIdx].MaxX, nodes[leftIdx].MaxY, nodes[leftIdx].MaxZ,
+                        bestDist, out float tLeft);
+                    bool hitRight = RayIntersectsAabbFast(
+                        origin, invDirX, invDirY, invDirZ,
+                        nodes[rightIdx].MinX, nodes[rightIdx].MinY, nodes[rightIdx].MinZ,
+                        nodes[rightIdx].MaxX, nodes[rightIdx].MaxY, nodes[rightIdx].MaxZ,
+                        bestDist, out float tRight);
+
+                    if (hitLeft && hitRight)
                     {
-                        continue;
+                        if (tLeft < tRight)
+                        {
+                            if (sp + 2 <= stack.Length) { stack[sp++] = rightIdx; stack[sp++] = leftIdx; }
+                        }
+                        else
+                        {
+                            if (sp + 2 <= stack.Length) { stack[sp++] = leftIdx; stack[sp++] = rightIdx; }
+                        }
                     }
-
-                    var shape = (Scene3DColliderShapeType)shapes[slot];
-                    int payloadIdx = payloads[slot];
-                    bool shapeHit = false;
-                    float dist = bestDist;
-                    Vector3 pt = default;
-                    Vector3 nrm = Vector3.UnitY;
-
-                    switch (shape)
+                    else if (hitLeft)
                     {
-                        case Scene3DColliderShapeType.Box:
-                            shapeHit = RaycastBox(origin, dir, bestDist, in _boxes![payloadIdx], out dist, out pt, out nrm);
-                            break;
-                        case Scene3DColliderShapeType.Sphere:
-                            shapeHit = RaycastSphere(origin, dir, bestDist, in _spheres![payloadIdx], out dist, out pt, out nrm);
-                            break;
-                        case Scene3DColliderShapeType.Capsule:
-                            shapeHit = RaycastCapsule(origin, dir, bestDist, in _capsules![payloadIdx], out dist, out pt, out nrm);
-                            break;
-                        case Scene3DColliderShapeType.Mesh:
-                            shapeHit = RaycastMesh(origin, dir, bestDist, in _meshInstances![payloadIdx], out dist, out pt, out nrm);
-                            break;
-                        case Scene3DColliderShapeType.Terrain:
-                            shapeHit = RaycastTerrain(origin, dir, bestDist, in _terrainInstances![payloadIdx], out dist, out pt, out nrm);
-                            break;
+                        if (sp < stack.Length) stack[sp++] = leftIdx;
                     }
-
-                    if (shapeHit && dist >= 0f && dist < bestDist)
+                    else if (hitRight)
                     {
-                        bestDist = dist;
-                        bestPoint = pt;
-                        bestNormal = nrm;
-                        bestIdx = slot;
-                        bestShape = shape;
-                        hitAny = true;
+                        if (sp < stack.Length) stack[sp++] = rightIdx;
                     }
                 }
             }
-            else
-            {
-                int leftIdx = nodeIdx + 1;
-                int rightIdx = node.FirstOrRight;
-                bool hitLeft = RayIntersectsAabbFast(
-                    origin, invDirX, invDirY, invDirZ,
-                    nodes[leftIdx].MinX, nodes[leftIdx].MinY, nodes[leftIdx].MinZ,
-                    nodes[leftIdx].MaxX, nodes[leftIdx].MaxY, nodes[leftIdx].MaxZ,
-                    bestDist, out float tLeft);
-                bool hitRight = RayIntersectsAabbFast(
-                    origin, invDirX, invDirY, invDirZ,
-                    nodes[rightIdx].MinX, nodes[rightIdx].MinY, nodes[rightIdx].MinZ,
-                    nodes[rightIdx].MaxX, nodes[rightIdx].MaxY, nodes[rightIdx].MaxZ,
-                    bestDist, out float tRight);
+        }
 
-                if (hitLeft && hitRight)
-                {
-                    if (tLeft < tRight)
-                    {
-                        if (sp + 2 <= stack.Length) { stack[sp++] = rightIdx; stack[sp++] = leftIdx; }
-                    }
-                    else
-                    {
-                        if (sp + 2 <= stack.Length) { stack[sp++] = leftIdx; stack[sp++] = rightIdx; }
-                    }
-                }
-                else if (hitLeft)
-                {
-                    if (sp < stack.Length) stack[sp++] = leftIdx;
-                }
-                else if (hitRight)
-                {
-                    if (sp < stack.Length) stack[sp++] = rightIdx;
-                }
-            }
+        if (overlay != null && overlay.Raycast(origin, dir, bestDist, out var visHit, filter) && visHit.Distance < bestDist)
+        {
+            bestDist = visHit.Distance;
+            bestPoint = visHit.Point;
+            bestNormal = visHit.Normal;
+            bestIdx = _colliderCount + visHit.ColliderIndex;
+            bestShape = visHit.ShapeType;
+            hitAny = true;
         }
 
         if (hitAny)
@@ -1884,8 +2121,35 @@ public sealed class Scene3DColliderIndex : IDisposable
         Span<ColliderContact> outContacts,
         ColliderQueryFilter filter)
     {
-        if (_disposed || _nodeCount <= 0 || outContacts.IsEmpty || capsuleRadius <= 0f)
+        if (_disposed || outContacts.IsEmpty || capsuleRadius <= 0f)
             return 0;
+
+        int contactCount = 0;
+        if (_nodeCount > 0)
+        {
+            ComputeCapsuleContactsInto(capsuleP0, capsuleP1, capsuleRadius, outContacts, ref contactCount, filter, colliderIndexOffset: 0);
+        }
+
+        var overlay = filter.IncludeVisualFallback ? _visualMeshOverlay : null;
+        if (overlay != null && overlay._nodeCount > 0)
+        {
+            overlay.ComputeCapsuleContactsInto(capsuleP0, capsuleP1, capsuleRadius, outContacts, ref contactCount, filter, colliderIndexOffset: _colliderCount);
+        }
+
+        return contactCount;
+    }
+
+    private void ComputeCapsuleContactsInto(
+        Vector3 capsuleP0,
+        Vector3 capsuleP1,
+        float capsuleRadius,
+        Span<ColliderContact> outContacts,
+        ref int contactCount,
+        ColliderQueryFilter filter,
+        int colliderIndexOffset)
+    {
+        if (_disposed || _nodeCount <= 0)
+            return;
 
         var pad = new Vector3(capsuleRadius + 1e-4f);
         var qMin = Vector3.Min(capsuleP0, capsuleP1) - pad;
@@ -1901,7 +2165,6 @@ public sealed class Scene3DColliderIndex : IDisposable
         Span<int> stack = stackalloc int[128];
         int sp = 0;
         stack[sp++] = 0;
-        int contactCount = 0;
 
         while (sp > 0)
         {
@@ -1931,6 +2194,7 @@ public sealed class Scene3DColliderIndex : IDisposable
                         continue;
                     }
 
+                    int effectiveSlot = slot + colliderIndexOffset;
                     var shape = (Scene3DColliderShapeType)shapes[slot];
                     int payloadIdx = payloads[slot];
                     switch (shape)
@@ -1938,19 +2202,19 @@ public sealed class Scene3DColliderIndex : IDisposable
                         case Scene3DColliderShapeType.Box:
                             if (TestCapsuleBox(capsuleP0, capsuleP1, capsuleRadius, in _boxes![payloadIdx], out var bp, out var bn, out float bd))
                             {
-                                InsertContact(outContacts, ref contactCount, new ColliderContact(bp, bn, bd, slot, Scene3DColliderShapeType.Box));
+                                InsertContact(outContacts, ref contactCount, new ColliderContact(bp, bn, bd, effectiveSlot, Scene3DColliderShapeType.Box));
                             }
                             break;
                         case Scene3DColliderShapeType.Sphere:
                             if (TestCapsuleSphere(capsuleP0, capsuleP1, capsuleRadius, in _spheres![payloadIdx], out var spPt, out var spN, out float spD))
                             {
-                                InsertContact(outContacts, ref contactCount, new ColliderContact(spPt, spN, spD, slot, Scene3DColliderShapeType.Sphere));
+                                InsertContact(outContacts, ref contactCount, new ColliderContact(spPt, spN, spD, effectiveSlot, Scene3DColliderShapeType.Sphere));
                             }
                             break;
                         case Scene3DColliderShapeType.Capsule:
                             if (TestCapsuleCapsule(capsuleP0, capsuleP1, capsuleRadius, in _capsules![payloadIdx], out var cpPt, out var cpN, out float cpD))
                             {
-                                InsertContact(outContacts, ref contactCount, new ColliderContact(cpPt, cpN, cpD, slot, Scene3DColliderShapeType.Capsule));
+                                InsertContact(outContacts, ref contactCount, new ColliderContact(cpPt, cpN, cpD, effectiveSlot, Scene3DColliderShapeType.Capsule));
                             }
                             break;
                         case Scene3DColliderShapeType.Mesh:
@@ -1959,14 +2223,14 @@ public sealed class Scene3DColliderIndex : IDisposable
                             _meshBvhs![inst.BvhAssetIndex].CollectCapsuleContactsWorld(
                                 capsuleP0, capsuleP1, capsuleRadius,
                                 in inst.WorldMatrix, in inst.InvWorldMatrix,
-                                slot, outContacts, ref contactCount);
+                                effectiveSlot, outContacts, ref contactCount);
                             break;
                         }
                         case Scene3DColliderShapeType.Terrain:
                             CollectCapsuleTerrainContacts(
                                 capsuleP0, capsuleP1, capsuleRadius,
                                 in _terrainInstances![payloadIdx],
-                                slot, outContacts, ref contactCount);
+                                effectiveSlot, outContacts, ref contactCount);
                             break;
                     }
                 }
@@ -1980,8 +2244,6 @@ public sealed class Scene3DColliderIndex : IDisposable
                 }
             }
         }
-
-        return contactCount;
     }
 
     // =========================================================================
@@ -2563,14 +2825,14 @@ public sealed class Scene3DColliderIndex : IDisposable
                 var v01 = Vector3.Transform(new Vector3(x0, asset.GetGridHeight(gx, gz + 1), z1), inst.WorldMatrix);
                 var v11 = Vector3.Transform(new Vector3(x1, asset.GetGridHeight(gx + 1, gz + 1), z1), inst.WorldMatrix);
 
-                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v00, v10, v01, out var pt0, out var n0, out float d0, forceUpwardTerrainNormal: true))
+                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v00, v10, v01, out var pt0, out var n0, out var sn0, out float d0, forceUpwardTerrainNormal: true))
                 {
-                    InsertContact(outContacts, ref contactCount, new ColliderContact(pt0, n0, d0, colliderIndex, Scene3DColliderShapeType.Terrain));
+                    InsertContact(outContacts, ref contactCount, new ColliderContact(pt0, n0, sn0, d0, colliderIndex, Scene3DColliderShapeType.Terrain));
                     anyTriContact = true;
                 }
-                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v10, v11, v01, out var pt1, out var n1, out float d1, forceUpwardTerrainNormal: true))
+                if (TestCapsuleTriangleWorld(worldP0, worldP1, worldRadius, radiusSq, v10, v11, v01, out var pt1, out var n1, out var sn1, out float d1, forceUpwardTerrainNormal: true))
                 {
-                    InsertContact(outContacts, ref contactCount, new ColliderContact(pt1, n1, d1, colliderIndex, Scene3DColliderShapeType.Terrain));
+                    InsertContact(outContacts, ref contactCount, new ColliderContact(pt1, n1, sn1, d1, colliderIndex, Scene3DColliderShapeType.Terrain));
                     anyTriContact = true;
                 }
             }
@@ -2636,11 +2898,13 @@ public sealed class Scene3DColliderIndex : IDisposable
         Vector3 c,
         out Vector3 contactPoint,
         out Vector3 contactNormal,
+        out Vector3 surfaceNormal,
         out float penetrationDepth,
         bool forceUpwardTerrainNormal = false)
     {
         contactPoint = default;
         contactNormal = Vector3.UnitY;
+        surfaceNormal = Vector3.UnitY;
         penetrationDepth = 0f;
 
         // Fast triangle AABB reject
@@ -2722,7 +2986,9 @@ public sealed class Scene3DColliderIndex : IDisposable
             {
                 normal = faceN;
             }
+            var orientedFaceN = (!forceUpwardTerrainNormal && Vector3.Dot(faceN, normal) < 0f) ? -faceN : faceN;
             contactNormal = normal;
+            surfaceNormal = orientedFaceN;
             contactPoint = bestTri;
             penetrationDepth = radius - dist;
         }
@@ -2733,6 +2999,7 @@ public sealed class Scene3DColliderIndex : IDisposable
             float side = Vector3.Dot(mid - a, faceN);
             var n = (!forceUpwardTerrainNormal && side < 0f) ? -faceN : faceN;
             contactNormal = n;
+            surfaceNormal = n;
             contactPoint = bestTri;
             penetrationDepth = radius;
         }
@@ -3144,6 +3411,8 @@ public sealed class Scene3DColliderIndex : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+
+        ClearVisualMeshProximityBubble();
 
         ReturnPool(ref _minX);
         ReturnPool(ref _minY);

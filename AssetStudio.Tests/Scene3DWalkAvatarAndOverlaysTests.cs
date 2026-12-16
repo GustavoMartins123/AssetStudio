@@ -1078,4 +1078,591 @@ public sealed class Scene3DWalkAvatarAndOverlaysTests
             Assert.True(Vector3.Dot(walkExitFwd, reconstructedFwd) > 0.9999f);
         }
     }
+
+    [Fact]
+    public void WalkController_ContinuousGravity_MidAirEntryEdgeGrazeAndLayerHide_NeverFloats()
+    {
+        // Verify upgraded responsive default physics tuning
+        Assert.Equal(-18.0f, WalkAvatarConfig.Default.Gravity);
+        Assert.Equal(6.8f, WalkAvatarConfig.Default.JumpSpeed);
+        Assert.Equal(55.0f, WalkAvatarConfig.Default.SlopeLimitDegrees);
+
+        using var builder = new Scene3DColliderIndexBuilder(4);
+        // Flat floor on layer 0 at Y = 0
+        builder.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(30f, 0.5f, 30f), Matrix4x4.Identity, layer: 0, isActive: true, isTrigger: false, sourceItemIndex: 1);
+        // Elevated platform Y in [3.0, 3.4], X in [-3.0, 0.0], Z in [-3.0, 3.0]
+        builder.AddBoxCollider(new Vector3(-1.5f, 3.2f, 0f), new Vector3(1.5f, 0.2f, 3.0f), Matrix4x4.Identity, layer: 0, isActive: true, isTrigger: false, sourceItemIndex: 2);
+        using var index = builder.Build();
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var idle = default(WalkInputState);
+
+        // 1. Mid-air entry via SyncFromFreeCamera with ZERO WASD input falls immediately and lands on Y = 0
+        var walkAir = new Scene3DWalkController { IsThirdPerson = false };
+        var camAir = new FreeFlyCameraState { Position = new Vector3(6f, 6.0f + walkAir.Config.SafeEyeHeight(), 0f) };
+        walkAir.SyncFromFreeCamera(camAir, index, filter, snapToGroundIfWithinProbe: false);
+        Assert.False(walkAir.IsGrounded);
+        Assert.True(walkAir.IsPhysicsActive);
+        for (int i = 0; i < 120 && walkAir.IsPhysicsActive; i++)
+        {
+            walkAir.Step(index, in idle, 1f / 60f, filter);
+        }
+        Assert.True(walkAir.IsGrounded);
+        Assert.InRange(walkAir.FeetPosition.Y, -0.03f, 0.03f);
+
+        // 2. Edge-graze over empty air beside elevated platform lip must NOT hang floating
+        var walkEdge = new Scene3DWalkController { IsThirdPerson = false };
+        var camEdge = new FreeFlyCameraState { Position = new Vector3(0.31f, 3.22f + walkEdge.Config.SafeEyeHeight(), 0f) };
+        walkEdge.SyncFromFreeCamera(camEdge, index, filter, snapToGroundIfWithinProbe: false);
+        Assert.False(walkEdge.IsGrounded);
+        Assert.True(walkEdge.IsPhysicsActive);
+        for (int i = 0; i < 150 && walkEdge.IsPhysicsActive; i++)
+        {
+            walkEdge.Step(index, in idle, 1f / 60f, filter);
+        }
+        Assert.True(walkEdge.IsGrounded);
+        Assert.InRange(walkEdge.FeetPosition.Y, -0.03f, 0.03f);
+
+        // 3. Hiding ground layer while grounded + InvalidateGroundSupport drops avatar immediately without WASD
+        var walkLayer = new Scene3DWalkController { IsThirdPerson = false };
+        walkLayer.Teleport(new Vector3(6f, 0.01f, 0f), 0f, 0f);
+        for (int i = 0; i < 20; i++) walkLayer.Step(index, in idle, 1f / 60f, filter);
+        Assert.True(walkLayer.IsGrounded);
+
+        var hiddenLayerFilter = new ColliderQueryFilter { LayerMask = 1u << 7, IncludeTriggers = false, IncludeInactive = false, IncludeVisualFallback = false };
+        walkLayer.InvalidateGroundSupport();
+        Assert.True(walkLayer.IsPhysicsActive);
+        for (int i = 0; i < 30 && walkLayer.IsPhysicsActive; i++)
+        {
+            walkLayer.Step(index, in idle, 1f / 60f, hiddenLayerFilter);
+        }
+        Assert.False(walkLayer.IsGrounded);
+        Assert.True(walkLayer.FeetPosition.Y < -1.0f, $"Avatar stayed floating after ground layer hide: Y={walkLayer.FeetPosition.Y:F3}");
+
+        // RejectAllLayers also drops cleanly
+        var walkReject = new Scene3DWalkController { IsThirdPerson = false };
+        walkReject.Teleport(new Vector3(6f, 0.01f, 0f), 0f, 0f);
+        for (int i = 0; i < 20; i++) walkReject.Step(index, in idle, 1f / 60f, filter);
+        walkReject.InvalidateGroundSupport();
+        var rejectAll = new ColliderQueryFilter { RejectAllLayers = true };
+        for (int i = 0; i < 25; i++) walkReject.Step(index, in idle, 1f / 60f, rejectAll);
+        Assert.True(walkReject.FeetPosition.Y < -0.5f);
+    }
+
+    [Fact]
+    public void WalkController_CurvedMultiTriangleSlopes_FacetedRockSlide_SteepCliffGravity_AndSlopedStepUp()
+    {
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var fwd = new WalkInputState(1f, 0f);
+        var idle = default(WalkInputState);
+
+        // 1. Curved multi-triangle progressive ramp (35 -> 45 -> 52 deg with lateral curvature)
+        {
+            using var b = new Scene3DColliderIndexBuilder(8);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(30f, 0.5f, 30f), Matrix4x4.Identity, 0, true, false, 0);
+
+            const int rows = 18;
+            const int cols = 6;
+            var verts = new float[(rows + 1) * (cols + 1) * 3];
+            float y = 0f, z = 2.0f;
+            for (int r = 0; r <= rows; r++)
+            {
+                if (r > 0)
+                {
+                    float deg = r <= 6 ? 35f : (r <= 12 ? 45f : 52f);
+                    z += 0.5f;
+                    y += 0.5f * MathF.Tan(deg * (MathF.PI / 180f));
+                }
+                for (int c = 0; c <= cols; c++)
+                {
+                    float u = (float)c / cols * 2f - 1f;
+                    int o = (r * (cols + 1) + c) * 3;
+                    verts[o + 0] = u * 4.0f;
+                    verts[o + 1] = y + 0.12f * u * u;
+                    verts[o + 2] = z;
+                }
+            }
+            var tris = new int[rows * cols * 6];
+            int k = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                for (int c = 0; c < cols; c++)
+                {
+                    int v00 = r * (cols + 1) + c;
+                    int v10 = v00 + 1;
+                    int v01 = v00 + (cols + 1);
+                    int v11 = v01 + 1;
+                    tris[k++] = v00; tris[k++] = v10; tris[k++] = v11;
+                    tris[k++] = v00; tris[k++] = v11; tris[k++] = v01;
+                }
+            }
+            float rampTopY = y;
+            int id = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(verts, tris, 3)!);
+            b.AddMeshColliderInstance(id, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 0f, 0.8f), yawRadians: 0f, pitchRadians: 0f);
+            float maxY = 0f;
+            for (int t = 0; t < 240; t++)
+            {
+                walk.Step(idx, in fwd, 1f / 60f, filter);
+                if (walk.FeetPosition.Y > maxY) maxY = walk.FeetPosition.Y;
+            }
+            Assert.True(maxY > rampTopY * 0.88f, $"Expected avatar to climb 35/45/52 deg curved multi-tri ramp (top={rampTopY:F2}m), reached maxY={maxY:F2}m");
+        }
+
+        // 2. Curved faceted steep rock wall (obtuse multi-triangle seams must slide cleanly, never freeze)
+        {
+            using var b = new Scene3DColliderIndexBuilder(8);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(30f, 0.5f, 30f), Matrix4x4.Identity, 0, true, false, 0);
+
+            const int segs = 12;
+            const float arcRadius = 7.0f;
+            var verts = new float[(segs + 1) * 2 * 3];
+            for (int s = 0; s <= segs; s++)
+            {
+                float angle = -0.35f + s * (12f * MathF.PI / 180f);
+                float bx = MathF.Sin(angle) * arcRadius;
+                float bz = MathF.Cos(angle) * arcRadius - 4.0f;
+                float tx = bx + MathF.Sin(angle) * 0.8f;
+                float tz = bz + MathF.Cos(angle) * 0.8f;
+                int bOff = (s * 2 + 0) * 3;
+                int tOff = (s * 2 + 1) * 3;
+                verts[bOff + 0] = bx; verts[bOff + 1] = 0f; verts[bOff + 2] = bz;
+                verts[tOff + 0] = tx; verts[tOff + 1] = 3.0f; verts[tOff + 2] = tz;
+            }
+            var tris = new int[segs * 6];
+            int k = 0;
+            for (int s = 0; s < segs; s++)
+            {
+                int b0 = s * 2, t0 = b0 + 1, b1 = b0 + 2, t1 = b0 + 3;
+                tris[k++] = b0; tris[k++] = t0; tris[k++] = t1;
+                tris[k++] = b0; tris[k++] = t1; tris[k++] = b1;
+            }
+            int id = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(verts, tris, 3)!);
+            b.AddMeshColliderInstance(id, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(-1.5f, 0f, 1.8f), yawRadians: 0.72f, pitchRadians: 0f);
+            var startPos = walk.FeetPosition;
+            for (int t = 0; t < 150; t++)
+            {
+                walk.Step(idx, in fwd, 1f / 60f, filter);
+            }
+            float slideDist = Vector3.Distance(new Vector3(startPos.X, 0f, startPos.Z), new Vector3(walk.FeetPosition.X, 0f, walk.FeetPosition.Z));
+            Assert.True(float.IsFinite(walk.FeetPosition.X) && float.IsFinite(walk.FeetPosition.Z));
+            Assert.True(slideDist > 4.5f, $"Expected smooth multi-facet curved rock wall slide > 4.5m, got {slideDist:F3}m (end={walk.FeetPosition})");
+        }
+
+        // 3. 70-degree steep cliff: keeps IsPhysicsActive true, slides smoothly downhill, allows lateral strafe, blocks uphill climbing
+        {
+            using var b = new Scene3DColliderIndexBuilder(8);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(30f, 0.5f, 30f), Matrix4x4.Identity, 0, true, false, 0);
+            float topY = 4.0f * MathF.Tan(70f * MathF.PI / 180f);
+            float[] cliffVerts = [-8f, 0f, 2f, 8f, 0f, 2f, 8f, topY, 6f, -8f, topY, 6f];
+            int[] cliffIdx = [0, 1, 2, 0, 2, 3];
+            int id = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(cliffVerts, cliffIdx, 3)!);
+            b.AddMeshColliderInstance(id, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            float zAtY55 = 2.0f + 5.5f / MathF.Tan(70f * MathF.PI / 180f);
+            var walkSlide = new Scene3DWalkController { IsThirdPerson = false };
+            walkSlide.Teleport(new Vector3(0f, 5.5f, zAtY55 - 0.36f), 0f, 0f);
+            bool sawSteepActive = false;
+            for (int t = 0; t < 180; t++)
+            {
+                walkSlide.Step(idx, in idle, 1f / 60f, filter);
+                if (walkSlide.IsOnTooSteepSlope)
+                {
+                    Assert.True(walkSlide.IsPhysicsActive, "IsPhysicsActive MUST remain true while on a steep slope.");
+                    sawSteepActive = true;
+                }
+                if (walkSlide.IsGrounded && walkSlide.FeetPosition.Y < 0.08f) break;
+                Assert.True(walkSlide.IsPhysicsActive, $"Physics stopped while still elevated on cliff at Y={walkSlide.FeetPosition.Y:F3}");
+            }
+            Assert.True(sawSteepActive);
+            Assert.True(walkSlide.IsGrounded && walkSlide.FeetPosition.Y < 0.08f);
+
+            // Lateral strafe while sliding down steep cliff
+            var walkStrafe = new Scene3DWalkController { IsThirdPerson = false };
+            walkStrafe.Teleport(new Vector3(0f, 5.5f, zAtY55 - 0.36f), 0f, 0f);
+            var strafeRight = new WalkInputState(0f, 1f);
+            for (int t = 0; t < 90; t++) walkStrafe.Step(idx, in strafeRight, 1f / 60f, filter);
+            Assert.True(MathF.Abs(walkStrafe.FeetPosition.X) > 1.5f);
+
+            // Walking forward into 70-degree cliff from base cannot climb it
+            var walkClimb = new Scene3DWalkController { IsThirdPerson = false };
+            walkClimb.Teleport(new Vector3(0f, 0f, 0.5f), 0f, 0f);
+            for (int t = 0; t < 120; t++) walkClimb.Step(idx, in fwd, 1f / 60f, filter);
+            Assert.True(walkClimb.FeetPosition.Y < 0.6f, $"70-degree cliff must block climbing, got Y={walkClimb.FeetPosition.Y:F3}");
+        }
+
+        // 4. Sloped step-up: 0.22m vertical lip transitioning into a 28-degree walkable ramp
+        {
+            using var b = new Scene3DColliderIndexBuilder(8);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            // Vertical riser + sloped walkable ramp starting at y = 0.22m, z = 2.0m rising to y = 2.4m at z = 6.0m
+            float[] stepRampVerts =
+            [
+                -3f, 0.00f, 2.0f,  3f, 0.00f, 2.0f,  3f, 0.22f, 2.0f, -3f, 0.22f, 2.0f,
+                -3f, 0.22f, 2.0f,  3f, 0.22f, 2.0f,  3f, 2.40f, 6.0f, -3f, 2.40f, 6.0f
+            ];
+            int[] stepRampIdx = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+            int id = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(stepRampVerts, stepRampIdx, 3)!);
+            b.AddMeshColliderInstance(id, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 0f, 0.8f), 0f, 0f);
+            float maxStepRampY = 0f;
+            for (int t = 0; t < 120; t++)
+            {
+                walk.Step(idx, in fwd, 1f / 60f, filter);
+                if (walk.FeetPosition.Y > maxStepRampY) maxStepRampY = walk.FeetPosition.Y;
+            }
+            Assert.True(maxStepRampY > 2.0f, $"Expected avatar to step onto 0.22m sloped ramp lip and climb to top (~2.4m), reached maxY={maxStepRampY:F3}m (end={walk.FeetPosition})");
+        }
+    }
+
+    [Fact]
+    public void ColliderIndex_ProximityVisualMeshBubble_MemoryLessZeroAllocAndLazyMeshRelease()
+    {
+        // 1. 2,500-tile 200m x 200m visual mesh scene with 0 explicit colliders
+        const int side = 50;
+        const int instanceCount = side * side;
+        float[] tileVerts =
+        [
+            -2f, 0f, -2f, 0f, 1f, 0f, 0f, 0f,
+             2f, 0f, -2f, 0f, 1f, 0f, 1f, 0f,
+             2f, 0f,  2f, 0f, 1f, 0f, 1f, 1f,
+            -2f, 0f,  2f, 0f, 1f, 0f, 0f, 1f
+        ];
+        int[] tileIdx = [0, 2, 1, 0, 3, 2];
+        var payload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv = tileVerts,
+            Indices = tileIdx,
+            OccluderMesh = Scene3DOccluderMesh.FromInterleavedPosNormUv(tileVerts, tileIdx, 8)
+        };
+        var uMesh = new Scene3DUniqueMesh
+        {
+            MeshIndex = 0,
+            Name = "VisualTile",
+            PreparedGeometry = payload,
+            LocalMin = new Vector3(-2f, 0f, -2f),
+            LocalMax = new Vector3(2f, 0f, 2f)
+        };
+        var items = new List<Scene3DRenderItem>(instanceCount);
+        for (int gz = 0; gz < side; gz++)
+        {
+            for (int gx = 0; gx < side; gx++)
+            {
+                float wx = (gx - side / 2) * 4f;
+                float wz = (gz - side / 2) * 4f;
+                items.Add(new Scene3DRenderItem
+                {
+                    Index = gz * side + gx,
+                    MeshIndex = 0,
+                    Name = $"Tile_{gx}_{gz}",
+                    IsActive = true,
+                    IsCollider = false,
+                    WorldMatrix = Matrix4x4.CreateTranslation(new Vector3(wx, 0f, wz)),
+                    WorldMin = new Vector3(wx - 2f, -0.05f, wz - 2f),
+                    WorldMax = new Vector3(wx + 2f, 0.05f, wz + 2f)
+                });
+            }
+        }
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "LargeVisualTileMap",
+            UniqueMeshes = [uMesh],
+            Items = items,
+            BoundsMin = new Vector3(-102f, -1f, -102f),
+            BoundsMax = new Vector3(102f, 4f, 102f),
+            FocusBoundsMin = new Vector3(-102f, -1f, -102f),
+            FocusBoundsMax = new Vector3(102f, 4f, 102f),
+            RendererItemCount = instanceCount,
+            ColliderItemCount = 0
+        };
+
+        using var index = Scene3DColliderIndex.BuildFromSnapshot(snapshot, includeVisualMeshFallbackWhenNoColliders: false);
+        Assert.Equal(0, index.ColliderCount);
+        Assert.False(index.HasAnyColliders);
+        Assert.Equal(0L, index.EstimatedRetainedBytes);
+
+        // Activate 48m proximity bubble around origin
+        Assert.True(index.NeedsVisualMeshBubbleUpdate(snapshot, Vector3.Zero, recenterThreshold: 16f));
+        Assert.True(index.UpdateVisualMeshProximityBubble(snapshot, Vector3.Zero, bubbleRadius: 48f, recenterThreshold: 16f));
+        Assert.True(index.HasVisualMeshProximityBubble);
+        Assert.True(index.HasAnyColliders);
+        Assert.Equal(0, index.ColliderCount); // Primary explicit collider count remains untouched for spatial overlay compatibility
+        Assert.InRange(index.VisualMeshBubbleColliderCount, 400, 900); // Much less than 2,500 full-scene instances
+        Assert.Equal(index.VisualMeshBubbleColliderCount, index.TotalEffectiveColliderCount);
+        Assert.True(index.VisualMeshBubbleRetainedBytes > 0);
+        Assert.False(index.NeedsVisualMeshBubbleUpdate(snapshot, new Vector3(5f, 0f, 5f), recenterThreshold: 16f));
+
+        // Steady-state Walk inside the active bubble: strictly 0 B/tick GC allocation!
+        var walk = new Scene3DWalkController { IsThirdPerson = true };
+        walk.Teleport(new Vector3(0f, 1.0f, 0f), 0f, 0f);
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var idle = default(WalkInputState);
+        for (int i = 0; i < 60; i++) walk.Step(index, in idle, 1f / 60f, filter);
+        Assert.True(walk.IsGrounded);
+        Assert.InRange(walk.FeetPosition.Y, -0.05f, 0.05f);
+
+        var orbitWalk = new WalkInputState(1f, 0f, deltaYawRadians: 0.05f);
+        for (int i = 0; i < 60; i++)
+        {
+            walk.Step(index, in orbitWalk, 1f / 60f, filter);
+            walk.ComputeCameraPose(index, filter, out _, out _, out _);
+        }
+
+        long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++)
+        {
+            Assert.False(index.NeedsVisualMeshBubbleUpdate(snapshot, walk.FeetPosition, recenterThreshold: 16f));
+            walk.Step(index, in orbitWalk, 1f / 60f, filter);
+            walk.ComputeCameraPose(index, filter, out _, out _, out _);
+        }
+        long allocDelta = GC.GetAllocatedBytesForCurrentThread() - alloc0;
+        Assert.Equal(0L, allocDelta);
+        Assert.True(walk.IsGrounded);
+
+        // Moving > 16m triggers clean recenter
+        var farPos = new Vector3(28f, 0f, 0f);
+        Assert.True(index.NeedsVisualMeshBubbleUpdate(snapshot, farPos, recenterThreshold: 16f));
+        Assert.True(index.UpdateVisualMeshProximityBubble(snapshot, farPos, bubbleRadius: 48f, recenterThreshold: 16f));
+        Assert.True(index.Raycast(new Vector3(50f, 5f, 0f), -Vector3.UnitY, 10f, out var farHit, filter));
+        Assert.InRange(farHit.Point.Y, -0.05f, 0.05f);
+
+        // Toggle OFF immediately releases 100% of visual bubble buffers (0 bytes retained)
+        index.ClearVisualMeshProximityBubble();
+        Assert.False(index.HasVisualMeshProximityBubble);
+        Assert.Equal(0, index.VisualMeshBubbleColliderCount);
+        Assert.Equal(0L, index.VisualMeshBubbleRetainedBytes);
+        Assert.Equal(0L, index.EstimatedRetainedBytes);
+
+        // 2. Lazy fixture meshes MUST have Mesh.ReleaseProcessedData() restored after visual bubble extraction
+        string fixturePath = UnityFixtureCorpus.File("2022.3/fixture/StandaloneWindows64/lz4/fixture");
+        using var am = new AssetsManager { LazyLoading = false, SpecifyUnityVersion = string.Empty };
+        am.LoadFiles(fixturePath);
+        var lazyMeshes = new List<Mesh>();
+        foreach (var sf in am.assetsFileList)
+        {
+            foreach (var obj in sf.Objects)
+            {
+                if (obj is Mesh m && !m.IsDataProcessed && m.CanReleaseProcessedData)
+                {
+                    lazyMeshes.Add(m);
+                }
+            }
+        }
+        Assert.True(lazyMeshes.Count > 0);
+        var lazyUnique = new List<Scene3DUniqueMesh>(lazyMeshes.Count);
+        var lazyItems = new List<Scene3DRenderItem>(lazyMeshes.Count);
+        for (int i = 0; i < lazyMeshes.Count; i++)
+        {
+            lazyUnique.Add(new Scene3DUniqueMesh
+            {
+                MeshIndex = i,
+                Name = lazyMeshes[i].m_Name ?? $"Lazy_{i}",
+                SourceMesh = lazyMeshes[i],
+                LocalMin = new Vector3(-2f),
+                LocalMax = new Vector3(2f)
+            });
+            lazyItems.Add(new Scene3DRenderItem
+            {
+                Index = i,
+                MeshIndex = i,
+                Name = lazyMeshes[i].m_Name ?? $"Lazy_{i}",
+                IsActive = true,
+                IsCollider = false,
+                WorldMatrix = Matrix4x4.CreateTranslation(new Vector3(i * 4f, 0f, 0f)),
+                WorldMin = new Vector3(i * 4f - 2f, -2f, -2f),
+                WorldMax = new Vector3(i * 4f + 2f, 2f, 2f)
+            });
+        }
+        var lazySnap = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "LazyVisualFixture",
+            UniqueMeshes = lazyUnique,
+            Items = lazyItems,
+            BoundsMin = new Vector3(-10f),
+            BoundsMax = new Vector3(100f),
+            FocusBoundsMin = new Vector3(-10f),
+            FocusBoundsMax = new Vector3(100f),
+            RendererItemCount = lazyItems.Count,
+            ColliderItemCount = 0
+        };
+        using var lazyIdx = Scene3DColliderIndex.BuildFromSnapshot(lazySnap, includeVisualMeshFallbackWhenNoColliders: false);
+        Assert.True(lazyIdx.UpdateVisualMeshProximityBubble(lazySnap, Vector3.Zero, bubbleRadius: 48f, recenterThreshold: 16f));
+        Assert.Equal(lazyMeshes.Count, lazyIdx.VisualMeshBubbleColliderCount);
+        foreach (var m in lazyMeshes)
+        {
+            Assert.False(m.IsDataProcessed, "Visual-mesh proximity collider extraction must restore lazy Mesh.ReleaseProcessedData().");
+            Assert.Equal(0L, m.EstimateProcessedByteSize());
+        }
+    }
+
+    [Fact]
+    public void Scene3DPreviewViewModel_UseVisualMeshCollidersAndLayerMask_PureMvvm()
+    {
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: () => false);
+        Assert.False(vm.UseVisualMeshColliders);
+        Assert.Equal(uint.MaxValue, vm.VisibleLayerMask);
+        Assert.False(vm.HasAllLayersHidden);
+
+        int walkEvents = 0;
+        int filterEvents = 0;
+        vm.WalkSettingsChanged += () => walkEvents++;
+        vm.FiltersChanged += () => filterEvents++;
+
+        vm.UseVisualMeshColliders = true;
+        Assert.True(vm.UseVisualMeshColliders);
+        Assert.Equal(1, walkEvents);
+        Assert.Equal(1, filterEvents);
+
+        // Configure scene with two layers and verify zero-alloc cached VisibleLayerMask updates cleanly
+        var snap = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "LayerMaskTest",
+            Layers =
+            [
+                new SceneLayerSummary(0, "Default", 1),
+                new SceneLayerSummary(3, "Terrain", 1)
+            ],
+            Items =
+            [
+                new Scene3DRenderItem { Index = 0, MeshIndex = -1, Name = "L0", Layer = 0, IsActive = true },
+                new Scene3DRenderItem { Index = 1, MeshIndex = -1, Name = "L3", Layer = 3, IsActive = true }
+            ]
+        };
+        vm.LoadSnapshot(snap);
+        Assert.Equal(2, vm.LayerFilters.Count);
+        Assert.Equal((1u << 0) | (1u << 3), vm.VisibleLayerMask);
+        Assert.False(vm.HasAllLayersHidden);
+
+        vm.LayerFilters[0].IsVisible = false;
+        Assert.Equal(1u << 3, vm.VisibleLayerMask);
+        Assert.False(vm.HasAllLayersHidden);
+
+        vm.LayerFilters[1].IsVisible = false;
+        Assert.Equal(0u, vm.VisibleLayerMask);
+        Assert.True(vm.HasAllLayersHidden);
+
+        vm.ClearScene();
+        Assert.False(vm.UseVisualMeshColliders);
+        Assert.Equal(uint.MaxValue, vm.VisibleLayerMask);
+        Assert.False(vm.HasAllLayersHidden);
+    }
+
+    [Fact]
+    public void WalkController_MeshColliderEdgeGraze_LowCeilingMeshShelf_AndDiagonal54DegCheckGroundSupport()
+    {
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var idle = default(WalkInputState);
+        var fwd = new WalkInputState(1f, 0f);
+
+        // 1. Horizontal MeshCollider platform edge-graze must NEVER hang floating in mid-air
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(30f, 0.5f, 30f), Matrix4x4.Identity, 0, true, false, 0);
+            float[] platVerts =
+            [
+                -3f, 3.4f, -3f,
+                 0f, 3.4f, -3f,
+                 0f, 3.4f,  3f,
+                -3f, 3.4f,  3f
+            ];
+            int[] platIdx = [0, 2, 1, 0, 3, 2];
+            int platId = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(platVerts, platIdx, 3)!);
+            b.AddMeshColliderInstance(platId, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            foreach (var (spawnX, spawnFeetY) in new[] { (0.31f, 3.22f), (0.34f, 3.12f) })
+            {
+                var walk = new Scene3DWalkController { IsThirdPerson = false };
+                var freeCam = new FreeFlyCameraState { Position = new Vector3(spawnX, spawnFeetY + walk.Config.SafeEyeHeight(), 0f) };
+                walk.SyncFromFreeCamera(freeCam, idx, filter, snapToGroundIfWithinProbe: false);
+                Assert.False(walk.IsGrounded);
+                Assert.True(walk.IsPhysicsActive);
+                for (int t = 0; t < 180 && walk.IsPhysicsActive; t++)
+                {
+                    walk.Step(idx, in idle, 1f / 60f, filter);
+                }
+                Assert.True(walk.IsGrounded, $"MeshCollider edge-graze ({spawnX}, {spawnFeetY}) failed to land on floor; pos={walk.FeetPosition}");
+                Assert.InRange(walk.FeetPosition.Y, -0.04f, 0.04f);
+            }
+        }
+
+        // 2. Low-ceiling horizontal MeshCollider shelf (floor Y=0, ceiling Y=1.90m, shelf Y=0.30m)
+        //    must be blocked by TryStepUpStair headroom check — NEVER lift avatar into ceiling or float mid-air!
+        {
+            using var b = new Scene3DColliderIndexBuilder(6);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            // Low ceiling bottom face at Y = 1.90m (0.15m headroom over 1.75m avatar)
+            b.AddBoxCollider(new Vector3(0f, 2.40f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 1);
+            // Thin horizontal MeshCollider shelf at Y = 0.30m, Z in [2, 6]
+            float[] shelfVerts =
+            [
+                -4f, 0.30f, 2f,
+                 4f, 0.30f, 2f,
+                 4f, 0.30f, 6f,
+                -4f, 0.30f, 6f
+            ];
+            int[] shelfIdx = [0, 2, 1, 0, 3, 2];
+            int shelfId = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(shelfVerts, shelfIdx, 3)!);
+            b.AddMeshColliderInstance(shelfId, Matrix4x4.Identity, 0, true, false, false, 2);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 0f, 0.5f), yawRadians: 0f, pitchRadians: 0f);
+            float avatarHeight = walk.Config.SafeHeight();
+            for (int t = 0; t < 120; t++)
+            {
+                walk.Step(idx, in fwd, 1f / 60f, filter);
+                float headTopY = walk.FeetPosition.Y + avatarHeight;
+                Assert.True(headTopY <= 1.905f, $"Low-ceiling MeshCollider shelf pushed avatar head into ceiling! headTopY={headTopY:F3}, pos={walk.FeetPosition}");
+            }
+            Assert.True(walk.IsGrounded);
+            Assert.InRange(walk.FeetPosition.Y, -0.04f, 0.04f);
+            Assert.True(walk.FeetPosition.Z < 1.75f, $"Low-ceiling shelf should block forward entry, got pos={walk.FeetPosition}");
+        }
+
+        // 3. CheckGroundSupport must return true when grounded on a diagonal 54-degree walkable ramp (<= 55 deg SlopeLimit)
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(30f, 0.5f, 30f), Matrix4x4.Identity, 0, true, false, 0);
+            float slopeRad = 54f * (MathF.PI / 180f);
+            float topY = 6f * MathF.Tan(slopeRad);
+            float[] rampVerts =
+            [
+                -4f, 0f,   2f,
+                 4f, 0f,   2f,
+                 4f, topY, 8f,
+                -4f, topY, 8f
+            ];
+            int[] rampIdx = [0, 1, 2, 0, 2, 3];
+            int rId = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(rampVerts, rampIdx, 3)!);
+            // Rotate 45 deg around Y so the 54-degree ramp is diagonal in XZ!
+            b.AddMeshColliderInstance(rId, Matrix4x4.CreateRotationY(MathF.PI * 0.25f), 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            // Place avatar over middle of the rotated 54-deg ramp (local z=5 -> local y=3*tan(54°)=4.129m)
+            var localMid = new Vector3(0f, 3f * MathF.Tan(slopeRad) + 0.5f, 5f);
+            var worldMid = Vector3.Transform(localMid, Matrix4x4.CreateRotationY(MathF.PI * 0.25f));
+            walk.Teleport(worldMid, yawRadians: MathF.PI * 0.25f, pitchRadians: 0f);
+            for (int t = 0; t < 40; t++)
+            {
+                walk.Step(idx, in idle, 1f / 60f, filter);
+            }
+            Assert.True(walk.IsGrounded, $"Expected avatar to settle grounded on diagonal 54-deg ramp, pos={walk.FeetPosition}");
+            Assert.InRange(walk.GroundNormal.Y, 0.575f, 0.61f);
+            bool supported = walk.CheckGroundSupport(idx, filter, out var supportN, out _, out _);
+            Assert.True(supported, $"CheckGroundSupport returned false on valid 54-deg walkable ramp (GroundNormal={walk.GroundNormal}, Feet={walk.FeetPosition})");
+            Assert.True(supportN.Y >= walk.Config.SafeCosSlopeLimit());
+        }
+    }
 }

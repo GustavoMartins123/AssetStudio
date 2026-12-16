@@ -369,8 +369,7 @@ void main()
         private int sceneShaderTransparentDepthTexWidth;
         private int sceneShaderTransparentDepthTexHeight;
         private int sceneShaderAngleSharedTexture;
-        private int sceneShaderAngleNextTexture;
-        private nint sceneShaderBoundAngleSurface;
+        private nint sceneShaderLastPresentedAngleSurface;
         private readonly Dictionary<SharedPresentSurfaceKey, nint> sceneShaderAngleSurfaces = new();
         private SceneShaderPboPair sceneShaderColorPbos;
         private SceneShaderPboPair sceneShaderDepthPbos;
@@ -1730,71 +1729,37 @@ void main()
                 return false;
             }
 
-            // 1. Zero-copy ANGLE/D3D11 shared texture presentation (non-blocking ping-pong) when available.
+            // 1. Zero-copy ANGLE/D3D11 shared texture presentation (per-draw acquire -> blit -> release)
+            // so ANGLE NEVER holds a DXGI keyed mutex across frames and NEVER holds two slots at once.
             if (frame.SharedPresentHandle != 0 && SupportsZeroCopyD3D11Interop && _d3d11AngleInterop != null)
             {
                 bool busy = false;
                 if (TryGetOrWrapSceneShaderAngleSurface(frame.SharedPresentHandle, frame.Width, frame.Height, out nint eglSurface))
                 {
-                    if (eglSurface == sceneShaderBoundAngleSurface && sceneShaderAngleSharedTexture != 0)
+                    if (TryDrawSceneShaderAngleSurface(eglSurface, timeoutMs: 2u, out busy))
                     {
                         _angleZeroCopyConsecutiveFailures = 0;
                         _angleZeroCopyLastFailedHandle = 0;
-                        DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: false);
+                        sceneShaderLastPresentedAngleSurface = eglSurface;
                         return true;
                     }
 
-                    GL.ActiveTexture(TextureUnit.Texture0);
-                    if (sceneShaderAngleNextTexture == 0)
-                    {
-                        sceneShaderAngleNextTexture = GL.GenTexture();
-                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleNextTexture);
-                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
-                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
-                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
-                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
-                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
-                        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
-                    }
-                    else
-                    {
-                        GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleNextTexture);
-                    }
-
-                    if (_d3d11AngleInterop.BindTexImage(eglSurface, timeoutMs: 0u, out busy))
-                    {
-                        _angleZeroCopyConsecutiveFailures = 0;
-                        _angleZeroCopyLastFailedHandle = 0;
-                        nint previousSurface = sceneShaderBoundAngleSurface;
-                        sceneShaderBoundAngleSurface = eglSurface;
-                        (sceneShaderAngleSharedTexture, sceneShaderAngleNextTexture) = (sceneShaderAngleNextTexture, sceneShaderAngleSharedTexture);
-                        if (previousSurface != 0)
-                        {
-                            _d3d11AngleInterop.ReleaseTexImage(previousSurface);
-                        }
-                        GL.BindTexture(TextureTarget.Texture2D, 0);
-                        DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: false);
-                        return true;
-                    }
-
-                    GL.BindTexture(TextureTarget.Texture2D, 0);
                     if (busy)
                     {
-                        // Non-blocking ping-pong: D3D11 is momentarily writing this slot. Keep displaying the
-                        // previously bound texture without incrementing permanent failure count or stalling GL.
+                        // Non-blocking ping-pong: D3D11 is momentarily finishing writing this slot.
+                        // Draw the other slot (if valid and free) for this paint and request the next frame
+                        // without incrementing permanent failure count or falling back to CPU readback.
                         RequestNextFrameRendering();
-                        if (sceneShaderBoundAngleSurface != 0 && sceneShaderAngleSharedTexture != 0)
+                        nint fallbackSurface = sceneShaderLastPresentedAngleSurface;
+                        if (fallbackSurface != 0 && fallbackSurface != eglSurface
+                            && TryDrawSceneShaderAngleSurface(fallbackSurface, timeoutMs: 0u, out _))
                         {
-                            DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: false);
                             return true;
                         }
                         return false;
                     }
 
-                    if (eglSurface != sceneShaderBoundAngleSurface)
-                    {
-                        EvictSceneShaderAngleSurface(new SharedPresentSurfaceKey(frame.SharedPresentHandle, frame.Width, frame.Height));
-                    }
+                    EvictSceneShaderAngleSurface(new SharedPresentSurfaceKey(frame.SharedPresentHandle, frame.Width, frame.Height));
                 }
 
                 // Tolerate transient resize / stale-handle races without permanently killing ANGLE zero-copy.
@@ -1896,6 +1861,52 @@ void main()
             return consecutiveFailures >= Math.Max(1, maxConsecutiveFailures);
         }
 
+        private bool TryDrawSceneShaderAngleSurface(nint eglSurface, uint timeoutMs, out bool busy)
+        {
+            busy = false;
+            var interop = _d3d11AngleInterop;
+            if (interop == null || eglSurface == 0)
+            {
+                return false;
+            }
+
+            GL.ActiveTexture(TextureUnit.Texture0);
+            if (sceneShaderAngleSharedTexture == 0)
+            {
+                sceneShaderAngleSharedTexture = GL.GenTexture();
+                GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleSharedTexture);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+            }
+            else
+            {
+                GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleSharedTexture);
+            }
+
+            if (!interop.BindTexImage(eglSurface, timeoutMs, out busy))
+            {
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+                return false;
+            }
+
+            try
+            {
+                DrawUnifiedFullscreenBlit(sceneShaderAngleSharedTexture, alreadyBoundOnUnit0: true);
+                return true;
+            }
+            finally
+            {
+                GL.ActiveTexture(TextureUnit.Texture0);
+                GL.BindTexture(TextureTarget.Texture2D, sceneShaderAngleSharedTexture);
+                interop.ReleaseTexImage(eglSurface);
+                GL.BindTexture(TextureTarget.Texture2D, 0);
+            }
+        }
+
         private void DrawUnifiedFullscreenBlit(int glTextureId, bool alreadyBoundOnUnit0)
         {
             GL.UseProgram(sceneShaderUnifiedPresentProgram);
@@ -1944,8 +1955,8 @@ void main()
                 List<SharedPresentSurfaceKey>? staleKeys = null;
                 foreach (var existing in sceneShaderAngleSurfaces)
                 {
-                    if (existing.Value != sceneShaderBoundAngleSurface
-                        && (existing.Key.Width != width || existing.Key.Height != height || sceneShaderAngleSurfaces.Count >= 4))
+                    bool dimensionChanged = existing.Key.Width != width || existing.Key.Height != height;
+                    if (dimensionChanged || (existing.Value != sceneShaderLastPresentedAngleSurface && sceneShaderAngleSurfaces.Count >= 4))
                     {
                         staleKeys ??= new List<SharedPresentSurfaceKey>(sceneShaderAngleSurfaces.Count);
                         staleKeys.Add(existing.Key);
@@ -1974,6 +1985,10 @@ void main()
         {
             if (sceneShaderAngleSurfaces.Remove(key, out nint surface) && surface != 0)
             {
+                if (sceneShaderLastPresentedAngleSurface == surface)
+                {
+                    sceneShaderLastPresentedAngleSurface = 0;
+                }
                 try
                 {
                     _d3d11AngleInterop?.DestroySurface(surface);
@@ -1986,17 +2001,7 @@ void main()
 
         private void ReleaseSceneShaderAngleSurfaces()
         {
-            if (sceneShaderBoundAngleSurface != 0)
-            {
-                try
-                {
-                    _d3d11AngleInterop?.ReleaseTexImage(sceneShaderBoundAngleSurface);
-                }
-                catch
-                {
-                }
-                sceneShaderBoundAngleSurface = 0;
-            }
+            sceneShaderLastPresentedAngleSurface = 0;
 
             if (sceneShaderAngleSurfaces.Count > 0)
             {
@@ -2018,7 +2023,6 @@ void main()
             }
 
             DeleteTextureIfCreated(ref sceneShaderAngleSharedTexture);
-            DeleteTextureIfCreated(ref sceneShaderAngleNextTexture);
         }
 
         private void CompositeScene3DShaderTransparentFrame(Scene3DShaderFrame? frame)

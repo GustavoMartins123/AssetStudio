@@ -31,6 +31,7 @@ public partial class MainWindow
     private const int Scene3DShaderStatusThrottleMs = 250;
     private const int Scene3DShaderAnimatedIdleIntervalMs = 33;
     private const int Scene3DShaderMaxLoggedWarningsPerSession = 12;
+    private const int Scene3DShaderMaxSilentSharedBusyFrames = 8;
     private const long Scene3DShaderMaxPendingFastMeshBytes = 64L * 1024 * 1024;
     private const long Scene3DShaderWaveLohTrimAllocationIntervalBytes = 512L * 1024 * 1024;
 
@@ -680,6 +681,7 @@ public partial class MainWindow
     private bool _scene3DShaderDrawStateDirty = true;
     private int _scene3DShaderNextMaterialKey;
     private int _scene3DShaderEmittedWarningCount;
+    private int _scene3DShaderConsecutiveSharedBusyCount;
     private long _scene3DShaderLastWaveLohTrimAllocatedBytes;
     private int _scene3DShaderIdleCompactedGeneration = -1;
     private long _scene3DShaderDynamicMeshSeq;
@@ -1185,6 +1187,7 @@ public partial class MainWindow
         _scene3DShaderDrawStateDirty = true;
         Volatile.Write(ref _scene3DShaderNextMaterialKey, 0);
         Volatile.Write(ref _scene3DShaderEmittedWarningCount, 0);
+        _scene3DShaderConsecutiveSharedBusyCount = 0;
         _scene3DShaderPreparing = false;
         _scene3DShaderAssetsChanged = false;
         _scene3DShaderHasMoreToPrepare = false;
@@ -2211,6 +2214,7 @@ public partial class MainWindow
                         }
 
                         _scene3DShaderLastAppliedRenderSequence = renderSequence;
+                        _scene3DShaderConsecutiveSharedBusyCount = 0;
                         if (outcome.Frame != null)
                         {
                             _scene3DShaderHasRenderedUnifiedFrame = true;
@@ -2225,6 +2229,23 @@ public partial class MainWindow
                         var baseEx = task.Exception.GetBaseException();
                         if (baseEx is OperationCanceledException)
                         {
+                            return;
+                        }
+
+                        if (baseEx is D3D11SharedPresentBusyException)
+                        {
+                            // Normal 60 Hz keyed-mutex backpressure: stay 100% fail-closed (never CPU readback),
+                            // keep the previously presented frame visible, and re-arm the next render tick without
+                            // emitting transient warning toasts unless contention persists across many consecutive frames.
+                            _scene3DShaderNeedsFrameRefresh = true;
+                            _scene3DShaderConsecutiveSharedBusyCount++;
+                            if (_scene3DShaderConsecutiveSharedBusyCount >= Scene3DShaderMaxSilentSharedBusyFrames)
+                            {
+                                LogScene3DShaderWarningOnce(
+                                    "render-shared-busy",
+                                    "keyed-mutex-stalled",
+                                    $"Scene shader view zero-copy shared present remained busy for {_scene3DShaderConsecutiveSharedBusyCount} consecutive frames.");
+                            }
                             return;
                         }
 

@@ -9,6 +9,14 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
+/// <summary>
+/// Fail-closed transient contention exception raised when both D3D11 shared keyed-mutex
+/// present slots remain temporarily busy during continuous presentation. Derives from
+/// <see cref="InvalidOperationException"/> and never falls back to CPU pixel readback.
+/// </summary>
+internal sealed class D3D11SharedPresentBusyException(string message)
+    : InvalidOperationException(message);
+
 internal sealed partial class D3D11ShaderPreviewRenderer
 {
     internal sealed partial class SceneRenderer
@@ -1397,6 +1405,70 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearBindings();
         }
 
+        private const int SharedPresentAcquireAlternatingRounds = 8;
+        private const uint SharedPresentAcquireProbeTimeoutMs = 2u;
+
+        private bool TryAcquireSharedPresentSlot(out int slot, out GpuTextureHandle targetSlot)
+        {
+            slot = -1;
+            targetSlot = default;
+            if (!_presentIsShared)
+            {
+                return false;
+            }
+
+            int primary = _nextPresentSlot;
+            int secondary = primary ^ 1;
+
+            // Fast non-blocking probe of both ping-pong slots.
+            if (_presentSlots[primary].IsValid && _device.AcquireSharedTexture(_presentSlots[primary], timeoutMs: 0))
+            {
+                slot = primary;
+                targetSlot = _presentSlots[primary];
+                _nextPresentSlot = secondary;
+                return true;
+            }
+
+            if (_presentSlots[secondary].IsValid && _device.AcquireSharedTexture(_presentSlots[secondary], timeoutMs: 0))
+            {
+                slot = secondary;
+                targetSlot = _presentSlots[secondary];
+                _nextPresentSlot = primary;
+                return true;
+            }
+
+            // Contention path: alternate short waits across BOTH slots (~16 ms total) so the producer
+            // claims whichever slot the presentation thread finishes blitting first.
+            for (int round = 0; round < SharedPresentAcquireAlternatingRounds; round++)
+            {
+                int candidate = (round & 1) == 0 ? primary : secondary;
+                if (_presentSlots[candidate].IsValid
+                    && _device.AcquireSharedTexture(_presentSlots[candidate], timeoutMs: SharedPresentAcquireProbeTimeoutMs))
+                {
+                    slot = candidate;
+                    targetSlot = _presentSlots[candidate];
+                    _nextPresentSlot = candidate ^ 1;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private Exception CreateSharedPresentUnavailableException()
+        {
+            if (_presentIsShared)
+            {
+                return new D3D11SharedPresentBusyException(
+                    "D3D11 shared present could not acquire either keyed-mutex slot while both slots were transiently busy. " +
+                    "Zero-copy presentation is fail-closed and will not read pixels back to CPU.");
+            }
+
+            return new InvalidOperationException(
+                "D3D11 shared present could not initialize keyed-mutex present slots. " +
+                "Zero-copy presentation is fail-closed and will not read pixels back to CPU.");
+        }
+
         private byte[] ExecuteGpuAcesTonemapAndPresent(
             GpuTextureHandle hdrTarget,
             int width,
@@ -1420,54 +1492,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             sharedHandle = 0;
             presentSlotIndex = -1;
 
-            if (_presentIsShared)
+            if (TryAcquireSharedPresentSlot(out int slot, out GpuTextureHandle targetSlot))
             {
-                int slot = _nextPresentSlot;
-                GpuTextureHandle targetSlot = _presentSlots[slot];
-                bool acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
-                if (!acquired)
+                try
                 {
-                    slot ^= 1;
-                    targetSlot = _presentSlots[slot];
-                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 0);
-                }
-                if (!acquired)
-                {
-                    acquired = _device.AcquireSharedTexture(targetSlot, timeoutMs: 16);
-                }
+                    RunAcesTonemapPass(hdrTarget, targetSlot, width, height);
+                    sharedHandle = _presentSlotHandles[slot];
+                    presentSlotIndex = slot;
 
-                if (acquired)
-                {
-                    _nextPresentSlot = slot ^ 1;
-                    try
+                    if (options.RequireCpuReadback)
                     {
-                        RunAcesTonemapPass(hdrTarget, targetSlot, width, height);
-                        sharedHandle = _presentSlotHandles[slot];
-                        presentSlotIndex = slot;
-
-                        if (options.RequireCpuReadback)
-                        {
-                            byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
-                            SwizzleBgraToRgbaInPlace(bgra);
-                            return bgra;
-                        }
-
-                        return Array.Empty<byte>();
+                        byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
+                        SwizzleBgraToRgbaInPlace(bgra);
+                        return bgra;
                     }
-                    finally
-                    {
-                        _device.ReleaseSharedTexture(targetSlot);
-                        _device.Flush();
-                    }
+
+                    return Array.Empty<byte>();
+                }
+                finally
+                {
+                    _device.ReleaseSharedTexture(targetSlot);
+                    _device.Flush();
                 }
             }
 
-        if (requestShared)
-        {
-            throw new InvalidOperationException(
-                "D3D11 shared present could not acquire either keyed-mutex slot. " +
-                "Zero-copy presentation is fail-closed and will not read pixels back to CPU.");
-        }
+            if (requestShared)
+            {
+                throw CreateSharedPresentUnavailableException();
+            }
 
             // Standard RGBA8 present target (non-shared or fallback if keyed mutex acquisition timed out).
             if (!_presentReadbackTarget.IsValid || _presentWidth != width || _presentHeight != height)

@@ -574,8 +574,17 @@ namespace AssetStudio.Avalonia
             base.OnKeyUp(e);
             if (e.Key is Key.LeftShift or Key.RightShift) flyShiftHeld = false;
             if (e.Key is Key.LeftAlt or Key.RightAlt) flyAltHeld = false;
-            if (pressedFlyKeys.Remove(e.Key) && pressedFlyKeys.Count == 0 && !(IsWalkModeActive && sceneWalkController.IsPhysicsActive))
+            if (pressedFlyKeys.Remove(e.Key) && pressedFlyKeys.Count == 0)
             {
+                // In Walk Mode, never stop the physics timer on KeyUp: let OnSceneFlyTimerTick run live
+                // deceleration & ground-support settle ticks so gravity always takes effect immediately
+                // (never leaving the avatar floating on an edge or steep slope!).
+                if (IsWalkModeActive)
+                {
+                    EnsureSceneFlyTimerRunning();
+                    return;
+                }
+
                 StopSceneFlyTimer();
                 if (isScene3DMode && !scene3DSuspendedByHiddenTab)
                 {

@@ -1,12 +1,18 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using Xunit;
 using Xunit.Abstractions;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Tests;
@@ -771,6 +777,307 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
         Assert.Equal((byte)0, regeneratedMip2[2]);
     }
 
+    [Fact]
+    public async Task D3D11AngleInterop_Continuous60HzSharedPresentContention_ZeroErrorsAndFailClosed()
+    {
+        if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
+        {
+            return;
+        }
+
+        if (!TryLoadAngleDll(out nint angleLib))
+        {
+            _output.WriteLine("Skipping live 60Hz ANGLE contention test: av_libglesv2.dll not found on host.");
+            return;
+        }
+
+        var getPlatformDisplay = TryGetDelegate<EglGetPlatformDisplayExtProc>(angleLib, "EGL_GetPlatformDisplayEXT");
+        var initialize = TryGetDelegate<EglInitializeProc>(angleLib, "EGL_Initialize");
+        var terminate = TryGetDelegate<EglTerminateProc>(angleLib, "EGL_Terminate");
+        var chooseConfig = TryGetDelegate<EglChooseConfigProc>(angleLib, "EGL_ChooseConfig");
+        var createContext = TryGetDelegate<EglCreateContextProc>(angleLib, "EGL_CreateContext");
+        var destroyContext = TryGetDelegate<EglDestroyContextProc>(angleLib, "EGL_DestroyContext");
+        var createPbuffer = TryGetDelegate<EglCreatePbufferSurfaceProc>(angleLib, "EGL_CreatePbufferSurface");
+        var destroySurface = TryGetDelegate<EglDestroySurfaceProc>(angleLib, "EGL_DestroySurface");
+        var makeCurrent = TryGetDelegate<EglMakeCurrentProc>(angleLib, "EGL_MakeCurrent");
+        var glGenTextures = TryGetDelegate<GlGenTexturesProc>(angleLib, "glGenTextures");
+        var glDeleteTextures = TryGetDelegate<GlDeleteTexturesProc>(angleLib, "glDeleteTextures");
+        var glBindTexture = TryGetDelegate<GlBindTextureProc>(angleLib, "glBindTexture");
+        var glFinish = TryGetDelegate<GlFinishProc>(angleLib, "glFinish");
+
+        if (getPlatformDisplay == null || initialize == null || terminate == null || chooseConfig == null ||
+            createContext == null || destroyContext == null || createPbuffer == null || destroySurface == null ||
+            makeCurrent == null || glGenTextures == null || glDeleteTextures == null || glBindTexture == null)
+        {
+            _output.WriteLine("Skipping live 60Hz ANGLE contention test: required ANGLE entry points missing.");
+            return;
+        }
+
+        const uint EglPlatformAngle = 0x3202;
+        const int EglPlatformAngleType = 0x3203;
+        const int EglPlatformAngleTypeD3D11 = 0x3208;
+        const int EglNone = 0x3038;
+        const int EglRedSize = 0x3024, EglGreenSize = 0x3023, EglBlueSize = 0x3022, EglAlphaSize = 0x3021;
+        const int EglSurfaceType = 0x3033, EglPbufferBit = 0x0001;
+        const int EglRenderableType = 0x3040, EglOpenGlEs3Bit = 0x0040;
+        const int EglContextClientVersion = 0x3098;
+        const int EglWidth = 0x3057, EglHeight = 0x3056;
+        const uint GlTexture2D = 0x0DE1;
+
+        const int width = 128, height = 128;
+        const int targetFrames = 120;
+
+        var eglReadyTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var eglBothLockedTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var eglBothReleasedTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var eglExitTcs = new TaskCompletionSource<(int Presented, int MaxAcquiredAfterDraw)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        nint seedHandle0 = 0;
+        nint seedHandle1 = 0;
+        nint latestHandle = 0;
+        // Phase: 0 = waiting for seeds, 1 = continuous 60Hz present loop, 2 = lock both slots, 3 = release both & exit
+        int phase = 0;
+
+        // Run ANGLE EGL strictly on a dedicated thread to preserve EGL thread affinity.
+        var eglThread = new Thread(() =>
+        {
+            nint display = getPlatformDisplay(EglPlatformAngle, 0, [EglPlatformAngleType, EglPlatformAngleTypeD3D11, EglNone]);
+            if (display == 0 || initialize(display, out _, out _) == 0)
+            {
+                eglReadyTcs.TrySetResult(0L);
+                eglExitTcs.TrySetResult((0, 0));
+                return;
+            }
+
+            nint context = 0, pbuffer = 0;
+            uint glTex0 = 0, glTex1 = 0;
+            try
+            {
+                nint[] cfgs = new nint[1];
+                if (chooseConfig(
+                    display,
+                    [EglSurfaceType, EglPbufferBit, EglRenderableType, EglOpenGlEs3Bit, EglRedSize, 8, EglGreenSize, 8, EglBlueSize, 8, EglAlphaSize, 8, EglNone],
+                    cfgs, 1, out int numCfg) == 0 || numCfg <= 0 || cfgs[0] == 0)
+                {
+                    eglReadyTcs.TrySetResult(0L);
+                    eglExitTcs.TrySetResult((0, 0));
+                    return;
+                }
+
+                pbuffer = createPbuffer(display, cfgs[0], [EglWidth, 32, EglHeight, 32, EglNone]);
+                context = createContext(display, cfgs[0], 0, [EglContextClientVersion, 3, EglNone]);
+                if (makeCurrent(display, pbuffer, pbuffer, context) == 0)
+                {
+                    eglReadyTcs.TrySetResult(0L);
+                    eglExitTcs.TrySetResult((0, 0));
+                    return;
+                }
+
+                using var interop = new D3D11AngleInterop();
+                if (!interop.IsAvailable || !interop.TryQueryAdapterLuid(out long angleLuid))
+                {
+                    eglReadyTcs.TrySetResult(0L);
+                    eglExitTcs.TrySetResult((0, 0));
+                    return;
+                }
+
+                uint[] texIds = new uint[2];
+                glGenTextures(2, texIds);
+                glTex0 = texIds[0];
+                glTex1 = texIds[1];
+
+                eglReadyTcs.TrySetResult(angleLuid);
+
+                var surfaceByHandle = new Dictionary<nint, nint>();
+                nint GetSurface(nint h)
+                {
+                    if (!surfaceByHandle.TryGetValue(h, out nint s))
+                    {
+                        if (!interop.TryWrapSharedTexture(h, width, height, out s))
+                        {
+                            throw new InvalidOperationException($"TryWrapSharedTexture failed (EGL=0x{interop.LastEglError:X4}).");
+                        }
+                        surfaceByHandle[h] = s;
+                    }
+                    return s;
+                }
+
+                // Wait for seed handles (phase -> 1)
+                while (Volatile.Read(ref phase) == 0)
+                {
+                    Thread.Sleep(1);
+                }
+
+                int presented = 0;
+                int maxAcquiredAfterDraw = 0;
+                while (Volatile.Read(ref phase) == 1)
+                {
+                    nint h = Volatile.Read(ref latestHandle);
+                    if (h == 0) { Thread.Sleep(1); continue; }
+                    nint s = GetSurface(h);
+                    glBindTexture(GlTexture2D, glTex0);
+                    if (interop.BindTexImage(s, timeoutMs: 2u, out _))
+                    {
+                        try
+                        {
+                            glFinish?.Invoke();
+                            presented++;
+                        }
+                        finally
+                        {
+                            interop.ReleaseTexImage(s);
+                        }
+                    }
+                    glBindTexture(GlTexture2D, 0);
+                    int after = interop.ActiveAcquiredSurfaceCount;
+                    if (after > maxAcquiredAfterDraw) maxAcquiredAfterDraw = after;
+                }
+
+                // Phase 2: deliberately acquire BOTH shared slots to verify fail-closed D3D11SharedPresentBusyException
+                if (Volatile.Read(ref phase) == 2)
+                {
+                    nint s0 = GetSurface(Volatile.Read(ref seedHandle0));
+                    nint s1 = GetSurface(Volatile.Read(ref seedHandle1));
+                    glBindTexture(GlTexture2D, glTex0);
+                    bool ok0 = interop.BindTexImage(s0, timeoutMs: 50u, out _);
+                    glBindTexture(GlTexture2D, glTex1);
+                    bool ok1 = interop.BindTexImage(s1, timeoutMs: 50u, out _);
+                    eglBothLockedTcs.TrySetResult(ok0 && ok1 ? interop.ActiveAcquiredSurfaceCount : -1);
+
+                    while (Volatile.Read(ref phase) == 2)
+                    {
+                        Thread.Sleep(1);
+                    }
+
+                    glBindTexture(GlTexture2D, glTex1);
+                    interop.ReleaseTexImage(s1);
+                    glBindTexture(GlTexture2D, glTex0);
+                    interop.ReleaseTexImage(s0);
+                    glBindTexture(GlTexture2D, 0);
+                    eglBothReleasedTcs.TrySetResult(interop.ActiveAcquiredSurfaceCount);
+                }
+
+                foreach (var s in surfaceByHandle.Values)
+                {
+                    interop.DestroySurface(s);
+                }
+                eglExitTcs.TrySetResult((presented, maxAcquiredAfterDraw));
+            }
+            catch (Exception ex)
+            {
+                eglReadyTcs.TrySetException(ex);
+                eglBothLockedTcs.TrySetException(ex);
+                eglBothReleasedTcs.TrySetException(ex);
+                eglExitTcs.TrySetException(ex);
+            }
+            finally
+            {
+                if (glTex0 != 0) glDeleteTextures(1, [glTex0]);
+                if (glTex1 != 0) glDeleteTextures(1, [glTex1]);
+                _ = makeCurrent(display, 0, 0, 0);
+                if (context != 0) _ = destroyContext(display, context);
+                if (pbuffer != 0) _ = destroySurface(display, pbuffer);
+                _ = terminate(display);
+            }
+        })
+        { IsBackground = true, Name = "ANGLE-60Hz-Contention-Test" };
+        eglThread.Start();
+
+        try
+        {
+            long angleLuid = await eglReadyTcs.Task;
+            if (angleLuid == 0L)
+            {
+                _output.WriteLine("Skipping live 60Hz ANGLE contention test: ANGLE EGL D3D11 display unavailable.");
+                Volatile.Write(ref phase, 3);
+                await eglExitTcs.Task;
+                return;
+            }
+
+            using var worker = new Scene3DShaderViewWorker(preferredAdapterLuid: angleLuid, enableSharedPresent: true);
+
+            var view = NumericsMatrix4x4.CreateLookAt(new NumericsVector3(0f, 2f, -5f), NumericsVector3.Zero, NumericsVector3.UnitY);
+            var proj = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 3f, 1f, 0.1f, 100f);
+            var sharedOpts = new Scene3DShaderRenderOptions(
+                EnableShadows: false, EnableSkybox: false, EnableFog: false,
+                UseSharedPresent: true, RequireCpuReadback: false, UnifiedMode: true);
+
+            // Seed two ping-pong handles
+            var seed0 = await worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 0f, ct, sharedOpts));
+            var seed1 = await worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 0.016f, ct, sharedOpts));
+            Assert.NotEqual(0, seed0.SharedPresentHandle);
+            Assert.NotEqual(0, seed1.SharedPresentHandle);
+            Assert.NotEqual(seed0.SharedPresentHandle, seed1.SharedPresentHandle);
+            Assert.Empty(seed0.RgbaPixels);
+            Assert.Empty(seed1.RgbaPixels);
+
+            Volatile.Write(ref seedHandle0, seed0.SharedPresentHandle);
+            Volatile.Write(ref seedHandle1, seed1.SharedPresentHandle);
+            Volatile.Write(ref latestHandle, seed1.SharedPresentHandle);
+            Volatile.Write(ref phase, 1);
+
+            // 1. Concurrent 60Hz+ Walk-Mode stress: producer renders 120 continuous frames while ANGLE
+            //    presents via per-draw acquire -> blit -> release (never holding keyed mutex across frames).
+            int producerSucceeded = 0;
+            int producerErrors = 0;
+            int cpuReadbackFallbacks = 0;
+            for (int f = 0; f < targetFrames; f++)
+            {
+                var v = NumericsMatrix4x4.CreateLookAt(new NumericsVector3(MathF.Sin(f * 0.07f) * 3f, 2f, -5f), NumericsVector3.Zero, NumericsVector3.UnitY);
+                try
+                {
+                    var frame = await worker.ScheduleRender((r, ct) => r.Render([], v, proj, new NumericsVector3(0f, 2f, -5f), width, height, f * 0.016f, ct, sharedOpts));
+                    if (frame.SharedPresentHandle != 0)
+                    {
+                        Volatile.Write(ref latestHandle, frame.SharedPresentHandle);
+                        producerSucceeded++;
+                    }
+                    if (frame.RgbaPixels != null && frame.RgbaPixels.Length > 0)
+                    {
+                        cpuReadbackFallbacks++;
+                    }
+                }
+                catch (Exception)
+                {
+                    producerErrors++;
+                }
+                await Task.Delay(4);
+            }
+
+            // 2. Fail-closed verification: lock BOTH shared slots simultaneously on ANGLE thread,
+            //    assert D3D11 shared present throws D3D11SharedPresentBusyException (never CPU readback),
+            //    then release both and confirm immediate zero-copy recovery.
+            Volatile.Write(ref phase, 2);
+            int lockedCount = await eglBothLockedTcs.Task;
+            Assert.Equal(2, lockedCount);
+
+            var busyEx = await Assert.ThrowsAsync<D3D11SharedPresentBusyException>(() =>
+                worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 2.0f, ct, sharedOpts)));
+            Assert.IsAssignableFrom<InvalidOperationException>(busyEx);
+
+            Volatile.Write(ref phase, 3);
+            int afterReleaseCount = await eglBothReleasedTcs.Task;
+            Assert.Equal(0, afterReleaseCount);
+
+            var recovered = await worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 2.1f, ct, sharedOpts));
+            Assert.NotEqual(0, recovered.SharedPresentHandle);
+            Assert.Empty(recovered.RgbaPixels);
+
+            var (consumerPresented, maxAcquiredAfterDraw) = await eglExitTcs.Task;
+            _output.WriteLine($"60Hz contention stress: producer={producerSucceeded}/{targetFrames}, errors={producerErrors}, readbacks={cpuReadbackFallbacks}, consumerPresented={consumerPresented}");
+            Assert.Equal(targetFrames, producerSucceeded);
+            Assert.Equal(0, producerErrors);
+            Assert.Equal(0, cpuReadbackFallbacks);
+            Assert.True(consumerPresented > 0);
+            Assert.Equal(0, maxAcquiredAfterDraw);
+        }
+        finally
+        {
+            Volatile.Write(ref phase, 3);
+            eglThread.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate nint EglGetPlatformDisplayExtProc(uint platform, nint nativeDisplay, int[] attribList);
 
@@ -806,6 +1113,9 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void GlBindTextureProc(uint target, uint texture);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GlFinishProc();
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void GlGenFramebuffersProc(int n, [Out] uint[] framebuffers);
