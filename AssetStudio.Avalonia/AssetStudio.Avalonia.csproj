@@ -43,21 +43,57 @@
   </ItemGroup>
 
   <Target Name="CopyExtraFiles" AfterTargets="AfterBuild">
+    <PropertyGroup>
+      <_MacOsHostArch Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">arm64</_MacOsHostArch>
+      <_MacOsHostArch Condition="'$(_MacOsHostArch)' == ''">x64</_MacOsHostArch>
+      <_MacOsNativeArch Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">arm64</_MacOsNativeArch>
+      <_MacOsNativeArch Condition="'$(RuntimeIdentifier)' == 'osx-x64'">x64</_MacOsNativeArch>
+      <_MacOsNativeArch Condition="'$(_MacOsNativeArch)' == ''">$(_MacOsHostArch)</_MacOsNativeArch>
+      <_MacOsArm64Dylib Condition="Exists('$(RepoRoot)Texture2DDecoderNative\build-osx-arm64\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build-osx-arm64\libTexture2DDecoderNative.dylib</_MacOsArm64Dylib>
+      <_MacOsArm64Dylib Condition="'$(_MacOsArm64Dylib)' == '' And '$(_MacOsHostArch)' == 'arm64' And Exists('$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib</_MacOsArm64Dylib>
+      <_MacOsX64Dylib Condition="Exists('$(RepoRoot)Texture2DDecoderNative\build-osx-x64\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build-osx-x64\libTexture2DDecoderNative.dylib</_MacOsX64Dylib>
+      <_MacOsX64Dylib Condition="'$(_MacOsX64Dylib)' == '' And '$(_MacOsHostArch)' == 'x64' And Exists('$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib</_MacOsX64Dylib>
+      <_ShouldCopyMacOsArm64 Condition="'$(RuntimeIdentifier)' == 'osx-arm64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX')))">true</_ShouldCopyMacOsArm64>
+      <_ShouldCopyMacOsX64 Condition="'$(RuntimeIdentifier)' == 'osx-x64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX')))">true</_ShouldCopyMacOsX64>
+    </PropertyGroup>
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\bin\Win32\$(Configuration)\Texture2DDecoderNative.dll" DestinationFolder="$(TargetDir)x86" Condition="Exists('$(RepoRoot)Texture2DDecoderNative\bin\Win32\$(Configuration)\Texture2DDecoderNative.dll')" />
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\bin\x64\$(Configuration)\Texture2DDecoderNative.dll" DestinationFolder="$(TargetDir)x64" Condition="Exists('$(RepoRoot)Texture2DDecoderNative\bin\x64\$(Configuration)\Texture2DDecoderNative.dll')" />
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\bin\Win32\Release\Texture2DDecoderNative.dll" DestinationFolder="$(TargetDir)x86" Condition="!Exists('$(RepoRoot)Texture2DDecoderNative\bin\Win32\$(Configuration)\Texture2DDecoderNative.dll') And Exists('$(RepoRoot)Texture2DDecoderNative\bin\Win32\Release\Texture2DDecoderNative.dll')" />
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll" DestinationFolder="$(TargetDir)x64" Condition="!Exists('$(RepoRoot)Texture2DDecoderNative\bin\x64\$(Configuration)\Texture2DDecoderNative.dll') And Exists('$(RepoRoot)Texture2DDecoderNative\bin\x64\Release\Texture2DDecoderNative.dll')" />
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.so" DestinationFolder="$(TargetDir)x64" Condition="Exists('$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.so')" />
     <Copy SourceFiles="$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.so" DestinationFolder="$(TargetDir)" Condition="Exists('$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.so')" />
+    <Copy SourceFiles="$(_MacOsArm64Dylib)" DestinationFolder="$(TargetDir)arm64" Condition="'$(_ShouldCopyMacOsArm64)' == 'true' And '$(_MacOsArm64Dylib)' != '' And Exists('$(_MacOsArm64Dylib)')" />
+    <Copy SourceFiles="$(_MacOsArm64Dylib)" DestinationFolder="$(TargetDir)" Condition="'$(_ShouldCopyMacOsArm64)' == 'true' And '$(_MacOsNativeArch)' == 'arm64' And '$(_MacOsArm64Dylib)' != '' And Exists('$(_MacOsArm64Dylib)')" />
+    <Copy SourceFiles="$(_MacOsX64Dylib)" DestinationFolder="$(TargetDir)x64" Condition="'$(_ShouldCopyMacOsX64)' == 'true' And '$(_MacOsX64Dylib)' != '' And Exists('$(_MacOsX64Dylib)')" />
+    <Copy SourceFiles="$(_MacOsX64Dylib)" DestinationFolder="$(TargetDir)" Condition="'$(_ShouldCopyMacOsX64)' == 'true' And '$(_MacOsNativeArch)' == 'x64' And '$(_MacOsX64Dylib)' != '' And Exists('$(_MacOsX64Dylib)')" />
     <Copy SourceFiles="$(TargetDir)runtimes\win-x64\native\soft_oal.dll" DestinationFolder="$(TargetDir)" Condition="Exists('$(TargetDir)runtimes\win-x64\native\soft_oal.dll')" />
     <Copy SourceFiles="$(TargetDir)runtimes\win-x64\native\OpenAL32.dll" DestinationFolder="$(TargetDir)" Condition="Exists('$(TargetDir)runtimes\win-x64\native\OpenAL32.dll')" />
   </Target>
 
   <Target Name="PublishExtraFiles" AfterTargets="Publish">
+    <PropertyGroup>
+      <_PublishMacOsHostArch Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">arm64</_PublishMacOsHostArch>
+      <_PublishMacOsHostArch Condition="'$(_PublishMacOsHostArch)' == ''">x64</_PublishMacOsHostArch>
+      <_PublishMacOsNativeArch Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">arm64</_PublishMacOsNativeArch>
+      <_PublishMacOsNativeArch Condition="'$(RuntimeIdentifier)' == 'osx-x64'">x64</_PublishMacOsNativeArch>
+      <_PublishMacOsNativeArch Condition="'$(_PublishMacOsNativeArch)' == ''">$(_PublishMacOsHostArch)</_PublishMacOsNativeArch>
+      <_PublishMacOsArm64Dylib Condition="Exists('$(TargetDir)arm64\libTexture2DDecoderNative.dylib')">$(TargetDir)arm64\libTexture2DDecoderNative.dylib</_PublishMacOsArm64Dylib>
+      <_PublishMacOsArm64Dylib Condition="'$(_PublishMacOsArm64Dylib)' == '' And Exists('$(RepoRoot)Texture2DDecoderNative\build-osx-arm64\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build-osx-arm64\libTexture2DDecoderNative.dylib</_PublishMacOsArm64Dylib>
+      <_PublishMacOsArm64Dylib Condition="'$(_PublishMacOsArm64Dylib)' == '' And '$(_PublishMacOsHostArch)' == 'arm64' And Exists('$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib</_PublishMacOsArm64Dylib>
+      <_PublishMacOsX64Dylib Condition="Exists('$(TargetDir)x64\libTexture2DDecoderNative.dylib')">$(TargetDir)x64\libTexture2DDecoderNative.dylib</_PublishMacOsX64Dylib>
+      <_PublishMacOsX64Dylib Condition="'$(_PublishMacOsX64Dylib)' == '' And Exists('$(RepoRoot)Texture2DDecoderNative\build-osx-x64\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build-osx-x64\libTexture2DDecoderNative.dylib</_PublishMacOsX64Dylib>
+      <_PublishMacOsX64Dylib Condition="'$(_PublishMacOsX64Dylib)' == '' And '$(_PublishMacOsHostArch)' == 'x64' And Exists('$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib')">$(RepoRoot)Texture2DDecoderNative\build\libTexture2DDecoderNative.dylib</_PublishMacOsX64Dylib>
+      <_ShouldPublishMacOsArm64 Condition="'$(RuntimeIdentifier)' == 'osx-arm64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX')))">true</_ShouldPublishMacOsArm64>
+      <_ShouldPublishMacOsX64 Condition="'$(RuntimeIdentifier)' == 'osx-x64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('OSX')))">true</_ShouldPublishMacOsX64>
+    </PropertyGroup>
     <Copy SourceFiles="$(TargetDir)x86\Texture2DDecoderNative.dll" DestinationFolder="$(PublishDir)x86" Condition="Exists('$(TargetDir)x86\Texture2DDecoderNative.dll')" />
     <Copy SourceFiles="$(TargetDir)x64\Texture2DDecoderNative.dll" DestinationFolder="$(PublishDir)x64" Condition="Exists('$(TargetDir)x64\Texture2DDecoderNative.dll')" />
     <Copy SourceFiles="$(TargetDir)x64\libTexture2DDecoderNative.so" DestinationFolder="$(PublishDir)x64" Condition="Exists('$(TargetDir)x64\libTexture2DDecoderNative.so')" />
     <Copy SourceFiles="$(TargetDir)x64\libTexture2DDecoderNative.so" DestinationFolder="$(PublishDir)" Condition="Exists('$(TargetDir)x64\libTexture2DDecoderNative.so')" />
+    <Copy SourceFiles="$(_PublishMacOsArm64Dylib)" DestinationFolder="$(PublishDir)arm64" Condition="'$(_ShouldPublishMacOsArm64)' == 'true' And '$(_PublishMacOsArm64Dylib)' != '' And Exists('$(_PublishMacOsArm64Dylib)')" />
+    <Copy SourceFiles="$(_PublishMacOsArm64Dylib)" DestinationFolder="$(PublishDir)" Condition="'$(_ShouldPublishMacOsArm64)' == 'true' And '$(_PublishMacOsNativeArch)' == 'arm64' And '$(_PublishMacOsArm64Dylib)' != '' And Exists('$(_PublishMacOsArm64Dylib)')" />
+    <Copy SourceFiles="$(_PublishMacOsX64Dylib)" DestinationFolder="$(PublishDir)x64" Condition="'$(_ShouldPublishMacOsX64)' == 'true' And '$(_PublishMacOsX64Dylib)' != '' And Exists('$(_PublishMacOsX64Dylib)')" />
+    <Copy SourceFiles="$(_PublishMacOsX64Dylib)" DestinationFolder="$(PublishDir)" Condition="'$(_ShouldPublishMacOsX64)' == 'true' And '$(_PublishMacOsNativeArch)' == 'x64' And '$(_PublishMacOsX64Dylib)' != '' And Exists('$(_PublishMacOsX64Dylib)')" />
     <Copy SourceFiles="$(TargetDir)runtimes\win-x64\native\soft_oal.dll" DestinationFolder="$(PublishDir)" Condition="Exists('$(TargetDir)runtimes\win-x64\native\soft_oal.dll')" />
     <Copy SourceFiles="$(TargetDir)runtimes\win-x64\native\OpenAL32.dll" DestinationFolder="$(PublishDir)" Condition="Exists('$(TargetDir)runtimes\win-x64\native\OpenAL32.dll')" />
   </Target>

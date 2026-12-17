@@ -1,0 +1,264 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: macOS (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, rid: osx-arm64, arch: arm64, macho_arch: arm64 }
+          - { runner: macos-15-intel, rid: osx-x64, arch: x64, macho_arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Verify runner architecture and macOS scripts syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_arch="$(uname -m)"
+          if [[ "$host_arch" != "${{ matrix.macho_arch }}" ]]; then
+            echo "Expected runner architecture '${{ matrix.macho_arch }}', found '$host_arch'." >&2
+            exit 1
+          fi
+          bash -n scripts/publish-macos.sh scripts/verify-macos-local.sh
+
+      - name: Build Texture2DDecoderNative (${{ matrix.rid }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S Texture2DDecoderNative \
+            -B "Texture2DDecoderNative/build-${{ matrix.rid }}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.macho_arch }}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          cmake --build "Texture2DDecoderNative/build-${{ matrix.rid }}" --config Release --parallel
+          dylib="Texture2DDecoderNative/build-${{ matrix.rid }}/libTexture2DDecoderNative.dylib"
+          if [[ ! -s "$dylib" ]]; then
+            echo "Expected native library not found: $dylib" >&2
+            exit 1
+          fi
+          archs="$(lipo -archs "$dylib")"
+          echo "Built $dylib ($archs)"
+          if [[ " $archs " != *" ${{ matrix.macho_arch }} "* ]]; then
+            echo "Architecture mismatch in $dylib: expected ${{ matrix.macho_arch }}, found $archs" >&2
+            exit 1
+          fi
+          mkdir -p Texture2DDecoderNative/build
+          cp -f "$dylib" Texture2DDecoderNative/build/libTexture2DDecoderNative.dylib
+
+      - name: Restore and build AssetStudio.Avalonia and AssetStudio.CLI (locked-mode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore AssetStudio.Avalonia/AssetStudio.Avalonia.csproj --locked-mode
+          dotnet build AssetStudio.Avalonia/AssetStudio.Avalonia.csproj -c Release --no-restore
+          dotnet restore AssetStudio.CLI/AssetStudio.CLI.csproj --locked-mode
+          dotnet build AssetStudio.CLI/AssetStudio.CLI.csproj -c Release --no-restore
+
+          gui_dylib="AssetStudio.Avalonia/bin/Release/net10.0/${{ matrix.arch }}/libTexture2DDecoderNative.dylib"
+          cli_dylib="AssetStudio.CLI/bin/Release/net10.0/${{ matrix.arch }}/libTexture2DDecoderNative.dylib"
+          if [[ ! -s "$gui_dylib" ]]; then
+            echo "Expected MSBuild CopyExtraFiles to copy $gui_dylib." >&2
+            exit 1
+          fi
+          if [[ ! -s "$cli_dylib" ]]; then
+            echo "Expected MSBuild CopyExtraFiles to copy $cli_dylib." >&2
+            exit 1
+          fi
+
+      - name: Restore, build, and run macOS runtime and updater tests
+        timeout-minutes: 15
+        shell: bash
+        env:
+          MSBUILDDISABLENODEREUSE: '1'
+          DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+        run: |
+          set -euo pipefail
+          dotnet restore AssetStudio.Tests/AssetStudio.Tests.csproj --locked-mode
+          dotnet build AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
+          test_bin="AssetStudio.Tests/bin/Release/net10.0"
+          mkdir -p "$test_bin/${{ matrix.arch }}"
+          cp -f "Texture2DDecoderNative/build-${{ matrix.rid }}/libTexture2DDecoderNative.dylib" "$test_bin/${{ matrix.arch }}/"
+          cp -f "Texture2DDecoderNative/build-${{ matrix.rid }}/libTexture2DDecoderNative.dylib" "$test_bin/"
+          dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj \
+            -c Release \
+            --no-build \
+            --filter "Category=MacOsRuntime|FullyQualifiedName~AppUpdateMacOsTests|FullyQualifiedName~CrossPlatformAudioBackendTests|FullyQualifiedName~OpenGlShaderPreviewTests" \
+            --verbosity normal \
+            --blame-hang-timeout 10m \
+            --blame-hang-dump-type none \
+            --logger "trx;LogFileName=macos-tests-${{ matrix.rid }}.trx" \
+            --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-macos-${{ matrix.rid }}
+          path: TestResults
+          if-no-files-found: ignore
+
+      - name: Publish and package macOS GUI (.app + .tar.gz) and CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/publish-macos.sh \
+            --rid "${{ matrix.rid }}" \
+            --configuration Release \
+            --self-contained true \
+            --skip-native \
+            --package-app
+
+      - name: Run native macOS runtime verification probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_json="dist/macos-runtime-probe-${{ matrix.rid }}.json"
+          probe_md="dist/macos-runtime-probe-${{ matrix.rid }}.md"
+          dist/AssetStudio.app/Contents/MacOS/AssetStudio.Avalonia \
+            --verify-macos-runtime \
+            --headless \
+            --report-json "$probe_json" \
+            --report-md "$probe_md"
+          if [[ -f "$probe_md" ]]; then
+            cat "$probe_md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify .app bundle, .tar.gz archives, checksums, and CLI smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_bundle="dist/AssetStudio.app"
+          plutil -lint "$app_bundle/Contents/Info.plist"
+
+          app_exe="$app_bundle/Contents/MacOS/AssetStudio.Avalonia"
+          app_dylib="$app_bundle/Contents/MacOS/${{ matrix.arch }}/libTexture2DDecoderNative.dylib"
+          fw_dylib="$app_bundle/Contents/Frameworks/libTexture2DDecoderNative.dylib"
+          [[ -x "$app_exe" ]]
+          [[ -s "$app_dylib" ]]
+          [[ -s "$fw_dylib" ]]
+
+          exe_archs="$(lipo -archs "$app_exe")"
+          dylib_archs="$(lipo -archs "$app_dylib")"
+          echo "App executable archs: $exe_archs; dylib archs: $dylib_archs"
+          [[ " $exe_archs " == *" ${{ matrix.macho_arch }} "* ]]
+          [[ " $dylib_archs " == *" ${{ matrix.macho_arch }} "* ]]
+          codesign --verify --deep --strict "$app_bundle"
+
+          shopt -s nullglob
+          app_tars=(dist/AssetStudio-${{ matrix.rid }}-*.app.tar.gz)
+          gui_tars=(dist/AssetStudio-${{ matrix.rid }}-*.tar.gz)
+          cli_tars=(dist/AssetStudio.CLI-${{ matrix.rid }}-*.tar.gz)
+          [[ ${#app_tars[@]} -ge 1 ]]
+          [[ ${#cli_tars[@]} -ge 1 ]]
+          portable_tar=""
+          for f in "${gui_tars[@]}"; do
+            if [[ "$f" != *.app.tar.gz ]]; then
+              portable_tar="$f"
+              break
+            fi
+          done
+          if [[ -z "$portable_tar" ]]; then
+            echo "Expected portable GUI archive dist/AssetStudio-${{ matrix.rid }}-<ver>.tar.gz not found." >&2
+            exit 1
+          fi
+
+          tmp_verify="$(mktemp -d)"
+          trap 'rm -rf "$tmp_verify"' EXIT
+
+          tar -tzf "${app_tars[0]}" > "$tmp_verify/app.list"
+          grep -Eq '^(\./)?AssetStudio\.app/Contents/Info\.plist$' "$tmp_verify/app.list"
+          grep -Eq '^(\./)?AssetStudio\.app/Contents/MacOS/AssetStudio\.Avalonia$' "$tmp_verify/app.list"
+
+          tar -tzf "$portable_tar" > "$tmp_verify/portable.list"
+          grep -Eq '^(\./)?AssetStudio-${{ matrix.rid }}/AssetStudio\.Avalonia$' "$tmp_verify/portable.list"
+
+          tar -tzf "${cli_tars[0]}" > "$tmp_verify/cli.list"
+          grep -Eq '^(\./)?AssetStudio\.CLI-${{ matrix.rid }}/AssetStudio\.CLI$' "$tmp_verify/cli.list"
+
+          mkdir -p "$tmp_verify/extracted-app"
+          tar -xzf "${app_tars[0]}" -C "$tmp_verify/extracted-app"
+          codesign --verify --deep --strict "$tmp_verify/extracted-app/AssetStudio.app"
+
+          (
+            cd dist
+            shasum -a 256 -c "SHA256SUMS-${{ matrix.rid }}.txt"
+          )
+
+          tmp_cli="$tmp_verify/cli"
+          mkdir -p "$tmp_cli"
+          tar -xzf "${cli_tars[0]}" -C "$tmp_cli"
+          cli_bin="$tmp_cli/AssetStudio.CLI-${{ matrix.rid }}/AssetStudio.CLI"
+          "$cli_bin" --version
+          "$cli_bin" export --no-local-profiles --no-decompression-cache \
+            AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture \
+            --type Texture2D --filter tex_dxt1 --image-format bmp --output "$tmp_cli/decoded"
+          python3 - "$tmp_cli/decoded/Texture2D/tex_dxt1.bmp" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], "rb") as fh:
+              raw = fh.read()
+          offset = struct.unpack_from("<I", raw, 10)[0]
+          width = struct.unpack_from("<i", raw, 18)[0]
+          height = struct.unpack_from("<i", raw, 22)[0]
+          assert width == 64 and height == 64 and len(raw) == offset + 64 * 64 * 4
+          white = offset + 63 * 64 * 4
+          assert raw[white] == 255 and raw[white + 1] == 255 and raw[white + 2] == 255
+          assert raw[offset + 2] <= 48 and raw[offset + 63 * 4 + 2] >= 207
+          PY
+          "$cli_bin" export-scene --no-local-profiles --no-decompression-cache \
+            AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture \
+            --mode glb --output "$tmp_cli/scene/scene.glb"
+          python3 - "$tmp_cli/scene/scene.glb" <<'PY'
+          import sys
+          with open(sys.argv[1], "rb") as fh:
+              assert fh.read(4) == b"glTF"
+          PY
+
+      - name: Verify NuGet packages.lock.json remained clean
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- '**/packages.lock.json' 'packages.lock.json'
+
+      - name: Upload macOS runtime verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-runtime-probe-${{ matrix.rid }}
+          path: |
+            dist/macos-runtime-probe-${{ matrix.rid }}.json
+            dist/macos-runtime-probe-${{ matrix.rid }}.md
+          if-no-files-found: ignore
+
+      - name: Upload macOS packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages-${{ matrix.rid }}
+          path: |
+            dist/AssetStudio-${{ matrix.rid }}-*.app.tar.gz
+            dist/AssetStudio-${{ matrix.rid }}-*.tar.gz
+            dist/AssetStudio.CLI-${{ matrix.rid }}-*.tar.gz
+            dist/SHA256SUMS-${{ matrix.rid }}.txt
+          if-no-files-found: error
