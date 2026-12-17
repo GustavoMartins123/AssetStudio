@@ -203,6 +203,40 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "MacOsRuntime")]
+    public void OpenGlOffscreenContext_PreservesActiveCglContextAcrossCreateScopeAndDisposeOnMacOs()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        using var outer = OpenGlOffscreenContext.Create();
+        Assert.Equal("CGL Core", outer.Capabilities.ContextApi);
+        Assert.True(outer.Capabilities.SupportsGl41);
+
+        using (outer.EnterScope())
+        {
+            nint outerHandle = OpenGlOffscreenContext.QueryCurrentMacOsCglContext();
+            Assert.NotEqual(0, outerHandle);
+
+            Assert.True(OpenGlOffscreenContext.IsAvailable(out _));
+            Assert.Equal(outerHandle, OpenGlOffscreenContext.QueryCurrentMacOsCglContext());
+
+            using (var inner = OpenGlOffscreenContext.Create())
+            {
+                Assert.Equal(outerHandle, OpenGlOffscreenContext.QueryCurrentMacOsCglContext());
+                byte[] innerPixels = inner.ExecuteSmokeDraw(SmokeVs, SmokeFs, 16, 16, 0f, 1f, 0f, 1f);
+                Assert.Equal(16 * 16 * 4, innerPixels.Length);
+                Assert.Equal(outerHandle, OpenGlOffscreenContext.QueryCurrentMacOsCglContext());
+            }
+
+            Assert.Equal(outerHandle, OpenGlOffscreenContext.QueryCurrentMacOsCglContext());
+            outer.Gl.CheckError("outer CGL context preserved");
+        }
+    }
+
+    [Fact]
     public void ShaderPreviewFactory_RegistersAndSelectsOpenGlOnLinux()
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
@@ -234,7 +268,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         Assert.Equal(ShaderPreviewBackendKind.OpenGL, device.BackendKind);
         Assert.True(device.Capabilities.SupportsCompute);
         Assert.True(device.Capabilities.SupportsVertexRenderTargetArrayIndex);
-        Assert.Equal(!forceGl41Profile, device.UsesNativeGlCompute);
+        Assert.Equal(!forceGl41Profile && device.ContextCapabilities.SupportsGl43 && device.ContextCapabilities.SupportsCompute, device.UsesNativeGlCompute);
 
         using (device.EnterContextScope())
         {
@@ -912,7 +946,12 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         }
 
         using var device = new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: false);
-        Assert.True(device.Capabilities.SupportsAppendBuffer);
+        if (!device.Capabilities.SupportsAppendBuffer)
+        {
+            // macOS OpenGL 4.1 Core ceiling does not expose GL 4.3 SSBO/imageLoadStore append buffers.
+            Assert.False(device.ContextCapabilities.SupportsGl43);
+            return;
+        }
 
         using (device.EnterContextScope())
         {
@@ -1032,7 +1071,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     private static byte[] RunImageScaleComputeOnDevice(bool forceGl41Profile)
     {
         using var device = new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: forceGl41Profile);
-        Assert.Equal(!forceGl41Profile, device.UsesNativeGlCompute);
+        Assert.Equal(!forceGl41Profile && device.ContextCapabilities.SupportsGl43 && device.ContextCapabilities.SupportsCompute, device.UsesNativeGlCompute);
 
         using (device.EnterContextScope())
         {
@@ -1080,7 +1119,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     private static byte[] RunTgsmHistogramComputeAndSampleOnDevice(bool forceGl41Profile)
     {
         using var device = new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: forceGl41Profile);
-        Assert.Equal(!forceGl41Profile, device.UsesNativeGlCompute);
+        Assert.Equal(!forceGl41Profile && device.ContextCapabilities.SupportsGl43 && device.ContextCapabilities.SupportsCompute, device.UsesNativeGlCompute);
 
         using (device.EnterContextScope())
         {

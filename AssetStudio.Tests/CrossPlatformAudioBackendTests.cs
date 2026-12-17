@@ -803,6 +803,88 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        [Trait("Category", "MacOsRuntime")]
+        public async Task MacOsNative_CoreAudioAndOpenAlBackends_SmokeTestLive()
+        {
+            if (!OperatingSystem.IsMacOS())
+            {
+                return;
+            }
+
+            // 1. CoreAudio AudioQueue (gracefully skip only when genuinely headless with zero audio output devices)
+            var coreProbe = CoreAudioPcmSink.ProbeDefaultOutputDevice();
+            Assert.True(coreProbe.FrameworkLoaded, coreProbe.Error ?? "CoreAudio framework failed to load.");
+            if (coreProbe.HasOutputDevice)
+            {
+                var format = new PcmWaveFormat(44100, 2, 16);
+                var silentChunk = new byte[format.AlignByteCount(format.ByteRate / 25)]; // 40ms silence
+
+                Assert.True(CoreAudioPcmSink.TryOpen(format, out var coreSink, out var coreErr), coreErr);
+                Assert.NotNull(coreSink);
+                using (coreSink!)
+                {
+                    Assert.Equal("CoreAudio PCM", coreSink.SinkName);
+                    coreSink.SetVolume(0.25f);
+                    Assert.True(coreSink.Write(silentChunk), coreSink.LastError);
+                    coreSink.Pause();
+                    coreSink.Resume();
+                    Assert.True(coreSink.GetLatencyMs() >= 0);
+                    coreSink.Flush();
+                    Assert.True(coreSink.Write(silentChunk), coreSink.LastError);
+                    coreSink.Drain();
+                    Assert.Null(coreSink.LastError);
+                }
+
+                using var corePlayer = new BufferedPcmAudioPlayer(
+                    "CoreAudio PCM",
+                    static fmt => CoreAudioPcmSink.TryOpen(fmt, out var s, out _) ? s : null);
+                var wav80 = BuildWav(44100, 2, 16, 1, durationMs: 80);
+                Assert.True(PcmWaveReader.TryRead(wav80, out var wave80));
+                Assert.True(corePlayer.Load(wave80!));
+                corePlayer.SetVolume(25);
+                corePlayer.Play(0);
+                Assert.True(await WaitUntilAsync(() => corePlayer.IsCompleted, TimeSpan.FromSeconds(3)));
+            }
+
+            // 2. OpenAL (Apple OpenAL.framework or Homebrew/bundled OpenAL-Soft)
+            if (!OpenAlPcmAudioPlayer.TryCreate(out var openAlPcm, out var openAlError) || openAlPcm == null)
+            {
+                Assert.True(
+                    OpenAlContextManager.LastFailureWasNoAudioDevice,
+                    $"OpenAL failed on macOS for a non-headless reason: {openAlError}");
+                return;
+            }
+
+            using (openAlPcm)
+            {
+                var wav120 = BuildWav(44100, 2, 16, 1, durationMs: 120);
+                Assert.True(PcmWaveReader.TryRead(wav120, out var wave120));
+                Assert.True(openAlPcm.Load(wave120!));
+                openAlPcm.SetVolume(35);
+                openAlPcm.Play(0);
+                openAlPcm.Seek(40);
+                openAlPcm.Pause();
+                Assert.True(openAlPcm.IsPaused);
+                openAlPcm.Resume();
+                openAlPcm.Stop();
+                Assert.Equal(0, openAlPcm.GetPositionMs());
+
+                Assert.True(OpenAlStreamingAudioPlayer.TryCreate(44100, 2, out var openAlStream, out var streamErr), streamErr);
+                Assert.NotNull(openAlStream);
+                using (openAlStream!)
+                {
+                    openAlStream.SetVolume(0.4f);
+                    PcmSampleConverter.QueueSamplesS16Span(openAlStream, new short[2205 * 2]);
+                    openAlStream.Pause();
+                    openAlStream.Resume();
+                    PcmSampleConverter.QueueSamplesS16Span(openAlStream, new short[2205 * 2]);
+                }
+
+                Assert.Equal(ALError.NoError, openAlStream!.LastDisposeError);
+            }
+        }
+
         #endregion
 
         #region Helpers & Fakes
