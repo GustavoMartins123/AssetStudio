@@ -1678,7 +1678,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         byte[]? result = null;
         if (allocate)
         {
-            result = new byte[totalBytes];
+            result = GC.AllocateUninitializedArray<byte>(totalBytes);
             destination = result;
         }
         CopyMappedRows(staging, rowBytes, firstRows, destination, unpackDepth32Stencil8, profiler);
