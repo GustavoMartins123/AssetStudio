@@ -45,6 +45,14 @@ public static class CliPluginCommands
         out int exitCode)
     {
         exitCode = CliRunner.ExitSuccess;
+        if (string.Equals(command, "plugin-worker", StringComparison.OrdinalIgnoreCase))
+        {
+            ArgumentNullException.ThrowIfNull(stdout);
+            ArgumentNullException.ThrowIfNull(stderr);
+            exitCode = CliPluginWorkerHost.Run(subArgs ?? Array.Empty<string>(), Console.In, stdout, stderr, cancellationToken);
+            return true;
+        }
+
         if (!string.Equals(command, "plugins", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -56,7 +64,7 @@ public static class CliPluginCommands
 
         if (subArgs.Length == 0)
         {
-            stderr.WriteLine("Error: missing 'plugins' subcommand. Expected: list, inspect, verify, enable, disable, or run.");
+            stderr.WriteLine("Error: missing 'plugins' subcommand. Expected: list, inspect, verify, conformance, enable, disable, run, or invoke.");
             PrintHelp(stderr);
             exitCode = CliRunner.ExitInvalidArguments;
             return true;
@@ -86,10 +94,12 @@ public static class CliPluginCommands
                 "list" => RunList(actionArgs, stdout, stderr, cancellationToken),
                 "inspect" => RunInspect(actionArgs, stdout, stderr, cancellationToken),
                 "verify" => RunVerify(actionArgs, stdout, stderr, cancellationToken),
+                "conformance" => RunConformance(actionArgs, stdout, stderr, cancellationToken),
                 "enable" => RunEnable(actionArgs, stdout, stderr, cancellationToken),
                 "disable" => RunDisable(actionArgs, stdout, stderr, cancellationToken),
                 "run" => RunExecute(actionArgs, stdout, stderr, cancellationToken),
-                _ => InvalidUsage(stderr, $"Unknown 'plugins' subcommand '{action}'. Expected: list, inspect, verify, enable, disable, or run.")
+                "invoke" => RunInvoke(actionArgs, stdout, stderr, cancellationToken),
+                _ => InvalidUsage(stderr, $"Unknown 'plugins' subcommand '{action}'. Expected: list, inspect, verify, conformance, enable, disable, run, or invoke.")
             };
         }
         catch (OperationCanceledException)
@@ -108,6 +118,13 @@ public static class CliPluginCommands
 
     public static bool TryPrintCommandHelp(string command, TextWriter stdout)
     {
+        if (string.Equals(command, "plugin-worker", StringComparison.OrdinalIgnoreCase))
+        {
+            ArgumentNullException.ThrowIfNull(stdout);
+            CliPluginWorkerHost.PrintHelp(stdout);
+            return true;
+        }
+
         if (!string.Equals(command, "plugins", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -124,14 +141,18 @@ public static class CliPluginCommands
         writer.WriteLine("Usage:");
         writer.WriteLine("  AssetStudio.CLI plugins list [--dir <path>] [--config <path>] [--no-integrity] [--format text|json|ndjson]");
         writer.WriteLine("  AssetStudio.CLI plugins inspect <pluginId-or-dir> [--dir <path>] [--config <path>] [--no-integrity] [--format text|json|ndjson]");
-        writer.WriteLine("  AssetStudio.CLI plugins verify <pluginDir> [--no-integrity] [--conformance] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins verify <pluginDir> [--no-integrity] [--conformance] [--isolated] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins conformance <pluginDir> [--no-integrity] [--isolated] [--format text|json|ndjson]");
         writer.WriteLine("  AssetStudio.CLI plugins enable <pluginId> [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json|ndjson]");
         writer.WriteLine("  AssetStudio.CLI plugins disable <pluginId> [--dir <path>] [--config <path>] [--no-integrity] [--format text|json|ndjson]");
-        writer.WriteLine("  AssetStudio.CLI plugins run <pluginId> --capability <decoder|exporter|analyzer|previewer> --input <file> [--format-id <id>] [-o|--output <dir>] [--timeout-ms <ms>] [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins run <pluginId> --capability <decoder|exporter|analyzer|previewer> --input <file> [--format-id <id>] [-o|--output <dir>] [--isolated] [--timeout-ms <ms>] [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins invoke <pluginId> --method <rpc-method> [--payload <json>|--payload-file <file>] [--input <file>] [-o|--output <file-or-dir>] [--isolated] [--timeout-ms <ms>] [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugin-worker --jsonrpc-stdio");
         writer.WriteLine();
         writer.WriteLine("Security note:");
         writer.WriteLine("  TrustedInProcess plugins are never loaded until explicitly consented with --trust-in-process.");
         writer.WriteLine("  Consent is bound to (pluginId, entryAssemblySha256); modifying a DLL invalidates prior consent.");
+        writer.WriteLine("  Use --isolated or IsolationMode=IsolatedOutOfProcess to execute plugins inside a separate OS worker process.");
     }
 
     private static int RunList(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken cancellationToken)
@@ -340,6 +361,7 @@ public static class CliPluginCommands
         string? packageDir = null;
         bool noIntegrity = false;
         bool runConformance = false;
+        bool isolated = false;
         OutputFormat format = OutputFormat.Text;
 
         for (int i = 0; i < args.Length; i++)
@@ -352,6 +374,10 @@ public static class CliPluginCommands
             else if (arg == "--conformance")
             {
                 runConformance = true;
+            }
+            else if (arg == "--isolated")
+            {
+                isolated = true;
             }
             else if (arg == "--format")
             {
@@ -383,11 +409,91 @@ public static class CliPluginCommands
             includeDefaultDirectories: false,
             includeLegacyDecryptionDirectories: false);
 
+        PluginPackageVerificationReport report = isolated
+            ? manager.VerifyPackageFullConformanceAsync(
+                packageDir,
+                requireIntegrityCheck: !noIntegrity,
+                includeOutOfProcessRoundtrip: true,
+                cancellationToken).GetAwaiter().GetResult()
+            : manager.VerifyPackageAsync(
+                packageDir,
+                requireIntegrityCheck: !noIntegrity,
+                runConformanceCheck: runConformance,
+                cancellationToken).GetAwaiter().GetResult();
+
+        return WriteVerificationReport(report, "plugins verify", stdout, format);
+    }
+
+    private static int RunConformance(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken cancellationToken)
+    {
+        string? packageDir = null;
+        bool noIntegrity = false;
+        bool isolated = true;
+        OutputFormat format = OutputFormat.Text;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (arg == "--no-integrity")
+            {
+                noIntegrity = true;
+            }
+            else if (arg == "--isolated")
+            {
+                isolated = true;
+            }
+            else if (arg == "--in-process-only")
+            {
+                isolated = false;
+            }
+            else if (arg == "--format")
+            {
+                if (!TryReadFormat(args, ref i, stderr, out format)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg.StartsWith('-'))
+            {
+                return InvalidUsage(stderr, $"Unknown option '{arg}' for 'plugins conformance'.");
+            }
+            else if (packageDir is null)
+            {
+                packageDir = arg;
+            }
+            else
+            {
+                return InvalidUsage(stderr, $"Unexpected positional argument '{arg}' for 'plugins conformance'.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(packageDir))
+        {
+            return InvalidUsage(stderr, "Missing required <pluginDir> argument for 'plugins conformance'.");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using var manager = new PluginRuntimeManager(
+            middlewareRegistry: ExternalMiddlewareRegistry.CreateEmpty(),
+            includeDefaultDirectories: false,
+            includeLegacyDecryptionDirectories: false);
+
         PluginPackageVerificationReport report = manager
-            .VerifyPackageAsync(packageDir, requireIntegrityCheck: !noIntegrity, runConformanceCheck: runConformance, cancellationToken)
+            .VerifyPackageFullConformanceAsync(
+                packageDir,
+                requireIntegrityCheck: !noIntegrity,
+                includeOutOfProcessRoundtrip: isolated,
+                cancellationToken)
             .GetAwaiter()
             .GetResult();
 
+        return WriteVerificationReport(report, "plugins conformance", stdout, format);
+    }
+
+    private static int WriteVerificationReport(
+        PluginPackageVerificationReport report,
+        string commandName,
+        TextWriter stdout,
+        OutputFormat format)
+    {
         if (format == OutputFormat.Json)
         {
             var payload = new
@@ -397,6 +503,7 @@ public static class CliPluginCommands
                 pluginId = report.Manifest?.Id,
                 name = report.Manifest?.Name,
                 version = report.Manifest?.Version,
+                isolationMode = report.Manifest?.IsolationMode,
                 isApiCompatible = report.VerificationResult?.IsApiCompatible ?? false,
                 isIntegrityValid = report.VerificationResult?.IsIntegrityValid ?? false,
                 effectiveSha256 = report.EffectiveSha256,
@@ -437,12 +544,13 @@ public static class CliPluginCommands
                     packageRootDirectory = report.PackageRootDirectory,
                     isValid = report.IsValid,
                     pluginId = report.Manifest?.Id,
+                    isolationMode = report.Manifest?.IsolationMode,
                     isApiCompatible = report.VerificationResult?.IsApiCompatible ?? false,
                     isIntegrityValid = report.VerificationResult?.IsIntegrityValid ?? false,
                     effectiveSha256 = report.EffectiveSha256,
                     diagnosticCount = report.Diagnostics.Count
                 },
-                command: "plugins verify",
+                command: commandName,
                 status: report.IsValid ? "Valid" : "Invalid",
                 exitCode: verifyExit);
             return verifyExit;
@@ -453,6 +561,7 @@ public static class CliPluginCommands
         if (report.Manifest is not null)
         {
             stdout.WriteLine($"Plugin: {report.Manifest.Id} ({report.Manifest.Name}) v{report.Manifest.Version}");
+            stdout.WriteLine($"Isolation Mode: {report.Manifest.IsolationMode}");
         }
 
         if (report.VerificationResult is not null)
@@ -617,6 +726,7 @@ public static class CliPluginCommands
         string? configPath = null;
         bool noIntegrity = false;
         bool trustInProcess = false;
+        bool isolated = false;
         int? timeoutMs = null;
         OutputFormat format = OutputFormat.Text;
 
@@ -665,6 +775,10 @@ public static class CliPluginCommands
             else if (arg == "--trust-in-process")
             {
                 trustInProcess = true;
+            }
+            else if (arg == "--isolated")
+            {
+                isolated = true;
             }
             else if (arg == "--format")
             {
@@ -736,11 +850,13 @@ public static class CliPluginCommands
             entry = enableRes.Entry;
         }
 
-        if (entry.Status != PluginRuntimeStatus.Loaded)
+        bool isOutOfProcessReady = entry.Status == PluginRuntimeStatus.OutOfProcessReady;
+        bool canRun = entry.Status == PluginRuntimeStatus.Loaded || isOutOfProcessReady;
+        if (!canRun)
         {
             string message = entry.Status == PluginRuntimeStatus.AwaitingConsent
                 ? $"Plugin '{pluginId}' is awaiting explicit in-process consent. Re-run with --trust-in-process or run 'plugins enable {pluginId} --trust-in-process'."
-                : $"Plugin '{pluginId}' cannot be executed in-process because its status is {entry.Status}.";
+                : $"Plugin '{pluginId}' cannot be executed because its status is {entry.Status}.";
             var failedOp = new PluginOperationResult(false, pluginId, entry.Status, message, entry);
             return WriteOperationResult(failedOp, stdout, stderr, format);
         }
@@ -765,14 +881,288 @@ public static class CliPluginCommands
                 ScopedOutputRoot = string.IsNullOrWhiteSpace(outputDir) ? null : Path.GetFullPath(outputDir)
             });
 
+        bool forceIsolated = isolated || isOutOfProcessReady;
         return capability switch
         {
-            RunCapability.Decoder => ExecuteDecoder(manager, pluginId, entry, descriptor, inputLease, outputDir, opContext, stdout, stderr, format),
-            RunCapability.Exporter => ExecuteExporter(manager, pluginId, entry, descriptor, resolvedFormatId, inputLease, outputDir!, opContext, stdout, stderr, format),
-            RunCapability.Analyzer => ExecuteAnalyzer(manager, pluginId, entry, descriptor, inputLease, opContext, stdout, stderr, format),
-            RunCapability.Previewer => ExecutePreviewer(manager, pluginId, entry, descriptor, inputLease, outputDir, opContext, stdout, stderr, format),
+            RunCapability.Decoder => ExecuteDecoder(manager, pluginId, entry, descriptor, inputLease, outputDir, opContext, forceIsolated, stdout, stderr, format),
+            RunCapability.Exporter => ExecuteExporter(manager, pluginId, entry, descriptor, resolvedFormatId, inputLease, outputDir!, opContext, forceIsolated, stdout, stderr, format),
+            RunCapability.Analyzer => ExecuteAnalyzer(manager, pluginId, entry, descriptor, inputLease, opContext, forceIsolated, stdout, stderr, format),
+            RunCapability.Previewer => ExecutePreviewer(manager, pluginId, entry, descriptor, inputLease, outputDir, opContext, forceIsolated, stdout, stderr, format),
             _ => CliRunner.ExitInvalidArguments
         };
+    }
+
+    private static int RunInvoke(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken cancellationToken)
+    {
+        string? pluginId = null;
+        string? method = null;
+        string? payloadInline = null;
+        string? payloadFile = null;
+        string? inputFile = null;
+        string? outputTarget = null;
+        var dirs = new List<string>();
+        string? configPath = null;
+        bool noIntegrity = false;
+        bool trustInProcess = false;
+        bool isolated = false;
+        int? timeoutMs = null;
+        OutputFormat format = OutputFormat.Text;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (arg == "--method")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out method)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg == "--payload")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out payloadInline)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg == "--payload-file")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out payloadFile)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg == "--input" || arg == "-i")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out inputFile)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg == "--output" || arg == "-o")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out outputTarget)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg == "--timeout-ms")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out string rawTimeout)
+                    || !int.TryParse(rawTimeout, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedTimeout)
+                    || parsedTimeout <= 0)
+                {
+                    return InvalidUsage(stderr, "Option --timeout-ms requires a positive integer value in milliseconds.");
+                }
+                timeoutMs = parsedTimeout;
+            }
+            else if (arg == "--dir")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out string val)) return CliRunner.ExitInvalidArguments;
+                dirs.Add(val);
+            }
+            else if (arg == "--config")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out configPath)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg == "--no-integrity")
+            {
+                noIntegrity = true;
+            }
+            else if (arg == "--trust-in-process")
+            {
+                trustInProcess = true;
+            }
+            else if (arg == "--isolated")
+            {
+                isolated = true;
+            }
+            else if (arg == "--format")
+            {
+                if (!TryReadFormat(args, ref i, stderr, out format)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg.StartsWith('-'))
+            {
+                return InvalidUsage(stderr, $"Unknown option '{arg}' for 'plugins invoke'.");
+            }
+            else if (pluginId is null)
+            {
+                pluginId = arg;
+            }
+            else
+            {
+                return InvalidUsage(stderr, $"Unexpected positional argument '{arg}' for 'plugins invoke'.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(pluginId))
+        {
+            return InvalidUsage(stderr, "Missing required <pluginId> argument for 'plugins invoke'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(method))
+        {
+            return InvalidUsage(stderr, "Missing required --method <rpc-method> argument for 'plugins invoke'.");
+        }
+
+        string payloadJson = "{}";
+        if (!string.IsNullOrWhiteSpace(payloadFile))
+        {
+            string fullPayloadFile = Path.GetFullPath(payloadFile);
+            if (!File.Exists(fullPayloadFile))
+            {
+                stderr.WriteLine($"Error: payload file '{fullPayloadFile}' does not exist.");
+                return CliRunner.ExitRuntimeError;
+            }
+
+            payloadJson = File.ReadAllText(fullPayloadFile, System.Text.Encoding.UTF8);
+        }
+        else if (!string.IsNullOrWhiteSpace(payloadInline))
+        {
+            payloadJson = payloadInline;
+        }
+
+        string? fullInputFile = null;
+        if (!string.IsNullOrWhiteSpace(inputFile))
+        {
+            fullInputFile = Path.GetFullPath(inputFile);
+            if (!File.Exists(fullInputFile))
+            {
+                stderr.WriteLine($"Error: input file '{fullInputFile}' does not exist.");
+                return CliRunner.ExitRuntimeError;
+            }
+        }
+
+        string? fullOutputFile = string.IsNullOrWhiteSpace(outputTarget) ? null : Path.GetFullPath(outputTarget);
+        string? scopedOutputRoot = null;
+        if (!string.IsNullOrWhiteSpace(fullOutputFile))
+        {
+            scopedOutputRoot = Directory.Exists(fullOutputFile)
+                ? fullOutputFile
+                : Path.GetDirectoryName(fullOutputFile);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using PluginRuntimeManager manager = CreateManager(dirs, configPath);
+        manager.DiscoverAndLoadAll(requireIntegrityCheck: !noIntegrity);
+
+        if (!manager.TryGetEntry(pluginId, out PluginRuntimeEntry? entry) || entry is null)
+        {
+            stderr.WriteLine($"Error: plugin '{pluginId}' was not found.");
+            return CliRunner.ExitRuntimeError;
+        }
+
+        if (trustInProcess && entry.Status is PluginRuntimeStatus.AwaitingConsent or PluginRuntimeStatus.Disabled)
+        {
+            PluginOperationResult enableRes = manager.EnablePlugin(
+                pluginId,
+                grantInProcessConsent: true,
+                requireIntegrityCheck: !noIntegrity);
+            if (!enableRes.Success || enableRes.Entry is null)
+            {
+                return WriteOperationResult(enableRes, stdout, stderr, format);
+            }
+
+            entry = enableRes.Entry;
+        }
+
+        if (!isolated && entry.Status != PluginRuntimeStatus.OutOfProcessReady && entry.Status != PluginRuntimeStatus.Loaded)
+        {
+            var failedOp = new PluginOperationResult(false, pluginId, entry.Status, $"Plugin '{pluginId}' is not active (status: {entry.Status}).", entry);
+            return WriteOperationResult(failedOp, stdout, stderr, format);
+        }
+
+        var opContext = new ExtensionOperationContext(
+            cancellationToken: cancellationToken,
+            budget: new ExtensionResourceBudget
+            {
+                Timeout = timeoutMs.HasValue ? TimeSpan.FromMilliseconds(timeoutMs.Value) : ExtensionResourceBudget.Default.Timeout,
+                ScopedOutputRoot = scopedOutputRoot
+            });
+
+        bool allowInProcManifestInWorker = isolated || entry.Manifest?.IsolationMode == ExtensionIsolationMode.TrustedInProcess;
+        OutOfProcessInvocationResponse response = manager
+            .InvokeOutOfProcessAsync(
+                pluginId,
+                method,
+                payloadJson,
+                opContext,
+                inputPayloadFilePath: fullInputFile,
+                outputPayloadFilePath: fullOutputFile is not null && !Directory.Exists(fullOutputFile) ? fullOutputFile : null,
+                allowInProcessManifestInIsolatedWorker: allowInProcManifestInWorker)
+            .GetAwaiter()
+            .GetResult();
+
+        bool isSuccess = response.Status is ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings;
+        PluginInvocationTelemetry telemetry = CaptureTelemetry(manager, pluginId, method, entry, response.Status, response.Diagnostics);
+        int exitCode = MapOperationExitCode(response.Status, isSuccess);
+
+        if (format == OutputFormat.Json)
+        {
+            object? parsedResult = null;
+            if (!string.IsNullOrWhiteSpace(response.PayloadJson))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(response.PayloadJson);
+                    parsedResult = doc.RootElement.Clone();
+                }
+                catch
+                {
+                    parsedResult = response.PayloadJson;
+                }
+            }
+
+            var payload = new
+            {
+                pluginId,
+                method,
+                isolated = true,
+                isolationMode = telemetry.IsolationMode,
+                elapsedMs = telemetry.ElapsedMs,
+                status = response.Status,
+                errorCode = telemetry.ErrorCode,
+                isSuccess,
+                exitCode = response.ExitCode,
+                wasTerminatedForTimeout = response.WasTerminatedForTimeout,
+                outputPayloadFile = response.OutputPayloadFilePath,
+                outputPayloadLength = response.OutputPayloadLength,
+                result = parsedResult,
+                diagnostics = response.Diagnostics,
+                errorMessage = response.ErrorMessage,
+                telemetry
+            };
+            stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
+        }
+        else if (format == OutputFormat.Ndjson)
+        {
+            EmitRunNdjson(
+                stdout,
+                telemetry,
+                exitCode,
+                isSuccess,
+                response.ErrorMessage,
+                response.Diagnostics,
+                new
+                {
+                    pluginId,
+                    method,
+                    isolated = true,
+                    exitCode = response.ExitCode,
+                    wasTerminatedForTimeout = response.WasTerminatedForTimeout,
+                    outputPayloadFile = response.OutputPayloadFilePath,
+                    outputPayloadLength = response.OutputPayloadLength,
+                    payloadJson = response.PayloadJson
+                });
+        }
+        else
+        {
+            stdout.WriteLine($"Plugin: {pluginId} ({method}, isolated)");
+            stdout.WriteLine($"Status: {response.Status} ({telemetry.ElapsedMs} ms)");
+            if (isSuccess)
+            {
+                if (!string.IsNullOrWhiteSpace(response.OutputPayloadFilePath))
+                {
+                    stdout.WriteLine($"Output File: {response.OutputPayloadFilePath} ({response.OutputPayloadLength} bytes)");
+                }
+                if (!string.IsNullOrWhiteSpace(response.PayloadJson))
+                {
+                    stdout.WriteLine(response.PayloadJson);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(response.ErrorMessage))
+            {
+                stderr.WriteLine($"Error [{telemetry.ErrorCode ?? "EXT_FAILED"}]: {response.ErrorMessage}");
+            }
+        }
+
+        return exitCode;
     }
 
     private static int ExecuteDecoder(
@@ -783,12 +1173,13 @@ public static class CliPluginCommands
         OwnedBufferLease inputLease,
         string? outputDir,
         ExtensionOperationContext context,
+        bool forceIsolated,
         TextWriter stdout,
         TextWriter stderr,
         OutputFormat format)
     {
         ExtensionResult<ExtensionDecodedAsset> result = manager
-            .InvokeDecoderAsync(pluginId, asset, inputLease, context)
+            .InvokeDecoderAsync(pluginId, asset, inputLease, context, forceIsolated)
             .AsTask()
             .GetAwaiter()
             .GetResult();
@@ -898,6 +1289,7 @@ public static class CliPluginCommands
         OwnedBufferLease inputLease,
         string outputDir,
         ExtensionOperationContext context,
+        bool forceIsolated,
         TextWriter stdout,
         TextWriter stderr,
         OutputFormat format)
@@ -910,7 +1302,7 @@ public static class CliPluginCommands
 
         var request = new ExtensionExportRequest(asset, targetFormatId, inputLease, suggestedName);
         ExtensionResult<PluginExportWriteResult> result = manager
-            .InvokeExporterAsync(pluginId, request, Path.GetFullPath(outputDir), context)
+            .InvokeExporterAsync(pluginId, request, Path.GetFullPath(outputDir), context, relativeDestinationPath: null, forceIsolatedOutOfProcess: forceIsolated)
             .AsTask()
             .GetAwaiter()
             .GetResult();
@@ -986,12 +1378,13 @@ public static class CliPluginCommands
         ExtensionAssetDescriptor asset,
         OwnedBufferLease inputLease,
         ExtensionOperationContext context,
+        bool forceIsolated,
         TextWriter stdout,
         TextWriter stderr,
         OutputFormat format)
     {
         ExtensionResult<ExtensionAnalysisReport> result = manager
-            .InvokeAnalyzerAsync(pluginId, asset, inputLease, context)
+            .InvokeAnalyzerAsync(pluginId, asset, inputLease, context, forceIsolated)
             .AsTask()
             .GetAwaiter()
             .GetResult();
@@ -1065,12 +1458,13 @@ public static class CliPluginCommands
         OwnedBufferLease inputLease,
         string? outputDir,
         ExtensionOperationContext context,
+        bool forceIsolated,
         TextWriter stdout,
         TextWriter stderr,
         OutputFormat format)
     {
         ExtensionResult<ExtensionPreviewFrame> result = manager
-            .InvokePreviewerAsync(pluginId, asset, inputLease, context)
+            .InvokePreviewerAsync(pluginId, asset, inputLease, context, forceIsolated)
             .AsTask()
             .GetAwaiter()
             .GetResult();

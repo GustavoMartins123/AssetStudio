@@ -111,6 +111,8 @@ namespace AssetStudio.Avalonia.ViewModels
     public sealed class PluginItemViewModel : ViewModelBase
     {
         private string _lastVerificationSummary = string.Empty;
+        private string _conformanceStatusBadge = "NOT RUN";
+        private bool _hasConformancePassed;
 
         public PluginItemViewModel(PluginRuntimeEntry entry)
         {
@@ -128,10 +130,19 @@ namespace AssetStudio.Avalonia.ViewModels
                 : "Extension SDK Package";
             Status = entry.Status;
             StatusBadge = FormatStatusBadge(entry.Status);
+            IsolationMode = entry.Manifest?.IsolationMode;
+            IsOutOfProcessIsolated = entry.Manifest?.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess;
             IsolationLabel = ResolveIsolationLabel(entry);
             RiskLevel = ResolveRiskLevel(entry);
             RiskBadge = PluginPermissionRiskItemViewModel.FormatRiskBadge(RiskLevel);
             RiskSummary = ResolveRiskSummary(entry);
+            PermissionRiskSummary = BuildPermissionRiskSummary(entry, RiskBadge, IsolationLabel);
+            IsIntegrityVerified = entry.Origin == PluginOrigin.ExtensionPackage
+                && entry.VerificationResult is { IsIntegrityValid: true };
+            IntegrityStatusBadge = ResolveIntegrityStatusBadge(entry);
+            VerifiedFileHashCount = (string.IsNullOrWhiteSpace(entry.Manifest?.Sha256) ? 0 : 1)
+                + (entry.Manifest?.FileHashes?.Count ?? 0);
+            OutOfProcessFaultSummary = BuildOutOfProcessFaultSummary(entry);
 
             IsEnabled = entry.IsEnabled;
             RequiresConsent = entry.Status == PluginRuntimeStatus.AwaitingConsent
@@ -195,10 +206,17 @@ namespace AssetStudio.Avalonia.ViewModels
         public string OriginLabel { get; }
         public PluginRuntimeStatus Status { get; }
         public string StatusBadge { get; }
+        public ExtensionIsolationMode? IsolationMode { get; }
+        public bool IsOutOfProcessIsolated { get; }
         public string IsolationLabel { get; }
         public ExtensionRiskLevel RiskLevel { get; }
         public string RiskBadge { get; }
         public string RiskSummary { get; }
+        public string PermissionRiskSummary { get; }
+        public bool IsIntegrityVerified { get; private set; }
+        public string IntegrityStatusBadge { get; private set; }
+        public int VerifiedFileHashCount { get; }
+        public string OutOfProcessFaultSummary { get; }
         public bool RequiresConsent { get; }
         public bool IsEnabled { get; }
         public bool IsToggleable { get; }
@@ -250,9 +268,29 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool HasLastVerificationSummary => !string.IsNullOrWhiteSpace(_lastVerificationSummary);
 
+        public string ConformanceStatusBadge
+        {
+            get => _conformanceStatusBadge;
+            private set => SetProperty(ref _conformanceStatusBadge, value);
+        }
+
+        public bool HasConformancePassed
+        {
+            get => _hasConformancePassed;
+            private set => SetProperty(ref _hasConformancePassed, value);
+        }
+
         public void ApplyVerificationReport(PluginPackageVerificationReport report)
         {
             ArgumentNullException.ThrowIfNull(report);
+
+            if (report.VerificationResult is not null)
+            {
+                IsIntegrityVerified = report.VerificationResult.IsIntegrityValid;
+                IntegrityStatusBadge = report.VerificationResult.IsIntegrityValid ? "SHA-256 VERIFIED" : "INTEGRITY FAILED";
+                OnPropertyChanged(nameof(IsIntegrityVerified));
+                OnPropertyChanged(nameof(IntegrityStatusBadge));
+            }
 
             VerificationDiagnostics.Clear();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -291,24 +329,36 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (report.IsValid && report.ConformanceReport is not null)
             {
+                HasConformancePassed = report.ConformanceReport.AllPassed;
+                ConformanceStatusBadge = report.ConformanceReport.AllPassed
+                    ? string.Create(CultureInfo.InvariantCulture, $"PASSED ({report.ConformanceReport.PassedCount}/{report.ConformanceReport.Checks.Count})")
+                    : string.Create(CultureInfo.InvariantCulture, $"FAILED ({report.ConformanceReport.PassedCount}/{report.ConformanceReport.Checks.Count})");
                 LastVerificationSummary = string.Create(
                     CultureInfo.InvariantCulture,
                     $"Verified — manifest & SHA-256 valid; conformance {report.ConformanceReport.PassedCount}/{report.ConformanceReport.Checks.Count} passed.");
             }
             else if (report.IsValid)
             {
+                HasConformancePassed = false;
+                ConformanceStatusBadge = "NOT RUN";
                 LastVerificationSummary = RequiresConsent
                     ? "Manifest, API compatibility, and SHA-256 integrity passed. Grant in-process trust consent to run live conformance checks."
                     : "Manifest, API compatibility, and SHA-256 integrity passed.";
             }
             else if (report.ConformanceReport is not null && !report.ConformanceReport.AllPassed)
             {
+                HasConformancePassed = false;
+                ConformanceStatusBadge = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"FAILED ({report.ConformanceReport.PassedCount}/{report.ConformanceReport.Checks.Count})");
                 LastVerificationSummary = string.Create(
                     CultureInfo.InvariantCulture,
                     $"Conformance failed ({report.ConformanceReport.PassedCount}/{report.ConformanceReport.Checks.Count} passed, {report.ConformanceReport.FailedCount} failed).");
             }
             else
             {
+                HasConformancePassed = false;
+                ConformanceStatusBadge = "VERIFY FAILED";
                 LastVerificationSummary = string.Create(
                     CultureInfo.InvariantCulture,
                     $"Verification failed with {VerificationDiagnostics.Count} diagnostic(s).");
@@ -522,7 +572,59 @@ namespace AssetStudio.Avalonia.ViewModels
                 parts.Add($"Middleware: {string.Join(", ", entry.RegisteredMiddlewareModuleIds)}");
             }
 
+            if (entry.RegisteredCodecIds.Count > 0)
+            {
+                parts.Add($"Codecs: {string.Join(", ", entry.RegisteredCodecIds)}");
+            }
+
             return parts.Count == 0 ? "None active" : string.Join(" | ", parts);
+        }
+
+        private static string ResolveIntegrityStatusBadge(PluginRuntimeEntry entry)
+        {
+            if (entry.Origin == PluginOrigin.LegacyDecryptionPlugin)
+            {
+                return "LEGACY";
+            }
+
+            if (entry.VerificationResult is null)
+            {
+                return "UNVERIFIED";
+            }
+
+            return entry.VerificationResult.IsIntegrityValid ? "SHA-256 VERIFIED" : "INTEGRITY FAILED";
+        }
+
+        private static string BuildPermissionRiskSummary(
+            PluginRuntimeEntry entry,
+            string riskBadge,
+            string isolationLabel)
+        {
+            if (entry.Origin == PluginOrigin.LegacyDecryptionPlugin)
+            {
+                return $"{riskBadge} — Legacy in-process decryption assembly";
+            }
+
+            IReadOnlyList<string>? perms = entry.Manifest?.RequiredPermissions;
+            string permText = perms is { Count: > 0 } ? string.Join(", ", perms) : "None";
+            return $"{riskBadge} — {permText} ({isolationLabel})";
+        }
+
+        private static string BuildOutOfProcessFaultSummary(PluginRuntimeEntry entry)
+        {
+            if (entry.Manifest?.IsolationMode != ExtensionIsolationMode.IsolatedOutOfProcess)
+            {
+                return string.Empty;
+            }
+
+            if (entry.OutOfProcessFaultCount == 0 && entry.OutOfProcessTimeoutCount == 0 && entry.OutOfProcessRecoveryCount == 0)
+            {
+                return "Healthy (0 faults, 0 timeouts)";
+            }
+
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"Faults: {entry.OutOfProcessFaultCount}, Timeouts: {entry.OutOfProcessTimeoutCount}, Recoveries: {entry.OutOfProcessRecoveryCount}");
         }
     }
 
@@ -563,6 +665,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly AsyncRelayCommand _addPluginDirectoryCommand;
         private readonly RelayCommand _removeSelectedPluginDirectoryCommand;
         private readonly AsyncRelayCommand _verifySelectedPluginCommand;
+        private readonly AsyncRelayCommand _runSelectedPluginConformanceCommand;
         private readonly RelayCommand _openPluginsDirectoryCommand;
         private readonly RelayCommand _openSelectedPackageDirectoryCommand;
         private readonly RelayCommand _closeCommand;
@@ -615,6 +718,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 () => !IsBusy && !_disposed && CanRemoveSelectedPluginDirectory);
             _verifySelectedPluginCommand = new AsyncRelayCommand(
                 ct => VerifySelectedPluginAsync(ct),
+                () => !IsBusy && !_disposed && SelectedPlugin is { CanVerify: true });
+            _runSelectedPluginConformanceCommand = new AsyncRelayCommand(
+                ct => RunSelectedPluginConformanceAsync(ct),
                 () => !IsBusy && !_disposed && SelectedPlugin is { CanVerify: true });
             _openPluginsDirectoryCommand = new RelayCommand(OpenUserPluginsFolder, () => !IsBusy);
             _openSelectedPackageDirectoryCommand = new RelayCommand(
@@ -749,6 +855,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     OnPropertyChanged(nameof(HasSelectedPlugin));
                     OnPropertyChanged(nameof(HasNoSelectedPlugin));
+                    OnPropertyChanged(nameof(SelectedPluginIsolationModeSummary));
+                    OnPropertyChanged(nameof(SelectedPluginIntegrityStatusSummary));
+                    OnPropertyChanged(nameof(SelectedPluginPermissionRiskSummary));
+                    OnPropertyChanged(nameof(SelectedPluginConformanceStatusSummary));
                     SyncPendingConsentForSelection(value);
                     OnPropertyChanged(nameof(ShowSelectedPluginConsentBanner));
                     NotifyAllCommands();
@@ -759,6 +869,18 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool HasSelectedPlugin => _selectedPlugin is not null;
 
         public bool HasNoSelectedPlugin => _selectedPlugin is null;
+
+        public string SelectedPluginIsolationModeSummary =>
+            _selectedPlugin?.IsolationLabel ?? "—";
+
+        public string SelectedPluginIntegrityStatusSummary =>
+            _selectedPlugin?.IntegrityStatusBadge ?? "—";
+
+        public string SelectedPluginPermissionRiskSummary =>
+            _selectedPlugin?.PermissionRiskSummary ?? "—";
+
+        public string SelectedPluginConformanceStatusSummary =>
+            _selectedPlugin?.ConformanceStatusBadge ?? "—";
 
         public bool HasNoPlugins => FilteredPlugins.Count == 0;
 
@@ -817,6 +939,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand AddPluginDirectoryCommand => _addPluginDirectoryCommand;
         public RelayCommand RemoveSelectedPluginDirectoryCommand => _removeSelectedPluginDirectoryCommand;
         public AsyncRelayCommand VerifySelectedPluginCommand => _verifySelectedPluginCommand;
+        public AsyncRelayCommand RunSelectedPluginConformanceCommand => _runSelectedPluginConformanceCommand;
         public RelayCommand OpenPluginsDirectoryCommand => _openPluginsDirectoryCommand;
         public RelayCommand OpenSelectedPackageDirectoryCommand => _openSelectedPackageDirectoryCommand;
         public RelayCommand CloseCommand => _closeCommand;
@@ -1138,6 +1261,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     LastVerificationReport = report;
                     PluginItemViewModel? currentTarget = FindPluginById(pluginId) ?? target;
                     currentTarget.ApplyVerificationReport(report);
+                    OnPropertyChanged(nameof(SelectedPluginIntegrityStatusSummary));
+                    OnPropertyChanged(nameof(SelectedPluginConformanceStatusSummary));
 
                     var extraDiagnostics = new List<ExtensionDiagnostic>(report.Diagnostics);
                     if (report.ConformanceReport is not null)
@@ -1203,6 +1328,122 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public async Task<PluginPackageVerificationReport?> RunSelectedPluginConformanceAsync(
+            CancellationToken cancellationToken = default)
+        {
+            if (_disposed || SelectedPlugin is null)
+            {
+                return null;
+            }
+
+            PluginItemViewModel target = SelectedPlugin;
+            if (target.Origin == PluginOrigin.LegacyDecryptionPlugin)
+            {
+                StatusText = $"Legacy decryption plugin '{target.Name}' does not have an SDK extension.json manifest to verify.";
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(target.PackageRootDirectory))
+            {
+                StatusText = $"Plugin '{target.Name}' has no package directory on disk.";
+                return null;
+            }
+
+            string packageDir = target.PackageRootDirectory;
+            string pluginName = target.Name;
+            string pluginId = target.Id;
+            bool includeOutOfProcess = target.IsOutOfProcessIsolated
+                || target.UnderlyingEntry.HasInProcessConsent
+                || target.Status == PluginRuntimeStatus.Loaded;
+
+            try
+            {
+                RunOnUi(() =>
+                {
+                    IsBusy = true;
+                    StatusText = $"Running full SDK conformance verification for '{pluginName}'...";
+                });
+
+                PluginPackageVerificationReport report = await Task.Run(
+                    () => _runtimeManager.VerifyPackageFullConformanceAsync(
+                        packageDir,
+                        _requireIntegrityCheck,
+                        includeOutOfProcessRoundtrip: includeOutOfProcess,
+                        cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+
+                RunOnUi(() =>
+                {
+                    LastVerificationReport = report;
+                    PluginItemViewModel? currentTarget = FindPluginById(pluginId) ?? target;
+                    currentTarget.ApplyVerificationReport(report);
+                    OnPropertyChanged(nameof(SelectedPluginIntegrityStatusSummary));
+                    OnPropertyChanged(nameof(SelectedPluginConformanceStatusSummary));
+
+                    var extraDiagnostics = new List<ExtensionDiagnostic>(report.Diagnostics);
+                    if (report.ConformanceReport is not null)
+                    {
+                        for (int i = 0; i < report.ConformanceReport.Checks.Count; i++)
+                        {
+                            ExtensionConformanceCheckResult check = report.ConformanceReport.Checks[i];
+                            extraDiagnostics.Add(new ExtensionDiagnostic(
+                                $"EXT_CONFORMANCE_{check.CheckName.ToUpperInvariant()}",
+                                check.Passed ? ExtensionDiagnosticSeverity.Info : ExtensionDiagnosticSeverity.Error,
+                                $"{check.CheckName}: {check.Detail}",
+                                report.Manifest?.Id ?? pluginId));
+                        }
+                    }
+
+                    RefreshConflictResolutionsAndDiagnostics(extraDiagnostics);
+
+                    if (report.IsValid && report.ConformanceReport is not null)
+                    {
+                        StatusText = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Conformance passed for '{pluginName}' ({report.ConformanceReport.PassedCount}/{report.ConformanceReport.Checks.Count} checks).");
+                    }
+                    else if (report.ConformanceReport is not null)
+                    {
+                        StatusText = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Conformance failed for '{pluginName}' ({report.ConformanceReport.PassedCount}/{report.ConformanceReport.Checks.Count} passed).");
+                    }
+                    else
+                    {
+                        StatusText = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Conformance verification failed for '{pluginName}' ({report.Diagnostics.Count} diagnostic(s)).");
+                    }
+                });
+
+                return report;
+            }
+            catch (OperationCanceledException)
+            {
+                RunOnUi(() => StatusText = $"Conformance verification cancelled for '{pluginName}'.");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                var errorDiag = new ExtensionDiagnostic(
+                    "EXT_CONFORMANCE_EXCEPTION",
+                    ExtensionDiagnosticSeverity.Error,
+                    $"Unexpected error running conformance for '{pluginName}': {ex.Message}",
+                    pluginId,
+                    ex.StackTrace);
+                RunOnUi(() =>
+                {
+                    RefreshConflictResolutionsAndDiagnostics(new[] { errorDiag });
+                    StatusText = $"Conformance error for '{pluginName}': {ex.Message}";
+                });
+                return null;
+            }
+            finally
+            {
+                RunOnUi(() => IsBusy = false);
+            }
+        }
+
         public string EnsureAndGetUserPluginsDirectory()
         {
             string dir = OpenPluginsDirectoryPath;
@@ -1219,6 +1460,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             _disposed = true;
             _verifySelectedPluginCommand.Cancel();
+            _runSelectedPluginConformanceCommand.Cancel();
             _addPluginDirectoryCommand.Cancel();
 
             if (_ownsRuntimeManager)
@@ -1699,6 +1941,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _addPluginDirectoryCommand.NotifyCanExecuteChanged();
             _removeSelectedPluginDirectoryCommand.NotifyCanExecuteChanged();
             _verifySelectedPluginCommand.NotifyCanExecuteChanged();
+            _runSelectedPluginConformanceCommand.NotifyCanExecuteChanged();
             _openPluginsDirectoryCommand.NotifyCanExecuteChanged();
             _openSelectedPackageDirectoryCommand.NotifyCanExecuteChanged();
             _closeCommand.NotifyCanExecuteChanged();

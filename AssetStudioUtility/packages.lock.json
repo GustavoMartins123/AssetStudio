@@ -67,6 +67,9 @@
           "ZstdSharp.Port": "[0.8.8, )"
         }
       },
+      "assetstudio.sdk": {
+        "type": "Project"
+      },
       "texture2ddecoderwrapper": {
         "type": "Project"
       },

@@ -1,7 +1,9 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -58,6 +60,10 @@ public sealed class PluginRuntimeEntry
     public IReadOnlyList<string> RegisteredProviderIds { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> RegisteredVariantAdapterIds { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> RegisteredMiddlewareModuleIds { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> RegisteredCodecIds { get; init; } = Array.Empty<string>();
+    public long OutOfProcessFaultCount { get; init; }
+    public long OutOfProcessTimeoutCount { get; init; }
+    public long OutOfProcessRecoveryCount { get; init; }
     public ExtensionDiagnostic? LastFault { get; init; }
     public string? PackageRootDirectory { get; init; }
     public string? EntryAssemblyPath { get; init; }
@@ -127,6 +133,12 @@ public sealed class PluginRuntimeManager : IDisposable
         public List<string> RegisteredProviderIds { get; } = new();
         public List<string> RegisteredVariantAdapterIds { get; } = new();
         public List<string> RegisteredMiddlewareModuleIds { get; } = new();
+        public List<string> RegisteredCodecIds { get; } = new();
+        public List<IDisposable> BlockCompressionRegistrations { get; } = new();
+        public long OutOfProcessFaultCount { get; set; }
+        public long OutOfProcessTimeoutCount { get; set; }
+        public long OutOfProcessRecoveryCount { get; set; }
+        public bool HadOutOfProcessFailure { get; set; }
         public ExtensionDiagnostic? LastFault { get; set; }
         public string? PackageRootDirectory { get; set; }
         public string? EntryAssemblyPath { get; set; }
@@ -156,6 +168,10 @@ public sealed class PluginRuntimeManager : IDisposable
                 RegisteredProviderIds = RegisteredProviderIds.Count == 0 ? Array.Empty<string>() : RegisteredProviderIds.ToArray(),
                 RegisteredVariantAdapterIds = RegisteredVariantAdapterIds.Count == 0 ? Array.Empty<string>() : RegisteredVariantAdapterIds.ToArray(),
                 RegisteredMiddlewareModuleIds = RegisteredMiddlewareModuleIds.Count == 0 ? Array.Empty<string>() : RegisteredMiddlewareModuleIds.ToArray(),
+                RegisteredCodecIds = RegisteredCodecIds.Count == 0 ? Array.Empty<string>() : RegisteredCodecIds.ToArray(),
+                OutOfProcessFaultCount = OutOfProcessFaultCount,
+                OutOfProcessTimeoutCount = OutOfProcessTimeoutCount,
+                OutOfProcessRecoveryCount = OutOfProcessRecoveryCount,
                 LastFault = LastFault,
                 PackageRootDirectory = PackageRootDirectory,
                 EntryAssemblyPath = EntryAssemblyPath,
@@ -256,6 +272,14 @@ public sealed class PluginRuntimeManager : IDisposable
         {
             return _telemetry.Count == 0 ? Array.Empty<PluginInvocationTelemetry>() : _telemetry.ToArray();
         }
+    }
+
+    public OutOfProcessWorkerTelemetry? GetOutOfProcessTelemetry(string pluginId)
+    {
+        ExtensionRegistry registry = CaptureRegistry();
+        return registry.OutOfProcessRunner is ProcessJsonRpcExtensionRunner processRunner
+            ? processRunner.GetTelemetry(pluginId)
+            : null;
     }
 
     public ExtensionRegistry Registry
@@ -522,6 +546,7 @@ public sealed class PluginRuntimeManager : IDisposable
                 slot.LastFault = null;
                 slot.HasInProcessConsent = false;
                 RegisterActiveSlotInRegistryLocked(slot);
+                RegisterOutOfProcessCodecsLocked(slot);
                 SaveConfigurationLocked();
 
                 return new PluginOperationResult(
@@ -768,41 +793,57 @@ public sealed class PluginRuntimeManager : IDisposable
         ExtensionConformanceReport? conformanceReport = null;
         bool overallValid = verification.IsValid;
 
-        if (runConformanceCheck
-            && verification.IsValid
-            && manifest.IsolationMode == ExtensionIsolationMode.TrustedInProcess
-            && !string.IsNullOrWhiteSpace(effectiveSha))
+        if (runConformanceCheck && verification.IsValid)
         {
-            var tempConsent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            if (manifest.IsolationMode == ExtensionIsolationMode.TrustedInProcess
+                && !string.IsNullOrWhiteSpace(effectiveSha))
             {
-                [manifest.Id] = effectiveSha
-            };
-
-            bool loaded = PluginAssemblyLoader.TryLoadExtensionPackage(
-                manifest,
-                fullDir,
-                tempConsent,
-                out PluginLoadResult loadResult,
-                _hostApiVersion,
-                requireIntegrityCheck);
-
-            using LoadedPluginHandle? tempHandle = loadResult.Handle;
-            if (!loaded || tempHandle?.Extension is null)
-            {
-                overallValid = false;
-                if (loadResult.LastFault is not null)
+                var tempConsent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    allDiagnostics.Add(loadResult.LastFault);
+                    [manifest.Id] = effectiveSha
+                };
+
+                bool loaded = PluginAssemblyLoader.TryLoadExtensionPackage(
+                    manifest,
+                    fullDir,
+                    tempConsent,
+                    out PluginLoadResult loadResult,
+                    _hostApiVersion,
+                    requireIntegrityCheck);
+
+                using LoadedPluginHandle? tempHandle = loadResult.Handle;
+                if (!loaded || tempHandle?.Extension is null)
+                {
+                    overallValid = false;
+                    if (loadResult.LastFault is not null)
+                    {
+                        allDiagnostics.Add(loadResult.LastFault);
+                    }
+                }
+                else
+                {
+                    var runner = new ExtensionConformanceRunner();
+                    conformanceReport = await runner.RunAsync(
+                        manifest,
+                        tempHandle.Extension,
+                        _hostApiVersion,
+                        fullDir,
+                        requireIntegrityCheck,
+                        cancellationToken).ConfigureAwait(false);
+                    if (!conformanceReport.AllPassed)
+                    {
+                        overallValid = false;
+                    }
                 }
             }
-            else
+            else if (manifest.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess)
             {
                 var runner = new ExtensionConformanceRunner();
-                conformanceReport = await runner.RunAsync(
+                conformanceReport = await runner.RunOutOfProcessPackageAsync(
                     manifest,
-                    tempHandle.Extension,
-                    _hostApiVersion,
                     fullDir,
+                    _outOfProcessRunner,
+                    _hostApiVersion,
                     requireIntegrityCheck,
                     cancellationToken).ConfigureAwait(false);
                 if (!conformanceReport.AllPassed)
@@ -822,11 +863,136 @@ public sealed class PluginRuntimeManager : IDisposable
             allDiagnostics);
     }
 
-    public async ValueTask<ExtensionResult<ExtensionDecodedAsset>> InvokeDecoderAsync(
+    /// <summary>
+    /// Verifies a standalone plugin package and executes the full conformance suite (including SemVer
+    /// negotiation, SHA-256 tamper rejection, permission scope enforcement, leak verification, and
+    /// optional out-of-process worker roundtrip).
+    /// </summary>
+    public async Task<PluginPackageVerificationReport> VerifyPackageFullConformanceAsync(
+        string packageDir,
+        bool requireIntegrityCheck = true,
+        bool includeOutOfProcessRoundtrip = true,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+
+        if (string.IsNullOrWhiteSpace(packageDir))
+        {
+            var diag = new ExtensionDiagnostic("EXT_VERIFY_DIR_MISSING", ExtensionDiagnosticSeverity.Error, "Package directory path is required.");
+            return new PluginPackageVerificationReport(string.Empty, false, null, null, null, null, new[] { diag });
+        }
+
+        string fullDir = Path.GetFullPath(packageDir);
+        if (!Directory.Exists(fullDir))
+        {
+            var diag = new ExtensionDiagnostic("EXT_VERIFY_DIR_NOT_FOUND", ExtensionDiagnosticSeverity.Error, $"Package directory '{fullDir}' does not exist.");
+            return new PluginPackageVerificationReport(fullDir, false, null, null, null, null, new[] { diag });
+        }
+
+        if (!TryReadManifestFromPackageDirectory(fullDir, out ExtensionManifest? manifest, out ExtensionDiagnostic? parseFault)
+            || manifest is null)
+        {
+            var diags = parseFault is not null ? new[] { parseFault } : Array.Empty<ExtensionDiagnostic>();
+            return new PluginPackageVerificationReport(fullDir, false, null, null, null, null, diags);
+        }
+
+        ExtensionPackageVerificationResult verification = ExtensionPackageVerifier.VerifyManifest(
+            manifest,
+            _hostApiVersion,
+            fullDir,
+            requireIntegrityCheck);
+
+        string? resolvedEntryPath = TryResolveExistingEntryAssembly(fullDir, manifest.EntryAssembly);
+        string? effectiveSha = resolvedEntryPath is not null ? TryComputeFileSha256(resolvedEntryPath) : null;
+        var allDiagnostics = new List<ExtensionDiagnostic>(verification.Diagnostics);
+        ExtensionConformanceReport? conformanceReport = null;
+        bool overallValid = verification.IsValid;
+
+        if (verification.IsValid)
+        {
+            var runner = new ExtensionConformanceRunner();
+            if (manifest.IsolationMode == ExtensionIsolationMode.TrustedInProcess && !string.IsNullOrWhiteSpace(effectiveSha))
+            {
+                var tempConsent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [manifest.Id] = effectiveSha
+                };
+
+                bool loaded = PluginAssemblyLoader.TryLoadExtensionPackage(
+                    manifest,
+                    fullDir,
+                    tempConsent,
+                    out PluginLoadResult loadResult,
+                    _hostApiVersion,
+                    requireIntegrityCheck);
+
+                using LoadedPluginHandle? tempHandle = loadResult.Handle;
+                if (!loaded || tempHandle?.Extension is null)
+                {
+                    overallValid = false;
+                    if (loadResult.LastFault is not null)
+                    {
+                        allDiagnostics.Add(loadResult.LastFault);
+                    }
+                }
+                else
+                {
+                    conformanceReport = await runner.RunFullSuiteAsync(
+                        manifest,
+                        tempHandle.Extension,
+                        _hostApiVersion,
+                        fullDir,
+                        requireIntegrityCheck,
+                        _outOfProcessRunner,
+                        includeOutOfProcessRoundtrip,
+                        cancellationToken).ConfigureAwait(false);
+                    if (!conformanceReport.AllPassed)
+                    {
+                        overallValid = false;
+                    }
+                }
+            }
+            else
+            {
+                conformanceReport = await runner.RunFullSuiteAsync(
+                    manifest,
+                    extension: null,
+                    _hostApiVersion,
+                    fullDir,
+                    requireIntegrityCheck,
+                    _outOfProcessRunner,
+                    includeOutOfProcessRoundtrip,
+                    cancellationToken).ConfigureAwait(false);
+                if (!conformanceReport.AllPassed)
+                {
+                    overallValid = false;
+                }
+            }
+        }
+
+        return new PluginPackageVerificationReport(
+            fullDir,
+            overallValid,
+            manifest,
+            verification,
+            conformanceReport,
+            effectiveSha,
+            allDiagnostics);
+    }
+
+    public ValueTask<ExtensionResult<ExtensionDecodedAsset>> InvokeDecoderAsync(
         string pluginId,
         ExtensionAssetDescriptor asset,
         OwnedBufferLease encodedData,
         ExtensionOperationContext? context = null)
+        => InvokeDecoderAsync(pluginId, asset, encodedData, context, forceIsolatedOutOfProcess: false);
+
+    public async ValueTask<ExtensionResult<ExtensionDecodedAsset>> InvokeDecoderAsync(
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease encodedData,
+        ExtensionOperationContext? context,
+        bool forceIsolatedOutOfProcess)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(asset);
@@ -834,9 +1000,10 @@ public sealed class PluginRuntimeManager : IDisposable
 
         var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
-        string isolationMode = ResolveIsolationModeLabel(pluginId);
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
 
-        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.AssetDecoder, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.AssetDecoder, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
         {
             sw.Stop();
             RecordTelemetry(pluginId, "decoder", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
@@ -844,32 +1011,50 @@ public sealed class PluginRuntimeManager : IDisposable
         }
 
         ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionDecodedAsset> result;
 
-        ExtensionResult<ExtensionDecodedAsset> result = await registry
-            .ExecuteInProcessAsync<IExtensionAssetDecoder, ExtensionDecodedAsset>(
-                pluginId,
-                (decoder, ctx) => decoder.DecodeAsync(asset, encodedData, ctx),
-                effectiveContext)
-            .ConfigureAwait(false);
+        if (useOutOfProcess)
+        {
+            result = await InvokeDecoderOutOfProcessAsync(registry, pluginId, asset, encodedData, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionAssetDecoder, ExtensionDecodedAsset>(
+                    pluginId,
+                    (decoder, ctx) => decoder.DecodeAsync(asset, encodedData, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
 
         sw.Stop();
-        SyncInvocationFault(pluginId, registry, result.Status, result.ErrorMessage, result.Diagnostics);
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
         RecordTelemetry(pluginId, "decoder", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
         return result;
     }
 
-    public async ValueTask<ExtensionResult<PluginExportWriteResult>> InvokeExporterAsync(
+    public ValueTask<ExtensionResult<PluginExportWriteResult>> InvokeExporterAsync(
         string pluginId,
         ExtensionExportRequest request,
         string outputRootDirectory,
         ExtensionOperationContext? context = null,
         string? relativeDestinationPath = null)
+        => InvokeExporterAsync(pluginId, request, outputRootDirectory, context, relativeDestinationPath, forceIsolatedOutOfProcess: false);
+
+    public async ValueTask<ExtensionResult<PluginExportWriteResult>> InvokeExporterAsync(
+        string pluginId,
+        ExtensionExportRequest request,
+        string outputRootDirectory,
+        ExtensionOperationContext? context,
+        string? relativeDestinationPath,
+        bool forceIsolatedOutOfProcess)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(request);
 
         var sw = Stopwatch.StartNew();
-        string isolationMode = ResolveIsolationModeLabel(pluginId);
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
 
         if (string.IsNullOrWhiteSpace(outputRootDirectory))
         {
@@ -879,23 +1064,39 @@ public sealed class PluginRuntimeManager : IDisposable
         }
 
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
-        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.AssetExporter, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.AssetExporter, ExtensionPermissions.WriteOutputFiles, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
         {
             sw.Stop();
             RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
             return ExtensionResult<PluginExportWriteResult>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
         }
 
+        if (!string.IsNullOrWhiteSpace(relativeDestinationPath)
+            && !TryValidateScopedWriteForSlot(pluginId, outputRootDirectory, relativeDestinationPath, effectiveContext, out ExtensionDiagnostic? pathDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, pathDiag?.Code);
+            return ExtensionResult<PluginExportWriteResult>.Failure(pathDiag?.Message ?? "Unsafe export destination path.", effectiveContext.Diagnostics.Snapshot());
+        }
+
         ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionExportArtifact> exportResult;
 
-        ExtensionResult<ExtensionExportArtifact> exportResult = await registry
-            .ExecuteInProcessAsync<IExtensionAssetExporter, ExtensionExportArtifact>(
-                pluginId,
-                (exporter, ctx) => exporter.ExportAsync(request, ctx),
-                effectiveContext)
-            .ConfigureAwait(false);
+        if (useOutOfProcess)
+        {
+            exportResult = await InvokeExporterOutOfProcessAsync(registry, pluginId, request, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            exportResult = await registry
+                .ExecuteInProcessAsync<IExtensionAssetExporter, ExtensionExportArtifact>(
+                    pluginId,
+                    (exporter, ctx) => exporter.ExportAsync(request, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
 
-        SyncInvocationFault(pluginId, registry, exportResult.Status, exportResult.ErrorMessage, exportResult.Diagnostics);
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, exportResult.Status, exportResult.ErrorMessage, exportResult.Diagnostics);
 
         if (!exportResult.IsSuccess || exportResult.Value is null)
         {
@@ -924,23 +1125,45 @@ public sealed class PluginRuntimeManager : IDisposable
             ? artifact.RelativeFileName
             : relativeDestinationPath;
 
-        long bytesWritten = artifact.Content.Length;
+        if (!TryValidateScopedWriteForSlot(pluginId, outputRootDirectory, targetRelativePath, effectiveContext, out ExtensionDiagnostic? artifactPathDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, artifactPathDiag?.Code);
+            return ExtensionResult<PluginExportWriteResult>.Failure(artifactPathDiag?.Message ?? "Unsafe export artifact path.", effectiveContext.Diagnostics.Snapshot());
+        }
 
-        ExtensionResult<string> writeResult = await registry
-            .ExecuteTransactionalWriteAsync<IExtensionAssetExporter>(
+        long bytesWritten = artifact.Content.Length;
+        ExtensionResult<string> writeResult;
+
+        if (useOutOfProcess)
+        {
+            writeResult = await WriteArtifactTransactionallyAsync(
                 pluginId,
                 outputRootDirectory,
                 targetRelativePath,
-                async (_, stream, ctx) =>
-                {
-                    await stream.WriteAsync(artifact.Content.Memory, ctx.CancellationToken).ConfigureAwait(false);
-                    return ExtensionResult<bool>.Success(true, exportResult.Diagnostics, exportResult.Warnings);
-                },
-                effectiveContext)
-            .ConfigureAwait(false);
+                artifact.Content,
+                exportResult.Diagnostics,
+                exportResult.Warnings,
+                effectiveContext).ConfigureAwait(false);
+        }
+        else
+        {
+            writeResult = await registry
+                .ExecuteTransactionalWriteAsync<IExtensionAssetExporter>(
+                    pluginId,
+                    outputRootDirectory,
+                    targetRelativePath,
+                    async (_, stream, ctx) =>
+                    {
+                        await stream.WriteAsync(artifact.Content.Memory, ctx.CancellationToken).ConfigureAwait(false);
+                        return ExtensionResult<bool>.Success(true, exportResult.Diagnostics, exportResult.Warnings);
+                    },
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
 
         sw.Stop();
-        SyncInvocationFault(pluginId, registry, writeResult.Status, writeResult.ErrorMessage, writeResult.Diagnostics);
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, writeResult.Status, writeResult.ErrorMessage, writeResult.Diagnostics);
 
         if (!writeResult.IsSuccess || string.IsNullOrWhiteSpace(writeResult.Value))
         {
@@ -970,11 +1193,19 @@ public sealed class PluginRuntimeManager : IDisposable
         return success;
     }
 
-    public async ValueTask<ExtensionResult<ExtensionAnalysisReport>> InvokeAnalyzerAsync(
+    public ValueTask<ExtensionResult<ExtensionAnalysisReport>> InvokeAnalyzerAsync(
         string pluginId,
         ExtensionAssetDescriptor asset,
         OwnedBufferLease payload,
         ExtensionOperationContext? context = null)
+        => InvokeAnalyzerAsync(pluginId, asset, payload, context, forceIsolatedOutOfProcess: false);
+
+    public async ValueTask<ExtensionResult<ExtensionAnalysisReport>> InvokeAnalyzerAsync(
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease payload,
+        ExtensionOperationContext? context,
+        bool forceIsolatedOutOfProcess)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(asset);
@@ -982,9 +1213,10 @@ public sealed class PluginRuntimeManager : IDisposable
 
         var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
-        string isolationMode = ResolveIsolationModeLabel(pluginId);
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
 
-        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.Analyzer, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.Analyzer, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
         {
             sw.Stop();
             RecordTelemetry(pluginId, "analyzer", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
@@ -992,25 +1224,41 @@ public sealed class PluginRuntimeManager : IDisposable
         }
 
         ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionAnalysisReport> result;
 
-        ExtensionResult<ExtensionAnalysisReport> result = await registry
-            .ExecuteInProcessAsync<IExtensionAnalyzer, ExtensionAnalysisReport>(
-                pluginId,
-                (analyzer, ctx) => analyzer.AnalyzeAsync(asset, payload, ctx),
-                effectiveContext)
-            .ConfigureAwait(false);
+        if (useOutOfProcess)
+        {
+            result = await InvokeAnalyzerOutOfProcessAsync(registry, pluginId, asset, payload, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionAnalyzer, ExtensionAnalysisReport>(
+                    pluginId,
+                    (analyzer, ctx) => analyzer.AnalyzeAsync(asset, payload, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
 
         sw.Stop();
-        SyncInvocationFault(pluginId, registry, result.Status, result.ErrorMessage, result.Diagnostics);
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
         RecordTelemetry(pluginId, "analyzer", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
         return result;
     }
+
+    public ValueTask<ExtensionResult<ExtensionPreviewFrame>> InvokePreviewerAsync(
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease payload,
+        ExtensionOperationContext? context = null)
+        => InvokePreviewerAsync(pluginId, asset, payload, context, forceIsolatedOutOfProcess: false);
 
     public async ValueTask<ExtensionResult<ExtensionPreviewFrame>> InvokePreviewerAsync(
         string pluginId,
         ExtensionAssetDescriptor asset,
         OwnedBufferLease payload,
-        ExtensionOperationContext? context = null)
+        ExtensionOperationContext? context,
+        bool forceIsolatedOutOfProcess)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(asset);
@@ -1018,9 +1266,10 @@ public sealed class PluginRuntimeManager : IDisposable
 
         var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
-        string isolationMode = ResolveIsolationModeLabel(pluginId);
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
 
-        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.AssetPreviewer, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.AssetPreviewer, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
         {
             sw.Stop();
             RecordTelemetry(pluginId, "previewer", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
@@ -1028,30 +1277,317 @@ public sealed class PluginRuntimeManager : IDisposable
         }
 
         ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionPreviewFrame> result;
 
-        ExtensionResult<ExtensionPreviewFrame> result = await registry
-            .ExecuteInProcessAsync<IExtensionAssetPreviewer, ExtensionPreviewFrame>(
-                pluginId,
-                (previewer, ctx) => previewer.RenderPreviewAsync(asset, payload, ctx),
-                effectiveContext)
-            .ConfigureAwait(false);
+        if (useOutOfProcess)
+        {
+            result = await InvokePreviewerOutOfProcessAsync(registry, pluginId, asset, payload, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionAssetPreviewer, ExtensionPreviewFrame>(
+                    pluginId,
+                    (previewer, ctx) => previewer.RenderPreviewAsync(asset, payload, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
 
         sw.Stop();
-        SyncInvocationFault(pluginId, registry, result.Status, result.ErrorMessage, result.Diagnostics);
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
         RecordTelemetry(pluginId, "previewer", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
         return result;
     }
+
+    public async ValueTask<ExtensionResult<ExtensionContainerContents>> InvokeContainerReaderAsync(
+        string pluginId,
+        OwnedStreamLease streamLease,
+        string sourceName,
+        ExtensionOperationContext? context = null,
+        bool forceIsolatedOutOfProcess = false)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(streamLease);
+
+        var sw = Stopwatch.StartNew();
+        ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.ContainerReader, ExtensionPermissions.ReadFiles, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "container", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionContainerContents>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
+        ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionContainerContents> result;
+
+        if (useOutOfProcess)
+        {
+            result = await InvokeContainerReaderOutOfProcessAsync(registry, pluginId, streamLease, sourceName, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionContainerReader, ExtensionContainerContents>(
+                    pluginId,
+                    (reader, ctx) => reader.ReadContainerAsync(streamLease, sourceName, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
+
+        sw.Stop();
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "container", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
+        return result;
+    }
+
+    public async ValueTask<ExtensionResult<ExtensionCodecResult>> InvokeCodecDecompressAsync(
+        string pluginId,
+        ExtensionCodecRequest request,
+        ExtensionOperationContext? context = null,
+        bool forceIsolatedOutOfProcess = false)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(request);
+
+        var sw = Stopwatch.StartNew();
+        ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.Codec, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "codec.decompress", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionCodecResult>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
+        ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionCodecResult> result;
+
+        if (useOutOfProcess)
+        {
+            result = await InvokeCodecOutOfProcessAsync(registry, pluginId, "codec.decompress", request, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionCodec, ExtensionCodecResult>(
+                    pluginId,
+                    (codec, ctx) => codec.DecompressAsync(request, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
+
+        sw.Stop();
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "codec.decompress", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
+        return result;
+    }
+
+    public async ValueTask<ExtensionResult<ExtensionCodecResult>> InvokeCodecCompressAsync(
+        string pluginId,
+        ExtensionCodecRequest request,
+        ExtensionOperationContext? context = null,
+        bool forceIsolatedOutOfProcess = false)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(request);
+
+        var sw = Stopwatch.StartNew();
+        ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.Codec, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "codec.compress", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionCodecResult>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
+        ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionCodecResult> result;
+
+        if (useOutOfProcess)
+        {
+            result = await InvokeCodecOutOfProcessAsync(registry, pluginId, "codec.compress", request, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionCodec, ExtensionCodecResult>(
+                    pluginId,
+                    (codec, ctx) => codec.CompressAsync(request, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
+
+        sw.Stop();
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "codec.compress", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
+        return result;
+    }
+
+    public async ValueTask<ExtensionResult<ExtensionMaterialDescription>> InvokeMaterialInterpreterAsync(
+        string pluginId,
+        ExtensionMaterialInput material,
+        ExtensionOperationContext? context = null,
+        bool forceIsolatedOutOfProcess = false)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(material);
+
+        var sw = Stopwatch.StartNew();
+        ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.MaterialInterpreter, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "material", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionMaterialDescription>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
+        ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionMaterialDescription> result;
+
+        if (useOutOfProcess)
+        {
+            result = await InvokeMaterialInterpreterOutOfProcessAsync(registry, pluginId, material, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionMaterialInterpreter, ExtensionMaterialDescription>(
+                    pluginId,
+                    (interpreter, ctx) => interpreter.InterpretMaterialAsync(material, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
+
+        sw.Stop();
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "material", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
+        return result;
+    }
+
+    public async ValueTask<ExtensionResult<ExtensionVariantAdaptation>> InvokeVariantAdapterAsync(
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease rawPayload,
+        ExtensionOperationContext? context = null,
+        bool forceIsolatedOutOfProcess = false)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(rawPayload);
+
+        var sw = Stopwatch.StartNew();
+        ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.VariantAdapter, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "variant", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionVariantAdaptation>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
+        ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionVariantAdaptation> result;
+
+        if (useOutOfProcess)
+        {
+            result = await InvokeVariantAdapterOutOfProcessAsync(registry, pluginId, asset, rawPayload, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionVariantAdapter, ExtensionVariantAdaptation>(
+                    pluginId,
+                    (adapter, ctx) => adapter.AdaptAsync(asset, rawPayload, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
+
+        sw.Stop();
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "variant", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
+        return result;
+    }
+
+    public async ValueTask<ExtensionResult<ExtensionEditResult>> InvokeEditorAsync(
+        string pluginId,
+        ExtensionEditRequest request,
+        ExtensionOperationContext? context = null,
+        bool forceIsolatedOutOfProcess = false)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(request);
+
+        var sw = Stopwatch.StartNew();
+        ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        bool useOutOfProcess = ShouldDispatchOutOfProcess(pluginId, forceIsolatedOutOfProcess);
+        string isolationMode = useOutOfProcess ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess) : ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateCapabilityInvocation(pluginId, ExtensionCapabilityKind.AssetEditor, ExtensionPermissions.None, effectiveContext, useOutOfProcess, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "editor", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionEditResult>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
+        ExtensionRegistry registry = CaptureRegistry();
+        ExtensionResult<ExtensionEditResult> result;
+
+        if (useOutOfProcess)
+        {
+            result = await InvokeEditorOutOfProcessAsync(registry, pluginId, request, effectiveContext, forceIsolatedOutOfProcess).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await registry
+                .ExecuteInProcessAsync<IExtensionAssetEditor, ExtensionEditResult>(
+                    pluginId,
+                    (editor, ctx) => editor.EditAsync(request, ctx),
+                    effectiveContext)
+                .ConfigureAwait(false);
+        }
+
+        sw.Stop();
+        SyncInvocationOutcome(pluginId, registry, useOutOfProcess, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "editor", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
+        return result;
+    }
+
+    public Task<OutOfProcessInvocationResponse> InvokeOutOfProcessAsync(
+        string pluginId,
+        string method,
+        string payloadJson,
+        ExtensionOperationContext? context = null)
+        => InvokeOutOfProcessAsync(pluginId, method, payloadJson, context, inputPayloadFilePath: null, outputPayloadFilePath: null, allowInProcessManifestInIsolatedWorker: false);
 
     public async Task<OutOfProcessInvocationResponse> InvokeOutOfProcessAsync(
         string pluginId,
         string method,
         string payloadJson,
-        ExtensionOperationContext? context = null)
+        ExtensionOperationContext? context,
+        string? inputPayloadFilePath,
+        string? outputPayloadFilePath,
+        bool allowInProcessManifestInIsolatedWorker = false)
     {
         ThrowIfDisposed();
         var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
-        string isolationMode = ResolveIsolationModeLabel(pluginId);
+        string isolationMode = allowInProcessManifestInIsolatedWorker
+            ? nameof(ExtensionIsolationMode.IsolatedOutOfProcess)
+            : ResolveIsolationModeLabel(pluginId);
 
         if (!TryPreValidateOutOfProcessInvocation(pluginId, effectiveContext, out ExtensionDiagnostic? guardDiag))
         {
@@ -1073,21 +1609,71 @@ public sealed class PluginRuntimeManager : IDisposable
         }
 
         ExtensionRegistry registry = CaptureRegistry();
+        bool requireIntegrity = ResolveSlotIntegrityRequired(pluginId);
 
         OutOfProcessInvocationResponse response = await registry
-            .ExecuteOutOfProcessAsync(pluginId, method, payloadJson, effectiveContext)
+            .ExecuteOutOfProcessAsync(
+                pluginId,
+                method,
+                payloadJson,
+                effectiveContext,
+                inputPayloadFilePath,
+                outputPayloadFilePath,
+                allowInProcessManifestInIsolatedWorker,
+                requireIntegrity)
             .ConfigureAwait(false);
 
         sw.Stop();
-        SyncInvocationFault(pluginId, registry, response.Status, response.ErrorMessage, response.Diagnostics);
+        SyncInvocationOutcome(pluginId, registry, isOutOfProcess: true, response.Status, response.ErrorMessage, response.Diagnostics);
         RecordTelemetry(pluginId, string.IsNullOrWhiteSpace(method) ? "out-of-process" : method, isolationMode, sw.ElapsedMilliseconds, response.Status, ResolveErrorCode(response.Status, response.Diagnostics));
         return response;
     }
 
-    private bool TryPreValidateInProcessInvocation(
+    private bool ShouldDispatchOutOfProcess(string pluginId, bool forceIsolatedOutOfProcess)
+    {
+        if (forceIsolatedOutOfProcess)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(pluginId))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot)
+                && slot.Manifest?.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool ResolveSlotIntegrityRequired(string pluginId)
+    {
+        if (string.IsNullOrWhiteSpace(pluginId))
+        {
+            return _lastRequireIntegrityCheck;
+        }
+
+        lock (_sync)
+        {
+            return _slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot)
+                ? slot.IntegrityRequired
+                : _lastRequireIntegrityCheck;
+        }
+    }
+
+    private bool TryPreValidateCapabilityInvocation(
         string pluginId,
         ExtensionCapabilityKind requiredCapability,
+        ExtensionPermissions requiredPermission,
         ExtensionOperationContext context,
+        bool isOutOfProcess,
         out ExtensionDiagnostic? diagnostic)
     {
         diagnostic = null;
@@ -1105,6 +1691,7 @@ public sealed class PluginRuntimeManager : IDisposable
                 return true;
             }
 
+            // 1. Strict capability allowlist check first.
             if (slot.Manifest is not null && !slot.Manifest.HasDeclaredCapability(requiredCapability))
             {
                 diagnostic = new ExtensionDiagnostic(
@@ -1117,12 +1704,58 @@ public sealed class PluginRuntimeManager : IDisposable
                 return false;
             }
 
-            if (slot.IntegrityRequired
-                && slot.Handle is not null
-                && !slot.Handle.UsesSharedHostAssembly)
+            // 2. Fine-grained manifest permission check.
+            if (slot.Manifest is not null
+                && requiredPermission != ExtensionPermissions.None
+                && !ExtensionPackageVerifier.VerifyPermission(slot.Manifest, requiredPermission, out diagnostic))
             {
-                return TryVerifySlotAssemblyIntegrityLocked(slot, context, out diagnostic);
+                context.Diagnostics.Add(diagnostic!);
+                Diagnostics.Add(diagnostic!);
+                return false;
             }
+
+            // 3. Package-wide integrity verification prior to invocation.
+            if (slot.IntegrityRequired)
+            {
+                bool shouldVerify = isOutOfProcess
+                    || (slot.Handle is not null && !slot.Handle.UsesSharedHostAssembly);
+                if (shouldVerify)
+                {
+                    return TryVerifySlotAssemblyIntegrityLocked(slot, context, out diagnostic);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryValidateScopedWriteForSlot(
+        string pluginId,
+        string outputRootDirectory,
+        string relativeTargetPath,
+        ExtensionOperationContext context,
+        out ExtensionDiagnostic? diagnostic)
+    {
+        diagnostic = null;
+        ExtensionManifest? manifest = null;
+        lock (_sync)
+        {
+            if (!string.IsNullOrWhiteSpace(pluginId) && _slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot))
+            {
+                manifest = slot.Manifest;
+            }
+        }
+
+        if (manifest is null)
+        {
+            return true;
+        }
+
+        if (!ExtensionPackageVerifier.VerifyScopedWritePath(manifest, outputRootDirectory, relativeTargetPath, out _, out diagnostic))
+        {
+            context.Diagnostics.Add(diagnostic!);
+            Diagnostics.Add(diagnostic!);
+            return false;
         }
 
         return true;
@@ -1147,8 +1780,7 @@ public sealed class PluginRuntimeManager : IDisposable
             }
 
             if (slot.IntegrityRequired
-                && slot.Status == PluginRuntimeStatus.OutOfProcessReady
-                && slot.Manifest?.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess)
+                && slot.Status is PluginRuntimeStatus.OutOfProcessReady or PluginRuntimeStatus.Loaded or PluginRuntimeStatus.Faulted)
             {
                 return TryVerifySlotAssemblyIntegrityLocked(slot, context, out diagnostic);
             }
@@ -1167,42 +1799,66 @@ public sealed class PluginRuntimeManager : IDisposable
             ? slot.EffectiveSha256
             : slot.Manifest?.Sha256;
 
-        if (string.IsNullOrWhiteSpace(expectedSha256))
+        if (!string.IsNullOrWhiteSpace(expectedSha256))
         {
-            return true;
+            if (string.IsNullOrWhiteSpace(slot.EntryAssemblyPath) || !File.Exists(slot.EntryAssemblyPath))
+            {
+                UnloadSlotLocked(slot);
+                _registry.Unregister(slot.PluginId);
+                slot.Status = PluginRuntimeStatus.VerificationFailed;
+                diagnostic = new ExtensionDiagnostic(
+                    "EXT_INTEGRITY_FILE_MISSING",
+                    ExtensionDiagnosticSeverity.Error,
+                    $"Entry assembly '{slot.EntryAssemblyPath ?? slot.Manifest?.EntryAssembly ?? string.Empty}' for plugin '{slot.PluginId}' is missing on disk.",
+                    slot.PluginId);
+                slot.LastFault = diagnostic;
+                context.Diagnostics.Add(diagnostic);
+                Diagnostics.Add(diagnostic);
+                return false;
+            }
+
+            string? currentSha = TryComputeFileSha256(slot.EntryAssemblyPath);
+            if (string.IsNullOrWhiteSpace(currentSha) || !FixedTimeEqualsHex(expectedSha256, currentSha))
+            {
+                UnloadSlotLocked(slot);
+                _registry.Unregister(slot.PluginId);
+                slot.Status = PluginRuntimeStatus.VerificationFailed;
+                diagnostic = new ExtensionDiagnostic(
+                    "EXT_INTEGRITY_MISMATCH",
+                    ExtensionDiagnosticSeverity.Error,
+                    $"Detected post-load SHA-256 tampering on entry assembly '{slot.EntryAssemblyPath}' for plugin '{slot.PluginId}'.",
+                    slot.PluginId);
+                slot.LastFault = diagnostic;
+                context.Diagnostics.Add(diagnostic);
+                Diagnostics.Add(diagnostic);
+                return false;
+            }
         }
 
-        if (string.IsNullOrWhiteSpace(slot.EntryAssemblyPath) || !File.Exists(slot.EntryAssemblyPath))
+        // Verify all declared FileHashes across the package directory.
+        if (slot.Manifest?.FileHashes is { Count: > 0 } && !string.IsNullOrWhiteSpace(slot.PackageRootDirectory))
         {
-            UnloadSlotLocked(slot);
-            _registry.Unregister(slot.PluginId);
-            slot.Status = PluginRuntimeStatus.VerificationFailed;
-            diagnostic = new ExtensionDiagnostic(
-                "EXT_INTEGRITY_FILE_MISSING",
-                ExtensionDiagnosticSeverity.Error,
-                $"Entry assembly '{slot.EntryAssemblyPath ?? slot.Manifest?.EntryAssembly ?? string.Empty}' for plugin '{slot.PluginId}' is missing on disk.",
-                slot.PluginId);
-            slot.LastFault = diagnostic;
-            context.Diagnostics.Add(diagnostic);
-            Diagnostics.Add(diagnostic);
-            return false;
-        }
-
-        string? currentSha = TryComputeFileSha256(slot.EntryAssemblyPath);
-        if (string.IsNullOrWhiteSpace(currentSha) || !FixedTimeEqualsHex(expectedSha256, currentSha))
-        {
-            UnloadSlotLocked(slot);
-            _registry.Unregister(slot.PluginId);
-            slot.Status = PluginRuntimeStatus.VerificationFailed;
-            diagnostic = new ExtensionDiagnostic(
-                "EXT_INTEGRITY_MISMATCH",
-                ExtensionDiagnosticSeverity.Error,
-                $"Detected post-load SHA-256 tampering on entry assembly '{slot.EntryAssemblyPath}' for plugin '{slot.PluginId}'.",
-                slot.PluginId);
-            slot.LastFault = diagnostic;
-            context.Diagnostics.Add(diagnostic);
-            Diagnostics.Add(diagnostic);
-            return false;
+            ExtensionPackageVerificationResult pkgCheck = ExtensionPackageVerifier.VerifyManifest(
+                slot.Manifest,
+                _hostApiVersion,
+                slot.PackageRootDirectory,
+                requireIntegrityCheck: true);
+            if (!pkgCheck.IsIntegrityValid)
+            {
+                UnloadSlotLocked(slot);
+                _registry.Unregister(slot.PluginId);
+                slot.Status = PluginRuntimeStatus.VerificationFailed;
+                diagnostic = pkgCheck.Diagnostics.FirstOrDefault(static d => d.Severity == ExtensionDiagnosticSeverity.Error)
+                    ?? new ExtensionDiagnostic(
+                        "EXT_INTEGRITY_MISMATCH",
+                        ExtensionDiagnosticSeverity.Error,
+                        $"Detected package file SHA-256 tampering for plugin '{slot.PluginId}'.",
+                        slot.PluginId);
+                slot.LastFault = diagnostic;
+                context.Diagnostics.Add(diagnostic);
+                Diagnostics.Add(diagnostic);
+                return false;
+            }
         }
 
         return true;
@@ -1502,6 +2158,7 @@ public sealed class PluginRuntimeManager : IDisposable
         {
             slot.Status = PluginRuntimeStatus.OutOfProcessReady;
             RegisterActiveSlotInRegistryLocked(slot);
+            RegisterOutOfProcessCodecsLocked(slot);
             return;
         }
 
@@ -1643,6 +2300,7 @@ public sealed class PluginRuntimeManager : IDisposable
             slot.RegisteredMiddlewareModuleIds.AddRange(registeredModules);
 
             RegisterActiveSlotInRegistryLocked(slot);
+            RegisterInProcessCodecsLocked(slot, handle);
             return true;
         }
         catch (Exception ex)
@@ -1763,6 +2421,19 @@ public sealed class PluginRuntimeManager : IDisposable
             _middlewareRegistry.Unregister(slot.RegisteredMiddlewareModuleIds[i]);
         }
 
+        for (int i = 0; i < slot.BlockCompressionRegistrations.Count; i++)
+        {
+            try
+            {
+                slot.BlockCompressionRegistrations[i].Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        slot.BlockCompressionRegistrations.Clear();
+        slot.RegisteredCodecIds.Clear();
         slot.RegisteredProviderIds.Clear();
         slot.RegisteredVariantAdapterIds.Clear();
         slot.RegisteredMiddlewareModuleIds.Clear();
@@ -1782,13 +2453,40 @@ public sealed class PluginRuntimeManager : IDisposable
         }
     }
 
-    private void SyncInvocationFault(
+    private void SyncInvocationOutcome(
         string pluginId,
         ExtensionRegistry registry,
+        bool isOutOfProcess,
         ExtensionOperationStatus status,
         string? errorMessage,
         IReadOnlyList<ExtensionDiagnostic> diagnostics)
     {
+        if (status is ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings)
+        {
+            if (isOutOfProcess)
+            {
+                lock (_sync)
+                {
+                    if (!_disposed && _slots.TryGetValue(pluginId, out PluginSlot? slot)
+                        && slot.Manifest?.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess)
+                    {
+                        if (slot.HadOutOfProcessFailure)
+                        {
+                            slot.OutOfProcessRecoveryCount++;
+                            slot.HadOutOfProcessFailure = false;
+                        }
+
+                        if (slot.Status == PluginRuntimeStatus.Faulted)
+                        {
+                            slot.Status = PluginRuntimeStatus.OutOfProcessReady;
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+
         if (status is not (ExtensionOperationStatus.Faulted or ExtensionOperationStatus.TimedOut))
         {
             return;
@@ -1822,11 +2520,971 @@ public sealed class PluginRuntimeManager : IDisposable
             if (!_disposed && _slots.TryGetValue(pluginId, out PluginSlot? slot))
             {
                 slot.LastFault = fault;
-                slot.Status = PluginRuntimeStatus.Faulted;
+                if (isOutOfProcess && slot.Manifest?.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess)
+                {
+                    slot.HadOutOfProcessFailure = true;
+                    if (status == ExtensionOperationStatus.TimedOut)
+                    {
+                        slot.OutOfProcessTimeoutCount++;
+                    }
+                    else
+                    {
+                        slot.OutOfProcessFaultCount++;
+                    }
+                    // Keep IsolatedOutOfProcess slots recoverable on subsequent invocations without requiring manual reload.
+                    slot.Status = PluginRuntimeStatus.OutOfProcessReady;
+                }
+                else
+                {
+                    slot.Status = PluginRuntimeStatus.Faulted;
+                }
             }
         }
 
         Diagnostics.Add(fault);
+    }
+
+    private void RegisterInProcessCodecsLocked(PluginSlot slot, LoadedPluginHandle handle)
+    {
+        if (slot.Manifest is null
+            || !slot.Manifest.HasDeclaredCapability(ExtensionCapabilityKind.Codec)
+            || handle.Extension is not IExtensionCodec codec)
+        {
+            return;
+        }
+
+        List<int> numericIds = ExtractDeclaredNumericCodecIds(slot.Manifest);
+        var bridge = new ExtensionCodecBlockCompressionBridge(slot.PluginId, codec, numericIds);
+        if (numericIds.Count > 0)
+        {
+            for (int i = 0; i < numericIds.Count; i++)
+            {
+                slot.BlockCompressionRegistrations.Add(BlockCompressionRegistry.Register(numericIds[i], bridge));
+                slot.RegisteredCodecIds.Add($"codec:{numericIds[i]}");
+            }
+        }
+        else
+        {
+            slot.BlockCompressionRegistrations.Add(BlockCompressionRegistry.Register(bridge));
+            slot.RegisteredCodecIds.Add(slot.PluginId);
+        }
+    }
+
+    private void RegisterOutOfProcessCodecsLocked(PluginSlot slot)
+    {
+        if (slot.Manifest is null || !slot.Manifest.HasDeclaredCapability(ExtensionCapabilityKind.Codec))
+        {
+            return;
+        }
+
+        List<int> numericIds = ExtractDeclaredNumericCodecIds(slot.Manifest);
+        string primaryFormat = ExtractPrimaryFormatIdForCapability(slot.Manifest, ExtensionCapabilityKind.Codec) ?? slot.PluginId;
+        var bridge = new OutOfProcessCodecBlockCompressionBridge(this, slot.PluginId, primaryFormat, numericIds);
+        if (numericIds.Count > 0)
+        {
+            for (int i = 0; i < numericIds.Count; i++)
+            {
+                slot.BlockCompressionRegistrations.Add(BlockCompressionRegistry.Register(numericIds[i], bridge));
+                slot.RegisteredCodecIds.Add($"codec:{numericIds[i]}");
+            }
+        }
+    }
+
+    private static List<int> ExtractDeclaredNumericCodecIds(ExtensionManifest manifest)
+    {
+        var ids = new List<int>();
+        var seen = new HashSet<int>();
+        if (manifest.Capabilities is null)
+        {
+            return ids;
+        }
+
+        for (int c = 0; c < manifest.Capabilities.Count; c++)
+        {
+            ExtensionManifestCapability cap = manifest.Capabilities[c];
+            if (cap.CapabilityKind != ExtensionCapabilityKind.Codec || cap.FormatIds is null)
+            {
+                continue;
+            }
+
+            for (int f = 0; f < cap.FormatIds.Count; f++)
+            {
+                if (TryParseNumericCodecId(cap.FormatIds[f], out int parsedId) && seen.Add(parsedId))
+                {
+                    ids.Add(parsedId);
+                }
+            }
+        }
+
+        return ids;
+    }
+
+    private static bool TryParseNumericCodecId(string? formatId, out int codecId)
+    {
+        codecId = 0;
+        if (string.IsNullOrWhiteSpace(formatId))
+        {
+            return false;
+        }
+
+        string token = formatId.Trim();
+        if (token.StartsWith("codec:", StringComparison.OrdinalIgnoreCase))
+        {
+            token = token.Substring(6);
+        }
+        else if (token.StartsWith("unityfs:", StringComparison.OrdinalIgnoreCase))
+        {
+            token = token.Substring(8);
+        }
+        else if (token.StartsWith("block:", StringComparison.OrdinalIgnoreCase))
+        {
+            token = token.Substring(6);
+        }
+
+        return int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out codecId)
+            && codecId >= 0
+            && codecId <= (int)StorageBlockFlags.CompressionTypeMask;
+    }
+
+    private static string? ExtractPrimaryFormatIdForCapability(ExtensionManifest manifest, ExtensionCapabilityKind kind)
+    {
+        if (manifest.Capabilities is null)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < manifest.Capabilities.Count; i++)
+        {
+            ExtensionManifestCapability cap = manifest.Capabilities[i];
+            if (cap.CapabilityKind == kind && cap.FormatIds is { Count: > 0 } && !string.IsNullOrWhiteSpace(cap.FormatIds[0]))
+            {
+                return cap.FormatIds[0];
+            }
+        }
+
+        return null;
+    }
+
+    private sealed class ExtensionCodecBlockCompressionBridge : IBlockCompressionProvider
+    {
+        private readonly string _pluginId;
+        private readonly IExtensionCodec _codec;
+        private readonly HashSet<int> _numericCodecIds;
+
+        public ExtensionCodecBlockCompressionBridge(string pluginId, IExtensionCodec codec, IReadOnlyList<int> numericCodecIds)
+        {
+            _pluginId = pluginId;
+            _codec = codec;
+            _numericCodecIds = new HashSet<int>(numericCodecIds);
+        }
+
+        public string Name => $"ExtensionCodec:{_pluginId}";
+        public bool IsAvailable => true;
+        public string? UnavailableDiagnostic => null;
+
+        public bool CanHandle(int codecId, ReadOnlySpan<byte> compressedHeader)
+        {
+            if (_numericCodecIds.Count > 0 && !_numericCodecIds.Contains(codecId))
+            {
+                return false;
+            }
+
+            return _codec.CanHandleCodec($"codec:{codecId}", codecId, compressedHeader);
+        }
+
+        public int Decompress(ReadOnlySpan<byte> compressed, Span<byte> destination, int codecId)
+        {
+            using OwnedBufferLease inputLease = OwnedBufferLease.CopyFrom(compressed);
+            var req = new ExtensionCodecRequest($"codec:{codecId}", codecId, inputLease, destination.Length);
+            ExtensionResult<ExtensionCodecResult> res = _codec
+                .DecompressAsync(req, new ExtensionOperationContext())
+                .AsTask()
+                .GetAwaiter()
+                .GetResult();
+            using ExtensionCodecResult? value = res.Value;
+            if (!res.IsSuccess || value is null)
+            {
+                throw new IOException($"Extension codec '{_pluginId}' failed to decompress codec {codecId}: {res.ErrorMessage ?? res.Status.ToString()}");
+            }
+
+            if (value.OutputPayload.Length != destination.Length)
+            {
+                throw new IOException($"Extension codec '{_pluginId}' wrote {value.OutputPayload.Length} byte(s), expected {destination.Length} byte(s).");
+            }
+
+            value.OutputPayload.Span.CopyTo(destination);
+            return value.OutputPayload.Length;
+        }
+    }
+
+    private sealed class OutOfProcessCodecBlockCompressionBridge : IBlockCompressionProvider
+    {
+        private readonly PluginRuntimeManager _manager;
+        private readonly string _pluginId;
+        private readonly string _codecFormatId;
+        private readonly HashSet<int> _numericCodecIds;
+
+        public OutOfProcessCodecBlockCompressionBridge(
+            PluginRuntimeManager manager,
+            string pluginId,
+            string codecFormatId,
+            IReadOnlyList<int> numericCodecIds)
+        {
+            _manager = manager;
+            _pluginId = pluginId;
+            _codecFormatId = codecFormatId;
+            _numericCodecIds = new HashSet<int>(numericCodecIds);
+        }
+
+        public string Name => $"IsolatedExtensionCodec:{_pluginId}";
+        public bool IsAvailable => true;
+        public string? UnavailableDiagnostic => null;
+
+        public bool CanHandle(int codecId, ReadOnlySpan<byte> compressedHeader)
+            => _numericCodecIds.Contains(codecId);
+
+        public int Decompress(ReadOnlySpan<byte> compressed, Span<byte> destination, int codecId)
+        {
+            using OwnedBufferLease inputLease = OwnedBufferLease.CopyFrom(compressed);
+            var req = new ExtensionCodecRequest(_codecFormatId, codecId, inputLease, destination.Length);
+            ExtensionResult<ExtensionCodecResult> res = _manager
+                .InvokeCodecDecompressAsync(_pluginId, req, new ExtensionOperationContext())
+                .AsTask()
+                .GetAwaiter()
+                .GetResult();
+            using ExtensionCodecResult? value = res.Value;
+            if (!res.IsSuccess || value is null)
+            {
+                throw new IOException($"Isolated extension codec '{_pluginId}' failed to decompress codec {codecId}: {res.ErrorMessage ?? res.Status.ToString()}");
+            }
+
+            if (value.OutputPayload.Length != destination.Length)
+            {
+                throw new IOException($"Isolated extension codec '{_pluginId}' wrote {value.OutputPayload.Length} byte(s), expected {destination.Length} byte(s).");
+            }
+
+            value.OutputPayload.Span.CopyTo(destination);
+            return value.OutputPayload.Length;
+        }
+    }
+
+    private static async Task<ExtensionResult<string>> WriteArtifactTransactionallyAsync(
+        string pluginId,
+        string outputRootDirectory,
+        string relativeDestinationPath,
+        OwnedBufferLease content,
+        IReadOnlyList<ExtensionDiagnostic> diagnostics,
+        IReadOnlyList<string> warnings,
+        ExtensionOperationContext context)
+    {
+        if (!SafePathValidator.TryResolveSafeOutputPath(outputRootDirectory, relativeDestinationPath, out string resolvedDestPath, out string? pathError))
+        {
+            return ExtensionResult<string>.Failure($"Unsafe destination path '{relativeDestinationPath}': {pathError}", diagnostics);
+        }
+
+        string? destDir = Path.GetDirectoryName(resolvedDestPath);
+        if (!string.IsNullOrEmpty(destDir))
+        {
+            Directory.CreateDirectory(destDir);
+        }
+
+        string tempPath = $"{resolvedDestPath}.exttmp.{Guid.NewGuid():N}";
+        try
+        {
+            await using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+            {
+                await fs.WriteAsync(content.Memory, context.CancellationToken).ConfigureAwait(false);
+                await fs.FlushAsync(context.CancellationToken).ConfigureAwait(false);
+            }
+
+            File.Move(tempPath, resolvedDestPath, overwrite: true);
+            return ExtensionResult<string>.Success(resolvedDestPath, diagnostics, warnings);
+        }
+        catch (OperationCanceledException)
+        {
+            TryDeleteFileQuietly(tempPath);
+            return ExtensionResult<string>.Cancelled(diagnostics);
+        }
+        catch (Exception ex)
+        {
+            TryDeleteFileQuietly(tempPath);
+            var fault = new ExtensionDiagnostic("EXT_WRITE_ROLLBACK", ExtensionDiagnosticSeverity.Error, $"Rolled back staged write for extension '{pluginId}': {ex.Message}", pluginId);
+            context.Diagnostics.Add(fault);
+            return ExtensionResult<string>.Faulted(fault.Message, context.Diagnostics.Snapshot());
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionContainerContents>> InvokeContainerReaderOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        OwnedStreamLease streamLease,
+        string sourceName,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            Stream src = streamLease.Stream;
+            if (src.CanSeek)
+            {
+                src.Position = 0;
+            }
+
+            await using (var fs = new FileStream(inputFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+            {
+                await src.CopyToAsync(fs, 65536, context.CancellationToken).ConfigureAwait(false);
+                await fs.FlushAsync(context.CancellationToken).ConfigureAwait(false);
+            }
+
+            string payloadJson = JsonSerializer.Serialize(new { sourceName });
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                "container.read",
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: null,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionContainerContents>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionContainerContents>.Faulted("Worker returned empty container payload.", resp.Diagnostics);
+            }
+
+            string formatId = data.TryGetProperty("containerFormatId", out JsonElement fEl) ? (fEl.GetString() ?? string.Empty) : string.Empty;
+            var entries = new List<ExtensionContainerEntry>();
+            if (data.TryGetProperty("entries", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in arr.EnumerateArray())
+                {
+                    string rel = item.TryGetProperty("relativePath", out JsonElement rp) ? (rp.GetString() ?? string.Empty) : string.Empty;
+                    long off = item.TryGetProperty("offset", out JsonElement of) && of.TryGetInt64(out long oVal) ? oVal : 0L;
+                    long len = item.TryGetProperty("length", out JsonElement ln) && ln.TryGetInt64(out long lVal) ? lVal : 0L;
+                    string? fmt = item.TryGetProperty("formatId", out JsonElement fm) && fm.ValueKind == JsonValueKind.String ? fm.GetString() : null;
+                    entries.Add(new ExtensionContainerEntry(rel, off, len, fmt));
+                }
+            }
+
+            return ExtensionResult<ExtensionContainerContents>.Success(new ExtensionContainerContents(formatId, entries), resp.Diagnostics, warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionCodecResult>> InvokeCodecOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        string method,
+        ExtensionCodecRequest request,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            string outputFile = Path.Combine(tempDir, "output.bin");
+            await WriteLeaseToFileAsync(request.InputPayload, inputFile, context.CancellationToken).ConfigureAwait(false);
+
+            string payloadJson = JsonSerializer.Serialize(new
+            {
+                codecId = request.CodecId,
+                numericCodecId = request.NumericCodecId,
+                expectedOutputLength = request.ExpectedOutputLength,
+                parameters = request.Parameters
+            });
+
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                method,
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: outputFile,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionCodecResult>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionCodecResult>.Faulted("Worker returned empty codec payload.", resp.Diagnostics);
+            }
+
+            string codecId = data.TryGetProperty("codecId", out JsonElement cEl) ? (cEl.GetString() ?? request.CodecId) : request.CodecId;
+            IReadOnlyDictionary<string, string>? metadata = ParseStringDictionary(data, "metadata");
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionCodecResult>.Success(new ExtensionCodecResult(codecId, outputLease, metadata), resp.Diagnostics, warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionDecodedAsset>> InvokeDecoderOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease encodedData,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            string outputFile = Path.Combine(tempDir, "output.bin");
+            await WriteLeaseToFileAsync(encodedData, inputFile, context.CancellationToken).ConfigureAwait(false);
+
+            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                "decoder.decode",
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: outputFile,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionDecodedAsset>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionDecodedAsset>.Faulted("Worker returned empty decoder payload.", resp.Diagnostics);
+            }
+
+            string decodedFormatId = data.TryGetProperty("decodedFormatId", out JsonElement df) ? (df.GetString() ?? string.Empty) : string.Empty;
+            IReadOnlyDictionary<string, string>? attrs = ParseStringDictionary(data, "attributes");
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionDecodedAsset>.Success(new ExtensionDecodedAsset(decodedFormatId, outputLease, attrs), resp.Diagnostics, warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionExportArtifact>> InvokeExporterOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        ExtensionExportRequest request,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            string outputFile = Path.Combine(tempDir, "output.bin");
+            await WriteLeaseToFileAsync(request.SourcePayload, inputFile, context.CancellationToken).ConfigureAwait(false);
+
+            string payloadJson = JsonSerializer.Serialize(new
+            {
+                asset = ToWireAsset(request.Asset),
+                targetFormatId = request.TargetFormatId,
+                suggestedFileName = request.SuggestedFileName
+            });
+
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                "exporter.export",
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: outputFile,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionExportArtifact>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionExportArtifact>.Faulted("Worker returned empty exporter payload.", resp.Diagnostics);
+            }
+
+            string relFile = data.TryGetProperty("relativeFileName", out JsonElement rf) ? (rf.GetString() ?? request.SuggestedFileName) : request.SuggestedFileName;
+            string mime = data.TryGetProperty("mimeType", out JsonElement mt) ? (mt.GetString() ?? "application/octet-stream") : "application/octet-stream";
+            OwnedBufferLease contentLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionExportArtifact>.Success(new ExtensionExportArtifact(relFile, mime, contentLease), resp.Diagnostics, warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionPreviewFrame>> InvokePreviewerOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease payload,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            string outputFile = Path.Combine(tempDir, "output.bin");
+            await WriteLeaseToFileAsync(payload, inputFile, context.CancellationToken).ConfigureAwait(false);
+
+            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                "previewer.render",
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: outputFile,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionPreviewFrame>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionPreviewFrame>.Faulted("Worker returned empty preview payload.", resp.Diagnostics);
+            }
+
+            string mediaType = data.TryGetProperty("mediaType", out JsonElement mEl) ? (mEl.GetString() ?? "application/octet-stream") : "application/octet-stream";
+            int width = data.TryGetProperty("width", out JsonElement wEl) && wEl.TryGetInt32(out int wVal) ? wVal : 0;
+            int height = data.TryGetProperty("height", out JsonElement hEl) && hEl.TryGetInt32(out int hVal) ? hVal : 0;
+            OwnedBufferLease frameLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionPreviewFrame>.Success(new ExtensionPreviewFrame(mediaType, width, height, frameLease), resp.Diagnostics, warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionMaterialDescription>> InvokeMaterialInterpreterOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        ExtensionMaterialInput material,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string payloadJson = JsonSerializer.Serialize(new
+        {
+            materialName = material.MaterialName,
+            shaderName = material.ShaderName,
+            floatProperties = material.FloatProperties,
+            textureSlots = material.TextureSlots
+        });
+
+        OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+            pluginId,
+            "material.interpret",
+            payloadJson,
+            context,
+            inputPayloadFilePath: null,
+            outputPayloadFilePath: null,
+            allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+            requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+        if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+        {
+            return MapFailureResult<ExtensionMaterialDescription>(resp);
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+        if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+        {
+            return ExtensionResult<ExtensionMaterialDescription>.Faulted("Worker returned empty material payload.", resp.Diagnostics);
+        }
+
+        string shadingModel = data.TryGetProperty("shadingModel", out JsonElement sm) ? (sm.GetString() ?? string.Empty) : string.Empty;
+        var scalars = new Dictionary<string, float>(StringComparer.Ordinal);
+        if (data.TryGetProperty("resolvedScalars", out JsonElement scEl) && scEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in scEl.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetSingle(out float f))
+                {
+                    scalars[prop.Name] = f;
+                }
+            }
+        }
+
+        IReadOnlyDictionary<string, string> bindings = ParseStringDictionary(data, "resolvedTextureBindings")
+            ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        return ExtensionResult<ExtensionMaterialDescription>.Success(
+            new ExtensionMaterialDescription(shadingModel, scalars, bindings),
+            resp.Diagnostics,
+            warnings);
+    }
+
+    private async Task<ExtensionResult<ExtensionVariantAdaptation>> InvokeVariantAdapterOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease rawPayload,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            string outputFile = Path.Combine(tempDir, "output.bin");
+            await WriteLeaseToFileAsync(rawPayload, inputFile, context.CancellationToken).ConfigureAwait(false);
+
+            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                "variant.adapt",
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: outputFile,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionVariantAdaptation>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionVariantAdaptation>.Faulted("Worker returned empty variant payload.", resp.Diagnostics);
+            }
+
+            string normFmt = data.TryGetProperty("normalizedFormatId", out JsonElement nf) ? (nf.GetString() ?? asset.FormatId) : asset.FormatId;
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionVariantAdaptation>.Success(new ExtensionVariantAdaptation(normFmt, outputLease), resp.Diagnostics, warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionEditResult>> InvokeEditorOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        ExtensionEditRequest request,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            string outputFile = Path.Combine(tempDir, "output.bin");
+            await WriteLeaseToFileAsync(request.SourcePayload, inputFile, context.CancellationToken).ConfigureAwait(false);
+
+            string payloadJson = JsonSerializer.Serialize(new
+            {
+                asset = ToWireAsset(request.Asset),
+                operationKind = request.OperationKind,
+                arguments = request.Arguments
+            });
+
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                "editor.edit",
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: outputFile,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionEditResult>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionEditResult>.Faulted("Worker returned empty edit payload.", resp.Diagnostics);
+            }
+
+            string summary = data.TryGetProperty("summary", out JsonElement sm) ? (sm.GetString() ?? string.Empty) : string.Empty;
+            OwnedBufferLease outputLease = await ReadBinaryOutputLeaseAsync(data, resp.OutputPayloadFilePath ?? outputFile, context.CancellationToken).ConfigureAwait(false);
+            return ExtensionResult<ExtensionEditResult>.Success(new ExtensionEditResult(outputLease, summary), resp.Diagnostics, warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private async Task<ExtensionResult<ExtensionAnalysisReport>> InvokeAnalyzerOutOfProcessAsync(
+        ExtensionRegistry registry,
+        string pluginId,
+        ExtensionAssetDescriptor asset,
+        OwnedBufferLease payload,
+        ExtensionOperationContext context,
+        bool allowInProcessManifest)
+    {
+        string tempDir = CreateTempIpcDir();
+        try
+        {
+            string inputFile = Path.Combine(tempDir, "input.bin");
+            await WriteLeaseToFileAsync(payload, inputFile, context.CancellationToken).ConfigureAwait(false);
+
+            string payloadJson = JsonSerializer.Serialize(new { asset = ToWireAsset(asset) });
+            OutOfProcessInvocationResponse resp = await registry.ExecuteOutOfProcessAsync(
+                pluginId,
+                "analyzer.analyze",
+                payloadJson,
+                context,
+                inputPayloadFilePath: inputFile,
+                outputPayloadFilePath: null,
+                allowInProcessManifestInIsolatedWorker: allowInProcessManifest,
+                requireIntegrityCheck: ResolveSlotIntegrityRequired(pluginId)).ConfigureAwait(false);
+
+            if (resp.Status is not (ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings))
+            {
+                return MapFailureResult<ExtensionAnalysisReport>(resp);
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(resp.PayloadJson ?? "{}");
+            if (!TryExtractEnvelopeData(doc.RootElement, out JsonElement data, out IReadOnlyList<string> warnings))
+            {
+                return ExtensionResult<ExtensionAnalysisReport>.Faulted("Worker returned empty analysis payload.", resp.Diagnostics);
+            }
+
+            string assetId = data.TryGetProperty("assetId", out JsonElement aId) ? (aId.GetString() ?? asset.AssetId) : asset.AssetId;
+            string summary = data.TryGetProperty("summary", out JsonElement sm) ? (sm.GetString() ?? string.Empty) : string.Empty;
+            var findings = new List<ExtensionAnalysisFinding>();
+            if (data.TryGetProperty("findings", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in arr.EnumerateArray())
+                {
+                    string ruleId = item.TryGetProperty("ruleId", out JsonElement rEl) ? (rEl.GetString() ?? string.Empty) : string.Empty;
+                    string msg = item.TryGetProperty("message", out JsonElement mEl) ? (mEl.GetString() ?? string.Empty) : string.Empty;
+                    ExtensionDiagnosticSeverity sev = ExtensionDiagnosticSeverity.Info;
+                    if (item.TryGetProperty("severity", out JsonElement sEl))
+                    {
+                        if (sEl.ValueKind == JsonValueKind.String)
+                        {
+                            Enum.TryParse(sEl.GetString(), ignoreCase: true, out sev);
+                        }
+                        else if (sEl.ValueKind == JsonValueKind.Number && sEl.TryGetInt32(out int sNum))
+                        {
+                            sev = (ExtensionDiagnosticSeverity)sNum;
+                        }
+                    }
+
+                    IReadOnlyDictionary<string, string>? props = ParseStringDictionary(item, "properties");
+                    findings.Add(new ExtensionAnalysisFinding(ruleId, sev, msg, props));
+                }
+            }
+
+            return ExtensionResult<ExtensionAnalysisReport>.Success(
+                new ExtensionAnalysisReport(assetId, summary, findings),
+                resp.Diagnostics,
+                warnings);
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+        }
+    }
+
+    private static object ToWireAsset(ExtensionAssetDescriptor asset)
+    {
+        return new
+        {
+            assetId = asset.AssetId,
+            name = asset.Name,
+            assetKind = asset.AssetKind,
+            formatId = asset.FormatId,
+            byteLength = asset.ByteLength,
+            metadata = asset.Metadata
+        };
+    }
+
+    private static ExtensionResult<T> MapFailureResult<T>(OutOfProcessInvocationResponse resp)
+    {
+        return resp.Status switch
+        {
+            ExtensionOperationStatus.Faulted => ExtensionResult<T>.Faulted(resp.ErrorMessage ?? "Out-of-process worker faulted.", resp.Diagnostics),
+            ExtensionOperationStatus.TimedOut => ExtensionResult<T>.TimedOut(resp.ErrorMessage ?? "Out-of-process worker timed out.", resp.Diagnostics),
+            ExtensionOperationStatus.Cancelled => ExtensionResult<T>.Cancelled(resp.Diagnostics),
+            ExtensionOperationStatus.Unsupported => ExtensionResult<T>.Unsupported(resp.ErrorMessage ?? "Unsupported operation.", resp.Diagnostics),
+            _ => ExtensionResult<T>.Failure(resp.ErrorMessage ?? "Out-of-process operation failed.", resp.Diagnostics)
+        };
+    }
+
+    private static bool TryExtractEnvelopeData(JsonElement root, out JsonElement data, out IReadOnlyList<string> warnings)
+    {
+        warnings = Array.Empty<string>();
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            if (root.TryGetProperty("warnings", out JsonElement wEl) && wEl.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<string>();
+                foreach (JsonElement item in wEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+                    {
+                        list.Add(s);
+                    }
+                }
+
+                warnings = list;
+            }
+
+            if (root.TryGetProperty("data", out data) && data.ValueKind != JsonValueKind.Null && data.ValueKind != JsonValueKind.Undefined)
+            {
+                return true;
+            }
+        }
+
+        data = default;
+        return false;
+    }
+
+    private static IReadOnlyDictionary<string, string>? ParseStringDictionary(JsonElement parent, string propertyName)
+    {
+        if (!parent.TryGetProperty(propertyName, out JsonElement el) || el.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var dict = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (JsonProperty prop in el.EnumerateObject())
+        {
+            dict[prop.Name] = prop.Value.ValueKind == JsonValueKind.String
+                ? (prop.Value.GetString() ?? string.Empty)
+                : prop.Value.GetRawText();
+        }
+
+        return dict;
+    }
+
+    private static async Task WriteLeaseToFileAsync(OwnedBufferLease lease, string filePath, CancellationToken cancellationToken)
+    {
+        await using var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+        if (lease.Length > 0)
+        {
+            await fs.WriteAsync(lease.Memory, cancellationToken).ConfigureAwait(false);
+        }
+
+        await fs.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<OwnedBufferLease> ReadBinaryOutputLeaseAsync(
+        JsonElement data,
+        string? outputPayloadFile,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(outputPayloadFile) && File.Exists(outputPayloadFile))
+        {
+            await using var fs = new FileStream(outputPayloadFile, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+            long len = fs.Length;
+            if (len == 0)
+            {
+                return OwnedBufferLease.Empty();
+            }
+
+            int exactLen = checked((int)len);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(exactLen);
+            int offset = 0;
+            try
+            {
+                while (offset < exactLen)
+                {
+                    int read = await fs.ReadAsync(rented.AsMemory(offset, exactLen - offset), cancellationToken).ConfigureAwait(false);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    offset += read;
+                }
+
+                return OwnedBufferLease.Wrap(rented, 0, offset, () => ArrayPool<byte>.Shared.Return(rented, clearArray: false));
+            }
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+                throw;
+            }
+        }
+
+        if (data.TryGetProperty("outputBase64", out JsonElement b64El) && b64El.ValueKind == JsonValueKind.String)
+        {
+            string? b64 = b64El.GetString();
+            if (!string.IsNullOrEmpty(b64))
+            {
+                byte[] bytes = Convert.FromBase64String(b64);
+                return OwnedBufferLease.Wrap(bytes);
+            }
+        }
+
+        return OwnedBufferLease.Empty();
+    }
+
+    private static string CreateTempIpcDir()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "assetstudio-ext-ipc", $"io-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void TryDeleteFileQuietly(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void TryDeleteDirectoryQuietly(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+        }
     }
 
     private ExtensionRegistry CaptureRegistry()

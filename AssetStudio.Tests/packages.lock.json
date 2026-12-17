@@ -470,6 +470,9 @@
           "ICSharpCode.Decompiler": "[11.2.0.10050, )"
         }
       },
+      "assetstudio.sdk": {
+        "type": "Project"
+      },
       "assetstudio.usecases": {
         "type": "Project",
         "dependencies": {
@@ -487,6 +490,7 @@
         "type": "Project",
         "dependencies": {
           "AssetStudio": "[0.17.1, )",
+          "AssetStudio.Sdk": "[0.17.1, )",
           "FFmpegVideoPlayer.Core": "[2.7.0, )",
           "Mono.Cecil": "[0.11.3, )",
           "Newtonsoft.Json": "[13.0.3, )",

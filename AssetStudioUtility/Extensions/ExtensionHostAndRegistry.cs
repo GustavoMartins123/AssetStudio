@@ -51,6 +51,58 @@ public sealed class RegisteredExtensionEntry
 }
 
 /// <summary>
+/// Circuit-breaker state tracked per extension by <see cref="ProcessJsonRpcExtensionRunner"/>.
+/// </summary>
+public enum OutOfProcessCircuitState
+{
+    Closed = 0,
+    Open = 1,
+    HalfOpen = 2
+}
+
+/// <summary>
+/// Configuration options for <see cref="ProcessJsonRpcExtensionRunner"/>.
+/// </summary>
+public sealed class OutOfProcessRunnerOptions
+{
+    public static OutOfProcessRunnerOptions Default { get; } = new();
+
+    /// <summary>
+    /// Consecutive hard worker failures (crashes or timeouts) required before opening the circuit.
+    /// Set to 0 to disable circuit breaking. Defaults to 5 so transient crash/timeout recovery
+    /// succeeds immediately while repeated crash loops are contained.
+    /// </summary>
+    public int CircuitBreakerFailureThreshold { get; init; } = 5;
+
+    /// <summary>
+    /// Cooldown duration before an open circuit transitions to half-open to allow a recovery probe.
+    /// </summary>
+    public TimeSpan CircuitBreakerCooldown { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Optional explicit path to <c>AssetStudio.CLI.dll</c> or executable hosting <c>plugin-worker --jsonrpc-stdio</c>.
+    /// </summary>
+    public string? WorkerHostPathOverride { get; init; }
+}
+
+/// <summary>
+/// Snapshot of out-of-process worker health, fault/timeout counts, recovery counts, and circuit state.
+/// </summary>
+public sealed record OutOfProcessWorkerTelemetry(
+    string ExtensionId,
+    long TotalInvocations,
+    long SucceededCount,
+    long TimeoutCount,
+    long FaultCount,
+    long RecoveryCount,
+    int ConsecutiveFailures,
+    OutOfProcessCircuitState CircuitState,
+    DateTimeOffset? CircuitOpenUntilUtc,
+    string? LastFailureCode,
+    string? LastFailureMessage,
+    long LastElapsedMs);
+
+/// <summary>
 /// Request payload sent to an out-of-process extension worker via <see cref="IOutOfProcessExtensionRunner"/>.
 /// </summary>
 public sealed record OutOfProcessInvocationRequest(
@@ -59,7 +111,15 @@ public sealed record OutOfProcessInvocationRequest(
     string EntryType,
     string Method,
     string PayloadJson,
-    ExtensionResourceBudget Budget);
+    ExtensionResourceBudget Budget)
+{
+    public string? PackageRootDirectory { get; init; }
+    public string? ManifestJson { get; init; }
+    public string? ExpectedSha256 { get; init; }
+    public bool RequireIntegrityCheck { get; init; } = true;
+    public string? InputPayloadFilePath { get; init; }
+    public string? OutputPayloadFilePath { get; init; }
+}
 
 /// <summary>
 /// Response returned by an out-of-process extension worker via <see cref="IOutOfProcessExtensionRunner"/>.
@@ -70,7 +130,11 @@ public sealed record OutOfProcessInvocationResponse(
     string? ErrorMessage,
     int? ExitCode,
     bool WasTerminatedForTimeout,
-    IReadOnlyList<ExtensionDiagnostic> Diagnostics);
+    IReadOnlyList<ExtensionDiagnostic> Diagnostics)
+{
+    public string? OutputPayloadFilePath { get; init; }
+    public long OutputPayloadLength { get; init; }
+}
 
 /// <summary>
 /// Executes <see cref="ExtensionIsolationMode.IsolatedOutOfProcess"/> extensions in a separate
@@ -91,20 +155,121 @@ public interface IOutOfProcessExtensionRunner
 
 /// <summary>
 /// Default process-based JSON-RPC 2.0 over stdio runner for <see cref="ExtensionIsolationMode.IsolatedOutOfProcess"/>.
-/// Enforces wall-clock timeout, maximum stdout byte budget, scoped working directory, forced process-tree
-/// termination on hang/timeout, and clean host recovery.
+/// Launches the <c>AssetStudio.CLI plugin-worker --jsonrpc-stdio</c> child OS worker host by default,
+/// supports file-backed streaming payload transfer for arbitrarily large payloads, enforces wall-clock
+/// timeouts with forced process-tree termination, tracks per-extension circuit-breaker health, and
+/// guarantees automatic temporary file cleanup.
 /// </summary>
 public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
 {
-    private readonly Func<OutOfProcessInvocationRequest, ProcessStartInfo> _startInfoFactory;
+    public const string WorkerHostEnvVar = "ASSETSTUDIO_PLUGIN_WORKER_HOST";
+    private const int InlinePayloadThresholdBytes = 64 * 1024;
+
+    private sealed class WorkerCircuitRecord
+    {
+        public long TotalInvocations;
+        public long SucceededCount;
+        public long TimeoutCount;
+        public long FaultCount;
+        public long RecoveryCount;
+        public int ConsecutiveFailures;
+        public bool LastAttemptFailed;
+        public OutOfProcessCircuitState CircuitState;
+        public DateTimeOffset? CircuitOpenUntilUtc;
+        public string? LastFailureCode;
+        public string? LastFailureMessage;
+        public long LastElapsedMs;
+
+        public OutOfProcessWorkerTelemetry ToSnapshot(string extensionId, DateTimeOffset nowUtc)
+        {
+            OutOfProcessCircuitState effectiveState = CircuitState;
+            if (effectiveState == OutOfProcessCircuitState.Open
+                && CircuitOpenUntilUtc.HasValue
+                && nowUtc >= CircuitOpenUntilUtc.Value)
+            {
+                effectiveState = OutOfProcessCircuitState.HalfOpen;
+            }
+
+            return new OutOfProcessWorkerTelemetry(
+                extensionId,
+                TotalInvocations,
+                SucceededCount,
+                TimeoutCount,
+                FaultCount,
+                RecoveryCount,
+                ConsecutiveFailures,
+                effectiveState,
+                CircuitOpenUntilUtc,
+                LastFailureCode,
+                LastFailureMessage,
+                LastElapsedMs);
+        }
+    }
+
+    private readonly object _telemetryLock = new();
+    private readonly Dictionary<string, WorkerCircuitRecord> _circuitRecords = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<OutOfProcessInvocationRequest, ProcessStartInfo>? _customStartInfoFactory;
+    private readonly OutOfProcessRunnerOptions _options;
 
     /// <summary>
-    /// Creates a runner using the default <c>dotnet</c> worker launch configuration, or a custom
-    /// <paramref name="startInfoFactory"/> for specialized worker hosts and deterministic testing.
+    /// Creates a runner using the default <c>AssetStudio.CLI plugin-worker --jsonrpc-stdio</c> launch configuration,
+    /// or a custom <paramref name="startInfoFactory"/> for specialized worker hosts and deterministic testing.
     /// </summary>
-    public ProcessJsonRpcExtensionRunner(Func<OutOfProcessInvocationRequest, ProcessStartInfo>? startInfoFactory = null)
+    public ProcessJsonRpcExtensionRunner(
+        Func<OutOfProcessInvocationRequest, ProcessStartInfo>? startInfoFactory = null,
+        OutOfProcessRunnerOptions? options = null)
     {
-        _startInfoFactory = startInfoFactory ?? CreateDefaultStartInfo;
+        _customStartInfoFactory = startInfoFactory;
+        _options = options ?? OutOfProcessRunnerOptions.Default;
+    }
+
+    public OutOfProcessWorkerTelemetry? GetTelemetry(string extensionId)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId))
+        {
+            return null;
+        }
+
+        lock (_telemetryLock)
+        {
+            return _circuitRecords.TryGetValue(extensionId.Trim(), out WorkerCircuitRecord? rec)
+                ? rec.ToSnapshot(extensionId.Trim(), DateTimeOffset.UtcNow)
+                : null;
+        }
+    }
+
+    public IReadOnlyList<OutOfProcessWorkerTelemetry> GetAllTelemetry()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (_telemetryLock)
+        {
+            var result = new List<OutOfProcessWorkerTelemetry>(_circuitRecords.Count);
+            foreach (KeyValuePair<string, WorkerCircuitRecord> kvp in _circuitRecords)
+            {
+                result.Add(kvp.Value.ToSnapshot(kvp.Key, now));
+            }
+
+            result.Sort((a, b) => string.Compare(a.ExtensionId, b.ExtensionId, StringComparison.OrdinalIgnoreCase));
+            return result;
+        }
+    }
+
+    public void ResetCircuit(string extensionId)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId))
+        {
+            return;
+        }
+
+        lock (_telemetryLock)
+        {
+            if (_circuitRecords.TryGetValue(extensionId.Trim(), out WorkerCircuitRecord? rec))
+            {
+                rec.ConsecutiveFailures = 0;
+                rec.CircuitState = OutOfProcessCircuitState.Closed;
+                rec.CircuitOpenUntilUtc = null;
+            }
+        }
     }
 
     public async Task<OutOfProcessInvocationResponse> InvokeAsync(
@@ -113,195 +278,396 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        var sw = Stopwatch.StartNew();
         var diagnostics = new List<ExtensionDiagnostic>();
-        ExtensionResourceBudget budget = request.Budget ?? ExtensionResourceBudget.Default;
-        TimeSpan timeout = budget.Timeout > TimeSpan.Zero ? budget.Timeout : TimeSpan.FromSeconds(30);
-        long maxOutputBytes = budget.MaxOutputBytes > 0 ? budget.MaxOutputBytes : 16L * 1024 * 1024;
 
-        ProcessStartInfo psi = _startInfoFactory(request);
-        psi.RedirectStandardInput = true;
-        psi.RedirectStandardOutput = true;
-        psi.RedirectStandardError = true;
-        psi.UseShellExecute = false;
-        psi.CreateNoWindow = true;
-
-        // Propagate explicit resource budgets to the isolated worker process via environment variables.
-        psi.Environment["ASSETSTUDIO_EXT_ID"] = request.ExtensionId;
-        psi.Environment["ASSETSTUDIO_EXT_MAX_MEMORY_BYTES"] = budget.MaxMemoryBytes.ToString();
-        psi.Environment["ASSETSTUDIO_EXT_MAX_OUTPUT_BYTES"] = maxOutputBytes.ToString();
-        psi.Environment["ASSETSTUDIO_EXT_MAX_OPEN_FILES"] = budget.MaxOpenFiles.ToString();
-        if (!string.IsNullOrWhiteSpace(budget.ScopedOutputRoot))
+        if (TryRejectOpenCircuit(request.ExtensionId, diagnostics, out OutOfProcessInvocationResponse? circuitResponse))
         {
-            psi.Environment["ASSETSTUDIO_EXT_OUTPUT_ROOT"] = budget.ScopedOutputRoot;
+            return circuitResponse!;
         }
 
-        using var process = new Process { StartInfo = psi };
+        ExtensionResourceBudget budget = request.Budget ?? ExtensionResourceBudget.Default;
+        TimeSpan timeout = budget.Timeout > TimeSpan.Zero ? budget.Timeout : TimeSpan.FromSeconds(30);
+        long maxOutputBytes = budget.MaxOutputBytes > 0 ? budget.MaxOutputBytes : 0L;
+
+        string? tempRequestPayloadFile = null;
+        string? tempResponseFile = null;
+        string? tempStagingDir = null;
+
         try
         {
-            if (!process.Start())
+            bool usingDefaultWorkerHost = _customStartInfoFactory is null;
+            ProcessStartInfo psi = usingDefaultWorkerHost
+                ? CreateDefaultStartInfo(request)
+                : _customStartInfoFactory!(request);
+
+            psi.RedirectStandardInput = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+
+            // Propagate explicit resource budgets to the isolated worker process via environment variables.
+            psi.Environment["ASSETSTUDIO_EXT_ID"] = request.ExtensionId;
+            psi.Environment["ASSETSTUDIO_EXT_MAX_MEMORY_BYTES"] = budget.MaxMemoryBytes.ToString();
+            psi.Environment["ASSETSTUDIO_EXT_MAX_OUTPUT_BYTES"] = maxOutputBytes.ToString();
+            psi.Environment["ASSETSTUDIO_EXT_MAX_OPEN_FILES"] = budget.MaxOpenFiles.ToString();
+            if (!string.IsNullOrWhiteSpace(budget.ScopedOutputRoot))
             {
+                psi.Environment["ASSETSTUDIO_EXT_OUTPUT_ROOT"] = budget.ScopedOutputRoot;
+            }
+
+            // Spill large JSON payloads to a private temp file when launching the default worker host
+            // so arbitrary payload sizes transfer cleanly without stdio pipe buffering bloat.
+            string inlinePayloadJson = request.PayloadJson ?? string.Empty;
+            if (usingDefaultWorkerHost
+                && (inlinePayloadJson.Length > InlinePayloadThresholdBytes || !string.IsNullOrWhiteSpace(request.OutputPayloadFilePath)))
+            {
+                tempStagingDir = Path.Combine(Path.GetTempPath(), "assetstudio-ext-ipc", $"rpc-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(tempStagingDir);
+
+                if (inlinePayloadJson.Length > InlinePayloadThresholdBytes)
+                {
+                    tempRequestPayloadFile = Path.Combine(tempStagingDir, "request-payload.json");
+                    await File.WriteAllTextAsync(tempRequestPayloadFile, inlinePayloadJson, new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+                    inlinePayloadJson = string.Empty;
+                }
+
+                tempResponseFile = Path.Combine(tempStagingDir, "response-envelope.json");
+            }
+
+            using var process = new Process { StartInfo = psi };
+            try
+            {
+                if (!process.Start())
+                {
+                    sw.Stop();
+                    diagnostics.Add(new ExtensionDiagnostic(
+                        "EXT_OOP_START_FAILED",
+                        ExtensionDiagnosticSeverity.Error,
+                        $"Failed to start isolated worker process for extension '{request.ExtensionId}'.",
+                        request.ExtensionId));
+                    var failedStart = new OutOfProcessInvocationResponse(
+                        ExtensionOperationStatus.Faulted,
+                        PayloadJson: null,
+                        ErrorMessage: "Failed to start isolated worker process.",
+                        ExitCode: null,
+                        WasTerminatedForTimeout: false,
+                        Diagnostics: diagnostics);
+                    RecordOutcome(request.ExtensionId, failedStart, sw.ElapsedMilliseconds);
+                    return failedStart;
+                }
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
                 diagnostics.Add(new ExtensionDiagnostic(
-                    "EXT_OOP_START_FAILED",
+                    "EXT_OOP_START_EXCEPTION",
                     ExtensionDiagnosticSeverity.Error,
-                    $"Failed to start isolated worker process for extension '{request.ExtensionId}'.",
+                    $"Exception starting isolated worker for '{request.ExtensionId}': {ex.Message}",
                     request.ExtensionId));
-                return new OutOfProcessInvocationResponse(
+                var startExResp = new OutOfProcessInvocationResponse(
                     ExtensionOperationStatus.Faulted,
                     PayloadJson: null,
-                    ErrorMessage: "Failed to start isolated worker process.",
+                    ErrorMessage: ex.Message,
                     ExitCode: null,
                     WasTerminatedForTimeout: false,
                     Diagnostics: diagnostics);
+                RecordOutcome(request.ExtensionId, startExResp, sw.ElapsedMilliseconds);
+                return startExResp;
             }
-        }
-        catch (Exception ex)
-        {
-            diagnostics.Add(new ExtensionDiagnostic(
-                "EXT_OOP_START_EXCEPTION",
-                ExtensionDiagnosticSeverity.Error,
-                $"Exception starting isolated worker for '{request.ExtensionId}': {ex.Message}",
-                request.ExtensionId));
-            return new OutOfProcessInvocationResponse(
-                ExtensionOperationStatus.Faulted,
-                PayloadJson: null,
-                ErrorMessage: ex.Message,
-                ExitCode: null,
-                WasTerminatedForTimeout: false,
-                Diagnostics: diagnostics);
-        }
 
-        using var timeoutCts = new CancellationTokenSource(timeout);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
-
-        try
-        {
-            string rpcEnvelope = JsonSerializer.Serialize(new
-            {
-                jsonrpc = "2.0",
-                id = 1,
-                method = request.Method,
-                @params = new
-                {
-                    extensionId = request.ExtensionId,
-                    entryAssembly = request.EntryAssemblyPath,
-                    entryType = request.EntryType,
-                    payloadJson = request.PayloadJson
-                }
-            });
-
-            Task<string> stdoutTask = ReadStreamBoundedAsync(process.StandardOutput, maxOutputBytes, linkedCts.Token);
-            Task<string> stderrTask = ReadStreamBoundedAsync(process.StandardError, 256 * 1024, linkedCts.Token);
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
             try
             {
-                await process.StandardInput.WriteLineAsync(rpcEnvelope.AsMemory(), linkedCts.Token).ConfigureAwait(false);
-                await process.StandardInput.FlushAsync(linkedCts.Token).ConfigureAwait(false);
-            }
-            catch (IOException)
-            {
-                // Child may exit before reading stdin; handle exit code and stderr below.
-            }
-            finally
-            {
+                string rpcEnvelope = JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = 1,
+                    method = request.Method,
+                    @params = new
+                    {
+                        extensionId = request.ExtensionId,
+                        entryAssembly = request.EntryAssemblyPath,
+                        entryType = request.EntryType,
+                        packageRootDirectory = request.PackageRootDirectory,
+                        manifestJson = request.ManifestJson,
+                        expectedSha256 = request.ExpectedSha256,
+                        requireIntegrityCheck = request.RequireIntegrityCheck,
+                        scopedOutputRoot = budget.ScopedOutputRoot,
+                        maxOutputBytes = budget.MaxOutputBytes,
+                        maxMemoryBytes = budget.MaxMemoryBytes,
+                        timeoutMs = (long)timeout.TotalMilliseconds,
+                        inputPayloadFile = request.InputPayloadFilePath,
+                        outputPayloadFile = request.OutputPayloadFilePath,
+                        payloadJsonFile = tempRequestPayloadFile,
+                        responseJsonFile = tempResponseFile,
+                        payloadJson = inlinePayloadJson
+                    }
+                });
+
+                Task<string> stdoutTask = ReadStreamAsync(process.StandardOutput, maxOutputBytes, linkedCts.Token);
+                Task<string> stderrTask = ReadStreamAsync(process.StandardError, maxBytes: 0, linkedCts.Token);
+
                 try
                 {
-                    process.StandardInput.Close();
+                    await process.StandardInput.WriteLineAsync(rpcEnvelope.AsMemory(), linkedCts.Token).ConfigureAwait(false);
+                    await process.StandardInput.FlushAsync(linkedCts.Token).ConfigureAwait(false);
                 }
-                catch
+                catch (IOException)
                 {
-                    // Ignore already-closed stdin.
+                    // Child may exit before reading stdin; handle exit code and stderr below.
                 }
-            }
+                finally
+                {
+                    try
+                    {
+                        process.StandardInput.Close();
+                    }
+                    catch
+                    {
+                        // Ignore already-closed stdin.
+                    }
+                }
 
-            await process.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
-            string stdout = await stdoutTask.ConfigureAwait(false);
-            string stderr = await stderrTask.ConfigureAwait(false);
+                await process.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
+                string stdout = await stdoutTask.ConfigureAwait(false);
+                string stderr = await stderrTask.ConfigureAwait(false);
 
-            if (process.ExitCode != 0)
-            {
-                string detail = string.IsNullOrWhiteSpace(stderr) ? $"Exit code {process.ExitCode}" : stderr.Trim();
-                diagnostics.Add(new ExtensionDiagnostic(
-                    "EXT_OOP_NONZERO_EXIT",
-                    ExtensionDiagnosticSeverity.Error,
-                    $"Isolated worker for '{request.ExtensionId}' exited with code {process.ExitCode}.",
+                sw.Stop();
+
+                if (process.ExitCode != 0)
+                {
+                    string detail = string.IsNullOrWhiteSpace(stderr) ? $"Exit code {process.ExitCode}" : stderr.Trim();
+                    diagnostics.Add(new ExtensionDiagnostic(
+                        "EXT_OOP_NONZERO_EXIT",
+                        ExtensionDiagnosticSeverity.Error,
+                        $"Isolated worker for '{request.ExtensionId}' exited with code {process.ExitCode}.",
+                        request.ExtensionId,
+                        detail));
+                    var nonZeroResp = new OutOfProcessInvocationResponse(
+                        ExtensionOperationStatus.Faulted,
+                        PayloadJson: null,
+                        ErrorMessage: detail,
+                        ExitCode: process.ExitCode,
+                        WasTerminatedForTimeout: false,
+                        Diagnostics: diagnostics);
+                    RecordOutcome(request.ExtensionId, nonZeroResp, sw.ElapsedMilliseconds);
+                    return nonZeroResp;
+                }
+
+                string rawResponse = stdout;
+                if (tempResponseFile is not null && File.Exists(tempResponseFile))
+                {
+                    string fileResponse = await File.ReadAllTextAsync(tempResponseFile, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(fileResponse))
+                    {
+                        rawResponse = fileResponse;
+                    }
+                }
+
+                OutOfProcessInvocationResponse parsed = ParseRpcResponse(
                     request.ExtensionId,
-                    detail));
-                return new OutOfProcessInvocationResponse(
-                    ExtensionOperationStatus.Faulted,
+                    rawResponse,
+                    process.ExitCode,
+                    request.OutputPayloadFilePath,
+                    diagnostics);
+                RecordOutcome(request.ExtensionId, parsed, sw.ElapsedMilliseconds);
+                return parsed;
+            }
+            catch (OperationCanceledException)
+            {
+                TryKillProcessTree(process);
+                sw.Stop();
+
+                bool timedOut = timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
+                if (timedOut)
+                {
+                    diagnostics.Add(new ExtensionDiagnostic(
+                        "EXT_OOP_TIMEOUT",
+                        ExtensionDiagnosticSeverity.Error,
+                        $"Isolated worker for '{request.ExtensionId}' exceeded timeout ({timeout.TotalMilliseconds:F0} ms) and was terminated.",
+                        request.ExtensionId));
+                    var timeoutResp = new OutOfProcessInvocationResponse(
+                        ExtensionOperationStatus.TimedOut,
+                        PayloadJson: null,
+                        ErrorMessage: $"Isolated worker timed out after {timeout.TotalMilliseconds:F0} ms.",
+                        ExitCode: null,
+                        WasTerminatedForTimeout: true,
+                        Diagnostics: diagnostics);
+                    RecordOutcome(request.ExtensionId, timeoutResp, sw.ElapsedMilliseconds);
+                    return timeoutResp;
+                }
+
+                diagnostics.Add(new ExtensionDiagnostic(
+                    "EXT_OOP_CANCELLED",
+                    ExtensionDiagnosticSeverity.Warning,
+                    $"Isolated worker for '{request.ExtensionId}' was cancelled and terminated.",
+                    request.ExtensionId));
+                var cancelResp = new OutOfProcessInvocationResponse(
+                    ExtensionOperationStatus.Cancelled,
                     PayloadJson: null,
-                    ErrorMessage: detail,
-                    ExitCode: process.ExitCode,
+                    ErrorMessage: "Isolated worker execution was cancelled.",
+                    ExitCode: null,
                     WasTerminatedForTimeout: false,
                     Diagnostics: diagnostics);
+                RecordOutcome(request.ExtensionId, cancelResp, sw.ElapsedMilliseconds);
+                return cancelResp;
             }
-
-            return ParseRpcResponse(request.ExtensionId, stdout, process.ExitCode, diagnostics);
-        }
-        catch (OperationCanceledException)
-        {
-            TryKillProcessTree(process);
-
-            bool timedOut = timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
-            if (timedOut)
+            catch (InvalidOperationException budgetEx)
             {
+                TryKillProcessTree(process);
+                sw.Stop();
                 diagnostics.Add(new ExtensionDiagnostic(
-                    "EXT_OOP_TIMEOUT",
+                    "EXT_OOP_BUDGET_EXCEEDED",
                     ExtensionDiagnosticSeverity.Error,
-                    $"Isolated worker for '{request.ExtensionId}' exceeded timeout ({timeout.TotalMilliseconds:F0} ms) and was terminated.",
+                    budgetEx.Message,
                     request.ExtensionId));
-                return new OutOfProcessInvocationResponse(
-                    ExtensionOperationStatus.TimedOut,
+                var budgetResp = new OutOfProcessInvocationResponse(
+                    ExtensionOperationStatus.Faulted,
                     PayloadJson: null,
-                    ErrorMessage: $"Isolated worker timed out after {timeout.TotalMilliseconds:F0} ms.",
+                    ErrorMessage: budgetEx.Message,
                     ExitCode: null,
-                    WasTerminatedForTimeout: true,
+                    WasTerminatedForTimeout: false,
                     Diagnostics: diagnostics);
+                RecordOutcome(request.ExtensionId, budgetResp, sw.ElapsedMilliseconds);
+                return budgetResp;
+            }
+            catch (Exception ex)
+            {
+                TryKillProcessTree(process);
+                sw.Stop();
+                diagnostics.Add(new ExtensionDiagnostic(
+                    "EXT_OOP_UNHANDLED",
+                    ExtensionDiagnosticSeverity.Error,
+                    $"Isolated worker for '{request.ExtensionId}' failed: {ex.Message}",
+                    request.ExtensionId));
+                var errResp = new OutOfProcessInvocationResponse(
+                    ExtensionOperationStatus.Faulted,
+                    PayloadJson: null,
+                    ErrorMessage: ex.Message,
+                    ExitCode: null,
+                    WasTerminatedForTimeout: false,
+                    Diagnostics: diagnostics);
+                RecordOutcome(request.ExtensionId, errResp, sw.ElapsedMilliseconds);
+                return errResp;
+            }
+        }
+        finally
+        {
+            TryDeleteDirectoryQuietly(tempStagingDir);
+        }
+    }
+
+    private bool TryRejectOpenCircuit(
+        string extensionId,
+        List<ExtensionDiagnostic> diagnostics,
+        out OutOfProcessInvocationResponse? response)
+    {
+        response = null;
+        if (_options.CircuitBreakerFailureThreshold <= 0 || string.IsNullOrWhiteSpace(extensionId))
+        {
+            return false;
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (_telemetryLock)
+        {
+            if (!_circuitRecords.TryGetValue(extensionId.Trim(), out WorkerCircuitRecord? rec))
+            {
+                return false;
             }
 
-            diagnostics.Add(new ExtensionDiagnostic(
-                "EXT_OOP_CANCELLED",
-                ExtensionDiagnosticSeverity.Warning,
-                $"Isolated worker for '{request.ExtensionId}' was cancelled and terminated.",
-                request.ExtensionId));
-            return new OutOfProcessInvocationResponse(
-                ExtensionOperationStatus.Cancelled,
-                PayloadJson: null,
-                ErrorMessage: "Isolated worker execution was cancelled.",
-                ExitCode: null,
-                WasTerminatedForTimeout: false,
-                Diagnostics: diagnostics);
+            if (rec.CircuitState == OutOfProcessCircuitState.Open)
+            {
+                if (rec.CircuitOpenUntilUtc.HasValue && now < rec.CircuitOpenUntilUtc.Value)
+                {
+                    TimeSpan remaining = rec.CircuitOpenUntilUtc.Value - now;
+                    var diag = new ExtensionDiagnostic(
+                        "EXT_OOP_CIRCUIT_OPEN",
+                        ExtensionDiagnosticSeverity.Error,
+                        $"Isolated worker circuit breaker is open for '{extensionId}' after {rec.ConsecutiveFailures} consecutive failure(s); retry in {remaining.TotalMilliseconds:F0} ms.",
+                        extensionId);
+                    diagnostics.Add(diag);
+                    response = new OutOfProcessInvocationResponse(
+                        ExtensionOperationStatus.Faulted,
+                        PayloadJson: null,
+                        ErrorMessage: diag.Message,
+                        ExitCode: null,
+                        WasTerminatedForTimeout: false,
+                        Diagnostics: diagnostics);
+                    return true;
+                }
+
+                rec.CircuitState = OutOfProcessCircuitState.HalfOpen;
+            }
         }
-        catch (InvalidOperationException budgetEx)
+
+        return false;
+    }
+
+    private void RecordOutcome(string extensionId, OutOfProcessInvocationResponse response, long elapsedMs)
+    {
+        if (string.IsNullOrWhiteSpace(extensionId))
         {
-            TryKillProcessTree(process);
-            diagnostics.Add(new ExtensionDiagnostic(
-                "EXT_OOP_BUDGET_EXCEEDED",
-                ExtensionDiagnosticSeverity.Error,
-                budgetEx.Message,
-                request.ExtensionId));
-            return new OutOfProcessInvocationResponse(
-                ExtensionOperationStatus.Faulted,
-                PayloadJson: null,
-                ErrorMessage: budgetEx.Message,
-                ExitCode: null,
-                WasTerminatedForTimeout: false,
-                Diagnostics: diagnostics);
+            return;
         }
-        catch (Exception ex)
+
+        string key = extensionId.Trim();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (_telemetryLock)
         {
-            TryKillProcessTree(process);
-            diagnostics.Add(new ExtensionDiagnostic(
-                "EXT_OOP_UNHANDLED",
-                ExtensionDiagnosticSeverity.Error,
-                $"Isolated worker for '{request.ExtensionId}' failed: {ex.Message}",
-                request.ExtensionId));
-            return new OutOfProcessInvocationResponse(
-                ExtensionOperationStatus.Faulted,
-                PayloadJson: null,
-                ErrorMessage: ex.Message,
-                ExitCode: null,
-                WasTerminatedForTimeout: false,
-                Diagnostics: diagnostics);
+            if (!_circuitRecords.TryGetValue(key, out WorkerCircuitRecord? rec))
+            {
+                rec = new WorkerCircuitRecord();
+                _circuitRecords[key] = rec;
+            }
+
+            rec.TotalInvocations++;
+            rec.LastElapsedMs = Math.Max(0L, elapsedMs);
+
+            if (response.Status is ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings)
+            {
+                if (rec.LastAttemptFailed || rec.CircuitState != OutOfProcessCircuitState.Closed)
+                {
+                    rec.RecoveryCount++;
+                }
+
+                rec.SucceededCount++;
+                rec.ConsecutiveFailures = 0;
+                rec.LastAttemptFailed = false;
+                rec.CircuitState = OutOfProcessCircuitState.Closed;
+                rec.CircuitOpenUntilUtc = null;
+                return;
+            }
+
+            if (response.Status is ExtensionOperationStatus.TimedOut or ExtensionOperationStatus.Faulted)
+            {
+                if (response.Status == ExtensionOperationStatus.TimedOut)
+                {
+                    rec.TimeoutCount++;
+                }
+                else
+                {
+                    rec.FaultCount++;
+                }
+
+                rec.LastAttemptFailed = true;
+                rec.ConsecutiveFailures++;
+                rec.LastFailureCode = response.Diagnostics.Count > 0 ? response.Diagnostics[0].Code : "EXT_OOP_FAULT";
+                rec.LastFailureMessage = response.ErrorMessage;
+
+                if (_options.CircuitBreakerFailureThreshold > 0
+                    && rec.ConsecutiveFailures >= _options.CircuitBreakerFailureThreshold)
+                {
+                    rec.CircuitState = OutOfProcessCircuitState.Open;
+                    rec.CircuitOpenUntilUtc = now + (_options.CircuitBreakerCooldown > TimeSpan.Zero
+                        ? _options.CircuitBreakerCooldown
+                        : TimeSpan.FromSeconds(10));
+                }
+            }
         }
     }
 
@@ -309,6 +675,7 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
         string extensionId,
         string stdout,
         int exitCode,
+        string? requestedOutputPayloadFilePath,
         List<ExtensionDiagnostic> diagnostics)
     {
         string trimmed = stdout.Trim();
@@ -338,13 +705,42 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
                 string errMsg = errorElem.TryGetProperty("message", out JsonElement msgElem)
                     ? (msgElem.GetString() ?? "Remote worker error")
                     : errorElem.GetRawText();
-                diagnostics.Add(new ExtensionDiagnostic(
-                    "EXT_OOP_RPC_ERROR",
-                    ExtensionDiagnosticSeverity.Error,
-                    errMsg,
-                    extensionId));
+                string diagCode = "EXT_OOP_RPC_ERROR";
+                ExtensionOperationStatus errStatus = ExtensionOperationStatus.Failed;
+
+                if (errorElem.TryGetProperty("data", out JsonElement dataElem) && dataElem.ValueKind == JsonValueKind.Object)
+                {
+                    if (dataElem.TryGetProperty("diagnosticCode", out JsonElement codeElem) && codeElem.ValueKind == JsonValueKind.String)
+                    {
+                        string? rawCode = codeElem.GetString();
+                        if (!string.IsNullOrWhiteSpace(rawCode))
+                        {
+                            diagCode = rawCode;
+                        }
+                    }
+
+                    if (dataElem.TryGetProperty("status", out JsonElement statusElem) && statusElem.ValueKind == JsonValueKind.String)
+                    {
+                        if (Enum.TryParse<ExtensionOperationStatus>(statusElem.GetString(), ignoreCase: true, out ExtensionOperationStatus parsedErrStatus))
+                        {
+                            errStatus = parsedErrStatus;
+                        }
+                    }
+
+                    AppendDiagnosticsFromElement(dataElem, extensionId, diagnostics);
+                }
+
+                if (!ContainsDiagnosticCode(diagnostics, diagCode))
+                {
+                    diagnostics.Add(new ExtensionDiagnostic(
+                        diagCode,
+                        ExtensionDiagnosticSeverity.Error,
+                        errMsg,
+                        extensionId));
+                }
+
                 return new OutOfProcessInvocationResponse(
-                    ExtensionOperationStatus.Failed,
+                    errStatus,
                     PayloadJson: null,
                     ErrorMessage: errMsg,
                     ExitCode: exitCode,
@@ -354,13 +750,61 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
 
             if (root.TryGetProperty("result", out JsonElement resultElem))
             {
+                ExtensionOperationStatus resultStatus = ExtensionOperationStatus.Succeeded;
+                string? resultErrorMessage = null;
+                string? outputFilePath = requestedOutputPayloadFilePath;
+                long outputPayloadLength = 0;
+
+                if (resultElem.ValueKind == JsonValueKind.Object)
+                {
+                    if (resultElem.TryGetProperty("status", out JsonElement statusElem) && statusElem.ValueKind == JsonValueKind.String)
+                    {
+                        if (Enum.TryParse<ExtensionOperationStatus>(statusElem.GetString(), ignoreCase: true, out ExtensionOperationStatus parsedStatus))
+                        {
+                            resultStatus = parsedStatus;
+                        }
+                    }
+
+                    if (resultElem.TryGetProperty("errorMessage", out JsonElement errMsgElem) && errMsgElem.ValueKind == JsonValueKind.String)
+                    {
+                        resultErrorMessage = errMsgElem.GetString();
+                    }
+
+                    if (resultElem.TryGetProperty("outputPayloadFile", out JsonElement outFileElem) && outFileElem.ValueKind == JsonValueKind.String)
+                    {
+                        outputFilePath = outFileElem.GetString();
+                    }
+
+                    if (resultElem.TryGetProperty("outputPayloadLength", out JsonElement outLenElem) && outLenElem.ValueKind == JsonValueKind.Number)
+                    {
+                        outLenElem.TryGetInt64(out outputPayloadLength);
+                    }
+
+                    AppendDiagnosticsFromElement(resultElem, extensionId, diagnostics);
+                }
+
+                if (outputPayloadLength == 0 && !string.IsNullOrWhiteSpace(outputFilePath) && File.Exists(outputFilePath))
+                {
+                    try
+                    {
+                        outputPayloadLength = new FileInfo(outputFilePath).Length;
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 return new OutOfProcessInvocationResponse(
-                    ExtensionOperationStatus.Succeeded,
+                    resultStatus,
                     PayloadJson: resultElem.GetRawText(),
-                    ErrorMessage: null,
+                    ErrorMessage: resultErrorMessage,
                     ExitCode: exitCode,
                     WasTerminatedForTimeout: false,
-                    Diagnostics: diagnostics);
+                    Diagnostics: diagnostics)
+                {
+                    OutputPayloadFilePath = outputFilePath,
+                    OutputPayloadLength = outputPayloadLength
+                };
             }
 
             return new OutOfProcessInvocationResponse(
@@ -388,15 +832,72 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
         }
     }
 
-    private static async Task<string> ReadStreamBoundedAsync(
+    private static void AppendDiagnosticsFromElement(JsonElement container, string extensionId, List<ExtensionDiagnostic> diagnostics)
+    {
+        if (!container.TryGetProperty("diagnostics", out JsonElement diagArray) || diagArray.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        foreach (JsonElement item in diagArray.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string code = item.TryGetProperty("code", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String
+                ? (cEl.GetString() ?? "EXT_OOP_DIAG")
+                : "EXT_OOP_DIAG";
+            string msg = item.TryGetProperty("message", out JsonElement mEl) && mEl.ValueKind == JsonValueKind.String
+                ? (mEl.GetString() ?? string.Empty)
+                : string.Empty;
+            string? src = item.TryGetProperty("sourceExtensionId", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String
+                ? sEl.GetString()
+                : extensionId;
+            string? detail = item.TryGetProperty("detail", out JsonElement dEl) && dEl.ValueKind == JsonValueKind.String
+                ? dEl.GetString()
+                : null;
+            ExtensionDiagnosticSeverity sev = ExtensionDiagnosticSeverity.Info;
+            if (item.TryGetProperty("severity", out JsonElement sevEl))
+            {
+                if (sevEl.ValueKind == JsonValueKind.String
+                    && Enum.TryParse<ExtensionDiagnosticSeverity>(sevEl.GetString(), ignoreCase: true, out ExtensionDiagnosticSeverity parsedSev))
+                {
+                    sev = parsedSev;
+                }
+                else if (sevEl.ValueKind == JsonValueKind.Number && sevEl.TryGetInt32(out int sevInt))
+                {
+                    sev = (ExtensionDiagnosticSeverity)sevInt;
+                }
+            }
+
+            diagnostics.Add(new ExtensionDiagnostic(code, sev, msg, src, detail));
+        }
+    }
+
+    private static bool ContainsDiagnosticCode(List<ExtensionDiagnostic> diagnostics, string code)
+    {
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            if (string.Equals(diagnostics[i].Code, code, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static async Task<string> ReadStreamAsync(
         StreamReader reader,
         long maxBytes,
         CancellationToken cancellationToken)
     {
         var sb = new StringBuilder();
-        char[] buffer = new char[4096];
+        char[] buffer = new char[8192];
         long totalChars = 0;
-        long maxChars = Math.Max(1024L, maxBytes);
+        long maxChars = maxBytes > 0 ? Math.Max(1024L, maxBytes) : 0L;
 
         while (true)
         {
@@ -407,7 +908,7 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
             }
 
             totalChars += read;
-            if (totalChars > maxChars)
+            if (maxChars > 0 && totalChars > maxChars)
             {
                 throw new InvalidOperationException($"Isolated worker stdout exceeded output budget of {maxBytes} bytes.");
             }
@@ -425,7 +926,7 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
             if (!process.HasExited)
             {
                 process.Kill(entireProcessTree: true);
-                process.WaitForExit(2000);
+                process.WaitForExit(3000);
             }
         }
         catch
@@ -434,12 +935,225 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
         }
     }
 
-    private static ProcessStartInfo CreateDefaultStartInfo(OutOfProcessInvocationRequest request)
+    private static void TryDeleteDirectoryQuietly(string? dirPath)
     {
-        var psi = new ProcessStartInfo("dotnet");
-        psi.ArgumentList.Add(request.EntryAssemblyPath);
-        psi.ArgumentList.Add("--jsonrpc-stdio");
-        return psi;
+        if (string.IsNullOrWhiteSpace(dirPath))
+        {
+            return;
+        }
+
+        try
+        {
+            if (Directory.Exists(dirPath))
+            {
+                Directory.Delete(dirPath, recursive: true);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of temp IPC staging directory.
+        }
+    }
+
+    private ProcessStartInfo CreateDefaultStartInfo(OutOfProcessInvocationRequest request)
+    {
+        string dotnetHost = ResolveDotnetHostExecutable();
+
+        // 1. Explicit override via options or environment variable.
+        string? explicitHost = !string.IsNullOrWhiteSpace(_options.WorkerHostPathOverride)
+            ? _options.WorkerHostPathOverride
+            : Environment.GetEnvironmentVariable(WorkerHostEnvVar);
+        if (!string.IsNullOrWhiteSpace(explicitHost) && File.Exists(explicitHost))
+        {
+            return BuildWorkerStartInfoFromPath(dotnetHost, Path.GetFullPath(explicitHost));
+        }
+
+        // 2. Current process executable if already running AssetStudio.CLI directly.
+        string? procPath = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(procPath)
+            && Path.GetFileNameWithoutExtension(procPath).Equals("AssetStudio.CLI", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(procPath))
+        {
+            var selfPsi = new ProcessStartInfo(procPath);
+            selfPsi.ArgumentList.Add("plugin-worker");
+            selfPsi.ArgumentList.Add("--jsonrpc-stdio");
+            return selfPsi;
+        }
+
+        // 3. Probe AppContext.BaseDirectory and sibling CLI build directories.
+        foreach (string dir in EnumerateCandidateWorkerDirectories())
+        {
+            string cliDll = Path.Combine(dir, "AssetStudio.CLI.dll");
+            string cliRuntimeConfig = Path.Combine(dir, "AssetStudio.CLI.runtimeconfig.json");
+            if (File.Exists(cliDll) && File.Exists(cliRuntimeConfig))
+            {
+                return BuildWorkerStartInfoFromPath(dotnetHost, cliDll);
+            }
+
+            string cliExe = Path.Combine(dir, OperatingSystem.IsWindows() ? "AssetStudio.CLI.exe" : "AssetStudio.CLI");
+            if (File.Exists(cliExe) && File.Exists(cliDll) && File.Exists(cliRuntimeConfig))
+            {
+                var exePsi = new ProcessStartInfo(cliExe);
+                exePsi.ArgumentList.Add("plugin-worker");
+                exePsi.ArgumentList.Add("--jsonrpc-stdio");
+                return exePsi;
+            }
+        }
+
+        // 4. Fallback: AssetStudio.CLI.dll copied into AppContext.BaseDirectory (e.g. test host output)
+        // launched via `dotnet exec --runtimeconfig <host>.runtimeconfig.json --depsfile <host>.deps.json`.
+        string baseCliDll = Path.Combine(AppContext.BaseDirectory, "AssetStudio.CLI.dll");
+        if (File.Exists(baseCliDll))
+        {
+            return BuildWorkerStartInfoFromPath(dotnetHost, baseCliDll);
+        }
+
+        throw new FileNotFoundException(
+            $"Unable to locate AssetStudio.CLI worker host assembly in '{AppContext.BaseDirectory}' or sibling output directories. Set {WorkerHostEnvVar} to override.");
+    }
+
+    private static ProcessStartInfo BuildWorkerStartInfoFromPath(string dotnetHost, string cliHostPath)
+    {
+        if (!cliHostPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            var nativePsi = new ProcessStartInfo(cliHostPath);
+            nativePsi.ArgumentList.Add("plugin-worker");
+            nativePsi.ArgumentList.Add("--jsonrpc-stdio");
+            return nativePsi;
+        }
+
+        string dir = Path.GetDirectoryName(cliHostPath) ?? AppContext.BaseDirectory;
+        string ownRuntimeConfig = Path.Combine(dir, "AssetStudio.CLI.runtimeconfig.json");
+        string ownDeps = Path.Combine(dir, "AssetStudio.CLI.deps.json");
+
+        if (File.Exists(ownRuntimeConfig))
+        {
+            var psi = new ProcessStartInfo(dotnetHost);
+            psi.ArgumentList.Add(cliHostPath);
+            psi.ArgumentList.Add("plugin-worker");
+            psi.ArgumentList.Add("--jsonrpc-stdio");
+            return psi;
+        }
+
+        // Pair AssetStudio.CLI.dll with an adjacent host runtimeconfig/depsfile (e.g. AssetStudio.Tests or AssetStudio.Avalonia).
+        string? runtimeConfig = FindFirstMatchingFile(dir, "*.runtimeconfig.json");
+        string? depsFile = null;
+        if (runtimeConfig is not null)
+        {
+            string stem = runtimeConfig.Substring(0, runtimeConfig.Length - ".runtimeconfig.json".Length);
+            string matchingDeps = stem + ".deps.json";
+            if (File.Exists(matchingDeps))
+            {
+                depsFile = matchingDeps;
+            }
+        }
+        depsFile ??= File.Exists(ownDeps) ? ownDeps : FindFirstMatchingFile(dir, "*.deps.json");
+
+        var execPsi = new ProcessStartInfo(dotnetHost);
+        execPsi.ArgumentList.Add("exec");
+        if (!string.IsNullOrWhiteSpace(runtimeConfig))
+        {
+            execPsi.ArgumentList.Add("--runtimeconfig");
+            execPsi.ArgumentList.Add(runtimeConfig);
+        }
+
+        if (!string.IsNullOrWhiteSpace(depsFile))
+        {
+            execPsi.ArgumentList.Add("--depsfile");
+            execPsi.ArgumentList.Add(depsFile);
+        }
+
+        execPsi.ArgumentList.Add(cliHostPath);
+        execPsi.ArgumentList.Add("plugin-worker");
+        execPsi.ArgumentList.Add("--jsonrpc-stdio");
+        return execPsi;
+    }
+
+    private static IEnumerable<string> EnumerateCandidateWorkerDirectories()
+    {
+        var seen = new HashSet<string>(SafePathValidator.PathComparer);
+        var queue = new List<string>();
+
+        void Add(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return;
+            }
+
+            try
+            {
+                string full = Path.GetFullPath(candidate);
+                if (Directory.Exists(full) && seen.Add(full))
+                {
+                    queue.Add(full);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        string baseDir = AppContext.BaseDirectory;
+        Add(baseDir);
+
+        // Artifacts output layout: <artifacts>/bin/<Project>/<config>/
+        DirectoryInfo? current = new DirectoryInfo(baseDir);
+        string configName = current.Name;
+        if (current.Parent?.Parent is DirectoryInfo binRoot)
+        {
+            Add(Path.Combine(binRoot.FullName, "AssetStudio.CLI", configName));
+            Add(Path.Combine(binRoot.FullName, "AssetStudio.CLI", "release"));
+            Add(Path.Combine(binRoot.FullName, "AssetStudio.CLI", "debug"));
+        }
+
+        // Standard repo layout: <repo>/AssetStudio.CLI/bin/<Config>/net10.0/
+        DirectoryInfo? probe = current;
+        for (int depth = 0; depth < 7 && probe is not null; depth++)
+        {
+            string cliProjDir = Path.Combine(probe.FullName, "AssetStudio.CLI");
+            if (Directory.Exists(cliProjDir))
+            {
+                Add(Path.Combine(cliProjDir, "bin", "Release", "net10.0"));
+                Add(Path.Combine(cliProjDir, "bin", "Debug", "net10.0"));
+            }
+
+            probe = probe.Parent;
+        }
+
+        return queue;
+    }
+
+    private static string? FindFirstMatchingFile(string directory, string searchPattern)
+    {
+        try
+        {
+            string[] matches = Directory.GetFiles(directory, searchPattern, SearchOption.TopDirectoryOnly);
+            if (matches.Length == 0)
+            {
+                return null;
+            }
+
+            Array.Sort(matches, StringComparer.OrdinalIgnoreCase);
+            return matches[0];
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ResolveDotnetHostExecutable()
+    {
+        string? procPath = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(procPath)
+            && Path.GetFileNameWithoutExtension(procPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(procPath))
+        {
+            return procPath;
+        }
+
+        return OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
     }
 }
 
@@ -504,6 +1218,7 @@ public sealed class ExtensionRegistry : IDisposable
 
     public ExtensionApiVersion HostApiVersion => _hostApiVersion;
     public ExtensionDiagnosticSink Diagnostics { get; }
+    public IOutOfProcessExtensionRunner OutOfProcessRunner => _outOfProcessRunner;
 
     /// <summary>
     /// Safely scans <paramref name="extensionsRootDirectory"/> for extension subdirectories containing
@@ -1077,6 +1792,18 @@ public sealed class ExtensionRegistry : IDisposable
             return true;
         }
 
+        if (extensionType == typeof(IExtensionCodec))
+        {
+            capabilityKind = ExtensionCapabilityKind.Codec;
+            return true;
+        }
+
+        if (extensionType == typeof(IExtensionVariantAdapter))
+        {
+            capabilityKind = ExtensionCapabilityKind.VariantAdapter;
+            return true;
+        }
+
         if (extensionType == typeof(IExtensionMaterialInterpreter))
         {
             capabilityKind = ExtensionCapabilityKind.MaterialInterpreter;
@@ -1093,25 +1820,51 @@ public sealed class ExtensionRegistry : IDisposable
         return false;
     }
 
-    private static bool TryMapMethodToCapability(string? method, out ExtensionCapabilityKind capabilityKind)
+    public static bool TryMapMethodToCapability(string? method, out ExtensionCapabilityKind capabilityKind)
     {
         switch ((method ?? string.Empty).Trim().ToLowerInvariant())
         {
+            case "container.read":
+            case "container":
+                capabilityKind = ExtensionCapabilityKind.ContainerReader;
+                return true;
+            case "codec.decompress":
+            case "codec.compress":
+            case "codec":
+                capabilityKind = ExtensionCapabilityKind.Codec;
+                return true;
+            case "variant.adapt":
+            case "variant":
+                capabilityKind = ExtensionCapabilityKind.VariantAdapter;
+                return true;
+            case "decoder.decode":
             case "decode":
             case "decoder":
                 capabilityKind = ExtensionCapabilityKind.AssetDecoder;
                 return true;
+            case "exporter.export":
             case "export":
             case "exporter":
                 capabilityKind = ExtensionCapabilityKind.AssetExporter;
                 return true;
-            case "analyze":
-            case "analyzer":
-                capabilityKind = ExtensionCapabilityKind.Analyzer;
-                return true;
+            case "previewer.render":
             case "preview":
             case "previewer":
                 capabilityKind = ExtensionCapabilityKind.AssetPreviewer;
+                return true;
+            case "material.interpret":
+            case "material":
+                capabilityKind = ExtensionCapabilityKind.MaterialInterpreter;
+                return true;
+            case "editor.edit":
+            case "edit":
+            case "editor":
+                capabilityKind = ExtensionCapabilityKind.AssetEditor;
+                return true;
+            case "analyzer.analyze":
+            case "analyze":
+            case "analyzer":
+                capabilityKind = ExtensionCapabilityKind.Analyzer;
                 return true;
             default:
                 capabilityKind = default;
@@ -1203,11 +1956,34 @@ public sealed class ExtensionRegistry : IDisposable
     /// configured <see cref="IOutOfProcessExtensionRunner"/>, enforcing timeout and resource budgets
     /// and recovering cleanly on hang or crash.
     /// </summary>
-    public async Task<OutOfProcessInvocationResponse> ExecuteOutOfProcessAsync(
+    public Task<OutOfProcessInvocationResponse> ExecuteOutOfProcessAsync(
         string extensionId,
         string method,
         string payloadJson,
         ExtensionOperationContext context)
+        => ExecuteOutOfProcessAsync(
+            extensionId,
+            method,
+            payloadJson,
+            context,
+            inputPayloadFilePath: null,
+            outputPayloadFilePath: null,
+            allowInProcessManifestInIsolatedWorker: false,
+            requireIntegrityCheck: null);
+
+    /// <summary>
+    /// Executes an extension via the configured <see cref="IOutOfProcessExtensionRunner"/> with optional
+    /// file-backed streaming binary input/output transfer handles.
+    /// </summary>
+    public async Task<OutOfProcessInvocationResponse> ExecuteOutOfProcessAsync(
+        string extensionId,
+        string method,
+        string payloadJson,
+        ExtensionOperationContext context,
+        string? inputPayloadFilePath,
+        string? outputPayloadFilePath,
+        bool allowInProcessManifestInIsolatedWorker = false,
+        bool? requireIntegrityCheck = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(context);
@@ -1241,7 +2017,7 @@ public sealed class ExtensionRegistry : IDisposable
                 entry.Verification.Diagnostics);
         }
 
-        if (entry.Manifest.IsolationMode != ExtensionIsolationMode.IsolatedOutOfProcess)
+        if (!allowInProcessManifestInIsolatedWorker && entry.Manifest.IsolationMode != ExtensionIsolationMode.IsolatedOutOfProcess)
         {
             var diag = new ExtensionDiagnostic(
                 "EXT_WRONG_ISOLATION",
@@ -1275,13 +2051,23 @@ public sealed class ExtensionRegistry : IDisposable
             entryAssemblyPath = resolvedPath;
         }
 
+        bool effectiveRequireIntegrity = requireIntegrityCheck ?? !string.IsNullOrWhiteSpace(entry.Manifest.Sha256);
+
         var request = new OutOfProcessInvocationRequest(
             entry.Manifest.Id,
             entryAssemblyPath,
             entry.Manifest.EntryType,
             method,
             payloadJson,
-            context.Budget);
+            context.Budget)
+        {
+            PackageRootDirectory = entry.PackageRootDirectory,
+            ManifestJson = entry.Manifest.ToJson(),
+            ExpectedSha256 = string.IsNullOrWhiteSpace(entry.Manifest.Sha256) ? null : entry.Manifest.Sha256,
+            RequireIntegrityCheck = effectiveRequireIntegrity,
+            InputPayloadFilePath = inputPayloadFilePath,
+            OutputPayloadFilePath = outputPayloadFilePath
+        };
 
         OutOfProcessInvocationResponse response = await _outOfProcessRunner
             .InvokeAsync(request, context.CancellationToken)
