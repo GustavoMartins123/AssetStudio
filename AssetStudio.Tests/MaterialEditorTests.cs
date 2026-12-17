@@ -461,6 +461,8 @@ public sealed class MaterialEditorTests
         var mat = new Material(matReader);
 
         Assert.Equal("Mat_Variant_Hero", mat.m_Name);
+        Assert.Equal(new[] { "SHADOWCASTER" }, mat.disabledShaderPasses);
+        Assert.Equal(new KeyValuePair<string, string>("RenderType", "Transparent"), Assert.Single(mat.stringTagMap));
         Assert.Equal(2, mat.m_Shader.m_FileID);
         Assert.Equal(77777L, mat.m_Shader.m_PathID);
         Assert.Equal(1, mat.m_Parent.m_FileID);

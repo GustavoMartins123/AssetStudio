@@ -1,8 +1,8 @@
 using System;
 using System.IO;
-using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using Texture2DDecoder;
@@ -296,7 +296,7 @@ internal static partial class ShaderPreviewService
         if (width is <= 0 or > 16384 || height is <= 0 or > 16384 ||
             mips < 1 || mips > 1 + BitOperations.Log2((uint)Math.Max(width, height)) ||
             (faces == 6 && (width != height || texture.m_ImageCount != faces || texture.m_TextureDimension is not (2 or 4))) ||
-            texture.image_data.Size is <= 0 or > 128 * 1024 * 1024)
+            texture.image_data.Size <= 0 || texture.image_data.Size > Array.MaxLength)
         {
             throw new InvalidDataException($"Invalid texture dimensions or mip data for '{texture.m_Name}'.");
         }
@@ -315,8 +315,8 @@ internal static partial class ShaderPreviewService
                 }
                 if (IsUnityCrunchVersion(texture.version ?? texture.assetsFile?.version))
                 {
-                    data = UnpackUnityCrunchedMip0(texture.m_Name, data, width, height, bytesPerBlock);
-                    effectiveMips = 1;
+                    data = UnpackUnityCrunchedMips(texture.m_Name, data, width, height, mips, bytesPerBlock);
+                    effectiveMips = mips;
                 }
                 else
                 {
@@ -345,6 +345,11 @@ internal static partial class ShaderPreviewService
             }
         }
 
+        if (dimension == ShaderPreviewTextureDimension.Texture2D
+            && TryReadHighPrecisionFallback(texture, mips, filterMode, wrapU, wrapV, wrapW, aniso, mipBias, assetCacheKey, out var highPrecision))
+        {
+            return highPrecision;
+        }
         return DecodeFallbackTextureToRgba8(texture, width, height, faces, dimension, filterMode, wrapU, wrapV, wrapW, aniso, mipBias, linearColorSpace, assetCacheKey);
     }
 
@@ -412,7 +417,7 @@ internal static partial class ShaderPreviewService
 
         if (width is <= 0 or > 16384 || height is <= 0 or > 16384 ||
             slices is <= 0 or > 2048 || mips < 1 || mips > maxMips ||
-            dataReader == null || dataReader.Size is <= 0 or > 256 * 1024 * 1024)
+            dataReader == null || dataReader.Size <= 0 || dataReader.Size > Array.MaxLength)
         {
             throw new InvalidDataException($"Invalid Texture2DArray dimensions or mip data for '{array.m_Name}'.");
         }
@@ -487,51 +492,52 @@ internal static partial class ShaderPreviewService
             }
         }
 
-        // Fallback CPU decode per slice via Texture2DConverter -> tightly packed RGBA8 Texture2DArray (mip 0).
-        long sliceRgbaBytesLong = (long)width * height * 4;
-        long totalRgbaBytesLong = sliceRgbaBytesLong * slices;
-        if (sliceRgbaBytesLong <= 0 || totalRgbaBytesLong > 256L * 1024 * 1024)
+        // Fallback CPU decode per slice and mip via Texture2DConverter -> tightly packed RGBA8 Texture2DArray.
+        long totalRgbaBytesLong = 0;
+        for (int level = 0; level < mips; level++)
+            totalRgbaBytesLong = checked(totalRgbaBytesLong + (long)Math.Max(1, width >> level) * Math.Max(1, height >> level) * 4 * slices);
+        if (totalRgbaBytesLong <= 0 || totalRgbaBytesLong > Array.MaxLength)
         {
-            throw new InvalidDataException($"Decoded Texture2DArray '{array.m_Name}' exceeds the preview texture size limit.");
+            throw new InvalidDataException($"Decoded Texture2DArray '{array.m_Name}' exceeds the maximum managed buffer length.");
         }
 
-        byte[] raw = dataReader.GetData();
-        if (raw.Length < slices || raw.Length % slices != 0)
-        {
-            throw new InvalidDataException($"Invalid {slices}-slice Texture2DArray layout on '{array.m_Name}' ({unityFormat}).");
-        }
-
-        int sliceRgbaBytes = (int)sliceRgbaBytesLong;
-        int rawSliceStride = raw.Length / slices;
         var decoded = new byte[(int)totalRgbaBytesLong];
 
+        var decodeArray = array;
+        if (!ReferenceEquals(array.image_data, dataReader))
+        {
+            decodeArray = (Texture2DArray)RuntimeHelpers.GetUninitializedObject(typeof(Texture2DArray));
+            decodeArray.m_Name = array.m_Name;
+            decodeArray.m_Width = width;
+            decodeArray.m_Height = height;
+            decodeArray.m_Depth = slices;
+            decodeArray.m_MipCount = mips;
+            decodeArray.m_TextureFormat = unityFormat;
+            decodeArray.version = array.version ?? [2022, 3, 0];
+            decodeArray.platform = array.platform;
+            decodeArray.image_data = dataReader!;
+        }
+
+        int offset = 0;
         for (int slice = 0; slice < slices; slice++)
         {
-            var sliceBytes = new byte[rawSliceStride];
-            Buffer.BlockCopy(raw, slice * rawSliceStride, sliceBytes, 0, rawSliceStride);
-            var sliceTex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
-            sliceTex.m_Name = array.m_Name;
-            sliceTex.m_Width = width;
-            sliceTex.m_Height = height;
-            sliceTex.m_TextureFormat = unityFormat;
-            sliceTex.version = array.version ?? [2022, 3, 0];
-            sliceTex.platform = array.platform;
-            sliceTex.image_data = new ResourceReader(sliceBytes);
-
-            var converter = new Texture2DConverter(sliceTex);
-            if (!converter.CanDecode())
+            for (int level = 0; level < mips; level++)
             {
-                throw new NotSupportedException($"Unsupported preview Texture2DArray format {unityFormat} on '{array.m_Name}'.");
-            }
-            if (!TryDecodeTexture2D(converter, decoded.AsSpan(slice * sliceRgbaBytes, sliceRgbaBytes), unityFormat, array.m_Name))
-            {
-                throw new InvalidDataException($"Failed to decode slice {slice} of {unityFormat} Texture2DArray '{array.m_Name}'.");
+                int mipWidth = Math.Max(1, width >> level);
+                int mipHeight = Math.Max(1, height >> level);
+                int mipBytes = checked(mipWidth * mipHeight * 4);
+                var converter = Texture2DConverter.CreateForTexture2DArraySlice(decodeArray, slice, level);
+                if (!converter.CanDecode())
+                    throw new NotSupportedException($"Unsupported preview Texture2DArray format {unityFormat} on '{array.m_Name}'.");
+                if (!TryDecodeTexture2D(converter, decoded.AsSpan(offset, mipBytes), unityFormat, array.m_Name))
+                    throw new InvalidDataException($"Failed to decode slice {slice} of {unityFormat} Texture2DArray '{array.m_Name}' mip {level}.");
+                offset += mipBytes;
             }
         }
 
         Texture2DConverter.SwizzleRgbaBgra(decoded, decoded);
         bool decodedSrgb = linearColorSpace && array.m_ColorSpace == 1 && !IsLinearOnlyTextureFormat(unityFormat);
-        return new ShaderPreviewTexture(width, height, MipCount: 1, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
+        return new ShaderPreviewTexture(width, height, MipCount: mips, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
             BlockCompressed: false, decoded, filterMode, wrapU, aniso, mipBias,
             ArraySize: slices, Dimension: ShaderPreviewTextureDimension.Texture2DArray, Srgb: decodedSrgb,
             WrapV: wrapV, WrapW: wrapW)
@@ -564,7 +570,7 @@ internal static partial class ShaderPreviewService
 
         if (width is <= 0 or > 2048 || height is <= 0 or > 2048 || depth is <= 0 or > 2048 ||
             mips < 1 || mips > maxMips ||
-            dataReader == null || dataReader.Size is <= 0 or > 256 * 1024 * 1024)
+            dataReader == null || dataReader.Size <= 0 || dataReader.Size > Array.MaxLength)
         {
             throw new InvalidDataException($"Invalid Texture3D dimensions or mip data for '{volume.m_Name}'.");
         }
@@ -646,9 +652,9 @@ internal static partial class ShaderPreviewService
         // Fallback CPU decode per depth slice (mip 0) via Texture2DConverter -> tightly packed RGBA8 Texture3D.
         long sliceRgbaBytesLong = (long)width * height * 4;
         long totalRgbaBytesLong = sliceRgbaBytesLong * depth;
-        if (sliceRgbaBytesLong <= 0 || totalRgbaBytesLong > 256L * 1024 * 1024)
+        if (sliceRgbaBytesLong <= 0 || totalRgbaBytesLong > Array.MaxLength)
         {
-            throw new InvalidDataException($"Decoded Texture3D '{volume.m_Name}' exceeds the preview texture size limit.");
+            throw new InvalidDataException($"Decoded Texture3D '{volume.m_Name}' exceeds the maximum managed buffer length.");
         }
 
         byte[] raw = dataReader.GetData();
@@ -818,9 +824,16 @@ internal static partial class ShaderPreviewService
     {
         long faceRgbaBytesLong = (long)width * height * 4;
         long totalRgbaBytesLong = faceRgbaBytesLong * faces;
-        if (faceRgbaBytesLong <= 0 || totalRgbaBytesLong > 128L * 1024 * 1024)
+        int decodedMipCount = faces == 1 ? Math.Max(1, texture.m_MipCount) : 1;
+        if (faces == 1 && decodedMipCount > 1)
         {
-            throw new InvalidDataException($"Decoded texture '{texture.m_Name}' exceeds the preview texture size limit.");
+            totalRgbaBytesLong = 0;
+            for (int level = 0; level < decodedMipCount; level++)
+                totalRgbaBytesLong = checked(totalRgbaBytesLong + (long)Math.Max(1, width >> level) * Math.Max(1, height >> level) * 4);
+        }
+        if (faceRgbaBytesLong <= 0 || totalRgbaBytesLong > Array.MaxLength)
+        {
+            throw new InvalidDataException($"Decoded texture '{texture.m_Name}' exceeds the maximum managed buffer length.");
         }
 
         int faceRgbaBytes = (int)faceRgbaBytesLong;
@@ -828,14 +841,18 @@ internal static partial class ShaderPreviewService
 
         if (faces == 1)
         {
-            var converter = new Texture2DConverter(texture);
-            if (!converter.CanDecode())
+            int offset = 0;
+            for (int level = 0; level < decodedMipCount; level++)
             {
-                throw new NotSupportedException($"Unsupported preview texture format {texture.m_TextureFormat} on '{texture.m_Name}'.");
-            }
-            if (!TryDecodeTexture2D(converter, decoded, texture.m_TextureFormat, texture.m_Name))
-            {
-                throw new InvalidDataException($"Failed to decode {texture.m_TextureFormat} texture '{texture.m_Name}'.");
+                int mipWidth = Math.Max(1, width >> level);
+                int mipHeight = Math.Max(1, height >> level);
+                var converter = Texture2DConverter.CreateForMipLevel(texture, level);
+                if (!converter.CanDecode())
+                    throw new NotSupportedException($"Unsupported preview texture format {texture.m_TextureFormat} on '{texture.m_Name}'.");
+                int mipBytes = checked(mipWidth * mipHeight * 4);
+                if (!TryDecodeTexture2D(converter, decoded.AsSpan(offset, mipBytes), texture.m_TextureFormat, texture.m_Name))
+                    throw new InvalidDataException($"Failed to decode {texture.m_TextureFormat} texture '{texture.m_Name}' mip {level}.");
+                offset += mipBytes;
             }
         }
         else
@@ -877,7 +894,7 @@ internal static partial class ShaderPreviewService
         Texture2DConverter.SwizzleRgbaBgra(decoded, decoded);
 
         bool srgb = linearColorSpace && texture.m_ColorSpace == 1 && !IsLinearOnlyTextureFormat(texture.m_TextureFormat);
-        return new ShaderPreviewTexture(width, height, MipCount: 1, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
+        return new ShaderPreviewTexture(width, height, MipCount: decodedMipCount, PreviewTextureFormat.Rgba8Unorm, BytesPerBlock: 4,
             BlockCompressed: false, decoded, filterMode, wrapU, aniso,
             mipBias, faces, Dimension: dimension, Srgb: srgb, WrapV: wrapV, WrapW: wrapW)
         {
@@ -915,44 +932,132 @@ internal static partial class ShaderPreviewService
             (version.Length > 0 && version[0] > 2017) ||
             (version.Length >= 2 && version[0] == 2017 && version[1] >= 3));
 
-    private static byte[] UnpackUnityCrunchedMip0(string name, byte[] data, int width, int height, int bytesPerBlock)
+    private static byte[] UnpackUnityCrunchedMips(string name, byte[] data, int width, int height, int mips, int bytesPerBlock)
     {
-        int columns = (Math.Max(1, width) + 3) / 4;
-        int rows = (Math.Max(1, height) + 3) / 4;
-        int expected = checked(columns * rows * bytesPerBlock);
-        if (expected > 128 * 1024 * 1024)
+        var mipLengths = new int[mips];
+        long total = 0;
+        for (int level = 0; level < mips; level++)
         {
-            throw new InvalidDataException($"UnityCrunch texture '{name}' exceeds the preview texture size limit.");
+            long columns = ((long)Math.Max(1, width >> level) + 3L) / 4L;
+            long rows = ((long)Math.Max(1, height >> level) + 3L) / 4L;
+            long mipLen = checked(columns * rows * bytesPerBlock);
+            if (mipLen <= 0 || mipLen > Array.MaxLength)
+            {
+                throw new InvalidDataException($"UnityCrunch texture '{name}' mip {level} exceeds the maximum managed buffer length.");
+            }
+            mipLengths[level] = (int)mipLen;
+            total = checked(total + mipLen);
         }
-        byte[]? mip0 = TextureDecoder.UnpackUnityCrunch(data);
-        if (mip0 == null || mip0.Length < expected)
+        if (total <= 0 || total > Array.MaxLength)
         {
-            throw new InvalidDataException($"Could not unpack UnityCrunch texture '{name}'.");
+            throw new InvalidDataException($"UnityCrunch texture '{name}' exceeds the maximum managed buffer length.");
         }
-        if (mip0.Length == expected)
+        var result = new byte[(int)total];
+        int offset = 0;
+        for (int level = 0; level < mipLengths.Length; level++)
         {
-            return mip0;
+            byte[]? mip = TextureDecoder.UnpackUnityCrunch(data, (uint)level);
+            if (mip == null || mip.Length != mipLengths[level])
+            {
+                throw new InvalidDataException($"Could not unpack UnityCrunch texture '{name}' at mip {level}.");
+            }
+            mip.CopyTo(result, offset);
+            offset += mip.Length;
         }
-        var trimmed = new byte[expected];
-        Buffer.BlockCopy(mip0, 0, trimmed, 0, expected);
-        return trimmed;
+        return result;
+    }
+
+    private static bool TryReadHighPrecisionFallback(
+        Texture2D texture,
+        int mips,
+        int filterMode,
+        int wrapU,
+        int wrapV,
+        int wrapW,
+        int aniso,
+        float mipBias,
+        string? assetCacheKey,
+        out ShaderPreviewTexture result)
+    {
+        result = default!;
+        if (texture.m_TextureFormat is not (
+            TextureFormat.ARGBFloat or TextureFormat.RGBFloat or TextureFormat.RGB9e5Float or TextureFormat.BC6H))
+        {
+            return false;
+        }
+        long totalBytes = 0;
+        for (int level = 0; level < mips; level++)
+        {
+            int expectedW = Math.Max(1, texture.m_Width >> level);
+            int expectedH = Math.Max(1, texture.m_Height >> level);
+            totalBytes = checked(totalBytes + (long)expectedW * expectedH * 16L);
+        }
+        if (totalBytes <= 0 || totalBytes > Array.MaxLength)
+        {
+            throw new InvalidDataException($"High-precision texture '{texture.m_Name}' exceeds the maximum managed buffer length.");
+        }
+
+        var pixels = new byte[(int)totalBytes];
+        int offset = 0;
+        for (int level = 0; level < mips; level++)
+        {
+            int expectedW = Math.Max(1, texture.m_Width >> level);
+            int expectedH = Math.Max(1, texture.m_Height >> level);
+            int mipBytes = checked(expectedW * expectedH * 16);
+            Span<float> mipFloats = MemoryMarshal.Cast<byte, float>(pixels.AsSpan(offset, mipBytes));
+            if (!HdrTextureExporter.TryDecodeLinearRgbaFloatInto(texture, mipFloats, out int w, out int h, flipVertical: false, mipLevel: level))
+            {
+                throw new InvalidDataException($"Could not preserve precision for '{texture.m_Name}' at mip {level}.");
+            }
+            if (w != expectedW || h != expectedH)
+            {
+                throw new InvalidDataException($"Unexpected decoded mip dimensions for '{texture.m_Name}' at mip {level}.");
+            }
+            offset += mipBytes;
+        }
+        result = new ShaderPreviewTexture(
+            texture.m_Width,
+            texture.m_Height,
+            mips,
+            PreviewTextureFormat.Rgba32Float,
+            16,
+            false,
+            pixels,
+            filterMode,
+            wrapU,
+            aniso,
+            mipBias,
+            Dimension: ShaderPreviewTextureDimension.Texture2D,
+            Srgb: false,
+            WrapV: wrapV,
+            WrapW: wrapW)
+        {
+            AssetCacheKey = assetCacheKey
+        };
+        return true;
     }
 
     private static byte[] UnpackCrunchedMips(string name, byte[] data, int width, int height, int mips, int bytesPerBlock)
     {
         var mipLengths = new int[mips];
+        long total = 0;
         for (int level = 0; level < mips; level++)
         {
-            int columns = (Math.Max(1, width >> level) + 3) / 4;
-            int rows = (Math.Max(1, height >> level) + 3) / 4;
-            mipLengths[level] = checked(columns * rows * bytesPerBlock);
+            long columns = ((long)Math.Max(1, width >> level) + 3L) / 4L;
+            long rows = ((long)Math.Max(1, height >> level) + 3L) / 4L;
+            long mipLen = checked(columns * rows * bytesPerBlock);
+            if (mipLen <= 0 || mipLen > Array.MaxLength)
+            {
+                throw new InvalidDataException($"Crunch texture '{name}' mip {level} exceeds the maximum managed buffer length.");
+            }
+            mipLengths[level] = (int)mipLen;
+            total = checked(total + mipLen);
         }
-        int total = mipLengths.Sum();
-        if (total > 128 * 1024 * 1024)
+        if (total <= 0 || total > Array.MaxLength)
         {
-            throw new InvalidDataException($"Crunch texture '{name}' exceeds the preview texture size limit.");
+            throw new InvalidDataException($"Crunch texture '{name}' exceeds the maximum managed buffer length.");
         }
-        var result = new byte[total];
+        var result = new byte[(int)total];
         int offset = 0;
         for (int level = 0; level < mipLengths.Length; level++)
         {

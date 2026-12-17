@@ -73,6 +73,58 @@ namespace AssetStudio
                 mipLevel);
         }
 
+        public static bool TryDecodeLinearRgbaFloatInto(
+            Texture2D? texture,
+            Span<float> destination,
+            out int width,
+            out int height,
+            bool flipVertical = true,
+            int mipLevel = 0)
+        {
+            width = 0;
+            height = 0;
+
+            if (texture == null || texture.m_Width <= 0 || texture.m_Height <= 0 || mipLevel < 0)
+            {
+                return false;
+            }
+
+            var rawBytes = TextureMipmapService.ReadMipRawBytes(texture, mipLevel, out var mipInfo);
+            if (rawBytes == null || mipInfo.Width <= 0 || mipInfo.Height <= 0)
+            {
+                return false;
+            }
+
+            width = mipInfo.Width;
+            height = mipInfo.Height;
+
+            long floatCountLong = (long)width * height * 4L;
+            if (floatCountLong <= 0 || floatCountLong > destination.Length)
+            {
+                width = 0;
+                height = 0;
+                return false;
+            }
+
+            bool decoded = DecodeFormatInto(
+                texture,
+                rawBytes,
+                destination.Slice(0, (int)floatCountLong),
+                width,
+                height,
+                flipVertical,
+                out _);
+
+            if (!decoded)
+            {
+                width = 0;
+                height = 0;
+                return false;
+            }
+
+            return true;
+        }
+
         public static bool TryDecodeLinearRgbaFloat(
             Texture2D? texture,
             out float[] rgbaFloats,
@@ -110,56 +162,14 @@ namespace AssetStudio
             }
 
             var output = new float[(int)floatCountLong];
-            bool preservedTrueFloatRange;
-            bool decoded;
-
-            switch (texture.m_TextureFormat)
-            {
-                case TextureFormat.RGBAFloat:
-                    decoded = DecodeRgbaFloat(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.ARGBFloat:
-                    decoded = DecodeArgbFloat(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.RGBFloat:
-                    decoded = DecodeRgbFloat(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.RGFloat:
-                    decoded = DecodeRgFloat(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.RFloat:
-                    decoded = DecodeRFloat(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.RGBAHalf:
-                    decoded = DecodeRgbaHalf(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.RGHalf:
-                    decoded = DecodeRgHalf(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.RHalf:
-                    decoded = DecodeRHalf(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.RGB9e5Float:
-                    decoded = DecodeRgb9e5Float(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                case TextureFormat.BC6H:
-                    decoded = DecodeBc6hUf16(rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = true;
-                    break;
-                default:
-                    decoded = DecodeViaConverterFallback(texture, rawBytes, output, width, height, flipVertical);
-                    preservedTrueFloatRange = false;
-                    break;
-            }
+            bool decoded = DecodeFormatInto(
+                texture,
+                rawBytes,
+                output,
+                width,
+                height,
+                flipVertical,
+                out bool preservedTrueFloatRange);
 
             if (!decoded)
             {
@@ -179,6 +189,53 @@ namespace AssetStudio
 
             rgbaFloats = output;
             return true;
+        }
+
+        private static bool DecodeFormatInto(
+            Texture2D texture,
+            byte[] rawBytes,
+            Span<float> output,
+            int width,
+            int height,
+            bool flipVertical,
+            out bool preservedTrueFloatRange)
+        {
+            switch (texture.m_TextureFormat)
+            {
+                case TextureFormat.RGBAFloat:
+                    preservedTrueFloatRange = true;
+                    return DecodeRgbaFloat(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.ARGBFloat:
+                    preservedTrueFloatRange = true;
+                    return DecodeArgbFloat(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RGBFloat:
+                    preservedTrueFloatRange = true;
+                    return DecodeRgbFloat(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RGFloat:
+                    preservedTrueFloatRange = true;
+                    return DecodeRgFloat(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RFloat:
+                    preservedTrueFloatRange = true;
+                    return DecodeRFloat(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RGBAHalf:
+                    preservedTrueFloatRange = true;
+                    return DecodeRgbaHalf(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RGHalf:
+                    preservedTrueFloatRange = true;
+                    return DecodeRgHalf(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RHalf:
+                    preservedTrueFloatRange = true;
+                    return DecodeRHalf(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RGB9e5Float:
+                    preservedTrueFloatRange = true;
+                    return DecodeRgb9e5Float(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.BC6H:
+                    preservedTrueFloatRange = true;
+                    return DecodeBc6hUf16(rawBytes, output, width, height, flipVertical);
+                default:
+                    preservedTrueFloatRange = false;
+                    return DecodeViaConverterFallback(texture, rawBytes, output, width, height, flipVertical);
+            }
         }
 
         public static void WriteExr(

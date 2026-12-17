@@ -93,5 +93,8 @@ namespace Texture2DDecoder
         [DllImport(T2DDll.DllName, CallingConvention = CallingConvention.Winapi)]
         private static extern void UnpackUnityCrunch(void* data, uint dataSize, out void* result, out uint resultSize);
 
+        [DllImport(T2DDll.DllName, CallingConvention = CallingConvention.Winapi)]
+        private static extern void UnpackUnityCrunchLevel(void* data, uint dataSize, uint mipLevel, out void* result, out uint resultSize);
+
     }
 }

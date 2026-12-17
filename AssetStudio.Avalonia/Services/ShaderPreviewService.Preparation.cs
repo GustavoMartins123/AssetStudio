@@ -223,20 +223,25 @@ internal static partial class ShaderPreviewService
                 : item.Pass))
             .ToArray();
         var allPassDefinitions = passes.Select(item => item.Pass).ToArray();
+        var enabledPassDefinitions = allPassDefinitions
+            .Where(pass => !IsShaderPassDisabled(material, pass.Name)
+                && !IsShaderPassDisabled(material, pass.LightMode))
+            .ToArray();
         int renderQueue = ResolveRenderQueue(material, subShader);
+        bool urpTransparent = pipelineProvider.Kind == RenderPipelineKind.Urp
+            && UrpRenderPipelineProvider.IsTransparentSurface(subShader, material, values, renderQueue);
         var hdrpColorPass = pipelineProvider.Kind == RenderPipelineKind.Hdrp
             ? (hdrpDecalProjector
-                ? HdrpRenderPipelineProvider.SelectDecalProjectorPass(reader.Name, allPassDefinitions, sceneOptions?.HdrpSettings)
-                : HdrpRenderPipelineProvider.SelectColorPass(reader.Name, allPassDefinitions, values, renderQueue, sceneOptions?.HdrpSettings))
+                ? HdrpRenderPipelineProvider.SelectDecalProjectorPass(reader.Name, enabledPassDefinitions, sceneOptions?.HdrpSettings)
+                : HdrpRenderPipelineProvider.SelectColorPass(reader.Name, enabledPassDefinitions, values, renderQueue, sceneOptions?.HdrpSettings))
             : null;
         var urpDecalPass = urpDecalProjector && pipelineProvider.Kind == RenderPipelineKind.Urp
-            ? UrpRenderPipelineProvider.SelectDecalProjectorPass(reader.Name, allPassDefinitions, sceneOptions?.UrpSettings, material)
+            ? UrpRenderPipelineProvider.SelectDecalProjectorPass(reader.Name, enabledPassDefinitions, sceneOptions?.UrpSettings, material)
             : null;
         bool rendering2D = sceneOptions is { UseUniversalPipeline: true, Use2DRenderer: true }
             && !urpDecalProjector
             && geometry != ShaderPreviewGeometry.Skybox;
-        var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(allPassDefinitions
-            .Where(p => !IsShaderPassDisabled(material, p.Name) && !IsShaderPassDisabled(material, p.LightMode))) : null;
+        var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(enabledPassDefinitions) : null;
         var materialKeywords = new HashSet<string>(material?.m_ValidKeywords ?? [], StringComparer.Ordinal);
         var enabled = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
         if (material == null)
@@ -329,7 +334,10 @@ internal static partial class ShaderPreviewService
             bool isColorPass = hdrpColorPass != null ? ReferenceEquals(definition, hdrpColorPass)
                 : urpDecalPass != null ? ReferenceEquals(definition, urpDecalPass)
                 : rendering2D ? ReferenceEquals(definition, renderer2DPass) : WithReaderLock(owner, () =>
-                pipelineProvider.IsColorPass(owner, definition, allPassDefinitions, lightingPass, lights.Count));
+                    pipelineProvider is UrpRenderPipelineProvider urp
+                        ? urp.IsColorPass(owner, definition, enabledPassDefinitions, lightingPass, lights.Count,
+                            sceneOptions?.UrpSettings, urpTransparent)
+                        : pipelineProvider.IsColorPass(owner, definition, enabledPassDefinitions, lightingPass, lights.Count));
             if (!isColorPass
                 || IsShaderPassDisabled(material, definition.Name)
                 || IsShaderPassDisabled(material, definition.LightMode))

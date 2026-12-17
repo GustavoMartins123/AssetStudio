@@ -210,6 +210,8 @@ namespace AssetStudio
                 bool enableInstancingVariants = false;
                 bool doubleSidedGI = false;
                 int customRenderQueue = 0;
+                var stringTags = Array.Empty<KeyValuePair<string, string>>();
+                var disabledPasses = Array.Empty<string>();
                 UnityPropertySheet? savedProperties = null;
 
                 for (int i = 1; i < nodes.Count; i++)
@@ -255,6 +257,12 @@ namespace AssetStudio
                             if ((nodes[i].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
                             i = nextSibling[i] - 1;
                             break;
+                        case "stringTagMap":
+                            stringTags = ReadStringMapStreaming(nodes, nextSibling, reader, ref i);
+                            break;
+                        case "disabledShaderPasses":
+                            disabledPasses = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            break;
                         case "m_SavedProperties":
                             savedProperties = ReadUnityPropertySheetStreaming(nodes, nextSibling, reader, ref i, reader.assetsFile);
                             break;
@@ -277,6 +285,8 @@ namespace AssetStudio
                 m_EnableInstancingVariants = enableInstancingVariants;
                 m_DoubleSidedGI = doubleSidedGI;
                 m_CustomRenderQueue = customRenderQueue;
+                stringTagMap = stringTags;
+                disabledShaderPasses = disabledPasses;
                 m_SavedProperties = savedProperties;
                 return true;
             }
@@ -320,6 +330,52 @@ namespace AssetStudio
         }
 
         private static string[] SplitShaderKeywords(string keywords) => keywords.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+
+        private static KeyValuePair<string, string>[] ReadStringMapStreaming(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            if (!TryBeginMap(nodes, nextSibling, reader, ref index, out int size, out int firstIndex, out int secondIndex, out bool align, out int mapEnd))
+            {
+                return Array.Empty<KeyValuePair<string, string>>();
+            }
+
+            index = mapEnd - 1;
+            if (size == 0)
+            {
+                if (align)
+                {
+                    reader.AlignStream();
+                }
+                return Array.Empty<KeyValuePair<string, string>>();
+            }
+
+            var result = new KeyValuePair<string, string>[size];
+            for (int j = 0; j < size; j++)
+            {
+                int keyIndex = firstIndex;
+                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref keyIndex, out string key, depth: 3))
+                {
+                    throw new InvalidDataException("Invalid stringTagMap key node.");
+                }
+
+                int valueIndex = secondIndex;
+                if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref valueIndex, out string value, depth: 3))
+                {
+                    throw new InvalidDataException("Invalid stringTagMap value node.");
+                }
+
+                result[j] = new KeyValuePair<string, string>(key, value);
+            }
+
+            if (align)
+            {
+                reader.AlignStream();
+            }
+            return result;
+        }
 
         private static UnityPropertySheet? ReadUnityPropertySheetStreaming(
             List<TypeTreeNode> nodes,

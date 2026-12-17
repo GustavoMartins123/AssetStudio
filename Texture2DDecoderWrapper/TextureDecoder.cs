@@ -838,9 +838,9 @@ namespace Texture2DDecoder
             return UnpackUnityCrunch(new ReadOnlySpan<byte>(data));
         }
 
-        public static byte[]? UnpackUnityCrunch(ReadOnlySpan<byte> data)
+        public static byte[]? UnpackUnityCrunch(ReadOnlySpan<byte> data, uint mipLevel = 0)
         {
-            if (!TryValidateCrunchHeader(data, mipLevel: 0u, isUnityCrunch: true))
+            if (!TryValidateCrunchHeader(data, mipLevel, isUnityCrunch: true))
             {
                 return null;
             }
@@ -850,7 +850,14 @@ namespace Texture2DDecoder
 
             fixed (byte* pData = &MemoryMarshal.GetReference(data))
             {
-                UnpackUnityCrunch(pData, (uint)data.Length, out pBuffer, out bufferSize);
+                if (mipLevel == 0)
+                {
+                    UnpackUnityCrunch(pData, (uint)data.Length, out pBuffer, out bufferSize);
+                }
+                else
+                {
+                    UnpackUnityCrunchLevel(pData, (uint)data.Length, mipLevel, out pBuffer, out bufferSize);
+                }
             }
 
             if (pBuffer == null)
