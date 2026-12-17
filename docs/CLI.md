@@ -54,6 +54,7 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `mod-conflicts <package1> <package2> [...] [--format text\|json]` | Detects overlapping modified file paths across two or more `.asmod` packages (`v0.22.0`). |
 | `mod-history [--verify] [--format text\|json] [--import-backups <dir>]` | Lists tracked asset edits and applied/restored mod packages from `mod-history.json`, with optional live on-disk SHA-256 verification and backup discovery (`v0.22.0`). |
 | `capture-keys <game-dir-or-exe> [options]` | Captures runtime decryption keys from a running game on Windows or Linux, probing candidate memory keys and IVs directly against encrypted bundle headers on disk (`v0.22.0`). |
+| `update [--check \| --apply] [--status] [--yes] [--prerelease] [--version <tag>] [--repo <owner/name>] [--format text\|json\|ndjson] [--json] [--ndjson]` | Checks GitHub Releases and performs SHA-256-verified, atomic self-updates of portable `AssetStudio.CLI` installations across Windows (`win-x64`, `win-arm64`), Linux (`linux-x64`, `linux-arm64`), and macOS (`osx-arm64`, `osx-x64`). |
 | `--type-tree <.tpk\|.json\|dir>` | Global read/inspect/export option loading external TypeTree schemas for stripped Unity files (`v0.22.0`). |
 | `--version` | Prints the CLI version and build revision (`release` or `dev+<commit>`). |
 | `--help` | Prints the usage. |
@@ -206,6 +207,23 @@ Files go to `<output>/<Type>/<name>.<ext>`. Both the CLI and GUI append the Path
 ### Interface-specific workflows
 
 Use the GUI for full Unity scene project export, C# project export, global search and interactive previews. The CLI provides build comparison through `compare`. Opening an individual file with `list`, `inspect`, `export` or `export-object` follows its external asset and Addressables catalog dependencies. Passing a folder selects that folder's contents.
+
+## Self-update
+
+Packaged portable installations of `AssetStudio.CLI` can check for and apply updates directly from GitHub Releases:
+
+```text
+AssetStudio.CLI update [--check | --apply] [--status] [--yes]
+    [--prerelease] [--version <tag>] [--repo <owner/name>]
+    [--format text|json|ndjson] [--json] [--ndjson]
+```
+
+- `--check` queries GitHub Releases without downloading or modifying local files (`exit 0` even when running from a local dev/read-only install, reporting `canSelfUpdate: false` with guidance).
+- `--status` inspects the local installation kind, runtime identifier, pending staged update, and last apply status completely offline (zero network calls).
+- Running `AssetStudio.CLI update` (or with `--apply` / `--yes`) downloads the matching archive for the current OS and CPU architecture (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`), verifies its SHA-256 digest against `SHA256SUMS.txt`, extracts with strict path confinement, and launches a detached applier script that swaps the directory atomically after the CLI exits and rolls back automatically on failure.
+- `--prerelease` includes prerelease tags when resolving the latest release; `--version <tag>` targets a specific tag (downgrades in place are refused); `--repo <owner/name>` overrides the default repository.
+- Local development builds (`bin/Debug`, `bin/Release`, or repository source trees) and read-only/macOS App Translocation paths refuse in-place replacement to protect your workspace.
+- `--json` emits one structured JSON object (`schemaVersion: 1`) on `stdout`; `--ndjson` streams `progress` records followed by a `summary` record on `stdout`.
 
 ## Exit codes and stream separation
 

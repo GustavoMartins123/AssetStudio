@@ -109,6 +109,10 @@ namespace AssetStudio.CLI
                 {
                     PrintExtractBundleHelp(stdout);
                 }
+                else if (CliUpdateCommand.TryPrintCommandHelp(command, stdout))
+                {
+                    return ExitSuccess;
+                }
                 else if (CliExternalMiddlewareCommands.TryPrintCommandHelp(command, stdout)
                     || CliPluginCommands.TryPrintCommandHelp(command, stdout)
                     || CliProfileCommands.TryPrintCommandHelp(command, stdout)
@@ -158,6 +162,11 @@ namespace AssetStudio.CLI
             if (string.Equals(command, "capture-keys", StringComparison.OrdinalIgnoreCase))
             {
                 return CliKeyCapture.Run(subArgs, stdout, stderr);
+            }
+
+            if (CliUpdateCommand.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int updateExitCode))
+            {
+                return updateExitCode;
             }
 
             if (string.Equals(command, "edit-text", StringComparison.OrdinalIgnoreCase))
@@ -1583,6 +1592,7 @@ namespace AssetStudio.CLI
             CliTransactionalEditCommands.WriteUsageSummary(writer);
             CliDiagnosticReportCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
+            writer.WriteLine($"  AssetStudio.CLI {CliUpdateCommand.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {CliSceneExport.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {ObjectExportUsage}");
             writer.WriteLine($"  AssetStudio.CLI {ExtractBundleUsage}");

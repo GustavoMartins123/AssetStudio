@@ -65,10 +65,10 @@ fi
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-echo "[smoke] Checking --help and export-scene --help..."
+echo "[smoke] Checking --help, export-scene --help, and update --help..."
 help_out="$("$cli_bin" --help)"
-if [[ "$help_out" != *"AssetStudio.CLI"* || "$help_out" != *"export-scene"* ]]; then
-  echo "--help output did not contain expected AssetStudio.CLI / export-scene usage." >&2
+if [[ "$help_out" != *"AssetStudio.CLI"* || "$help_out" != *"export-scene"* || "$help_out" != *"update"* ]]; then
+  echo "--help output did not contain expected AssetStudio.CLI / export-scene / update usage." >&2
   exit 1
 fi
 scene_help_out="$("$cli_bin" export-scene --help)"
@@ -76,6 +76,21 @@ if [[ "$scene_help_out" != *"unity-project"* ]]; then
   echo "export-scene --help output missing unity-project description." >&2
   exit 1
 fi
+update_help_out="$("$cli_bin" update --help)"
+if [[ "$update_help_out" != *"--check"* || "$update_help_out" != *"--status"* ]]; then
+  echo "update --help output missing --check / --status options." >&2
+  exit 1
+fi
+
+echo "[smoke] Checking offline update --status --json..."
+update_status_json="$("$cli_bin" update --status --json)"
+python3 - "$update_status_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["schemaVersion"] == 1, data
+assert data["status"] == "status", data
+assert data["currentVersion"].startswith("v"), data
+PY
 
 echo "[smoke] Checking --version..."
 ver_out="$("$cli_bin" --version)"

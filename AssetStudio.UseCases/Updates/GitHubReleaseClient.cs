@@ -15,6 +15,8 @@ public interface IGitHubReleaseClient
 {
     Task<GitHubReleaseInfo?> GetLatestReleaseAsync(bool includePrereleases, CancellationToken cancellationToken = default);
 
+    Task<GitHubReleaseInfo?> GetReleaseByTagAsync(string tagOrVersion, CancellationToken cancellationToken = default);
+
     Task<string> DownloadTextAsync(string url, CancellationToken cancellationToken = default);
 
     Task DownloadFileAsync(
@@ -94,7 +96,9 @@ public sealed class GitHubReleaseClient : IGitHubReleaseClient, IDisposable
         if (document.RootElement.ValueKind == JsonValueKind.Object)
         {
             var single = ParseReleaseElement(document.RootElement);
-            return single != null && !single.IsDraft ? single : null;
+            return single != null && !single.IsDraft && (includePrereleases || !single.IsPrerelease)
+                ? single
+                : null;
         }
 
         if (document.RootElement.ValueKind == JsonValueKind.Array)
@@ -123,6 +127,83 @@ public sealed class GitHubReleaseClient : IGitHubReleaseClient, IDisposable
         }
 
         return null;
+    }
+
+    public async Task<GitHubReleaseInfo?> GetReleaseByTagAsync(string tagOrVersion, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(tagOrVersion))
+        {
+            throw new ArgumentException("Release tag or version is required.", nameof(tagOrVersion));
+        }
+
+        var trimmed = tagOrVersion.Trim();
+        if (!IsSafeTagToken(trimmed))
+        {
+            throw new ArgumentException($"Invalid release tag or version '{tagOrVersion}'.", nameof(tagOrVersion));
+        }
+
+        var candidates = new List<string>(2);
+        if (SemanticVersion.TryParse(trimmed, out var parsed) && parsed != null)
+        {
+            var prefixed = parsed.PrefixedString;
+            candidates.Add(prefixed);
+            if (!string.Equals(prefixed, trimmed, StringComparison.Ordinal))
+            {
+                candidates.Add(trimmed);
+            }
+        }
+        else
+        {
+            candidates.Add(trimmed);
+        }
+
+        foreach (var candidate in candidates)
+        {
+            var relative = $"repos/{_owner}/{_repository}/releases/tags/{Uri.EscapeDataString(candidate)}";
+            var requestUri = new Uri(_apiBaseUri, relative);
+            ValidateUri(requestUri);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+            using var response = await _httpClient.GetAsync(requestUri, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                continue;
+            }
+
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token).ConfigureAwait(false);
+
+            var release = ParseReleaseElement(document.RootElement);
+            return release != null && !release.IsDraft ? release : null;
+        }
+
+        return null;
+    }
+
+    private static bool IsSafeTagToken(string tag)
+    {
+        if (tag.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        for (var i = 0; i < tag.Length; i++)
+        {
+            var c = tag[i];
+            var ok = (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || c is '.' or '-' or '_' or '+';
+            if (!ok)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public async Task<string> DownloadTextAsync(string url, CancellationToken cancellationToken = default)

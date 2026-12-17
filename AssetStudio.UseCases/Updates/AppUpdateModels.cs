@@ -11,12 +11,21 @@ namespace AssetStudio.Updates;
 public enum AppUpdateInstallKind
 {
     WindowsPortableZip,
+    WindowsPortableTarGz,
     LinuxAppImage,
     LinuxPortableTarGz,
     LinuxDebianPackage,
+    MacOsAppBundle,
+    MacOsPortableTarGz,
     ReadOnlyInstallation,
     DevelopmentBuild,
     Unsupported
+}
+
+public enum AppUpdateProductKind
+{
+    Avalonia,
+    Cli
 }
 
 public enum AppUpdateCheckStatus
@@ -65,20 +74,38 @@ public sealed record AppUpdateAssetSelection(
 
 public sealed class AppUpdateEnvironment
 {
+    public AppUpdateProductKind ProductKind { get; init; } = AppUpdateProductKind.Avalonia;
+    public bool IsCli => ProductKind == AppUpdateProductKind.Cli;
     public required SemanticVersion CurrentVersion { get; init; }
     public required string InstallDirectory { get; init; }
     public required string ExecutablePath { get; init; }
     public string? AppImagePath { get; init; }
+    public string? AppBundlePath { get; init; }
     public required string UpdatesRootDirectory { get; init; }
     public required AppUpdateInstallKind InstallKind { get; init; }
     public bool IsWindows { get; init; }
     public bool IsLinux { get; init; }
+    public bool IsMacOS { get; init; }
+    public Architecture ProcessArchitecture { get; init; } = Architecture.X64;
     public int CurrentProcessId { get; init; }
+
+    public string? RuntimeIdentifier =>
+        AppUpdateEnvironmentDetector.ResolveRuntimeIdentifier(IsWindows, IsLinux, IsMacOS, ProcessArchitecture);
 
     public bool SupportsAtomicSelfUpdate =>
         InstallKind is AppUpdateInstallKind.WindowsPortableZip
+            or AppUpdateInstallKind.WindowsPortableTarGz
             or AppUpdateInstallKind.LinuxAppImage
-            or AppUpdateInstallKind.LinuxPortableTarGz;
+            or AppUpdateInstallKind.LinuxPortableTarGz
+            or AppUpdateInstallKind.MacOsAppBundle
+            or AppUpdateInstallKind.MacOsPortableTarGz;
+
+    public string? EffectiveTargetInstallPath => InstallKind switch
+    {
+        AppUpdateInstallKind.LinuxAppImage => AppImagePath,
+        AppUpdateInstallKind.MacOsAppBundle => AppBundlePath,
+        _ => InstallDirectory
+    };
 
     public string PendingManifestPath => Path.Combine(UpdatesRootDirectory, "pending-update.json");
     public string ApplyStatePath => Path.Combine(UpdatesRootDirectory, "update-state.json");
@@ -89,9 +116,18 @@ public sealed class AppUpdateEnvironment
     public string InstallKindDisplayName => InstallKind switch
     {
         AppUpdateInstallKind.WindowsPortableZip => "Windows Portable",
+        AppUpdateInstallKind.WindowsPortableTarGz => "Windows Portable (ARM64)",
         AppUpdateInstallKind.LinuxAppImage => "Linux AppImage",
-        AppUpdateInstallKind.LinuxPortableTarGz => "Linux Portable",
+        AppUpdateInstallKind.LinuxPortableTarGz => ProcessArchitecture == Architecture.Arm64
+            ? "Linux Portable (ARM64)"
+            : "Linux Portable",
         AppUpdateInstallKind.LinuxDebianPackage => "Linux Debian Package (.deb)",
+        AppUpdateInstallKind.MacOsAppBundle => ProcessArchitecture == Architecture.Arm64
+            ? "macOS App Bundle (Apple Silicon)"
+            : "macOS App Bundle (Intel)",
+        AppUpdateInstallKind.MacOsPortableTarGz => ProcessArchitecture == Architecture.Arm64
+            ? "macOS Portable (Apple Silicon)"
+            : "macOS Portable (Intel)",
         AppUpdateInstallKind.ReadOnlyInstallation => "Read-only Installation",
         AppUpdateInstallKind.DevelopmentBuild => "Development Build",
         _ => "Unsupported Platform"
@@ -195,19 +231,44 @@ public static class AppUpdateEnvironmentDetector
     public const string DefaultRepositoryName = "AssetStudio";
 
     public static AppUpdateEnvironment DetectCurrent(string currentVersionText)
+        => DetectCurrent(currentVersionText, AppUpdateProductKind.Avalonia);
+
+    public static AppUpdateEnvironment DetectCurrent(
+        string currentVersionText,
+        AppUpdateProductKind productKind)
     {
         var currentVersion = SemanticVersion.TryParse(currentVersionText, out var parsed) && parsed != null
             ? parsed
-            : new SemanticVersion(0, 24, 0);
+            : new SemanticVersion(0, 25, 1);
 
         var isWindows = OperatingSystem.IsWindows();
         var isLinux = OperatingSystem.IsLinux();
+        var isMacOS = OperatingSystem.IsMacOS();
+        var architecture = RuntimeInformation.ProcessArchitecture;
         var baseDir = TrimTrailingSeparators(AppContext.BaseDirectory);
-        var exePath = Environment.ProcessPath ?? Path.Combine(baseDir, isWindows ? "AssetStudio.Avalonia.exe" : "AssetStudio.Avalonia");
-        var appImageEnv = isLinux ? Environment.GetEnvironmentVariable("APPIMAGE") : null;
+        var defaultExecutableName = productKind == AppUpdateProductKind.Cli
+            ? (isWindows ? "AssetStudio.CLI.exe" : "AssetStudio.CLI")
+            : (isWindows ? "AssetStudio.Avalonia.exe" : "AssetStudio.Avalonia");
+        var exePath = Environment.ProcessPath ?? Path.Combine(baseDir, defaultExecutableName);
+        var appImageEnv = isLinux && productKind != AppUpdateProductKind.Cli
+            ? Environment.GetEnvironmentVariable("APPIMAGE")
+            : null;
+        var appBundlePath = isMacOS && productKind == AppUpdateProductKind.Avalonia
+            ? TryResolveMacOsAppBundlePath(baseDir, exePath)
+            : null;
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData))
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            localAppData = !string.IsNullOrWhiteSpace(userProfile)
+                ? Path.Combine(userProfile, ".local", "share")
+                : Path.GetTempPath();
+        }
+
         var updatesRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AssetStudio",
+            localAppData,
+            productKind == AppUpdateProductKind.Cli ? "AssetStudio.CLI" : "AssetStudio",
             "Updates");
 
         return Detect(
@@ -218,8 +279,12 @@ public static class AppUpdateEnvironmentDetector
             updatesRootDirectory: updatesRoot,
             isWindows: isWindows,
             isLinux: isLinux,
-            isX64: RuntimeInformation.ProcessArchitecture == Architecture.X64,
-            processId: Environment.ProcessId);
+            isX64: architecture == Architecture.X64,
+            processId: Environment.ProcessId,
+            productKind: productKind,
+            architecture: architecture,
+            isMacOS: isMacOS,
+            appBundlePath: appBundlePath);
     }
 
     public static AppUpdateEnvironment Detect(
@@ -233,51 +298,235 @@ public static class AppUpdateEnvironmentDetector
         bool isX64 = true,
         int? processId = null,
         bool? isDevelopmentBuildOverride = null,
-        bool? isWritableOverride = null)
+        bool? isWritableOverride = null,
+        AppUpdateProductKind productKind = AppUpdateProductKind.Avalonia,
+        Architecture? architecture = null,
+        bool isMacOS = false,
+        string? appBundlePath = null)
     {
         ArgumentNullException.ThrowIfNull(currentVersion);
-        var normalizedInstallDir = NormalizeTargetPath(installDirectory, isLinux);
+        var resolvedArchitecture = architecture ?? (isX64 ? Architecture.X64 : Architecture.X86);
+        var targetIsUnix = isLinux || isMacOS;
+        var normalizedInstallDir = NormalizeTargetPath(installDirectory, targetIsUnix);
         var normalizedUpdatesRoot = Path.GetFullPath(updatesRootDirectory);
-        var normalizedAppImage = string.IsNullOrWhiteSpace(appImagePath)
+
+        // The CLI is distributed as a standalone portable archive, never as an AppImage, .deb, or .app bundle.
+        // Do not let a parent GUI launch environment redirect CLI updates to the GUI package.
+        var normalizedAppImage = productKind == AppUpdateProductKind.Cli || string.IsNullOrWhiteSpace(appImagePath)
             ? null
-            : NormalizeTargetPath(appImagePath, isLinux);
+            : NormalizeTargetPath(appImagePath, targetIsUnix);
+
+        var defaultExeName = productKind == AppUpdateProductKind.Cli
+            ? (isWindows ? "AssetStudio.CLI.exe" : "AssetStudio.CLI")
+            : (isWindows ? "AssetStudio.Avalonia.exe" : "AssetStudio.Avalonia");
+        var normalizedExecutablePath = string.IsNullOrWhiteSpace(executablePath)
+            ? Path.Combine(normalizedInstallDir, defaultExeName)
+            : NormalizeTargetPath(executablePath, targetIsUnix);
+
+        var rawAppBundle = isMacOS && productKind == AppUpdateProductKind.Avalonia
+            ? (!string.IsNullOrWhiteSpace(appBundlePath)
+                ? appBundlePath
+                : TryResolveMacOsAppBundlePath(normalizedInstallDir, normalizedExecutablePath))
+            : null;
+        var normalizedAppBundle = string.IsNullOrWhiteSpace(rawAppBundle)
+            ? null
+            : NormalizeTargetPath(rawAppBundle, targetIsUnix);
 
         var isDevBuild = isDevelopmentBuildOverride ?? LooksLikeDevelopmentBuild(normalizedInstallDir);
         var installKind = ResolveInstallKind(
             normalizedInstallDir,
             normalizedAppImage,
+            normalizedAppBundle,
             isWindows,
             isLinux,
-            isX64,
+            isMacOS,
+            resolvedArchitecture,
+            productKind,
             isDevBuild,
             isWritableOverride);
 
         return new AppUpdateEnvironment
         {
+            ProductKind = productKind,
             CurrentVersion = currentVersion,
             InstallDirectory = normalizedInstallDir,
-            ExecutablePath = string.IsNullOrWhiteSpace(executablePath)
-                ? Path.Combine(normalizedInstallDir, isWindows ? "AssetStudio.Avalonia.exe" : "AssetStudio.Avalonia")
-                : NormalizeTargetPath(executablePath, isLinux),
+            ExecutablePath = normalizedExecutablePath,
             AppImagePath = normalizedAppImage,
+            AppBundlePath = normalizedAppBundle,
             UpdatesRootDirectory = normalizedUpdatesRoot,
             InstallKind = installKind,
             IsWindows = isWindows,
             IsLinux = isLinux,
+            IsMacOS = isMacOS,
+            ProcessArchitecture = resolvedArchitecture,
             CurrentProcessId = processId ?? Environment.ProcessId
         };
+    }
+
+    public static string? ResolveRuntimeIdentifier(bool isWindows, bool isLinux, bool isMacOS, Architecture architecture)
+    {
+        if (isMacOS)
+        {
+            return architecture switch
+            {
+                Architecture.Arm64 => "osx-arm64",
+                Architecture.X64 => "osx-x64",
+                _ => null
+            };
+        }
+
+        if (isLinux)
+        {
+            return architecture switch
+            {
+                Architecture.X64 => "linux-x64",
+                Architecture.Arm64 => "linux-arm64",
+                _ => null
+            };
+        }
+
+        if (isWindows)
+        {
+            return architecture switch
+            {
+                Architecture.X64 => "win-x64",
+                Architecture.Arm64 => "win-arm64",
+                _ => null
+            };
+        }
+
+        return null;
+    }
+
+    internal static string? TryResolveMacOsAppBundlePath(string installDirectory, string? executablePath)
+    {
+        var fromDir = ExtractMacOsAppBundleRoot(installDirectory);
+        if (!string.IsNullOrWhiteSpace(fromDir))
+        {
+            return fromDir;
+        }
+
+        return string.IsNullOrWhiteSpace(executablePath)
+            ? null
+            : ExtractMacOsAppBundleRoot(executablePath);
+    }
+
+    private static string? ExtractMacOsAppBundleRoot(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        var normalized = TrimTrailingSeparators(path.Replace('\\', '/'));
+        const string marker = ".app/Contents/MacOS";
+        var idx = normalized.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx <= 0)
+        {
+            return null;
+        }
+
+        var endOfBundle = idx + 4; // include ".app"
+        var afterMarker = idx + marker.Length;
+        if (afterMarker < normalized.Length && normalized[afterMarker] != '/')
+        {
+            return null;
+        }
+
+        return normalized[..endOfBundle];
+    }
+
+    private static bool LooksLikeReadOnlyMacOsLocation(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        return normalized.Contains("/AppTranslocation/", StringComparison.OrdinalIgnoreCase);
     }
 
     private static AppUpdateInstallKind ResolveInstallKind(
         string installDirectory,
         string? appImagePath,
+        string? appBundlePath,
         bool isWindows,
         bool isLinux,
-        bool isX64,
+        bool isMacOS,
+        Architecture architecture,
+        AppUpdateProductKind productKind,
         bool isDevBuild,
         bool? isWritableOverride)
     {
-        if (!isX64 || (!isWindows && !isLinux))
+        if (!isWindows && !isLinux && !isMacOS)
+        {
+            return AppUpdateInstallKind.Unsupported;
+        }
+
+        if (productKind == AppUpdateProductKind.Cli)
+        {
+            if (ResolveRuntimeIdentifier(isWindows, isLinux, isMacOS, architecture) == null)
+            {
+                return AppUpdateInstallKind.Unsupported;
+            }
+
+            if (isDevBuild)
+            {
+                return AppUpdateInstallKind.DevelopmentBuild;
+            }
+
+            if (isMacOS && LooksLikeReadOnlyMacOsLocation(installDirectory))
+            {
+                return AppUpdateInstallKind.ReadOnlyInstallation;
+            }
+
+            var cliParent = Path.GetDirectoryName(installDirectory);
+            var canSwapCliDir = isWritableOverride ?? (CanWriteToDirectory(installDirectory) && !string.IsNullOrEmpty(cliParent) && CanWriteToDirectory(cliParent));
+            if (!canSwapCliDir)
+            {
+                return AppUpdateInstallKind.ReadOnlyInstallation;
+            }
+
+            return isWindows
+                ? (architecture == Architecture.Arm64
+                    ? AppUpdateInstallKind.WindowsPortableTarGz
+                    : AppUpdateInstallKind.WindowsPortableZip)
+                : isLinux
+                    ? AppUpdateInstallKind.LinuxPortableTarGz
+                    : AppUpdateInstallKind.MacOsPortableTarGz;
+        }
+
+        if (isMacOS)
+        {
+            if (architecture is not (Architecture.Arm64 or Architecture.X64))
+            {
+                return AppUpdateInstallKind.Unsupported;
+            }
+
+            if (isDevBuild)
+            {
+                return AppUpdateInstallKind.DevelopmentBuild;
+            }
+
+            if (!string.IsNullOrWhiteSpace(appBundlePath))
+            {
+                if (LooksLikeReadOnlyMacOsLocation(appBundlePath))
+                {
+                    return AppUpdateInstallKind.ReadOnlyInstallation;
+                }
+
+                var bundleParent = Path.GetDirectoryName(appBundlePath);
+                var canSwapBundle = isWritableOverride ?? (CanWriteToDirectory(appBundlePath) && !string.IsNullOrEmpty(bundleParent) && CanWriteToDirectory(bundleParent));
+                return canSwapBundle ? AppUpdateInstallKind.MacOsAppBundle : AppUpdateInstallKind.ReadOnlyInstallation;
+            }
+
+            if (LooksLikeReadOnlyMacOsLocation(installDirectory))
+            {
+                return AppUpdateInstallKind.ReadOnlyInstallation;
+            }
+
+            var macParent = Path.GetDirectoryName(installDirectory);
+            var canSwapMacDir = isWritableOverride ?? (CanWriteToDirectory(installDirectory) && !string.IsNullOrEmpty(macParent) && CanWriteToDirectory(macParent));
+            return canSwapMacDir ? AppUpdateInstallKind.MacOsPortableTarGz : AppUpdateInstallKind.ReadOnlyInstallation;
+        }
+
+        if (architecture != Architecture.X64)
         {
             return AppUpdateInstallKind.Unsupported;
         }
@@ -331,6 +580,7 @@ public static class AppUpdateEnvironmentDetector
             for (var depth = 0; depth < 6 && current != null; depth++, current = current.Parent)
             {
                 if (File.Exists(Path.Combine(current.FullName, "AssetStudio.Avalonia.csproj"))
+                    || File.Exists(Path.Combine(current.FullName, "AssetStudio.CLI.csproj"))
                     || File.Exists(Path.Combine(current.FullName, "AssetStudio.sln")))
                 {
                     return true;
@@ -376,9 +626,9 @@ public static class AppUpdateEnvironmentDetector
         }
     }
 
-    private static string NormalizeTargetPath(string path, bool targetIsLinux)
+    private static string NormalizeTargetPath(string path, bool targetIsUnix)
     {
-        if (targetIsLinux && !OperatingSystem.IsLinux() && path.StartsWith('/'))
+        if (targetIsUnix && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() && path.StartsWith('/'))
         {
             return TrimTrailingSeparators(path.Replace('\\', '/'));
         }

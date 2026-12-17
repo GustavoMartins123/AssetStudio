@@ -65,6 +65,31 @@ public sealed class AppUpdateAndAtomicApplyTests
         var handler = new StubHttpMessageHandler(request =>
         {
             var url = request.RequestUri!.AbsoluteUri;
+            if (url.EndsWith("/releases/tags/v0.25.0", StringComparison.Ordinal))
+            {
+                const string tagJson = """
+                {
+                  "tag_name": "v0.25.0",
+                  "name": "AssetStudio v0.25.0",
+                  "body": "Tagged release",
+                  "html_url": "https://github.com/GustavoMartins123/AssetStudio/releases/tag/v0.25.0",
+                  "prerelease": false,
+                  "draft": false,
+                  "published_at": "2026-12-10T10:00:00Z",
+                  "assets": []
+                }
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(tagJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (url.Contains("/releases/tags/", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
             if (url.EndsWith("/releases/latest", StringComparison.Ordinal))
             {
                 const string latestJson = """
@@ -143,6 +168,13 @@ public sealed class AppUpdateAndAtomicApplyTests
         Assert.NotNull(withPre);
         Assert.Equal("0.26.0-rc.1", withPre!.Version.NormalizedString);
         Assert.True(withPre.IsPrerelease);
+
+        var byTag = await client.GetReleaseByTagAsync("0.25.0");
+        Assert.NotNull(byTag);
+        Assert.Equal("v0.25.0", byTag!.TagName);
+
+        var missingTag = await client.GetReleaseByTagAsync("0.99.9");
+        Assert.Null(missingTag);
 
         // Enforce HTTPS and trusted hosts for download calls.
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -869,6 +901,20 @@ public sealed class AppUpdateAndAtomicApplyTests
         {
             GetLatestCallCount++;
             return Task.FromResult(Release);
+        }
+
+        public Task<GitHubReleaseInfo?> GetReleaseByTagAsync(string tagOrVersion, CancellationToken cancellationToken = default)
+        {
+            GetLatestCallCount++;
+            if (Release != null
+                && SemanticVersion.TryParse(tagOrVersion, out var parsed)
+                && parsed != null
+                && parsed == Release.Version)
+            {
+                return Task.FromResult<GitHubReleaseInfo?>(Release);
+            }
+
+            return Task.FromResult<GitHubReleaseInfo?>(null);
         }
 
         public Task<string> DownloadTextAsync(string url, CancellationToken cancellationToken = default)

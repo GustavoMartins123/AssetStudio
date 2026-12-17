@@ -122,6 +122,11 @@ public static class AppUpdatePackageManager
         var checksumsAsset = release.Assets.FirstOrDefault(static a =>
             string.Equals(a.Name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase));
 
+        if (environment.ProductKind == AppUpdateProductKind.Cli)
+        {
+            return SelectCliAssetForEnvironment(release, environment, checksumsAsset);
+        }
+
         switch (environment.InstallKind)
         {
             case AppUpdateInstallKind.WindowsPortableZip:
@@ -187,6 +192,53 @@ public static class AppUpdatePackageManager
                         GuidanceMessage: $"Release {release.TagName} does not contain a Linux x64 portable package ({exact}).");
             }
 
+            case AppUpdateInstallKind.MacOsAppBundle:
+            {
+                var rid = environment.RuntimeIdentifier ?? "osx-arm64";
+                var exact = $"AssetStudio-{rid}-{version}.app.tar.gz";
+                var prefix = $"AssetStudio-{rid}-";
+                var asset = FindAsset(release.Assets, exact, name =>
+                    name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    && name.EndsWith(".app.tar.gz", StringComparison.OrdinalIgnoreCase));
+                return asset != null
+                    ? new AppUpdateAssetSelection(
+                        environment.InstallKind,
+                        CanSelfUpdateInPlace: true,
+                        TargetAsset: asset,
+                        ChecksumsAsset: checksumsAsset,
+                        GuidanceMessage: $"Ready to download and stage macOS app bundle update ({rid}).")
+                    : new AppUpdateAssetSelection(
+                        environment.InstallKind,
+                        CanSelfUpdateInPlace: false,
+                        TargetAsset: null,
+                        ChecksumsAsset: checksumsAsset,
+                        GuidanceMessage: $"Release {release.TagName} does not contain a macOS {rid} app bundle package ({exact}).");
+            }
+
+            case AppUpdateInstallKind.MacOsPortableTarGz:
+            {
+                var rid = environment.RuntimeIdentifier ?? "osx-arm64";
+                var exact = $"AssetStudio-{rid}-{version}.tar.gz";
+                var prefix = $"AssetStudio-{rid}-";
+                var asset = FindAsset(release.Assets, exact, name =>
+                    name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    && name.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase)
+                    && !name.EndsWith(".app.tar.gz", StringComparison.OrdinalIgnoreCase));
+                return asset != null
+                    ? new AppUpdateAssetSelection(
+                        environment.InstallKind,
+                        CanSelfUpdateInPlace: true,
+                        TargetAsset: asset,
+                        ChecksumsAsset: checksumsAsset,
+                        GuidanceMessage: $"Ready to download and stage macOS portable update ({rid}).")
+                    : new AppUpdateAssetSelection(
+                        environment.InstallKind,
+                        CanSelfUpdateInPlace: false,
+                        TargetAsset: null,
+                        ChecksumsAsset: checksumsAsset,
+                        GuidanceMessage: $"Release {release.TagName} does not contain a macOS {rid} portable package ({exact}).");
+            }
+
             case AppUpdateInstallKind.LinuxDebianPackage:
             {
                 var exact = $"assetstudio_{version}_amd64.deb";
@@ -225,6 +277,29 @@ public static class AppUpdatePackageManager
                     ChecksumsAsset: checksumsAsset,
                     GuidanceMessage: "Automatic in-place update is not supported on this platform. Please download the update from the GitHub release page.");
         }
+    }
+
+    public static GitHubReleaseAsset? SelectCliAsset(
+        GitHubReleaseInfo release,
+        string? runtimeIdentifier)
+    {
+        ArgumentNullException.ThrowIfNull(release);
+        if (string.IsNullOrWhiteSpace(runtimeIdentifier))
+        {
+            return null;
+        }
+
+        var rid = runtimeIdentifier.Trim().ToLowerInvariant();
+        var version = release.Version.NormalizedString;
+        var extension = rid == "win-x64" ? ".zip" : ".tar.gz";
+        var exact = $"AssetStudio.CLI-{rid}-{version}{extension}";
+        var versionedPrefix = $"AssetStudio.CLI-{rid}-";
+        var unversionedExact = $"AssetStudio.CLI-{rid}{extension}";
+
+        return FindAsset(release.Assets, exact, name =>
+            (name.StartsWith(versionedPrefix, StringComparison.OrdinalIgnoreCase)
+                && name.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+            || string.Equals(name, unversionedExact, StringComparison.OrdinalIgnoreCase));
     }
 
     public static async Task<StagedUpdateManifest> DownloadAndStageUpdateAsync(
@@ -319,21 +394,49 @@ public static class AppUpdatePackageManager
             else if (environment.InstallKind == AppUpdateInstallKind.WindowsPortableZip)
             {
                 ExtractZipWithPathConfinement(downloadedFilePath, extractedRootDir, cancellationToken);
-                UnwrapSingleTopLevelDirectoryIfNeeded(extractedRootDir, "AssetStudio.Avalonia.exe");
-                var exePath = LocateRequiredExecutable(extractedRootDir, "AssetStudio.Avalonia.exe");
+                var expectedExecutableName = GetExpectedExecutableName(environment);
+                UnwrapSingleTopLevelDirectoryIfNeeded(extractedRootDir, expectedExecutableName);
+                var exePath = LocateRequiredExecutable(extractedRootDir, expectedExecutableName);
                 executableRelativePath = Path.GetRelativePath(extractedRootDir, exePath);
                 stagedPayloadRelativeOrFinal = Path.Combine(stagingVersionDir, "payload");
                 targetInstallPath = environment.InstallDirectory;
             }
-            else if (environment.InstallKind == AppUpdateInstallKind.LinuxPortableTarGz)
+            else if (environment.InstallKind is AppUpdateInstallKind.WindowsPortableTarGz
+                or AppUpdateInstallKind.LinuxPortableTarGz
+                or AppUpdateInstallKind.MacOsPortableTarGz)
             {
                 ExtractTarGzWithPathConfinement(downloadedFilePath, extractedRootDir, cancellationToken);
-                UnwrapSingleTopLevelDirectoryIfNeeded(extractedRootDir, "AssetStudio.Avalonia");
-                var exePath = LocateRequiredExecutable(extractedRootDir, "AssetStudio.Avalonia");
+                var expectedExecutableName = GetExpectedExecutableName(environment);
+                UnwrapSingleTopLevelDirectoryIfNeeded(extractedRootDir, expectedExecutableName);
+                var exePath = LocateRequiredExecutable(extractedRootDir, expectedExecutableName);
                 EnsureUnixExecutablePermission(exePath);
-                executableRelativePath = Path.GetRelativePath(extractedRootDir, exePath);
+                if (!environment.IsCli)
+                {
+                    EnsureUnixExecutableIfExists(Path.Combine(extractedRootDir, "launch-assetstudio.sh"));
+                }
+
+                var relativeExe = Path.GetRelativePath(extractedRootDir, exePath);
+                executableRelativePath = environment.IsWindows ? relativeExe : relativeExe.Replace('\\', '/');
                 stagedPayloadRelativeOrFinal = Path.Combine(stagingVersionDir, "payload");
                 targetInstallPath = environment.InstallDirectory;
+            }
+            else if (environment.InstallKind == AppUpdateInstallKind.MacOsAppBundle)
+            {
+                ExtractTarGzWithPathConfinement(downloadedFilePath, extractedRootDir, cancellationToken);
+                UnwrapMacOsAppBundleIfNeeded(extractedRootDir);
+                var infoPlistPath = Path.Combine(extractedRootDir, "Contents", "Info.plist");
+                if (!File.Exists(infoPlistPath))
+                {
+                    throw new InvalidDataException("Staged macOS .app bundle archive is missing 'Contents/Info.plist'.");
+                }
+
+                var exePath = LocateRequiredExecutable(extractedRootDir, Path.Combine("Contents", "MacOS", "AssetStudio.Avalonia"));
+                EnsureUnixExecutablePermission(exePath);
+                EnsureUnixExecutableIfExists(Path.Combine(extractedRootDir, "Contents", "MacOS", "launch-assetstudio.sh"));
+                executableRelativePath = Path.GetRelativePath(extractedRootDir, exePath).Replace('\\', '/');
+                stagedPayloadRelativeOrFinal = Path.Combine(stagingVersionDir, "payload");
+                targetInstallPath = environment.AppBundlePath
+                    ?? throw new InvalidOperationException("macOS .app bundle path is unavailable for MacOsAppBundle update.");
             }
             else
             {
@@ -372,7 +475,9 @@ public static class AppUpdatePackageManager
             progress?.Report(new AppUpdateDownloadProgress(
                 selection.TargetAsset.SizeBytes,
                 selection.TargetAsset.SizeBytes > 0 ? selection.TargetAsset.SizeBytes : null,
-                $"Update {release.Version.PrefixedString} staged and verified. Ready to restart."));
+                environment.IsCli
+                    ? $"Update {release.Version.PrefixedString} staged and verified."
+                    : $"Update {release.Version.PrefixedString} staged and verified. Ready to restart."));
 
             return manifest;
         }
@@ -408,6 +513,23 @@ public static class AppUpdatePackageManager
                 return null;
             }
 
+            if (string.IsNullOrWhiteSpace(manifest.TargetInstallPath))
+            {
+                return null;
+            }
+
+            var expectedTargetPath = environment.EffectiveTargetInstallPath;
+            if (!string.IsNullOrWhiteSpace(expectedTargetPath))
+            {
+                var pathComparison = environment.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                var normalizedExpected = expectedTargetPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var normalizedManifest = manifest.TargetInstallPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!string.Equals(normalizedExpected, normalizedManifest, pathComparison))
+                {
+                    return null;
+                }
+            }
+
             if (manifest.InstallKind == AppUpdateInstallKind.LinuxAppImage)
             {
                 if (!File.Exists(manifest.StagedPayloadPath))
@@ -424,6 +546,12 @@ public static class AppUpdatePackageManager
 
                 var expectedExe = Path.Combine(manifest.StagedPayloadPath, manifest.ExecutableRelativePath);
                 if (!File.Exists(expectedExe))
+                {
+                    return null;
+                }
+
+                if (manifest.InstallKind == AppUpdateInstallKind.MacOsAppBundle
+                    && !File.Exists(Path.Combine(manifest.StagedPayloadPath, "Contents", "Info.plist")))
                 {
                     return null;
                 }
@@ -491,6 +619,7 @@ public static class AppUpdatePackageManager
         Directory.CreateDirectory(destinationDirectory);
         var fullRoot = Path.GetFullPath(destinationDirectory);
         var rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar) ? fullRoot : fullRoot + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
         using var fileStream = new FileStream(tarGzFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var gzipStream = new GZipStream(fileStream, CompressionMode.Decompress);
@@ -551,14 +680,14 @@ public static class AppUpdatePackageManager
 
                     var linkParent = Path.GetDirectoryName(targetPath) ?? fullRoot;
                     var resolvedLinkTarget = Path.GetFullPath(Path.Combine(linkParent, entry.LinkName));
-                    if (!resolvedLinkTarget.StartsWith(rootWithSep, StringComparison.Ordinal)
-                        && !string.Equals(resolvedLinkTarget, fullRoot, StringComparison.Ordinal))
+                    if (!resolvedLinkTarget.StartsWith(rootWithSep, comparison)
+                        && !string.Equals(resolvedLinkTarget, fullRoot, comparison))
                     {
                         throw new InvalidDataException($"Refusing symbolic link escaping staging root: '{entry.Name}' -> '{entry.LinkName}'.");
                     }
 
                     Directory.CreateDirectory(linkParent);
-                    if (File.Exists(targetPath))
+                    if (File.Exists(targetPath) || new FileInfo(targetPath).LinkTarget != null)
                     {
                         File.Delete(targetPath);
                     }
@@ -681,6 +810,49 @@ public static class AppUpdatePackageManager
         }
     }
 
+    private static void UnwrapMacOsAppBundleIfNeeded(string extractedRoot)
+    {
+        var bundleExeRelative = Path.Combine("Contents", "MacOS", "AssetStudio.Avalonia");
+        for (var depth = 0; depth < 2; depth++)
+        {
+            if (File.Exists(Path.Combine(extractedRoot, bundleExeRelative)))
+            {
+                return;
+            }
+
+            var topFiles = Directory.GetFiles(extractedRoot);
+            var topDirs = Directory.GetDirectories(extractedRoot);
+            if (topFiles.Length != 0 || topDirs.Length != 1)
+            {
+                return;
+            }
+
+            var singleDir = topDirs[0];
+            var hasDirectBundle = File.Exists(Path.Combine(singleDir, bundleExeRelative));
+            var nestedDirs = Directory.GetDirectories(singleDir);
+            var hasNestedBundle = nestedDirs.Length == 1
+                && Directory.GetFiles(singleDir).Length == 0
+                && File.Exists(Path.Combine(nestedDirs[0], bundleExeRelative));
+            if (!hasDirectBundle && !hasNestedBundle)
+            {
+                return;
+            }
+
+            var tempMove = extractedRoot + $".unwrap.{Guid.NewGuid():N}";
+            Directory.Move(singleDir, tempMove);
+            TryDeleteDirectoryQuietly(extractedRoot);
+            Directory.Move(tempMove, extractedRoot);
+        }
+    }
+
+    private static void EnsureUnixExecutableIfExists(string filePath)
+    {
+        if (File.Exists(filePath))
+        {
+            EnsureUnixExecutablePermission(filePath);
+        }
+    }
+
     private static string LocateRequiredExecutable(string extractedRoot, string expectedExecutableName)
     {
         var direct = Path.Combine(extractedRoot, expectedExecutableName);
@@ -691,6 +863,16 @@ public static class AppUpdatePackageManager
 
         throw new InvalidDataException(
             $"Staged update archive does not contain expected executable '{expectedExecutableName}'.");
+    }
+
+    private static string GetExpectedExecutableName(AppUpdateEnvironment environment)
+    {
+        if (environment.ProductKind == AppUpdateProductKind.Cli)
+        {
+            return environment.IsWindows ? "AssetStudio.CLI.exe" : "AssetStudio.CLI";
+        }
+
+        return environment.IsWindows ? "AssetStudio.Avalonia.exe" : "AssetStudio.Avalonia";
     }
 
     private static GitHubReleaseAsset? FindAsset(
@@ -705,6 +887,70 @@ public static class AppUpdatePackageManager
         }
 
         return assets.FirstOrDefault(a => fallbackPredicate(a.Name));
+    }
+
+    private static AppUpdateAssetSelection SelectCliAssetForEnvironment(
+        GitHubReleaseInfo release,
+        AppUpdateEnvironment environment,
+        GitHubReleaseAsset? checksumsAsset)
+    {
+        var rid = environment.RuntimeIdentifier;
+        var matchedAsset = rid != null ? SelectCliAsset(release, rid) : null;
+
+        switch (environment.InstallKind)
+        {
+            case AppUpdateInstallKind.DevelopmentBuild:
+                return new AppUpdateAssetSelection(
+                    environment.InstallKind,
+                    CanSelfUpdateInPlace: false,
+                    TargetAsset: matchedAsset,
+                    ChecksumsAsset: checksumsAsset,
+                    GuidanceMessage: "Running from a local development/build directory. Self-update is disabled to protect your workspace; download a packaged CLI archive from the GitHub release page or rebuild from source.");
+
+            case AppUpdateInstallKind.ReadOnlyInstallation:
+                return new AppUpdateAssetSelection(
+                    environment.InstallKind,
+                    CanSelfUpdateInPlace: false,
+                    TargetAsset: matchedAsset,
+                    ChecksumsAsset: checksumsAsset,
+                    GuidanceMessage: "The CLI installation directory is not writable by the current user (or is running from a read-only/translocated location). Move AssetStudio.CLI to a writable folder or download the update manually from the GitHub release page.");
+
+            case AppUpdateInstallKind.WindowsPortableZip:
+            case AppUpdateInstallKind.WindowsPortableTarGz:
+            case AppUpdateInstallKind.LinuxPortableTarGz:
+            case AppUpdateInstallKind.MacOsPortableTarGz:
+            {
+                var expectedExtension = environment.InstallKind == AppUpdateInstallKind.WindowsPortableZip
+                    ? ".zip"
+                    : ".tar.gz";
+                var expectedName = $"AssetStudio.CLI-{rid}-{release.Version.NormalizedString}{expectedExtension}";
+                var asset = matchedAsset != null && matchedAsset.Name.EndsWith(expectedExtension, StringComparison.OrdinalIgnoreCase)
+                    ? matchedAsset
+                    : null;
+
+                return asset != null
+                    ? new AppUpdateAssetSelection(
+                        environment.InstallKind,
+                        CanSelfUpdateInPlace: true,
+                        TargetAsset: asset,
+                        ChecksumsAsset: checksumsAsset,
+                        GuidanceMessage: $"Ready to download and stage AssetStudio.CLI {rid} update.")
+                    : new AppUpdateAssetSelection(
+                        environment.InstallKind,
+                        CanSelfUpdateInPlace: false,
+                        TargetAsset: null,
+                        ChecksumsAsset: checksumsAsset,
+                        GuidanceMessage: $"Release {release.TagName} does not contain the CLI package '{expectedName}'.");
+            }
+
+            default:
+                return new AppUpdateAssetSelection(
+                    environment.InstallKind,
+                    CanSelfUpdateInPlace: false,
+                    TargetAsset: matchedAsset,
+                    ChecksumsAsset: checksumsAsset,
+                    GuidanceMessage: $"Automatic in-place CLI update is not supported on this platform ({rid ?? "unknown"}). Download a matching AssetStudio.CLI package from the GitHub release page.");
+        }
     }
 
     private static void EnsureUnixExecutablePermission(string filePath)

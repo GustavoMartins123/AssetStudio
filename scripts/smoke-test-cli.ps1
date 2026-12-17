@@ -157,16 +157,29 @@ New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
 try {
     # 1. --help & subcommand help
-    Write-Host "[smoke] Checking --help and export-scene --help..."
+    Write-Host "[smoke] Checking --help, export-scene --help, and update --help..."
     $helpRes = Invoke-Cli @("--help")
     if ($helpRes.ExitCode -ne 0) { throw "--help failed with exit code $($helpRes.ExitCode). StdErr: $($helpRes.StdErr)" }
-    if ($helpRes.StdOut -notmatch "AssetStudio\.CLI" -or $helpRes.StdOut -notmatch "export-scene") {
-        throw "--help output did not contain expected AssetStudio.CLI / export-scene usage."
+    if ($helpRes.StdOut -notmatch "AssetStudio\.CLI" -or $helpRes.StdOut -notmatch "export-scene" -or $helpRes.StdOut -notmatch "update") {
+        throw "--help output did not contain expected AssetStudio.CLI / export-scene / update usage."
     }
 
     $sceneHelpRes = Invoke-Cli @("export-scene", "--help")
     if ($sceneHelpRes.ExitCode -ne 0 -or $sceneHelpRes.StdOut -notmatch "unity-project") {
         throw "export-scene --help failed or missing unity-project description."
+    }
+
+    $updateHelpRes = Invoke-Cli @("update", "--help")
+    if ($updateHelpRes.ExitCode -ne 0 -or $updateHelpRes.StdOut -notmatch "--check" -or $updateHelpRes.StdOut -notmatch "--status") {
+        throw "update --help failed or missing --check / --status options."
+    }
+
+    Write-Host "[smoke] Checking offline update --status --json..."
+    $updateStatusRes = Invoke-Cli @("update", "--status", "--json")
+    if ($updateStatusRes.ExitCode -ne 0) { throw "update --status --json failed with exit code $($updateStatusRes.ExitCode). StdErr: $($updateStatusRes.StdErr)" }
+    $updateStatusJson = $updateStatusRes.StdOut | ConvertFrom-Json
+    if ($updateStatusJson.schemaVersion -ne 1 -or $updateStatusJson.status -ne "status" -or -not $updateStatusJson.currentVersion.StartsWith("v")) {
+        throw "Unexpected update --status --json payload: $($updateStatusRes.StdOut)"
     }
 
     # 2. --version

@@ -68,7 +68,8 @@ public static class AtomicUpdateApplier
         var timestamp = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffZ", CultureInfo.InvariantCulture);
         var safeVersion = SanitizeToken(manifest.TargetVersion);
 
-        if (manifest.InstallKind == AppUpdateInstallKind.WindowsPortableZip)
+        if (manifest.InstallKind is AppUpdateInstallKind.WindowsPortableZip
+            or AppUpdateInstallKind.WindowsPortableTarGz)
         {
             var targetParent = Path.GetDirectoryName(manifest.TargetInstallPath)
                 ?? throw new InvalidOperationException("Cannot determine parent directory for Windows installation.");
@@ -86,6 +87,7 @@ public static class AtomicUpdateApplier
                 toVersion: manifest.TargetVersion,
                 stateJsonPath: environment.ApplyStatePath,
                 pendingManifestPath: environment.PendingManifestPath,
+                installKind: manifest.InstallKind.ToString(),
                 relaunchAfterApply: relaunchAfterApply);
 
             File.WriteAllText(scriptPath, script, Utf8NoBom);
@@ -126,6 +128,7 @@ public static class AtomicUpdateApplier
                 toVersion: manifest.TargetVersion,
                 stateJsonPath: environment.ApplyStatePath,
                 pendingManifestPath: environment.PendingManifestPath,
+                installKind: manifest.InstallKind.ToString(),
                 relaunchAfterApply: relaunchAfterApply);
 
             File.WriteAllText(scriptPath, script, Utf8NoBom);
@@ -143,14 +146,22 @@ public static class AtomicUpdateApplier
             return new AtomicUpdateLaunchPlan(scriptPath, backupFile, startInfo);
         }
 
-        if (manifest.InstallKind == AppUpdateInstallKind.LinuxPortableTarGz)
+        if (manifest.InstallKind is AppUpdateInstallKind.LinuxPortableTarGz
+            or AppUpdateInstallKind.MacOsPortableTarGz
+            or AppUpdateInstallKind.MacOsAppBundle)
         {
+            var isMacOsAppBundle = manifest.InstallKind == AppUpdateInstallKind.MacOsAppBundle;
+            var isMacOsPortable = manifest.InstallKind == AppUpdateInstallKind.MacOsPortableTarGz;
             var targetParent = Path.GetDirectoryName(manifest.TargetInstallPath)
-                ?? throw new InvalidOperationException("Cannot determine parent directory for Linux portable installation.");
-            var backupDir = Path.Combine(targetParent, $".AssetStudio.backup.{SanitizeToken(manifest.PreviousVersion)}.{timestamp}");
+                ?? throw new InvalidOperationException($"Cannot determine parent directory for {manifest.InstallKind} installation.");
+            var backupPrefix = isMacOsAppBundle ? ".AssetStudio.app.backup." : ".AssetStudio.backup.";
+            var backupDir = Path.Combine(targetParent, $"{backupPrefix}{SanitizeToken(manifest.PreviousVersion)}.{timestamp}");
             var scriptPath = Path.Combine(environment.ApplyScriptsDirectory, $"apply-update-{safeVersion}-{timestamp}.sh");
 
-            var script = BuildLinuxPortableShellScript(
+            var script = BuildPosixDirectorySwapShellScript(
+                installKindName: manifest.InstallKind.ToString(),
+                isMacOsAppBundle: isMacOsAppBundle,
+                isMacOsPortable: isMacOsPortable,
                 waitPid: environment.CurrentProcessId,
                 waitTimeoutSeconds: Math.Max(5, waitTimeoutSeconds),
                 stagedPayloadDir: manifest.StagedPayloadPath,
@@ -193,10 +204,30 @@ public static class AtomicUpdateApplier
         return plan;
     }
 
+    public static AppUpdateApplyState? TryReadApplyState(AppUpdateEnvironment environment)
+    {
+        ArgumentNullException.ThrowIfNull(environment);
+        if (!File.Exists(environment.ApplyStatePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(environment.ApplyStatePath);
+            return JsonSerializer.Deserialize<AppUpdateApplyState>(json, JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static AppUpdateStartupReconciliation ReconcileStartupState(AppUpdateEnvironment environment)
     {
         ArgumentNullException.ThrowIfNull(environment);
 
+        var productName = environment.IsCli ? "AssetStudio.CLI" : "AssetStudio";
         var justUpdated = false;
         var failedOrRolledBack = false;
         string? noticeTitle = null;
@@ -219,7 +250,7 @@ public static class AtomicUpdateApplier
                         {
                             justUpdated = true;
                             noticeTitle = $"Updated to {environment.CurrentVersion.PrefixedString}";
-                            noticeMessage = $"AssetStudio was updated from v{state.FromVersion} to {environment.CurrentVersion.PrefixedString}.";
+                            noticeMessage = $"{productName} was updated from v{state.FromVersion} to {environment.CurrentVersion.PrefixedString}.";
 
                             if (!string.IsNullOrWhiteSpace(state.BackupPath))
                             {
@@ -239,7 +270,7 @@ public static class AtomicUpdateApplier
                         noticeTitle = wasRolledBack ? "Update Rolled Back Safely" : "Update Could Not Be Applied";
                         noticeMessage = string.IsNullOrWhiteSpace(state.ErrorMessage)
                             ? (wasRolledBack
-                                ? $"Updating to v{state.ToVersion} failed and AssetStudio automatically restored v{state.FromVersion}."
+                                ? $"Updating to v{state.ToVersion} failed and {productName} automatically restored v{state.FromVersion}."
                                 : $"Updating to v{state.ToVersion} could not complete while files were locked.")
                             : state.ErrorMessage;
 
@@ -279,6 +310,7 @@ public static class AtomicUpdateApplier
         string toVersion,
         string stateJsonPath,
         string pendingManifestPath,
+        string installKind,
         bool relaunchAfterApply)
     {
         var targetDir = Path.GetDirectoryName(targetAppImagePath) ?? ".";
@@ -288,6 +320,8 @@ public static class AtomicUpdateApplier
         var sb = new StringBuilder();
         sb.AppendLine("#!/bin/sh");
         sb.AppendLine("set -eu");
+        sb.AppendLine("trap '' HUP");
+        sb.AppendLine("exec </dev/null >/dev/null 2>&1");
         sb.AppendLine();
         sb.AppendLine($"WAIT_PID={waitPid}");
         sb.AppendLine($"WAIT_TIMEOUT={waitTimeoutSeconds}");
@@ -303,7 +337,7 @@ public static class AtomicUpdateApplier
         sb.AppendLine($"RELAUNCH={(relaunchAfterApply ? "1" : "0")}");
         sb.AppendLine($"TMP_NEW=\"$TARGET_DIR/.{SanitizeToken(targetName)}.update.$$.tmp\"");
         sb.AppendLine();
-        AppendShellJsonStateHelper(sb, "LinuxAppImage");
+        AppendShellJsonStateHelper(sb, installKind);
         AppendShellWaitForPidHelper(sb);
         sb.AppendLine("if ! wait_for_pid \"$WAIT_PID\" \"$WAIT_TIMEOUT\"; then");
         sb.AppendLine("  write_state \"Failed\" \"Previous AssetStudio instance (PID $WAIT_PID) did not exit before timeout; live installation was left untouched.\"");
@@ -343,7 +377,10 @@ public static class AtomicUpdateApplier
         return sb.ToString();
     }
 
-    private static string BuildLinuxPortableShellScript(
+    private static string BuildPosixDirectorySwapShellScript(
+        string installKindName,
+        bool isMacOsAppBundle,
+        bool isMacOsPortable,
         int waitPid,
         int waitTimeoutSeconds,
         string stagedPayloadDir,
@@ -362,6 +399,8 @@ public static class AtomicUpdateApplier
         var sb = new StringBuilder();
         sb.AppendLine("#!/bin/sh");
         sb.AppendLine("set -eu");
+        sb.AppendLine("trap '' HUP");
+        sb.AppendLine("exec </dev/null >/dev/null 2>&1");
         sb.AppendLine();
         sb.AppendLine($"WAIT_PID={waitPid}");
         sb.AppendLine($"WAIT_TIMEOUT={waitTimeoutSeconds}");
@@ -378,7 +417,7 @@ public static class AtomicUpdateApplier
         sb.AppendLine($"RELAUNCH={(relaunchAfterApply ? "1" : "0")}");
         sb.AppendLine($"NEW_DIR=\"$TARGET_PARENT/.AssetStudio.new.{SanitizeToken(toVersion)}.$$\"");
         sb.AppendLine();
-        AppendShellJsonStateHelper(sb, "LinuxPortableTarGz");
+        AppendShellJsonStateHelper(sb, installKindName);
         AppendShellWaitForPidHelper(sb);
         sb.AppendLine("if ! wait_for_pid \"$WAIT_PID\" \"$WAIT_TIMEOUT\"; then");
         sb.AppendLine("  write_state \"Failed\" \"Previous AssetStudio instance (PID $WAIT_PID) did not exit before timeout; live installation was left untouched.\"");
@@ -389,16 +428,41 @@ public static class AtomicUpdateApplier
         sb.AppendLine("  write_state \"Failed\" \"Staged update payload directory or executable is missing.\"");
         sb.AppendLine("  exit 1");
         sb.AppendLine("fi");
+        if (isMacOsAppBundle)
+        {
+            sb.AppendLine("if [ ! -f \"$STAGED_DIR/Contents/Info.plist\" ]; then");
+            sb.AppendLine("  write_state \"Failed\" \"Staged macOS .app bundle is missing Contents/Info.plist.\"");
+            sb.AppendLine("  exit 1");
+            sb.AppendLine("fi");
+        }
         sb.AppendLine();
         sb.AppendLine("write_state \"PendingApply\" \"\"");
         sb.AppendLine("rm -rf \"$NEW_DIR\"");
-        sb.AppendLine("cp -a \"$STAGED_DIR\" \"$NEW_DIR\"");
+        sb.AppendLine("cp -pPR \"$STAGED_DIR\" \"$NEW_DIR\"");
         sb.AppendLine("chmod +x \"$NEW_DIR/$EXEC_REL\" || true");
         sb.AppendLine("if [ ! -f \"$NEW_DIR/$EXEC_REL\" ]; then");
         sb.AppendLine("  rm -rf \"$NEW_DIR\" || true");
         sb.AppendLine("  write_state \"Failed\" \"Staged copy verification failed before swap.\"");
         sb.AppendLine("  exit 1");
         sb.AppendLine("fi");
+        if (isMacOsAppBundle)
+        {
+            sb.AppendLine("if command -v codesign >/dev/null 2>&1; then");
+            sb.AppendLine("  if ! codesign --verify --deep --strict \"$NEW_DIR\" >/dev/null 2>&1; then");
+            sb.AppendLine("    find \"$NEW_DIR\" -type f \\( -name '*.dylib' -o -name 'createdump' \\) -exec codesign --force --sign - {} \\; >/dev/null 2>&1 || true");
+            sb.AppendLine("    codesign --force --sign - \"$NEW_DIR\" >/dev/null 2>&1 || true");
+            sb.AppendLine("  fi");
+            sb.AppendLine("fi");
+        }
+        else if (isMacOsPortable)
+        {
+            sb.AppendLine("if command -v codesign >/dev/null 2>&1; then");
+            sb.AppendLine("  if ! codesign --verify --strict \"$NEW_DIR/$EXEC_REL\" >/dev/null 2>&1; then");
+            sb.AppendLine("    find \"$NEW_DIR\" -type f \\( -name '*.dylib' -o -name 'createdump' \\) -exec codesign --force --sign - {} \\; >/dev/null 2>&1 || true");
+            sb.AppendLine("    codesign --force --sign - \"$NEW_DIR/$EXEC_REL\" >/dev/null 2>&1 || true");
+            sb.AppendLine("  fi");
+            sb.AppendLine("fi");
+        }
         sb.AppendLine();
         sb.AppendLine("if ! mv \"$TARGET_DIR\" \"$BACKUP_DIR\"; then");
         sb.AppendLine("  rm -rf \"$NEW_DIR\" || true");
@@ -417,7 +481,18 @@ public static class AtomicUpdateApplier
         sb.AppendLine("rm -f \"$PENDING_JSON\" || true");
         sb.AppendLine("if [ -n \"$STAGING_VERSION_DIR\" ] && [ -d \"$STAGING_VERSION_DIR\" ]; then rm -rf \"$STAGING_VERSION_DIR\" || true; fi");
         sb.AppendLine("if [ \"$RELAUNCH\" = \"1\" ]; then");
-        sb.AppendLine("  nohup \"$TARGET_DIR/$EXEC_REL\" >/dev/null 2>&1 &");
+        if (isMacOsAppBundle)
+        {
+            sb.AppendLine("  if command -v open >/dev/null 2>&1; then");
+            sb.AppendLine("    open -n \"$TARGET_DIR\" >/dev/null 2>&1 &");
+            sb.AppendLine("  else");
+            sb.AppendLine("    nohup \"$TARGET_DIR/$EXEC_REL\" >/dev/null 2>&1 &");
+            sb.AppendLine("  fi");
+        }
+        else
+        {
+            sb.AppendLine("  nohup \"$TARGET_DIR/$EXEC_REL\" >/dev/null 2>&1 &");
+        }
         sb.AppendLine("fi");
         return sb.ToString();
     }
@@ -433,6 +508,7 @@ public static class AtomicUpdateApplier
         string toVersion,
         string stateJsonPath,
         string pendingManifestPath,
+        string installKind,
         bool relaunchAfterApply)
     {
         var targetParent = Path.GetDirectoryName(targetInstallDir) ?? ".";
@@ -462,7 +538,7 @@ public static class AtomicUpdateApplier
         sb.AppendLine("    status = $status");
         sb.AppendLine("    fromVersion = $FromVersion");
         sb.AppendLine("    toVersion = $ToVersion");
-        sb.AppendLine("    installKind = 'WindowsPortableZip'");
+        sb.AppendLine($"    installKind = {PowerShellQuote(installKind)}");
         sb.AppendLine("    backupPath = $BackupDir");
         sb.AppendLine("    updatedAtUtc = [DateTimeOffset]::UtcNow.ToString('O')");
         sb.AppendLine("    errorMessage = $errorMessage");
@@ -493,8 +569,16 @@ public static class AtomicUpdateApplier
         sb.AppendLine("  if (-not (Test-Path -LiteralPath (Join-Path $NewDir $ExecRel))) {");
         sb.AppendLine("    throw 'Copied staging verification failed before swap.'");
         sb.AppendLine("  }");
-        sb.AppendLine("  Move-Item -LiteralPath $TargetDir -Destination $BackupDir");
-        sb.AppendLine("  $movedTargetToBackup = $true");
+        sb.AppendLine("  for ($attempt = 0; $attempt -lt 10; $attempt++) {");
+        sb.AppendLine("    try {");
+        sb.AppendLine("      Move-Item -LiteralPath $TargetDir -Destination $BackupDir");
+        sb.AppendLine("      $movedTargetToBackup = $true");
+        sb.AppendLine("      break");
+        sb.AppendLine("    } catch {");
+        sb.AppendLine("      if ($attempt -ge 9) { throw }");
+        sb.AppendLine("      Start-Sleep -Milliseconds 250");
+        sb.AppendLine("    }");
+        sb.AppendLine("  }");
         sb.AppendLine("  if ($env:ASSETSTUDIO_UPDATE_SIMULATE_SWAP_FAIL -eq '1') { throw 'Simulated swap failure' }");
         sb.AppendLine("  Move-Item -LiteralPath $NewDir -Destination $TargetDir");
         sb.AppendLine("  Write-UpdateState 'Applied' ''");
@@ -519,7 +603,8 @@ public static class AtomicUpdateApplier
     private static void AppendShellJsonStateHelper(StringBuilder sb, string installKind)
     {
         sb.AppendLine("json_escape() {");
-        sb.AppendLine("  printf '%s' \"$1\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/\\t/\\\\t/g' | tr '\\n' ' '");
+        sb.AppendLine("  tab_char=\"$(printf '\\t')\"");
+        sb.AppendLine("  printf '%s' \"$1\" | sed \"s/\\\\\\\\/\\\\\\\\\\\\\\\\/g; s/\\\"/\\\\\\\\\\\"/g; s/${tab_char}/\\\\\\\\t/g\" | tr '\\n' ' '");
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("write_state() {");
