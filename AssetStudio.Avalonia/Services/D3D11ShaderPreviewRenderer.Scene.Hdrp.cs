@@ -3825,7 +3825,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpCameraColorLast = cb;
             }
 
-            bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            bool externalPresent = HasExternalPresentTarget;
+            bool requestShared = !externalPresent && options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
             EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
 
             sharedHandle = 0;
@@ -3836,8 +3837,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 try
                 {
                     RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, targetSlot, width, height);
-                    sharedHandle = _presentSlotHandles[slot];
-                    presentSlotIndex = slot;
+                    if (slot >= 0)
+                    {
+                        sharedHandle = _presentSlotHandles[slot];
+                        presentSlotIndex = slot;
+                    }
 
                     if (options.RequireCpuReadback)
                     {
@@ -3850,12 +3854,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 finally
                 {
-                    _device.ReleaseSharedTexture(targetSlot);
-                    _device.Flush();
+                    if (slot >= 0)
+                    {
+                        _device.ReleaseSharedTexture(targetSlot);
+                        _device.Flush();
+                    }
                 }
             }
 
-            if (requestShared)
+            if (requestShared || externalPresent)
             {
                 throw CreateSharedPresentUnavailableException();
             }

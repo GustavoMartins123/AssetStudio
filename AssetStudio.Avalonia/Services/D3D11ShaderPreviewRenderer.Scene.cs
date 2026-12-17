@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -13,6 +14,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
 using BitOperations = System.Numerics.BitOperations;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -30,7 +32,10 @@ public sealed record Scene3DShaderFrame(
     float[]? TransparentDepth = null,
     nint SharedPresentHandle = 0,
     int PresentSlotIndex = -1,
-    bool IsUnifiedSceneFrame = false);
+    bool IsUnifiedSceneFrame = false)
+{
+    internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
+}
 
 internal readonly record struct Scene3DShaderDraw(
     int ItemIndex,
@@ -1319,6 +1324,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly IShaderPreviewDevice _device;
         private readonly bool _sharedPresentRequested;
+        private GpuTextureHandle _externalPresentTarget;
         private readonly bool _deviceSupportsSplitStreams;
         private readonly bool _deviceSupportsCbRing;
         private readonly bool _deviceSupportsInstancedDrawing;
@@ -1363,6 +1369,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _cbRingCapacity;
         private int _cbRingAlignment = 256;
         private int _cbRingOffset;
+        internal double LastFrameCpuMilliseconds { get; private set; }
         internal int LastFrameCbRingMapCount { get; private set; }
         internal int LastFrameCbRingSliceCount { get; private set; }
         internal int LastFrameDrawCallCount { get; private set; }
@@ -1790,6 +1797,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         public bool SupportsSharedPresent => _sharedPresentRequested && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
 
+        internal bool HasExternalPresentTarget => _externalPresentTarget.IsValid;
+
+        internal void SetExternalPresentTarget(GpuTextureHandle target)
+        {
+            if (!target.IsValid)
+            {
+                throw new ArgumentException("The external Vulkan present target is invalid.", nameof(target));
+            }
+
+            if (_device.BackendKind != ShaderPreviewBackendKind.Vulkan)
+            {
+                throw new NotSupportedException("External present targets are available only on the Vulkan backend.");
+            }
+
+            _externalPresentTarget = target;
+        }
+
+        internal void ClearExternalPresentTarget() => _externalPresentTarget = default;
+
+        internal GpuTextureHandle ExternalPresentTarget => _externalPresentTarget;
+
         internal bool ForceMonolithicVertexLayout { get; set; }
         internal bool ForceHdrpDepthPrepass { get; set; }
         internal bool ForceDisableCbRingBuffer { get; set; }
@@ -1873,6 +1901,32 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             RenderCore(draws, view, projection, eye, width, height, time, token, sceneLighting, cameraNear, cameraFar, options);
 
         private Scene3DShaderFrame RenderCore(
+            IReadOnlyList<Scene3DShaderDraw> draws,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 projection,
+            NumericsVector3 eye,
+            int width,
+            int height,
+            float time,
+            CancellationToken token,
+            Scene3DEffectiveLighting? sceneLighting,
+            float? cameraNear,
+            float? cameraFar,
+            Scene3DShaderRenderOptions options)
+        {
+            long start = Stopwatch.GetTimestamp();
+            try
+            {
+                return RenderCoreUnmeasured(draws, view, projection, eye, width, height, time, token,
+                    sceneLighting, cameraNear, cameraFar, options);
+            }
+            finally
+            {
+                LastFrameCpuMilliseconds = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
+            }
+        }
+
+        private Scene3DShaderFrame RenderCoreUnmeasured(
             IReadOnlyList<Scene3DShaderDraw> draws,
             NumericsMatrix4x4 view,
             NumericsMatrix4x4 projection,

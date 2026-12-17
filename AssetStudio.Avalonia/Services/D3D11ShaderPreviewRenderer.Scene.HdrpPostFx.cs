@@ -2031,7 +2031,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             // Step 2: Run Lens Distortion + Chromatic Aberration + Film Grain directly into present target
-            bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+        bool externalPresent = HasExternalPresentTarget;
+        bool requestShared = !externalPresent && options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
             EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
 
             sharedHandle = 0;
@@ -2042,8 +2043,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 try
                 {
                     RunAdvancedFinalPostFxPass(_advPostFxLdrScratch, targetSlot, width, height, frameCtx);
+                if (slot >= 0)
+                {
                     sharedHandle = _presentSlotHandles[slot];
                     presentSlotIndex = slot;
+                }
 
                     if (options.RequireCpuReadback)
                     {
@@ -2054,14 +2058,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     return Array.Empty<byte>();
                 }
-                finally
+            finally
+                {
+                if (slot >= 0)
                 {
                     _device.ReleaseSharedTexture(targetSlot);
                     _device.Flush();
                 }
+                }
             }
 
-            if (requestShared)
+        if (requestShared || externalPresent)
             {
                 throw CreateSharedPresentUnavailableException();
             }

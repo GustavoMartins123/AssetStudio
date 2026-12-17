@@ -755,7 +755,8 @@ void main()
 
             if (frame.IsUnifiedSceneFrame)
             {
-                return frame.SharedPresentHandle != 0
+            return frame.VulkanPresentPacket is { IsZeroCopy: true }
+                || frame.SharedPresentHandle != 0
                     || (frame.RgbaPixels != null && frame.RgbaPixels.Length >= pixelCount * 4);
             }
 
@@ -1728,6 +1729,21 @@ void main()
             {
                 return false;
             }
+
+        if (frame.VulkanPresentPacket is { IsZeroCopy: true } vulkanPacket)
+        {
+            if (TryPresentVulkanZeroCopyFrame(vulkanPacket))
+            {
+                return true;
+            }
+
+            if (VulkanZeroCopyUnavailableReason is { Length: > 0 } reason)
+            {
+                GpuErrorOccurred?.Invoke($"Vulkan zero-copy scene presentation failed: {reason}");
+            }
+
+            return false;
+        }
 
             // 1. Zero-copy ANGLE/D3D11 shared texture presentation (per-draw acquire -> blit -> release)
             // so ANGLE NEVER holds a DXGI keyed mutex across frames and NEVER holds two slots at once.

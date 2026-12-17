@@ -234,6 +234,53 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }, cancellationToken);
     }
 
+    internal Task<MainWindow.Scene3DShaderRenderOutcome> ScheduleVulkanSceneRenderAsync(
+        int width,
+        int height,
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, MainWindow.Scene3DShaderRenderOutcome> render,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(render);
+        return ScheduleRender((renderer, token) =>
+        {
+            var vkDevice = Volatile.Read(ref _vulkanDevice)
+                ?? throw new InvalidOperationException("Worker was not created with a Vulkan device.");
+            var ring = Volatile.Read(ref _vulkanPresentRing)
+                ?? throw new InvalidOperationException("Vulkan zero-copy present ring is not initialized.");
+
+            using (vkDevice.EnterContextScope())
+            {
+                bool useFallback = !_vulkanZeroCopyRequested || !vkDevice.Capabilities.SupportsZeroCopyPresentation;
+                if (useFallback)
+                {
+                    throw new PlatformNotSupportedException(
+                        vkDevice.ZeroCopyCapabilities.UnavailableReason
+                        ?? "Vulkan zero-copy presentation is unavailable for the explicitly selected backend.");
+                }
+
+                ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false);
+                var target = ring.AcquireNextWriteSlot(out int slotIndex);
+                renderer.SetExternalPresentTarget(target);
+                try
+                {
+                    var outcome = render(renderer, token);
+                    var packet = ring.EndFrameAndBuildPacket(slotIndex);
+                    _activePresentationPath = Scene3DShaderPresentationPath.VulkanZeroCopy;
+                    return outcome with
+                    {
+                        Frame = outcome.Frame is { } frame
+                            ? frame with { VulkanPresentPacket = packet }
+                            : null
+                    };
+                }
+                finally
+                {
+                    renderer.ClearExternalPresentTarget();
+                }
+            }
+        }, cancellationToken);
+    }
+
     /// <summary>
     /// Exports OS handles ONCE for a Vulkan present ring slot on the worker thread so the OpenGL
     /// presentation thread can import the GPU texture &amp; semaphores without per-frame allocations.

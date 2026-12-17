@@ -11,6 +11,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Vulkan;
 using Avalonia.Controls;
 using Avalonia.Threading;
 
@@ -477,7 +478,7 @@ public partial class MainWindow
         public bool HasAnyRenderablePair { get; }
     }
 
-    private readonly record struct Scene3DShaderRenderOutcome(
+    internal readonly record struct Scene3DShaderRenderOutcome(
         bool Skipped,
         Scene3DShaderFrame? Frame,
         bool HasAnimatedDraw,
@@ -702,6 +703,7 @@ public partial class MainWindow
     private bool _scene3DShaderNeedsFrameRefresh;
     private bool _scene3DShaderPendingOccluderDirtyFromWave;
     private bool _scene3DShaderWorkerCreatedWithSharedPresent;
+    private bool _scene3DShaderWorkerUsesVulkanZeroCopy;
     private long? _scene3DShaderWorkerAdapterLuid;
     private int _scene3DShaderGeneration;
     private long _scene3DShaderRenderSequence;
@@ -1098,6 +1100,7 @@ public partial class MainWindow
         var worker = _scene3DShaderWorker;
         _scene3DShaderWorker = null;
         _scene3DShaderWorkerCreatedWithSharedPresent = false;
+        _scene3DShaderWorkerUsesVulkanZeroCopy = false;
         _scene3DShaderWorkerAdapterLuid = null;
         var session = _scene3DShaderAssetSession;
         _scene3DShaderAssetSession = null;
@@ -1105,6 +1108,7 @@ public partial class MainWindow
 
         // Clear the GL control's pending frame synchronously BEFORE disposing the worker
         // so the GL render thread never dereferences a shared present handle from a torn-down device.
+        GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
         GLPreviewControl?.SetScene3DShaderFrame(null);
         GLPreviewControl?.SetSceneShaderGpuHiZActive(false);
         if (ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.IsShaderViewEnabled)
@@ -2170,12 +2174,16 @@ public partial class MainWindow
         bool enableSkybox = ViewModel.Scene3DPreview.EnableSkybox;
         bool enableFog = ViewModel.Scene3DPreview.EnableSceneFog;
         bool allowSharedPresent = GLPreviewControl.SupportsZeroCopyD3D11Interop;
+        bool requireVulkanPresent = _scene3DShaderWorkerUsesVulkanZeroCopy;
 
         long renderSequence = ++_scene3DShaderRenderSequence;
         float time = (float)_scene3DShaderClock.Elapsed.TotalSeconds;
         var renderedViewProj = request.ViewRightHanded * request.ProjectionOpenGl;
 
-        worker.ScheduleRender(
+        Task<Scene3DShaderRenderOutcome> renderTask = requireVulkanPresent
+            ? worker.ScheduleVulkanSceneRenderAsync(
+                request.PixelWidth,
+                request.PixelHeight,
                 (renderer, renderToken) => BuildAndRenderScene3DShaderFrame(
                     renderer,
                     request,
@@ -2187,9 +2195,25 @@ public partial class MainWindow
                     allowSharedPresent,
                     forceRender,
                     time,
-                    renderToken),
+                    renderToken,
+                    requireVulkanPresent),
                 prepToken)
-            .ContinueWith(task =>
+            : worker.ScheduleRender(
+                (renderer, renderToken) => BuildAndRenderScene3DShaderFrame(
+                    renderer,
+                    request,
+                    drawState,
+                    activeDisplayMode,
+                    enableShadows,
+                    enableSkybox,
+                    enableFog,
+                    allowSharedPresent,
+                    forceRender,
+                    time,
+                renderToken,
+                requireVulkanPresent),
+                prepToken);
+        renderTask.ContinueWith(task =>
             {
                 if (task.IsCanceled)
                 {
@@ -2385,7 +2409,8 @@ public partial class MainWindow
         bool allowSharedPresent,
         bool forceRender,
         float time,
-        CancellationToken renderToken)
+        CancellationToken renderToken,
+        bool requireVulkanPresent = false)
     {
         renderToken.ThrowIfCancellationRequested();
 
@@ -2600,12 +2625,12 @@ public partial class MainWindow
                 }
             }
 
-            bool useSharedPresent = allowSharedPresent && renderer.SupportsSharedPresent;
+        bool useSharedPresent = requireVulkanPresent || (allowSharedPresent && renderer.SupportsSharedPresent);
             var renderOptions = new Scene3DShaderRenderOptions(
                 EnableShadows: enableShadows && shadowsSupported,
                 EnableSkybox: enableSkybox,
                 EnableFog: enableFog,
-                UseSharedPresent: useSharedPresent,
+            UseSharedPresent: useSharedPresent,
                 RequireCpuReadback: !useSharedPresent,
                 UnifiedMode: true,
                 ReuseReadbackBuffer: !useSharedPresent,
@@ -2673,11 +2698,13 @@ public partial class MainWindow
 
         // Clear GL's pending frame synchronously BEFORE scheduling async worker disposal so
         // the GL render thread never attempts to wrap or bind a shared handle from a disposed device.
+        GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
         GLPreviewControl?.SetScene3DShaderFrame(null);
 
         var oldWorker = _scene3DShaderWorker;
         _scene3DShaderWorker = null;
         _scene3DShaderWorkerCreatedWithSharedPresent = false;
+        _scene3DShaderWorkerUsesVulkanZeroCopy = false;
         _scene3DShaderWorkerAdapterLuid = null;
         var oldSession = _scene3DShaderAssetSession;
         _scene3DShaderAssetSession = null;
@@ -2772,11 +2799,38 @@ public partial class MainWindow
         }
 
         var snapshot = request.Snapshot;
+        bool useVulkan = ShaderPreviewRendererFactory.IsExplicitVulkanRequested;
         long? preferredLuid = GLPreviewControl?.PreferredD3D11AdapterLuid;
         bool enableSharedPresent = GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
-        _scene3DShaderWorkerCreatedWithSharedPresent = enableSharedPresent;
-        _scene3DShaderWorkerAdapterLuid = preferredLuid;
-        _scene3DShaderWorker = new Scene3DShaderViewWorker(() => CreateScene3DShaderRenderer(preferredLuid, enableSharedPresent));
+        if (useVulkan)
+        {
+            if (GLPreviewControl is null || !GLPreviewControl.SupportsZeroCopyVulkanInterop)
+            {
+                throw new Scene3DShaderDeviceInitializationException(
+                    GLPreviewControl?.VulkanZeroCopyUnavailableReason
+                    ?? "Explicit Vulkan shader backend requires initialized OpenGL external-memory interop.",
+                    new PlatformNotSupportedException("Vulkan zero-copy viewport interop is unavailable."));
+            }
+
+            var vulkanWorker = Scene3DShaderViewWorker.CreateForVulkan(
+                new VulkanContextOptions(PreferredAdapterLuid: preferredLuid),
+                enableZeroCopyPresent: true);
+            _scene3DShaderWorker = vulkanWorker;
+            _scene3DShaderWorkerCreatedWithSharedPresent = false;
+            _scene3DShaderWorkerAdapterLuid = preferredLuid;
+            _scene3DShaderWorkerUsesVulkanZeroCopy = true;
+            GLPreviewControl.ConfigureVulkanZeroCopyCallbacks(
+                slot => TryExportVulkanPresentSlotSafe(vulkanWorker, slot),
+                (slot, signaled) => NotifyVulkanPresentConsumerCompletedSafe(vulkanWorker, slot, signaled),
+                slot => FlushVulkanPresentSlotForFenceConsumerSafe(vulkanWorker, slot));
+        }
+        else
+        {
+            _scene3DShaderWorkerCreatedWithSharedPresent = enableSharedPresent;
+            _scene3DShaderWorkerUsesVulkanZeroCopy = false;
+            _scene3DShaderWorkerAdapterLuid = preferredLuid;
+            _scene3DShaderWorker = new Scene3DShaderViewWorker(() => CreateScene3DShaderRenderer(preferredLuid, enableSharedPresent));
+        }
         _scene3DShaderAssetSession = new Scene3DShaderAssetSession(
             assetsManager,
             ResolveSceneDependencyDiskPath,
@@ -2800,6 +2854,90 @@ public partial class MainWindow
 
         // Load Skybox, Environment Reflection, Lightmaps, and ReflectionProbes off the UI thread.
         StartScene3DShaderEnvironmentLoadAsync(_scene3DShaderWorker, _scene3DShaderAssetSession, request, generation, prepToken);
+    }
+
+    private static (bool Success, PreviewZeroCopyExportInfo ExportInfo) TryExportVulkanPresentSlotSafe(
+        Scene3DShaderViewWorker worker,
+        int slotIndex)
+    {
+        try
+        {
+            Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)> exportTask = worker.TryExportVulkanPresentSlotAsync(slotIndex);
+            if (exportTask.Wait(TimeSpan.FromSeconds(2)))
+            {
+                return exportTask.Result;
+            }
+
+            _ = exportTask.ContinueWith(static t =>
+            {
+                if (t.IsCompletedSuccessfully && t.Result.Success)
+                {
+                    var info = t.Result.ExportInfo;
+                    VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref info);
+                }
+                else
+                {
+                    _ = t.Exception;
+                }
+            }, TaskScheduler.Default);
+            return (false, default);
+        }
+        catch (AggregateException ex) when (ex.InnerExceptions.All(static inner => inner is OperationCanceledException or ObjectDisposedException))
+        {
+            return (false, default);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, default);
+        }
+        catch (ObjectDisposedException)
+        {
+            return (false, default);
+        }
+    }
+
+    private static void NotifyVulkanPresentConsumerCompletedSafe(
+        Scene3DShaderViewWorker worker,
+        int slotIndex,
+        bool consumerSignaledExternalSemaphore)
+    {
+        try
+        {
+            Task notifyTask = worker.NotifyVulkanPresentConsumerCompletedAsync(slotIndex, consumerSignaledExternalSemaphore);
+            if (!notifyTask.IsCompletedSuccessfully)
+            {
+                _ = notifyTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static void FlushVulkanPresentSlotForFenceConsumerSafe(
+        Scene3DShaderViewWorker worker,
+        int slotIndex)
+    {
+        try
+        {
+            Task flushTask = worker.FlushVulkanPresentSlotForFenceConsumerAsync(slotIndex);
+            if (!flushTask.Wait(TimeSpan.FromSeconds(2)))
+            {
+                _ = flushTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            }
+        }
+        catch (AggregateException ex) when (ex.InnerExceptions.All(static inner => inner is OperationCanceledException or ObjectDisposedException))
+        {
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private void OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot)

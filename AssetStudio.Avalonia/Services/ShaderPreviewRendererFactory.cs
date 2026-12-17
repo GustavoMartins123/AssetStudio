@@ -40,6 +40,10 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     public string? PreferredBackendName =>
         TrySelectBackend(out var selected) ? selected.DisplayName : null;
 
+    internal static bool IsExplicitVulkanRequested =>
+        ParseBackendOverride(Environment.GetEnvironmentVariable(BackendOverrideEnvVar)?.Trim() ?? string.Empty)
+        == ShaderPreviewBackendKind.Vulkan;
+
     public IShaderPreviewRenderer Create(ShaderPreviewScene scene)
     {
         ArgumentNullException.ThrowIfNull(scene);
@@ -178,6 +182,10 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
 
     private static ShaderPreviewBackendKind? ParseBackendOverride(string value)
     {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
         if (value.Equals("d3d11", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("direct3d11", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("dx11", StringComparison.OrdinalIgnoreCase))

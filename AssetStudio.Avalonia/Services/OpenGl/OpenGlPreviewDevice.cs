@@ -2125,7 +2125,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
     {
         var tex = GetTexture(source);
-        var result = new byte[checked(width * height * 4)];
+        var result = new byte[checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format))];
 
         _gl.Finish();
         _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
@@ -2150,6 +2150,20 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                     tex.Target, tex.GlTexture, 0);
                 _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
                 _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
+            }
+            else if (format == PreviewTextureFormat.Rgba16Float)
+            {
+                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
+                    tex.Target, tex.GlTexture, 0);
+                _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
+                _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_HALF_FLOAT, ptr);
+            }
+            else if (format == PreviewTextureFormat.Rgba32Float)
+            {
+                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
+                    tex.Target, tex.GlTexture, 0);
+                _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
+                _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_FLOAT, ptr);
             }
             else
             {

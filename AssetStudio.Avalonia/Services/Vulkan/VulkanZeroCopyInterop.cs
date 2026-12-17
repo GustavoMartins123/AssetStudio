@@ -68,7 +68,8 @@ internal readonly record struct VulkanZeroCopyFramePacket(
     GpuTextureHandle VulkanTexture,
     byte[]? FallbackRgbaPixels,
     string? FallbackReason,
-    long GpuToCpuBytesCopiedThisFrame);
+    long GpuToCpuBytesCopiedThisFrame,
+    long FrameSequence = 0);
 
 internal sealed record VulkanZeroCopyTelemetry(
     bool IsZeroCopyActive,
@@ -994,6 +995,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
     private long _totalGpuToCpuBytes;
     private long _resizeCount;
     private long _ringBufferAllocations;
+    private long _frameSequence;
     private bool _disposed;
 
     internal VulkanZeroCopyPresentRing(VulkanPreviewDevice device, int slotCount = DefaultSlotCount)
@@ -1160,7 +1162,8 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
                 VulkanTexture: tex,
                 FallbackRgbaPixels: null,
                 FallbackReason: null,
-                GpuToCpuBytesCopiedThisFrame: 0L);
+                GpuToCpuBytesCopiedThisFrame: 0L,
+                FrameSequence: Interlocked.Increment(ref _frameSequence));
         }
 
         byte[] buffer = _fallbackBuffers[slotIndex]!;
@@ -1180,7 +1183,8 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             VulkanTexture: tex,
             FallbackRgbaPixels: buffer,
             FallbackReason: _fallbackReason,
-            GpuToCpuBytesCopiedThisFrame: bytesCopied);
+            GpuToCpuBytesCopiedThisFrame: bytesCopied,
+            FrameSequence: Interlocked.Increment(ref _frameSequence));
     }
 
     internal void FlushSlotForNonSemaphoreConsumer(int slotIndex)
@@ -1234,6 +1238,13 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         {
             if (_slots[i].IsValid)
             {
+                if (_isZeroCopyMode)
+                {
+                    // Complete any outstanding Vulkan↔OpenGL hand-off before destroying
+                    // an exportable image during resize or teardown.
+                    _device.PrepareSharedTextureForPresent(_slots[i]);
+                    _device.Flush();
+                }
                 _device.DestroyTexture(_slots[i]);
                 _slots[i] = default;
             }

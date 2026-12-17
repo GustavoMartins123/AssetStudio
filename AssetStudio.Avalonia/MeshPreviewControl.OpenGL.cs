@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using AssetStudio.Avalonia.Services;
 using Avalonia.OpenGL;
 using OpenTK;
 using OpenTK.Graphics.OpenGL;
@@ -696,6 +697,15 @@ void main()
                 var version = gl.ContextInfo?.Version;
                 isGles = version.HasValue && version.Value.Type == GlProfileType.OpenGLES;
                 DisposeD3D11AngleInterop();
+            if (ShaderPreviewRendererFactory.IsExplicitVulkanRequested)
+            {
+                if (!InitializeVulkanZeroCopyInterop(gl, eglDisplay: 0))
+                {
+                    throw new PlatformNotSupportedException(
+                        VulkanZeroCopyUnavailableReason
+                        ?? "Explicit Vulkan shader backend requires OpenGL external-memory interop for the viewport.");
+                }
+            }
                 if (OperatingSystem.IsWindows() && isGles
                     && Services.D3D11AngleInterop.TryCreate(out var angleInterop)
                     && angleInterop != null)

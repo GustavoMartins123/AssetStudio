@@ -433,6 +433,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void EnsureUnifiedPresentTargets(int width, int height, bool useSharedPresent, long frameId)
         {
+            if (HasExternalPresentTarget)
+            {
+                _presentWidth = width;
+                _presentHeight = height;
+                _presentIsShared = false;
+                return;
+            }
+
             ReclaimRetiredPresentSlots(frameId, forceAll: false);
 
             bool effectiveShared = useSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
@@ -1412,6 +1420,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             slot = -1;
             targetSlot = default;
+            if (HasExternalPresentTarget)
+            {
+                slot = -2;
+                targetSlot = ExternalPresentTarget;
+                return true;
+            }
+
             if (!_presentIsShared)
             {
                 return false;
@@ -1457,6 +1472,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private Exception CreateSharedPresentUnavailableException()
         {
+            if (HasExternalPresentTarget)
+            {
+                return new InvalidOperationException("The external Vulkan present target could not be acquired.");
+            }
+
             if (_presentIsShared)
             {
                 return new D3D11SharedPresentBusyException(
@@ -1486,7 +1506,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.UpdateBuffer<NumericsVector4>(_cameraColorBuffer, [parameters]);
                 _cameraColorParameters = parameters;
             }
-            bool requestShared = options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            bool externalPresent = HasExternalPresentTarget;
+            bool requestShared = !externalPresent && options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
             EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
 
             sharedHandle = 0;
@@ -1497,8 +1518,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 try
                 {
                     RunAcesTonemapPass(hdrTarget, targetSlot, width, height);
-                    sharedHandle = _presentSlotHandles[slot];
-                    presentSlotIndex = slot;
+                    if (slot >= 0)
+                    {
+                        sharedHandle = _presentSlotHandles[slot];
+                        presentSlotIndex = slot;
+                    }
 
                     if (options.RequireCpuReadback)
                     {
@@ -1511,12 +1535,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 finally
                 {
-                    _device.ReleaseSharedTexture(targetSlot);
-                    _device.Flush();
+                    if (slot >= 0)
+                    {
+                        _device.ReleaseSharedTexture(targetSlot);
+                        _device.Flush();
+                    }
                 }
             }
 
-            if (requestShared)
+            if (requestShared || externalPresent)
             {
                 throw CreateSharedPresentUnavailableException();
             }

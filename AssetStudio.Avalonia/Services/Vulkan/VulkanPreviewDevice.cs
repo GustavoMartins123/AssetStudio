@@ -3537,7 +3537,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
     {
-        int outputBytes = checked(width * height * 4);
+        int outputBytes = checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format));
         var result = new byte[outputBytes];
         ReadPixelsInto(source, width, height, format, result);
         return result;
@@ -3546,7 +3546,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
     {
         var tex = GetTexture(source);
-        int outputBytes = checked(width * height * 4);
+        int outputBytes = checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format));
         if (width <= 0 || height <= 0 || width > tex.Desc.Width || height > tex.Desc.Height)
             throw new ArgumentOutOfRangeException(nameof(width), "Readback exceeds the source image.");
         if (destination.Length < outputBytes)
@@ -3622,11 +3622,25 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 return;
             }
 
+            if (format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float
+                && readSource.Desc.Format == format)
+            {
+                int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
+                CopyImageToStagingBuffer(readSource, width, height, bytesPerPixel, VK_IMAGE_ASPECT_COLOR_BIT, out int floatBytes);
+                new ReadOnlySpan<byte>(_readbackMappedPtr, floatBytes).CopyTo(destination);
+                return;
+            }
+
             if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Format.VkFormat == VK_FORMAT_R8G8B8A8_UNORM)
             {
                 CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int rgbaBytes);
                 new ReadOnlySpan<byte>(_readbackMappedPtr, rgbaBytes).CopyTo(destination);
                 return;
+            }
+
+            if (format is PreviewTextureFormat.Rgba16Float or PreviewTextureFormat.Rgba32Float)
+            {
+                throw new NotSupportedException($"Vulkan cannot read {readSource.Desc.Format} as {format} without an explicit conversion path.");
             }
 
             // General color conversion via vkCmdBlitImage to temporary VK_FORMAT_R8G8B8A8_UNORM image
