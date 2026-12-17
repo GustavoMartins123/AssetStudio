@@ -62,13 +62,16 @@ namespace AssetStudio
             var m_PackedSpriteNamesToIndex = reader.ReadStringArray();
 
             var m_RenderDataMapSize = reader.ReadInt32();
+            // Each entry holds at least a 16-byte GUID and an 8-byte PathID: validate before pre-sizing the dictionary
+            // (a corrupt count otherwise throws ArgumentOutOfRangeException or allocates gigabytes).
+            reader.CheckArrayLength(m_RenderDataMapSize, 24);
             m_RenderDataMap = new Dictionary<KeyValuePair<Guid, long>, SpriteAtlasData>(m_RenderDataMapSize);
             for (int i = 0; i < m_RenderDataMapSize; i++)
             {
-                var first = new Guid(reader.ReadBytes(16));
+                var first = reader.ReadGuid();
                 var second = reader.ReadInt64();
                 var value = new SpriteAtlasData(reader);
-                m_RenderDataMap.Add(new KeyValuePair<Guid, long>(first, second), value);
+                m_RenderDataMap[new KeyValuePair<Guid, long>(first, second)] = value;
             }
             var m_Tag = reader.ReadAlignedString();
             m_IsVariant = reader.ReadBoolean();

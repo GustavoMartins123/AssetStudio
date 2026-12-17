@@ -49,15 +49,33 @@ namespace AssetStudio
 
         private static string ExportSnippet(Stream stream, int offset, int size)
         {
+            if (offset < 0 || size <= 0 || offset > stream.Length - size)
+            {
+                throw new InvalidDataException($"Invalid SMOL-V snippet range (offset {offset}, size {size}, program length {stream.Length}).");
+            }
             stream.Position = offset;
             int decodedSize = SmolvDecoder.GetDecodedBufferSize(stream);
-            if (decodedSize == 0)
+            if (decodedSize <= 0)
             {
-                throw new Exception("Invalid SMOL-V shader header");
+                throw new InvalidDataException("Invalid SMOL-V shader header");
+            }
+            if (decodedSize > SmolvDecoder.GetMaxDecodedBufferSize(size))
+            {
+                throw new InvalidDataException($"SMOL-V snippet declares {decodedSize} decoded bytes, more than {size} encoded bytes can produce.");
             }
             using (var decodedStream = new MemoryStream(new byte[decodedSize]))
             {
-                if (SmolvDecoder.Decode(stream, size, decodedStream))
+                bool decoded;
+                try
+                {
+                    decoded = SmolvDecoder.Decode(stream, size, decodedStream);
+                }
+                catch (NotSupportedException)
+                {
+                    // The fixed-size output stream overflowed: the stream decodes to more than its header declared.
+                    decoded = false;
+                }
+                if (decoded)
                 {
                     decodedStream.Position = 0;
                     var module = Module.ReadFrom(decodedStream);
@@ -66,7 +84,7 @@ namespace AssetStudio
                 }
                 else
                 {
-                    throw new Exception("Unable to decode SMOL-V shader");
+                    throw new InvalidDataException("Unable to decode SMOL-V shader");
                 }
             }
         }

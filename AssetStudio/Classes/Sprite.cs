@@ -276,7 +276,7 @@ namespace AssetStudio
 
             if (version[0] >= 2017) //2017 and up
             {
-                var first = new Guid(reader.ReadBytes(16));
+                var first = reader.ReadGuid();
                 var second = reader.ReadInt64();
                 m_RenderDataKey = new KeyValuePair<Guid, long>(first, second);
 

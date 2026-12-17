@@ -7,10 +7,21 @@ namespace AssetStudio
 {
     public static class SevenZipHelper
     {
-        private static byte[] PrepareEffectiveProperties(byte[] properties, long decompressedSize)
+        /// <summary>
+        /// Upper bound on how many bytes an LZMA stream can decode to per compressed byte. The cheapest possible symbol
+        /// (a saturated rep0 match of 273 bytes, ~14 binary decisions at the minimum probability cost) yields roughly
+        /// 7.3k output bytes per input byte, so 16384 is a safe ceiling that no valid stream can exceed.
+        /// </summary>
+        private const long MaxLzmaExpansionRatio = 16384;
+
+        private static byte[] PrepareEffectiveProperties(byte[] properties, long decompressedSize, long compressedSize)
         {
             var dictionarySize = BitConverter.ToUInt32(properties, 1);
-            uint cappedDict = (uint)Math.Min(dictionarySize, Math.Max(decompressedSize, 4096L));
+            // The decoder allocates its whole window up front. Never size it beyond what this stream can actually
+            // produce: neither the declared output size nor what the compressed payload could possibly expand to
+            // (otherwise a 100-byte input declaring a 2 GiB dictionary and output allocates 2 GiB).
+            long producible = Math.Min(decompressedSize, Math.Max(0L, compressedSize) * MaxLzmaExpansionRatio);
+            uint cappedDict = (uint)Math.Min(dictionarySize, Math.Max(producible, 4096L));
             if (cappedDict < dictionarySize)
             {
                 var effective = (byte[])properties.Clone();
@@ -42,7 +53,8 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid LZMA uncompressed size {outSize}.");
             }
-            var effectiveProperties = PrepareEffectiveProperties(properties, outSize);
+            var compressedSize = inStream.Length - inStream.Position;
+            var effectiveProperties = PrepareEffectiveProperties(properties, outSize, compressedSize);
             try
             {
                 decoder.SetDecoderProperties(effectiveProperties);
@@ -52,7 +64,6 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
             }
 
-            var compressedSize = inStream.Length - inStream.Position;
             // Do not trust the header blindly for the up-front allocation; the stream grows if needed.
             var initialCapacity = (int)Math.Min(outSize, Math.Max(compressedSize * 8, 1L << 20));
             var newOutStream = new MemoryStream(initialCapacity);
@@ -89,7 +100,7 @@ namespace AssetStudio
             var properties = new byte[5];
             if (compressedStream.Read(properties, 0, 5) != 5)
                 throw new EndOfStreamException("input .lzma is too short");
-            var effectiveProperties = PrepareEffectiveProperties(properties, decompressedSize);
+            var effectiveProperties = PrepareEffectiveProperties(properties, decompressedSize, compressedSize - 5);
             try
             {
                 decoder.SetDecoderProperties(effectiveProperties);

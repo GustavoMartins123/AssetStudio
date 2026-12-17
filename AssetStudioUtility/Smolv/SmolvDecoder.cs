@@ -22,6 +22,20 @@ namespace Smolv
 			return size;
 		}
 
+		/// <summary>
+		/// Upper bound of the SPIR-V size a SMOL-V stream of <paramref name="inputSize"/> bytes can decode to.
+		/// Every encoded byte expands to at most one 4-byte word, except the compact swizzle byte (up to four words),
+		/// so 16x plus the 20-byte SPIR-V header is a safe ceiling. Used to reject header-declared allocation bombs.
+		/// </summary>
+		public static int GetMaxDecodedBufferSize(long inputSize)
+		{
+			if (inputSize < HeaderSize)
+			{
+				return 0;
+			}
+			return (int)Math.Min(int.MaxValue, 20L + (inputSize - HeaderSize) * 16L);
+		}
+
 		public static int GetDecodedBufferSize(Stream stream)
 		{
 			if (stream == null)
@@ -52,9 +66,9 @@ namespace Smolv
 			}
 
 			int bufferSize = GetDecodedBufferSize(data);
-			if (bufferSize <= 0)
+			if (bufferSize <= 0 || bufferSize > GetMaxDecodedBufferSize(data.Length))
 			{
-				// invalid SMOL-V
+				// invalid SMOL-V (or a header declaring an output no valid stream of this size can produce)
 				return null;
 			}
 

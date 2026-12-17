@@ -141,8 +141,20 @@ namespace AssetStudio
                 return;
             }
 
+            // LZ4 cannot expand more than ~255x; a header claiming more (or beyond the array limit) is corrupt and
+            // would otherwise allocate up to 4 GiB (OverflowException / OutOfMemoryException) before decoding.
+            long maxDecoded = (long)shader.m_SubProgramBlob.Length * 255L + 64L;
+            if (shader.decompressedSize > Array.MaxLength || shader.decompressedSize > maxDecoded)
+            {
+                throw new InvalidDataException(
+                    $"Legacy shader sub-program blob declares {shader.decompressedSize} decompressed bytes from {shader.m_SubProgramBlob.Length} LZ4 bytes.");
+            }
             var decompressedBytes = new byte[shader.decompressedSize];
-            LZ4Codec.Decode(shader.m_SubProgramBlob, decompressedBytes);
+            int decoded = LZ4Codec.Decode(shader.m_SubProgramBlob, decompressedBytes);
+            if (decoded < 0)
+            {
+                throw new InvalidDataException("Legacy shader sub-program blob is not valid LZ4 data.");
+            }
             using var blobStream = new MemoryStream(decompressedBytes, writable: false);
             using var blobReader = new BinaryReader(blobStream);
             var program = new ShaderProgram(blobReader, ResolveEffectiveShaderVersion(shader));
@@ -166,8 +178,9 @@ namespace AssetStudio
                     }
                 }
 
-                var index = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
-                var subProgram = program.TryReadSingleSubProgram(blobReader, segment: 0, index);
+                var subProgram = int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var index)
+                    ? program.TryReadSingleSubProgram(blobReader, segment: 0, index)
+                    : null;
                 if (subProgram == null)
                 {
                     writer.Write("\"// subprogram blob unavailable\"");
@@ -508,15 +521,24 @@ namespace AssetStudio
                 {
                     return null;
                 }
+                // LZ4 expands at most ~255x: a larger declared size is corrupt and would otherwise allocate up to 4 GiB.
+                if (decompressedLength > Array.MaxLength || decompressedLength > (long)compressedLength * 255L + 64L)
+                {
+                    return null;
+                }
 
                 var decompressedBytes = new byte[decompressedLength];
-                LZ4Codec.Decode(
+                int decoded = LZ4Codec.Decode(
                     _shader.compressedBlob,
                     (int)offset,
                     (int)compressedLength,
                     decompressedBytes,
                     0,
                     (int)decompressedLength);
+                if (decoded < 0)
+                {
+                    return null;
+                }
                 _onSegmentDecompressed?.Invoke(platformIndex, segmentIndex);
 
                 while (_segmentLru.Last != null && _cachedSegmentBytes + decompressedBytes.LongLength > MaxCachedSegmentBytes)
@@ -1947,7 +1969,11 @@ namespace AssetStudio
                     writer.Write(((int)m_Prop.m_DefValue[0]).ToString(CultureInfo.InvariantCulture));
                     break;
                 default:
-                    throw new ArgumentOutOfRangeException();
+                    // Corrupt or future property type: keep the rest of the shader readable instead of aborting the
+                    // whole conversion with ArgumentOutOfRangeException.
+                    writer.Write("0 // unknown property type ");
+                    writer.Write(((int)m_Prop.m_Type).ToString(CultureInfo.InvariantCulture));
+                    break;
             }
             writer.Write('\n');
         }
@@ -2139,6 +2165,13 @@ namespace AssetStudio
             if (subProgramsCapacity < 0)
             {
                 throw new InvalidDataException($"Invalid shader subprogram entry count: {subProgramsCapacity}");
+            }
+            // Each entry occupies 8 or 12 bytes: a count the blob cannot hold is corrupt. Validate before allocating two
+            // arrays of that length (a 4-byte count otherwise requests up to 2^31 elements → OutOfMemoryException).
+            long remaining = reader.BaseStream.CanSeek ? reader.BaseStream.Length - reader.BaseStream.Position : long.MaxValue;
+            if ((long)subProgramsCapacity * ShaderSubProgramEntry.SerializedSize(version) > remaining)
+            {
+                throw new EndOfStreamException($"Shader subprogram entry count {subProgramsCapacity} exceeds the remaining {remaining} blob bytes.");
             }
             entries = new ShaderSubProgramEntry[subProgramsCapacity];
             for (int i = 0; i < subProgramsCapacity; i++)

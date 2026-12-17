@@ -69,6 +69,9 @@ namespace AssetStudio
             this.size = size;
         }
 
+        private static readonly System.Buffers.SearchValues<char> InvalidResourcePathChars =
+            System.Buffers.SearchValues.Create(Path.GetInvalidPathChars());
+
         private BinaryReader GetReader(out bool shouldDispose)
         {
             lock (SyncRoot)
@@ -77,6 +80,13 @@ namespace AssetStudio
                 if (needSearch)
                 {
                     var normalizedPath = NormalizePath(path);
+                    // The resource path comes straight from (possibly corrupt) serialized data. Characters that can
+                    // never appear in a file system path (NUL, and on Windows <>|" etc.) would otherwise surface as
+                    // ArgumentException from File.Open; such a resource simply cannot exist.
+                    if (normalizedPath.AsSpan().IndexOfAny(InvalidResourcePathChars) >= 0)
+                    {
+                        throw new FileNotFoundException($"Can't find the resource file: invalid characters in resource path '{path.Replace("\0", "\\0")}'.");
+                    }
                     var resourceFileName = Path.GetFileName(normalizedPath);
 
                     if (assetsFile != null && (string.Equals(resourceFileName, assetsFile.fileName, StringComparison.OrdinalIgnoreCase)

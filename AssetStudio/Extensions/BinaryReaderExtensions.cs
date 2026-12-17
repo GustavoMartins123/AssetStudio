@@ -320,6 +320,17 @@ namespace AssetStudio
             return ReadBlittableStruct<Matrix4x4>(reader, 4);
         }
 
+        /// <summary>
+        /// Reads a 16-byte GUID, throwing <see cref="EndOfStreamException"/> on truncation
+        /// (<c>new Guid(reader.ReadBytes(16))</c> throws ArgumentException when fewer bytes remain).
+        /// </summary>
+        public static Guid ReadGuid(this BinaryReader reader)
+        {
+            Span<byte> bytes = stackalloc byte[16];
+            reader.BaseStream.ReadExactly(bytes);
+            return new Guid(bytes);
+        }
+
         public static void CheckArrayLength(this BinaryReader reader, int length)
         {
             CheckBlittableArrayLength(reader, length, 1);

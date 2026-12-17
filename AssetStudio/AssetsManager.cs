@@ -1884,16 +1884,26 @@ namespace AssetStudio
             using Stream decompressor = isBrotli
                 ? new BrotliStream(reader.BaseStream, CompressionMode.Decompress, leaveOpen: true)
                 : new GZipStream(reader.BaseStream, CompressionMode.Decompress, leaveOpen: true);
-            var stream = CopyContainerEntryWithLimits(
-                decompressor,
-                reader.FullPath,
-                isBrotli ? "brotli" : "gzip",
-                reader.BaseStream.CanSeek ? reader.BaseStream.Length : 4096L,
-                extractionBudget,
-                inMemoryLimit,
-                context,
-                checkCancellation,
-                maxDecompressedBytes: maxDecompressedBytes);
+            Stream stream;
+            try
+            {
+                stream = CopyContainerEntryWithLimits(
+                    decompressor,
+                    reader.FullPath,
+                    isBrotli ? "brotli" : "gzip",
+                    reader.BaseStream.CanSeek ? reader.BaseStream.Length : 4096L,
+                    extractionBudget,
+                    inMemoryLimit,
+                    context,
+                    checkCancellation,
+                    maxDecompressedBytes: maxDecompressedBytes);
+            }
+            catch (InvalidOperationException ex) when (isBrotli && ex is not MemoryPressureException)
+            {
+                // BrotliStream reports corrupt input as InvalidOperationException ("Decoder ran into invalid data"),
+                // unlike GZipStream which uses InvalidDataException. Normalize so callers see a malformed-input error.
+                throw new InvalidDataException($"Corrupt brotli stream '{Path.GetFileName(reader.FullPath)}': {ex.Message}", ex);
+            }
             try
             {
                 return new FileReader(reader.FullPath, stream);

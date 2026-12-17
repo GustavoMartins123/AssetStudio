@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 
@@ -33,15 +34,9 @@ namespace AssetStudio
                 var m_ConvertCase = reader.ReadInt32();
                 int m_CharacterRects_size = reader.ReadInt32();
                 m_CharacterRectCount = Math.Max(0, m_CharacterRects_size);
-                for (int i = 0; i < m_CharacterRects_size; i++)
-                {
-                    reader.Position += 44;//CharacterInfo data 41
-                }
+                SkipFixedSizeElements(reader, m_CharacterRects_size, 44); //CharacterInfo data 41
                 int m_KerningValues_size = reader.ReadInt32();
-                for (int i = 0; i < m_KerningValues_size; i++)
-                {
-                    reader.Position += 8;
-                }
+                SkipFixedSizeElements(reader, m_KerningValues_size, 8);
                 m_PixelScale = reader.ReadSingle();
                 int m_FontData_size = reader.ReadInt32();
                 if (m_FontData_size > 0)
@@ -135,6 +130,24 @@ namespace AssetStudio
                     TryReadTrailingFontNames(reader, objectEnd, hasDescent);
                 }
             }
+        }
+
+        /// <summary>
+        /// Skips <paramref name="count"/> fixed-size records after validating the count against the object bounds, so a
+        /// corrupt count can neither spin for billions of iterations nor move the stream past 2 GiB.
+        /// </summary>
+        private static void SkipFixedSizeElements(ObjectReader reader, int count, int elementSize)
+        {
+            if (count <= 0)
+            {
+                if (count < 0)
+                {
+                    throw new InvalidDataException($"Invalid Font element count {count}.");
+                }
+                return;
+            }
+            reader.CheckArrayLength(count, elementSize);
+            reader.Position += (long)count * elementSize;
         }
 
         private void TryReadTrailingFontNames(ObjectReader reader, long objectEnd, bool hasDescent)

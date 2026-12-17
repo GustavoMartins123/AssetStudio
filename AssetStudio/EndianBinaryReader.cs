@@ -34,6 +34,25 @@ namespace AssetStudio
         /// </summary>
         public override void ReadExactly(Span<byte> destination) => ReadStreamExactly(BaseStream, destination);
 
+        /// <summary>
+        /// Same contract as <see cref="BinaryReader.ReadBytes(int)"/> (returns fewer bytes at end of stream), but never
+        /// allocates more than the seekable stream can still supply. The BCL implementation allocates
+        /// <c>new byte[count]</c> before reading, so a corrupt 4-byte length prefix in a tiny file would otherwise
+        /// trigger a multi-gigabyte allocation (OutOfMemoryException / memory exhaustion DoS).
+        /// </summary>
+        public override byte[] ReadBytes(int count)
+        {
+            if (count > 0 && BaseStream.CanSeek)
+            {
+                long remaining = BaseStream.Length - BaseStream.Position;
+                if (count > remaining)
+                {
+                    count = (int)Math.Max(0L, remaining);
+                }
+            }
+            return base.ReadBytes(count);
+        }
+
         internal static void ReadStreamExactly(Stream stream, Span<byte> destination)
         {
             if (destination.IsEmpty)
