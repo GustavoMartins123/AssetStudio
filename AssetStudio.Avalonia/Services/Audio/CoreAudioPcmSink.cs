@@ -135,10 +135,9 @@ namespace AssetStudio.Avalonia.Services.Audio
             _bufferByteCapacity = bufferByteCapacity;
         }
 
-        ~CoreAudioPcmSink()
-        {
-            DisposeCore(disposing: false);
-        }
+        // Note: _selfHandle (GCHandleType.Normal) intentionally roots this instance until Dispose()
+        // completes AudioQueueDispose(queue, 1), preventing CoreAudio's native thread from ever
+        // invoking OnBufferCompletedNative on a collected object; a finalizer would be unreachable.
 
         public string SinkName => "CoreAudio PCM";
 
@@ -566,12 +565,6 @@ namespace AssetStudio.Avalonia.Services.Audio
 
         public void Dispose()
         {
-            DisposeCore(disposing: true);
-            GC.SuppressFinalize(this);
-        }
-
-        private void DisposeCore(bool disposing)
-        {
             if (Interlocked.Exchange(ref _closed, 1) != 0)
             {
                 return;
@@ -599,13 +592,10 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
             }
 
-            if (disposing)
-            {
-                TrySetDrainedSignal();
-                try { _freeBufferSignal.Release(); } catch { }
-                try { _drainedSignal.Dispose(); } catch { }
-                try { _freeBufferSignal.Dispose(); } catch { }
-            }
+            TrySetDrainedSignal();
+            try { _freeBufferSignal.Release(); } catch { }
+            try { _drainedSignal.Dispose(); } catch { }
+            try { _freeBufferSignal.Dispose(); } catch { }
         }
 
         private void TryReturnFreeBuffer(IntPtr bufferPtr)

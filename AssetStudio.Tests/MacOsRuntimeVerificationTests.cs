@@ -2,6 +2,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -441,6 +442,21 @@ public sealed class MacOsRuntimeVerificationTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void MacOsRuntimeVerifier_OutOfProcessCliInvocation_RejectsInvalidArgsAndNonMacOsGuard()
+    {
+        var badArgResult = RunAvaloniaProbeProcess(["--verify-macos-runtime", "--unknown-flag"]);
+        Assert.Equal(2, badArgResult.ExitCode);
+        Assert.Contains("--unknown-flag", badArgResult.StdErr, StringComparison.Ordinal);
+
+        if (!OperatingSystem.IsMacOS())
+        {
+            var nonMacResult = RunAvaloniaProbeProcess(["--verify-macos-runtime"]);
+            Assert.Equal(2, nonMacResult.ExitCode);
+            Assert.Contains("must be run on macOS", nonMacResult.StdErr, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void MacOsLive_AvaloniaNativeGuiInit_SucceedsOrSkipsWhenHeadless()
     {
         if (!OperatingSystem.IsMacOS())
@@ -448,12 +464,108 @@ public sealed class MacOsRuntimeVerificationTests(ITestOutputHelper output)
             return;
         }
 
+        // Run out-of-process so Program.Main executes on macOS Thread 0 (the OS main thread required by
+        // AppKit / NSWindow) and never mutates process-global Application.Current inside the xUnit host.
         bool isCi = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CI"));
-        var result = MacOsRuntimeVerifier.RunAvaloniaGuiInitCheck(headlessMode: isCi);
-        _output.WriteLine($"{result.Id}: {result.Status} — {result.Summary} (error={result.Error})");
-        Assert.True(
-            result.Status is MacOsRuntimeVerifier.StatusPassed or MacOsRuntimeVerifier.StatusSkippedHeadless,
-            $"Avalonia macOS GUI init check failed: {result.Error ?? result.Summary}");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"as_macos_gui_probe_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var reportJsonPath = Path.Combine(tempDir, "report.json");
+        try
+        {
+            var args = new List<string> { "--verify-macos-runtime", "--report-json", reportJsonPath };
+            if (isCi)
+            {
+                args.Add("--headless");
+            }
+
+            var proc = RunAvaloniaProbeProcess(args);
+            _output.WriteLine($"Avalonia probe exited {proc.ExitCode}; stderr: {proc.StdErr}");
+            Assert.True(
+                File.Exists(reportJsonPath),
+                $"Expected probe JSON report at '{reportJsonPath}' (exit={proc.ExitCode}, stdout={proc.StdOut}, stderr={proc.StdErr}).");
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(reportJsonPath));
+            var checks = doc.RootElement.GetProperty("checks");
+            JsonElement? guiCheck = null;
+            foreach (var check in checks.EnumerateArray())
+            {
+                if (string.Equals(check.GetProperty("id").GetString(), "avalonia-gui-init", StringComparison.Ordinal))
+                {
+                    guiCheck = check;
+                    break;
+                }
+            }
+
+            Assert.True(guiCheck.HasValue, "Probe report did not contain an 'avalonia-gui-init' check entry.");
+            var status = guiCheck.Value.GetProperty("status").GetString();
+            var summary = guiCheck.Value.GetProperty("summary").GetString();
+            var error = guiCheck.Value.TryGetProperty("error", out var errProp) && errProp.ValueKind != JsonValueKind.Null
+                ? errProp.GetString()
+                : null;
+            _output.WriteLine($"avalonia-gui-init: {status} — {summary} (error={error})");
+
+            if (isCi)
+            {
+                Assert.True(
+                    status is MacOsRuntimeVerifier.StatusPassed or MacOsRuntimeVerifier.StatusSkippedHeadless,
+                    $"Avalonia macOS GUI init check failed under CI: {error ?? summary}");
+            }
+            else
+            {
+                Assert.Equal(MacOsRuntimeVerifier.StatusPassed, status);
+                Assert.Null(error);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private readonly record struct ProcessRunResult(int ExitCode, string StdOut, string StdErr);
+
+    private static ProcessRunResult RunAvaloniaProbeProcess(IReadOnlyList<string> arguments)
+    {
+        var apphostName = OperatingSystem.IsWindows() ? "AssetStudio.Avalonia.exe" : "AssetStudio.Avalonia";
+        var apphostPath = Path.Combine(AppContext.BaseDirectory, apphostName);
+        var dllPath = Path.Combine(AppContext.BaseDirectory, "AssetStudio.Avalonia.dll");
+
+        var psi = new ProcessStartInfo
+        {
+            WorkingDirectory = AppContext.BaseDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        if (File.Exists(apphostPath))
+        {
+            psi.FileName = apphostPath;
+        }
+        else
+        {
+            Assert.True(File.Exists(dllPath), $"Could not locate '{apphostPath}' or '{dllPath}' in test output directory.");
+            psi.FileName = "dotnet";
+            psi.ArgumentList.Add(dllPath);
+        }
+
+        foreach (var arg in arguments)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start '{psi.FileName}'.");
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+
+        if (!process.WaitForExit(60_000))
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            throw new TimeoutException($"AssetStudio.Avalonia runtime probe timed out after 60s.");
+        }
+
+        return new ProcessRunResult(process.ExitCode, stdoutTask.GetAwaiter().GetResult(), stderrTask.GetAwaiter().GetResult());
     }
 
     // -------------------------------------------------------------------------
