@@ -920,6 +920,7 @@ internal static partial class ShaderPreviewService
 
     private static bool IsLinearOnlyTextureFormat(TextureFormat format) => format is
         TextureFormat.R8 or TextureFormat.R16 or TextureFormat.RG16 or TextureFormat.RG32 or
+        TextureFormat.RGB48 or TextureFormat.RGBA64 or
         TextureFormat.RHalf or TextureFormat.RGHalf or TextureFormat.RGBAHalf or
         TextureFormat.RFloat or TextureFormat.RGFloat or TextureFormat.RGBFloat or TextureFormat.RGBAFloat or
         TextureFormat.ARGBFloat or TextureFormat.RGB9e5Float or
@@ -981,7 +982,8 @@ internal static partial class ShaderPreviewService
     {
         result = default!;
         if (texture.m_TextureFormat is not (
-            TextureFormat.ARGBFloat or TextureFormat.RGBFloat or TextureFormat.RGB9e5Float or TextureFormat.BC6H))
+            TextureFormat.ARGBFloat or TextureFormat.RGBFloat or TextureFormat.RGB9e5Float or TextureFormat.BC6H
+            or TextureFormat.RG32 or TextureFormat.RGB48 or TextureFormat.RGBA64))
         {
             return false;
         }

@@ -211,6 +211,15 @@ namespace AssetStudio
                 case TextureFormat.RGBFloat:
                     preservedTrueFloatRange = true;
                     return DecodeRgbFloat(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RG32:
+                    preservedTrueFloatRange = false;
+                    return DecodeRgUnorm16(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RGB48:
+                    preservedTrueFloatRange = false;
+                    return DecodeRgbUnorm16(rawBytes, output, width, height, flipVertical);
+                case TextureFormat.RGBA64:
+                    preservedTrueFloatRange = false;
+                    return DecodeRgbaUnorm16(rawBytes, output, width, height, flipVertical);
                 case TextureFormat.RGFloat:
                     preservedTrueFloatRange = true;
                     return DecodeRgFloat(rawBytes, output, width, height, flipVertical);
@@ -908,6 +917,75 @@ namespace AssetStudio
                     dst[d + 1] = BinaryPrimitives.ReadSingleLittleEndian(src.Slice(s + 4, 4));
                     dst[d + 2] = BinaryPrimitives.ReadSingleLittleEndian(src.Slice(s + 8, 4));
                     dst[d + 3] = 1.0f;
+                }
+            }
+            return true;
+        }
+
+        private static bool DecodeRgUnorm16(ReadOnlySpan<byte> src, Span<float> dst, int width, int height, bool flipVertical)
+        {
+            long required = (long)width * height * 4L;
+            if (src.Length < required) return false;
+            const float scale = 1.0f / ushort.MaxValue;
+            for (int y = 0; y < height; y++)
+            {
+                int dstY = flipVertical ? (height - 1 - y) : y;
+                int srcRow = y * width * 4;
+                int dstRow = dstY * width * 4;
+                for (int x = 0; x < width; x++)
+                {
+                    int s = srcRow + x * 4;
+                    int d = dstRow + x * 4;
+                    dst[d] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s, 2)) * scale;
+                    dst[d + 1] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s + 2, 2)) * scale;
+                    dst[d + 2] = 0.0f;
+                    dst[d + 3] = 1.0f;
+                }
+            }
+            return true;
+        }
+
+        private static bool DecodeRgbUnorm16(ReadOnlySpan<byte> src, Span<float> dst, int width, int height, bool flipVertical)
+        {
+            long required = (long)width * height * 6L;
+            if (src.Length < required) return false;
+            const float scale = 1.0f / ushort.MaxValue;
+            for (int y = 0; y < height; y++)
+            {
+                int dstY = flipVertical ? (height - 1 - y) : y;
+                int srcRow = y * width * 6;
+                int dstRow = dstY * width * 4;
+                for (int x = 0; x < width; x++)
+                {
+                    int s = srcRow + x * 6;
+                    int d = dstRow + x * 4;
+                    dst[d] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s, 2)) * scale;
+                    dst[d + 1] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s + 2, 2)) * scale;
+                    dst[d + 2] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s + 4, 2)) * scale;
+                    dst[d + 3] = 1.0f;
+                }
+            }
+            return true;
+        }
+
+        private static bool DecodeRgbaUnorm16(ReadOnlySpan<byte> src, Span<float> dst, int width, int height, bool flipVertical)
+        {
+            long required = (long)width * height * 8L;
+            if (src.Length < required) return false;
+            const float scale = 1.0f / ushort.MaxValue;
+            for (int y = 0; y < height; y++)
+            {
+                int dstY = flipVertical ? (height - 1 - y) : y;
+                int srcRow = y * width * 8;
+                int dstRow = dstY * width * 4;
+                for (int x = 0; x < width; x++)
+                {
+                    int s = srcRow + x * 8;
+                    int d = dstRow + x * 4;
+                    dst[d] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s, 2)) * scale;
+                    dst[d + 1] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s + 2, 2)) * scale;
+                    dst[d + 2] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s + 4, 2)) * scale;
+                    dst[d + 3] = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(s + 6, 2)) * scale;
                 }
             }
             return true;

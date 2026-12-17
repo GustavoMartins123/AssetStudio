@@ -1370,6 +1370,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _cbRingAlignment = 256;
         private int _cbRingOffset;
         internal double LastFrameCpuMilliseconds { get; private set; }
+        internal double LastFramePreparationMilliseconds { get; private set; }
+        internal double LastFrameDrawMilliseconds { get; private set; }
+        internal double LastFramePostProcessingMilliseconds { get; private set; }
+        internal double LastFrameFinalCopyMilliseconds { get; private set; }
         internal int LastFrameCbRingMapCount { get; private set; }
         internal int LastFrameCbRingSliceCount { get; private set; }
         internal int LastFrameDrawCallCount { get; private set; }
@@ -1948,6 +1952,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LastFrameDrawCallCount = 0;
             LastFrameInstancedDrawCallCount = 0;
             LastFrameInstancedInstanceCount = 0;
+            LastFramePreparationMilliseconds = 0;
+            LastFrameDrawMilliseconds = 0;
+            LastFramePostProcessingMilliseconds = 0;
+            LastFrameFinalCopyMilliseconds = 0;
             LastGpuHiZBuildActive = false;
             LastIndirectDrawCount = 0;
             LastGpuPhase2RescueDispatched = false;
@@ -2329,6 +2337,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             using (_device.EnterContextScope())
             {
+                long preparationStart = Stopwatch.GetTimestamp();
                 width = Math.Clamp(width, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 EnsureTargets(width, height, unifiedMode: true);
@@ -2524,8 +2533,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var frameCtx = _frameContext;
                 PopulateSceneFrameContext(frameCtx, frameId, view, renderProjection, eye, width, height, near, far, time, deltaTime,
                     sceneLighting, options, anyForwardPlusMaterial, anyHdrpMaterial, needsProbeAtlas, token);
+                LastFramePreparationMilliseconds = Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds;
 
                 var rendered = AcquireRenderedSet();
+                long drawStart = Stopwatch.GetTimestamp();
 
                 // 1. Real-Time Shadow Pass (HDRP CSM + Punctual Atlases vs URP/Built-in 2048x2048 D32F)
                 if (frameCtx.IsHdrpScene)
@@ -2772,6 +2783,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     RenderHdrpDistortion(frameCtx, rendered, token);
                 }
 
+                LastFrameDrawMilliseconds = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
+                long postProcessingStart = Stopwatch.GetTimestamp();
+
                 // 7.55 Optional Post-Transparent Advanced HDR PostFX: Depth of Field & Camera Motion Blur
                 if (frameCtx.AdvancedPostFx.HasDof || frameCtx.AdvancedPostFx.HasMotionBlur)
                 {
@@ -2824,6 +2838,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     RenderAdvancedSplitToningPass(frameCtx);
                 }
 
+                LastFramePostProcessingMilliseconds = Stopwatch.GetElapsedTime(postProcessingStart).TotalMilliseconds;
+                long finalCopyStart = Stopwatch.GetTimestamp();
+
                 // Resolve the camera color after transparents into the shared or readback present target.
                 nint sharedHandle;
                 int presentSlotIndex;
@@ -2875,6 +2892,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 out sharedHandle,
                                 out presentSlotIndex);
                 }
+                LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(finalCopyStart).TotalMilliseconds;
 
                 _prevFrameViewProj = frameCtx.ViewProj;
                 _prevFrameEye = frameCtx.Eye;

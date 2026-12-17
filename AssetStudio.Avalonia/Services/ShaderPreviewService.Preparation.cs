@@ -243,12 +243,15 @@ internal static partial class ShaderPreviewService
             && geometry != ShaderPreviewGeometry.Skybox;
         var renderer2DPass = rendering2D ? UrpRenderPipelineProvider.Select2DPass(enabledPassDefinitions) : null;
         var materialKeywords = new HashSet<string>(material?.m_ValidKeywords ?? [], StringComparer.Ordinal);
+        var invalidMaterialKeywords = new HashSet<string>(material?.m_InvalidKeywords ?? [], StringComparer.Ordinal);
+        materialKeywords.ExceptWith(invalidMaterialKeywords);
         var enabled = new HashSet<string>(materialKeywords, StringComparer.Ordinal);
         if (material == null)
         {
             enabled.UnionWith(reader.DefaultKeywords);
         }
         pipelineProvider.ConfigureKeywords(reader, subShader, material, enabled, values, textureSlots);
+        enabled.ExceptWith(invalidMaterialKeywords);
         if (sceneOptions?.TerrainLayers is { } layerGroup)
         {
             foreach (var (name, texture) in layerGroup.Textures) textures[name] = texture;

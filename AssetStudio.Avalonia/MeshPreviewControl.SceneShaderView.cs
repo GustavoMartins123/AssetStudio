@@ -2315,6 +2315,7 @@ void main()
 
             if (shouldRelease)
             {
+                ReleaseVulkanZeroCopySurfaces();
                 ReleaseSceneShaderCompositeTextures();
             }
         }
