@@ -2021,6 +2021,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             ApplyAdaptiveProbeVolumeToFrame(frameCtx);
+            UpdateTemporalAndEffectsFrameState(frameCtx);
 
             float reflectionMult = frameCtx.HasHdrpVolumeState
                 ? frameCtx.HdrpVolumeState.IndirectLighting.ReflectionLightingMultiplier

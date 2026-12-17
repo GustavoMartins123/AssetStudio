@@ -1683,15 +1683,53 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_ProjMatrix": value = ctx.Projection; return true;
             case "_InvProjMatrix": return Matrix.Invert(ctx.Projection, out value);
             case "_ViewProjMatrix":
-            case "_CameraViewProjMatrix":
+            case "_CameraViewProjMatrix": value = view * ctx.Projection; return true;
             case "_NonJitteredViewProjMatrix":
-            case "_PrevViewProjMatrix": value = view * ctx.Projection; return true;
-            case "_InvViewProjMatrix":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value)) return true;
+                value = view * ctx.Projection;
+                return true;
+            case "unity_MatrixPrevVP":
+            case "_PrevViewProjMatrix":
+                if (ctx.Draw.Matrices != null && (ctx.Draw.Matrices.TryGetValue(name, out value)
+                    || ctx.Draw.Matrices.TryGetValue("unity_MatrixPrevVP", out value)
+                    || ctx.Draw.Matrices.TryGetValue("_PrevViewProjMatrix", out value)))
+                {
+                    return true;
+                }
+                value = view * ctx.Projection;
+                return true;
+            case "_InvViewProjMatrix": return Matrix.Invert(view * ctx.Projection, out value);
             case "_NonJitteredInvViewProjMatrix":
-            case "_PrevInvViewProjMatrix": return Matrix.Invert(view * ctx.Projection, out value);
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value)) return true;
+                return Matrix.Invert(view * ctx.Projection, out value);
+            case "_PrevInvViewProjMatrix":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value)) return true;
+                if (ctx.Draw.Matrices != null && (ctx.Draw.Matrices.TryGetValue("unity_MatrixPrevVP", out var prevVp)
+                    || ctx.Draw.Matrices.TryGetValue("_PrevViewProjMatrix", out prevVp)))
+                {
+                    return Matrix.Invert(prevVp, out value);
+                }
+                return Matrix.Invert(view * ctx.Projection, out value);
             case "unity_MatrixPreviousM":
+                if (ctx.Draw.Matrices != null && (ctx.Draw.Matrices.TryGetValue(name, out value)
+                    || ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out value)))
+                {
+                    return true;
+                }
+                value = Matrix.Identity;
+                return true;
             case "unity_MatrixPreviousMI":
+                if (ctx.Draw.Matrices != null && (ctx.Draw.Matrices.TryGetValue(name, out value)
+                    || ctx.Draw.Matrices.TryGetValue("unity_WorldToObject", out value)))
+                {
+                    return true;
+                }
+                value = Matrix.Identity;
+                return true;
             case "_UnderWaterSurfaceTransform_Inverse":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value)) return true;
+                value = Matrix.Identity;
+                return true;
             case NormalToWorldUniform: value = Matrix.Identity; return true;
             default: return false;
         }
@@ -1809,16 +1847,28 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_VolumetricCloudsFallBackValue":
             case "_UnderWaterCausticsTilingFactor":
             case "_UnderWaterCausticsRegionSize":
-            case "_CelestialLightExposure":
             case "_PoolDim_MinBrickSize":
             case "_RcpPoolDim_XY":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                value = NumericsVector4.One;
+                return true;
+            case "_CelestialLightExposure":
             case "_ProbeVolumeAtlasResolutionAndSliceCount":
             case "_ProbeVolumeAtlasResolutionAndSliceCountInverse":
             case "_ProbeVolumeAtlasOctahedralDepthResolutionAndInverse": value = NumericsVector4.One; return true;
             case "_DecalAtlasResolution": value = new(1, 1, 0, 0); return true;
             case "_BoundsSS": value = new(0f, 0f, -1f, 1f); return true;
             case "_UpDirectionY": value = new(1f, 0f, 0f, 0f); return true;
-            case "_UnderWaterSurfaceIndex": value = new(-1f, 0f, 0f, 0f); return true;
+            case "_UnderWaterSurfaceIndex":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                value = new(-1f, 0f, 0f, 0f);
+                return true;
             case "_TimeParameters":
             case "_LastTimeParameters": value = new(ctx.Time, MathF.Sin(ctx.Time), MathF.Cos(ctx.Time), 0); return true;
             case "_IndirectDiffuseLightingLayers":
@@ -1860,8 +1910,44 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_OzoneLayerStart": value = new(6388100f, 0f, 0f, 0f); return true;
             case "_OzoneLayerEnd": value = new(6418100f, 0f, 0f, 0f); return true;
             case "_MinLoadedCellInEntries_IndirectionEntryDim":
-            case "_MaxLoadedCellInEntries_RcpIndirectionEntryDim": value = new(0f, 0f, 0f, 1f); return true;
-            case "_EntryCount_X_XY_LeakReduction": value = new(1f, 1f, 1f, 0f); return true;
+            case "_MaxLoadedCellInEntries_RcpIndirectionEntryDim":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                value = new(0f, 0f, 0f, 1f);
+                return true;
+            case "_EntryCount_X_XY_LeakReduction":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                value = new(1f, 1f, 1f, 0f);
+                return true;
+            case "_EnableProbeVolumes":
+            case "_ProbeVolumeCount":
+            case "_TaaFrameInfo":
+            case "_TaaJitterStrength":
+            case "_PrevCamPosRWS_Internal":
+            case "_EnableWater":
+            case "_WaterAmbientProbe":
+            case "_UnderWaterScatteringExtinction":
+            case "_UnderWaterUpHeight":
+            case "_UnderWaterCausticsIntensity":
+            case "_UnderWaterCausticsPlaneBlendDistance":
+            case "_UnderWaterCausticsMaxLOD":
+            case "_UnderWaterCausticsShadowIntensity":
+            case "_WaterFoamParameters":
+            case "_WaterWaveParameters":
+            case "_WaterRefractionParameters":
+            case "_MinEntryPos_Noise":
+            case "_Biases_NormalizationClamp":
+            case "_FrameIndex_Weights":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                return true;
             case "_EnableRecursiveRayTracing":
             case "_IndirectDiffuseMode":
             case "_GlobalMipBias":
@@ -1903,8 +1989,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_ContactShadowOpacity":
             case "_AmbientOcclusionParam":
             case "_MicroShadowOpacity":
-            case "_EnableProbeVolumes":
-            case "_ProbeVolumeCount":
             case "_SlopeScaleDepthBias":
             case "g_isLogBaseBufferEnabled":
             case "_EnvSliceSize":
@@ -1915,9 +1999,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_EnableRayTracedReflections":
             case "_RaytracingFrameIndex":
             case "_TransparentCameraOnlyMotionVectors":
-            case "_TaaFrameInfo":
-            case "_TaaJitterStrength":
-            case "_PrevCamPosRWS_Internal":
             case "_AerosolPhasePartConstant":
             case "_AirSeaLevelExtinction":
             case "_AirSeaLevelScattering":
@@ -1932,14 +2013,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_VolumetricCloudsBottomAltitude":
             case "_UpDirectionX":
             case "_BufferStride":
-            case "_EnableWater":
-            case "_WaterAmbientProbe":
-            case "_UnderWaterScatteringExtinction":
-            case "_UnderWaterUpHeight":
-            case "_UnderWaterCausticsIntensity":
-            case "_UnderWaterCausticsPlaneBlendDistance":
-            case "_UnderWaterCausticsMaxLOD":
-            case "_UnderWaterCausticsShadowIntensity":
             case "_CustomOutputForCustomPass":
             case "_PreRefractionPass":
             case "_SpecularFade":
@@ -1947,9 +2020,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             case "_RayTracingCheckerIndex":
             case "_VolumetricCloudsShadowOriginToggle":
             case "_Offset_LayerCount":
-            case "_MinEntryPos_Noise":
-            case "_Biases_NormalizationClamp":
-            case "_FrameIndex_Weights":
             case "_ContactShadowDirectionalOnly":
             case "_ContactShadowHalfResolution":
             case "_GlobalPadding0":

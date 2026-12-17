@@ -703,6 +703,69 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _cpuMdiCommands = Array.Empty<uint>();
         }
 
+        private void PrepareSceneVegetationAndVfxForCamera(
+            SceneFrameContext frameCtx,
+            IReadOnlyList<Scene3DVegetationPrototype>? vegetationPrototypes,
+            IReadOnlyList<Scene3DVegetationSourceInstance>? vegetationInstances,
+            ReadOnlySpan<byte> terrainHoleMask,
+            int holeCellsX,
+            int holeCellsZ,
+            IReadOnlyList<Scene3DVfxDrawElement>? vfxElements)
+        {
+            PrepareSceneVegetationAndVfx(
+                in frameCtx.ViewProj,
+                in frameCtx.RenderProjection,
+                frameCtx.Eye,
+                frameCtx.MainLightDirLH,
+                frameCtx.MainLightColorLinear,
+                frameCtx.AmbientEquatorLinear,
+                vegetationPrototypes,
+                vegetationInstances,
+                terrainHoleMask,
+                holeCellsX,
+                holeCellsZ,
+                vfxElements);
+        }
+
+        internal void PrepareSceneVegetationAndVfx(
+            in NumericsMatrix4x4 viewProj,
+            in NumericsMatrix4x4 renderProjection,
+            NumericsVector3 eye,
+            NumericsVector3 mainLightDirLH,
+            NumericsVector3 mainLightColorLinear,
+            NumericsVector3 ambientEquatorLinear,
+            IReadOnlyList<Scene3DVegetationPrototype>? vegetationPrototypes,
+            IReadOnlyList<Scene3DVegetationSourceInstance>? vegetationInstances,
+            ReadOnlySpan<byte> terrainHoleMask,
+            int holeCellsX,
+            int holeCellsZ,
+            IReadOnlyList<Scene3DVfxDrawElement>? vfxElements)
+        {
+            if (vegetationPrototypes is { Count: > 0 } && vegetationInstances is { Count: > 0 })
+            {
+                Span<NumericsVector4> planes = stackalloc NumericsVector4[6];
+                ExtractFrustumPlanes6(in viewProj, IsReversedZProjection(in renderProjection), planes);
+                _vegetationBatcher.BuildVisibleBatches(
+                    vegetationPrototypes,
+                    vegetationInstances,
+                    planes,
+                    eye,
+                    terrainHoleMask,
+                    holeCellsX,
+                    holeCellsZ);
+            }
+
+            if (vfxElements is { Count: > 0 })
+            {
+                _sceneVfxIntegrator.IntegrateAndSortForSceneCamera(
+                    vfxElements,
+                    eye,
+                    mainLightDirLH,
+                    mainLightColorLinear,
+                    ambientEquatorLinear);
+            }
+        }
+
         private void DrawUnifiedList(
             GpuTextureHandle colorTarget,
             List<Scene3DShaderDraw> list,

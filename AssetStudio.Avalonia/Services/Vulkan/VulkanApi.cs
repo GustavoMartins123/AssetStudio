@@ -422,11 +422,15 @@ internal static unsafe class VulkanApi
     internal const uint VK_ATTACHMENT_STORE_OP_STORE = 0;
     internal const uint VK_ATTACHMENT_STORE_OP_DONT_CARE = 1;
     internal const uint VK_SUBPASS_CONTENTS_INLINE = 0;
+    internal const uint VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS = 1;
 
     // VkCommandPoolCreateFlagBits / VkCommandBufferLevel / VkCommandBufferUsageFlagBits
     internal const uint VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002;
     internal const uint VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0;
+    internal const uint VK_COMMAND_BUFFER_LEVEL_SECONDARY = 1;
     internal const uint VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001;
+    internal const uint VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT = 0x00000002;
+    internal const uint VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT = 0x00000004;
 
     // VkIndexType
     internal const uint VK_INDEX_TYPE_UINT16 = 0;
@@ -1635,6 +1639,23 @@ internal static unsafe class VulkanApi
         public uint Width;
         public uint Height;
         public uint Layers;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSpecializationMapEntry
+    {
+        public uint ConstantID;
+        public uint Offset;
+        public nuint Size;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkSpecializationInfo
+    {
+        public uint MapEntryCount;
+        public VkSpecializationMapEntry* PMapEntries;
+        public nuint DataSize;
+        public void* PData;
     }
 
     [StructLayout(LayoutKind.Sequential)]

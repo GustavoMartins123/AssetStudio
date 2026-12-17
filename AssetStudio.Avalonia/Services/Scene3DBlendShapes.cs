@@ -43,6 +43,7 @@ internal sealed class Scene3DBlendShapes
     public IReadOnlyList<Scene3DBlendShapeChannelInfo> Channels => _channelInfos;
     public bool HasAnimatedWeights => _orderedChannels.Any(static channel => channel.Track.HasSamples);
     public bool HasBaseWeights => _orderedChannels.Any(static channel => channel.BaseWeight != 0f);
+    public bool HasTangents => _orderedChannels.Any(static channel => channel.Frames.Any(static frame => frame.Shape?.hasTangents == true));
     public float EndTime => _orderedChannels.Count > 0 ? _orderedChannels.Max(static channel => channel.Track.EndTime) : 0f;
 
     public long EstimateMemoryBytes()
@@ -613,46 +614,260 @@ internal sealed class Scene3DBlendShapes
     public AnimationScalarTrack? FindTrack(uint attributeHash) =>
         _channelNamesByHash.TryGetValue(attributeHash, out var name) ? FindTrack(name) : null;
 
-    public void Apply(float time, float[] positions, float[]? normals)
+    public void Apply(float time, float[] positions, float[]? normals) =>
+        Apply(time, positions, normals, tangents: null, reorthogonalizeTangents: false);
+
+    public void Apply(float time, float[] positions, float[]? normals, float[]? tangents, bool reorthogonalizeTangents = true)
     {
         int vertexCount = positions.Length / 3;
+        bool anyTangentDeformed = false;
         for (int c = 0; c < _orderedChannels.Count; c++)
         {
             var channel = _orderedChannels[c];
             float weight = channel.Track.HasSamples ? channel.Track.Sample(time) : channel.BaseWeight;
-            ApplyChannelWeight(channel.Frames, weight, vertexCount, positions, normals);
+            if (ApplyChannelWeight(channel.Frames, weight, vertexCount, positions, normals, tangents))
+            {
+                anyTangentDeformed = true;
+            }
+        }
+
+        if (tangents != null && reorthogonalizeTangents && (anyTangentDeformed || normals != null))
+        {
+            ReorthogonalizeTangents(normals, tangents, vertexCount);
         }
     }
 
-    public void ApplyWeights(IReadOnlyList<float> weights, float[] positions, float[]? normals)
+    public void ApplyWeights(IReadOnlyList<float> weights, float[] positions, float[]? normals) =>
+        ApplyWeights(weights, positions, normals, tangents: null, reorthogonalizeTangents: false);
+
+    public void ApplyWeights(
+        IReadOnlyList<float> weights,
+        float[] positions,
+        float[]? normals,
+        float[]? tangents,
+        bool reorthogonalizeTangents = true)
     {
         int vertexCount = positions.Length / 3;
         int count = Math.Min(_orderedChannels.Count, weights.Count);
+        bool anyTangentDeformed = false;
         for (int c = 0; c < count; c++)
         {
-            ApplyChannelWeight(_orderedChannels[c].Frames, weights[c], vertexCount, positions, normals);
+            if (ApplyChannelWeight(_orderedChannels[c].Frames, weights[c], vertexCount, positions, normals, tangents))
+            {
+                anyTangentDeformed = true;
+            }
+        }
+
+        if (tangents != null && reorthogonalizeTangents && (anyTangentDeformed || normals != null))
+        {
+            ReorthogonalizeTangents(normals, tangents, vertexCount);
         }
     }
 
     public void ApplyAtTimeToVector3(
         float time,
         global::OpenTK.Mathematics.Vector3[] positions,
-        global::OpenTK.Mathematics.Vector3[]? normals)
+        global::OpenTK.Mathematics.Vector3[]? normals) =>
+        ApplyAtTimeToVector3(time, positions, normals, tangents: null, reorthogonalizeTangents: false);
+
+    public void ApplyAtTimeToVector3(
+        float time,
+        global::OpenTK.Mathematics.Vector3[] positions,
+        global::OpenTK.Mathematics.Vector3[]? normals,
+        global::OpenTK.Mathematics.Vector4[]? tangents,
+        bool reorthogonalizeTangents = true)
     {
         int vertexCount = positions.Length;
+        bool anyTangentDeformed = false;
         for (int c = 0; c < _orderedChannels.Count; c++)
         {
             var channel = _orderedChannels[c];
             float weight = channel.Track.HasSamples ? channel.Track.Sample(time) : channel.BaseWeight;
-            ApplyChannelWeightVector3(channel.Frames, weight, vertexCount, positions, normals);
+            if (ApplyChannelWeightVector3(channel.Frames, weight, vertexCount, positions, normals, tangents))
+            {
+                anyTangentDeformed = true;
+            }
+        }
+
+        if (tangents != null && reorthogonalizeTangents && (anyTangentDeformed || normals != null))
+        {
+            ReorthogonalizeTangents(normals, tangents);
         }
     }
 
-    private void ApplyChannelWeight(ShapeFrame[] frames, float weight, int vertexCount, float[] positions, float[]? normals)
+    public static void ReorthogonalizeTangents(float[]? normals, float[] tangents, int vertexCount)
+    {
+        int count = Math.Min(vertexCount, tangents.Length / 4);
+        bool hasNormals = normals != null && normals.Length >= count * 3;
+        for (int i = 0; i < count; i++)
+        {
+            int tOff = i * 4;
+            float tx = tangents[tOff];
+            float ty = tangents[tOff + 1];
+            float tz = tangents[tOff + 2];
+            float tw = tangents[tOff + 3];
+            float handedness = float.IsFinite(tw) && tw < 0f ? -1f : 1f;
+
+            if (!float.IsFinite(tx) || !float.IsFinite(ty) || !float.IsFinite(tz))
+            {
+                tx = 1f;
+                ty = 0f;
+                tz = 0f;
+            }
+
+            if (hasNormals)
+            {
+                int nOff = i * 3;
+                float nx = normals![nOff];
+                float ny = normals[nOff + 1];
+                float nz = normals[nOff + 2];
+                float nLenSq = nx * nx + ny * ny + nz * nz;
+                if (float.IsFinite(nLenSq) && nLenSq > 1e-12f)
+                {
+                    float invN = 1f / MathF.Sqrt(nLenSq);
+                    nx *= invN;
+                    ny *= invN;
+                    nz *= invN;
+                    normals[nOff] = nx;
+                    normals[nOff + 1] = ny;
+                    normals[nOff + 2] = nz;
+
+                    float dot = nx * tx + ny * ty + nz * tz;
+                    tx -= nx * dot;
+                    ty -= ny * dot;
+                    tz -= nz * dot;
+
+                    float tLenSq = tx * tx + ty * ty + tz * tz;
+                    if (tLenSq > 1e-10f)
+                    {
+                        float invT = 1f / MathF.Sqrt(tLenSq);
+                        tangents[tOff] = tx * invT;
+                        tangents[tOff + 1] = ty * invT;
+                        tangents[tOff + 2] = tz * invT;
+                        tangents[tOff + 3] = handedness;
+                        continue;
+                    }
+
+                    BuildFallbackOrthogonalTangent(nx, ny, nz, out tx, out ty, out tz);
+                    tangents[tOff] = tx;
+                    tangents[tOff + 1] = ty;
+                    tangents[tOff + 2] = tz;
+                    tangents[tOff + 3] = handedness;
+                    continue;
+                }
+            }
+
+            float lenSq = tx * tx + ty * ty + tz * tz;
+            if (lenSq > 1e-10f)
+            {
+                float inv = 1f / MathF.Sqrt(lenSq);
+                tangents[tOff] = tx * inv;
+                tangents[tOff + 1] = ty * inv;
+                tangents[tOff + 2] = tz * inv;
+            }
+            else
+            {
+                tangents[tOff] = 1f;
+                tangents[tOff + 1] = 0f;
+                tangents[tOff + 2] = 0f;
+            }
+            tangents[tOff + 3] = handedness;
+        }
+    }
+
+    public static void ReorthogonalizeTangents(
+        global::OpenTK.Mathematics.Vector3[]? normals,
+        global::OpenTK.Mathematics.Vector4[] tangents)
+    {
+        bool hasNormals = normals != null && normals.Length >= tangents.Length;
+        for (int i = 0; i < tangents.Length; i++)
+        {
+            var t = tangents[i];
+            float handedness = float.IsFinite(t.W) && t.W < 0f ? -1f : 1f;
+            float tx = float.IsFinite(t.X) ? t.X : 1f;
+            float ty = float.IsFinite(t.Y) ? t.Y : 0f;
+            float tz = float.IsFinite(t.Z) ? t.Z : 0f;
+
+            if (hasNormals)
+            {
+                var n = normals![i];
+                float nLenSq = n.X * n.X + n.Y * n.Y + n.Z * n.Z;
+                if (float.IsFinite(nLenSq) && nLenSq > 1e-12f)
+                {
+                    float invN = 1f / MathF.Sqrt(nLenSq);
+                    float nx = n.X * invN;
+                    float ny = n.Y * invN;
+                    float nz = n.Z * invN;
+                    normals[i] = new global::OpenTK.Mathematics.Vector3(nx, ny, nz);
+
+                    float dot = nx * tx + ny * ty + nz * tz;
+                    tx -= nx * dot;
+                    ty -= ny * dot;
+                    tz -= nz * dot;
+
+                    float tLenSq = tx * tx + ty * ty + tz * tz;
+                    if (tLenSq > 1e-10f)
+                    {
+                        float invT = 1f / MathF.Sqrt(tLenSq);
+                        tangents[i] = new global::OpenTK.Mathematics.Vector4(tx * invT, ty * invT, tz * invT, handedness);
+                        continue;
+                    }
+
+                    BuildFallbackOrthogonalTangent(nx, ny, nz, out tx, out ty, out tz);
+                    tangents[i] = new global::OpenTK.Mathematics.Vector4(tx, ty, tz, handedness);
+                    continue;
+                }
+            }
+
+            float lenSq = tx * tx + ty * ty + tz * tz;
+            if (lenSq > 1e-10f)
+            {
+                float inv = 1f / MathF.Sqrt(lenSq);
+                tangents[i] = new global::OpenTK.Mathematics.Vector4(tx * inv, ty * inv, tz * inv, handedness);
+            }
+            else
+            {
+                tangents[i] = new global::OpenTK.Mathematics.Vector4(1f, 0f, 0f, handedness);
+            }
+        }
+    }
+
+    internal static void BuildFallbackOrthogonalTangent(float nx, float ny, float nz, out float tx, out float ty, out float tz)
+    {
+        float ax = MathF.Abs(nx) < 0.9f ? 1f : 0f;
+        float ay = MathF.Abs(nx) < 0.9f ? 0f : 1f;
+        const float az = 0f;
+        // cross(axis, n)
+        tx = ay * nz - az * ny;
+        ty = az * nx - ax * nz;
+        tz = ax * ny - ay * nx;
+        float lenSq = tx * tx + ty * ty + tz * tz;
+        if (lenSq > 1e-12f)
+        {
+            float inv = 1f / MathF.Sqrt(lenSq);
+            tx *= inv;
+            ty *= inv;
+            tz *= inv;
+        }
+        else
+        {
+            tx = 1f;
+            ty = 0f;
+            tz = 0f;
+        }
+    }
+
+    private bool ApplyChannelWeight(
+        ShapeFrame[] frames,
+        float weight,
+        int vertexCount,
+        float[] positions,
+        float[]? normals,
+        float[]? tangents)
     {
         if (!float.IsFinite(weight))
         {
-            return;
+            return false;
         }
 
         if (weight == 0f || frames.Length == 1)
@@ -660,9 +875,9 @@ internal sealed class Scene3DBlendShapes
             int zeroIndex = Array.FindIndex(frames, static frame => frame.Weight == 0f);
             if (zeroIndex >= 0)
             {
-                ApplyFrame(frames[zeroIndex].Shape, 1f, vertexCount, positions, normals);
+                return ApplyFrame(frames[zeroIndex].Shape, 1f, vertexCount, positions, normals, tangents);
             }
-            return;
+            return false;
         }
 
         int upper = 1;
@@ -676,22 +891,31 @@ internal sealed class Scene3DBlendShapes
         float span = to.Weight - from.Weight;
         if (MathF.Abs(span) < 1e-7f)
         {
-            ApplyFrame(to.Shape, 1f, vertexCount, positions, normals);
-            return;
+            return ApplyFrame(to.Shape, 1f, vertexCount, positions, normals, tangents);
         }
 
         float factor = (weight - from.Weight) / span;
-        ApplyFrame(from.Shape, 1f - factor, vertexCount, positions, normals);
-        ApplyFrame(to.Shape, factor, vertexCount, positions, normals);
+        bool a = ApplyFrame(from.Shape, 1f - factor, vertexCount, positions, normals, tangents);
+        bool b = ApplyFrame(to.Shape, factor, vertexCount, positions, normals, tangents);
+        return a || b;
     }
 
-    private void ApplyFrame(MeshBlendShape? shape, float factor, int vertexCount, float[] positions, float[]? normals)
+    private bool ApplyFrame(
+        MeshBlendShape? shape,
+        float factor,
+        int vertexCount,
+        float[] positions,
+        float[]? normals,
+        float[]? tangents)
     {
         if (shape == null || factor == 0f)
         {
-            return;
+            return false;
         }
 
+        bool applyNormals = normals != null && shape.hasNormals;
+        bool applyTangents = tangents != null && shape.hasTangents;
+        int tangentCapacity = tangents != null ? tangents.Length / 4 : 0;
         uint end = shape.firstVertex + shape.vertexCount;
         for (uint i = shape.firstVertex; i < end; i++)
         {
@@ -705,25 +929,35 @@ internal sealed class Scene3DBlendShapes
             positions[offset] += delta.vertex.X * factor;
             positions[offset + 1] += delta.vertex.Y * factor;
             positions[offset + 2] += delta.vertex.Z * factor;
-            if (normals != null && shape.hasNormals)
+            if (applyNormals)
             {
-                normals[offset] += delta.normal.X * factor;
+                normals![offset] += delta.normal.X * factor;
                 normals[offset + 1] += delta.normal.Y * factor;
                 normals[offset + 2] += delta.normal.Z * factor;
             }
+            if (applyTangents && (int)delta.index < tangentCapacity)
+            {
+                int tOffset = (int)delta.index * 4;
+                tangents![tOffset] += delta.tangent.X * factor;
+                tangents[tOffset + 1] += delta.tangent.Y * factor;
+                tangents[tOffset + 2] += delta.tangent.Z * factor;
+            }
         }
+
+        return applyTangents;
     }
 
-    private void ApplyChannelWeightVector3(
+    private bool ApplyChannelWeightVector3(
         ShapeFrame[] frames,
         float weight,
         int vertexCount,
         global::OpenTK.Mathematics.Vector3[] positions,
-        global::OpenTK.Mathematics.Vector3[]? normals)
+        global::OpenTK.Mathematics.Vector3[]? normals,
+        global::OpenTK.Mathematics.Vector4[]? tangents)
     {
         if (!float.IsFinite(weight))
         {
-            return;
+            return false;
         }
 
         if (weight == 0f || frames.Length == 1)
@@ -731,9 +965,9 @@ internal sealed class Scene3DBlendShapes
             int zeroIndex = Array.FindIndex(frames, static frame => frame.Weight == 0f);
             if (zeroIndex >= 0)
             {
-                ApplyFrameVector3(frames[zeroIndex].Shape, 1f, vertexCount, positions, normals);
+                return ApplyFrameVector3(frames[zeroIndex].Shape, 1f, vertexCount, positions, normals, tangents);
             }
-            return;
+            return false;
         }
 
         int upper = 1;
@@ -747,27 +981,30 @@ internal sealed class Scene3DBlendShapes
         float span = to.Weight - from.Weight;
         if (MathF.Abs(span) < 1e-7f)
         {
-            ApplyFrameVector3(to.Shape, 1f, vertexCount, positions, normals);
-            return;
+            return ApplyFrameVector3(to.Shape, 1f, vertexCount, positions, normals, tangents);
         }
 
         float factor = (weight - from.Weight) / span;
-        ApplyFrameVector3(from.Shape, 1f - factor, vertexCount, positions, normals);
-        ApplyFrameVector3(to.Shape, factor, vertexCount, positions, normals);
+        bool a = ApplyFrameVector3(from.Shape, 1f - factor, vertexCount, positions, normals, tangents);
+        bool b = ApplyFrameVector3(to.Shape, factor, vertexCount, positions, normals, tangents);
+        return a || b;
     }
 
-    private void ApplyFrameVector3(
+    private bool ApplyFrameVector3(
         MeshBlendShape? shape,
         float factor,
         int vertexCount,
         global::OpenTK.Mathematics.Vector3[] positions,
-        global::OpenTK.Mathematics.Vector3[]? normals)
+        global::OpenTK.Mathematics.Vector3[]? normals,
+        global::OpenTK.Mathematics.Vector4[]? tangents)
     {
         if (shape == null || factor == 0f)
         {
-            return;
+            return false;
         }
 
+        bool applyNormals = normals != null && shape.hasNormals;
+        bool applyTangents = tangents != null && shape.hasTangents;
         uint end = shape.firstVertex + shape.vertexCount;
         for (uint i = shape.firstVertex; i < end; i++)
         {
@@ -784,7 +1021,7 @@ internal sealed class Scene3DBlendShapes
                 pos.Y + delta.vertex.Y * factor,
                 pos.Z + delta.vertex.Z * factor);
 
-            if (normals != null && shape.hasNormals && idx < normals.Length)
+            if (applyNormals && idx < normals!.Length)
             {
                 var n = normals[idx];
                 normals[idx] = new global::OpenTK.Mathematics.Vector3(
@@ -792,7 +1029,19 @@ internal sealed class Scene3DBlendShapes
                     n.Y + delta.normal.Y * factor,
                     n.Z + delta.normal.Z * factor);
             }
+
+            if (applyTangents && idx < tangents!.Length)
+            {
+                var t = tangents[idx];
+                tangents[idx] = new global::OpenTK.Mathematics.Vector4(
+                    t.X + delta.tangent.X * factor,
+                    t.Y + delta.tangent.Y * factor,
+                    t.Z + delta.tangent.Z * factor,
+                    t.W);
+            }
         }
+
+        return applyTangents;
     }
 
     private static string NormalizeName(string name) => name.StartsWith(PropertyPrefix, StringComparison.OrdinalIgnoreCase)

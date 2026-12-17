@@ -26,11 +26,57 @@ internal enum PreviewShaderIrFormat
     MetalAir
 }
 
+internal enum PreviewSpecializationConstantType : byte
+{
+    Bool = 0,
+    Int32 = 1,
+    UInt32 = 2,
+    Float32 = 3,
+    Int64 = 4,
+    UInt64 = 5,
+    Float64 = 6
+}
+
+internal readonly record struct PreviewSpecializationConstantMetadata(
+    uint ConstantId,
+    PreviewSpecializationConstantType Type,
+    uint ByteSize,
+    ulong DefaultRawBits,
+    string Name = "");
+
+internal readonly record struct PreviewSpecializationConstantOverride(
+    uint ConstantId,
+    PreviewSpecializationConstantType Type,
+    ulong RawBits)
+{
+    internal static PreviewSpecializationConstantOverride FromBool(uint constantId, bool value) =>
+        new(constantId, PreviewSpecializationConstantType.Bool, value ? 1UL : 0UL);
+
+    internal static PreviewSpecializationConstantOverride FromInt32(uint constantId, int value) =>
+        new(constantId, PreviewSpecializationConstantType.Int32, unchecked((uint)value));
+
+    internal static PreviewSpecializationConstantOverride FromUInt32(uint constantId, uint value) =>
+        new(constantId, PreviewSpecializationConstantType.UInt32, value);
+
+    internal static PreviewSpecializationConstantOverride FromFloat(uint constantId, float value) =>
+        new(constantId, PreviewSpecializationConstantType.Float32, BitConverter.SingleToUInt32Bits(value));
+
+    internal static PreviewSpecializationConstantOverride FromInt64(uint constantId, long value) =>
+        new(constantId, PreviewSpecializationConstantType.Int64, unchecked((ulong)value));
+
+    internal static PreviewSpecializationConstantOverride FromUInt64(uint constantId, ulong value) =>
+        new(constantId, PreviewSpecializationConstantType.UInt64, value);
+
+    internal static PreviewSpecializationConstantOverride FromDouble(uint constantId, double value) =>
+        new(constantId, PreviewSpecializationConstantType.Float64, BitConverter.DoubleToUInt64Bits(value));
+}
+
 internal sealed record PreviewNativeShaderStage(
     PreviewShaderIrFormat IrFormat,
     byte[] Bytecode,
     string EntryPoint = "main",
-    int RuntimeTextureCount = 0);
+    int RuntimeTextureCount = 0,
+    IReadOnlyList<PreviewSpecializationConstantOverride>? SpecializationConstants = null);
 
 internal enum PreviewVertexAttributeFormat
 {
@@ -351,7 +397,8 @@ internal sealed record PreviewGraphicsPipelineDesc(
     PreviewNativeShaderStage? NativeHull = null,
     PreviewNativeShaderStage? NativeDomain = null,
     bool FrontCounterClockwise = true,
-    PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240)
+    PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240,
+    IReadOnlyList<PreviewSpecializationConstantOverride>? SpecializationConstants = null)
 {
     internal int EffectiveColorTargetCount => DepthOnly
         ? 0
@@ -360,7 +407,8 @@ internal sealed record PreviewGraphicsPipelineDesc(
 
 internal sealed record PreviewComputePipelineDesc(
     ShaderPreviewComputeKernel Kernel,
-    PreviewNativeShaderStage? NativeCompute = null);
+    PreviewNativeShaderStage? NativeCompute = null,
+    IReadOnlyList<PreviewSpecializationConstantOverride>? SpecializationConstants = null);
 
 internal readonly record struct PreviewRenderPassDesc(
     GpuTextureHandle ColorTarget,

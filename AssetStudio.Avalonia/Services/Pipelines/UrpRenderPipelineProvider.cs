@@ -1144,12 +1144,63 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         {
             case "unity_ObjectToWorld":
             case "unity_WorldToObject":
-            case "unity_MatrixPreviousM":
-            case "unity_MatrixPreviousMI":
             case "_MainLightWorldToLight":
             case "_MainLightCookieMatrix":
             case "_NormalToWorld":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = NumericsMatrix4x4.Identity;
+                return true;
+            case "unity_MatrixPreviousM":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue("unity_ObjectToWorld", out value))
+                {
+                    return true;
+                }
+                value = NumericsMatrix4x4.Identity;
+                return true;
+            case "unity_MatrixPreviousMI":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue("unity_WorldToObject", out value))
+                {
+                    return true;
+                }
+                value = NumericsMatrix4x4.Identity;
+                return true;
+            case "unity_MatrixPrevVP":
+            case "_PrevViewProjMatrix":
+                if (ctx.Draw.Matrices != null && (ctx.Draw.Matrices.TryGetValue(name, out value)
+                    || ctx.Draw.Matrices.TryGetValue("unity_MatrixPrevVP", out value)
+                    || ctx.Draw.Matrices.TryGetValue("_PrevViewProjMatrix", out value)))
+                {
+                    return true;
+                }
+                value = (ctx.Draw.Geometry ?? ctx.Scene.Geometry) == ShaderPreviewGeometry.ScreenQuad
+                    ? NumericsMatrix4x4.Identity
+                    : ctx.View * ctx.Projection;
+                return true;
+            case "_PrevInvViewProjMatrix":
+                if (ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value))
+                {
+                    return true;
+                }
+                if (ctx.Draw.Matrices != null && (ctx.Draw.Matrices.TryGetValue("unity_MatrixPrevVP", out var prevVpMat)
+                    || ctx.Draw.Matrices.TryGetValue("_PrevViewProjMatrix", out prevVpMat)))
+                {
+                    value = PipelineUniformContext.SafeInverse(prevVpMat);
+                    return true;
+                }
+                value = (ctx.Draw.Geometry ?? ctx.Scene.Geometry) == ShaderPreviewGeometry.ScreenQuad
+                    ? NumericsMatrix4x4.Identity
+                    : PipelineUniformContext.SafeInverse(ctx.View * ctx.Projection);
                 return true;
             case "unity_MatrixV":
             case "glstate_matrix_modelview0":
@@ -1183,7 +1234,10 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             case "unity_MatrixMVP":
             case "_ViewProjMatrix":
             case "_NonJitteredViewProjMatrix":
-            case "_PrevViewProjMatrix":
+                if (name == "_NonJitteredViewProjMatrix" && ctx.Draw.Matrices != null && ctx.Draw.Matrices.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = (ctx.Draw.Geometry ?? ctx.Scene.Geometry) == ShaderPreviewGeometry.ScreenQuad
                     ? NumericsMatrix4x4.Identity
                     : ctx.View * ctx.Projection;
@@ -1427,26 +1481,48 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                 value = new NumericsVector4(1, 1, 0, 0);
                 return true;
 
-            // Neutral Adaptive Probe Volume (PROBE_VOLUMES_L1 / PROBE_VOLUMES_L2) uniforms:
-            // keep denominators non-zero to avoid NaN and disable APV weight so shaders fall back cleanly to unity_SH*.
+            // Adaptive Probe Volume (PROBE_VOLUMES_L1 / PROBE_VOLUMES_L2) uniforms:
+            // resolve active APV cell/brick parameters when provided by scene/draw values; otherwise keep disabled (0) with safe denominators.
             case "_EnableProbeVolumes":
             case "_MinCellPos_Noise":
             case "_LeakReductionParams":
             case "_MaxLoadedCell_FrameIndex":
             case "_SkyOcclusionParams":
+            case "_TaaFrameInfo":
+            case "_TaaJitterStrength":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = NumericsVector4.Zero;
                 return true;
             case "_PoolDim_CellInMeters":
             case "_IndicesDim_IndexChunkSize":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = NumericsVector4.One;
                 return true;
             case "_Biases_CellInMinBrick_MinBrickSize":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = new NumericsVector4(0f, 0f, 1f, 1f);
                 return true;
             case "_Weight_MinLoadedCell":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = new NumericsVector4(0f, 1f, 1f, 1f);
                 return true;
             case "_NormalizationClamp_Padding12":
+                if (ctx.Draw.TryGetVector(name, 1, 0, out value) || ctx.Scene.Values.TryGetValue(name, out value))
+                {
+                    return true;
+                }
                 value = new NumericsVector4(1f, 0f, 0f, 0f);
                 return true;
 

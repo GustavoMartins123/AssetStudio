@@ -252,9 +252,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             if (frameCtx.ApvActive)
             {
+                values["_EnableProbeVolumes"] = new NumericsVector4(1f, 0f, 0f, 0f);
                 values["_ApvBaseShAr"] = frameCtx.ApvBaseSh.ShAr;
                 values["_ApvBaseShAg"] = frameCtx.ApvBaseSh.ShAg;
                 values["_ApvBaseShAb"] = frameCtx.ApvBaseSh.ShAb;
+            }
+            else
+            {
+                values["_EnableProbeVolumes"] = NumericsVector4.Zero;
             }
         }
 
@@ -406,7 +411,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetConstantBuffer(kind, slot, handle);
         }
 
-        private static void PackConstantBufferForFrame(
+        private void PackConstantBufferForFrame(
             Span<byte> dest,
             CompiledConstantBuffer cb,
             ShaderPreviewScene scene,
@@ -426,7 +431,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 view, projection, eye, width, height, activeCaptures, time, deltaTime, frameCtx, unusedVertexParameter);
         }
 
-        private static void PackConstantBufferForFrameCore(
+        private void PackConstantBufferForFrameCore(
             Span<byte> dest,
             ShaderPreviewBuffer buffer,
             ShaderPreviewBuffer? unifiedBindBuffer,
@@ -476,6 +481,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 ApplyFramePatches(dest, framePatches, frameCtx);
             }
+
+            ApplyTemporalAndEffectsFramePatches(dest, targetBuffer, frameCtx);
         }
 
         private void BindCompiledStageResources(
@@ -1485,6 +1492,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
+                PatchPerDrawPreviousMatrices(spDest, sharedPerDraw.MergedBuffer, ref cache, in drawCtx);
+
                 _device.UpdateBuffer<byte>(sharedPerDraw.GpuBuffer, spDest);
                 sharedPerDraw.LastUploadedDrawSeq = drawSeq;
                 if (rebindSlot)
@@ -1545,6 +1554,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     PatchPerDrawVector(dest, in slot, in cache, frameCtx, ref drawCtx, isLinear);
                 }
             }
+
+            PatchPerDrawPreviousMatrices(dest, cb.Buffer, ref cache, in drawCtx);
 
             _device.UpdateBuffer<byte>(cb.GpuBuffer, dest);
             if (rebindSlot)

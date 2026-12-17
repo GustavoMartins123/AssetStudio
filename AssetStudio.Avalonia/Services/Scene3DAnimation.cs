@@ -23,7 +23,9 @@ public sealed record Scene3DAnimatedMeshFrame(
     int FirstSubMesh = 0,
     int SubMeshCount = 0,
     float[]? UnityPositions = null,
-    float[]? UnityNormals = null);
+    float[]? UnityNormals = null,
+    float[]? UnityTangents = null,
+    float[]? PreviousUnityPositions = null);
 
 public sealed record Scene3DAnimationFrame(
     IReadOnlyList<Scene3DLiveTransformOverride> Transforms,
@@ -427,7 +429,7 @@ internal sealed class Scene3DAnimationRig
         q.LengthSquared() < 1e-8f || !float.IsFinite(q.LengthSquared()) ? NQuaternion.Identity : NQuaternion.Normalize(q);
 }
 
-internal sealed class Scene3DSkinBinding
+internal sealed class Scene3DSkinBinding : IDisposable
 {
     private readonly int[] _boneNodes;
     private readonly Matrix4x4[] _staticBoneWorlds;
@@ -435,9 +437,14 @@ internal sealed class Scene3DSkinBinding
     private readonly Matrix4x4 _inverseRendererWorld;
     private readonly float[] _restPositions;
     private readonly float[]? _restNormals;
+    private readonly float[]? _restTangents;
     private readonly BoneWeights4[] _weights;
     private readonly Matrix4x4[] _skinScratch;
+    private readonly float[] _morphPositionsScratch;
+    private readonly float[]? _morphNormalsScratch;
+    private readonly float[]? _morphTangentsScratch;
     private readonly Scene3DBlendShapes? _blendShapes;
+    private readonly Scene3DGpuSkinningBufferSet _gpuSkinning;
 
     private Scene3DSkinBinding(
         Mesh mesh,
@@ -447,6 +454,7 @@ internal sealed class Scene3DSkinBinding
         Matrix4x4 inverseRendererWorld,
         float[] restPositions,
         float[]? restNormals,
+        float[]? restTangents,
         BoneWeights4[] weights,
         Scene3DBlendShapes? blendShapes)
     {
@@ -457,14 +465,34 @@ internal sealed class Scene3DSkinBinding
         _inverseRendererWorld = inverseRendererWorld;
         _restPositions = restPositions;
         _restNormals = restNormals;
+        _restTangents = restTangents;
         _weights = weights;
         _skinScratch = new Matrix4x4[boneNodes.Length];
+        _morphPositionsScratch = new float[restPositions.Length];
+        _morphNormalsScratch = restNormals != null ? new float[restNormals.Length] : null;
+        _morphTangentsScratch = restTangents != null ? new float[restTangents.Length] : null;
         _blendShapes = blendShapes;
+
+        int vertexCount = restPositions.Length / 3;
+        var weightTable = Scene3DGpuSkinningWeightTable.FromMeshWeights(weights, vertexCount);
+        _gpuSkinning = new Scene3DGpuSkinningBufferSet(
+            weightTable,
+            restPositions,
+            restNormals ?? ReadOnlySpan<float>.Empty,
+            restTangents ?? ReadOnlySpan<float>.Empty,
+            Math.Max(1, boneNodes.Length));
     }
 
     public Mesh Mesh { get; }
     internal float[] RestPositions => _restPositions;
     internal float[]? RestNormals => _restNormals;
+    internal float[]? RestTangents => _restTangents;
+    internal Scene3DGpuSkinningBufferSet GpuSkinning => _gpuSkinning;
+    internal int MaxBoneWeightsPerVertex => _gpuSkinning.WeightTable.MaxInfluencesPerVertex;
+
+    public void AttachGpuDevice(IShaderPreviewDevice device) => _gpuSkinning.AttachDevice(device);
+    public void ResetMotionHistory() => _gpuSkinning.ResetHistory();
+    public void Dispose() => _gpuSkinning.Dispose();
 
     public bool UsesAnimatedBone(bool[] animated)
     {
@@ -562,8 +590,15 @@ internal sealed class Scene3DSkinBinding
             }
         }
 
+        float[]? tangents = null;
+        if (mesh.m_Tangents != null && mesh.m_Tangents.Length >= vertexCount * 4)
+        {
+            tangents = new float[vertexCount * 4];
+            Array.Copy(mesh.m_Tangents, 0, tangents, 0, vertexCount * 4);
+        }
+
         return new Scene3DSkinBinding(mesh, boneNodes, staticWorlds, rowBindPoses, inverseRendererWorld,
-            positions, normals, hasSkin ? skin! : Array.Empty<BoneWeights4>(), blendShapes);
+            positions, normals, tangents, hasSkin ? skin! : Array.Empty<BoneWeights4>(), blendShapes);
     }
 
     internal static Matrix4x4 FromUnityMatrix(AssetStudio.Matrix4x4 m) => new(
@@ -574,6 +609,15 @@ internal sealed class Scene3DSkinBinding
 
     public (float[] Positions, float[]? Normals) Deform(Matrix4x4[] nodeWorld, float time)
     {
+        var result = DeformWithTangentsAndMotion(nodeWorld, time, resetHistory: false);
+        return (result.Positions, result.Normals);
+    }
+
+    public (float[] Positions, float[]? Normals, float[]? Tangents, float[] PreviousPositions) DeformWithTangentsAndMotion(
+        Matrix4x4[] nodeWorld,
+        float time,
+        bool resetHistory = false)
+    {
         var boneNodes = _boneNodes;
         var skinScratch = _skinScratch;
         for (int b = 0; b < boneNodes.Length; b++)
@@ -583,90 +627,64 @@ internal sealed class Scene3DSkinBinding
             skinScratch[b] = _bindPoses[b] * boneWorld * _inverseRendererWorld;
         }
 
-        if (boneNodes.Length == 0)
-        {
-            var morphedPositions = (float[])_restPositions.Clone();
-            var morphedNormals = (float[]?)_restNormals?.Clone();
-            _blendShapes?.Apply(time, morphedPositions, morphedNormals);
-            return (morphedPositions, morphedNormals);
-        }
-
-        float[] sourcePositions;
-        float[]? sourceNormals;
-        float[] positions;
-        float[]? normals;
-
+        ReadOnlySpan<float> srcPositions;
+        ReadOnlySpan<float> srcNormals;
+        ReadOnlySpan<float> srcTangents;
         if (_blendShapes != null)
         {
-            positions = (float[])_restPositions.Clone();
-            normals = (float[]?)_restNormals?.Clone();
-            _blendShapes.Apply(time, positions, normals);
-            sourcePositions = positions;
-            sourceNormals = normals;
+            Array.Copy(_restPositions, _morphPositionsScratch, _restPositions.Length);
+            if (_restNormals != null && _morphNormalsScratch != null)
+            {
+                Array.Copy(_restNormals, _morphNormalsScratch, _restNormals.Length);
+            }
+            if (_restTangents != null && _morphTangentsScratch != null)
+            {
+                Array.Copy(_restTangents, _morphTangentsScratch, _restTangents.Length);
+            }
+
+            _blendShapes.Apply(
+                time,
+                _morphPositionsScratch,
+                _morphNormalsScratch,
+                _morphTangentsScratch,
+                reorthogonalizeTangents: boneNodes.Length == 0);
+            srcPositions = _morphPositionsScratch;
+            srcNormals = _morphNormalsScratch ?? ReadOnlySpan<float>.Empty;
+            srcTangents = _morphTangentsScratch ?? ReadOnlySpan<float>.Empty;
         }
         else
         {
-            // Skip redundant full-array clone when reading directly from rest arrays into fresh per-frame output buffers.
-            // Output buffers remain freshly allocated per frame for thread safety with render threads.
-            sourcePositions = _restPositions;
-            sourceNormals = _restNormals;
-            positions = new float[sourcePositions.Length];
-            normals = sourceNormals != null ? new float[sourceNormals.Length] : null;
+            srcPositions = _restPositions;
+            srcNormals = _restNormals ?? ReadOnlySpan<float>.Empty;
+            srcTangents = _restTangents ?? ReadOnlySpan<float>.Empty;
         }
 
-        var weights = _weights;
-        int skinLength = skinScratch.Length;
-        int vertexCount = positions.Length / 3;
-        for (int v = 0; v < vertexCount; v++)
+        var positions = new float[_restPositions.Length];
+        var normals = _restNormals != null ? new float[_restNormals.Length] : null;
+        var tangents = _restTangents != null ? new float[_restTangents.Length] : null;
+
+        _gpuSkinning.EvaluateAndUpload(
+            skinScratch,
+            srcPositions,
+            srcNormals,
+            srcTangents,
+            positions,
+            normals ?? Span<float>.Empty,
+            tangents ?? Span<float>.Empty,
+            resetHistory);
+
+        var deformed = _gpuSkinning.DeformedVertices;
+        var previousPositions = new float[deformed.Length * 3];
+        for (int v = 0; v < deformed.Length; v++)
         {
+            var prev = deformed[v].PreviousPosition;
             int o = v * 3;
-            var p = new NVector3(sourcePositions[o], sourcePositions[o + 1], sourcePositions[o + 2]);
-            var n = sourceNormals != null ? new NVector3(sourceNormals[o], sourceNormals[o + 1], sourceNormals[o + 2]) : NVector3.Zero;
-            var bw = weights[v];
-            var weightValues = bw?.weight;
-            var boneIndices = bw?.boneIndex;
-            var skinnedPosition = NVector3.Zero;
-            var skinnedNormal = NVector3.Zero;
-            float total = 0f;
-            int influences = weightValues != null && boneIndices != null ? Math.Min(weightValues.Length, boneIndices.Length) : 0;
-            for (int j = 0; j < influences; j++)
-            {
-                float w = weightValues![j];
-                int bone = boneIndices![j];
-                if (w <= 0f || (uint)bone >= (uint)skinLength)
-                {
-                    continue;
-                }
-
-                skinnedPosition += NVector3.Transform(p, skinScratch[bone]) * w;
-                skinnedNormal += NVector3.TransformNormal(n, skinScratch[bone]) * w;
-                total += w;
-            }
-
-            if (total > 1e-6f)
-            {
-                p = skinnedPosition / total;
-                n = skinnedNormal;
-            }
-
-            positions[o] = p.X;
-            positions[o + 1] = p.Y;
-            positions[o + 2] = p.Z;
-            if (normals != null)
-            {
-                float lengthSquared = n.LengthSquared();
-                if (lengthSquared > 1e-12f)
-                {
-                    n /= MathF.Sqrt(lengthSquared);
-                }
-
-                normals[o] = n.X;
-                normals[o + 1] = n.Y;
-                normals[o + 2] = n.Z;
-            }
+            previousPositions[o] = prev.X;
+            previousPositions[o + 1] = prev.Y;
+            previousPositions[o + 2] = prev.Z;
         }
 
-        return (positions, normals);
+        return (positions, normals, tangents, previousPositions);
     }
 }
 
@@ -1030,7 +1048,7 @@ internal sealed class Scene3DAnimationPlayback
         for (int s = 0; s < _skins.Count; s++)
         {
             var (binding, slices) = _skins[s];
-            var (positions, normals) = binding.Deform(_world, time);
+            var (positions, normals, tangents, prevPositions) = binding.DeformWithTangentsAndMotion(_world, time);
             for (int k = 0; k < slices.Length; k++)
             {
                 ref readonly var slice = ref slices[k];
@@ -1044,12 +1062,30 @@ internal sealed class Scene3DAnimationPlayback
                         slice.FirstSubMesh,
                         slice.SubMeshCount,
                         positions,
-                        normals);
+                        normals,
+                        tangents,
+                        prevPositions);
                 }
             }
         }
 
         return new Scene3DAnimationFrame(transforms, meshes);
+    }
+
+    public void AttachGpuDevice(IShaderPreviewDevice device)
+    {
+        for (int s = 0; s < _skins.Count; s++)
+        {
+            _skins[s].Binding.AttachGpuDevice(device);
+        }
+    }
+
+    public void ResetMotionHistory()
+    {
+        for (int s = 0; s < _skins.Count; s++)
+        {
+            _skins[s].Binding.ResetMotionHistory();
+        }
     }
 
     private static float[] PackDeformedSliceVertices(

@@ -1584,23 +1584,23 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
         try
         {
-            stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Vertex, VK_SHADER_STAGE_VERTEX_BIT, desc.NativeVertex, desc.Vertex, required: true)!);
+            stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Vertex, VK_SHADER_STAGE_VERTEX_BIT, desc.NativeVertex, desc.Vertex, required: true, desc.SpecializationConstants)!);
 
             if (desc.NativeHull != null || desc.Hull != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Hull, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, desc.NativeHull, desc.Hull, required: true)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Hull, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, desc.NativeHull, desc.Hull, required: true, desc.SpecializationConstants)!);
             }
             if (desc.NativeDomain != null || desc.Domain != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Domain, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, desc.NativeDomain, desc.Domain, required: true)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Domain, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, desc.NativeDomain, desc.Domain, required: true, desc.SpecializationConstants)!);
             }
             if (desc.NativeGeometry != null || desc.Geometry != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Geometry, VK_SHADER_STAGE_GEOMETRY_BIT, desc.NativeGeometry, desc.Geometry, required: true)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Geometry, VK_SHADER_STAGE_GEOMETRY_BIT, desc.NativeGeometry, desc.Geometry, required: true, desc.SpecializationConstants)!);
             }
             if (desc.NativeFragment != null || desc.Fragment != null)
             {
-                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Pixel, VK_SHADER_STAGE_FRAGMENT_BIT, desc.NativeFragment, desc.Fragment, required: true)!);
+                stages.Add(CompileSpirVStage(ShaderPreviewProgramKind.Pixel, VK_SHADER_STAGE_FRAGMENT_BIT, desc.NativeFragment, desc.Fragment, required: true, desc.SpecializationConstants)!);
             }
 
             var mergedSets = MergeDescriptorBindings(stages);
@@ -1673,6 +1673,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             VulkanShaderTranslator.ValidateSpirV(fragmentSpirV, ShaderPreviewProgramKind.Pixel, "main", _shaderTargetProfile.MaxSpirVVersion);
 
             SpirVReflection vsRefl = ReflectSpirV(vertexSpirV, ShaderPreviewProgramKind.Vertex, 0);
+            var vsSpec = VulkanShaderTranslator.ResolveSpecialization(vsRefl.SpecializationConstants, desc.NativeVertex?.SpecializationConstants ?? desc.SpecializationConstants, ShaderPreviewProgramKind.Vertex);
             ulong vsMod = _context.CreateShaderModule(vertexSpirV);
             stages.Add(new CompiledSpirVStage(
                 ShaderPreviewProgramKind.Vertex,
@@ -1682,9 +1683,11 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 vsRefl,
                 desc.Vertex,
                 Translated: false,
-                FromDxbc: true));
+                FromDxbc: true,
+                Specialization: vsSpec));
 
             SpirVReflection psRefl = ReflectSpirV(fragmentSpirV, ShaderPreviewProgramKind.Pixel, runtimeTextureCount);
+            var psSpec = VulkanShaderTranslator.ResolveSpecialization(psRefl.SpecializationConstants, desc.NativeFragment?.SpecializationConstants ?? desc.SpecializationConstants, ShaderPreviewProgramKind.Pixel);
             ulong psMod = _context.CreateShaderModule(fragmentSpirV);
             stages.Add(new CompiledSpirVStage(
                 ShaderPreviewProgramKind.Pixel,
@@ -1694,7 +1697,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                 psRefl,
                 desc.Fragment,
                 Translated: false,
-                FromDxbc: true));
+                FromDxbc: true,
+                Specialization: psSpec));
 
             var mergedSets = MergeDescriptorBindings(stages);
             var layoutResult = CreateDescriptorAndPipelineLayouts(mergedSets);
@@ -1760,7 +1764,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         try
         {
             computeStage = CompileSpirVStage(ShaderPreviewProgramKind.Compute, VK_SHADER_STAGE_COMPUTE_BIT,
-                desc.NativeCompute, desc.Kernel?.Stage, required: true)!;
+                desc.NativeCompute, desc.Kernel?.Stage, required: true, desc.SpecializationConstants)!;
 
             var mergedSets = MergeDescriptorBindings([computeStage]);
             var layoutResult = CreateDescriptorAndPipelineLayouts(mergedSets);
@@ -1768,6 +1772,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             pipelineLayout = layoutResult.PipelineLayout;
 
             byte* entryPtr = AllocAsciiString(computeStage.EntryPoint, stringAllocs);
+            void* specInfoPtr = AllocNativeSpecializationInfo(computeStage.Specialization, stringAllocs);
             var createInfo = new VkComputePipelineCreateInfo
             {
                 SType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -1776,7 +1781,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     SType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                     Stage = VK_SHADER_STAGE_COMPUTE_BIT,
                     Module = computeStage.Module,
-                    PName = entryPtr
+                    PName = entryPtr,
+                    PSpecializationInfo = specInfoPtr
                 },
                 Layout = pipelineLayout,
                 BasePipelineIndex = -1
@@ -1825,7 +1831,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         uint vkStageBit,
         PreviewNativeShaderStage? nativeStage,
         ShaderPreviewStage? legacyStage,
-        bool required)
+        bool required,
+        IReadOnlyList<PreviewSpecializationConstantOverride>? pipelineSpecializationOverrides = null)
     {
         byte[]? bytecode = nativeStage is null ? legacyStage?.Bytecode : nativeStage.Bytecode;
         string requestedEntry = nativeStage is null ? legacyStage?.EntryPoint ?? "main" : nativeStage.EntryPoint;
@@ -1843,6 +1850,11 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         ArgumentException.ThrowIfNullOrWhiteSpace(requestedEntry);
         var resolved = _translator.ResolveStage(bytecode, nativeStage?.IrFormat, programKind, requestedEntry, _shaderTargetProfile);
         SpirVReflection reflection = ReflectSpirV(resolved.SpirV, programKind, nativeStage?.RuntimeTextureCount ?? 0);
+        var effectiveOverrides = MergeStageSpecializationOverrides(
+            reflection.SpecializationConstants,
+            pipelineSpecializationOverrides,
+            nativeStage?.SpecializationConstants);
+        var packedSpec = VulkanShaderTranslator.ResolveSpecialization(reflection.SpecializationConstants, effectiveOverrides, programKind);
         string entryPoint = ResolveEntryPoint(reflection, programKind, requestedEntry);
         ulong module = _context.CreateShaderModule(resolved.SpirV);
         return new CompiledSpirVStage(
@@ -1853,7 +1865,157 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             reflection,
             legacyStage,
             resolved.WasTranslated,
-            resolved.SourceFormat is PreviewShaderIrFormat.Dxbc or PreviewShaderIrFormat.Dxil);
+            resolved.SourceFormat is PreviewShaderIrFormat.Dxbc or PreviewShaderIrFormat.Dxil,
+            packedSpec);
+    }
+
+    private static IReadOnlyList<PreviewSpecializationConstantOverride>? MergeStageSpecializationOverrides(
+        IReadOnlyList<PreviewSpecializationConstantMetadata> declared,
+        IReadOnlyList<PreviewSpecializationConstantOverride>? pipelineLevel,
+        IReadOnlyList<PreviewSpecializationConstantOverride>? stageLevel)
+    {
+        if (stageLevel is { Count: > 0 } && (pipelineLevel == null || pipelineLevel.Count == 0))
+        {
+            return stageLevel;
+        }
+        if (pipelineLevel is { Count: > 0 } && (stageLevel == null || stageLevel.Count == 0))
+        {
+            // When pipeline-level overrides target a multi-stage pipeline, keep overrides targeting this stage's declared SpecIds,
+            // or pass them all through if no stage declares them so invalid IDs still fail closed.
+            if (declared.Count == 0)
+            {
+                return pipelineLevel;
+            }
+            return pipelineLevel;
+        }
+        if (stageLevel == null || stageLevel.Count == 0)
+        {
+            return null;
+        }
+
+        var merged = new List<PreviewSpecializationConstantOverride>(pipelineLevel!.Count + stageLevel.Count);
+        var overriddenIds = new HashSet<uint>();
+        for (int i = 0; i < stageLevel.Count; i++)
+        {
+            merged.Add(stageLevel[i]);
+            overriddenIds.Add(stageLevel[i].ConstantId);
+        }
+        for (int i = 0; i < pipelineLevel.Count; i++)
+        {
+            if (!overriddenIds.Contains(pipelineLevel[i].ConstantId))
+            {
+                merged.Add(pipelineLevel[i]);
+            }
+        }
+        return merged;
+    }
+
+    private static void* AllocNativeSpecializationInfo(VulkanPackedSpecialization spec, List<nint> allocs)
+    {
+        if (!spec.HasEntries)
+        {
+            return null;
+        }
+
+        int entriesBytes = spec.MapEntries.Length * sizeof(VkSpecializationMapEntry);
+        nint entriesMem = Marshal.AllocHGlobal(entriesBytes);
+        allocs.Add(entriesMem);
+        fixed (VkSpecializationMapEntry* srcEntries = spec.MapEntries)
+        {
+            Buffer.MemoryCopy(srcEntries, (void*)entriesMem, entriesBytes, entriesBytes);
+        }
+
+        nint dataMem = Marshal.AllocHGlobal(spec.Data.Length);
+        allocs.Add(dataMem);
+        Marshal.Copy(spec.Data, 0, dataMem, spec.Data.Length);
+
+        nint infoMem = Marshal.AllocHGlobal(sizeof(VkSpecializationInfo));
+        allocs.Add(infoMem);
+        *(VkSpecializationInfo*)infoMem = new VkSpecializationInfo
+        {
+            MapEntryCount = (uint)spec.MapEntries.Length,
+            PMapEntries = (VkSpecializationMapEntry*)entriesMem,
+            DataSize = (nuint)spec.Data.Length,
+            PData = (void*)dataMem
+        };
+        return (void*)infoMem;
+    }
+
+    private static string BuildCanonicalPipelineSpecializationKey(IReadOnlyList<CompiledSpirVStage> stages, out ulong combinedHash)
+    {
+        combinedHash = 0UL;
+        bool any = false;
+        for (int i = 0; i < stages.Count; i++)
+        {
+            if (stages[i].Specialization.HasEntries)
+            {
+                any = true;
+                break;
+            }
+        }
+        if (!any)
+        {
+            return string.Empty;
+        }
+
+        var sb = new System.Text.StringBuilder(64);
+        ulong h = 14695981039346656037UL;
+        for (int i = 0; i < stages.Count; i++)
+        {
+            var st = stages[i];
+            if (!st.Specialization.HasEntries) continue;
+            if (sb.Length > 0) sb.Append('|');
+            sb.Append((int)st.ProgramKind).Append('[').Append(st.Specialization.CanonicalKey).Append(']');
+            h = (h ^ (uint)st.ProgramKind) * 1099511628211UL;
+            h = (h ^ st.Specialization.SignatureHash) * 1099511628211UL;
+        }
+        combinedHash = h;
+        return sb.ToString();
+    }
+
+    internal VulkanComputeQueueTopology QueryComputeQueueTopology() =>
+        VulkanComputeQueueTopology.Discover(_context);
+
+    internal string GetGraphicsPipelineSpecializationCacheKey(GpuGraphicsPipelineHandle handle)
+    {
+        var pipe = GetGraphicsPipeline(handle);
+        return BuildCanonicalPipelineSpecializationKey(pipe.Stages, out _);
+    }
+
+    internal string GetComputePipelineSpecializationCacheKey(GpuComputePipelineHandle handle)
+    {
+        var pipe = GetComputePipeline(handle);
+        return pipe.Stage.Specialization.CanonicalKey;
+    }
+
+    internal void RecordParallelSecondaryRenderPasses(
+        nint primaryCmd,
+        ulong renderPass,
+        ulong framebuffer,
+        int workerCount,
+        Action<int, nint> recordWorker)
+    {
+        ArgumentNullException.ThrowIfNull(recordWorker);
+        int workers = Math.Max(1, workerCount);
+        while (_recorders.Count < workers)
+        {
+            _recorders.Add(new VulkanCommandLane(_context, secondary: true));
+        }
+
+        System.Threading.Tasks.Parallel.For(0, workers, i =>
+        {
+            var lane = _recorders[i];
+            lane.Begin(renderPass, framebuffer);
+            recordWorker(i, lane.Command);
+            lane.End();
+        });
+
+        nint* commands = stackalloc nint[workers];
+        for (int i = 0; i < workers; i++)
+        {
+            commands[i] = _recorders[i].Command;
+        }
+        _dev.CmdExecuteCommands(primaryCmd, (uint)workers, commands);
     }
 
     private void PrecompilePrimaryGraphicsPipelineVariant(VkGraphicsPipelineResource pipeline)
@@ -3881,7 +4043,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         bool hasStencil,
         bool countAsDrawTimeCompile)
     {
-        var variantKey = new GraphicsPipelineVariantKey(rpKey, topology);
+        string specKey = BuildCanonicalPipelineSpecializationKey(pipeline.Stages, out ulong specHash);
+        var variantKey = new GraphicsPipelineVariantKey(rpKey, topology, specHash, specKey);
         if (pipeline.CompiledVariants.TryGetValue(variantKey, out ulong existing))
         {
             return existing;
@@ -3891,7 +4054,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             _pipelinesCreatedDuringDraw++;
         }
 
-        var stringAllocs = new List<nint>(pipeline.Stages.Count);
+        var stringAllocs = new List<nint>(pipeline.Stages.Count * 4);
         try
         {
             var stageInfos = new VkPipelineShaderStageCreateInfo[pipeline.Stages.Count];
@@ -3903,7 +4066,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
                     SType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                     Stage = st.VkStageBit,
                     Module = st.Module,
-                    PName = AllocAsciiString(st.EntryPoint, stringAllocs)
+                    PName = AllocAsciiString(st.EntryPoint, stringAllocs),
+                    PSpecializationInfo = AllocNativeSpecializationInfo(st.Specialization, stringAllocs)
                 };
             }
 
@@ -5588,7 +5752,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         if (images > maxStageImages || samplers > maxStageSamplers || resources > maxStageResources)
             throw new NotSupportedException($"{programKind} shader exceeds per-stage Vulkan descriptor limits.");
         reflectedInputs.Sort(static (a, b) => a.Location.CompareTo(b.Location));
-        return new SpirVReflection(entryPoints, reflectedInputs, reflectedBindings, outputVertices);
+        var specConstants = VulkanShaderTranslator.ReflectSpecializationConstants(spirvBytes);
+        return new SpirVReflection(entryPoints, reflectedInputs, reflectedBindings, outputVertices, specConstants);
     }
 
     private static VertexComponentKind ClassifyScalar(
@@ -6679,7 +6844,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         IReadOnlyList<SpirVEntryPoint> EntryPoints,
         IReadOnlyList<SpirVVertexInput> VertexInputs,
         IReadOnlyList<SpirVDescriptorBinding> DescriptorBindings,
-        int OutputVertices);
+        int OutputVertices,
+        IReadOnlyList<PreviewSpecializationConstantMetadata> SpecializationConstants);
 
     private sealed record CompiledSpirVStage(
         ShaderPreviewProgramKind ProgramKind,
@@ -6689,7 +6855,8 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         SpirVReflection Reflection,
         ShaderPreviewStage? LegacyStage,
         bool Translated,
-        bool FromDxbc);
+        bool FromDxbc,
+        VulkanPackedSpecialization Specialization);
 
     private sealed class MergedDescriptorBindingBuilder(
         int set,
@@ -6870,7 +7037,11 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
             (AttachmentCount > 8 && Att8 == view);
     }
 
-    private readonly record struct GraphicsPipelineVariantKey(RenderPassKey RenderPassKey, PreviewPrimitiveTopology Topology);
+    private readonly record struct GraphicsPipelineVariantKey(
+        RenderPassKey RenderPassKey,
+        PreviewPrimitiveTopology Topology,
+        ulong SpecializationHash,
+        string SpecializationKey);
 
     private sealed class VkBufferResource(ulong buffer, ulong memory, void* mappedPtr, PreviewBufferKind kind, int byteSize, ulong allocatedSize, int structureStride, bool mutable, uint usage)
     {

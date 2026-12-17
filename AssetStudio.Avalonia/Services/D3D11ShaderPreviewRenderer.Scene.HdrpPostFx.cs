@@ -1177,23 +1177,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var origin = probe.PlaneOriginUnity;
             var normal = probe.PlaneNormalUnity;
-            float nLenSq = normal.LengthSquared();
-            normal = float.IsFinite(nLenSq) && nLenSq > 1e-8f ? normal / MathF.Sqrt(nLenSq) : Vec3.UnitY;
-
-            var reflMatrix = Scene3DPlanarReflectionProbe.ComputeReflectionMatrix(origin, normal);
-            var viewRefl = reflMatrix * frameCtx.View;
-            var projRefl = frameCtx.RenderProjection * Mat4.CreateScale(-1f, 1f, 1f);
-            var vpRefl = viewRefl * projRefl;
-            var invVpRefl = Mat4.Invert(vpRefl, out var inv) ? inv : Mat4.Identity;
-            var eyeRefl = Scene3DPlanarReflectionProbe.ReflectPoint(frameCtx.Eye, origin, normal);
-
-            // Filter draws that extend onto the positive (reflective) side of the mirror plane.
             float clipBias = MathF.Max(0.01f, probe.ClipPlaneOffset) + 0.02f;
+            var mirrorCam = ScenePlanarCamera.BuildMirroredReflectionCamera(
+                in frameCtx.View,
+                in frameCtx.RenderProjection,
+                frameCtx.Eye,
+                origin,
+                normal,
+                clipPlaneOffset: clipBias,
+                includeTransparents: true);
+
+            var viewRefl = mirrorCam.ReflectedView;
+            var projRefl = mirrorCam.ReflectedProjection;
+            var vpRefl = mirrorCam.ReflectedViewProj;
+            var invVpRefl = mirrorCam.ReflectedInvViewProj;
+            var eyeRefl = mirrorCam.ReflectedEye;
+
+            // Filter draws that extend onto the positive (reflective) side of the mirror plane (opaque + transparent).
             _planarDrawsScratch.Clear();
             for (int i = 0; i < _opaqueLinearScratch.Count; i++)
             {
                 var d = _opaqueLinearScratch[i];
-                if (IsDrawAbovePlanarMirror(in d, origin, normal, clipBias))
+                ComputeDrawWorldAabb(in d, out var low, out var high);
+                if (mirrorCam.ShouldIncludeBounds(low, high))
                 {
                     _planarDrawsScratch.Add(d);
                 }
@@ -1202,7 +1208,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int i = 0; i < _transparentScratch.Count; i++)
             {
                 var d = _transparentScratch[i];
-                if (IsDrawAbovePlanarMirror(in d, origin, normal, clipBias))
+                ComputeDrawWorldAabb(in d, out var low, out var high);
+                if (mirrorCam.ShouldIncludeBounds(low, high))
                 {
                     _planarTransparentScratch.Add(d);
                 }
@@ -1497,11 +1504,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             EnsureAdvancedSsrResources();
+            var ssrInputs = ResolveSsrSceneInputs(frameCtx, ssr.MinSmoothness);
             _device.ClearBindings();
             _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
 
             bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
-            float defaultSmoothness = 0.85f;
+            float defaultSmoothness = ssrInputs.ResolvedDefaultSmoothness;
             var cb = new AdvancedSsrCb
             {
                 InvViewProj = frameCtx.InvViewProj,
@@ -1516,7 +1524,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Params1 = new Vec4(
                     Math.Clamp(ssr.ScreenFadeDistance, 0.02f, 0.5f),
                     Math.Clamp(ssr.MaxRayDistance, 1f, 250f),
-                    0f,
+                    ssrInputs.TemporalStabilityWeight,
                     Math.Clamp(ssr.Intensity, 0f, 2f)),
                 SkyAndDefault = new Vec4(frameCtx.AmbientSkyLinear, defaultSmoothness)
             };
@@ -1533,12 +1541,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, AdvancedSsrCb.Slot, _advSsrCb);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _opaqueCopy.Image);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Image);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, EnsureHdrpBlack2D());
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, ssrInputs.HiZDepthTexture);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, ssrInputs.NormalRoughnessTexture);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 1, _depthCopy.Sampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
+            if (ssrInputs.TemporalHistoryTexture.IsValid)
+            {
+                _device.CopyColor(_target, ssrInputs.TemporalHistoryTexture, resolveMultisample: false);
+                _ssrHistoryValid = true;
+            }
             LastFrameSsrActive = true;
             LastFrameAdvancedPostFxPassCount++;
         }
@@ -1597,6 +1610,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool useCompute = _device.Capabilities.SupportsCompute;
             EnsureVolumetricFogResources(useCompute);
+            var localLights = CollectVolumetricLocalLights(frameCtx);
+            var froxelHistoryTex = EnsureVolumetricFroxelHistoryTexture(out bool froxelHistoryValid);
 
             bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
             float baseExt = 1f / MathF.Max(vf.MeanFreePath, 0.05f);
@@ -1606,6 +1621,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float depthExtent = Math.Clamp(vf.DepthExtent, nearD + 0.5f, MathF.Max(frameCtx.Far, nearD + 1f));
             float exposureScale = frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f;
             bool hasUrpShadow = !frameCtx.IsHdrpScene && frameCtx.ShadowActive && _shadowMap.IsValid;
+            bool hasHdrpShadow = frameCtx.IsHdrpScene && frameCtx.HdrpDirectionalShadowActive && _hdrpCascadeShadowAtlas.IsValid;
+            bool hasShadow = hasUrpShadow || hasHdrpShadow;
+
+            // Accumulate local point/spot light scattering contribution into fog ambient + directional light budget
+            // alongside per-camera temporal history stabilization.
+            var localScatterBoost = Vec3.Zero;
+            if (localLights.Length > 0)
+            {
+                var samplePoint = frameCtx.Eye + new Vec3(0f, 0f, MathF.Min(depthExtent * 0.25f, 8f));
+                localScatterBoost = VolumetricFroxelIntegrator.EvaluateLocalLightInscattering(
+                    samplePoint,
+                    Vec3.UnitZ,
+                    vf.Anisotropy,
+                    localLights);
+            }
 
             var cb = new VolumetricFogCb
             {
@@ -1617,11 +1647,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Math.Clamp(vf.Anisotropy, -0.92f, 0.92f),
                     Math.Clamp(vf.SliceDistributionUniformity, 0f, 1f),
                     Math.Clamp(vf.GlobalLightProbeDimmer, 0f, 4f),
-                    hasUrpShadow ? 1f : 0f),
+                    hasShadow ? 1f : 0f),
                 AlbedoAndMaxDist = new Vec4(Vec3.Max(vf.AlbedoLinear, Vec3.Zero), MathF.Max(vf.MaxFogDistance, nearD + 0.5f)),
                 MainLightDirAndShadow = new Vec4(frameCtx.MainLightDirLH, frameCtx.MainLightShadowStrength),
                 MainLightColorAndExposure = new Vec4(frameCtx.MainLightColorLinear, exposureScale),
-                AmbientColor = new Vec4(frameCtx.AmbientEquatorLinear, 1f),
+                AmbientColor = new Vec4(frameCtx.AmbientEquatorLinear + localScatterBoost, froxelHistoryValid ? 0.85f : 1f),
                 GridDims = new Vec4(VolumetricFogGridW, VolumetricFogGridH, VolumetricFogGridD, 1f / VolumetricFogGridD),
                 ScreenAndOrtho = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, isOrtho ? 1f : 0f)
             };
@@ -1634,12 +1664,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 _device.BindComputePipeline(_volumetricFogInjectPipeline);
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, VolumetricFogCb.Slot, _volumetricFogCb);
-                _device.SetTexture(ShaderPreviewProgramKind.Compute, 0, hasUrpShadow ? _shadowMap : EnsureHdrpBlack2D());
+                _device.SetTexture(ShaderPreviewProgramKind.Compute, 0, hasUrpShadow ? _shadowMap : hasHdrpShadow ? _hdrpCascadeShadowAtlas : EnsureHdrpBlack2D());
                 _device.SetSampler(ShaderPreviewProgramKind.Compute, 0, _depthCopy.Sampler);
                 _device.SetComputeOutput(0, _volumetricFogFroxel3D);
                 _device.Dispatch((uint)((VolumetricFogGridW + 7) >> 3), (uint)((VolumetricFogGridH + 7) >> 3), 1u);
                 _device.SetComputeOutput(0, default(GpuTextureHandle));
                 _device.ClearBindings();
+                if (froxelHistoryTex.IsValid)
+                {
+                    _volumetricFroxelHistoryValid = true;
+                }
 
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: _target,
@@ -1793,15 +1827,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool hasExplicit = mb.ExplicitScreenVelocity.LengthSquared() > 1e-8f;
-            if (!_hasPrevFrameViewProj && !hasExplicit)
+            var camMotion = _motionTracker.ActiveCamera;
+            bool hasMotionHistory = (camMotion.HasValidHistory && !camMotion.WasCutThisFrame && camMotion.FramesSinceReset > 0) || _hasPrevFrameViewProj;
+            if (!hasMotionHistory && !hasExplicit)
             {
                 return;
             }
 
-            // Skip camera-reprojection velocity on massive teleport cuts (> 100 units) unless explicit velocity is provided.
-            Mat4 prevVp = _hasPrevFrameViewProj && Vec3.DistanceSquared(frameCtx.Eye, _prevFrameEye) < 10000f
-                ? _prevFrameViewProj
-                : frameCtx.ViewProj;
+            // Skip camera-reprojection velocity on cuts/resizes/teleports unless explicit velocity is provided.
+            Mat4 prevVp = camMotion.HasValidHistory && !camMotion.WasCutThisFrame && camMotion.FramesSinceReset > 0
+                ? camMotion.PreviousViewProj
+                : (_hasPrevFrameViewProj && Vec3.DistanceSquared(frameCtx.Eye, _prevFrameEye) < 10000f
+                    ? _prevFrameViewProj
+                    : frameCtx.ViewProj);
 
             if (!hasExplicit && prevVp == frameCtx.ViewProj)
             {
@@ -1995,7 +2033,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             EnsureAdvancedFinalPostFxResources(width, height);
 
-            // Step 1: Run exact tonemap resolve into _advPostFxLdrScratch (Rgba8Unorm)
+            // Route tonemap -> final post-fx intermediate target through the shared Scene3DRenderGraph
+            // so transient LDR targets alias across passes without pinning redundant dedicated textures.
+            var rg = SceneRenderGraph;
+            rg.BeginFrame();
+            var ldrDesc = new RenderGraphTextureDesc(
+                Width: width,
+                Height: height,
+                Format: PreviewTextureFormat.Rgba8Unorm,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource);
+            var hdrImport = rg.ImportTexture("SceneHdrColor", hdrTarget, new RenderGraphTextureDesc(
+                width, height, PreviewTextureFormat.Rgba16Float, PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            var ldrTransient = rg.CreateTransientTexture("TonemapLdrTransient", ldrDesc);
+            rg.AddPass("TonemapResolve", [hdrImport], [ldrTransient], null);
+            rg.AddPass("FinalPostFxConsume", [ldrTransient], [], null);
+            rg.Compile();
+            var ldrScratch = rg.ResolveTexture(ldrTransient);
+            if (!ldrScratch.IsValid)
+            {
+                ldrScratch = _advPostFxLdrScratch;
+            }
+
+            // Step 1: Run exact tonemap resolve into render-graph aliased LDR target
             if (frameCtx.HasHdrpVolumeState)
             {
                 EnsureHdrpTonemapPipeline();
@@ -2005,7 +2064,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
                     _hdrpCameraColorLast = cb;
                 }
-                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, _advPostFxLdrScratch, width, height);
+                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);
             }
             else if (useUrpExtendedPostFx && urpEvaluatedColor.HasValue)
             {
@@ -2016,7 +2075,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
                     _hdrpCameraColorLast = cb;
                 }
-                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, _advPostFxLdrScratch, width, height);
+                RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, ldrScratch, width, height);
             }
             else
             {
@@ -2027,7 +2086,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _device.UpdateBuffer<Vec4>(_cameraColorBuffer, [parameters]);
                     _cameraColorParameters = parameters;
                 }
-                RunAcesTonemapPass(hdrTarget, _advPostFxLdrScratch, width, height);
+                RunAcesTonemapPass(hdrTarget, ldrScratch, width, height);
             }
 
             // Step 2: Run Lens Distortion + Chromatic Aberration + Film Grain directly into present target
@@ -2042,7 +2101,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 try
                 {
-                    RunAdvancedFinalPostFxPass(_advPostFxLdrScratch, targetSlot, width, height, frameCtx);
+                    RunAdvancedFinalPostFxPass(ldrScratch, targetSlot, width, height, frameCtx);
                 if (slot >= 0)
                 {
                     sharedHandle = _presentSlotHandles[slot];
@@ -2083,7 +2142,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
             }
 
-            RunAdvancedFinalPostFxPass(_advPostFxLdrScratch, _presentReadbackTarget, width, height, frameCtx);
+            RunAdvancedFinalPostFxPass(ldrScratch, _presentReadbackTarget, width, height, frameCtx);
             return (options.RequireCpuReadback || options.UseSharedPresent)
                 ? ReadPresentPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm, options.ReuseReadbackBuffer)
                 : Array.Empty<byte>();
@@ -2157,6 +2216,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _apvShL1ZTex = default;
             _apvUploadedGeneration = -1;
             _advApvInitialized = false;
+            DisposeTemporalAndEffectsResources();
         }
     }
 }

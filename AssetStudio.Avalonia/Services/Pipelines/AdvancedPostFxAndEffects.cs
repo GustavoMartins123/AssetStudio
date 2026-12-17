@@ -551,7 +551,25 @@ internal readonly record struct AdaptiveProbeVolumeSample(
     Vec3 L1X,
     Vec3 L1Y,
     Vec3 L1Z,
-    float Validity = 1f);
+    float Validity = 1f,
+    Vec3 L2_0 = default,
+    Vec3 L2_1 = default,
+    Vec3 L2_2 = default,
+    Vec3 L2_3 = default,
+    Vec3 L2_C = default);
+
+internal readonly record struct AdaptiveProbeVolumeShaderParams(
+    float EnableProbeVolumes,
+    float ProbeVolumeCount,
+    Vec4 PoolDimCellInMeters,
+    Vec4 PoolDimMinBrickSize,
+    Vec4 RcpPoolDimXY,
+    Vec4 MinCellPosNoise,
+    Vec4 BiasesCellInMinBrickMinBrickSize,
+    Vec4 WeightMinLoadedCell,
+    Vec4 MinLoadedCellInEntriesIndirectionDim,
+    Vec4 MaxLoadedCellInEntriesRcpIndirectionDim,
+    Vec4 EntryCountXXYLeakReduction);
 
 internal sealed class AdaptiveProbeVolumeData
 {
@@ -565,8 +583,16 @@ internal sealed class AdaptiveProbeVolumeData
     public Vec3[] L1X { get; }
     public Vec3[] L1Y { get; }
     public Vec3[] L1Z { get; }
+    public Vec3[]? L2_0 { get; }
+    public Vec3[]? L2_1 { get; }
+    public Vec3[]? L2_2 { get; }
+    public Vec3[]? L2_3 { get; }
+    public Vec3[]? L2_C { get; }
+    public bool HasL2Bands => L2_0 != null && L2_1 != null && L2_2 != null && L2_3 != null && L2_C != null;
     public bool HasSpatialVariation { get; }
     public int BrickCount { get; }
+    public float MinBrickSizeMeters { get; }
+    public float CellSizeMeters { get; }
     public UnityShaderShVectors AverageSh { get; }
     public UnityShaderShVectors AverageShUnscaled { get; }
 
@@ -586,7 +612,12 @@ internal sealed class AdaptiveProbeVolumeData
         Vec3[] l1x,
         Vec3[] l1y,
         Vec3[] l1z,
-        int brickCount)
+        int brickCount,
+        Vec3[]? l2_0 = null,
+        Vec3[]? l2_1 = null,
+        Vec3[]? l2_2 = null,
+        Vec3[]? l2_3 = null,
+        Vec3[]? l2_c = null)
     {
         WorldMinUnity = worldMinUnity;
         WorldMaxUnity = Vec3.Max(worldMaxUnity, worldMinUnity + new Vec3(0.05f));
@@ -598,12 +629,30 @@ internal sealed class AdaptiveProbeVolumeData
         L1X = l1x;
         L1Y = l1y;
         L1Z = l1z;
+        L2_0 = l2_0;
+        L2_1 = l2_1;
+        L2_2 = l2_2;
+        L2_3 = l2_3;
+        L2_C = l2_c;
         BrickCount = Math.Max(1, brickCount);
+
+        var extent = WorldMaxUnity - WorldMinUnity;
+        float stepX = extent.X / MathF.Max(1f, gridX);
+        float stepY = extent.Y / MathF.Max(1f, gridY);
+        float stepZ = extent.Z / MathF.Max(1f, gridZ);
+        MinBrickSizeMeters = MathF.Max(0.1f, MathF.Min(stepX, MathF.Min(stepY, stepZ)));
+        CellSizeMeters = MathF.Max(MinBrickSizeMeters, MathF.Max(extent.X, MathF.Max(extent.Y, extent.Z)));
 
         var avgL0 = Vec3.Zero;
         var avgL1X = Vec3.Zero;
         var avgL1Y = Vec3.Zero;
         var avgL1Z = Vec3.Zero;
+        var avgL2_0 = Vec3.Zero;
+        var avgL2_1 = Vec3.Zero;
+        var avgL2_2 = Vec3.Zero;
+        var avgL2_3 = Vec3.Zero;
+        var avgL2_C = Vec3.Zero;
+        bool hasL2 = HasL2Bands;
         float maxDelta = 0f;
         int n = l0.Length;
         for (int i = 0; i < n; i++)
@@ -612,6 +661,14 @@ internal sealed class AdaptiveProbeVolumeData
             avgL1X += l1x[i];
             avgL1Y += l1y[i];
             avgL1Z += l1z[i];
+            if (hasL2)
+            {
+                avgL2_0 += l2_0![i];
+                avgL2_1 += l2_1![i];
+                avgL2_2 += l2_2![i];
+                avgL2_3 += l2_3![i];
+                avgL2_C += l2_c![i];
+            }
         }
         if (n > 0)
         {
@@ -620,6 +677,14 @@ internal sealed class AdaptiveProbeVolumeData
             avgL1X *= invN;
             avgL1Y *= invN;
             avgL1Z *= invN;
+            if (hasL2)
+            {
+                avgL2_0 *= invN;
+                avgL2_1 *= invN;
+                avgL2_2 *= invN;
+                avgL2_3 *= invN;
+                avgL2_C *= invN;
+            }
             for (int i = 0; i < n; i++)
             {
                 float d = Vec3.DistanceSquared(l0[i], avgL0)
@@ -630,8 +695,13 @@ internal sealed class AdaptiveProbeVolumeData
             }
         }
         HasSpatialVariation = n > 1 && maxDelta > 1e-5f;
-        AverageShUnscaled = PackUnitySh(avgL0, avgL1X, avgL1Y, avgL1Z);
-        AverageSh = PackUnitySh(avgL0 * Intensity, avgL1X * Intensity, avgL1Y * Intensity, avgL1Z * Intensity);
+        AverageShUnscaled = hasL2
+            ? PackUnityShL2(avgL0, avgL1X, avgL1Y, avgL1Z, avgL2_0, avgL2_1, avgL2_2, avgL2_3, avgL2_C)
+            : PackUnitySh(avgL0, avgL1X, avgL1Y, avgL1Z);
+        AverageSh = hasL2
+            ? PackUnityShL2(avgL0 * Intensity, avgL1X * Intensity, avgL1Y * Intensity, avgL1Z * Intensity,
+                avgL2_0 * Intensity, avgL2_1 * Intensity, avgL2_2 * Intensity, avgL2_3 * Intensity, avgL2_C * Intensity)
+            : PackUnitySh(avgL0 * Intensity, avgL1X * Intensity, avgL1Y * Intensity, avgL1Z * Intensity);
     }
 
     public static AdaptiveProbeVolumeData FromBrickGrid(
@@ -645,7 +715,12 @@ internal sealed class AdaptiveProbeVolumeData
         Vec3[]? l1y = null,
         Vec3[]? l1z = null,
         float intensity = 1f,
-        int brickCount = 1)
+        int brickCount = 1,
+        Vec3[]? l2_0 = null,
+        Vec3[]? l2_1 = null,
+        Vec3[]? l2_2 = null,
+        Vec3[]? l2_3 = null,
+        Vec3[]? l2_c = null)
     {
         if (gridX <= 0 || gridY <= 0 || gridZ <= 0)
         {
@@ -661,17 +736,32 @@ internal sealed class AdaptiveProbeVolumeData
         var copyL1X = new Vec3[total];
         var copyL1Y = new Vec3[total];
         var copyL1Z = new Vec3[total];
+        bool includeL2 = l2_0 != null || l2_1 != null || l2_2 != null || l2_3 != null || l2_c != null;
+        Vec3[]? copyL2_0 = includeL2 ? new Vec3[total] : null;
+        Vec3[]? copyL2_1 = includeL2 ? new Vec3[total] : null;
+        Vec3[]? copyL2_2 = includeL2 ? new Vec3[total] : null;
+        Vec3[]? copyL2_3 = includeL2 ? new Vec3[total] : null;
+        Vec3[]? copyL2_C = includeL2 ? new Vec3[total] : null;
         for (int i = 0; i < total; i++)
         {
             copyL0[i] = SanitizeNonNegative(l0[i]);
             if (l1x != null && i < l1x.Length) copyL1X[i] = SanitizeSigned(l1x[i]);
             if (l1y != null && i < l1y.Length) copyL1Y[i] = SanitizeSigned(l1y[i]);
             if (l1z != null && i < l1z.Length) copyL1Z[i] = SanitizeSigned(l1z[i]);
+            if (includeL2)
+            {
+                if (l2_0 != null && i < l2_0.Length) copyL2_0![i] = SanitizeSigned(l2_0[i]);
+                if (l2_1 != null && i < l2_1.Length) copyL2_1![i] = SanitizeSigned(l2_1[i]);
+                if (l2_2 != null && i < l2_2.Length) copyL2_2![i] = SanitizeSigned(l2_2[i]);
+                if (l2_3 != null && i < l2_3.Length) copyL2_3![i] = SanitizeSigned(l2_3[i]);
+                if (l2_c != null && i < l2_c.Length) copyL2_C![i] = SanitizeSigned(l2_c[i]);
+            }
         }
 
         return new AdaptiveProbeVolumeData(
             worldMinUnity, worldMaxUnity, gridX, gridY, gridZ, intensity,
-            copyL0, copyL1X, copyL1Y, copyL1Z, brickCount);
+            copyL0, copyL1X, copyL1Y, copyL1Z, brickCount,
+            copyL2_0, copyL2_1, copyL2_2, copyL2_3, copyL2_C);
     }
 
     public static AdaptiveProbeVolumeData FromProbes(
@@ -783,12 +873,71 @@ internal sealed class AdaptiveProbeVolumeData
         var sy = Trilinear(L1Y, x0, x1, y0, y1, z0, z1, tx, ty, tz) * Intensity;
         var sz = Trilinear(L1Z, x0, x1, y0, y1, z0, z1, tx, ty, tz) * Intensity;
 
-        sh = PackUnitySh(s0, sx, sy, sz);
+        if (HasL2Bands)
+        {
+            var s2_0 = Trilinear(L2_0!, x0, x1, y0, y1, z0, z1, tx, ty, tz) * Intensity;
+            var s2_1 = Trilinear(L2_1!, x0, x1, y0, y1, z0, z1, tx, ty, tz) * Intensity;
+            var s2_2 = Trilinear(L2_2!, x0, x1, y0, y1, z0, z1, tx, ty, tz) * Intensity;
+            var s2_3 = Trilinear(L2_3!, x0, x1, y0, y1, z0, z1, tx, ty, tz) * Intensity;
+            var s2_c = Trilinear(L2_C!, x0, x1, y0, y1, z0, z1, tx, ty, tz) * Intensity;
+            sh = PackUnityShL2(s0, sx, sy, sz, s2_0, s2_1, s2_2, s2_3, s2_c);
+        }
+        else
+        {
+            sh = PackUnitySh(s0, sx, sy, sz);
+        }
         var outside = Vec3.Max(Vec3.Zero, Vec3.Max(Vec3.Zero - uvw, uvw - Vec3.One));
         float distOut = outside.Length();
         blendWeight = Math.Clamp(1f - distOut * 4f, 0f, 1f);
         return blendWeight > 0f;
     }
+
+    public AdaptiveProbeVolumeShaderParams BuildShaderSamplingParameters(float weight = 1f)
+    {
+        if (!IsValid)
+        {
+            return new AdaptiveProbeVolumeShaderParams(
+                EnableProbeVolumes: 0f,
+                ProbeVolumeCount: 0f,
+                PoolDimCellInMeters: Vec4.One,
+                PoolDimMinBrickSize: Vec4.One,
+                RcpPoolDimXY: Vec4.One,
+                MinCellPosNoise: Vec4.Zero,
+                BiasesCellInMinBrickMinBrickSize: new Vec4(0f, 0f, 1f, 1f),
+                WeightMinLoadedCell: new Vec4(0f, 1f, 1f, 1f),
+                MinLoadedCellInEntriesIndirectionDim: new Vec4(0f, 0f, 0f, 1f),
+                MaxLoadedCellInEntriesRcpIndirectionDim: new Vec4(0f, 0f, 0f, 1f),
+                EntryCountXXYLeakReduction: new Vec4(1f, 1f, 1f, 0f));
+        }
+
+        float cellInMinBricks = MathF.Max(1f, CellSizeMeters / MathF.Max(MinBrickSizeMeters, 1e-3f));
+        float invGx = 1f / MathF.Max(1f, GridX);
+        float invGy = 1f / MathF.Max(1f, GridY);
+        float invGz = 1f / MathF.Max(1f, GridZ);
+        return new AdaptiveProbeVolumeShaderParams(
+            EnableProbeVolumes: 1f,
+            ProbeVolumeCount: BrickCount,
+            PoolDimCellInMeters: new Vec4(GridX, GridY, GridZ, CellSizeMeters),
+            PoolDimMinBrickSize: new Vec4(GridX, GridY, GridZ, MinBrickSizeMeters),
+            RcpPoolDimXY: new Vec4(invGx, invGy, invGz, 1f),
+            MinCellPosNoise: new Vec4(WorldMinUnity, 0f),
+            BiasesCellInMinBrickMinBrickSize: new Vec4(0.1f, 0.1f, cellInMinBricks, MinBrickSizeMeters),
+            WeightMinLoadedCell: new Vec4(Math.Clamp(weight * Intensity, 0f, 1f), WorldMinUnity.X, WorldMinUnity.Y, WorldMinUnity.Z),
+            MinLoadedCellInEntriesIndirectionDim: new Vec4(0f, 0f, 0f, MathF.Max(1f, BrickCount)),
+            MaxLoadedCellInEntriesRcpIndirectionDim: new Vec4(GridX - 1, GridY - 1, GridZ - 1, 1f / MathF.Max(1f, BrickCount)),
+            EntryCountXXYLeakReduction: new Vec4(GridX, GridX * GridY, GridZ, 1f));
+    }
+
+    internal static UnityShaderShVectors PackUnityShL2(
+        Vec3 l0, Vec3 l1x, Vec3 l1y, Vec3 l1z,
+        Vec3 l2_0, Vec3 l2_1, Vec3 l2_2, Vec3 l2_3, Vec3 l2_c) => new(
+        ShAr: new Vec4(l1x.X, l1y.X, l1z.X, l0.X),
+        ShAg: new Vec4(l1x.Y, l1y.Y, l1z.Y, l0.Y),
+        ShAb: new Vec4(l1x.Z, l1y.Z, l1z.Z, l0.Z),
+        ShBr: new Vec4(l2_0.X, l2_1.X, l2_2.X, l2_3.X),
+        ShBg: new Vec4(l2_0.Y, l2_1.Y, l2_2.Y, l2_3.Y),
+        ShBb: new Vec4(l2_0.Z, l2_1.Z, l2_2.Z, l2_3.Z),
+        ShC: new Vec4(l2_c.X, l2_c.Y, l2_c.Z, 1f));
 
     public Half[] PackBandAsRgba16F(Vec3[] band)
     {
