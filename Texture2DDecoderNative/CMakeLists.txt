@@ -20,8 +20,16 @@ set(SOURCES
     unitycrunch.cpp
 )
 
-# Create a shared library (.so on Linux, .dll on Windows)
+# Create a shared library (.so on Linux, .dylib on macOS, .dll on Windows)
 add_library(Texture2DDecoderNative SHARED ${SOURCES})
+
+if(APPLE)
+    set_target_properties(Texture2DDecoderNative PROPERTIES
+        MACOSX_RPATH ON
+        INSTALL_NAME_DIR "@rpath"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+endif()
 
 install(TARGETS Texture2DDecoderNative RUNTIME DESTINATION . LIBRARY DESTINATION .)
 

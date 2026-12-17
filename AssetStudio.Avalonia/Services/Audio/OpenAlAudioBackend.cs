@@ -1,11 +1,19 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using FFmpegVideoPlayer.Core;
 using OpenTK.Audio.OpenAL;
 
 namespace AssetStudio.Avalonia.Services.Audio
 {
+    internal readonly record struct OpenAlDiagnostics(
+        string? ResolvedLibraryPath,
+        string? DeviceSpecifier,
+        string? Vendor,
+        string? Renderer,
+        string? Version);
+
     /// <summary>
     /// Shared, ref-counted, thread-safe OpenAL device &amp; context manager backed by <c>OpenTK.Audio.OpenAL</c>.
     /// Keeps a single process-wide <see cref="ALDevice"/> / <see cref="ALContext"/> so simultaneous WAV preview
@@ -13,15 +21,164 @@ namespace AssetStudio.Avalonia.Services.Audio
     /// </summary>
     internal static class OpenAlContextManager
     {
+        internal const string OpenAlOverrideEnvVar = "ASSETSTUDIO_OPENAL_PATH";
+        internal const string MacOsSystemFramework = "/System/Library/Frameworks/OpenAL.framework/OpenAL";
+
         private static readonly object SyncRoot = new();
         private static ALDevice _device = ALDevice.Null;
         private static ALContext _context = ALContext.Null;
         private static int _leaseCount;
+        private static bool _macOsLibraryProbed;
+        private static string? _resolvedLibraryPath;
+        private static string? _macOsLibraryLoadError;
+        private static bool _lastFailureWasNoAudioDevice;
+
+        internal static string? ResolvedLibraryPath
+        {
+            get { lock (SyncRoot) { return _resolvedLibraryPath; } }
+        }
+
+        internal static bool LastFailureWasNoAudioDevice
+        {
+            get { lock (SyncRoot) { return _lastFailureWasNoAudioDevice; } }
+        }
+
+        internal static IReadOnlyList<string> GetMacOsLibraryCandidates(
+            string baseDirectory,
+            Architecture architecture,
+            string? envOverride = null)
+        {
+            var candidates = new List<string>(20);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            void Add(string? candidate)
+            {
+                if (!string.IsNullOrWhiteSpace(candidate) && seen.Add(candidate))
+                {
+                    candidates.Add(candidate);
+                }
+            }
+
+            Add(envOverride?.Trim());
+
+            string? archFolder = architecture switch
+            {
+                Architecture.Arm64 => "arm64",
+                Architecture.X64 => "x64",
+                _ => null
+            };
+
+            if (!string.IsNullOrWhiteSpace(baseDirectory))
+            {
+                if (archFolder != null)
+                {
+                    Add(Path.Combine(baseDirectory, archFolder, "libopenal.1.dylib"));
+                    Add(Path.Combine(baseDirectory, archFolder, "libopenal.dylib"));
+                }
+
+                Add(Path.Combine(baseDirectory, "libopenal.1.dylib"));
+                Add(Path.Combine(baseDirectory, "libopenal.dylib"));
+
+                var frameworksDir = Path.GetFullPath(Path.Combine(baseDirectory, "..", "Frameworks"));
+                Add(Path.Combine(frameworksDir, "libopenal.1.dylib"));
+                Add(Path.Combine(frameworksDir, "libopenal.dylib"));
+            }
+
+            // Stock macOS system framework (present in dyld shared cache on Intel and Apple Silicon).
+            Add(MacOsSystemFramework);
+            Add("/System/Library/Frameworks/OpenAL.framework/Versions/A/OpenAL");
+
+            // Homebrew OpenAL-Soft fallbacks (Apple Silicon /opt/homebrew and Intel /usr/local).
+            Add("/opt/homebrew/opt/openal-soft/lib/libopenal.1.dylib");
+            Add("/opt/homebrew/opt/openal-soft/lib/libopenal.dylib");
+            Add("/opt/homebrew/lib/libopenal.1.dylib");
+            Add("/opt/homebrew/lib/libopenal.dylib");
+            Add("/usr/local/opt/openal-soft/lib/libopenal.1.dylib");
+            Add("/usr/local/opt/openal-soft/lib/libopenal.dylib");
+            Add("/usr/local/lib/libopenal.1.dylib");
+            Add("/usr/local/lib/libopenal.dylib");
+
+            // Default dyld search path fallback.
+            Add("libopenal.1.dylib");
+            Add("libopenal.dylib");
+
+            return candidates;
+        }
+
+        private static bool EnsureMacOsLibraryResolvedLocked(out string? error)
+        {
+            if (!OperatingSystem.IsMacOS())
+            {
+                error = null;
+                return true;
+            }
+
+            if (_macOsLibraryProbed)
+            {
+                error = _macOsLibraryLoadError;
+                return _resolvedLibraryPath != null;
+            }
+
+            _macOsLibraryProbed = true;
+            var candidates = GetMacOsLibraryCandidates(
+                AppContext.BaseDirectory,
+                RuntimeInformation.ProcessArchitecture,
+                Environment.GetEnvironmentVariable(OpenAlOverrideEnvVar));
+
+            foreach (var candidate in candidates)
+            {
+                if (!NativeLibrary.TryLoad(candidate, out nint handle))
+                {
+                    continue;
+                }
+
+                bool valid = NativeLibrary.TryGetExport(handle, "alcOpenDevice", out _)
+                    && NativeLibrary.TryGetExport(handle, "alGenSources", out _);
+                NativeLibrary.Free(handle);
+
+                if (valid)
+                {
+                    _resolvedLibraryPath = candidate;
+                    _macOsLibraryLoadError = null;
+                    OpenALLibraryNameContainer.OverridePath = candidate;
+                    error = null;
+                    return true;
+                }
+            }
+
+            _macOsLibraryLoadError = $"OpenAL native library unavailable on macOS (probed: {string.Join(", ", candidates)}).";
+            error = _macOsLibraryLoadError;
+            return false;
+        }
+
+        internal static OpenAlDiagnostics QueryDiagnostics()
+        {
+            lock (SyncRoot)
+            {
+                if (_leaseCount <= 0 || _device == ALDevice.Null || _context == ALContext.Null)
+                {
+                    return new OpenAlDiagnostics(_resolvedLibraryPath, null, null, null, null);
+                }
+
+                EnsureContextCurrentLocked();
+                string? deviceSpec = null;
+                string? vendor = null;
+                string? renderer = null;
+                string? version = null;
+                try { deviceSpec = ALC.GetString(_device, AlcGetString.DeviceSpecifier); } catch { }
+                try { vendor = AL.Get(ALGetString.Vendor); } catch { }
+                try { renderer = AL.Get(ALGetString.Renderer); } catch { }
+                try { version = AL.Get(ALGetString.Version); } catch { }
+                try { _ = AL.GetError(); } catch { }
+                return new OpenAlDiagnostics(_resolvedLibraryPath, deviceSpec, vendor, renderer, version);
+            }
+        }
 
         public static bool TryAcquireLease(out OpenAlContextLease? lease, out string? error)
         {
             lock (SyncRoot)
             {
+                _lastFailureWasNoAudioDevice = false;
+
                 if (_leaseCount > 0 && _device != ALDevice.Null && _context != ALContext.Null)
                 {
                     _leaseCount++;
@@ -30,11 +187,18 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return true;
                 }
 
+                if (!EnsureMacOsLibraryResolvedLocked(out error))
+                {
+                    lease = null;
+                    return false;
+                }
+
                 try
                 {
                     var device = ALC.OpenDevice(null);
                     if (device == ALDevice.Null)
                     {
+                        _lastFailureWasNoAudioDevice = true;
                         lease = null;
                         error = "OpenAL could not open a default audio playback device.";
                         return false;
@@ -951,8 +1115,8 @@ namespace AssetStudio.Avalonia.Services.Audio
                         try { AL.SourceStop(source); } catch { }
                         try
                         {
-                            var queued = AL.GetSource(source, ALGetSourcei.BuffersQueued);
-                            while (queued-- > 0)
+                            var processed = AL.GetSource(source, ALGetSourcei.BuffersProcessed);
+                            while (processed-- > 0)
                             {
                                 var id = AL.SourceUnqueueBuffer(source);
                                 if (id != 0)
@@ -963,6 +1127,10 @@ namespace AssetStudio.Avalonia.Services.Audio
                         }
                         catch { }
 
+                        // Explicitly detach any remaining queued buffer (critical on Apple's OpenAL.framework
+                        // where alDeleteBuffers returns AL_INVALID_OPERATION if any buffer stays attached).
+                        try { AL.Source(source, ALSourcei.Buffer, 0); } catch { }
+                        try { _ = AL.GetError(); } catch { }
                         try { AL.DeleteSource(source); } catch { }
                     }
 
@@ -1029,17 +1197,29 @@ namespace AssetStudio.Avalonia.Services.Audio
                 return;
             }
 
-            var queued = AL.GetSource(_source, ALGetSourcei.BuffersQueued);
-            while (queued-- > 0)
+            var reclaimed = new HashSet<int>();
+            var processed = AL.GetSource(_source, ALGetSourcei.BuffersProcessed);
+            while (processed-- > 0)
             {
                 var bufferId = AL.SourceUnqueueBuffer(_source);
-                if (bufferId != 0)
+                if (bufferId != 0 && reclaimed.Add(bufferId))
                 {
                     _freeBuffers.Push(bufferId);
                 }
             }
 
-            _queuedBuffers.Clear();
+            // Ensure all remaining queued buffers are detached (Apple OpenAL.framework compatibility).
+            AL.Source(_source, ALSourcei.Buffer, 0);
+            _ = AL.GetError();
+
+            while (_queuedBuffers.Count > 0)
+            {
+                var entry = _queuedBuffers.Dequeue();
+                if (entry.BufferId != 0 && reclaimed.Add(entry.BufferId))
+                {
+                    _freeBuffers.Push(entry.BufferId);
+                }
+            }
         }
     }
 }

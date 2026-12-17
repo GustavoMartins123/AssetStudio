@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace Texture2DDecoder
@@ -18,6 +19,8 @@ namespace Texture2DDecoder
         {
             DllLoader.PreloadDll(T2DDll.DllName);
         }
+
+        public static string? LoadedNativeLibraryPath => DllLoader.LoadedLibraryPath;
 
         private static bool TryComputeRequiredOutputBytes(int width, int height, out long requiredImageSize)
         {

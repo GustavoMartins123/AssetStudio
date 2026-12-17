@@ -139,11 +139,11 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 _blitDrawFbo = _gl.GenFramebuffer();
                 _emptyVao = _gl.GenVertexArray();
 
-                _glEnablei = (delegate* unmanaged<uint, uint, void>)TryLoadOptionalGlProc("glEnablei");
-                _glDisablei = (delegate* unmanaged<uint, uint, void>)TryLoadOptionalGlProc("glDisablei");
-                _glColorMaski = (delegate* unmanaged<uint, byte, byte, byte, byte, void>)TryLoadOptionalGlProc("glColorMaski");
-                _glBlendFuncSeparatei = (delegate* unmanaged<uint, uint, uint, uint, uint, void>)TryLoadOptionalGlProc("glBlendFuncSeparatei");
-                _glBlendEquationSeparatei = (delegate* unmanaged<uint, uint, uint, void>)TryLoadOptionalGlProc("glBlendEquationSeparatei");
+                _glEnablei = (delegate* unmanaged<uint, uint, void>)_context.GetProcAddress("glEnablei");
+                _glDisablei = (delegate* unmanaged<uint, uint, void>)_context.GetProcAddress("glDisablei");
+                _glColorMaski = (delegate* unmanaged<uint, byte, byte, byte, byte, void>)_context.GetProcAddress("glColorMaski");
+                _glBlendFuncSeparatei = (delegate* unmanaged<uint, uint, uint, uint, uint, void>)_context.GetProcAddress("glBlendFuncSeparatei");
+                _glBlendEquationSeparatei = (delegate* unmanaged<uint, uint, uint, void>)_context.GetProcAddress("glBlendEquationSeparatei");
                 _supportsPerTargetBlend = _glEnablei != null && _glDisablei != null && _glColorMaski != null &&
                     _glBlendFuncSeparatei != null && _glBlendEquationSeparatei != null;
 
@@ -2540,40 +2540,6 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
                 }
             }
         }
-    }
-
-    private static nint TryLoadOptionalGlProc(string name)
-    {
-        if (OperatingSystem.IsLinux())
-        {
-            if (NativeLibrary.TryLoad("libEGL.so.1", out nint egl) &&
-                NativeLibrary.TryGetExport(egl, "eglGetProcAddress", out nint eglGetProc))
-            {
-                byte[] utf8 = System.Text.Encoding.ASCII.GetBytes(name + "\0");
-                fixed (byte* pName = utf8)
-                {
-                    nint addr = ((delegate* unmanaged<byte*, nint>)eglGetProc)(pName);
-                    if (addr != 0)
-                    {
-                        return addr;
-                    }
-                }
-            }
-            if (NativeLibrary.TryLoad("libGL.so.1", out nint glLib) &&
-                NativeLibrary.TryGetExport(glLib, name, out nint direct))
-            {
-                return direct;
-            }
-        }
-        else if (OperatingSystem.IsMacOS())
-        {
-            if (NativeLibrary.TryLoad("/System/Library/Frameworks/OpenGL.framework/OpenGL", out nint glFramework) &&
-                NativeLibrary.TryGetExport(glFramework, name, out nint direct))
-            {
-                return direct;
-            }
-        }
-        return 0;
     }
 
     private GlTextureFormatInfo ResolveTextureFormat(PreviewTextureFormat format, bool srgb, out bool needsCpuDecode)

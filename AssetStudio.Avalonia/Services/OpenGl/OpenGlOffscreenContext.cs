@@ -1258,59 +1258,217 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
     // macOS: CGL Offscreen Core Profile 4.1 (Zero AppKit / NSWindow dependency)
     // -------------------------------------------------------------------------
 
+    internal static IReadOnlyList<int[]> BuildMacOsCglPixelFormatAttributeAttempts(bool preferSoftware) =>
+        MacOsCglContext.BuildPixelFormatAttributeAttempts(preferSoftware);
+
+    internal static nint QueryCurrentMacOsCglContext() =>
+        MacOsCglContext.QueryCurrentContext();
+
     private static IPlatformContext CreateMacOsContext(bool preferSoftware) =>
         MacOsCglContext.Create(preferSoftware);
 
-    private sealed class MacOsCglContext : IPlatformContext
+    internal sealed class MacOsCglContext : IPlatformContext
     {
-        private const string OpenGlFramework = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
-        private const int kCGLPFAAllRenderers = 1;
-        private const int kCGLPFAColorSize = 8;
-        private const int kCGLPFAAlphaSize = 11;
-        private const int kCGLPFADepthSize = 12;
-        private const int kCGLPFAStencilSize = 13;
-        private const int kCGLPFAAccelerated = 73;
-        private const int kCGLPFAClosestPolicy = 74;
-        private const int kCGLPFAOpenGLProfile = 99;
-        private const int kCGLOGLPVersion_3_2_Core = 0x3200;
-        private const int kCGLOGLPVersion_GL4_Core = 0x4100;
+        internal const string OpenGlFramework = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
+        internal const string OpenGlFrameworkVersionA = "/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL";
+        internal const string OpenGlLibGlDylib = "/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGL.dylib";
+        internal const int kCGLPFAAllRenderers = 1;
+        internal const int kCGLPFAColorSize = 8;
+        internal const int kCGLPFAAlphaSize = 11;
+        internal const int kCGLPFADepthSize = 12;
+        internal const int kCGLPFAStencilSize = 13;
+        internal const int kCGLPFARendererID = 70;
+        internal const int kCGLPFAAccelerated = 73;
+        internal const int kCGLPFAClosestPolicy = 74;
+        internal const int kCGLPFAAllowOfflineRenderers = 96;
+        internal const int kCGLPFAOpenGLProfile = 99;
+        internal const int kCGLOGLPVersion_3_2_Core = 0x3200;
+        internal const int kCGLOGLPVersion_GL4_Core = 0x4100;
+        internal const int kCGLRendererGenericFloatID = 0x00020400;
 
         private static readonly object s_cglLock = new();
-        private static nint s_glLib;
+        private static nint s_glFrameworkLib;
+        private static nint s_glDylib;
 
-        private readonly nint _glLib;
+        private readonly nint _glFrameworkLib;
+        private readonly nint _glDylib;
         private readonly nint _context;
         private nint _savedContext;
+        private bool _disposed;
         private readonly delegate* unmanaged<nint, int> _cglSetCurrentContext;
         private readonly delegate* unmanaged<nint> _cglGetCurrentContext;
         private readonly delegate* unmanaged<nint, int> _cglDestroyContext;
+        private readonly delegate* unmanaged<int, byte*> _cglErrorString;
 
         public string ApiName => "CGL Core";
 
         private MacOsCglContext(
-            nint glLib, nint context,
+            nint glFrameworkLib,
+            nint glDylib,
+            nint context,
             delegate* unmanaged<nint, int> cglSetCurrentContext,
             delegate* unmanaged<nint> cglGetCurrentContext,
-            delegate* unmanaged<nint, int> cglDestroyContext)
+            delegate* unmanaged<nint, int> cglDestroyContext,
+            delegate* unmanaged<int, byte*> cglErrorString)
         {
-            _glLib = glLib;
+            _glFrameworkLib = glFrameworkLib;
+            _glDylib = glDylib;
             _context = context;
             _cglSetCurrentContext = cglSetCurrentContext;
             _cglGetCurrentContext = cglGetCurrentContext;
             _cglDestroyContext = cglDestroyContext;
+            _cglErrorString = cglErrorString;
+        }
+
+        internal static IReadOnlyList<int[]> BuildPixelFormatAttributeAttempts(bool preferSoftware)
+        {
+            ReadOnlySpan<int> profiles = [kCGLOGLPVersion_GL4_Core, kCGLOGLPVersion_3_2_Core];
+            var attempts = new List<int[]>(8);
+
+            if (preferSoftware)
+            {
+                // Explicitly request Apple's GenericFloat software renderer first when software mode is requested.
+                foreach (int profile in profiles)
+                {
+                    attempts.Add([
+                        kCGLPFAOpenGLProfile, profile,
+                        kCGLPFARendererID, kCGLRendererGenericFloatID,
+                        kCGLPFAAllRenderers,
+                        kCGLPFAAllowOfflineRenderers,
+                        kCGLPFAClosestPolicy,
+                        kCGLPFAColorSize, 24,
+                        kCGLPFAAlphaSize, 8,
+                        kCGLPFADepthSize, 24,
+                        kCGLPFAStencilSize, 8,
+                        0
+                    ]);
+                }
+
+                foreach (int profile in profiles)
+                {
+                    attempts.Add([
+                        kCGLPFAOpenGLProfile, profile,
+                        kCGLPFAAllRenderers,
+                        kCGLPFAAllowOfflineRenderers,
+                        kCGLPFAClosestPolicy,
+                        kCGLPFAColorSize, 24,
+                        kCGLPFAAlphaSize, 8,
+                        kCGLPFADepthSize, 24,
+                        kCGLPFAStencilSize, 8,
+                        0
+                    ]);
+                }
+            }
+            else
+            {
+                // Primary path: hardware-accelerated Core Profile, allowing offline GPUs (headless Macs / dual-GPU MacBooks).
+                foreach (int profile in profiles)
+                {
+                    attempts.Add([
+                        kCGLPFAOpenGLProfile, profile,
+                        kCGLPFAAccelerated,
+                        kCGLPFAAllowOfflineRenderers,
+                        kCGLPFAClosestPolicy,
+                        kCGLPFAColorSize, 24,
+                        kCGLPFAAlphaSize, 8,
+                        kCGLPFADepthSize, 24,
+                        kCGLPFAStencilSize, 8,
+                        0
+                    ]);
+                }
+
+                // Headless / CI VM fallback: allow software and offline renderers.
+                foreach (int profile in profiles)
+                {
+                    attempts.Add([
+                        kCGLPFAOpenGLProfile, profile,
+                        kCGLPFAAllRenderers,
+                        kCGLPFAAllowOfflineRenderers,
+                        kCGLPFAClosestPolicy,
+                        kCGLPFAColorSize, 24,
+                        kCGLPFAAlphaSize, 8,
+                        kCGLPFADepthSize, 24,
+                        kCGLPFAStencilSize, 8,
+                        0
+                    ]);
+                }
+            }
+
+            // Last-resort minimal attribute list (all rendering targets offscreen FBOs).
+            foreach (int profile in profiles)
+            {
+                attempts.Add([
+                    kCGLPFAOpenGLProfile, profile,
+                    kCGLPFAAllRenderers,
+                    kCGLPFAAllowOfflineRenderers,
+                    0
+                ]);
+            }
+
+            return attempts;
+        }
+
+        private static (nint FrameworkLib, nint GlDylib) LoadMacOsOpenGlLibraries()
+        {
+            lock (s_cglLock)
+            {
+                if (s_glFrameworkLib == 0)
+                {
+                    if (!NativeLibrary.TryLoad(OpenGlFramework, out s_glFrameworkLib) &&
+                        !NativeLibrary.TryLoad(OpenGlFrameworkVersionA, out s_glFrameworkLib))
+                    {
+                        throw new DllNotFoundException($"Could not load {OpenGlFramework}.");
+                    }
+                }
+
+                if (s_glDylib == 0)
+                {
+                    NativeLibrary.TryLoad(OpenGlLibGlDylib, out s_glDylib);
+                }
+
+                return (s_glFrameworkLib, s_glDylib);
+            }
+        }
+
+        internal static nint QueryCurrentContext()
+        {
+            if (!OperatingSystem.IsMacOS())
+            {
+                return 0;
+            }
+
+            try
+            {
+                var (glFramework, _) = LoadMacOsOpenGlLibraries();
+                if (NativeLibrary.TryGetExport(glFramework, "CGLGetCurrentContext", out nint fn))
+                {
+                    return ((delegate* unmanaged<nint>)fn)();
+                }
+            }
+            catch
+            {
+            }
+
+            return 0;
+        }
+
+        private static string FormatCglError(delegate* unmanaged<int, byte*> cglErrorString, int err)
+        {
+            if (cglErrorString != null)
+            {
+                byte* ptr = cglErrorString(err);
+                string? text = ptr != null ? Marshal.PtrToStringUTF8((nint)ptr) : null;
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    return $"{err} ({text})";
+                }
+            }
+            return err.ToString();
         }
 
         internal static MacOsCglContext Create(bool preferSoftware)
         {
-            nint glLib;
-            lock (s_cglLock)
-            {
-                if (s_glLib == 0 && !NativeLibrary.TryLoad(OpenGlFramework, out s_glLib))
-                {
-                    throw new DllNotFoundException($"Could not load {OpenGlFramework}.");
-                }
-                glLib = s_glLib;
-            }
+            var (glLib, glDylib) = LoadMacOsOpenGlLibraries();
 
             var cglChoosePixelFormat = (delegate* unmanaged<int*, nint*, int*, int>)NativeLibrary.GetExport(glLib, "CGLChoosePixelFormat");
             var cglDestroyPixelFormat = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(glLib, "CGLDestroyPixelFormat");
@@ -1318,47 +1476,31 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             var cglDestroyContext = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(glLib, "CGLDestroyContext");
             var cglSetCurrentContext = (delegate* unmanaged<nint, int>)NativeLibrary.GetExport(glLib, "CGLSetCurrentContext");
             var cglGetCurrentContext = (delegate* unmanaged<nint>)NativeLibrary.GetExport(glLib, "CGLGetCurrentContext");
-
-            ReadOnlySpan<int> profiles = [kCGLOGLPVersion_GL4_Core, kCGLOGLPVersion_3_2_Core];
-            ReadOnlySpan<bool> accelModes = preferSoftware ? [false, true] : [true, false];
-
-            int* attribs = stackalloc int[13];
-            attribs[0] = kCGLPFAOpenGLProfile;
-            attribs[3] = kCGLPFAClosestPolicy;
-            attribs[4] = kCGLPFAColorSize;
-            attribs[5] = 24;
-            attribs[6] = kCGLPFAAlphaSize;
-            attribs[7] = 8;
-            attribs[8] = kCGLPFADepthSize;
-            attribs[9] = 24;
-            attribs[10] = kCGLPFAStencilSize;
-            attribs[11] = 8;
-            attribs[12] = 0;
+            delegate* unmanaged<int, byte*> cglErrorString = NativeLibrary.TryGetExport(glLib, "CGLErrorString", out nint errStrPtr)
+                ? (delegate* unmanaged<int, byte*>)errStrPtr
+                : null;
 
             nint pixelFormat = 0;
-            foreach (bool accelerated in accelModes)
+            int lastErr = 0;
+            foreach (int[] attempt in BuildPixelFormatAttributeAttempts(preferSoftware))
             {
-                attribs[2] = accelerated ? kCGLPFAAccelerated : kCGLPFAAllRenderers;
-                foreach (int profile in profiles)
+                int numScreens = 0;
+                fixed (int* attribs = attempt)
                 {
-                    int numScreens = 0;
-                    attribs[1] = profile;
                     int err = cglChoosePixelFormat(attribs, &pixelFormat, &numScreens);
                     if (err == 0 && pixelFormat != 0)
                     {
                         break;
                     }
+                    lastErr = err;
                     pixelFormat = 0;
-                }
-                if (pixelFormat != 0)
-                {
-                    break;
                 }
             }
 
             if (pixelFormat == 0)
             {
-                throw new InvalidOperationException("CGLChoosePixelFormat failed to find an OpenGL Core Profile pixel format.");
+                throw new InvalidOperationException(
+                    $"CGLChoosePixelFormat failed to find an OpenGL Core Profile pixel format (last error {FormatCglError(cglErrorString, lastErr)}).");
             }
 
             nint context = 0;
@@ -1367,7 +1509,8 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 int err = cglCreateContext(pixelFormat, 0, &context);
                 if (err != 0 || context == 0)
                 {
-                    throw new InvalidOperationException($"CGLCreateContext failed (error {err}).");
+                    throw new InvalidOperationException(
+                        $"CGLCreateContext failed (error {FormatCglError(cglErrorString, err)}).");
                 }
             }
             finally
@@ -1375,7 +1518,9 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 cglDestroyPixelFormat(pixelFormat);
             }
 
-            return new MacOsCglContext(glLib, context, cglSetCurrentContext, cglGetCurrentContext, cglDestroyContext);
+            return new MacOsCglContext(
+                glLib, glDylib, context,
+                cglSetCurrentContext, cglGetCurrentContext, cglDestroyContext, cglErrorString);
         }
 
         public void MakeCurrent()
@@ -1390,7 +1535,8 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 {
                     _cglSetCurrentContext(saved);
                 }
-                throw new InvalidOperationException($"CGLSetCurrentContext failed (error {err}).");
+                throw new InvalidOperationException(
+                    $"CGLSetCurrentContext failed (error {FormatCglError(_cglErrorString, err)}).");
             }
         }
 
@@ -1404,16 +1550,37 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
         }
 
-        public nint GetProcAddress(string name) =>
-            NativeLibrary.TryGetExport(_glLib, name, out nint ptr) ? ptr : 0;
+        public nint GetProcAddress(string name)
+        {
+            if (NativeLibrary.TryGetExport(_glFrameworkLib, name, out nint ptr) && ptr != 0)
+            {
+                return ptr;
+            }
+            if (_glDylib != 0 && NativeLibrary.TryGetExport(_glDylib, name, out ptr) && ptr != 0)
+            {
+                return ptr;
+            }
+            return 0;
+        }
 
         public void Dispose()
         {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+
             if (_cglGetCurrentContext() == _context)
             {
-                _cglSetCurrentContext(0);
+                nint restore = _savedContext != _context ? _savedContext : 0;
+                _savedContext = 0;
+                _cglSetCurrentContext(restore);
             }
-            if (_context != 0) _cglDestroyContext(_context);
+            if (_context != 0)
+            {
+                _cglDestroyContext(_context);
+            }
         }
     }
 
