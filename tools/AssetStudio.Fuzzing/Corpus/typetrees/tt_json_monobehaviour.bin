@@ -1,0 +1,330 @@
+{
+  "schemaVersion": 1,
+  "unityVersion": "2022.3.20f1",
+  "classes": [
+    {
+      "classId": 114,
+      "nodes": [
+        {
+          "level": 0,
+          "type": "MonoBehaviour",
+          "name": "Base",
+          "byteSize": -1,
+          "index": 0,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "PPtr\u003CGameObject\u003E",
+          "name": "m_GameObject",
+          "byteSize": 12,
+          "index": 1,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "int",
+          "name": "m_FileID",
+          "byteSize": 4,
+          "index": 2,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "SInt64",
+          "name": "m_PathID",
+          "byteSize": 8,
+          "index": 3,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "UInt8",
+          "name": "m_Enabled",
+          "byteSize": 1,
+          "index": 4,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 1,
+          "type": "PPtr\u003CMonoScript\u003E",
+          "name": "m_Script",
+          "byteSize": 12,
+          "index": 5,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "int",
+          "name": "m_FileID",
+          "byteSize": 4,
+          "index": 6,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "SInt64",
+          "name": "m_PathID",
+          "byteSize": 8,
+          "index": 7,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "string",
+          "name": "m_Name",
+          "byteSize": -1,
+          "index": 8,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 2,
+          "type": "Array",
+          "name": "Array",
+          "byteSize": -1,
+          "index": 9,
+          "typeFlags": 1,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 3,
+          "type": "int",
+          "name": "size",
+          "byteSize": 4,
+          "index": 10,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 3,
+          "type": "char",
+          "name": "data",
+          "byteSize": 1,
+          "index": 11,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "float",
+          "name": "speed",
+          "byteSize": 4,
+          "index": 12,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "double",
+          "name": "ratio",
+          "byteSize": 8,
+          "index": 13,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "bool",
+          "name": "flag",
+          "byteSize": 1,
+          "index": 14,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 1,
+          "type": "Vector3f",
+          "name": "position",
+          "byteSize": 12,
+          "index": 15,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "float",
+          "name": "x",
+          "byteSize": 4,
+          "index": 16,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "float",
+          "name": "y",
+          "byteSize": 4,
+          "index": 17,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "float",
+          "name": "z",
+          "byteSize": 4,
+          "index": 18,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "vector",
+          "name": "values",
+          "byteSize": -1,
+          "index": 19,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 2,
+          "type": "Array",
+          "name": "Array",
+          "byteSize": -1,
+          "index": 20,
+          "typeFlags": 1,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 3,
+          "type": "int",
+          "name": "size",
+          "byteSize": 4,
+          "index": 21,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 3,
+          "type": "int",
+          "name": "data",
+          "byteSize": 4,
+          "index": 22,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "map",
+          "name": "lookup",
+          "byteSize": -1,
+          "index": 23,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 2,
+          "type": "Array",
+          "name": "Array",
+          "byteSize": -1,
+          "index": 24,
+          "typeFlags": 1,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 3,
+          "type": "int",
+          "name": "size",
+          "byteSize": 4,
+          "index": 25,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 3,
+          "type": "pair",
+          "name": "data",
+          "byteSize": -1,
+          "index": 26,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 4,
+          "type": "string",
+          "name": "first",
+          "byteSize": -1,
+          "index": 27,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 5,
+          "type": "Array",
+          "name": "Array",
+          "byteSize": -1,
+          "index": 28,
+          "typeFlags": 1,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 6,
+          "type": "int",
+          "name": "size",
+          "byteSize": 4,
+          "index": 29,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 6,
+          "type": "char",
+          "name": "data",
+          "byteSize": 1,
+          "index": 30,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 4,
+          "type": "int",
+          "name": "second",
+          "byteSize": 4,
+          "index": 31,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "TypelessData",
+          "name": "blob",
+          "byteSize": -1,
+          "index": 32,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 2,
+          "type": "int",
+          "name": "size",
+          "byteSize": 4,
+          "index": 33,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 2,
+          "type": "UInt8",
+          "name": "data",
+          "byteSize": 1,
+          "index": 34,
+          "version": 1,
+          "metaFlag": 0
+        }
+      ]
+    }
+  ]
+}

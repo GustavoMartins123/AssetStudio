@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "unityVersion": "2022.3.20f1",
+  "classes": [
+    {
+      "classId": 49,
+      "nodes": [
+        {
+          "level": 0,
+          "type": "TextAsset",
+          "name": "Base",
+          "byteSize": -1,
+          "index": 0,
+          "version": 1,
+          "metaFlag": 32768
+        },
+        {
+          "level": 1,
+          "type": "string",
+          "name": "m_Name",
+          "byteSize": -1,
+          "index": 1,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 2,
+          "type": "Array",
+          "name": "Array",
+          "byteSize": -1,
+          "index": 2,
+          "typeFlags": 1,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 3,
+          "type": "int",
+          "name": "size",
+          "byteSize": 4,
+          "index": 3,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 3,
+          "type": "char",
+          "name": "data",
+          "byteSize": 1,
+          "index": 4,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 1,
+          "type": "string",
+          "name": "m_Script",
+          "byteSize": -1,
+          "index": 5,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 2,
+          "type": "Array",
+          "name": "Array",
+          "byteSize": -1,
+          "index": 6,
+          "typeFlags": 1,
+          "version": 1,
+          "metaFlag": 16384
+        },
+        {
+          "level": 3,
+          "type": "int",
+          "name": "size",
+          "byteSize": 4,
+          "index": 7,
+          "version": 1,
+          "metaFlag": 0
+        },
+        {
+          "level": 3,
+          "type": "char",
+          "name": "data",
+          "byteSize": 1,
+          "index": 8,
+          "version": 1,
+          "metaFlag": 0
+        }
+      ]
+    }
+  ]
+}

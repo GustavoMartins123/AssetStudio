@@ -1,0 +1,222 @@
+name: Fuzzing
+
+# Continuous fuzzing of AssetStudio parsers, TypeTrees and containers (tools/AssetStudio.Fuzzing).
+#  (a) push / pull_request: fast deterministic smoke (fixed seed + iteration budget) + replay of the seed corpus
+#      and every committed regression reproducer, plus the xUnit ContinuousFuzzingRegressionTests.
+#  (b) nightly schedule: time-boxed continuous campaign across every target with a fresh seed.
+#  (c) workflow_dispatch: configurable target / duration / seed / memory.
+# Crash, hang, OOM and allocation-spike reproducers plus a summary are uploaded as artifacts on failure.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'AssetStudio/**'
+      - 'AssetStudioUtility/**'
+      - 'AssetStudio.Modding/**'
+      - 'AssetStudio.Scripting/**'
+      - 'Texture2DDecoderNative/**'
+      - 'Texture2DDecoderWrapper/**'
+      - 'tools/AssetStudio.Fuzzing/**'
+      - 'AssetStudio.Tests/ContinuousFuzzingRegressionTests.cs'
+      - '.github/workflows/fuzzing.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'AssetStudio/**'
+      - 'AssetStudioUtility/**'
+      - 'AssetStudio.Modding/**'
+      - 'AssetStudio.Scripting/**'
+      - 'Texture2DDecoderNative/**'
+      - 'Texture2DDecoderWrapper/**'
+      - 'tools/AssetStudio.Fuzzing/**'
+      - 'AssetStudio.Tests/ContinuousFuzzingRegressionTests.cs'
+      - '.github/workflows/fuzzing.yml'
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Fuzz target: all, containers, serialized-file, typetrees, assets (comma separated allowed)'
+        required: false
+        default: 'all'
+      seconds:
+        description: 'Campaign duration in seconds'
+        required: false
+        default: '1800'
+      seed:
+        description: 'Campaign seed (decimal or 0x-hex). Empty = derived from the run id.'
+        required: false
+        default: ''
+      max_memory_mb:
+        description: 'Managed heap hard limit for the fuzzing worker (MB)'
+        required: false
+        default: '3072'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzzing-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  FUZZ_PROJECT: tools/AssetStudio.Fuzzing/AssetStudio.Fuzzing.csproj
+
+jobs:
+  smoke:
+    name: Deterministic fuzz smoke
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build Texture2DDecoderNative (Linux x64)
+        run: |
+          cmake -S Texture2DDecoderNative -B Texture2DDecoderNative/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Texture2DDecoderNative/build --parallel
+
+      - name: Restore fuzzing harness (locked)
+        run: dotnet restore "$FUZZ_PROJECT" --locked-mode
+
+      - name: Build fuzzing harness
+        run: dotnet build "$FUZZ_PROJECT" -c Release --no-restore
+
+      - name: Replay seed corpus
+        run: dotnet run --project "$FUZZ_PROJECT" -c Release --no-build -- --replay tools/AssetStudio.Fuzzing/Corpus --quiet
+
+      - name: Replay committed regression reproducers
+        run: dotnet run --project "$FUZZ_PROJECT" -c Release --no-build -- --replay tools/AssetStudio.Fuzzing/Regressions --quiet
+
+      - name: Deterministic smoke campaign (fixed seed, all targets)
+        run: >-
+          dotnet run --project "$FUZZ_PROJECT" -c Release --no-build --
+          --target all --iterations 20000 --seconds 0 --seed 0x5EED0001
+          --artifacts fuzz-artifacts --max-memory-mb 2048 --timeout-ms 5000 --quiet
+
+      - name: Publish campaign summary
+        if: always()
+        run: |
+          if [ -f fuzz-artifacts/summary.md ]; then cat fuzz-artifacts/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Restore tests (locked)
+        run: dotnet restore AssetStudio.Tests/AssetStudio.Tests.csproj --locked-mode
+
+      - name: Continuous fuzzing regression tests
+        env:
+          MSBUILDDISABLENODEREUSE: '1'
+          DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+        run: >-
+          dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
+          --filter "FullyQualifiedName~ContinuousFuzzingRegressionTests"
+          --logger "trx;LogFileName=fuzz-regressions.trx" --results-directory TestResults
+
+      - name: Upload fuzzing artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-smoke-artifacts
+          path: |
+            fuzz-artifacts
+            TestResults
+          if-no-files-found: ignore
+          retention-days: 14
+
+  campaign:
+    name: Continuous fuzz campaign
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build Texture2DDecoderNative (Linux x64)
+        run: |
+          cmake -S Texture2DDecoderNative -B Texture2DDecoderNative/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Texture2DDecoderNative/build --parallel
+
+      - name: Restore fuzzing harness (locked)
+        run: dotnet restore "$FUZZ_PROJECT" --locked-mode
+
+      - name: Build fuzzing harness
+        run: dotnet build "$FUZZ_PROJECT" -c Release --no-restore
+
+      - name: Resolve campaign parameters
+        id: params
+        shell: bash
+        env:
+          INPUT_TARGET: ${{ github.event.inputs.target }}
+          INPUT_SECONDS: ${{ github.event.inputs.seconds }}
+          INPUT_SEED: ${{ github.event.inputs.seed }}
+          INPUT_MEMORY: ${{ github.event.inputs.max_memory_mb }}
+        run: |
+          set -euo pipefail
+          target="${INPUT_TARGET:-all}"
+          seconds="${INPUT_SECONDS:-3000}"
+          seed="${INPUT_SEED:-}"
+          memory="${INPUT_MEMORY:-3072}"
+          if [ -z "$seed" ]; then seed="${GITHUB_RUN_ID}"; fi
+          if ! [[ "$target" =~ ^[a-z,-]+$ ]]; then echo "Invalid target '$target'" >&2; exit 2; fi
+          if ! [[ "$seconds" =~ ^[0-9]+$ ]]; then echo "Invalid seconds '$seconds'" >&2; exit 2; fi
+          if ! [[ "$seed" =~ ^(0x[0-9A-Fa-f]+|[0-9]+)$ ]]; then echo "Invalid seed '$seed'" >&2; exit 2; fi
+          if ! [[ "$memory" =~ ^[0-9]+$ ]]; then echo "Invalid memory '$memory'" >&2; exit 2; fi
+          {
+            echo "target=$target"
+            echo "seconds=$seconds"
+            echo "seed=$seed"
+            echo "memory=$memory"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run continuous campaign
+        run: >-
+          dotnet run --project "$FUZZ_PROJECT" -c Release --no-build --
+          --target "${{ steps.params.outputs.target }}"
+          --seconds "${{ steps.params.outputs.seconds }}"
+          --seed "${{ steps.params.outputs.seed }}"
+          --max-memory-mb "${{ steps.params.outputs.memory }}"
+          --timeout-ms 10000
+          --artifacts fuzz-artifacts
+          --grow-corpus fuzz-artifacts/grown-corpus
+          --quiet
+
+      - name: Publish campaign summary
+        if: always()
+        run: |
+          if [ -f fuzz-artifacts/summary.md ]; then cat fuzz-artifacts/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload crash reproducers and summary
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-campaign-findings-${{ github.run_id }}
+          path: fuzz-artifacts
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload campaign summary
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-campaign-summary-${{ github.run_id }}
+          path: |
+            fuzz-artifacts/summary.json
+            fuzz-artifacts/summary.md
+          if-no-files-found: ignore
+          retention-days: 14
