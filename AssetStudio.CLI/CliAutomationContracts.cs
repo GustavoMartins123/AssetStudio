@@ -235,6 +235,125 @@ namespace AssetStudio.CLI
             };
         }
 
+        public static CliManifestOutputFile WriteStreamingFile(
+            string path,
+            Action<Stream> writeAction,
+            string role,
+            string format)
+        {
+            ArgumentNullException.ThrowIfNull(writeAction);
+
+            string fullPath = Path.GetFullPath(path);
+            string? parent = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            string tempPath = Path.Combine(
+                string.IsNullOrEmpty(parent) ? "." : parent,
+                $".assetstudio-tmp-{Guid.NewGuid():N}.tmp");
+
+            string sha256;
+            long sizeBytes;
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 64 * 1024))
+                using (var hashing = new HashingWriteStream(fs))
+                {
+                    writeAction(hashing);
+                    hashing.Flush();
+                    sha256 = hashing.GetSha256HexLower();
+                    sizeBytes = hashing.BytesWritten;
+                }
+
+                File.Move(tempPath, fullPath, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                }
+                throw;
+            }
+
+            return new CliManifestOutputFile
+            {
+                Role = role,
+                Path = fullPath.Replace('\\', '/'),
+                Format = format,
+                SizeBytes = sizeBytes,
+                Sha256 = sha256
+            };
+        }
+
+        private sealed class HashingWriteStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            private long _bytesWritten;
+
+            public HashingWriteStream(Stream inner)
+            {
+                _inner = inner;
+            }
+
+            public long BytesWritten => _bytesWritten;
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => _bytesWritten;
+            public override long Position
+            {
+                get => _bytesWritten;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _inner.Write(buffer, offset, count);
+                if (count > 0)
+                {
+                    _hash.AppendData(buffer, offset, count);
+                    _bytesWritten += count;
+                }
+            }
+
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                _inner.Write(buffer);
+                if (!buffer.IsEmpty)
+                {
+                    _hash.AppendData(buffer);
+                    _bytesWritten += buffer.Length;
+                }
+            }
+
+            public override void Flush() => _inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public string GetSha256HexLower() => Convert.ToHexStringLower(_hash.GetHashAndReset());
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _hash.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
         public static string ComputeFileSha256(string filePath, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();

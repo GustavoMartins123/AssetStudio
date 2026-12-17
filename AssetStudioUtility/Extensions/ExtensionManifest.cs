@@ -166,6 +166,24 @@ public sealed class ExtensionManifest
         unknownPermissions = unknown is null ? Array.Empty<string>() : unknown;
         return result;
     }
+
+    public bool HasDeclaredCapability(ExtensionCapabilityKind capabilityKind)
+    {
+        if (Capabilities is null || Capabilities.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < Capabilities.Count; i++)
+        {
+            if (Capabilities[i].CapabilityKind == capabilityKind)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
 
 /// <summary>

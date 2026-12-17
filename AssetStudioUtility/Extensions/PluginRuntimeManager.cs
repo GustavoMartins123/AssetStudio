@@ -1,9 +1,11 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -94,6 +96,15 @@ public sealed record PluginExportWriteResult(
     string MimeType,
     long BytesWritten);
 
+public sealed record PluginInvocationTelemetry(
+    string PluginId,
+    string Capability,
+    string IsolationMode,
+    long ElapsedMs,
+    ExtensionOperationStatus Status,
+    string? ErrorCode,
+    DateTimeOffset TimestampUtc);
+
 /// <summary>
 /// Thread-safe host coordinator bridging <see cref="ExtensionRegistry"/>, <see cref="PluginAssemblyLoader"/>,
 /// <see cref="DecryptionHelper"/>, and <see cref="ExternalMiddlewareRegistry"/> with persistent user consent,
@@ -120,6 +131,7 @@ public sealed class PluginRuntimeManager : IDisposable
         public string? PackageRootDirectory { get; set; }
         public string? EntryAssemblyPath { get; set; }
         public string? EffectiveSha256 { get; set; }
+        public bool IntegrityRequired { get; set; } = true;
         public LoadedPluginHandle? Handle { get; set; }
 
         public PluginRuntimeEntry ToSnapshot()
@@ -170,6 +182,8 @@ public sealed class PluginRuntimeManager : IDisposable
     private readonly bool _includeLegacyDecryptionDirectories;
     private readonly List<string> _transientPluginDirectories = new();
     private readonly Dictionary<string, PluginSlot> _slots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<PluginInvocationTelemetry> _telemetry = new();
+    private PluginInvocationTelemetry? _lastTelemetry;
 
     private ExtensionRegistry _registry;
     private PluginHostConfiguration _configuration;
@@ -224,6 +238,25 @@ public sealed class PluginRuntimeManager : IDisposable
     public ExtensionApiVersion HostApiVersion => _hostApiVersion;
     public ExternalMiddlewareRegistry MiddlewareRegistry => _middlewareRegistry;
     public ExtensionDiagnosticSink Diagnostics { get; }
+
+    public PluginInvocationTelemetry? LastInvocationTelemetry
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _lastTelemetry;
+            }
+        }
+    }
+
+    public IReadOnlyList<PluginInvocationTelemetry> GetInvocationTelemetrySnapshot()
+    {
+        lock (_sync)
+        {
+            return _telemetry.Count == 0 ? Array.Empty<PluginInvocationTelemetry>() : _telemetry.ToArray();
+        }
+    }
 
     public ExtensionRegistry Registry
     {
@@ -478,6 +511,7 @@ public sealed class PluginRuntimeManager : IDisposable
             string? effectiveSha256 = resolvedEntryPath is not null ? TryComputeFileSha256(resolvedEntryPath) : null;
             slot.EntryAssemblyPath = resolvedEntryPath;
             slot.EffectiveSha256 = effectiveSha256;
+            slot.IntegrityRequired = effectiveIntegrityCheck;
 
             _configuration.DisabledPluginIds.Remove(slot.PluginId);
 
@@ -616,7 +650,7 @@ public sealed class PluginRuntimeManager : IDisposable
             }
 
             UnloadSlotLocked(slot);
-            _registry.Disable(slot.PluginId);
+            _registry.Unregister(slot.PluginId);
             slot.Status = PluginRuntimeStatus.Disabled;
             _configuration.DisabledPluginIds.Add(slot.PluginId);
             SaveConfigurationLocked();
@@ -798,7 +832,17 @@ public sealed class PluginRuntimeManager : IDisposable
         ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(encodedData);
 
+        var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        string isolationMode = ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.AssetDecoder, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "decoder", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionDecodedAsset>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
         ExtensionRegistry registry = CaptureRegistry();
 
         ExtensionResult<ExtensionDecodedAsset> result = await registry
@@ -808,7 +852,9 @@ public sealed class PluginRuntimeManager : IDisposable
                 effectiveContext)
             .ConfigureAwait(false);
 
+        sw.Stop();
         SyncInvocationFault(pluginId, registry, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "decoder", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
         return result;
     }
 
@@ -822,12 +868,24 @@ public sealed class PluginRuntimeManager : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(request);
 
+        var sw = Stopwatch.StartNew();
+        string isolationMode = ResolveIsolationModeLabel(pluginId);
+
         if (string.IsNullOrWhiteSpace(outputRootDirectory))
         {
+            sw.Stop();
+            RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, "EXT_OUTPUT_DIR_MISSING");
             return ExtensionResult<PluginExportWriteResult>.Failure("Output root directory is required.");
         }
 
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.AssetExporter, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<PluginExportWriteResult>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
         ExtensionRegistry registry = CaptureRegistry();
 
         ExtensionResult<ExtensionExportArtifact> exportResult = await registry
@@ -841,10 +899,15 @@ public sealed class PluginRuntimeManager : IDisposable
 
         if (!exportResult.IsSuccess || exportResult.Value is null)
         {
+            sw.Stop();
+            RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, exportResult.Status, ResolveErrorCode(exportResult.Status, exportResult.Diagnostics));
             return exportResult.Status switch
             {
                 ExtensionOperationStatus.Faulted => ExtensionResult<PluginExportWriteResult>.Faulted(
                     exportResult.ErrorMessage ?? "Exporter faulted.",
+                    exportResult.Diagnostics),
+                ExtensionOperationStatus.TimedOut => ExtensionResult<PluginExportWriteResult>.TimedOut(
+                    exportResult.ErrorMessage ?? "Exporter timed out.",
                     exportResult.Diagnostics),
                 ExtensionOperationStatus.Cancelled => ExtensionResult<PluginExportWriteResult>.Cancelled(exportResult.Diagnostics),
                 ExtensionOperationStatus.Unsupported => ExtensionResult<PluginExportWriteResult>.Unsupported(
@@ -876,14 +939,19 @@ public sealed class PluginRuntimeManager : IDisposable
                 effectiveContext)
             .ConfigureAwait(false);
 
+        sw.Stop();
         SyncInvocationFault(pluginId, registry, writeResult.Status, writeResult.ErrorMessage, writeResult.Diagnostics);
 
         if (!writeResult.IsSuccess || string.IsNullOrWhiteSpace(writeResult.Value))
         {
+            RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, writeResult.Status, ResolveErrorCode(writeResult.Status, writeResult.Diagnostics));
             return writeResult.Status switch
             {
                 ExtensionOperationStatus.Faulted => ExtensionResult<PluginExportWriteResult>.Faulted(
                     writeResult.ErrorMessage ?? "Transactional export write faulted.",
+                    writeResult.Diagnostics),
+                ExtensionOperationStatus.TimedOut => ExtensionResult<PluginExportWriteResult>.TimedOut(
+                    writeResult.ErrorMessage ?? "Transactional export write timed out.",
                     writeResult.Diagnostics),
                 ExtensionOperationStatus.Cancelled => ExtensionResult<PluginExportWriteResult>.Cancelled(writeResult.Diagnostics),
                 _ => ExtensionResult<PluginExportWriteResult>.Failure(
@@ -897,7 +965,9 @@ public sealed class PluginRuntimeManager : IDisposable
             targetRelativePath,
             artifact.MimeType,
             bytesWritten);
-        return ExtensionResult<PluginExportWriteResult>.Success(output, writeResult.Diagnostics, writeResult.Warnings);
+        var success = ExtensionResult<PluginExportWriteResult>.Success(output, writeResult.Diagnostics, writeResult.Warnings);
+        RecordTelemetry(pluginId, "exporter", isolationMode, sw.ElapsedMilliseconds, success.Status, errorCode: null);
+        return success;
     }
 
     public async ValueTask<ExtensionResult<ExtensionAnalysisReport>> InvokeAnalyzerAsync(
@@ -910,7 +980,17 @@ public sealed class PluginRuntimeManager : IDisposable
         ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(payload);
 
+        var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        string isolationMode = ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.Analyzer, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "analyzer", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionAnalysisReport>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
         ExtensionRegistry registry = CaptureRegistry();
 
         ExtensionResult<ExtensionAnalysisReport> result = await registry
@@ -920,7 +1000,9 @@ public sealed class PluginRuntimeManager : IDisposable
                 effectiveContext)
             .ConfigureAwait(false);
 
+        sw.Stop();
         SyncInvocationFault(pluginId, registry, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "analyzer", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
         return result;
     }
 
@@ -934,7 +1016,17 @@ public sealed class PluginRuntimeManager : IDisposable
         ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(payload);
 
+        var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        string isolationMode = ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateInProcessInvocation(pluginId, ExtensionCapabilityKind.AssetPreviewer, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(pluginId, "previewer", isolationMode, sw.ElapsedMilliseconds, ExtensionOperationStatus.Failed, guardDiag?.Code);
+            return ExtensionResult<ExtensionPreviewFrame>.Failure(guardDiag?.Message ?? "Plugin invocation blocked.", effectiveContext.Diagnostics.Snapshot());
+        }
+
         ExtensionRegistry registry = CaptureRegistry();
 
         ExtensionResult<ExtensionPreviewFrame> result = await registry
@@ -944,7 +1036,9 @@ public sealed class PluginRuntimeManager : IDisposable
                 effectiveContext)
             .ConfigureAwait(false);
 
+        sw.Stop();
         SyncInvocationFault(pluginId, registry, result.Status, result.ErrorMessage, result.Diagnostics);
+        RecordTelemetry(pluginId, "previewer", isolationMode, sw.ElapsedMilliseconds, result.Status, ResolveErrorCode(result.Status, result.Diagnostics));
         return result;
     }
 
@@ -955,15 +1049,246 @@ public sealed class PluginRuntimeManager : IDisposable
         ExtensionOperationContext? context = null)
     {
         ThrowIfDisposed();
+        var sw = Stopwatch.StartNew();
         ExtensionOperationContext effectiveContext = context ?? new ExtensionOperationContext();
+        string isolationMode = ResolveIsolationModeLabel(pluginId);
+
+        if (!TryPreValidateOutOfProcessInvocation(pluginId, effectiveContext, out ExtensionDiagnostic? guardDiag))
+        {
+            sw.Stop();
+            RecordTelemetry(
+                pluginId,
+                string.IsNullOrWhiteSpace(method) ? "out-of-process" : method,
+                isolationMode,
+                sw.ElapsedMilliseconds,
+                ExtensionOperationStatus.Failed,
+                guardDiag?.Code);
+            return new OutOfProcessInvocationResponse(
+                ExtensionOperationStatus.Failed,
+                PayloadJson: null,
+                ErrorMessage: guardDiag?.Message ?? "Out-of-process plugin invocation blocked.",
+                ExitCode: null,
+                WasTerminatedForTimeout: false,
+                Diagnostics: effectiveContext.Diagnostics.Snapshot());
+        }
+
         ExtensionRegistry registry = CaptureRegistry();
 
         OutOfProcessInvocationResponse response = await registry
             .ExecuteOutOfProcessAsync(pluginId, method, payloadJson, effectiveContext)
             .ConfigureAwait(false);
 
+        sw.Stop();
         SyncInvocationFault(pluginId, registry, response.Status, response.ErrorMessage, response.Diagnostics);
+        RecordTelemetry(pluginId, string.IsNullOrWhiteSpace(method) ? "out-of-process" : method, isolationMode, sw.ElapsedMilliseconds, response.Status, ResolveErrorCode(response.Status, response.Diagnostics));
         return response;
+    }
+
+    private bool TryPreValidateInProcessInvocation(
+        string pluginId,
+        ExtensionCapabilityKind requiredCapability,
+        ExtensionOperationContext context,
+        out ExtensionDiagnostic? diagnostic)
+    {
+        diagnostic = null;
+        if (string.IsNullOrWhiteSpace(pluginId))
+        {
+            diagnostic = new ExtensionDiagnostic("EXT_NOT_FOUND", ExtensionDiagnosticSeverity.Error, "Plugin ID is required.");
+            context.Diagnostics.Add(diagnostic);
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (!_slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot))
+            {
+                return true;
+            }
+
+            if (slot.Manifest is not null && !slot.Manifest.HasDeclaredCapability(requiredCapability))
+            {
+                diagnostic = new ExtensionDiagnostic(
+                    "EXT_CAPABILITY_DENIED",
+                    ExtensionDiagnosticSeverity.Error,
+                    $"Plugin '{slot.PluginId}' does not declare capability '{requiredCapability}' in its manifest allowlist.",
+                    slot.PluginId);
+                context.Diagnostics.Add(diagnostic);
+                Diagnostics.Add(diagnostic);
+                return false;
+            }
+
+            if (slot.IntegrityRequired
+                && slot.Handle is not null
+                && !slot.Handle.UsesSharedHostAssembly)
+            {
+                return TryVerifySlotAssemblyIntegrityLocked(slot, context, out diagnostic);
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryPreValidateOutOfProcessInvocation(
+        string pluginId,
+        ExtensionOperationContext context,
+        out ExtensionDiagnostic? diagnostic)
+    {
+        diagnostic = null;
+        if (string.IsNullOrWhiteSpace(pluginId))
+        {
+            return true;
+        }
+
+        lock (_sync)
+        {
+            if (!_slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot))
+            {
+                return true;
+            }
+
+            if (slot.IntegrityRequired
+                && slot.Status == PluginRuntimeStatus.OutOfProcessReady
+                && slot.Manifest?.IsolationMode == ExtensionIsolationMode.IsolatedOutOfProcess)
+            {
+                return TryVerifySlotAssemblyIntegrityLocked(slot, context, out diagnostic);
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryVerifySlotAssemblyIntegrityLocked(
+        PluginSlot slot,
+        ExtensionOperationContext context,
+        out ExtensionDiagnostic? diagnostic)
+    {
+        diagnostic = null;
+        string? expectedSha256 = !string.IsNullOrWhiteSpace(slot.EffectiveSha256)
+            ? slot.EffectiveSha256
+            : slot.Manifest?.Sha256;
+
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(slot.EntryAssemblyPath) || !File.Exists(slot.EntryAssemblyPath))
+        {
+            UnloadSlotLocked(slot);
+            _registry.Unregister(slot.PluginId);
+            slot.Status = PluginRuntimeStatus.VerificationFailed;
+            diagnostic = new ExtensionDiagnostic(
+                "EXT_INTEGRITY_FILE_MISSING",
+                ExtensionDiagnosticSeverity.Error,
+                $"Entry assembly '{slot.EntryAssemblyPath ?? slot.Manifest?.EntryAssembly ?? string.Empty}' for plugin '{slot.PluginId}' is missing on disk.",
+                slot.PluginId);
+            slot.LastFault = diagnostic;
+            context.Diagnostics.Add(diagnostic);
+            Diagnostics.Add(diagnostic);
+            return false;
+        }
+
+        string? currentSha = TryComputeFileSha256(slot.EntryAssemblyPath);
+        if (string.IsNullOrWhiteSpace(currentSha) || !FixedTimeEqualsHex(expectedSha256, currentSha))
+        {
+            UnloadSlotLocked(slot);
+            _registry.Unregister(slot.PluginId);
+            slot.Status = PluginRuntimeStatus.VerificationFailed;
+            diagnostic = new ExtensionDiagnostic(
+                "EXT_INTEGRITY_MISMATCH",
+                ExtensionDiagnosticSeverity.Error,
+                $"Detected post-load SHA-256 tampering on entry assembly '{slot.EntryAssemblyPath}' for plugin '{slot.PluginId}'.",
+                slot.PluginId);
+            slot.LastFault = diagnostic;
+            context.Diagnostics.Add(diagnostic);
+            Diagnostics.Add(diagnostic);
+            return false;
+        }
+
+        return true;
+    }
+
+    private string ResolveIsolationModeLabel(string pluginId)
+    {
+        if (string.IsNullOrWhiteSpace(pluginId))
+        {
+            return "Unknown";
+        }
+
+        lock (_sync)
+        {
+            if (!_disposed && _slots.TryGetValue(pluginId.Trim(), out PluginSlot? slot))
+            {
+                return slot.Manifest?.IsolationMode.ToString() ?? "Legacy";
+            }
+        }
+
+        return "Unknown";
+    }
+
+    private void RecordTelemetry(
+        string pluginId,
+        string capability,
+        string isolationMode,
+        long elapsedMs,
+        ExtensionOperationStatus status,
+        string? errorCode)
+    {
+        var entry = new PluginInvocationTelemetry(
+            pluginId ?? string.Empty,
+            capability,
+            isolationMode,
+            Math.Max(0L, elapsedMs),
+            status,
+            status is ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings ? null : errorCode,
+            DateTimeOffset.UtcNow);
+
+        lock (_sync)
+        {
+            _lastTelemetry = entry;
+            if (_telemetry.Count >= 1024)
+            {
+                _telemetry.RemoveAt(0);
+            }
+            _telemetry.Add(entry);
+        }
+    }
+
+    public static string? ResolveErrorCode(
+        ExtensionOperationStatus status,
+        IReadOnlyList<ExtensionDiagnostic>? diagnostics)
+    {
+        if (status is ExtensionOperationStatus.Succeeded or ExtensionOperationStatus.SucceededWithWarnings)
+        {
+            return null;
+        }
+
+        if (diagnostics is not null)
+        {
+            for (int i = diagnostics.Count - 1; i >= 0; i--)
+            {
+                if (diagnostics[i].Severity == ExtensionDiagnosticSeverity.Error && !string.IsNullOrWhiteSpace(diagnostics[i].Code))
+                {
+                    return diagnostics[i].Code;
+                }
+            }
+        }
+
+        return status switch
+        {
+            ExtensionOperationStatus.TimedOut => "EXT_TIMEOUT",
+            ExtensionOperationStatus.Cancelled => "EXT_CANCELLED",
+            ExtensionOperationStatus.Unsupported => "EXT_UNSUPPORTED",
+            ExtensionOperationStatus.Faulted => "EXT_FAULT",
+            _ => "EXT_FAILED"
+        };
+    }
+
+    private static bool FixedTimeEqualsHex(string a, string b)
+    {
+        byte[] left = Encoding.ASCII.GetBytes(a.Trim().ToLowerInvariant());
+        byte[] right = Encoding.ASCII.GetBytes(b.Trim().ToLowerInvariant());
+        return left.Length == right.Length && CryptographicOperations.FixedTimeEquals(left, right);
     }
 
     public void Dispose()
@@ -1155,6 +1480,7 @@ public sealed class PluginRuntimeManager : IDisposable
             PackageRootDirectory = packageDir,
             EntryAssemblyPath = resolvedEntryPath,
             EffectiveSha256 = effectiveSha256,
+            IntegrityRequired = requireIntegrityCheck,
             HasInProcessConsent = hasConsent
         };
 

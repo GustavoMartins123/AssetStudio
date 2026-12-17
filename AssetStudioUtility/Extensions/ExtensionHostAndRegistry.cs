@@ -677,6 +677,39 @@ public sealed class ExtensionRegistry : IDisposable
         }
     }
 
+    public bool Unregister(string extensionId, bool disposeInstance = false)
+    {
+        ThrowIfDisposed();
+        if (string.IsNullOrWhiteSpace(extensionId))
+        {
+            return false;
+        }
+
+        RegisteredExtensionEntry? removed;
+        lock (_sync)
+        {
+            if (!_entries.Remove(extensionId, out removed))
+            {
+                return false;
+            }
+
+            _capabilityIndex = null;
+        }
+
+        if (disposeInstance && removed?.Instance is not null)
+        {
+            try
+            {
+                removed.Instance.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        return true;
+    }
+
     public bool IsEnabled(string extensionId)
     {
         lock (_sync)
@@ -845,26 +878,131 @@ public sealed class ExtensionRegistry : IDisposable
                 $"Extension '{extensionId}' is configured for {entry.Manifest.IsolationMode} and cannot execute in-process.");
         }
 
+        if (TryMapRequiredCapability(typeof(TExtension), out ExtensionCapabilityKind requiredCapability)
+            && !entry.Manifest.HasDeclaredCapability(requiredCapability))
+        {
+            var deniedDiag = new ExtensionDiagnostic(
+                "EXT_CAPABILITY_DENIED",
+                ExtensionDiagnosticSeverity.Error,
+                $"Extension '{extensionId}' does not declare capability '{requiredCapability}' in its manifest allowlist.",
+                extensionId);
+            context.Diagnostics.Add(deniedDiag);
+            Diagnostics.Add(deniedDiag);
+            return ExtensionResult<TResult>.Failure(deniedDiag.Message, context.Diagnostics.Snapshot());
+        }
+
         if (entry.Instance is not TExtension typedExtension)
         {
+            var unsupportedDiag = new ExtensionDiagnostic(
+                "EXT_CAPABILITY_UNSUPPORTED",
+                ExtensionDiagnosticSeverity.Error,
+                $"Extension '{extensionId}' does not implement {typeof(TExtension).Name}.",
+                extensionId);
+            context.Diagnostics.Add(unsupportedDiag);
             return ExtensionResult<TResult>.Unsupported(
-                $"Extension '{extensionId}' does not implement {typeof(TExtension).Name}.");
+                unsupportedDiag.Message,
+                context.Diagnostics.Snapshot());
         }
+
+        TimeSpan timeout = context.Budget.Timeout;
+        bool enforceTimeout = timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan;
+        using CancellationTokenSource? timeoutCts = enforceTimeout ? new CancellationTokenSource(timeout) : null;
+        using CancellationTokenSource? linkedCts = timeoutCts is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, timeoutCts.Token)
+            : null;
+
+        ExtensionOperationContext executionContext = linkedCts is not null
+            ? new ExtensionOperationContext(
+                cancellationToken: linkedCts.Token,
+                progress: context.Progress,
+                budget: context.Budget,
+                diagnostics: context.Diagnostics,
+                parameters: context.Parameters)
+            : context;
 
         try
         {
             context.ThrowIfCancellationRequested();
 
-            if (!entry.IsInitialized)
+            Task<ExtensionResult<TResult>> invocationTask = enforceTimeout
+                ? Task.Run(async () =>
+                {
+                    if (!entry.IsInitialized)
+                    {
+                        await typedExtension.InitializeAsync(executionContext).ConfigureAwait(false);
+                        entry.IsInitialized = true;
+                    }
+
+                    return await action(typedExtension, executionContext).ConfigureAwait(false);
+                })
+                : ExecuteDirectAsync(entry, typedExtension, action, executionContext);
+
+            if (enforceTimeout)
             {
-                await typedExtension.InitializeAsync(context).ConfigureAwait(false);
-                entry.IsInitialized = true;
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts!.Token);
+                Task waitTask = Task.Delay(Timeout.InfiniteTimeSpan, waitCts.Token);
+                Task completed;
+                try
+                {
+                    completed = await Task.WhenAny(invocationTask, waitTask).ConfigureAwait(false);
+                }
+                finally
+                {
+                    try
+                    {
+                        waitCts.Cancel();
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (!ReferenceEquals(completed, invocationTask))
+                {
+                    if (context.CancellationToken.IsCancellationRequested)
+                    {
+                        ObserveAbandonedTask(invocationTask);
+                        return ExtensionResult<TResult>.Cancelled(context.Diagnostics.Snapshot());
+                    }
+
+                    try
+                    {
+                        timeoutCts!.Cancel();
+                    }
+                    catch
+                    {
+                    }
+
+                    ObserveAbandonedTask(invocationTask);
+                    var timeoutDiag = new ExtensionDiagnostic(
+                        "EXT_INPROCESS_TIMEOUT",
+                        ExtensionDiagnosticSeverity.Error,
+                        $"In-process extension '{extensionId}' exceeded timeout ({timeout.TotalMilliseconds:F0} ms).",
+                        extensionId);
+                    entry.LastFault = timeoutDiag;
+                    context.Diagnostics.Add(timeoutDiag);
+                    Diagnostics.Add(timeoutDiag);
+                    return ExtensionResult<TResult>.TimedOut(timeoutDiag.Message, context.Diagnostics.Snapshot());
+                }
             }
 
-            return await action(typedExtension, context).ConfigureAwait(false);
+            return await invocationTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
+            if (timeoutCts is not null && timeoutCts.IsCancellationRequested && !context.CancellationToken.IsCancellationRequested)
+            {
+                var timeoutDiag = new ExtensionDiagnostic(
+                    "EXT_INPROCESS_TIMEOUT",
+                    ExtensionDiagnosticSeverity.Error,
+                    $"In-process extension '{extensionId}' exceeded timeout ({timeout.TotalMilliseconds:F0} ms).",
+                    extensionId);
+                entry.LastFault = timeoutDiag;
+                context.Diagnostics.Add(timeoutDiag);
+                Diagnostics.Add(timeoutDiag);
+                return ExtensionResult<TResult>.TimedOut(timeoutDiag.Message, context.Diagnostics.Snapshot());
+            }
+
             return ExtensionResult<TResult>.Cancelled(context.Diagnostics.Snapshot());
         }
         catch (Exception ex)
@@ -879,6 +1017,105 @@ public sealed class ExtensionRegistry : IDisposable
             context.Diagnostics.Add(fault);
             Diagnostics.Add(fault);
             return ExtensionResult<TResult>.Faulted(fault.Message, context.Diagnostics.Snapshot());
+        }
+    }
+
+    private static async Task<ExtensionResult<TResult>> ExecuteDirectAsync<TExtension, TResult>(
+        RegisteredExtensionEntry entry,
+        TExtension typedExtension,
+        Func<TExtension, ExtensionOperationContext, ValueTask<ExtensionResult<TResult>>> action,
+        ExtensionOperationContext executionContext)
+        where TExtension : class, IAssetStudioExtension
+    {
+        if (!entry.IsInitialized)
+        {
+            await typedExtension.InitializeAsync(executionContext).ConfigureAwait(false);
+            entry.IsInitialized = true;
+        }
+
+        return await action(typedExtension, executionContext).ConfigureAwait(false);
+    }
+
+    private static void ObserveAbandonedTask(Task task)
+    {
+        _ = task.ContinueWith(
+            static t => { _ = t.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    internal static bool TryMapRequiredCapability(Type extensionType, out ExtensionCapabilityKind capabilityKind)
+    {
+        if (extensionType == typeof(IExtensionAssetDecoder))
+        {
+            capabilityKind = ExtensionCapabilityKind.AssetDecoder;
+            return true;
+        }
+
+        if (extensionType == typeof(IExtensionAssetExporter))
+        {
+            capabilityKind = ExtensionCapabilityKind.AssetExporter;
+            return true;
+        }
+
+        if (extensionType == typeof(IExtensionAnalyzer))
+        {
+            capabilityKind = ExtensionCapabilityKind.Analyzer;
+            return true;
+        }
+
+        if (extensionType == typeof(IExtensionAssetPreviewer))
+        {
+            capabilityKind = ExtensionCapabilityKind.AssetPreviewer;
+            return true;
+        }
+
+        if (extensionType == typeof(IExtensionContainerReader))
+        {
+            capabilityKind = ExtensionCapabilityKind.ContainerReader;
+            return true;
+        }
+
+        if (extensionType == typeof(IExtensionMaterialInterpreter))
+        {
+            capabilityKind = ExtensionCapabilityKind.MaterialInterpreter;
+            return true;
+        }
+
+        if (extensionType == typeof(IExtensionAssetEditor))
+        {
+            capabilityKind = ExtensionCapabilityKind.AssetEditor;
+            return true;
+        }
+
+        capabilityKind = default;
+        return false;
+    }
+
+    private static bool TryMapMethodToCapability(string? method, out ExtensionCapabilityKind capabilityKind)
+    {
+        switch ((method ?? string.Empty).Trim().ToLowerInvariant())
+        {
+            case "decode":
+            case "decoder":
+                capabilityKind = ExtensionCapabilityKind.AssetDecoder;
+                return true;
+            case "export":
+            case "exporter":
+                capabilityKind = ExtensionCapabilityKind.AssetExporter;
+                return true;
+            case "analyze":
+            case "analyzer":
+                capabilityKind = ExtensionCapabilityKind.Analyzer;
+                return true;
+            case "preview":
+            case "previewer":
+                capabilityKind = ExtensionCapabilityKind.AssetPreviewer;
+                return true;
+            default:
+                capabilityKind = default;
+                return false;
         }
     }
 
@@ -932,9 +1169,11 @@ public sealed class ExtensionRegistry : IDisposable
                 TryDeleteFileQuietly(tempPath);
                 return writeResult.Status == ExtensionOperationStatus.Faulted
                     ? ExtensionResult<string>.Faulted(writeResult.ErrorMessage ?? "Extension write faulted.", writeResult.Diagnostics)
-                    : writeResult.Status == ExtensionOperationStatus.Cancelled
-                        ? ExtensionResult<string>.Cancelled(writeResult.Diagnostics)
-                        : ExtensionResult<string>.Failure(writeResult.ErrorMessage ?? "Extension write failed.", writeResult.Diagnostics);
+                    : writeResult.Status == ExtensionOperationStatus.TimedOut
+                        ? ExtensionResult<string>.TimedOut(writeResult.ErrorMessage ?? "Extension write timed out.", writeResult.Diagnostics)
+                        : writeResult.Status == ExtensionOperationStatus.Cancelled
+                            ? ExtensionResult<string>.Cancelled(writeResult.Diagnostics)
+                            : ExtensionResult<string>.Failure(writeResult.ErrorMessage ?? "Extension write failed.", writeResult.Diagnostics);
             }
 
             File.Move(tempPath, resolvedDestPath, overwrite: true);
@@ -1010,6 +1249,19 @@ public sealed class ExtensionRegistry : IDisposable
                 $"Extension '{extensionId}' is configured as {entry.Manifest.IsolationMode}, not {ExtensionIsolationMode.IsolatedOutOfProcess}.",
                 extensionId);
             return new OutOfProcessInvocationResponse(ExtensionOperationStatus.Failed, null, diag.Message, null, false, new[] { diag });
+        }
+
+        if (TryMapMethodToCapability(method, out ExtensionCapabilityKind requiredCap)
+            && !entry.Manifest.HasDeclaredCapability(requiredCap))
+        {
+            var deniedDiag = new ExtensionDiagnostic(
+                "EXT_CAPABILITY_DENIED",
+                ExtensionDiagnosticSeverity.Error,
+                $"Out-of-process extension '{extensionId}' does not declare capability '{requiredCap}' in its manifest allowlist.",
+                extensionId);
+            context.Diagnostics.Add(deniedDiag);
+            Diagnostics.Add(deniedDiag);
+            return new OutOfProcessInvocationResponse(ExtensionOperationStatus.Failed, null, deniedDiag.Message, null, false, new[] { deniedDiag });
         }
 
         string entryAssemblyPath = entry.Manifest.EntryAssembly;

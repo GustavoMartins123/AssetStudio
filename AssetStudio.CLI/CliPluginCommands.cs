@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -16,7 +17,8 @@ public static class CliPluginCommands
     private enum OutputFormat
     {
         Text = 0,
-        Json = 1
+        Json = 1,
+        Ndjson = 2
     }
 
     private enum RunCapability
@@ -120,12 +122,12 @@ public static class CliPluginCommands
     {
         writer.WriteLine("AssetStudio.CLI plugins - Manage, verify, and execute local AssetStudio plugins");
         writer.WriteLine("Usage:");
-        writer.WriteLine("  AssetStudio.CLI plugins list [--dir <path>] [--config <path>] [--no-integrity] [--format text|json]");
-        writer.WriteLine("  AssetStudio.CLI plugins inspect <pluginId-or-dir> [--dir <path>] [--config <path>] [--no-integrity] [--format text|json]");
-        writer.WriteLine("  AssetStudio.CLI plugins verify <pluginDir> [--no-integrity] [--conformance] [--format text|json]");
-        writer.WriteLine("  AssetStudio.CLI plugins enable <pluginId> [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json]");
-        writer.WriteLine("  AssetStudio.CLI plugins disable <pluginId> [--dir <path>] [--config <path>] [--no-integrity] [--format text|json]");
-        writer.WriteLine("  AssetStudio.CLI plugins run <pluginId> --capability <decoder|exporter|analyzer|previewer> --input <file> [--format-id <id>] [-o|--output <dir>] [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json]");
+        writer.WriteLine("  AssetStudio.CLI plugins list [--dir <path>] [--config <path>] [--no-integrity] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins inspect <pluginId-or-dir> [--dir <path>] [--config <path>] [--no-integrity] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins verify <pluginDir> [--no-integrity] [--conformance] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins enable <pluginId> [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins disable <pluginId> [--dir <path>] [--config <path>] [--no-integrity] [--format text|json|ndjson]");
+        writer.WriteLine("  AssetStudio.CLI plugins run <pluginId> --capability <decoder|exporter|analyzer|previewer> --input <file> [--format-id <id>] [-o|--output <dir>] [--timeout-ms <ms>] [--dir <path>] [--config <path>] [--no-integrity] [--trust-in-process] [--format text|json|ndjson]");
         writer.WriteLine();
         writer.WriteLine("Security note:");
         writer.WriteLine("  TrustedInProcess plugins are never loaded until explicitly consented with --trust-in-process.");
@@ -180,6 +182,32 @@ public static class CliPluginCommands
                 diagnostics = manager.Diagnostics.Snapshot()
             };
             stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
+            return CliRunner.ExitSuccess;
+        }
+
+        if (format == OutputFormat.Ndjson)
+        {
+            using var writer = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("plugin", ToSummaryDto(entries[i]));
+            }
+            IReadOnlyList<ExtensionDiagnostic> diags = manager.Diagnostics.Snapshot();
+            for (int i = 0; i < diags.Count; i++)
+            {
+                writer.WriteRecord("diagnostic", diags[i]);
+            }
+            writer.WriteSummary(
+                new
+                {
+                    count = entries.Count,
+                    discoveryDirectories = manager.GetDiscoveryDirectories(),
+                    diagnosticCount = diags.Count
+                },
+                command: "plugins list",
+                status: "Completed",
+                exitCode: CliRunner.ExitSuccess);
             return CliRunner.ExitSuccess;
         }
 
@@ -291,6 +319,18 @@ public static class CliPluginCommands
             return CliRunner.ExitSuccess;
         }
 
+        if (format == OutputFormat.Ndjson)
+        {
+            using var writer = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+            writer.WriteRecord("plugin", ToDetailedDto(matched));
+            writer.WriteSummary(
+                new { pluginId = matched.PluginId, status = matched.Status, isEnabled = matched.IsEnabled },
+                command: "plugins inspect",
+                status: "Completed",
+                exitCode: CliRunner.ExitSuccess);
+            return CliRunner.ExitSuccess;
+        }
+
         WriteEntryDetailsText(stdout, matched);
         return CliRunner.ExitSuccess;
     }
@@ -374,6 +414,38 @@ public static class CliPluginCommands
             };
             stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
             return report.IsValid ? CliRunner.ExitSuccess : CliRunner.ExitRuntimeError;
+        }
+
+        if (format == OutputFormat.Ndjson)
+        {
+            int verifyExit = report.IsValid ? CliRunner.ExitSuccess : CliRunner.ExitRuntimeError;
+            using var writer = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+            if (report.ConformanceReport is not null)
+            {
+                for (int i = 0; i < report.ConformanceReport.Checks.Count; i++)
+                {
+                    writer.WriteRecord("conformanceCheck", report.ConformanceReport.Checks[i]);
+                }
+            }
+            for (int i = 0; i < report.Diagnostics.Count; i++)
+            {
+                writer.WriteRecord("diagnostic", report.Diagnostics[i]);
+            }
+            writer.WriteSummary(
+                new
+                {
+                    packageRootDirectory = report.PackageRootDirectory,
+                    isValid = report.IsValid,
+                    pluginId = report.Manifest?.Id,
+                    isApiCompatible = report.VerificationResult?.IsApiCompatible ?? false,
+                    isIntegrityValid = report.VerificationResult?.IsIntegrityValid ?? false,
+                    effectiveSha256 = report.EffectiveSha256,
+                    diagnosticCount = report.Diagnostics.Count
+                },
+                command: "plugins verify",
+                status: report.IsValid ? "Valid" : "Invalid",
+                exitCode: verifyExit);
+            return verifyExit;
         }
 
         stdout.WriteLine($"Package: {report.PackageRootDirectory}");
@@ -545,6 +617,7 @@ public static class CliPluginCommands
         string? configPath = null;
         bool noIntegrity = false;
         bool trustInProcess = false;
+        int? timeoutMs = null;
         OutputFormat format = OutputFormat.Text;
 
         for (int i = 0; i < args.Length; i++)
@@ -565,6 +638,16 @@ public static class CliPluginCommands
             else if (arg == "--output" || arg == "-o")
             {
                 if (!TryReadOptionValue(args, ref i, arg, stderr, out outputDir)) return CliRunner.ExitInvalidArguments;
+            }
+            else if (arg == "--timeout-ms")
+            {
+                if (!TryReadOptionValue(args, ref i, arg, stderr, out string rawTimeout)
+                    || !int.TryParse(rawTimeout, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedTimeout)
+                    || parsedTimeout <= 0)
+                {
+                    return InvalidUsage(stderr, "Option --timeout-ms requires a positive integer value in milliseconds.");
+                }
+                timeoutMs = parsedTimeout;
             }
             else if (arg == "--dir")
             {
@@ -678,15 +761,16 @@ public static class CliPluginCommands
             cancellationToken: cancellationToken,
             budget: new ExtensionResourceBudget
             {
+                Timeout = timeoutMs.HasValue ? TimeSpan.FromMilliseconds(timeoutMs.Value) : ExtensionResourceBudget.Default.Timeout,
                 ScopedOutputRoot = string.IsNullOrWhiteSpace(outputDir) ? null : Path.GetFullPath(outputDir)
             });
 
         return capability switch
         {
-            RunCapability.Decoder => ExecuteDecoder(manager, pluginId, descriptor, inputLease, outputDir, opContext, stdout, stderr, format),
-            RunCapability.Exporter => ExecuteExporter(manager, pluginId, descriptor, resolvedFormatId, inputLease, outputDir!, opContext, stdout, stderr, format),
-            RunCapability.Analyzer => ExecuteAnalyzer(manager, pluginId, descriptor, inputLease, opContext, stdout, stderr, format),
-            RunCapability.Previewer => ExecutePreviewer(manager, pluginId, descriptor, inputLease, outputDir, opContext, stdout, stderr, format),
+            RunCapability.Decoder => ExecuteDecoder(manager, pluginId, entry, descriptor, inputLease, outputDir, opContext, stdout, stderr, format),
+            RunCapability.Exporter => ExecuteExporter(manager, pluginId, entry, descriptor, resolvedFormatId, inputLease, outputDir!, opContext, stdout, stderr, format),
+            RunCapability.Analyzer => ExecuteAnalyzer(manager, pluginId, entry, descriptor, inputLease, opContext, stdout, stderr, format),
+            RunCapability.Previewer => ExecutePreviewer(manager, pluginId, entry, descriptor, inputLease, outputDir, opContext, stdout, stderr, format),
             _ => CliRunner.ExitInvalidArguments
         };
     }
@@ -694,6 +778,7 @@ public static class CliPluginCommands
     private static int ExecuteDecoder(
         PluginRuntimeManager manager,
         string pluginId,
+        PluginRuntimeEntry entry,
         ExtensionAssetDescriptor asset,
         OwnedBufferLease inputLease,
         string? outputDir,
@@ -734,13 +819,19 @@ public static class CliPluginCommands
             }
         }
 
+        PluginInvocationTelemetry telemetry = CaptureTelemetry(manager, pluginId, "decoder", entry, result.Status, result.Diagnostics);
+        int exitCode = MapOperationExitCode(result.Status, result.IsSuccess);
+
         if (format == OutputFormat.Json)
         {
             var payload = new
             {
                 pluginId,
                 capability = "decoder",
+                isolationMode = telemetry.IsolationMode,
+                elapsedMs = telemetry.ElapsedMs,
                 status = result.Status,
+                errorCode = telemetry.ErrorCode,
                 isSuccess = result.IsSuccess,
                 decodedFormatId = decoded?.DecodedFormatId,
                 byteLength,
@@ -749,14 +840,36 @@ public static class CliPluginCommands
                 attributes = decoded?.Attributes,
                 warnings = result.Warnings,
                 diagnostics = result.Diagnostics,
-                errorMessage = result.ErrorMessage
+                errorMessage = result.ErrorMessage,
+                telemetry
             };
             stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
+        }
+        else if (format == OutputFormat.Ndjson)
+        {
+            EmitRunNdjson(
+                stdout,
+                telemetry,
+                exitCode,
+                result.IsSuccess,
+                result.ErrorMessage,
+                result.Diagnostics,
+                new
+                {
+                    pluginId,
+                    capability = "decoder",
+                    decodedFormatId = decoded?.DecodedFormatId,
+                    byteLength,
+                    sha256,
+                    outputPath,
+                    attributes = decoded?.Attributes,
+                    warnings = result.Warnings
+                });
         }
         else
         {
             stdout.WriteLine($"Plugin: {pluginId} (decoder)");
-            stdout.WriteLine($"Status: {result.Status}");
+            stdout.WriteLine($"Status: {result.Status} ({telemetry.ElapsedMs} ms)");
             if (result.IsSuccess && decoded is not null)
             {
                 stdout.WriteLine($"Decoded Format: {decoded.DecodedFormatId}");
@@ -769,16 +882,17 @@ public static class CliPluginCommands
             }
             else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
             {
-                stderr.WriteLine($"Error: {result.ErrorMessage}");
+                stderr.WriteLine($"Error [{telemetry.ErrorCode ?? "EXT_FAILED"}]: {result.ErrorMessage}");
             }
         }
 
-        return MapOperationExitCode(result.Status, result.IsSuccess);
+        return exitCode;
     }
 
     private static int ExecuteExporter(
         PluginRuntimeManager manager,
         string pluginId,
+        PluginRuntimeEntry entry,
         ExtensionAssetDescriptor asset,
         string targetFormatId,
         OwnedBufferLease inputLease,
@@ -801,13 +915,19 @@ public static class CliPluginCommands
             .GetAwaiter()
             .GetResult();
 
+        PluginInvocationTelemetry telemetry = CaptureTelemetry(manager, pluginId, "exporter", entry, result.Status, result.Diagnostics);
+        int exitCode = MapOperationExitCode(result.Status, result.IsSuccess);
+
         if (format == OutputFormat.Json)
         {
             var payload = new
             {
                 pluginId,
                 capability = "exporter",
+                isolationMode = telemetry.IsolationMode,
+                elapsedMs = telemetry.ElapsedMs,
                 status = result.Status,
+                errorCode = telemetry.ErrorCode,
                 isSuccess = result.IsSuccess,
                 outputPath = result.Value?.OutputPath,
                 relativeFileName = result.Value?.RelativeFileName,
@@ -815,14 +935,35 @@ public static class CliPluginCommands
                 bytesWritten = result.Value?.BytesWritten ?? 0,
                 warnings = result.Warnings,
                 diagnostics = result.Diagnostics,
-                errorMessage = result.ErrorMessage
+                errorMessage = result.ErrorMessage,
+                telemetry
             };
             stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
+        }
+        else if (format == OutputFormat.Ndjson)
+        {
+            EmitRunNdjson(
+                stdout,
+                telemetry,
+                exitCode,
+                result.IsSuccess,
+                result.ErrorMessage,
+                result.Diagnostics,
+                new
+                {
+                    pluginId,
+                    capability = "exporter",
+                    outputPath = result.Value?.OutputPath,
+                    relativeFileName = result.Value?.RelativeFileName,
+                    mimeType = result.Value?.MimeType,
+                    bytesWritten = result.Value?.BytesWritten ?? 0,
+                    warnings = result.Warnings
+                });
         }
         else
         {
             stdout.WriteLine($"Plugin: {pluginId} (exporter)");
-            stdout.WriteLine($"Status: {result.Status}");
+            stdout.WriteLine($"Status: {result.Status} ({telemetry.ElapsedMs} ms)");
             if (result.IsSuccess && result.Value is not null)
             {
                 stdout.WriteLine($"Output File: {result.Value.OutputPath}");
@@ -831,16 +972,17 @@ public static class CliPluginCommands
             }
             else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
             {
-                stderr.WriteLine($"Error: {result.ErrorMessage}");
+                stderr.WriteLine($"Error [{telemetry.ErrorCode ?? "EXT_FAILED"}]: {result.ErrorMessage}");
             }
         }
 
-        return MapOperationExitCode(result.Status, result.IsSuccess);
+        return exitCode;
     }
 
     private static int ExecuteAnalyzer(
         PluginRuntimeManager manager,
         string pluginId,
+        PluginRuntimeEntry entry,
         ExtensionAssetDescriptor asset,
         OwnedBufferLease inputLease,
         ExtensionOperationContext context,
@@ -854,25 +996,49 @@ public static class CliPluginCommands
             .GetAwaiter()
             .GetResult();
 
+        PluginInvocationTelemetry telemetry = CaptureTelemetry(manager, pluginId, "analyzer", entry, result.Status, result.Diagnostics);
+        int exitCode = MapOperationExitCode(result.Status, result.IsSuccess);
+
         if (format == OutputFormat.Json)
         {
             var payload = new
             {
                 pluginId,
                 capability = "analyzer",
+                isolationMode = telemetry.IsolationMode,
+                elapsedMs = telemetry.ElapsedMs,
                 status = result.Status,
+                errorCode = telemetry.ErrorCode,
                 isSuccess = result.IsSuccess,
                 report = result.Value,
                 warnings = result.Warnings,
                 diagnostics = result.Diagnostics,
-                errorMessage = result.ErrorMessage
+                errorMessage = result.ErrorMessage,
+                telemetry
             };
             stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
+        }
+        else if (format == OutputFormat.Ndjson)
+        {
+            EmitRunNdjson(
+                stdout,
+                telemetry,
+                exitCode,
+                result.IsSuccess,
+                result.ErrorMessage,
+                result.Diagnostics,
+                new
+                {
+                    pluginId,
+                    capability = "analyzer",
+                    report = result.Value,
+                    warnings = result.Warnings
+                });
         }
         else
         {
             stdout.WriteLine($"Plugin: {pluginId} (analyzer)");
-            stdout.WriteLine($"Status: {result.Status}");
+            stdout.WriteLine($"Status: {result.Status} ({telemetry.ElapsedMs} ms)");
             if (result.IsSuccess && result.Value is not null)
             {
                 stdout.WriteLine($"Summary: {result.Value.Summary}");
@@ -884,16 +1050,17 @@ public static class CliPluginCommands
             }
             else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
             {
-                stderr.WriteLine($"Error: {result.ErrorMessage}");
+                stderr.WriteLine($"Error [{telemetry.ErrorCode ?? "EXT_FAILED"}]: {result.ErrorMessage}");
             }
         }
 
-        return MapOperationExitCode(result.Status, result.IsSuccess);
+        return exitCode;
     }
 
     private static int ExecutePreviewer(
         PluginRuntimeManager manager,
         string pluginId,
+        PluginRuntimeEntry entry,
         ExtensionAssetDescriptor asset,
         OwnedBufferLease inputLease,
         string? outputDir,
@@ -934,13 +1101,19 @@ public static class CliPluginCommands
             }
         }
 
+        PluginInvocationTelemetry telemetry = CaptureTelemetry(manager, pluginId, "previewer", entry, result.Status, result.Diagnostics);
+        int exitCode = MapOperationExitCode(result.Status, result.IsSuccess);
+
         if (format == OutputFormat.Json)
         {
             var payload = new
             {
                 pluginId,
                 capability = "previewer",
+                isolationMode = telemetry.IsolationMode,
+                elapsedMs = telemetry.ElapsedMs,
                 status = result.Status,
+                errorCode = telemetry.ErrorCode,
                 isSuccess = result.IsSuccess,
                 mediaType = frame?.MediaType,
                 width = frame?.Width ?? 0,
@@ -950,14 +1123,37 @@ public static class CliPluginCommands
                 outputPath,
                 warnings = result.Warnings,
                 diagnostics = result.Diagnostics,
-                errorMessage = result.ErrorMessage
+                errorMessage = result.ErrorMessage,
+                telemetry
             };
             stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
+        }
+        else if (format == OutputFormat.Ndjson)
+        {
+            EmitRunNdjson(
+                stdout,
+                telemetry,
+                exitCode,
+                result.IsSuccess,
+                result.ErrorMessage,
+                result.Diagnostics,
+                new
+                {
+                    pluginId,
+                    capability = "previewer",
+                    mediaType = frame?.MediaType,
+                    width = frame?.Width ?? 0,
+                    height = frame?.Height ?? 0,
+                    byteLength,
+                    sha256,
+                    outputPath,
+                    warnings = result.Warnings
+                });
         }
         else
         {
             stdout.WriteLine($"Plugin: {pluginId} (previewer)");
-            stdout.WriteLine($"Status: {result.Status}");
+            stdout.WriteLine($"Status: {result.Status} ({telemetry.ElapsedMs} ms)");
             if (result.IsSuccess && frame is not null)
             {
                 stdout.WriteLine($"Media Type: {frame.MediaType}");
@@ -971,11 +1167,64 @@ public static class CliPluginCommands
             }
             else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
             {
-                stderr.WriteLine($"Error: {result.ErrorMessage}");
+                stderr.WriteLine($"Error [{telemetry.ErrorCode ?? "EXT_FAILED"}]: {result.ErrorMessage}");
             }
         }
 
-        return MapOperationExitCode(result.Status, result.IsSuccess);
+        return exitCode;
+    }
+
+    private static PluginInvocationTelemetry CaptureTelemetry(
+        PluginRuntimeManager manager,
+        string pluginId,
+        string capability,
+        PluginRuntimeEntry entry,
+        ExtensionOperationStatus status,
+        IReadOnlyList<ExtensionDiagnostic> diagnostics)
+    {
+        if (manager.LastInvocationTelemetry is { } recorded
+            && string.Equals(recorded.PluginId, pluginId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(recorded.Capability, capability, StringComparison.OrdinalIgnoreCase))
+        {
+            return recorded;
+        }
+
+        string isolationMode = entry.Manifest?.IsolationMode.ToString() ?? "Legacy";
+        string? errorCode = PluginRuntimeManager.ResolveErrorCode(status, diagnostics);
+        return new PluginInvocationTelemetry(pluginId, capability, isolationMode, 0, status, errorCode, DateTimeOffset.UtcNow);
+    }
+
+    private static void EmitRunNdjson(
+        TextWriter stdout,
+        PluginInvocationTelemetry telemetry,
+        int exitCode,
+        bool isSuccess,
+        string? errorMessage,
+        IReadOnlyList<ExtensionDiagnostic> diagnostics,
+        object resultPayload)
+    {
+        using var writer = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+        writer.WriteRecord("result", resultPayload);
+        writer.WriteRecord("telemetry", telemetry);
+        for (int i = 0; i < diagnostics.Count; i++)
+        {
+            writer.WriteRecord("diagnostic", diagnostics[i]);
+        }
+        writer.WriteSummary(
+            new
+            {
+                pluginId = telemetry.PluginId,
+                capability = telemetry.Capability,
+                isolationMode = telemetry.IsolationMode,
+                elapsedMs = telemetry.ElapsedMs,
+                status = telemetry.Status,
+                errorCode = telemetry.ErrorCode,
+                isSuccess,
+                errorMessage
+            },
+            command: "plugins run",
+            status: telemetry.Status.ToString(),
+            exitCode: exitCode);
     }
 
     private static int WriteOperationResult(
@@ -997,6 +1246,35 @@ public static class CliPluginCommands
             };
             stdout.WriteLine(JsonSerializer.Serialize(payload, PluginJsonOptions));
             return op.Success ? CliRunner.ExitSuccess : CliRunner.ExitRuntimeError;
+        }
+
+        if (format == OutputFormat.Ndjson)
+        {
+            int opExit = op.Success ? CliRunner.ExitSuccess : CliRunner.ExitRuntimeError;
+            using var writer = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+            if (op.Entry is not null)
+            {
+                writer.WriteRecord("plugin", ToDetailedDto(op.Entry));
+            }
+            if (op.Diagnostics is not null)
+            {
+                for (int i = 0; i < op.Diagnostics.Count; i++)
+                {
+                    writer.WriteRecord("diagnostic", op.Diagnostics[i]);
+                }
+            }
+            writer.WriteSummary(
+                new
+                {
+                    success = op.Success,
+                    pluginId = op.PluginId,
+                    status = op.Status,
+                    message = op.Message
+                },
+                command: "plugins",
+                status: op.Status?.ToString() ?? (op.Success ? "Completed" : "Failed"),
+                exitCode: opExit);
+            return opExit;
         }
 
         if (op.Success)
@@ -1267,8 +1545,11 @@ public static class CliPluginCommands
             case "json":
                 format = OutputFormat.Json;
                 return true;
+            case "ndjson":
+                format = OutputFormat.Ndjson;
+                return true;
             default:
-                stderr.WriteLine($"Error: unsupported --format '{raw}'. Supported: text, json.");
+                stderr.WriteLine($"Error: unsupported --format '{raw}'. Supported: text, json, ndjson.");
                 return false;
         }
     }

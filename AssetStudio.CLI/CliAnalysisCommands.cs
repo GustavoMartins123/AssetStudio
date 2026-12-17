@@ -20,6 +20,7 @@ namespace AssetStudio.CLI
             Summary,
             Json,
             Jsonl,
+            Ndjson,
             Csv
         }
 
@@ -82,11 +83,11 @@ namespace AssetStudio.CLI
         {
             writer.WriteLine();
             writer.WriteLine("Structured analysis & automation commands (headless, machine-readable):");
-            writer.WriteLine("  AssetStudio.CLI deps --input <path> [--mode full|orphans|shared|broken|groupings] [--target <FileScopeKey#PathId>] [--to <FileScopeKey#PathId>] [--include-heuristics] [--format summary|json|jsonl] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>] [--continue-on-error]");
-            writer.WriteLine("  AssetStudio.CLI impact --input <path> (--target <FileScopeKey#PathId> | --name <name> | --type <ClassID>) [--operation modify|replace|remove|change-identity] [--include-heuristics] [--format summary|json|jsonl] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>] [--continue-on-error]");
-            writer.WriteLine("  AssetStudio.CLI snapshot create --input <path> --output <snapshot.json> [--content-hashes] [--incremental <prev.json>] [--format summary|json] [--allow-overwrite|--force] [--manifest-out <file>] [--continue-on-error]");
-            writer.WriteLine("  AssetStudio.CLI snapshot verify --input <snapshot.json> [--format summary|json] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>]");
-            writer.WriteLine("  AssetStudio.CLI compare|diff --baseline <path> --target <path> [--content-hashes] [--only-changes] [--change-kind <kinds>] [--format summary|json|jsonl|csv] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>]");
+            writer.WriteLine("  AssetStudio.CLI deps --input <path> [--mode full|orphans|shared|broken|groupings] [--target <FileScopeKey#PathId>] [--to <FileScopeKey#PathId>] [--include-heuristics] [--format summary|json|jsonl|ndjson] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>] [--continue-on-error]");
+            writer.WriteLine("  AssetStudio.CLI impact --input <path> (--target <FileScopeKey#PathId> | --name <name> | --type <ClassID>) [--operation modify|replace|remove|change-identity] [--include-heuristics] [--format summary|json|jsonl|ndjson] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>] [--continue-on-error]");
+            writer.WriteLine("  AssetStudio.CLI snapshot create --input <path> --output <snapshot.json> [--content-hashes] [--incremental <prev.json>] [--format summary|json|ndjson] [--allow-overwrite|--force] [--manifest-out <file>] [--continue-on-error]");
+            writer.WriteLine("  AssetStudio.CLI snapshot verify --input <snapshot.json> [--format summary|json|ndjson] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>]");
+            writer.WriteLine("  AssetStudio.CLI compare|diff --baseline <path> --target <path> [--content-hashes] [--only-changes] [--change-kind <kinds>] [--format summary|json|jsonl|ndjson|csv] [--output <file>] [--allow-overwrite|--force] [--manifest-out <file>]");
             writer.WriteLine("  Use '<command> --help' for detailed options and examples.");
             WriteExitCodesTable(writer);
         }
@@ -371,10 +372,10 @@ namespace AssetStudio.CLI
                         ? BuildTargetReferences(batch.AssetsManager, graph, targetNode, cancellationToken)
                         : AssetReferencesSnapshot.Empty;
 
-                    var allNodes = (!targetKey.HasValue && mode == DepsMode.Full)
+                    var allNodes = (!targetKey.HasValue && mode == DepsMode.Full && format == StructuredFormat.Json)
                         ? graph.Nodes.OrderBy(static n => n.Key).ToList()
                         : new List<AssetGraphNode>(0);
-                    var allEdges = (!targetKey.HasValue && mode == DepsMode.Full)
+                    var allEdges = (!targetKey.HasValue && mode == DepsMode.Full && format == StructuredFormat.Json)
                         ? graph.Edges.Where(e => includeHeuristics || e.EvidenceKind != DependencyEvidenceKind.HeuristicMatch).ToList()
                         : new List<AssetDependencyEdge>(0);
                     var orphans = (!targetKey.HasValue && mode == DepsMode.Orphans)
@@ -390,73 +391,118 @@ namespace AssetStudio.CLI
                         ? CollectGroupings(graph, groupingKinds)
                         : new List<AssetNodeGroup>(0);
 
-                    string rendered = format switch
-                    {
-                        StructuredFormat.Json => RenderDepsJson(
-                            statusLabel,
-                            mode,
-                            includeHeuristics,
-                            summaryObj,
-                            graph,
-                            targetNode,
-                            assetReferences,
-                            directDeps,
-                            transitiveDeps,
-                            directConsumers,
-                            transitiveConsumers,
-                            referencePaths,
-                            allNodes,
-                            allEdges,
-                            orphans,
-                            shared,
-                            broken,
-                            groupings,
-                            batch.Diagnostics),
-                        StructuredFormat.Jsonl => RenderDepsJsonl(
-                            statusLabel,
-                            mode,
-                            includeHeuristics,
-                            summaryObj,
-                            targetNode,
-                            assetReferences,
-                            directDeps,
-                            transitiveDeps,
-                            directConsumers,
-                            transitiveConsumers,
-                            referencePaths,
-                            allNodes,
-                            allEdges,
-                            orphans,
-                            shared,
-                            broken,
-                            groupings,
-                            batch.Diagnostics),
-                        _ => RenderDepsSummary(
-                            statusLabel,
-                            mode,
-                            graph,
-                            provenEdgeCount,
-                            brokenEdgeCount,
-                            heuristicEdgeCount,
-                            targetNode,
-                            assetReferences,
-                            directDeps,
-                            transitiveDeps,
-                            directConsumers,
-                            transitiveConsumers,
-                            referencePaths,
-                            orphans,
-                            shared,
-                            broken,
-                            groupings,
-                            batch.FailedInputCount)
-                    };
-
+                    var exitCode = batch.HasPartialFailure ? CliExitCode.PartialFailure : CliExitCode.Success;
                     var outputs = new List<CliManifestOutputFile>();
-                    EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "deps", stdout, stderr, outputs);
+                    if (format == StructuredFormat.Jsonl)
+                    {
+                        EmitStreamingOutput(
+                            writer => StreamDepsJsonl(
+                                writer,
+                                statusLabel,
+                                mode,
+                                includeHeuristics,
+                                summaryObj,
+                                graph,
+                                targetNode,
+                                assetReferences,
+                                directDeps,
+                                transitiveDeps,
+                                directConsumers,
+                                transitiveConsumers,
+                                referencePaths,
+                                orphans,
+                                shared,
+                                broken,
+                                groupings,
+                                batch.Diagnostics,
+                                cancellationToken),
+                            outputPath,
+                            "jsonl",
+                            "deps",
+                            stdout,
+                            stderr,
+                            outputs);
+                    }
+                    else if (format == StructuredFormat.Ndjson)
+                    {
+                        EmitStreamingOutput(
+                            writer => StreamDepsNdjson(
+                                writer,
+                                statusLabel,
+                                exitCode,
+                                mode,
+                                includeHeuristics,
+                                summaryObj,
+                                graph,
+                                targetNode,
+                                assetReferences,
+                                directDeps,
+                                transitiveDeps,
+                                directConsumers,
+                                transitiveConsumers,
+                                referencePaths,
+                                orphans,
+                                shared,
+                                broken,
+                                groupings,
+                                batch.Diagnostics,
+                                cancellationToken),
+                            outputPath,
+                            "ndjson",
+                            "deps",
+                            stdout,
+                            stderr,
+                            outputs);
+                    }
+                    else
+                    {
+                        string rendered = format switch
+                        {
+                            StructuredFormat.Json => RenderDepsJson(
+                                statusLabel,
+                                mode,
+                                includeHeuristics,
+                                summaryObj,
+                                graph,
+                                targetNode,
+                                assetReferences,
+                                directDeps,
+                                transitiveDeps,
+                                directConsumers,
+                                transitiveConsumers,
+                                referencePaths,
+                                allNodes,
+                                allEdges,
+                                orphans,
+                                shared,
+                                broken,
+                                groupings,
+                                batch.Diagnostics),
+                            _ => RenderDepsSummary(
+                                statusLabel,
+                                mode,
+                                graph,
+                                provenEdgeCount,
+                                brokenEdgeCount,
+                                heuristicEdgeCount,
+                                targetNode,
+                                assetReferences,
+                                directDeps,
+                                transitiveDeps,
+                                directConsumers,
+                                transitiveConsumers,
+                                referencePaths,
+                                orphans,
+                                shared,
+                                broken,
+                                groupings,
+                                batch.FailedInputCount)
+                        };
+
+                        EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "deps", stdout, stderr, outputs);
+                    }
 
                     sw.Stop();
-                    var exitCode = batch.HasPartialFailure ? CliExitCode.PartialFailure : CliExitCode.Success;
 
                     if (!string.IsNullOrWhiteSpace(manifestPath))
                     {
@@ -733,19 +779,43 @@ namespace AssetStudio.CLI
 
                     var report = AssetImpactAnalyzer.Analyze(graph, targetKeys, operation);
                     var statusLabel = batch.HasPartialFailure ? "Partial" : "Completed";
-
-                    string rendered = format switch
-                    {
-                        StructuredFormat.Json => RenderImpactJson(statusLabel, includeHeuristics, report, batch.Diagnostics),
-                        StructuredFormat.Jsonl => RenderImpactJsonl(statusLabel, includeHeuristics, report, batch.Diagnostics),
-                        _ => report.ToSummaryString()
-                    };
+                    var exitCode = batch.HasPartialFailure ? CliExitCode.PartialFailure : CliExitCode.Success;
 
                     var outputs = new List<CliManifestOutputFile>();
-                    EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "impact", stdout, stderr, outputs);
+                    if (format == StructuredFormat.Jsonl)
+                    {
+                        EmitStreamingOutput(
+                            writer => StreamImpactJsonl(writer, statusLabel, includeHeuristics, report, batch.Diagnostics, cancellationToken),
+                            outputPath,
+                            "jsonl",
+                            "impact",
+                            stdout,
+                            stderr,
+                            outputs);
+                    }
+                    else if (format == StructuredFormat.Ndjson)
+                    {
+                        EmitStreamingOutput(
+                            writer => StreamImpactNdjson(writer, statusLabel, exitCode, includeHeuristics, report, batch.Diagnostics, cancellationToken),
+                            outputPath,
+                            "ndjson",
+                            "impact",
+                            stdout,
+                            stderr,
+                            outputs);
+                    }
+                    else
+                    {
+                        string rendered = format switch
+                        {
+                            StructuredFormat.Json => RenderImpactJson(statusLabel, includeHeuristics, report, batch.Diagnostics),
+                            _ => report.ToSummaryString()
+                        };
+
+                        EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "impact", stdout, stderr, outputs);
+                    }
 
                     sw.Stop();
-                    var exitCode = batch.HasPartialFailure ? CliExitCode.PartialFailure : CliExitCode.Success;
 
                     if (!string.IsNullOrWhiteSpace(manifestPath))
                     {
@@ -887,7 +957,7 @@ namespace AssetStudio.CLI
                 else if (string.Equals(arg, "--format", StringComparison.Ordinal))
                 {
                     if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? val)
-                        || !TryParseFormat(val!, allowJsonl: false, allowCsv: false, stderr, out format))
+                        || !TryParseFormat(val!, allowJsonl: false, allowCsv: false, stderr, out format, allowNdjson: true))
                     {
                         return (int)CliExitCode.InvalidArguments;
                     }
@@ -1111,6 +1181,42 @@ namespace AssetStudio.CLI
                     };
                     stdout.WriteLine(CliStructuredJson.SerializeIndented(payload));
                 }
+                else if (format == StructuredFormat.Ndjson)
+                {
+                    using var ndjson = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+                    for (int i = 0; i < snapshot.Files.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ndjson.WriteRecord("file", snapshot.Files[i]);
+                    }
+                    for (int i = 0; i < snapshot.Assets.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ndjson.WriteRecord("asset", snapshot.Assets[i]);
+                    }
+                    for (int i = 0; i < diagnostics.Count; i++)
+                    {
+                        ndjson.WriteRecord("diagnostic", diagnostics[i]);
+                    }
+                    ndjson.WriteSummary(
+                        new
+                        {
+                            snapshotId = snapshot.SnapshotId,
+                            snapshotSchemaVersion = snapshot.SchemaVersion,
+                            engineVersion = snapshot.EngineVersion,
+                            readProfile = snapshot.ReadProfile,
+                            includesContentHashes = snapshot.IncludesContentHashes,
+                            includesResourceFiles = snapshot.IncludesResourceFiles,
+                            fileCount = snapshot.Files.Count,
+                            assetCount = snapshot.Assets.Count,
+                            outputPath = snapshotOutput.Path,
+                            outputSha256 = snapshotOutput.Sha256,
+                            incrementalStats
+                        },
+                        command: "snapshot create",
+                        status: hasPartialFailure ? "Partial" : "Completed",
+                        exitCode: (int)exitCode);
+                }
                 else
                 {
                     stdout.WriteLine($"Snapshot created: {snapshotOutput.Path}");
@@ -1213,7 +1319,7 @@ namespace AssetStudio.CLI
                 else if (string.Equals(arg, "--format", StringComparison.Ordinal))
                 {
                     if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? val)
-                        || !TryParseFormat(val!, allowJsonl: false, allowCsv: false, stderr, out format))
+                        || !TryParseFormat(val!, allowJsonl: false, allowCsv: false, stderr, out format, allowNdjson: true))
                     {
                         return (int)CliExitCode.InvalidArguments;
                     }
@@ -1328,61 +1434,99 @@ namespace AssetStudio.CLI
                 bool isValid = errors.Count == 0;
                 var exitCode = isValid ? CliExitCode.Success : CliExitCode.RuntimeError;
 
-                string rendered;
-                if (format == StructuredFormat.Json)
-                {
-                    var payload = new
-                    {
-                        schemaVersion = CliStructuredJson.CurrentSchemaVersion,
-                        command = "snapshot verify",
-                        inputPath = Path.GetFullPath(inputPath).Replace('\\', '/'),
-                        isValid,
-                        snapshotId = parsed?.SnapshotId ?? string.Empty,
-                        snapshotSchemaVersion = parsed?.SchemaVersion,
-                        engineVersion = parsed?.EngineVersion ?? string.Empty,
-                        readProfile = parsed?.ReadProfile ?? string.Empty,
-                        includesContentHashes = parsed?.IncludesContentHashes ?? false,
-                        includesResourceFiles = parsed?.IncludesResourceFiles ?? false,
-                        fileCount = parsed?.Files?.Count ?? 0,
-                        assetCount = parsed?.Assets?.Count ?? 0,
-                        errorCount = errors.Count,
-                        errors
-                    };
-                    rendered = CliStructuredJson.SerializeIndented(payload);
-                }
-                else
-                {
-                    var sb = new StringBuilder();
-                    sb.AppendLine($"Snapshot verification: {(isValid ? "VALID" : "INVALID")}");
-                    sb.AppendLine($"  Input:                 {inputPath}");
-                    if (parsed != null)
-                    {
-                        sb.AppendLine($"  SnapshotId:            {parsed.SnapshotId}");
-                        sb.AppendLine($"  SchemaVersion:         {parsed.SchemaVersion}");
-                        sb.AppendLine($"  EngineVersion:         {(string.IsNullOrEmpty(parsed.EngineVersion) ? "(unknown)" : parsed.EngineVersion)}");
-                        sb.AppendLine($"  IncludesContentHashes: {parsed.IncludesContentHashes}");
-                        sb.AppendLine($"  IncludesResourceFiles: {parsed.IncludesResourceFiles}");
-                        sb.AppendLine($"  Files:                 {parsed.Files?.Count ?? 0}");
-                        sb.AppendLine($"  Assets:                {parsed.Assets?.Count ?? 0}");
-                    }
-                    if (!isValid)
-                    {
-                        sb.AppendLine($"  Errors ({errors.Count}):");
-                        for (int i = 0; i < errors.Count; i++)
-                        {
-                            sb.AppendLine($"    - {errors[i]}");
-                        }
-                    }
-                    rendered = sb.ToString().TrimEnd();
-                }
-
                 if (!isValid)
                 {
                     stderr.WriteLine($"Snapshot verification failed with {errors.Count} error(s).");
                 }
 
                 var outputs = new List<CliManifestOutputFile>();
-                EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "snapshot verify", stdout, stderr, outputs);
+                if (format == StructuredFormat.Ndjson)
+                {
+                    EmitStreamingOutput(
+                        writer =>
+                        {
+                            for (int i = 0; i < errors.Count; i++)
+                            {
+                                writer.WriteRecord("error", new { index = i, message = errors[i] });
+                            }
+                            writer.WriteSummary(
+                                new
+                                {
+                                    inputPath = Path.GetFullPath(inputPath).Replace('\\', '/'),
+                                    isValid,
+                                    snapshotId = parsed?.SnapshotId ?? string.Empty,
+                                    snapshotSchemaVersion = parsed?.SchemaVersion,
+                                    engineVersion = parsed?.EngineVersion ?? string.Empty,
+                                    readProfile = parsed?.ReadProfile ?? string.Empty,
+                                    includesContentHashes = parsed?.IncludesContentHashes ?? false,
+                                    includesResourceFiles = parsed?.IncludesResourceFiles ?? false,
+                                    fileCount = parsed?.Files?.Count ?? 0,
+                                    assetCount = parsed?.Assets?.Count ?? 0,
+                                    errorCount = errors.Count
+                                },
+                                command: "snapshot verify",
+                                status: isValid ? "Valid" : "Invalid",
+                                exitCode: (int)exitCode);
+                        },
+                        outputPath,
+                        "ndjson",
+                        "snapshot verify",
+                        stdout,
+                        stderr,
+                        outputs);
+                }
+                else
+                {
+                    string rendered;
+                    if (format == StructuredFormat.Json)
+                    {
+                        var payload = new
+                        {
+                            schemaVersion = CliStructuredJson.CurrentSchemaVersion,
+                            command = "snapshot verify",
+                            inputPath = Path.GetFullPath(inputPath).Replace('\\', '/'),
+                            isValid,
+                            snapshotId = parsed?.SnapshotId ?? string.Empty,
+                            snapshotSchemaVersion = parsed?.SchemaVersion,
+                            engineVersion = parsed?.EngineVersion ?? string.Empty,
+                            readProfile = parsed?.ReadProfile ?? string.Empty,
+                            includesContentHashes = parsed?.IncludesContentHashes ?? false,
+                            includesResourceFiles = parsed?.IncludesResourceFiles ?? false,
+                            fileCount = parsed?.Files?.Count ?? 0,
+                            assetCount = parsed?.Assets?.Count ?? 0,
+                            errorCount = errors.Count,
+                            errors
+                        };
+                        rendered = CliStructuredJson.SerializeIndented(payload);
+                    }
+                    else
+                    {
+                        var sb = new StringBuilder();
+                        sb.AppendLine($"Snapshot verification: {(isValid ? "VALID" : "INVALID")}");
+                        sb.AppendLine($"  Input:                 {inputPath}");
+                        if (parsed != null)
+                        {
+                            sb.AppendLine($"  SnapshotId:            {parsed.SnapshotId}");
+                            sb.AppendLine($"  SchemaVersion:         {parsed.SchemaVersion}");
+                            sb.AppendLine($"  EngineVersion:         {(string.IsNullOrEmpty(parsed.EngineVersion) ? "(unknown)" : parsed.EngineVersion)}");
+                            sb.AppendLine($"  IncludesContentHashes: {parsed.IncludesContentHashes}");
+                            sb.AppendLine($"  IncludesResourceFiles: {parsed.IncludesResourceFiles}");
+                            sb.AppendLine($"  Files:                 {parsed.Files?.Count ?? 0}");
+                            sb.AppendLine($"  Assets:                {parsed.Assets?.Count ?? 0}");
+                        }
+                        if (!isValid)
+                        {
+                            sb.AppendLine($"  Errors ({errors.Count}):");
+                            for (int i = 0; i < errors.Count; i++)
+                            {
+                                sb.AppendLine($"    - {errors[i]}");
+                            }
+                        }
+                        rendered = sb.ToString().TrimEnd();
+                    }
+
+                    EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "snapshot verify", stdout, stderr, outputs);
+                }
 
                 sw.Stop();
                 if (!string.IsNullOrWhiteSpace(manifestPath))
@@ -1619,37 +1763,66 @@ namespace AssetStudio.CLI
                     cancellationToken,
                     path => CliRunner.CreateHeadlessAssetsManager(useDecompressionCache, path, stderr, lazyLoading: false));
 
-                var filteredFileDiffs = onlyChanges
-                    ? report.FileDiffs.Where(static f => f.ChangeKind != SnapshotFileChangeKind.Unchanged).ToList()
-                    : report.FileDiffs.ToList();
-
-                var filteredAssetDiffs = report.AssetDiffs.Where(d =>
-                {
-                    if (onlyChanges
-                        && (d.ChangeKind == SnapshotAssetChangeKind.UnchangedContentVerified
-                            || d.ChangeKind == SnapshotAssetChangeKind.UnchangedMetadataOnly))
-                    {
-                        return false;
-                    }
-
-                    if (changeKinds.Count > 0 && !changeKinds.Contains(d.ChangeKind))
-                    {
-                        return false;
-                    }
-
-                    return true;
-                }).ToList();
-
-                string rendered = format switch
-                {
-                    StructuredFormat.Json => RenderCompareJson(report, filteredFileDiffs, filteredAssetDiffs, onlyChanges, changeKinds),
-                    StructuredFormat.Jsonl => RenderCompareJsonl(report, filteredFileDiffs, filteredAssetDiffs),
-                    StructuredFormat.Csv => RenderCompareCsv(filteredAssetDiffs),
-                    _ => RenderCompareSummary(report, filteredFileDiffs, filteredAssetDiffs, onlyChanges, changeKinds)
-                };
-
                 var outputs = new List<CliManifestOutputFile>();
-                EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "compare", stdout, stderr, outputs);
+                int emittedFileDiffCount;
+                int emittedAssetDiffCount;
+
+                if (format == StructuredFormat.Jsonl)
+                {
+                    emittedFileDiffCount = 0;
+                    emittedAssetDiffCount = 0;
+                    EmitStreamingOutput(
+                        writer => StreamCompareJsonl(
+                            writer,
+                            report,
+                            onlyChanges,
+                            changeKinds,
+                            out emittedFileDiffCount,
+                            out emittedAssetDiffCount,
+                            cancellationToken),
+                        outputPath,
+                        "jsonl",
+                        "compare",
+                        stdout,
+                        stderr,
+                        outputs);
+                }
+                else if (format == StructuredFormat.Ndjson)
+                {
+                    emittedFileDiffCount = 0;
+                    emittedAssetDiffCount = 0;
+                    EmitStreamingOutput(
+                        writer => StreamCompareNdjson(
+                            writer,
+                            report,
+                            onlyChanges,
+                            changeKinds,
+                            out emittedFileDiffCount,
+                            out emittedAssetDiffCount,
+                            cancellationToken),
+                        outputPath,
+                        "ndjson",
+                        "compare",
+                        stdout,
+                        stderr,
+                        outputs);
+                }
+                else
+                {
+                    var filteredFileDiffs = EnumerateFilteredFileDiffs(report, onlyChanges).ToList();
+                    var filteredAssetDiffs = EnumerateFilteredAssetDiffs(report, onlyChanges, changeKinds).ToList();
+                    emittedFileDiffCount = filteredFileDiffs.Count;
+                    emittedAssetDiffCount = filteredAssetDiffs.Count;
+
+                    string rendered = format switch
+                    {
+                        StructuredFormat.Json => RenderCompareJson(report, filteredFileDiffs, filteredAssetDiffs, onlyChanges, changeKinds),
+                        StructuredFormat.Csv => RenderCompareCsv(filteredAssetDiffs),
+                        _ => RenderCompareSummary(report, filteredFileDiffs, filteredAssetDiffs, onlyChanges, changeKinds)
+                    };
+
+                    EmitRenderedOutput(rendered, outputPath, format.ToString().ToLowerInvariant(), "compare", stdout, stderr, outputs);
+                }
 
                 sw.Stop();
                 if (!string.IsNullOrWhiteSpace(manifestPath))
@@ -1679,8 +1852,8 @@ namespace AssetStudio.CLI
                             ["renamed"] = report.RenamedCount,
                             ["moved"] = report.MovedCount,
                             ["repackaged"] = report.RepackagedCount,
-                            ["emittedFileDiffs"] = filteredFileDiffs.Count,
-                            ["emittedAssetDiffs"] = filteredAssetDiffs.Count
+                            ["emittedFileDiffs"] = emittedFileDiffCount,
+                            ["emittedAssetDiffs"] = emittedAssetDiffCount
                         }
                     };
                     CliWritePolicy.TryWriteRunManifest(manifestPath, manifest, stderr);
@@ -1991,11 +2164,13 @@ namespace AssetStudio.CLI
             return CliStructuredJson.SerializeIndented(payload);
         }
 
-        private static string RenderDepsJsonl(
+        private static void StreamDepsJsonl(
+            CliNdjsonWriter writer,
             string statusLabel,
             DepsMode mode,
             bool includeHeuristics,
             object summaryObj,
+            AssetDependencyGraph graph,
             AssetGraphNode? targetNode,
             AssetReferencesSnapshot assetReferences,
             IReadOnlyList<AssetDependencyEdge> directDeps,
@@ -2003,18 +2178,14 @@ namespace AssetStudio.CLI
             IReadOnlyList<AssetDependencyEdge> directConsumers,
             IReadOnlyList<AssetGraphNode> transitiveConsumers,
             IReadOnlyList<DependencyReferencePath> referencePaths,
-            List<AssetGraphNode> allNodes,
-            List<AssetDependencyEdge> allEdges,
             IReadOnlyList<AssetGraphNode> orphans,
             IReadOnlyList<SharedResourceInfo> shared,
             IReadOnlyList<AssetDependencyEdge> broken,
             List<AssetNodeGroup> groupings,
-            List<CliDiagnosticEntry> diagnostics)
+            List<CliDiagnosticEntry> diagnostics,
+            CancellationToken cancellationToken)
         {
-            var sb = new StringBuilder();
-            void WriteLineObj(object obj) => sb.AppendLine(CliStructuredJson.SerializeCompact(obj));
-
-            WriteLineObj(new
+            writer.WriteRawLine(new
             {
                 schemaVersion = CliStructuredJson.CurrentSchemaVersion,
                 recordType = "summary",
@@ -2027,21 +2198,42 @@ namespace AssetStudio.CLI
 
             if (targetNode != null)
             {
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "target", data = targetNode });
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "target", data = targetNode });
                 foreach (var reference in assetReferences.References)
-                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "reference", data = reference });
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "reference", data = reference });
+                }
                 foreach (var reference in assetReferences.ReferencedBy)
-                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "referencedBy", data = reference });
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "referencedBy", data = reference });
+                }
                 foreach (var edge in directDeps)
-                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "directDependency", data = edge });
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "directDependency", data = edge });
+                }
                 foreach (var node in transitiveDeps)
-                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "transitiveDependency", data = node });
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "transitiveDependency", data = node });
+                }
                 foreach (var edge in directConsumers)
-                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "directConsumer", data = edge });
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "directConsumer", data = edge });
+                }
                 foreach (var node in transitiveConsumers)
-                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "transitiveConsumer", data = node });
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "transitiveConsumer", data = node });
+                }
                 foreach (var path in referencePaths)
-                    WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "referencePath", data = path });
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "referencePath", data = path });
+                }
             }
             else
             {
@@ -2049,33 +2241,184 @@ namespace AssetStudio.CLI
                 {
                     case DepsMode.Orphans:
                         foreach (var node in orphans)
-                            WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "orphan", data = node });
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "orphan", data = node });
+                        }
                         break;
                     case DepsMode.Shared:
                         foreach (var item in shared)
-                            WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "sharedResource", data = item });
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "sharedResource", data = item });
+                        }
                         break;
                     case DepsMode.Broken:
                         foreach (var edge in broken)
-                            WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "brokenEdge", data = edge });
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "brokenEdge", data = edge });
+                        }
                         break;
                     case DepsMode.Groupings:
                         foreach (var group in groupings)
-                            WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "group", data = group });
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "group", data = group });
+                        }
                         break;
                     default:
-                        foreach (var node in allNodes)
-                            WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "node", data = node });
-                        foreach (var edge in allEdges)
-                            WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "edge", data = edge });
+                        foreach (var node in graph.Nodes.OrderBy(static n => n.Key))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "node", data = node });
+                        }
+                        for (int i = 0; i < graph.Edges.Count; i++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var edge = graph.Edges[i];
+                            if (includeHeuristics || edge.EvidenceKind != DependencyEvidenceKind.HeuristicMatch)
+                            {
+                                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "edge", data = edge });
+                            }
+                        }
                         break;
                 }
             }
 
             foreach (var diag in diagnostics)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "diagnostic", data = diag });
+            {
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "diagnostic", data = diag });
+            }
+        }
 
-            return sb.ToString().TrimEnd();
+        private static void StreamDepsNdjson(
+            CliNdjsonWriter writer,
+            string statusLabel,
+            CliExitCode exitCode,
+            DepsMode mode,
+            bool includeHeuristics,
+            object summaryObj,
+            AssetDependencyGraph graph,
+            AssetGraphNode? targetNode,
+            AssetReferencesSnapshot assetReferences,
+            IReadOnlyList<AssetDependencyEdge> directDeps,
+            IReadOnlyList<AssetGraphNode> transitiveDeps,
+            IReadOnlyList<AssetDependencyEdge> directConsumers,
+            IReadOnlyList<AssetGraphNode> transitiveConsumers,
+            IReadOnlyList<DependencyReferencePath> referencePaths,
+            IReadOnlyList<AssetGraphNode> orphans,
+            IReadOnlyList<SharedResourceInfo> shared,
+            IReadOnlyList<AssetDependencyEdge> broken,
+            List<AssetNodeGroup> groupings,
+            List<CliDiagnosticEntry> diagnostics,
+            CancellationToken cancellationToken)
+        {
+            if (targetNode != null)
+            {
+                writer.WriteRecord("target", targetNode);
+                foreach (var reference in assetReferences.References)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRecord("reference", reference);
+                }
+                foreach (var reference in assetReferences.ReferencedBy)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRecord("referencedBy", reference);
+                }
+                foreach (var edge in directDeps)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRecord("directDependency", edge);
+                }
+                foreach (var node in transitiveDeps)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRecord("transitiveDependency", node);
+                }
+                foreach (var edge in directConsumers)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRecord("directConsumer", edge);
+                }
+                foreach (var node in transitiveConsumers)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRecord("transitiveConsumer", node);
+                }
+                foreach (var path in referencePaths)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    writer.WriteRecord("referencePath", path);
+                }
+            }
+            else
+            {
+                switch (mode)
+                {
+                    case DepsMode.Orphans:
+                        foreach (var node in orphans)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRecord("orphan", node);
+                        }
+                        break;
+                    case DepsMode.Shared:
+                        foreach (var item in shared)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRecord("sharedResource", item);
+                        }
+                        break;
+                    case DepsMode.Broken:
+                        foreach (var edge in broken)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRecord("brokenEdge", edge);
+                        }
+                        break;
+                    case DepsMode.Groupings:
+                        foreach (var group in groupings)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRecord("group", group);
+                        }
+                        break;
+                    default:
+                        foreach (var node in graph.Nodes.OrderBy(static n => n.Key))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            writer.WriteRecord("node", node);
+                        }
+                        for (int i = 0; i < graph.Edges.Count; i++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var edge = graph.Edges[i];
+                            if (includeHeuristics || edge.EvidenceKind != DependencyEvidenceKind.HeuristicMatch)
+                            {
+                                writer.WriteRecord("edge", edge);
+                            }
+                        }
+                        break;
+                }
+            }
+
+            foreach (var diag in diagnostics)
+            {
+                writer.WriteRecord("diagnostic", diag);
+            }
+
+            writer.WriteSummary(
+                new
+                {
+                    mode = targetNode != null ? "target" : mode.ToString().ToLowerInvariant(),
+                    includeHeuristics,
+                    summary = summaryObj
+                },
+                command: "deps",
+                status: statusLabel,
+                exitCode: (int)exitCode);
         }
 
         private static string RenderDepsSummary(
@@ -2190,16 +2533,15 @@ namespace AssetStudio.CLI
             return CliStructuredJson.SerializeIndented(payload);
         }
 
-        private static string RenderImpactJsonl(
+        private static void StreamImpactJsonl(
+            CliNdjsonWriter writer,
             string statusLabel,
             bool includeHeuristics,
             AssetImpactReport report,
-            List<CliDiagnosticEntry> diagnostics)
+            List<CliDiagnosticEntry> diagnostics,
+            CancellationToken cancellationToken)
         {
-            var sb = new StringBuilder();
-            void WriteLineObj(object obj) => sb.AppendLine(CliStructuredJson.SerializeCompact(obj));
-
-            WriteLineObj(new
+            writer.WriteRawLine(new
             {
                 schemaVersion = CliStructuredJson.CurrentSchemaVersion,
                 recordType = "summary",
@@ -2219,21 +2561,103 @@ namespace AssetStudio.CLI
             });
 
             foreach (var node in report.TargetNodes)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "target", data = node });
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "target", data = node });
+            }
             foreach (var node in report.ProvenDirectConsumers)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "provenDirectConsumer", data = node });
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "provenDirectConsumer", data = node });
+            }
             foreach (var node in report.ProvenTransitiveConsumers)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "provenTransitiveConsumer", data = node });
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "provenTransitiveConsumer", data = node });
+            }
             foreach (var edge in report.HeuristicAssociations)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "heuristicAssociation", data = edge });
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "heuristicAssociation", data = edge });
+            }
             foreach (var node in report.SelectiveExportClosure)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "selectiveExportClosure", data = node });
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "selectiveExportClosure", data = node });
+            }
             foreach (var warning in report.AmbiguousOrBrokenWarnings)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "warning", data = warning });
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "warning", data = warning });
+            }
             foreach (var diag in diagnostics)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "diagnostic", data = diag });
+            {
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "diagnostic", data = diag });
+            }
+        }
 
-            return sb.ToString().TrimEnd();
+        private static void StreamImpactNdjson(
+            CliNdjsonWriter writer,
+            string statusLabel,
+            CliExitCode exitCode,
+            bool includeHeuristics,
+            AssetImpactReport report,
+            List<CliDiagnosticEntry> diagnostics,
+            CancellationToken cancellationToken)
+        {
+            foreach (var node in report.TargetNodes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("target", node);
+            }
+            foreach (var node in report.ProvenDirectConsumers)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("provenDirectConsumer", node);
+            }
+            foreach (var node in report.ProvenTransitiveConsumers)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("provenTransitiveConsumer", node);
+            }
+            foreach (var edge in report.HeuristicAssociations)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("heuristicAssociation", edge);
+            }
+            foreach (var node in report.SelectiveExportClosure)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("selectiveExportClosure", node);
+            }
+            foreach (var warning in report.AmbiguousOrBrokenWarnings)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("warning", warning);
+            }
+            foreach (var diag in diagnostics)
+            {
+                writer.WriteRecord("diagnostic", diag);
+            }
+
+            writer.WriteSummary(
+                new
+                {
+                    includeHeuristics,
+                    operation = report.Operation,
+                    targetCount = report.Targets.Count,
+                    provenDirectConsumerCount = report.ProvenDirectConsumers.Count,
+                    provenTransitiveConsumerCount = report.ProvenTransitiveConsumers.Count,
+                    heuristicAssociationCount = report.HeuristicAssociations.Count,
+                    affectedExternalFiles = report.AffectedExternalFiles,
+                    directReferenceFilesRequiringRewrite = report.DirectReferenceFilesRequiringRewrite,
+                    selectiveExportClosureCount = report.SelectiveExportClosure.Count,
+                    warningCount = report.AmbiguousOrBrokenWarnings.Count,
+                    operationGuidance = report.OperationGuidance
+                },
+                command: "impact",
+                status: statusLabel,
+                exitCode: (int)exitCode);
         }
 
         private static string RenderCompareJson(
@@ -2284,15 +2708,69 @@ namespace AssetStudio.CLI
             return CliStructuredJson.SerializeIndented(payload);
         }
 
-        private static string RenderCompareJsonl(
+        private static IEnumerable<SnapshotFileDiffEntry> EnumerateFilteredFileDiffs(
             SnapshotBuildComparisonReport report,
-            List<SnapshotFileDiffEntry> fileDiffs,
-            List<SnapshotAssetDiffEntry> assetDiffs)
+            bool onlyChanges)
         {
-            var sb = new StringBuilder();
-            void WriteLineObj(object obj) => sb.AppendLine(CliStructuredJson.SerializeCompact(obj));
+            for (int i = 0; i < report.FileDiffs.Count; i++)
+            {
+                var f = report.FileDiffs[i];
+                if (!onlyChanges || f.ChangeKind != SnapshotFileChangeKind.Unchanged)
+                {
+                    yield return f;
+                }
+            }
+        }
 
-            WriteLineObj(new
+        private static IEnumerable<SnapshotAssetDiffEntry> EnumerateFilteredAssetDiffs(
+            SnapshotBuildComparisonReport report,
+            bool onlyChanges,
+            HashSet<SnapshotAssetChangeKind> changeKinds)
+        {
+            for (int i = 0; i < report.AssetDiffs.Count; i++)
+            {
+                var d = report.AssetDiffs[i];
+                if (onlyChanges
+                    && (d.ChangeKind == SnapshotAssetChangeKind.UnchangedContentVerified
+                        || d.ChangeKind == SnapshotAssetChangeKind.UnchangedMetadataOnly))
+                {
+                    continue;
+                }
+
+                if (changeKinds.Count > 0 && !changeKinds.Contains(d.ChangeKind))
+                {
+                    continue;
+                }
+
+                yield return d;
+            }
+        }
+
+        private static void StreamCompareJsonl(
+            CliNdjsonWriter writer,
+            SnapshotBuildComparisonReport report,
+            bool onlyChanges,
+            HashSet<SnapshotAssetChangeKind> changeKinds,
+            out int emittedFileDiffCount,
+            out int emittedAssetDiffCount,
+            CancellationToken cancellationToken)
+        {
+            int fileCount = 0;
+            foreach (var _ in EnumerateFilteredFileDiffs(report, onlyChanges))
+            {
+                fileCount++;
+            }
+
+            int assetCount = 0;
+            foreach (var _ in EnumerateFilteredAssetDiffs(report, onlyChanges, changeKinds))
+            {
+                assetCount++;
+            }
+
+            emittedFileDiffCount = fileCount;
+            emittedAssetDiffCount = assetCount;
+
+            writer.WriteRawLine(new
             {
                 schemaVersion = CliStructuredJson.CurrentSchemaVersion,
                 recordType = "summary",
@@ -2315,16 +2793,78 @@ namespace AssetStudio.CLI
                 renamedCount = report.RenamedCount,
                 movedCount = report.MovedCount,
                 repackagedCount = report.RepackagedCount,
-                emittedFileDiffCount = fileDiffs.Count,
-                emittedAssetDiffCount = assetDiffs.Count
+                emittedFileDiffCount = fileCount,
+                emittedAssetDiffCount = assetCount
             });
 
-            foreach (var fileDiff in fileDiffs)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "fileDiff", data = fileDiff });
-            foreach (var assetDiff in assetDiffs)
-                WriteLineObj(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "assetDiff", data = assetDiff });
+            foreach (var fileDiff in EnumerateFilteredFileDiffs(report, onlyChanges))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "fileDiff", data = fileDiff });
+            }
 
-            return sb.ToString().TrimEnd();
+            foreach (var assetDiff in EnumerateFilteredAssetDiffs(report, onlyChanges, changeKinds))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRawLine(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, recordType = "assetDiff", data = assetDiff });
+            }
+        }
+
+        private static void StreamCompareNdjson(
+            CliNdjsonWriter writer,
+            SnapshotBuildComparisonReport report,
+            bool onlyChanges,
+            HashSet<SnapshotAssetChangeKind> changeKinds,
+            out int emittedFileDiffCount,
+            out int emittedAssetDiffCount,
+            CancellationToken cancellationToken)
+        {
+            int fileCount = 0;
+            foreach (var fileDiff in EnumerateFilteredFileDiffs(report, onlyChanges))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("fileDiff", fileDiff);
+                fileCount++;
+            }
+
+            int assetCount = 0;
+            foreach (var assetDiff in EnumerateFilteredAssetDiffs(report, onlyChanges, changeKinds))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.WriteRecord("assetDiff", assetDiff);
+                assetCount++;
+            }
+
+            emittedFileDiffCount = fileCount;
+            emittedAssetDiffCount = assetCount;
+
+            writer.WriteSummary(
+                new
+                {
+                    baselineSnapshotId = report.BaselineSnapshotId,
+                    targetSnapshotId = report.TargetSnapshotId,
+                    baselineEngineVersion = report.BaselineEngineVersion,
+                    targetEngineVersion = report.TargetEngineVersion,
+                    baselineIncludesContentHashes = report.BaselineIncludesContentHashes,
+                    targetIncludesContentHashes = report.TargetIncludesContentHashes,
+                    addedFilesCount = report.AddedFilesCount,
+                    removedFilesCount = report.RemovedFilesCount,
+                    modifiedFilesCount = report.ModifiedFilesCount,
+                    unchangedFilesCount = report.UnchangedFilesCount,
+                    unchangedContentVerifiedCount = report.UnchangedContentVerifiedCount,
+                    unchangedMetadataOnlyCount = report.UnchangedMetadataOnlyCount,
+                    modifiedCount = report.ModifiedCount,
+                    addedCount = report.AddedCount,
+                    removedCount = report.RemovedCount,
+                    renamedCount = report.RenamedCount,
+                    movedCount = report.MovedCount,
+                    repackagedCount = report.RepackagedCount,
+                    emittedFileDiffCount = fileCount,
+                    emittedAssetDiffCount = assetCount
+                },
+                command: "compare",
+                status: "Completed",
+                exitCode: (int)CliExitCode.Success);
         }
 
         private static string RenderCompareCsv(List<SnapshotAssetDiffEntry> assetDiffs)
@@ -2374,6 +2914,36 @@ namespace AssetStudio.CLI
                 sb.AppendLine($"Filtered view: {fileDiffs.Count} file diff(s), {assetDiffs.Count} asset diff(s)");
             }
             return sb.ToString().TrimEnd();
+        }
+
+        private static void EmitStreamingOutput(
+            Action<CliNdjsonWriter> streamAction,
+            string? outputPath,
+            string formatName,
+            string commandName,
+            TextWriter stdout,
+            TextWriter stderr,
+            List<CliManifestOutputFile> outputs)
+        {
+            if (!string.IsNullOrWhiteSpace(outputPath))
+            {
+                var written = CliWritePolicy.WriteStreamingFile(
+                    outputPath,
+                    stream =>
+                    {
+                        using var writer = new CliNdjsonWriter(stream, CliStructuredJson.Compact, leaveOpen: true);
+                        streamAction(writer);
+                    },
+                    role: "primary",
+                    format: formatName);
+                outputs.Add(written);
+                stderr.WriteLine($"Wrote '{commandName}' ({formatName}) output to: {written.Path}");
+            }
+            else
+            {
+                using var writer = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+                streamAction(writer);
+            }
         }
 
         private static void EmitRenderedOutput(
@@ -2434,8 +3004,15 @@ namespace AssetStudio.CLI
             return (int)CliExitCode.InvalidArguments;
         }
 
-        private static bool TryParseFormat(string raw, bool allowJsonl, bool allowCsv, TextWriter stderr, out StructuredFormat format)
+        private static bool TryParseFormat(
+            string raw,
+            bool allowJsonl,
+            bool allowCsv,
+            TextWriter stderr,
+            out StructuredFormat format,
+            bool allowNdjson = false)
         {
+            bool ndjsonAllowed = allowNdjson || allowJsonl;
             switch (raw.ToLowerInvariant())
             {
                 case "summary":
@@ -2448,6 +3025,9 @@ namespace AssetStudio.CLI
                 case "jsonl" when allowJsonl:
                     format = StructuredFormat.Jsonl;
                     return true;
+                case "ndjson" when ndjsonAllowed:
+                    format = StructuredFormat.Ndjson;
+                    return true;
                 case "csv" when allowCsv:
                     format = StructuredFormat.Csv;
                     return true;
@@ -2455,6 +3035,7 @@ namespace AssetStudio.CLI
                     format = StructuredFormat.Summary;
                     var supported = new List<string> { "summary", "json" };
                     if (allowJsonl) supported.Add("jsonl");
+                    if (ndjsonAllowed) supported.Add("ndjson");
                     if (allowCsv) supported.Add("csv");
                     stderr.WriteLine($"Error: unsupported --format '{raw}'. Supported: {string.Join(", ", supported)}.");
                     return false;
@@ -2571,7 +3152,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("  --grouping <kinds>            Grouping filter for --mode groupings (hierarchy|material|skeleton|scene|prefab|container|all)");
             writer.WriteLine("  --min-consumers <n>           Minimum consumer count for --mode shared (default: 2)");
             writer.WriteLine("  --include-heuristics          Include heuristic associations in addition to proven edges");
-            writer.WriteLine("  --format <fmt>                summary | json | jsonl (default: summary)");
+            writer.WriteLine("  --format <fmt>                summary | json | jsonl | ndjson (default: summary)");
             writer.WriteLine("  --output, -o <file>           Write formatted output to file (fails with code 5 if file exists)");
             writer.WriteLine("  --allow-overwrite, --force    Allow replacing existing --output / --manifest-out files");
             writer.WriteLine("  --manifest-out <file>         Write reproducible run manifest JSON (hashes, options, counts)");
@@ -2598,7 +3179,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("  --type <ClassID>              Select target assets matching Unity ClassID (e.g. Material, Texture2D)");
             writer.WriteLine("  --operation <op>              modify | replace | remove | change-identity (default: modify)");
             writer.WriteLine("  --include-heuristics          Compute heuristic associations (kept strictly separate from proven consumers)");
-            writer.WriteLine("  --format <fmt>                summary | json | jsonl (default: summary)");
+            writer.WriteLine("  --format <fmt>                summary | json | jsonl | ndjson (default: summary)");
             writer.WriteLine("  --output, -o <file>           Write formatted output to file");
             writer.WriteLine("  --allow-overwrite, --force    Allow replacing existing --output / --manifest-out files");
             writer.WriteLine("  --manifest-out <file>         Write reproducible run manifest JSON");
@@ -2635,7 +3216,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("  --content-hashes              Compute SHA-256 content hashes for all assets (default: metadata-only)");
             writer.WriteLine("  --incremental <prev.json>     Reuse unchanged file entries from an existing snapshot");
             writer.WriteLine("  --read-profile <name>         Optional read profile tag stored in the snapshot");
-            writer.WriteLine("  --format <fmt>                summary | json (controls stdout report; default: summary)");
+            writer.WriteLine("  --format <fmt>                summary | json | ndjson (controls stdout report; default: summary)");
             writer.WriteLine("  --allow-overwrite, --force    Allow replacing existing --output / --manifest-out files");
             writer.WriteLine("  --manifest-out <file>         Write reproducible run manifest JSON");
             writer.WriteLine("  --continue-on-error           Continue on failed/missing inputs when multiple inputs are supplied");
@@ -2655,7 +3236,7 @@ namespace AssetStudio.CLI
             writer.WriteLine();
             writer.WriteLine("Options:");
             writer.WriteLine("  --input, -i <snapshot.json>   Portable snapshot JSON file to validate");
-            writer.WriteLine("  --format <fmt>                summary | json (default: summary)");
+            writer.WriteLine("  --format <fmt>                summary | json | ndjson (default: summary)");
             writer.WriteLine("  --output, -o <file>           Write verification output to file");
             writer.WriteLine("  --allow-overwrite, --force    Allow replacing existing --output / --manifest-out files");
             writer.WriteLine("  --manifest-out <file>         Write reproducible run manifest JSON");
@@ -2679,7 +3260,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("  --only-changes                Exclude unchanged files and assets from emitted diffs");
             writer.WriteLine("  --change-kind <kinds>         Filter asset diffs by change kind (comma-separated or repeatable)");
             writer.WriteLine("                                Values: UnchangedContentVerified, UnchangedMetadataOnly, Modified, Added, Removed, Renamed, Moved, Repackaged");
-            writer.WriteLine("  --format <fmt>                summary | json | jsonl | csv (default: summary)");
+            writer.WriteLine("  --format <fmt>                summary | json | jsonl | ndjson | csv (default: summary)");
             writer.WriteLine("  --output, -o <file>           Write comparison output to file");
             writer.WriteLine("  --allow-overwrite, --force    Allow replacing existing --output / --manifest-out files");
             writer.WriteLine("  --manifest-out <file>         Write reproducible run manifest JSON");

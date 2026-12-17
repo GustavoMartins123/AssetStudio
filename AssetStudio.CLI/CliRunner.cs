@@ -38,6 +38,7 @@ namespace AssetStudio.CLI
             Text,
             Json,
             Jsonl,
+            Ndjson,
             Csv
         }
 
@@ -110,6 +111,8 @@ namespace AssetStudio.CLI
                 }
                 else if (CliExternalMiddlewareCommands.TryPrintCommandHelp(command, stdout)
                     || CliPluginCommands.TryPrintCommandHelp(command, stdout)
+                    || CliProfileCommands.TryPrintCommandHelp(command, stdout)
+                    || CliRecipeRunner.TryPrintCommandHelp(command, stdout)
                     || CliTransactionalEditCommands.TryPrintCommandHelp(command, stdout)
                     || CliDiagnosticReportCommands.TryPrintCommandHelp(command, stdout))
                 {
@@ -130,6 +133,16 @@ namespace AssetStudio.CLI
             if (CliPluginCommands.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int pluginsExitCode))
             {
                 return pluginsExitCode;
+            }
+
+            if (CliProfileCommands.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int profilesExitCode))
+            {
+                return profilesExitCode;
+            }
+
+            if (CliRecipeRunner.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int recipeExitCode))
+            {
+                return recipeExitCode;
             }
 
             if (CliTransactionalEditCommands.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int txEditExitCode))
@@ -334,9 +347,40 @@ namespace AssetStudio.CLI
                         stdout.WriteLine(JsonSerializer.Serialize(payload, JsonIndentedOptions));
                         break;
                     case OutputFormat.Jsonl:
-                        foreach (var row in rows)
+                        using (var jsonlWriter = new CliNdjsonWriter(stdout, JsonCompactOptions, leaveOpen: true))
                         {
-                            stdout.WriteLine(JsonSerializer.Serialize(row, JsonCompactOptions));
+                            foreach (var row in rows)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                jsonlWriter.WriteRawLine(row);
+                            }
+                        }
+                        break;
+                    case OutputFormat.Ndjson:
+                        using (var ndjsonWriter = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true))
+                        {
+                            foreach (var row in rows)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                ndjsonWriter.WriteRecord("file", row);
+                            }
+                            ndjsonWriter.WriteSummary(
+                                new
+                                {
+                                    rootPath = scanResult.RootPath,
+                                    totalFiles = scanResult.TotalFiles,
+                                    totalBytes = scanResult.TotalBytes,
+                                    unityBundleCount = scanResult.UnityBundleCount,
+                                    serializedFileCount = scanResult.SerializedFileCount,
+                                    resourceFileCount = scanResult.ResourceFileCount,
+                                    encryptedFileCount = scanResult.EncryptedFileCount,
+                                    otherFileCount = scanResult.OtherFileCount,
+                                    errorCount = scanResult.ErrorCount,
+                                    coveragePercent = scanResult.CoveragePercent
+                                },
+                                command: "scan",
+                                status: "Completed",
+                                exitCode: ExitSuccess);
                         }
                         break;
                     case OutputFormat.Csv:
@@ -523,6 +567,61 @@ namespace AssetStudio.CLI
                 LoadPath(assetsManager, targetPath, cancellationToken);
 
                 var types = typeFilter.HasValue ? new HashSet<ClassIDType> { typeFilter.Value } : null;
+                if (format == OutputFormat.Ndjson)
+                {
+                    using var ndjsonWriter = new CliNdjsonWriter(stdout, CliStructuredJson.Compact, leaveOpen: true);
+                    long count = 0;
+                    foreach (var item in SelectAssets(assetsManager, types, nameFilter, fileFilter, pathId, cancellationToken, displayAll, includeFullSize: true))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var row = new ListAssetRow(
+                            item.PathID,
+                            item.TypeString,
+                            (int)item.Type,
+                            item.Name,
+                            item.Container,
+                            item.Handle!.SerializedFileName,
+                            item.Size,
+                            item.Handle.UnityVersion,
+                            item.Handle.OriginalPath,
+                            item.FullSize);
+                        ndjsonWriter.WriteRecord("asset", row);
+                        count++;
+                    }
+                    ndjsonWriter.WriteSummary(
+                        new
+                        {
+                            count,
+                            input = targetPath
+                        },
+                        command: "list",
+                        status: "Completed",
+                        exitCode: ExitSuccess);
+                    return ExitSuccess;
+                }
+
+                if (format == OutputFormat.Jsonl)
+                {
+                    using var jsonlWriter = new CliNdjsonWriter(stdout, JsonCompactOptions, leaveOpen: true);
+                    foreach (var item in SelectAssets(assetsManager, types, nameFilter, fileFilter, pathId, cancellationToken, displayAll, includeFullSize: true))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var row = new ListAssetRow(
+                            item.PathID,
+                            item.TypeString,
+                            (int)item.Type,
+                            item.Name,
+                            item.Container,
+                            item.Handle!.SerializedFileName,
+                            item.Size,
+                            item.Handle.UnityVersion,
+                            item.Handle.OriginalPath,
+                            item.FullSize);
+                        jsonlWriter.WriteRawLine(row);
+                    }
+                    return ExitSuccess;
+                }
+
                 var rows = SelectAssets(assetsManager, types, nameFilter, fileFilter, pathId, cancellationToken, displayAll, includeFullSize: true)
                     .Select(item => new ListAssetRow(
                         item.PathID,
@@ -556,13 +655,6 @@ namespace AssetStudio.CLI
                         break;
                     case OutputFormat.Json:
                         stdout.WriteLine(JsonSerializer.Serialize(new { schemaVersion = CliStructuredJson.CurrentSchemaVersion, count = rows.Count, assets = rows }, JsonIndentedOptions));
-                        break;
-                    case OutputFormat.Jsonl:
-                        foreach (var row in rows)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            stdout.WriteLine(JsonSerializer.Serialize(row, JsonCompactOptions));
-                        }
                         break;
                     case OutputFormat.Csv:
                         stdout.WriteLine("pathId,type,classId,name,container,sourceFile,byteSize,unityVersion,originalPath,fullSize");
@@ -1387,6 +1479,9 @@ namespace AssetStudio.CLI
                 case "jsonl" when allowStructuredTables:
                     format = OutputFormat.Jsonl;
                     return true;
+                case "ndjson" when allowStructuredTables:
+                    format = OutputFormat.Ndjson;
+                    return true;
                 case "csv" when allowStructuredTables:
                     format = OutputFormat.Csv;
                     return true;
@@ -1483,14 +1578,16 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             CliExternalMiddlewareCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI plugins <list|inspect|verify|enable|disable|run> [options]");
+            CliProfileCommands.WriteUsageSummary(writer);
+            CliRecipeRunner.WriteUsageSummary(writer);
             CliTransactionalEditCommands.WriteUsageSummary(writer);
             CliDiagnosticReportCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
             writer.WriteLine($"  AssetStudio.CLI {CliSceneExport.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {ObjectExportUsage}");
             writer.WriteLine($"  AssetStudio.CLI {ExtractBundleUsage}");
-            writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|csv] [--json]");
-            writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <text>] [--file <name or source path>] [--path-id <id>] [--exportable] [--format text|json|jsonl|csv] [--json]");
+            writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|ndjson|csv] [--json]");
+            writer.WriteLine("  AssetStudio.CLI list <path> [--type <ClassID>] [--filter <text>] [--file <name or source path>] [--path-id <id>] [--exportable] [--format text|json|jsonl|ndjson|csv] [--json]");
             writer.WriteLine("  AssetStudio.CLI inspect <path> --path-id <id> [--file <name or source path>] [--format text|json] [--json]");
             writer.WriteLine("  AssetStudio.CLI export <path> --output <dir> [--filter <substring>] [--file <serialized file name> --path-id <id>] [--type <type>[,<type>...]|all] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--audio-mode wav|preserve] [--assemblies <Managed folder>] [--format text|json] [--json] [--report <json file>] [--dry-run]");
             writer.WriteLine($"  AssetStudio.CLI {CliBatchExportCommand.Usage}");
