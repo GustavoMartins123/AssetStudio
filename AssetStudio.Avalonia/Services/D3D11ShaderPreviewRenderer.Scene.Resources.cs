@@ -2780,6 +2780,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 using (_device.EnterContextScope())
                 {
+                    _gpuProfiler?.Dispose();
                     DisposeShadowResources();
                     DisposeEnvironmentResources();
                     DisposeFallbackPbrResources();

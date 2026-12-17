@@ -1129,6 +1129,22 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         Assert.Equal("1 real shader (1 mat) · loading...", singular);
     }
 
+    [Theory]
+    [InlineData("Standard", true, 0.03310477f)]
+    [InlineData("", false, 0.2f)]
+    [InlineData("Custom/Standard", false, 0.2f)]
+    [InlineData("Universal Render Pipeline/Lit", false, 0.2f)]
+    [InlineData("HDRP/Lit", false, 0.2f)]
+    public void FallbackPbrMaterialData_ConvertsMetallicOnlyForBuiltInStandard(string shaderName, bool standard, float expected)
+    {
+        var item = new Scene3DRenderItem { ShaderName = shaderName, Metallic = 0.2f };
+        var data = MainWindow.BuildFallbackPbrMaterialDataForTest(item);
+
+        Assert.Equal(standard, data.IsUnityStandard);
+        Assert.Equal(expected, data.ResolveMetallic(builtIn: true), 6);
+        Assert.Equal(0.2f, data.ResolveMetallic(builtIn: false));
+    }
+
     [Fact]
     public void FallbackPbrMaterialData_DisablesVertexColorForStandardPbr_AndEnablesAutoAlphaClipOnlyForCutoutOrFoliage()
     {

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -34,7 +35,7 @@ internal readonly record struct VulkanDeviceStats(
 /// off-frame DXBC/GLSL translation, batched command recording with render-pass coalescing,
 /// real capability-gated bindless descriptor indexing, and Multi-Draw Indirect.
 /// </summary>
-internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
+internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 {
     private const uint SpirVHeaderMagic = 0x07230203u;
     private const int DummyBufferBytes = 65536;
@@ -44,6 +45,11 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly VulkanContext _context;
     private readonly DeviceDispatch _dev;
     internal string AdapterName => _caps.DeviceName;
+    internal GpuFrameProfiler? ActiveProfiler
+    {
+        get => _context.ActiveProfiler;
+        set => _context.ActiveProfiler = value;
+    }
     private readonly List<VulkanCommandLane> _recorders = new();
     private VulkanCommandLane? _computeLane;
     private List<(ulong Pool, ulong Set)>? _pendingComputeSets;
@@ -650,6 +656,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
     {
+        ActiveProfiler?.RecordUpload(initialData.Length);
         if (initialData.Length <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(initialData), "Buffer byte length must be positive.");
@@ -673,6 +680,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
     {
+        ActiveProfiler?.RecordUpload(data.Length);
         WaitForCompute();
         var res = GetBuffer(buffer);
         if (data.Length <= 0)
@@ -920,6 +928,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default)
     {
+        ActiveProfiler?.RecordUpload(initialData.Length);
         var res = CreateTextureResourceInternal(desc, initialData, subresources);
         int id = _nextHandleId++;
         _textures.Add(id, res);
@@ -1350,6 +1359,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
     {
+        ActiveProfiler?.RecordUpload(pixels.Length);
         FlushPendingCommands();
         var tex = GetTexture(texture);
         int w = Math.Max(1, tex.Desc.Width >> mipLevel);
@@ -2729,6 +2739,7 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data)
     {
+        ActiveProfiler?.RecordUpload(checked(data.Length * sizeof(uint)));
         var args = _indirectBuffers[argsBuffer.Id];
         if (data.IsEmpty || data.Length % 5 != 0 || data.Length / 5 > args.Capacity)
             throw new ArgumentException("Expected complete VkDrawIndexedIndirectCommand records within buffer capacity.", nameof(data));
@@ -3795,8 +3806,14 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
 
             if (format == PreviewTextureFormat.Rgba8Unorm && readSource.Format.VkFormat == VK_FORMAT_R8G8B8A8_UNORM)
             {
+                var profiler = ActiveProfiler is { IsFinalCopy: true } active ? active : null;
                 CopyImageToStagingBuffer(readSource, width, height, 4, VK_IMAGE_ASPECT_COLOR_BIT, out int rgbaBytes);
+                long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
                 new ReadOnlySpan<byte>(_readbackMappedPtr, rgbaBytes).CopyTo(destination);
+                if (profiler != null)
+                {
+                    profiler.CpuCopyMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                }
                 return;
             }
 
@@ -3874,7 +3891,10 @@ internal sealed unsafe class VulkanPreviewDevice : IShaderPreviewDevice
         EndActiveRenderPass();
         _context.TransitionImageLayout(cmd, src.Image, src.Format.AspectMask, src.CurrentLayout,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)src.Desc.MipLevels, src.ArrayLayers);
+        var profiler = ActiveProfiler is { IsFinalCopy: true } active ? active : null;
+        profiler?.BeginTransfer(byteCount);
         _dev.CmdCopyImageToBuffer(cmd, src.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _readbackBuffer, 1, &region);
+        profiler?.EndTransfer();
         src.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         FlushPendingCommands();
     }

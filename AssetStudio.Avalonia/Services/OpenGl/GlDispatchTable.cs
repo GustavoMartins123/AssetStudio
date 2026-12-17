@@ -288,6 +288,10 @@ internal sealed unsafe class GlDispatchTable
 
     // Buffers
     internal readonly delegate* unmanaged<int, uint*, void> GenBuffers;
+    internal readonly delegate* unmanaged<int, uint*, void> GenQueries;
+    internal readonly delegate* unmanaged<int, uint*, void> DeleteQueries;
+    internal readonly delegate* unmanaged<uint, uint, void> QueryCounter;
+    internal readonly delegate* unmanaged<uint, uint, ulong*, void> GetQueryObjectui64v;
     internal readonly delegate* unmanaged<int, uint*, void> DeleteBuffers;
     internal readonly delegate* unmanaged<uint, uint, void> BindBuffer;
     internal readonly delegate* unmanaged<uint, nint, void*, uint, void> BufferData;
@@ -442,6 +446,10 @@ internal sealed unsafe class GlDispatchTable
         ClearTexImage = (delegate* unmanaged<uint, int, uint, uint, void*, void>)LoadOptional("glClearTexImage");
 
         GenBuffers = (delegate* unmanaged<int, uint*, void>)LoadRequired("glGenBuffers");
+        GenQueries = (delegate* unmanaged<int, uint*, void>)LoadOptional("glGenQueries");
+        DeleteQueries = (delegate* unmanaged<int, uint*, void>)LoadOptional("glDeleteQueries");
+        QueryCounter = (delegate* unmanaged<uint, uint, void>)LoadOptional("glQueryCounter");
+        GetQueryObjectui64v = (delegate* unmanaged<uint, uint, ulong*, void>)LoadOptional("glGetQueryObjectui64v");
         DeleteBuffers = (delegate* unmanaged<int, uint*, void>)LoadRequired("glDeleteBuffers");
         BindBuffer = (delegate* unmanaged<uint, uint, void>)LoadRequired("glBindBuffer");
         BufferData = (delegate* unmanaged<uint, nint, void*, uint, void>)LoadRequired("glBufferData");

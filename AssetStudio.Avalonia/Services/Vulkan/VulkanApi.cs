@@ -63,6 +63,9 @@ internal static unsafe class VulkanApi
     internal const uint VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5;
     internal const uint VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE = 6;
     internal const uint VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8;
+    internal const uint VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11;
+    internal const uint VK_QUERY_TYPE_TIMESTAMP = 2;
+    internal const uint VK_QUERY_RESULT_64_BIT = 1;
     internal const uint VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO = 15;
@@ -716,6 +719,11 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, ulong, ulong, uint, VkBufferCopy*, void> CmdCopyBuffer;
         internal readonly delegate* unmanaged<nint, ulong, ulong, uint, uint, VkBufferImageCopy*, void> CmdCopyBufferToImage;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, VkBufferImageCopy*, void> CmdCopyImageToBuffer;
+        internal readonly delegate* unmanaged<nint, VkQueryPoolCreateInfo*, void*, ulong*, int> CreateQueryPool;
+        internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyQueryPool;
+        internal readonly delegate* unmanaged<nint, ulong, uint, uint, void> CmdResetQueryPool;
+        internal readonly delegate* unmanaged<nint, uint, ulong, uint, void> CmdWriteTimestamp;
+        internal readonly delegate* unmanaged<nint, ulong, uint, uint, nuint, void*, ulong, uint, int> GetQueryPoolResults;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageCopy*, void> CmdCopyImage;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageBlit*, uint, void> CmdBlitImage;
         internal readonly delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageResolve*, void> CmdResolveImage;
@@ -829,6 +837,11 @@ internal static unsafe class VulkanApi
             CmdCopyBuffer = (delegate* unmanaged<nint, ulong, ulong, uint, VkBufferCopy*, void>)Load("vkCmdCopyBuffer");
             CmdCopyBufferToImage = (delegate* unmanaged<nint, ulong, ulong, uint, uint, VkBufferImageCopy*, void>)Load("vkCmdCopyBufferToImage");
             CmdCopyImageToBuffer = (delegate* unmanaged<nint, ulong, uint, ulong, uint, VkBufferImageCopy*, void>)Load("vkCmdCopyImageToBuffer");
+            CreateQueryPool = (delegate* unmanaged<nint, VkQueryPoolCreateInfo*, void*, ulong*, int>)Load("vkCreateQueryPool");
+            DestroyQueryPool = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyQueryPool");
+            CmdResetQueryPool = (delegate* unmanaged<nint, ulong, uint, uint, void>)Load("vkCmdResetQueryPool");
+            CmdWriteTimestamp = (delegate* unmanaged<nint, uint, ulong, uint, void>)Load("vkCmdWriteTimestamp");
+            GetQueryPoolResults = (delegate* unmanaged<nint, ulong, uint, uint, nuint, void*, ulong, uint, int>)Load("vkGetQueryPoolResults");
             CmdCopyImage = (delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageCopy*, void>)Load("vkCmdCopyImage");
             CmdBlitImage = (delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageBlit*, uint, void>)Load("vkCmdBlitImage");
             CmdResolveImage = (delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, VkImageResolve*, void>)Load("vkCmdResolveImage");
@@ -1930,6 +1943,17 @@ internal static unsafe class VulkanApi
         public uint SType;
         public void* PNext;
         public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkQueryPoolCreateInfo
+    {
+        public uint SType;
+        public void* PNext;
+        public uint Flags;
+        public uint QueryType;
+        public uint QueryCount;
+        public uint PipelineStatistics;
     }
 
     [StructLayout(LayoutKind.Sequential)]

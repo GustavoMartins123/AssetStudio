@@ -34,6 +34,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int renderQueue)
         {
             public FallbackPbrMaterialData Data { get; } = data;
+            public float Metallic { get; } = data.ResolveMetallic(builtIn: false);
+            public float StandardMetallic { get; } = data.ResolveMetallic(builtIn: true);
             public ShaderPreviewRenderer.GpuTexture BaseMap { get; } = baseMap;
             public ShaderPreviewRenderer.GpuTexture NormalMap { get; } = normalMap;
             public ShaderPreviewRenderer.GpuTexture MaskMap { get; } = maskMap;
@@ -840,6 +842,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool isMirrored)
         {
             var flags = material.StaticFlags;
+            bool standard = frameCtx.UseBuiltInStandard && material.Data is
+                { IsUnityStandard: true, IsWater: false, IsToon: false, IsUnlit: false };
+            if (standard)
+            {
+                flags |= FallbackSurfaceFlags.BuiltInStandard;
+            }
             if (frameCtx.ShadowActive && draw.ReceiveShadows != 0)
             {
                 flags |= FallbackSurfaceFlags.ReceiveShadows;
@@ -890,7 +898,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 EmissionColor = emissionColor,
                 UvScaleOffset = uvSt,
                 PbrParams = new NumericsVector4(
-                    Math.Clamp(data.Metallic, 0f, 1f),
+                    standard ? material.StandardMetallic : material.Metallic,
                     Math.Clamp(data.Smoothness, 0f, 1f),
                     float.IsFinite(data.NormalScale) ? data.NormalScale : 1f,
                     Math.Clamp(data.OcclusionStrength, 0f, 1f)),

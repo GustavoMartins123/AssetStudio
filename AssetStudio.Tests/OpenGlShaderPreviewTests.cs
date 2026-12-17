@@ -776,6 +776,52 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ReadPixels_ReturnsCurrentFrameAndPreservesPreviousPixels()
+    {
+        using var device = new OpenGlPreviewDevice();
+        using var context = device.EnterContextScope();
+        const int width = 257, height = 129;
+        const PreviewTextureUsage usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource;
+        var target = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba8Unorm, usage));
+        device.ClearColor(target, new NumericsVector4(1, 0, 0, 1));
+        byte[] first = device.ReadPixels(target, width, height, PreviewTextureFormat.Rgba8Unorm);
+        device.ClearColor(target, new NumericsVector4(0, 0, 1, 1));
+        byte[] second = device.ReadPixels(target, width, height, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal(width * height * 4, first.Length);
+        Assert.Equal(first.Length, second.Length);
+        Assert.False(MemoryMarshal.Cast<byte, uint>(first).ContainsAnyExcept(0xff0000ffu));
+        Assert.False(MemoryMarshal.Cast<byte, uint>(second).ContainsAnyExcept(0xffff0000u));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            device.ReadPixels(target, width + 1, height, PreviewTextureFormat.Rgba8Unorm));
+    }
+
+    [Fact]
+    public void ReadPixels_PreservesDepthAndColorFormats()
+    {
+        using var device = new OpenGlPreviewDevice();
+        using var context = device.EnterContextScope();
+        const int width = 5, height = 3;
+        var depth = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Depth32Float,
+            PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource));
+        device.ClearDepth(depth, 0.375f);
+        byte[] depthPixels = device.ReadPixels(depth, width, height, PreviewTextureFormat.Depth32Float);
+        Assert.False(MemoryMarshal.Cast<byte, float>(depthPixels).ContainsAnyExcept(0.375f));
+
+        const PreviewTextureUsage usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource;
+        var color = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba32Float, usage));
+        device.ClearColor(color, new NumericsVector4(1.5f, 0.25f, -0.5f, 1));
+        var rgba = device.ReadPixels(color, width, height, PreviewTextureFormat.Rgba32Float);
+        var half = device.ReadPixels(color, width, height, PreviewTextureFormat.Rgba16Float);
+        var red = device.ReadPixels(color, width, height, PreviewTextureFormat.R8Unorm);
+        Assert.Equal(width * height * 16, rgba.Length);
+        Assert.Equal(width * height * 8, half.Length);
+        Assert.Equal(width * height, red.Length);
+        Assert.Equal(1.5f, BitConverter.ToSingle(rgba, rgba.Length - 16));
+        Assert.Equal((Half)(-0.5f), BitConverter.ToHalf(half, half.Length - 4));
+        Assert.False(red.AsSpan().ContainsAnyExcept((byte)255));
+    }
+
+    [Fact]
     public void DrawVertices_UsesBoundVertexStreamWithoutAnIndexBuffer()
     {
         using var device = new OpenGlPreviewDevice(forceSoftware: null);

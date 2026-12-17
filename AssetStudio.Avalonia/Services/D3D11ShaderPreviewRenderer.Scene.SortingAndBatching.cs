@@ -811,6 +811,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     var slice = new CbRingSlice(offset, alignedLen);
                     AppendChunkSlice(slice);
+                    _gpuProfiler?.RecordUpload(rawLen);
                     LastFrameCbRingSliceCount++;
                     if (seenSharedCount < _packSeenShared.Length)
                     {
@@ -853,6 +854,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 AppendChunkSlice(new CbRingSlice(privOffset, privAlignedLen));
+                _gpuProfiler?.RecordUpload(privRawLen);
                 LastFrameCbRingSliceCount++;
             }
         }
@@ -946,6 +948,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ringWriteOffset += alignedLen;
             Unsafe.WriteUnaligned((void*)(mappedBase + offset), value);
             var slice = new CbRingSlice(offset, alignedLen);
+            _gpuProfiler?.RecordUpload(rawLen);
             LastFrameCbRingSliceCount++;
             return slice;
         }

@@ -69,7 +69,8 @@ internal readonly record struct Scene3DShaderRenderOptions(
     bool RequireCpuReadback = true,
     bool UnifiedMode = false,
     bool ReuseReadbackBuffer = false,
-    bool EnableGpuOcclusionCulling = false)
+    bool EnableGpuOcclusionCulling = false,
+    bool MeasureGpuTime = false)
 {
     internal static Scene3DShaderRenderOptions LegacyDefault => new(
         EnableShadows: false,
@@ -147,7 +148,17 @@ internal sealed record FallbackPbrMaterialData(
     int BaseMapTextureIndex = -1,
     int NormalMapTextureIndex = -1,
     int MaskMapTextureIndex = -1,
-    int EmissionMapTextureIndex = -1);
+    int EmissionMapTextureIndex = -1)
+{
+    public bool IsUnityStandard { get; init; }
+
+    public float ResolveMetallic(bool builtIn)
+    {
+        // Standard marks only the scalar _Metallic as [Gamma]. Texture samples are already linear.
+        float value = Math.Clamp(Metallic, 0f, 1f);
+        return builtIn && IsUnityStandard ? D3D11ShaderPreviewRenderer.SrgbToLinearChannel(value) : value;
+    }
+}
 
 internal sealed class BitsetReadOnlySet : IReadOnlySet<int>
 {
@@ -1374,6 +1385,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal double LastFrameDrawMilliseconds { get; private set; }
         internal double LastFramePostProcessingMilliseconds { get; private set; }
         internal double LastFrameFinalCopyMilliseconds { get; private set; }
+        private GpuFrameProfiler? _gpuProfiler;
+        internal GpuFrameMetrics? LastFrameGpuMetrics { get; private set; }
         internal int LastFrameCbRingMapCount { get; private set; }
         internal int LastFrameCbRingSliceCount { get; private set; }
         internal int LastFrameDrawCallCount { get; private set; }
@@ -1598,6 +1611,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool HasDynamicAdditionalLights;
             public uint HdrpDirectionalLightCount;
             public bool IsHdrpScene;
+            public bool UseBuiltInStandard;
             public bool HasHdrpVolumeState;
             public EvaluatedHdrpVolumeState HdrpVolumeState;
             public float HdrpExposureMultiplier = 1f;
@@ -1918,6 +1932,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float? cameraFar,
             Scene3DShaderRenderOptions options)
         {
+            LastFrameGpuMetrics = null;
             long start = Stopwatch.GetTimestamp();
             try
             {
@@ -1956,6 +1971,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LastFrameDrawMilliseconds = 0;
             LastFramePostProcessingMilliseconds = 0;
             LastFrameFinalCopyMilliseconds = 0;
+            if (options.MeasureGpuTime && (!options.UnifiedMode || !options.RequireCpuReadback ||
+                options.UseSharedPresent || HasExternalPresentTarget))
+                throw new NotSupportedException("GPU measurements require a unified frame with direct CPU readback.");
             LastGpuHiZBuildActive = false;
             LastIndirectDrawCount = 0;
             LastGpuPhase2RescueDispatched = false;
@@ -2338,6 +2356,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             using (_device.EnterContextScope())
             {
                 long preparationStart = Stopwatch.GetTimestamp();
+                GpuFrameProfiler? profiler = options.MeasureGpuTime
+                    ? (_gpuProfiler ??= GpuFrameProfiler.Create(_device)).Begin()
+                    : null;
+                using var measurement = new FrameMeasurement(profiler);
                 width = Math.Clamp(width, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 EnsureTargets(width, height, unifiedMode: true);
@@ -2373,6 +2395,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var depthViews = CameraDepthViews.None;
                 bool anyForwardPlusMaterial = false;
                 bool anyHdrpMaterial = false;
+                bool anySrpMaterial = false;
                 bool needsProbeAtlas = false;
                 bool anyFallbackDraw = false;
 
@@ -2463,6 +2486,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         _visibleScratch.Add(d);
                         anyForwardPlusMaterial |= mat.UsesForwardPlusBuffers;
                         anyHdrpMaterial |= mat.Scene.PipelineKind == RenderPipelineKind.Hdrp;
+                        anySrpMaterial |= mat.Scene.UniversalPipeline || mat.Scene.PipelineKind != RenderPipelineKind.BuiltIn;
                         anyUrpDepthNormalsMaterial |= !mat.Transparent && mat.UrpDepthNormalsPass != null;
                         anyUrpSamplesCameraNormals |= mat.UsesUrpCameraNormals;
                         depthViews |= mat.DepthViews;
@@ -2533,10 +2557,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var frameCtx = _frameContext;
                 PopulateSceneFrameContext(frameCtx, frameId, view, renderProjection, eye, width, height, near, far, time, deltaTime,
                     sceneLighting, options, anyForwardPlusMaterial, anyHdrpMaterial, needsProbeAtlas, token);
+                var environment = sceneLighting?.Environment;
+                frameCtx.UseBuiltInStandard = !anySrpMaterial && environment?.UsesUniversalPipeline != true
+                    && environment?.HdrpSettings == null
+                    && (string.IsNullOrWhiteSpace(environment?.ActiveRenderPipeline)
+                        || (RenderPipelineDetector.TryParseProjectPipelineHint(environment.ActiveRenderPipeline, out var kind)
+                            && kind == RenderPipelineKind.BuiltIn));
                 LastFramePreparationMilliseconds = Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds;
 
                 var rendered = AcquireRenderedSet();
                 long drawStart = Stopwatch.GetTimestamp();
+                profiler?.BeginDraw();
 
                 // 1. Real-Time Shadow Pass (HDRP CSM + Punctual Atlases vs URP/Built-in 2048x2048 D32F)
                 if (frameCtx.IsHdrpScene)
@@ -2785,6 +2816,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 LastFrameDrawMilliseconds = Stopwatch.GetElapsedTime(drawStart).TotalMilliseconds;
                 long postProcessingStart = Stopwatch.GetTimestamp();
+                profiler?.BeginPostProcessing();
 
                 // 7.55 Optional Post-Transparent Advanced HDR PostFX: Depth of Field & Camera Motion Blur
                 if (frameCtx.AdvancedPostFx.HasDof || frameCtx.AdvancedPostFx.HasMotionBlur)
@@ -2840,6 +2872,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 LastFramePostProcessingMilliseconds = Stopwatch.GetElapsedTime(postProcessingStart).TotalMilliseconds;
                 long finalCopyStart = Stopwatch.GetTimestamp();
+                profiler?.BeginOutput();
 
                 // Resolve the camera color after transparents into the shared or readback present target.
                 nint sharedHandle;
@@ -2893,6 +2926,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 out presentSlotIndex);
                 }
                 LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(finalCopyStart).TotalMilliseconds;
+                LastFrameGpuMetrics = profiler?.Complete();
 
                 _prevFrameViewProj = frameCtx.ViewProj;
                 _prevFrameEye = frameCtx.Eye;
@@ -2910,6 +2944,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     PresentSlotIndex: presentSlotIndex,
                     IsUnifiedSceneFrame: true);
             }
+        }
+
+        private readonly struct FrameMeasurement(GpuFrameProfiler? profiler) : IDisposable
+        {
+            public void Dispose() => profiler?.Abort();
         }
 
         private ReadOnlySpan<Half> ReadRawHdrPixelsView(GpuTextureHandle colorTarget, int width, int height)

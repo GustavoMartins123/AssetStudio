@@ -1,0 +1,113 @@
+using System;
+using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Vulkan;
+
+namespace AssetStudio.Avalonia.Services;
+
+// GPU intervals and CPU waits overlap. Adding them would count the same work twice.
+internal readonly record struct GpuFrameMetrics(
+    double DrawMilliseconds,
+    double PostProcessingMilliseconds,
+    double OutputMilliseconds,
+    double TransferMilliseconds,
+    double WaitMilliseconds,
+    double? CpuCopyMilliseconds,
+    double? SynchronousReadMilliseconds,
+    int ReadbackBytes,
+    long UploadBytes);
+
+internal abstract class GpuFrameProfiler(IShaderPreviewDevice device) : IDisposable
+{
+    private int _next;
+    private int _bytes;
+    private long _uploadBytes;
+    private bool _active;
+    public bool IsFinalCopy => _active && _next == 3;
+    public double WaitMilliseconds { get; set; }
+    public double CpuCopyMilliseconds { get; set; }
+    public double? SynchronousReadMilliseconds { get; set; }
+
+    public static GpuFrameProfiler Create(IShaderPreviewDevice device) => device switch
+    {
+        D3D11PreviewDevice dx => dx.CreateFrameProfiler(),
+        OpenGlPreviewDevice gl => gl.CreateFrameProfiler(),
+        VulkanPreviewDevice vk => new VulkanFrameProfiler(vk),
+        _ => throw new NotSupportedException($"GPU timers are unavailable on {device.BackendName}.")
+    };
+
+    private void Attach(GpuFrameProfiler? profiler)
+    {
+        switch (device)
+        {
+            case D3D11PreviewDevice dx: dx.ActiveProfiler = profiler; break;
+            case OpenGlPreviewDevice gl: gl.ActiveProfiler = profiler; break;
+            case VulkanPreviewDevice vk: vk.ActiveProfiler = profiler; break;
+            default: throw new NotSupportedException(device.BackendName);
+        }
+    }
+
+    public GpuFrameProfiler Begin()
+    {
+        if (_active) throw new InvalidOperationException("A GPU measurement is already active.");
+        _next = _bytes = 0;
+        _uploadBytes = 0;
+        WaitMilliseconds = CpuCopyMilliseconds = 0;
+        SynchronousReadMilliseconds = null;
+        _active = true;
+        Attach(this);
+        return this;
+    }
+
+    public void BeginDraw() => Mark(0);
+    // Count the payload submitted by the renderer, excluding driver padding and GPU-only copies.
+    public void RecordUpload(int bytes)
+    {
+        if (_active) _uploadBytes += bytes;
+    }
+    public void BeginPostProcessing() => Mark(1);
+    public void BeginOutput() => Mark(2);
+    public void BeginTransfer(int bytes)
+    {
+        if (bytes <= 0) throw new ArgumentOutOfRangeException(nameof(bytes));
+        _bytes = bytes;
+        Mark(3);
+    }
+    public void EndTransfer() => Mark(4);
+
+    private void Mark(int index)
+    {
+        if (!_active || _next != index) throw new InvalidOperationException("Unexpected GPU timestamp order.");
+        WriteTimestamp(index);
+        _next++;
+    }
+
+    public GpuFrameMetrics Complete()
+    {
+        if (_next != 5) throw new InvalidOperationException("The final GPU readback was not measured.");
+        Span<double> times = stackalloc double[5];
+        ReadTimestamps(times);
+        for (int i = 0; i < times.Length; ++i)
+        {
+            if (!double.IsFinite(times[i]) || (i > 0 && times[i] < times[i - 1]))
+                throw new InvalidOperationException("Invalid GPU timestamp sequence.");
+        }
+        Attach(null);
+        _active = false;
+        return new(times[1] - times[0], times[2] - times[1], times[3] - times[2], times[4] - times[3],
+            WaitMilliseconds, SynchronousReadMilliseconds.HasValue ? null : CpuCopyMilliseconds,
+            SynchronousReadMilliseconds, _bytes, _uploadBytes);
+    }
+
+    public void Abort()
+    {
+        if (!_active) return;
+        Attach(null);
+        _active = false;
+        Cancel();
+    }
+
+    protected abstract void WriteTimestamp(int index);
+    protected abstract void ReadTimestamps(Span<double> milliseconds);
+    public virtual void Cancel() { }
+    public abstract void Dispose();
+}

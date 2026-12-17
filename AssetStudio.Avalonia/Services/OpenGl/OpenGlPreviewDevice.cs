@@ -14,7 +14,7 @@ namespace AssetStudio.Avalonia.Services.OpenGl;
 /// Translates Unity DXBC SM4/SM5 shaders to GLSL via <see cref="DxbcToGlslTranslator"/> and transparently
 /// falls back to <see cref="DxbcComputeInterpreter"/> on OpenGL 4.1 contexts without GL compute shaders.
 /// </summary>
-internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
+internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 {
     private const uint GL_CLAMP_TO_BORDER = 0x812D;
     private const uint GL_TEXTURE_BORDER_COLOR = 0x1004;
@@ -188,6 +188,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
     {
+        ActiveProfiler?.RecordUpload(initialData.Length);
         uint target = MapBufferTarget(kind);
         uint usage = mutable ? GlDispatchTable.GL_DYNAMIC_DRAW : GlDispatchTable.GL_STATIC_DRAW;
         int byteSize = initialData.Length;
@@ -222,6 +223,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
     {
+        ActiveProfiler?.RecordUpload(data.Length);
         var resource = GetBuffer(buffer);
         uint target = MapBufferTarget(resource.Kind);
         _gl.BindBuffer(target, resource.GlBuffer);
@@ -374,6 +376,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default)
     {
+        ActiveProfiler?.RecordUpload(initialData.Length);
         if (desc.Width <= 0 || desc.Height <= 0 || desc.MipLevels <= 0 || desc.ArraySize <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(desc), "Invalid texture dimensions.");
@@ -668,6 +671,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
 
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
     {
+        ActiveProfiler?.RecordUpload(pixels.Length);
         var tex = GetTexture(texture);
         int w = Math.Max(1, tex.Desc.Width >> mipLevel);
         int h = Math.Max(1, tex.Desc.Height >> mipLevel);
@@ -2126,58 +2130,74 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
     {
         var tex = GetTexture(source);
-        var result = new byte[checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format))];
-
-        _gl.Finish();
-        _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
-        _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
-        _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
-        _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
-
-        _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
-
-        fixed (byte* ptr = result)
+        if (width <= 0 || width > tex.Desc.Width)
         {
-            if (format == PreviewTextureFormat.Depth32Float || tex.Desc.Format == PreviewTextureFormat.Depth32Float)
-            {
-                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_ATTACHMENT,
-                    tex.Target, tex.GlTexture, 0);
-                _gl.ReadBuffer(GlDispatchTable.GL_NONE);
-                _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, ptr);
-            }
-            else if (format == PreviewTextureFormat.R32Float)
-            {
-                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                    tex.Target, tex.GlTexture, 0);
-                _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-                _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
-            }
-            else if (format == PreviewTextureFormat.Rgba16Float)
-            {
-                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                    tex.Target, tex.GlTexture, 0);
-                _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-                _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_HALF_FLOAT, ptr);
-            }
-            else if (format == PreviewTextureFormat.Rgba32Float)
-            {
-                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                    tex.Target, tex.GlTexture, 0);
-                _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-                _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_FLOAT, ptr);
-            }
-            else
-            {
-                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
-                    tex.Target, tex.GlTexture, 0);
-                _gl.ReadBuffer(GlDispatchTable.GL_COLOR_ATTACHMENT0);
-                _gl.ReadPixels(0, 0, width, height, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, ptr);
-            }
+            throw new ArgumentOutOfRangeException(nameof(width));
+        }
+        if (height <= 0 || height > tex.Desc.Height)
+        {
+            throw new ArgumentOutOfRangeException(nameof(height));
+        }
+        if (PreviewTextureFormatInfo.IsBlockCompressed(format))
+        {
+            throw new NotSupportedException($"OpenGL cannot read pixels as compressed blocks ({format}).");
         }
 
-        _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
-        _gl.CheckError("ReadPixels");
-        return result;
+        bool depth = PreviewTextureFormatInfo.IsDepthFormat(tex.Desc.Format);
+        if (depth && format == PreviewTextureFormat.R32Float)
+        {
+            format = PreviewTextureFormat.Depth32Float;
+        }
+        if (depth != PreviewTextureFormatInfo.IsDepthFormat(format))
+        {
+            throw new ArgumentException($"Cannot read {tex.Desc.Format} as {format}.", nameof(format));
+        }
+        var layout = format == tex.Desc.Format ? tex.Format : ResolveTextureFormat(format, srgb: false, out _);
+        int byteCount = checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format));
+        var result = GC.AllocateUninitializedArray<byte>(byteCount);
+        uint attachment = tex.Desc.Format switch
+        {
+            PreviewTextureFormat.Depth24Stencil8 => GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT,
+            PreviewTextureFormat.Depth32Float => GlDispatchTable.GL_DEPTH_ATTACHMENT,
+            _ => GlDispatchTable.GL_COLOR_ATTACHMENT0
+        };
+
+        _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, _readFbo);
+        try
+        {
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT,
+                GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            if (depth)
+            {
+                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0,
+                    GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            }
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, tex.Target, tex.GlTexture, 0);
+            _gl.ReadBuffer(depth ? GlDispatchTable.GL_NONE : GlDispatchTable.GL_COLOR_ATTACHMENT0);
+            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            var profiler = ActiveProfiler is { IsFinalCopy: true } current ? current : null;
+            long readStart = 0;
+            if (profiler != null)
+            {
+                profiler.BeginTransfer(byteCount);
+                readStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            fixed (byte* ptr = result)
+            {
+                _gl.ReadPixels(0, 0, width, height, layout.PixelFormat, layout.PixelType, ptr);
+            }
+            if (profiler != null)
+            {
+                profiler.SynchronousReadMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
+                profiler.EndTransfer();
+            }
+            _gl.CheckError("ReadPixels");
+            return result;
+        }
+        finally
+        {
+            _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
+        }
     }
 
     // -------------------------------------------------------------------------

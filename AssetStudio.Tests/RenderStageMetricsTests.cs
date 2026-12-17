@@ -3,6 +3,7 @@ using System;
 using System.Numerics;
 using System.Threading;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
 using Xunit;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
@@ -12,6 +13,53 @@ namespace AssetStudio.Tests;
 
 public sealed class RenderStageMetricsTests
 {
+    [Theory]
+    [InlineData("DX11")]
+    [InlineData("Vulkan")]
+    [InlineData("OpenGL")]
+    public void GpuMetrics_TrackOnlyTheRequestedFrameAndPreservePixels(string backend)
+    {
+        if (backend == "DX11" && (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost()))
+            return;
+        if (backend == "Vulkan" && !VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false))
+            return;
+
+        IShaderPreviewDevice device = backend switch
+        {
+            "DX11" => new D3D11PreviewDevice(),
+            "Vulkan" => new VulkanPreviewDevice(forceSoftware: false),
+            "OpenGL" => new OpenGlPreviewDevice(forceSoftware: null),
+            _ => throw new ArgumentOutOfRangeException(nameof(backend))
+        };
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        var eye = new NumericsVector3(0, 0, 3);
+        var view = NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY);
+        var projection = NumericsMatrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4, 1, .1f, 100);
+        var options = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false };
+        Scene3DShaderFrame Draw(Scene3DShaderRenderOptions settings) =>
+            renderer.Render([], view, projection, eye, 63, 63, 0, CancellationToken.None, settings);
+
+        byte[] original = Draw(options).RgbaPixels;
+        Assert.Null(renderer.LastFrameGpuMetrics);
+        for (int i = 0; i < 2; ++i)
+        {
+            Assert.Equal(original, Draw(options with { MeasureGpuTime = true }).RgbaPixels);
+            var metrics = Assert.IsType<GpuFrameMetrics>(renderer.LastFrameGpuMetrics);
+            Assert.Equal(63 * 63 * 4, metrics.ReadbackBytes);
+            Assert.True(metrics.UploadBytes > 0);
+            Assert.Equal(backend == "OpenGL", metrics.SynchronousReadMilliseconds.HasValue);
+            Assert.Equal(backend != "OpenGL", metrics.CpuCopyMilliseconds.HasValue);
+            foreach (double time in new[] { metrics.DrawMilliseconds, metrics.PostProcessingMilliseconds,
+                         metrics.OutputMilliseconds, metrics.TransferMilliseconds, metrics.WaitMilliseconds,
+                         (metrics.CpuCopyMilliseconds ?? metrics.SynchronousReadMilliseconds)!.Value })
+                Assert.True(double.IsFinite(time) && time >= 0);
+        }
+        Assert.Throws<NotSupportedException>(() => Draw(options with { MeasureGpuTime = true, RequireCpuReadback = false }));
+        Assert.Null(renderer.LastFrameGpuMetrics);
+        Assert.Equal(original, Draw(options).RgbaPixels);
+        Assert.Null(renderer.LastFrameGpuMetrics);
+    }
+
     [Fact]
     public void D3D11SceneRenderer_ReportsFiniteTimesForEveryStage()
     {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
@@ -113,6 +114,8 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal nint Device => _device;
     internal nint Queue => _queue;
     internal uint QueueFamilyIndex => _queueFamilyIndex;
+    internal uint TimestampValidBits { get; private init; }
+    internal GpuFrameProfiler? ActiveProfiler { get; set; }
     internal ulong PipelineCache => _pipelineCache;
     internal InstanceDispatch InstanceApi => _inst;
     internal DeviceDispatch Api => _dev;
@@ -627,7 +630,10 @@ internal sealed unsafe class VulkanContext : IDisposable
                 pipelineCache,
                 memProps,
                 caps,
-                zeroCopyCaps);
+                zeroCopyCaps)
+            {
+                TimestampValidBits = families[queueFamilyIndex].TimestampValidBits
+            };
 
             // Create initial descriptor pools eagerly (persistent + fast resettable transient batch pools per ring slot)
             ctx.CreateDescriptorPoolInternal(default);
@@ -1352,8 +1358,20 @@ internal sealed unsafe class VulkanContext : IDisposable
         {
             return;
         }
+        WaitForSubmitFence(slot);
+    }
+
+    private void WaitForSubmitFence(int slot)
+    {
         ulong fence = _submitFences[slot];
-        CheckResult(_dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences(RingSlot)");
+        var profiler = ActiveProfiler;
+        long start = profiler != null ? Stopwatch.GetTimestamp() : 0;
+        int result = _dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue);
+        if (profiler != null)
+        {
+            profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+        CheckResult(result, "vkWaitForFences");
         _gpuWaitCount++;
         _slotInFlight[slot] = false;
         _slotBatchSeq[slot] = 0;
@@ -1410,11 +1428,7 @@ internal sealed unsafe class VulkanContext : IDisposable
 
         if (waitForFence)
         {
-            CheckResult(_dev.WaitForFences(_device, 1, &fence, VK_TRUE, ulong.MaxValue), "vkWaitForFences");
-            _gpuWaitCount++;
-            _slotInFlight[slot] = false;
-            _slotBatchSeq[slot] = 0;
-            ResetTransientDescriptorPoolsForSlot(slot);
+            WaitForSubmitFence(slot);
         }
         else
         {

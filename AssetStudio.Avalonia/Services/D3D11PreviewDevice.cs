@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -7,7 +8,7 @@ using NumericsVector4 = System.Numerics.Vector4;
 
 namespace AssetStudio.Avalonia.Services;
 
-internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
+internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
 {
     private const int DxgiRgba32Float = 2, DxgiRgba16Float = 10,
         DxgiR32G8X24Typeless = 19, DxgiD32FloatS8X24Uint = 20, DxgiR32FloatX8X24Typeless = 21,
@@ -341,6 +342,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 
     public GpuBufferHandle CreateBuffer(ReadOnlySpan<byte> initialData, PreviewBufferKind kind, bool mutable = false, int structureStride = 0)
     {
+        ActiveProfiler?.RecordUpload(initialData.Length);
         uint bindFlags = kind switch
         {
             PreviewBufferKind.Vertex => BindVertexBuffer,
@@ -442,6 +444,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
     {
+        ActiveProfiler?.RecordUpload(data.Length);
         var resource = GetBuffer(buffer);
         if (resource.IsDynamic)
         {
@@ -565,6 +568,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 
     public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data)
     {
+        ActiveProfiler?.RecordUpload(checked(data.Length * sizeof(uint)));
         if (data.IsEmpty)
         {
             return;
@@ -622,6 +626,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default)
     {
+        ActiveProfiler?.RecordUpload(initialData.Length);
         bool depth32Stencil8 = desc.Format == PreviewTextureFormat.Depth32Float && desc.IncludeStencil;
         PreviewTextureFormat effectiveFormat = desc.BgraOrder && desc.Format == PreviewTextureFormat.Rgba8Unorm
             ? PreviewTextureFormat.Bgra8Unorm
@@ -770,6 +775,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
 
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
     {
+        ActiveProfiler?.RecordUpload(pixels.Length);
         var resource = GetTexture(texture);
         uint subresource = checked((uint)(mipLevel + arraySlice * resource.Desc.MipLevels));
         fixed (byte* bytes = pixels)
@@ -1593,13 +1599,8 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         }
     }
 
-    public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
-    {
-        int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
-        var result = new byte[checked(width * bytesPerPixel * height)];
-        ReadPixelsInto(source, width, height, format, result);
-        return result;
-    }
+    public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format) =>
+        ReadPixelsCore(source, width, height, format, default, 0, allocate: true)!;
 
     internal byte[] ReadPixelsMip(GpuTextureHandle source, int mipLevel, int width, int height, PreviewTextureFormat format)
     {
@@ -1609,7 +1610,11 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         return result;
     }
 
-    internal void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination, int mipLevel = 0)
+    internal void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination, int mipLevel = 0) =>
+        ReadPixelsCore(source, width, height, format, destination, mipLevel, allocate: false);
+
+    private byte[]? ReadPixelsCore(GpuTextureHandle source, int width, int height, PreviewTextureFormat format,
+        Span<byte> destination, int mipLevel, bool allocate)
     {
         var src = GetTexture(source);
         if (mipLevel < 0 || mipLevel >= src.Desc.MipLevels)
@@ -1620,7 +1625,7 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
         int bytesPerPixel = PreviewTextureFormatInfo.GetBytesPerBlock(format);
         int rowBytes = checked(width * bytesPerPixel);
         int totalBytes = checked(rowBytes * height);
-        if (destination.Length < totalBytes)
+        if (!allocate && destination.Length < totalBytes)
         {
             throw new ArgumentException("Destination buffer is smaller than the requested pixel region.", nameof(destination));
         }
@@ -1633,9 +1638,28 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
             : format == PreviewTextureFormat.Depth32Float
                 ? DxgiR32Float
                 : format == src.Desc.Format ? src.DxgiFormat : ToDxgiFormat(format);
-        int expectedMinPitch = unpackDepth32Stencil8 ? checked(width * 8) : rowBytes;
-        nint staging = GetOrCreateStagingTexture(width, height, stagingFormat);
-        if (mipLevel == 0 && src.Desc.MipLevels == 1 && src.Desc.ArraySize <= 1)
+        bool fullRgba = format == PreviewTextureFormat.Rgba8Unorm && src.DxgiFormat == DxgiRgba8
+            && src.Desc is { Dimension: ShaderPreviewTextureDimension.Texture2D, MipLevels: 1,
+                ArraySize: 1, SampleCount: 1, SharedKeyedMutex: false }
+            && width == src.Desc.Width && height == src.Desc.Height;
+        // Distinct heights keep both regions in separate entries of the staging texture cache.
+        bool split = !allocate && fullRgba && totalBytes >= 1024 * 1024 && height >= 3;
+        int firstRows = split ? (height - 1) / 2 : height;
+        nint staging = GetOrCreateStagingTexture(width, firstRows, stagingFormat);
+        nint second = split ? GetOrCreateStagingTexture(width, height - firstRows, stagingFormat) : 0;
+        var profiler = ActiveProfiler is { IsFinalCopy: true } current ? current : null;
+        profiler?.BeginTransfer(totalBytes);
+        if (split)
+        {
+            var copy = (delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46);
+            D3D11Box box = new() { Right = (uint)width, Bottom = (uint)firstRows, Back = 1 };
+            copy(_context, staging, 0, 0, 0, 0, src.Image, 0, &box);
+            Flush();
+            box.Top = box.Bottom;
+            box.Bottom = (uint)height;
+            copy(_context, second, 0, 0, 0, 0, src.Image, 0, &box);
+        }
+        else if (mipLevel == 0 && src.Desc.MipLevels == 1 && src.Desc.ArraySize <= 1)
         {
             ((delegate* unmanaged[Stdcall]<nint, nint, nint, void>)Slot(_context, 47))(_context, staging, src.Image);
         }
@@ -1645,18 +1669,50 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
                 _context, staging, 0u, 0u, 0u, 0u, src.Image, checked((uint)mipLevel), null);
         }
 
+        profiler?.EndTransfer();
+        // Let the GPU work while the CPU allocates the result or reads the first region.
+        if (split || (allocate && fullRgba))
+        {
+            Flush();
+        }
+        byte[]? result = null;
+        if (allocate)
+        {
+            result = new byte[totalBytes];
+            destination = result;
+        }
+        CopyMappedRows(staging, rowBytes, firstRows, destination, unpackDepth32Stencil8, profiler);
+        if (split)
+        {
+            CopyMappedRows(second, rowBytes, height - firstRows, destination[(firstRows * rowBytes)..], false, profiler);
+        }
+        return result;
+    }
+
+    private void CopyMappedRows(nint staging, int rowBytes, int height, Span<byte> destination,
+        bool unpackDepth32Stencil8, GpuFrameProfiler? profiler)
+    {
+        int totalBytes = checked(rowBytes * height);
+        int expectedMinPitch = unpackDepth32Stencil8 ? checked(rowBytes * 2) : rowBytes;
         MappedResource mapped = default;
+        long start = profiler == null ? 0 : Stopwatch.GetTimestamp();
         int hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, MappedResource*, int>)Slot(_context, 14))(
             _context, staging, 0, 1 /* read */, 0, &mapped);
         Check(hr, "read the rendered pixels");
         try
         {
+            if (profiler != null)
+            {
+                profiler.WaitMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                start = Stopwatch.GetTimestamp();
+            }
             if (mapped.Data == null || mapped.RowPitch < expectedMinPitch || mapped.RowPitch > int.MaxValue / height)
             {
                 throw new InvalidDataException("Direct3D 11 returned an invalid staging row pitch.");
             }
             if (unpackDepth32Stencil8)
             {
+                int width = rowBytes / sizeof(float);
                 var dstFloats = MemoryMarshal.Cast<byte, float>(destination[..totalBytes]);
                 for (int row = 0; row < height; row++)
                 {
@@ -1679,6 +1735,10 @@ internal sealed unsafe class D3D11PreviewDevice : IShaderPreviewDevice
                     new ReadOnlySpan<byte>((byte*)mapped.Data + row * (int)mapped.RowPitch, rowBytes)
                         .CopyTo(destination.Slice(row * rowBytes, rowBytes));
                 }
+            }
+            if (profiler != null)
+            {
+                profiler.CpuCopyMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             }
         }
         finally

@@ -6958,7 +6958,10 @@ public partial class MainWindow
             BaseMapTextureIndex: baseMapIdx,
             NormalMapTextureIndex: normalMapIdx,
             MaskMapTextureIndex: maskMapIdx,
-            EmissionMapTextureIndex: emissionMapIdx);
+            EmissionMapTextureIndex: emissionMapIdx)
+        {
+            IsUnityStandard = item.ShaderName == "Standard"
+        };
     }
 
     internal static FallbackPbrMaterialData BuildFallbackPbrMaterialDataForTest(
