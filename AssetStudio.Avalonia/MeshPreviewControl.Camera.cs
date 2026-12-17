@@ -1,4 +1,7 @@
 using System;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Input;
 
 namespace AssetStudio.Avalonia
@@ -29,6 +32,159 @@ namespace AssetStudio.Avalonia
 
         // Pointer drag anchor
         private global::Avalonia.Point mpos;
+
+        private const float MaxWalkMouseLookDeltaPx = 240f;
+        private static Cursor? walkHiddenCursor;
+        private bool walkMouseLookLocked;
+        private bool walkCursorHidden;
+        private bool walkMouseLookPausedByEsc;
+        private bool walkHoverLookInitialized;
+        private global::Avalonia.Point walkLastHoverPos;
+        private global::Avalonia.PixelPoint walkLockCenterScreen;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Win32Point
+        {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int x, int y);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out Win32Point lpPoint);
+
+        private bool TryRecenterWalkCursorOnWindows(out global::Avalonia.PixelPoint centerScreen)
+        {
+            centerScreen = default;
+            if (!OperatingSystem.IsWindows() || Bounds.Width < 4.0 || Bounds.Height < 4.0)
+            {
+                return false;
+            }
+
+            var top = TopLevel.GetTopLevel(this);
+            if (top is Window { IsActive: false })
+            {
+                return false;
+            }
+
+            try
+            {
+                var centerDip = new global::Avalonia.Point(Bounds.Width * 0.5, Bounds.Height * 0.5);
+                centerScreen = this.PointToScreen(centerDip);
+                if (SetCursorPos(centerScreen.X, centerScreen.Y))
+                {
+                    walkLockCenterScreen = centerScreen;
+                    return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static Cursor? TryGetWalkHiddenCursor()
+        {
+            if (walkHiddenCursor != null)
+            {
+                return walkHiddenCursor;
+            }
+
+            try
+            {
+                walkHiddenCursor = new Cursor(StandardCursorType.None);
+            }
+            catch
+            {
+                walkHiddenCursor = null;
+            }
+            return walkHiddenCursor;
+        }
+
+        private void EngageWalkMouseLookLock()
+        {
+            if (!IsWalkModeActive)
+            {
+                return;
+            }
+
+            walkMouseLookPausedByEsc = false;
+            walkHoverLookInitialized = false;
+            if (OperatingSystem.IsWindows() && TryRecenterWalkCursorOnWindows(out _))
+            {
+                walkMouseLookLocked = true;
+                var hidden = TryGetWalkHiddenCursor();
+                if (hidden != null && global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+                {
+                    Cursor = hidden;
+                    walkCursorHidden = true;
+                }
+            }
+            else
+            {
+                walkMouseLookLocked = false;
+                if (walkCursorHidden && global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+                {
+                    Cursor = null;
+                    walkCursorHidden = false;
+                }
+            }
+
+            if (activeSceneViewModel != null)
+            {
+                UpdateWalkStatusReadout(activeSceneViewModel);
+            }
+        }
+
+        internal void ReleaseWalkMouseLookLock(bool pauseHover)
+        {
+            bool changed = walkMouseLookLocked || walkMouseLookPausedByEsc != pauseHover;
+            walkMouseLookLocked = false;
+            walkMouseLookPausedByEsc = pauseHover;
+            walkHoverLookInitialized = false;
+            if (walkCursorHidden)
+            {
+                walkCursorHidden = false;
+                if (global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+                {
+                    Cursor = null;
+                }
+            }
+
+            if (changed && activeSceneViewModel != null && IsWalkModeActive)
+            {
+                UpdateWalkStatusReadout(activeSceneViewModel);
+            }
+        }
+
+        private void ApplyWalkMouseLookDelta(float dx, float dy, bool pointerDrag = false)
+        {
+            if (!float.IsFinite(dx) || !float.IsFinite(dy))
+            {
+                return;
+            }
+
+            dx = Math.Clamp(dx, -MaxWalkMouseLookDeltaPx, MaxWalkMouseLookDeltaPx);
+            dy = Math.Clamp(dy, -MaxWalkMouseLookDeltaPx, MaxWalkMouseLookDeltaPx);
+            if (MathF.Abs(dx) < 1e-4f && MathF.Abs(dy) < 1e-4f)
+            {
+                return;
+            }
+
+            float sens = NavigationCamera.LookSensitivity;
+            sceneWalkController.RotateLook(dx * sens, dy * sens);
+            sceneWalkController.ComputeCameraPose(sceneColliderIndex, GetActiveWalkColliderFilter(), out var eye, out _, out _);
+            activeSceneViewModel?.UpdateCameraReadout(eye);
+            if (sceneWalkController.IsPhysicsActive)
+            {
+                EnsureSceneFlyTimerRunning();
+            }
+            NotifySceneCameraMoved(pointerDrag: pointerDrag);
+            RequestNextFrameRendering();
+        }
 
         public MeshPreviewViewPreset ViewPreset
         {
@@ -261,6 +417,21 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
+            if (IsUnifiedSceneRendererActive && IsWalkModeActive)
+            {
+                Focus();
+                if (props.IsLeftButtonPressed && !props.IsRightButtonPressed && !props.IsMiddleButtonPressed)
+                {
+                    EngageWalkMouseLookLock();
+                }
+                else
+                {
+                    e.Pointer.Capture(this);
+                }
+                e.Handled = true;
+                return;
+            }
+
             e.Pointer.Capture(this);
             Focus();
             e.Handled = true;
@@ -272,7 +443,10 @@ namespace AssetStudio.Avalonia
             bool wasCameraDragging = isSceneCameraPointerDragging;
             isSceneCameraPointerDragging = false;
             EndTransformGizmoDrag();
-            e.Pointer.Capture(null);
+            if (!walkMouseLookLocked)
+            {
+                e.Pointer.Capture(null);
+            }
             if (wasCameraDragging && isScene3DMode && !scene3DSuspendedByHiddenTab)
             {
                 RefreshScene3DShaderCameraNow();
@@ -281,6 +455,27 @@ namespace AssetStudio.Avalonia
                 SceneShaderLiveUpdateRequested?.Invoke();
             }
             e.Handled = true;
+        }
+
+        protected override void OnPointerExited(PointerEventArgs e)
+        {
+            base.OnPointerExited(e);
+            if (walkMouseLookLocked)
+            {
+                var top = TopLevel.GetTopLevel(this);
+                if (!IsFocused || top is Window { IsActive: false })
+                {
+                    ReleaseWalkMouseLookLock(pauseHover: false);
+                }
+                else if (OperatingSystem.IsWindows())
+                {
+                    TryRecenterWalkCursorOnWindows(out _);
+                }
+            }
+            else
+            {
+                walkHoverLookInitialized = false;
+            }
         }
 
         protected override void OnPointerMoved(PointerEventArgs e)
@@ -295,6 +490,61 @@ namespace AssetStudio.Avalonia
                 var gizmoPos = e.GetPosition(this);
                 mpos = gizmoPos;
                 TryUpdateTransformGizmoPointer(gizmoPos, isLeft);
+                e.Handled = true;
+                return;
+            }
+
+            if (IsUnifiedSceneRendererActive && IsWalkModeActive)
+            {
+                var curPos = e.GetPosition(this);
+                mpos = curPos;
+
+                if (walkMouseLookLocked)
+                {
+                    var top = TopLevel.GetTopLevel(this);
+                    if (!IsFocused || top is Window { IsActive: false })
+                    {
+                        ReleaseWalkMouseLookLock(pauseHover: false);
+                        e.Handled = true;
+                        return;
+                    }
+
+                    if (OperatingSystem.IsWindows() && Bounds.Width >= 4.0 && Bounds.Height >= 4.0 && GetCursorPos(out var curScreen))
+                    {
+                        int rawDx = walkLockCenterScreen.X - curScreen.X;
+                        int rawDy = walkLockCenterScreen.Y - curScreen.Y;
+                        if (rawDx != 0 || rawDy != 0)
+                        {
+                            double scale = Math.Max(0.25, top?.RenderScaling ?? 1.0);
+                            ApplyWalkMouseLookDelta((float)(rawDx / scale), (float)(rawDy / scale), pointerDrag: false);
+                            TryRecenterWalkCursorOnWindows(out _);
+                        }
+                        e.Handled = true;
+                        return;
+                    }
+                }
+
+                bool allowFreeMouseLook = (!walkMouseLookPausedByEsc && !flyAltHeld) || isRight || isLeft;
+                if (allowFreeMouseLook)
+                {
+                    if (!walkHoverLookInitialized)
+                    {
+                        walkLastHoverPos = curPos;
+                        walkHoverLookInitialized = true;
+                    }
+                    else
+                    {
+                        float dx = (float)(walkLastHoverPos.X - curPos.X);
+                        float dy = (float)(walkLastHoverPos.Y - curPos.Y);
+                        walkLastHoverPos = curPos;
+                        ApplyWalkMouseLookDelta(dx, dy, pointerDrag: isLeft || isRight);
+                    }
+                }
+                else
+                {
+                    walkHoverLookInitialized = false;
+                }
+
                 e.Handled = true;
                 return;
             }
@@ -315,25 +565,6 @@ namespace AssetStudio.Avalonia
                             scenePlanarCamera.Pan(dx, dy, (float)Math.Max(1, Bounds.Height));
                             activeSceneViewModel?.UpdateCameraReadout(scenePlanarCamera.Eye);
                             NotifySceneCameraMoved(pointerDrag: true);
-                            RequestNextFrameRendering();
-                        }
-                    }
-                    else if (IsWalkModeActive)
-                    {
-                        if (isLeft || isRight)
-                        {
-                            float sens = NavigationCamera.LookSensitivity;
-                            sceneWalkController.RotateLook(dx * sens, dy * sens);
-                            sceneWalkController.ComputeCameraPose(sceneColliderIndex, GetActiveWalkColliderFilter(), out var eye, out _, out _);
-                            activeSceneViewModel?.UpdateCameraReadout(eye);
-                            if (sceneWalkController.IsPhysicsActive)
-                            {
-                                EnsureSceneFlyTimerRunning();
-                            }
-                            if (dx != 0f || dy != 0f)
-                            {
-                                NotifySceneCameraMoved(pointerDrag: true);
-                            }
                             RequestNextFrameRendering();
                         }
                     }
@@ -646,6 +877,23 @@ namespace AssetStudio.Avalonia
                 {
                     flyShiftHeld = (e.KeyModifiers & KeyModifiers.Shift) != 0;
                     flyAltHeld = (e.KeyModifiers & KeyModifiers.Alt) != 0;
+                    if (e.Key == Key.Escape)
+                    {
+                        ReleaseWalkMouseLookLock(pauseHover: true);
+                        e.Handled = true;
+                        return;
+                    }
+                    if (e.Key is Key.LeftAlt or Key.RightAlt)
+                    {
+                        flyAltHeld = true;
+                        if (walkMouseLookLocked)
+                        {
+                            ReleaseWalkMouseLookLock(pauseHover: false);
+                        }
+                        walkHoverLookInitialized = false;
+                        e.Handled = true;
+                        return;
+                    }
                     if (e.Key == Key.V)
                     {
                         ToggleWalkPerspectiveFromShortcut();

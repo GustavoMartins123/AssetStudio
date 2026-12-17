@@ -113,7 +113,6 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private bool _useVisualMeshColliders;
     private uint _visibleLayerMask = uint.MaxValue;
     private bool _hasAllLayersHidden;
-    private bool _showColliderOverlay;
     private bool _showVolumeOverlay;
     private bool _showCameraOverlay;
     private bool _showLightOverlay;
@@ -871,8 +870,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CameraModeBadgeText));
                 OnPropertyChanged(nameof(WalkPerspectiveLabel));
                 ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
-                WalkModeChanged?.Invoke(effective);
                 FiltersChanged?.Invoke();
+                WalkModeChanged?.Invoke(effective);
             }
         }
     }
@@ -1026,17 +1025,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
 
     public bool ShowColliderOverlay
     {
-        get => _showColliderOverlay;
-        set
-        {
-            if (SetProperty(ref _showColliderOverlay, value))
-            {
-                OnPropertyChanged(nameof(ActiveSpatialOverlayFlags));
-                OnPropertyChanged(nameof(HasActiveSpatialOverlays));
-                SpatialOverlaysChanged?.Invoke();
-                FiltersChanged?.Invoke();
-            }
-        }
+        get => _showColliders;
+        set => ShowColliders = value;
     }
 
     public bool ShowVolumeOverlay
@@ -1089,7 +1079,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         get
         {
             var flags = Scene3DSpatialOverlayFlags.None;
-            if (_showColliderOverlay) flags |= Scene3DSpatialOverlayFlags.Colliders;
+            if (_showColliders) flags |= Scene3DSpatialOverlayFlags.Colliders;
             if (_showVolumeOverlay) flags |= Scene3DSpatialOverlayFlags.Volumes;
             if (_showCameraOverlay) flags |= Scene3DSpatialOverlayFlags.Cameras;
             if (_showLightOverlay) flags |= Scene3DSpatialOverlayFlags.Lights;
@@ -1146,12 +1136,13 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         WalkStatusText = string.Empty;
 
         bool hadOverlays = HasActiveSpatialOverlays;
-        _showColliderOverlay = false;
+        _showColliders = false;
         _showVolumeOverlay = false;
         _showCameraOverlay = false;
         _showLightOverlay = false;
         if (hadOverlays)
         {
+            OnPropertyChanged(nameof(ShowColliders));
             OnPropertyChanged(nameof(ShowColliderOverlay));
             OnPropertyChanged(nameof(ShowVolumeOverlay));
             OnPropertyChanged(nameof(ShowCameraOverlay));
@@ -1262,6 +1253,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         {
             if (SetProperty(ref _showColliders, value))
             {
+                OnPropertyChanged(nameof(ShowColliderOverlay));
+                OnPropertyChanged(nameof(ActiveSpatialOverlayFlags));
+                OnPropertyChanged(nameof(HasActiveSpatialOverlays));
+                SpatialOverlaysChanged?.Invoke();
                 FiltersChanged?.Invoke();
             }
         }

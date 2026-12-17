@@ -620,6 +620,38 @@ public sealed class Scene3DViewportShaderSyncTests
         return control;
     }
 
+    [Fact]
+    public void WalkModeEntry_PreservesActiveCameraImmediatelyInShaderView_AndShowCollidersActivatesOverlay()
+    {
+        var control = CreateScene3DControl(out _, out var vm);
+        var freeCam = (FreeFlyCameraState)GetPrivateField(control, "sceneFreeCamera")!;
+        freeCam.Position = new NVector3(18.5f, 4.2f, -11.3f);
+        freeCam.YawRadians = 0.72f;
+        freeCam.PitchRadians = -0.18f;
+        vm.IsFreeCameraEnabled = true;
+        vm.IsThirdPersonWalkCamera = true;
+        vm.UseOriginalShaders = true;
+
+        vm.FiltersChanged += () => control.SyncScene3DSettingsFromViewModel();
+
+        vm.IsWalkModeEnabled = true;
+        var req = control.CaptureScene3DShaderViewRequest();
+        Assert.NotNull(req);
+        Assert.True(
+            NVector3.Distance(freeCam.Position, req!.EyeRightHanded) < 0.05f,
+            $"Walk entry camera mismatch: expected={freeCam.Position}, actual={req.EyeRightHanded}");
+
+        Assert.False(vm.ShowColliders);
+        vm.ShowColliders = true;
+        Assert.True((vm.ActiveSpatialOverlayFlags & Scene3DSpatialOverlayFlags.Colliders) != 0);
+        Assert.NotNull(control.ActiveSceneColliderIndex);
+
+        vm.IsWalkModeEnabled = false;
+        vm.ShowColliders = false;
+        Assert.False((vm.ActiveSpatialOverlayFlags & Scene3DSpatialOverlayFlags.Colliders) != 0);
+        Assert.Null(control.ActiveSceneColliderIndex);
+    }
+
     private static object? GetPrivateField(object target, string name)
     {
         var field = target.GetType().GetField(name, PrivateInstance);

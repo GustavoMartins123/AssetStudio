@@ -1665,4 +1665,191 @@ public sealed class Scene3DWalkAvatarAndOverlaysTests
             Assert.True(supportN.Y >= walk.Config.SafeCosSlopeLimit());
         }
     }
+
+    [Fact]
+    public void VisualMeshOnlyMode_IgnoresGameColliders_ZeroAllocAndSkipNativeCollidersSavesRam()
+    {
+        float[] floorVerts =
+        [
+            -12f, 0f, -12f,  0f, 1f, 0f,  0f, 0f,
+             12f, 0f, -12f,  0f, 1f, 0f,  1f, 0f,
+             12f, 0f,  12f,  0f, 1f, 0f,  1f, 1f,
+            -12f, 0f,  12f,  0f, 1f, 0f,  0f, 1f
+        ];
+        int[] floorIdx = [0, 2, 1, 0, 3, 2];
+        var floorPayload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv = floorVerts,
+            Indices = floorIdx,
+            OccluderMesh = Scene3DOccluderMesh.FromInterleavedPosNormUv(floorVerts, floorIdx, 8)
+        };
+
+        var wallGeom = new ColliderMeshGeometry
+        {
+            ColliderKind = ColliderKind.Box,
+            Positions =
+            [
+                new AssetStudio.Vector3(-10f, 0f, -0.5f), new AssetStudio.Vector3(10f, 0f, -0.5f),
+                new AssetStudio.Vector3(10f, 4f, -0.5f),  new AssetStudio.Vector3(-10f, 4f, -0.5f),
+                new AssetStudio.Vector3(-10f, 0f,  0.5f), new AssetStudio.Vector3(10f, 0f,  0.5f),
+                new AssetStudio.Vector3(10f, 4f,  0.5f),  new AssetStudio.Vector3(-10f, 4f,  0.5f)
+            ],
+            TriangleIndices = [0, 1, 2, 0, 2, 3]
+        };
+
+        var snap = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "VisualOnlyIgnoresGameColliders",
+            UniqueMeshes =
+            [
+                new Scene3DUniqueMesh
+                {
+                    MeshIndex = 0,
+                    Name = "VisualFloor",
+                    PreparedGeometry = floorPayload,
+                    LocalMin = new Vector3(-12f, -0.05f, -12f),
+                    LocalMax = new Vector3(12f, 0.05f, 12f)
+                },
+                new Scene3DUniqueMesh
+                {
+                    MeshIndex = 1,
+                    Name = "InvisibleGameWall",
+                    ColliderGeometry = wallGeom,
+                    LocalMin = new Vector3(-10f, 0f, -0.5f),
+                    LocalMax = new Vector3(10f, 4f, 0.5f)
+                }
+            ],
+            Items =
+            [
+                new Scene3DRenderItem
+                {
+                    Index = 0,
+                    MeshIndex = 0,
+                    Name = "VisualFloor",
+                    Layer = 0,
+                    IsActive = true,
+                    IsCollider = false,
+                    WorldMatrix = Matrix4x4.Identity,
+                    WorldMin = new Vector3(-12f, -0.05f, -12f),
+                    WorldMax = new Vector3(12f, 0.05f, 12f)
+                },
+                new Scene3DRenderItem
+                {
+                    Index = 1,
+                    MeshIndex = 1,
+                    Name = "InvisibleGameWall",
+                    Layer = 0,
+                    IsActive = true,
+                    IsCollider = true,
+                    ColliderKind = ColliderKind.Box,
+                    ColliderGeometry = wallGeom,
+                    WorldMatrix = Matrix4x4.CreateTranslation(new Vector3(0f, 0f, 3f)),
+                    WorldMin = new Vector3(-10f, 0f, 2.5f),
+                    WorldMax = new Vector3(10f, 4f, 3.5f)
+                }
+            ],
+            BoundsMin = new Vector3(-12f, -1f, -12f),
+            BoundsMax = new Vector3(12f, 5f, 12f),
+            FocusBoundsMin = new Vector3(-12f, -1f, -12f),
+            FocusBoundsMax = new Vector3(12f, 5f, 12f),
+            RendererItemCount = 1,
+            ColliderItemCount = 1
+        };
+
+        using (var fullIndex = Scene3DColliderIndex.BuildFromSnapshot(snap, includeVisualMeshFallbackWhenNoColliders: false))
+        {
+            Assert.Equal(1, fullIndex.ColliderCount);
+            Assert.True(fullIndex.UpdateVisualMeshProximityBubble(snap, Vector3.Zero, bubbleRadius: 48f, recenterThreshold: 16f));
+            Assert.Equal(1, fullIndex.VisualMeshBubbleColliderCount);
+
+            Assert.True(fullIndex.Raycast(new Vector3(0f, 1f, 0f), Vector3.UnitZ, 6f, out var gameHit, ColliderQueryFilter.SolidWalkDefault));
+            Assert.Equal(Scene3DColliderShapeType.Box, gameHit.ShapeType);
+            Assert.InRange(gameHit.Point.Z, 2.45f, 2.55f);
+
+            Assert.False(fullIndex.Raycast(new Vector3(0f, 1f, 0f), Vector3.UnitZ, 6f, out _, ColliderQueryFilter.VisualMeshOnlyDefault));
+            Assert.True(fullIndex.Raycast(new Vector3(0f, 2f, 0f), -Vector3.UnitY, 5f, out var floorHit, ColliderQueryFilter.VisualMeshOnlyDefault));
+            Assert.Equal(Scene3DColliderShapeType.Mesh, floorHit.ShapeType);
+            Assert.InRange(floorHit.Point.Y, -0.02f, 0.02f);
+
+            var walk = new Scene3DWalkController { IsThirdPerson = true };
+            walk.Teleport(new Vector3(0f, 0.2f, 0f), yawRadians: 0f, pitchRadians: 0f);
+            var fwd = new WalkInputState(1f, 0f);
+            for (int t = 0; t < 120; t++)
+            {
+                walk.Step(fullIndex, in fwd, 1f / 60f, ColliderQueryFilter.VisualMeshOnlyDefault);
+            }
+            Assert.True(walk.IsGrounded);
+            Assert.InRange(walk.FeetPosition.Y, -0.04f, 0.04f);
+            Assert.True(walk.FeetPosition.Z > 6.0f, $"Visual-only Walk blocked by game collider: pos={walk.FeetPosition}");
+
+            long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+            for (int t = 0; t < 300; t++)
+            {
+                walk.Step(fullIndex, in fwd, 1f / 60f, ColliderQueryFilter.VisualMeshOnlyDefault);
+                walk.ComputeCameraPose(fullIndex, ColliderQueryFilter.VisualMeshOnlyDefault, out _, out _, out _);
+            }
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0);
+        }
+
+        using (var visualOnlyIndex = Scene3DColliderIndex.BuildFromSnapshot(snap, includeVisualMeshFallbackWhenNoColliders: false, skipNativeColliders: true))
+        {
+            Assert.Equal(0, visualOnlyIndex.ColliderCount);
+            Assert.Equal(0L, visualOnlyIndex.EstimatedRetainedBytes);
+            Assert.True(visualOnlyIndex.UpdateVisualMeshProximityBubble(snap, Vector3.Zero, bubbleRadius: 48f, recenterThreshold: 16f));
+            Assert.Equal(1, visualOnlyIndex.VisualMeshBubbleColliderCount);
+            Assert.True(visualOnlyIndex.Raycast(new Vector3(0f, 2f, 0f), -Vector3.UnitY, 5f, out var hit, ColliderQueryFilter.VisualMeshOnlyDefault));
+            Assert.InRange(hit.Point.Y, -0.02f, 0.02f);
+
+            visualOnlyIndex.ClearVisualMeshProximityBubble();
+            Assert.Equal(0L, visualOnlyIndex.EstimatedRetainedBytes);
+        }
+    }
+
+    [Fact]
+    public void WalkModeEntry_FiresFiltersChangedBeforeWalkModeChanged_AndOverlaysRespectLayerFilter()
+    {
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: () => true);
+        var order = new List<string>(4);
+        vm.FiltersChanged += () => order.Add("FiltersChanged");
+        vm.WalkModeChanged += enabled => order.Add($"WalkModeChanged:{enabled}");
+
+        vm.IsWalkModeEnabled = true;
+        Assert.Equal(["FiltersChanged", "WalkModeChanged:True"], order);
+
+        order.Clear();
+        vm.IsWalkModeEnabled = false;
+        Assert.Equal(["FiltersChanged", "WalkModeChanged:False"], order);
+
+        using var b = new Scene3DColliderIndexBuilder(4);
+        b.AddBoxCollider(Vector3.Zero, new Vector3(1f, 1f, 1f), Matrix4x4.Identity, layer: 0, isActive: true, isTrigger: false, sourceItemIndex: 0);
+        b.AddBoxCollider(new Vector3(5f, 0f, 0f), new Vector3(1f, 1f, 1f), Matrix4x4.Identity, layer: 4, isActive: true, isTrigger: false, sourceItemIndex: 1);
+        using var idx = b.Build();
+
+        using var overlay = new Scene3DSpatialOverlayBuffer();
+        overlay.Build(Scene3DSpatialOverlayFlags.Colliders, snapshot: null, colliderIndex: idx, visibleLayerMask: uint.MaxValue);
+        Assert.Equal(24, overlay.ColliderSegmentCount);
+
+        overlay.Build(Scene3DSpatialOverlayFlags.Colliders, snapshot: null, colliderIndex: idx, visibleLayerMask: 1u << 0);
+        Assert.Equal(12, overlay.ColliderSegmentCount);
+
+        overlay.Build(Scene3DSpatialOverlayFlags.Colliders, snapshot: null, colliderIndex: idx, visibleLayerMask: 0u, rejectAllLayers: true);
+        Assert.Equal(0, overlay.ColliderSegmentCount);
+        Assert.Equal(0L, overlay.EstimatedRetainedBytes);
+    }
+
+    [Fact]
+    public void WalkController_ThirdPersonMouseLookDirection_HorizontalRightAndVerticalUp()
+    {
+        var walk = new Scene3DWalkController { IsThirdPerson = true };
+        walk.Teleport(Vector3.Zero, yawRadians: 0f, pitchRadians: 0f);
+        var initialRight = walk.HorizontalRight;
+
+        walk.RotateLook(deltaYawRadians: -0.25f, deltaPitchRadians: 0f);
+        Assert.True(Vector3.Dot(walk.CameraForward, initialRight) > 0.2f,
+            $"Expected CameraForward to turn right, got fwd={walk.CameraForward}, right={initialRight}");
+
+        walk.RotateLook(deltaYawRadians: 0f, deltaPitchRadians: 0.20f);
+        Assert.True(walk.CameraForward.Y > 0.15f,
+            $"Expected CameraForward to pitch up, got fwd={walk.CameraForward}");
+    }
 }

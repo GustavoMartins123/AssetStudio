@@ -785,11 +785,15 @@ void main()
         private Scene3DColliderIndex? sceneColliderIndex;
         private Scene3DPreviewSnapshot? sceneColliderIndexSnapshot;
         private bool sceneColliderIndexUsedVisualFallback;
+        private bool sceneColliderIndexSkippedNativeColliders;
         private bool walkModeWasActive;
         private bool walkStatusInitialized;
         private bool walkStatusLastThirdPerson;
         private bool walkStatusLastGrounded;
         private bool walkStatusLastSteepSlope;
+        private bool walkStatusLastVisualOnly;
+        private bool walkStatusLastMouseLookLocked;
+        private bool walkStatusLastMouseLookPaused;
         private int walkStatusLastColliderCount = -1;
         private int walkStatusLastVisualBubbleCount = -1;
         private Scene3DSpatialOverlayBuffer? sceneSpatialOverlayBuffer;
@@ -797,6 +801,8 @@ void main()
         private Scene3DPreviewSnapshot? sceneSpatialOverlayBuiltSnapshot;
         private bool sceneSpatialOverlayBuiltTriggers;
         private bool sceneSpatialOverlayBuiltInactive;
+        private uint sceneSpatialOverlayBuiltLayerMask = uint.MaxValue;
+        private bool sceneSpatialOverlayBuiltRejectAllLayers;
         private bool sceneSpatialOverlayDirty;
         private bool pendingReleaseOverlayGlBuffers;
         private bool pendingReleaseWalkAvatarGlBuffers;
@@ -1406,6 +1412,7 @@ void main()
             scene3DSuspendedByHiddenTab = true;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
+            ReleaseWalkMouseLookLock(pauseHover: false);
             StopSceneFlyTimer();
         }
 
@@ -1522,7 +1529,7 @@ void main()
 
         private void OnScene3DPointerPressed(object? sender, PointerPressedEventArgs e)
         {
-            if (!IsUnifiedSceneRendererActive || IsTransformGizmoDragging)
+            if (!IsUnifiedSceneRendererActive || IsTransformGizmoDragging || IsWalkModeActive)
             {
                 scene3DPointerDownLeft = false;
                 return;
@@ -1939,7 +1946,14 @@ void main()
             }
             else if (vm.CanUseWalkMode && vm.IsWalkModeEnabled)
             {
-                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                if (!walkModeWasActive)
+                {
+                    SyncWalkModeStateFromViewModel(vm);
+                }
+                else
+                {
+                    EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                }
                 sceneWalkController.ComputeCameraPose(
                     sceneColliderIndex,
                     GetActiveWalkColliderFilter(),
@@ -2719,12 +2733,14 @@ void main()
             {
                 ReleaseCpuOccludersIfShaderGpuHiZActive();
             }
+            RefreshScene3DShaderCameraNow();
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
         }
 
         internal void ClearScene3DMode()
         {
+            ReleaseWalkMouseLookLock(pauseHover: false);
             StopSceneFlyTimer();
             DisableTransformGizmo();
             isScene3DMode = false;
@@ -3570,11 +3586,10 @@ void main()
 
             var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
 
-            // Fast overlay-only path when D3D11 Unified Shader View already presented the scene and OpenGL has
-            // ZERO colliders to draw: skip scanning 30,000+ scene items on every gizmo hover/drag/selection redraw!
+            bool deferredGlForShaderView = ShouldDeferOpenGlStreamingUploads();
             bool unifiedOverlayOnly = unifiedPresented
                 && !isUnifiedSingle
-                && (filters == null || !filters.ShowColliders || accelerator.ColliderSlots.Length == 0);
+                && (filters == null || !filters.ShowColliders || deferredGlForShaderView || accelerator.ColliderSlots.Length == 0);
             if (unifiedOverlayOnly
                 && lastUnifiedOverlayOnlyValid
                 && ReferenceEquals(lastUnifiedOverlayOnlySnapshot, snapshot)
@@ -3582,7 +3597,7 @@ void main()
             {
                 var fastGlView = ToOpenTkMatrix(sysView);
                 var fastGlProj = ToOpenTkMatrix(sysProj);
-                if (vm != null && vm.HasActiveSpatialOverlays)
+                if (vm != null && ResolveEffectiveSpatialOverlayFlags(vm) != Scene3DSpatialOverlayFlags.None)
                 {
                     RenderScene3DSpatialOverlays(snapshot, vm, ref fastGlView, ref fastGlProj);
                 }
@@ -4522,7 +4537,7 @@ void main()
             }
 
             // 3.5) Optional batched Spatial Wireframe Overlays (0 draws & 0 bytes when OFF)
-            if (!isUnifiedSingle && vm != null && vm.HasActiveSpatialOverlays)
+            if (!isUnifiedSingle && vm != null && ResolveEffectiveSpatialOverlayFlags(vm) != Scene3DSpatialOverlayFlags.None)
             {
                 RenderScene3DSpatialOverlays(snapshot, vm, ref glView, ref glProj);
             }
@@ -4790,16 +4805,21 @@ void main()
         // Walk Mode Avatar & Memory-Less Spatial Overlays / Mesh Debug Helpers
         // =========================================================================
 
+        private Scene3DSpatialOverlayFlags ResolveEffectiveSpatialOverlayFlags(Scene3DPreviewViewModel? vm)
+            => vm?.ActiveSpatialOverlayFlags ?? Scene3DSpatialOverlayFlags.None;
+
         private ColliderQueryFilter GetActiveWalkColliderFilter()
         {
             var vm = activeSceneViewModel;
+            bool visualOnly = vm?.UseVisualMeshColliders == true;
             return new ColliderQueryFilter
             {
                 LayerMask = vm?.VisibleLayerMask ?? uint.MaxValue,
                 RejectAllLayers = vm?.HasAllLayersHidden == true,
                 IncludeTriggers = false,
                 IncludeInactive = vm?.ShowInactiveObjects == true,
-                IncludeVisualFallback = (vm?.UseVisualMeshColliders == true) || (vm?.WalkUseVisualMeshFallback ?? true)
+                IncludeVisualFallback = visualOnly || (vm?.WalkUseVisualMeshFallback ?? true),
+                OnlyVisualFallback = visualOnly
             };
         }
 
@@ -4812,20 +4832,21 @@ void main()
             }
 
             bool walkActive = vm.CanUseWalkMode && vm.IsWalkModeEnabled;
-            bool needIndex = walkActive || vm.ShowColliderOverlay;
+            bool needColliderOverlay = (ResolveEffectiveSpatialOverlayFlags(vm) & Scene3DSpatialOverlayFlags.Colliders) != 0;
+            bool needIndex = walkActive || needColliderOverlay;
             if (!needIndex)
             {
                 ReleaseSceneColliderIndex();
                 return;
             }
 
-            // When on-demand proximity visual-mesh collision is ON, avoid duplicating full-scene visual fallback
-            // in the base index — visual meshes are streamed strictly inside the 48 m proximity bubble instead!
+            bool skipNativeColliders = walkActive && vm.UseVisualMeshColliders && !needColliderOverlay;
             bool wantFullFallback = !(walkActive && vm.UseVisualMeshColliders) && vm.WalkUseVisualMeshFallback;
             if (sceneColliderIndex != null
                 && !sceneColliderIndex.IsDisposed
                 && ReferenceEquals(sceneColliderIndexSnapshot, snapshot)
-                && sceneColliderIndexUsedVisualFallback == wantFullFallback)
+                && sceneColliderIndexUsedVisualFallback == wantFullFallback
+                && sceneColliderIndexSkippedNativeColliders == skipNativeColliders)
             {
                 return;
             }
@@ -4842,9 +4863,11 @@ void main()
                 snapshot,
                 includeVisualMeshFallbackWhenNoColliders: wantFullFallback,
                 occluderMeshes: occMap,
-                resolveTerrainData: Scene3DResolveTerrainData);
+                resolveTerrainData: Scene3DResolveTerrainData,
+                skipNativeColliders: skipNativeColliders);
             sceneColliderIndexSnapshot = snapshot;
             sceneColliderIndexUsedVisualFallback = wantFullFallback;
+            sceneColliderIndexSkippedNativeColliders = skipNativeColliders;
             sceneSpatialOverlayDirty = true;
             if (walkActive)
             {
@@ -4852,7 +4875,10 @@ void main()
             }
         }
 
-        private void UpdateWalkVisualMeshBubbleIfNeeded(Scene3DPreviewSnapshot? snapshot, Scene3DPreviewViewModel? vm)
+        private void UpdateWalkVisualMeshBubbleIfNeeded(
+            Scene3DPreviewSnapshot? snapshot,
+            Scene3DPreviewViewModel? vm,
+            System.Numerics.Vector3? centerOverride = null)
         {
             var index = sceneColliderIndex;
             if (index == null || index.IsDisposed || snapshot == null || vm == null)
@@ -4886,10 +4912,12 @@ void main()
                 return;
             }
 
+            var bubbleCenter = centerOverride ?? sceneWalkController.FeetPosition;
+
             // Fast 0 B/tick steady-state check while avatar remains within 16 m of current 48 m bubble center.
             if (!index.NeedsVisualMeshBubbleUpdate(
                     snapshot,
-                    sceneWalkController.FeetPosition,
+                    bubbleCenter,
                     Scene3DColliderIndex.DefaultVisualMeshBubbleRecenterThreshold,
                     vm.ShowInactiveObjects,
                     vm.VisibleLayerMask))
@@ -4904,13 +4932,14 @@ void main()
 
             if (index.UpdateVisualMeshProximityBubble(
                     snapshot,
-                    sceneWalkController.FeetPosition,
+                    bubbleCenter,
                     Scene3DColliderIndex.DefaultVisualMeshBubbleRadius,
                     Scene3DColliderIndex.DefaultVisualMeshBubbleRecenterThreshold,
                     occMap,
                     resolveMesh: Scene3DResolveMeshForDebug,
                     includeInactive: vm.ShowInactiveObjects,
-                    layerMask: vm.VisibleLayerMask))
+                    layerMask: vm.VisibleLayerMask,
+                    resolveTerrainData: Scene3DResolveTerrainData))
             {
                 sceneWalkController.InvalidateGroundSupport();
                 EnsureSceneFlyTimerRunning();
@@ -4926,6 +4955,7 @@ void main()
             }
             sceneColliderIndexSnapshot = null;
             sceneColliderIndexUsedVisualFallback = false;
+            sceneColliderIndexSkippedNativeColliders = false;
         }
 
         private void ReleaseWalkAndOverlayCpuResources()
@@ -4934,6 +4964,7 @@ void main()
             walkStatusInitialized = false;
             walkStatusLastColliderCount = -1;
             walkStatusLastVisualBubbleCount = -1;
+            ReleaseWalkMouseLookLock(pauseHover: false);
             ReleaseSceneColliderIndex();
             if (sceneSpatialOverlayBuffer != null)
             {
@@ -4962,7 +4993,9 @@ void main()
                 walkModeWasActive = true;
                 walkStatusInitialized = false;
                 walkStatusLastVisualBubbleCount = -1;
-                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                ReleaseWalkMouseLookLock(pauseHover: false);
+                walkHoverLookInitialized = false;
+
                 if (!vm.IsFreeCameraEnabled)
                 {
                     Scene3DWalkController.SyncFreeCameraFromOrbit(
@@ -4972,6 +5005,8 @@ void main()
                         NavigationOrbit.Pitch,
                         NavigationOrbit.Distance);
                 }
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, centerOverride: NavigationCamera.Position);
                 var filter = GetActiveWalkColliderFilter();
                 sceneWalkController.SyncFromFreeCamera(NavigationCamera, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
                 UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm);
@@ -4981,6 +5016,7 @@ void main()
                 // Always start physics loop on Walk Mode entry so gravity and ground-support settle
                 // take effect immediately without requiring WASD input!
                 EnsureSceneFlyTimerRunning();
+                RefreshScene3DShaderCameraNow();
             }
             else if (!walkNow && walkModeWasActive)
             {
@@ -4988,6 +5024,7 @@ void main()
                 walkStatusInitialized = false;
                 walkStatusLastColliderCount = -1;
                 walkStatusLastVisualBubbleCount = -1;
+                ReleaseWalkMouseLookLock(pauseHover: false);
                 var filter = GetActiveWalkColliderFilter();
                 sceneWalkController.SyncToFreeCamera(NavigationCamera, sceneColliderIndex, filter);
                 if (!vm.IsFreeCameraEnabled)
@@ -5012,10 +5049,11 @@ void main()
                 vm.UpdateWalkStatus(string.Empty);
                 pendingReleaseWalkAvatarGlBuffers = true;
                 sceneColliderIndex?.ClearVisualMeshProximityBubble();
-                if (!vm.ShowColliderOverlay)
+                if ((ResolveEffectiveSpatialOverlayFlags(vm) & Scene3DSpatialOverlayFlags.Colliders) == 0)
                 {
                     ReleaseSceneColliderIndex();
                 }
+                RefreshScene3DShaderCameraNow();
             }
             else if (walkNow)
             {
@@ -5030,7 +5068,7 @@ void main()
 
         private void SyncSpatialOverlayStateFromViewModel(Scene3DPreviewViewModel vm)
         {
-            var flags = vm.ActiveSpatialOverlayFlags;
+            var flags = ResolveEffectiveSpatialOverlayFlags(vm);
             if (flags == Scene3DSpatialOverlayFlags.None)
             {
                 if (sceneSpatialOverlayBuffer != null)
@@ -5061,7 +5099,9 @@ void main()
             if (sceneSpatialOverlayBuiltFlags != flags
                 || !ReferenceEquals(sceneSpatialOverlayBuiltSnapshot, activeSceneSnapshot)
                 || sceneSpatialOverlayBuiltTriggers != vm.ShowTriggers
-                || sceneSpatialOverlayBuiltInactive != vm.ShowInactiveObjects)
+                || sceneSpatialOverlayBuiltInactive != vm.ShowInactiveObjects
+                || sceneSpatialOverlayBuiltLayerMask != vm.VisibleLayerMask
+                || sceneSpatialOverlayBuiltRejectAllLayers != vm.HasAllLayersHidden)
             {
                 sceneSpatialOverlayDirty = true;
             }
@@ -5106,13 +5146,19 @@ void main()
             if (!vm.IsWalkModeEnabled) return;
             int colCount = sceneColliderIndex?.ColliderCount ?? 0;
             int visCount = sceneColliderIndex?.VisualMeshBubbleColliderCount ?? 0;
+            bool visualOnly = vm.UseVisualMeshColliders;
             bool grounded = sceneWalkController.IsGrounded;
             bool steep = sceneWalkController.IsOnTooSteepSlope;
             bool isThird = sceneWalkController.IsThirdPerson;
+            bool mouseLocked = walkMouseLookLocked;
+            bool mousePaused = walkMouseLookPausedByEsc;
             if (walkStatusInitialized
                 && walkStatusLastThirdPerson == isThird
                 && walkStatusLastGrounded == grounded
                 && walkStatusLastSteepSlope == steep
+                && walkStatusLastVisualOnly == visualOnly
+                && walkStatusLastMouseLookLocked == mouseLocked
+                && walkStatusLastMouseLookPaused == mousePaused
                 && walkStatusLastColliderCount == colCount
                 && walkStatusLastVisualBubbleCount == visCount)
             {
@@ -5123,14 +5169,20 @@ void main()
             walkStatusLastThirdPerson = isThird;
             walkStatusLastGrounded = grounded;
             walkStatusLastSteepSlope = steep;
+            walkStatusLastVisualOnly = visualOnly;
+            walkStatusLastMouseLookLocked = mouseLocked;
+            walkStatusLastMouseLookPaused = mousePaused;
             walkStatusLastColliderCount = colCount;
             walkStatusLastVisualBubbleCount = visCount;
             string ground = grounded ? "Grounded" : (steep ? "Sliding" : "Air");
             string persp = isThird ? "3rd" : "1st";
-            string colLabel = visCount > 0
-                ? $"{colCount} colliders (+{visCount} vis)"
+            string colLabel = visualOnly
+                ? $"{visCount} vis meshes (only)"
                 : $"{colCount} colliders";
-            vm.UpdateWalkStatus($"Walk ({persp}) · {ground} · {colLabel}");
+            string lookLabel = mouseLocked
+                ? "360° Look (Esc)"
+                : (mousePaused ? "Cursor Free (Click=Look)" : "Mouse Look (Click=360°)");
+            vm.UpdateWalkStatus($"Walk ({persp}) · {ground} · {colLabel} · {lookLabel}");
         }
 
         private void EnsureSceneOverlayLinesShaderReady()
@@ -5195,7 +5247,7 @@ void main()
             ref Matrix4 glView,
             ref Matrix4 glProj)
         {
-            var flags = vm.ActiveSpatialOverlayFlags;
+            var flags = ResolveEffectiveSpatialOverlayFlags(vm);
             if (flags == Scene3DSpatialOverlayFlags.None)
             {
                 return;
@@ -5206,7 +5258,9 @@ void main()
                 || sceneSpatialOverlayBuiltFlags != flags
                 || !ReferenceEquals(sceneSpatialOverlayBuiltSnapshot, snapshot)
                 || sceneSpatialOverlayBuiltTriggers != vm.ShowTriggers
-                || sceneSpatialOverlayBuiltInactive != vm.ShowInactiveObjects;
+                || sceneSpatialOverlayBuiltInactive != vm.ShowInactiveObjects
+                || sceneSpatialOverlayBuiltLayerMask != vm.VisibleLayerMask
+                || sceneSpatialOverlayBuiltRejectAllLayers != vm.HasAllLayersHidden;
 
             if (needRebuild)
             {
@@ -5221,12 +5275,16 @@ void main()
                     snapshot,
                     sceneColliderIndex,
                     includeTriggerColliders: vm.ShowTriggers,
-                    includeInactiveColliders: vm.ShowInactiveObjects);
+                    includeInactiveColliders: vm.ShowInactiveObjects,
+                    visibleLayerMask: vm.VisibleLayerMask,
+                    rejectAllLayers: vm.HasAllLayersHidden);
 
                 sceneSpatialOverlayBuiltFlags = flags;
                 sceneSpatialOverlayBuiltSnapshot = snapshot;
                 sceneSpatialOverlayBuiltTriggers = vm.ShowTriggers;
                 sceneSpatialOverlayBuiltInactive = vm.ShowInactiveObjects;
+                sceneSpatialOverlayBuiltLayerMask = vm.VisibleLayerMask;
+                sceneSpatialOverlayBuiltRejectAllLayers = vm.HasAllLayersHidden;
                 sceneSpatialOverlayDirty = false;
                 sceneOverlayLinesUploadedVertexCount = -1;
             }

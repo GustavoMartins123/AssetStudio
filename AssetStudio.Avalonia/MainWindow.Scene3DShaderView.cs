@@ -759,11 +759,29 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.ShaderViewSceneResetRequested += OnScene3DShaderViewSceneResetRequested;
         ViewModel.Scene3DPreview.ShaderOptionsChanged += OnScene3DShaderOptionsChanged;
         ViewModel.Scene3DPreview.MeshDebugModeChanged += _ => OnScene3DShaderOptionsChanged();
-        ViewModel.Scene3DPreview.WalkModeChanged += _ =>
+        ViewModel.Scene3DPreview.WalkModeChanged += enabled =>
         {
+            GLPreviewControl?.SyncScene3DSettingsFromViewModel();
             if (ViewModel.Scene3DPreview.IsShaderViewEnabled)
             {
                 OnScene3DShaderOptionsChanged();
+            }
+            if (enabled)
+            {
+                Dispatcher.UIThread.Post(() => GLPreviewControl?.Focus(), DispatcherPriority.Input);
+            }
+        };
+        ViewModel.Scene3DPreview.WalkSettingsChanged += () =>
+        {
+            if (ViewModel.Scene3DPreview.IsWalkModeEnabled)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (ViewModel.Scene3DPreview.IsWalkModeEnabled)
+                    {
+                        GLPreviewControl?.Focus();
+                    }
+                }, DispatcherPriority.Input);
             }
         };
         EnsureScene3DShaderGlHooksAttached();

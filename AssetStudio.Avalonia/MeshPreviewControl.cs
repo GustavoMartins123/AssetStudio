@@ -162,7 +162,11 @@ namespace AssetStudio.Avalonia
         {
             ClipToBounds = true;
             Focusable = true;
-            LostFocus += (_, _) => StopSceneFlyTimer();
+            LostFocus += (_, _) =>
+            {
+                ReleaseWalkMouseLookLock(pauseHover: false);
+                StopSceneFlyTimer();
+            };
         }
 
         public bool IsScene3DMode => isScene3DMode;

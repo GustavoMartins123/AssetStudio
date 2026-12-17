@@ -106,7 +106,9 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
         Scene3DPreviewSnapshot? snapshot,
         Scene3DColliderIndex? colliderIndex,
         bool includeTriggerColliders = true,
-        bool includeInactiveColliders = false)
+        bool includeInactiveColliders = false,
+        uint visibleLayerMask = uint.MaxValue,
+        bool rejectAllLayers = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -122,10 +124,10 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
         CameraSegmentCount = 0;
         LightSegmentCount = 0;
 
-        if ((flags & Scene3DSpatialOverlayFlags.Colliders) != 0 && colliderIndex != null && colliderIndex.ColliderCount > 0)
+        if ((flags & Scene3DSpatialOverlayFlags.Colliders) != 0 && !rejectAllLayers && colliderIndex != null && colliderIndex.ColliderCount > 0)
         {
             int before = TotalSegmentCount;
-            AppendColliderOverlays(colliderIndex, includeTriggerColliders, includeInactiveColliders);
+            AppendColliderOverlays(colliderIndex, includeTriggerColliders, includeInactiveColliders, visibleLayerMask);
             ColliderSegmentCount = TotalSegmentCount - before;
         }
 
@@ -207,13 +209,14 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
     // 1. Collider Wireframe Overlays (Box, Sphere, Capsule, Mesh, Terrain)
     // =========================================================================
 
-    private void AppendColliderOverlays(Scene3DColliderIndex index, bool includeTriggers, bool includeInactive)
+    private void AppendColliderOverlays(Scene3DColliderIndex index, bool includeTriggers, bool includeInactive, uint visibleLayerMask = uint.MaxValue)
     {
         var solidColor = new Vector3(0.22f, 0.92f, 0.42f);
         var triggerColor = new Vector3(1.00f, 0.72f, 0.16f);
         var meshColor = new Vector3(0.24f, 0.85f, 0.96f);
         var terrainColor = new Vector3(0.18f, 0.94f, 0.76f);
         var fallbackColor = new Vector3(0.55f, 0.72f, 0.96f);
+        uint effectiveLayerMask = visibleLayerMask == 0 ? uint.MaxValue : visibleLayerMask;
 
         // Pre-reserve exact capacity for primitive colliders in one shot (eliminates repeated ArrayPool copies)
         long estSegments = (long)index.BoxCount * 12L
@@ -236,6 +239,8 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
                 if (!includeInactive && (flags & Scene3DColliderFlags.IsActive) == 0) continue;
                 bool isTrigger = (flags & Scene3DColliderFlags.IsTrigger) != 0;
                 if (!includeTriggers && isTrigger) continue;
+                byte layer = index.GetLayer(i);
+                if ((effectiveLayerMask & (1u << (layer & 31))) == 0) continue;
                 bool isFallback = (flags & Scene3DColliderFlags.IsVisualFallback) != 0;
 
                 var shape = index.GetShapeType(i);
