@@ -22,20 +22,6 @@ namespace Smolv
 			return size;
 		}
 
-		/// <summary>
-		/// Upper bound of the SPIR-V size a SMOL-V stream of <paramref name="inputSize"/> bytes can decode to.
-		/// Every encoded byte expands to at most one 4-byte word, except the compact swizzle byte (up to four words),
-		/// so 16x plus the 20-byte SPIR-V header is a safe ceiling. Used to reject header-declared allocation bombs.
-		/// </summary>
-		public static int GetMaxDecodedBufferSize(long inputSize)
-		{
-			if (inputSize < HeaderSize)
-			{
-				return 0;
-			}
-			return (int)Math.Min(int.MaxValue, 20L + (inputSize - HeaderSize) * 16L);
-		}
-
 		public static int GetDecodedBufferSize(Stream stream)
 		{
 			if (stream == null)
@@ -66,16 +52,20 @@ namespace Smolv
 			}
 
 			int bufferSize = GetDecodedBufferSize(data);
-			if (bufferSize <= 0 || bufferSize > GetMaxDecodedBufferSize(data.Length))
+			if (bufferSize <= 0)
 			{
-				// invalid SMOL-V (or a header declaring an output no valid stream of this size can produce)
+				// invalid SMOL-V
 				return null;
 			}
 
-			byte[] output = new byte[bufferSize];
-			if (Decode(data, output))
+			// Grow lazily on demand instead of eagerly allocating header-declared bufferSize up front.
+			int initialCapacity = (int)Math.Min((long)bufferSize, Math.Min(Math.Max((long)data.Length * 4L, 4096L), 1024L * 1024L));
+			using (MemoryStream outputStream = new MemoryStream(initialCapacity))
 			{
-				return output;
+				if (Decode(data, outputStream))
+				{
+					return outputStream.ToArray();
+				}
 			}
 
 			return null;
@@ -100,7 +90,15 @@ namespace Smolv
 
 			using (MemoryStream outputStream = new MemoryStream(output))
 			{
-				return Decode(data, outputStream);
+				try
+				{
+					return Decode(data, outputStream);
+				}
+				catch (NotSupportedException)
+				{
+					// The fixed-size output stream overflowed: the stream decodes to more bytes than its buffer holds.
+					return false;
+				}
 			}
 		}
 
@@ -139,8 +137,12 @@ namespace Smolv
 					long outputStartPosition = output.BaseStream.Position;
 
 					// Header
+					uint magic = input.ReadUInt32();
+					if (magic != SmolHeaderMagic)
+					{
+						return false;
+					}
 					output.Write(SpirVHeaderMagic);
-					input.BaseStream.Position += sizeof(uint);
 					uint version = input.ReadUInt32();
 					output.Write(version);
 					uint generator = input.ReadUInt32();
@@ -150,6 +152,10 @@ namespace Smolv
 					uint schema = input.ReadUInt32();
 					output.Write(schema);
 					int decodedSize = input.ReadInt32();
+					if (decodedSize <= 0)
+					{
+						return false;
+					}
 
 					// Body
 					int prevResult = 0;
@@ -157,7 +163,7 @@ namespace Smolv
 					while (input.BaseStream.Position < inputEndPosition)
 					{
 						// read length + opcode
-						if (!ReadLengthOp(input, out uint instrLen, out SpvOp op))
+						if (!ReadLengthOp(input, inputEndPosition, out uint instrLen, out SpvOp op))
 						{
 							return false;
 						}
@@ -173,7 +179,7 @@ namespace Smolv
 						// read type as varint, if we have it
 						if (op.OpHasType())
 						{
-							if (!ReadVarint(input, out uint value))
+							if (!ReadVarint(input, inputEndPosition, out uint value))
 							{
 								return false;
 							}
@@ -185,7 +191,7 @@ namespace Smolv
 						// read result as delta+varint, if we have it
 						if (op.OpHasResult())
 						{
-							if (!ReadVarint(input, out uint value))
+							if (!ReadVarint(input, inputEndPosition, out uint value))
 							{
 								return false;
 							}
@@ -199,7 +205,7 @@ namespace Smolv
 						// Decorate: IDs relative to previous decorate
 						if (op == SpvOp.Decorate || op == SpvOp.MemberDecorate)
 						{
-							if (!ReadVarint(input, out uint value))
+							if (!ReadVarint(input, inputEndPosition, out uint value))
 							{
 								return false;
 							}
@@ -220,7 +226,7 @@ namespace Smolv
 						}
 						for (int i = 0; i < relativeCount && ioffs < instrLen; ++i, ++ioffs)
 						{
-							if (!ReadVarint(input, out uint value))
+							if (!ReadVarint(input, inputEndPosition, out uint value))
 							{
 								return false;
 							}
@@ -231,7 +237,7 @@ namespace Smolv
 
 						if (wasSwizzle && instrLen <= 9)
 						{
-							if (input.BaseStream.Position >= input.BaseStream.Length)
+							if (input.BaseStream.Position >= inputEndPosition)
 							{
 								return false;
 							}
@@ -246,7 +252,7 @@ namespace Smolv
 							// read rest of words with variable encoding
 							for (; ioffs < instrLen; ++ioffs)
 							{
-								if (!ReadVarint(input, out uint value))
+								if (!ReadVarint(input, inputEndPosition, out uint value))
 								{
 									return false;
 								}
@@ -258,7 +264,7 @@ namespace Smolv
 							// read rest of words without any encoding
 							for (; ioffs < instrLen; ++ioffs)
 							{
-								if (input.BaseStream.Position + 4 > input.BaseStream.Length)
+								if (input.BaseStream.Position + 4 > inputEndPosition)
 								{
 									return false;
 								}
@@ -316,11 +322,11 @@ namespace Smolv
 			return true;
 		}
 
-		private static bool ReadVarint(BinaryReader input, out uint value)
+		private static bool ReadVarint(BinaryReader input, long inputEndPosition, out uint value)
 		{
 			uint v = 0;
 			int shift = 0;
-			while (input.BaseStream.Position < input.BaseStream.Length && shift < 35)
+			while (input.BaseStream.Position < inputEndPosition && shift < 35)
 			{
 				byte b = input.ReadByte();
 				v |= unchecked((uint)(b & 127) << shift);
@@ -336,11 +342,11 @@ namespace Smolv
 			return false;
 		}
 
-		private static bool ReadLengthOp(BinaryReader input, out uint len, out SpvOp op)
+		private static bool ReadLengthOp(BinaryReader input, long inputEndPosition, out uint len, out SpvOp op)
 		{
 			len = default;
 			op = default;
-			if (!ReadVarint(input, out uint value))
+			if (!ReadVarint(input, inputEndPosition, out uint value))
 			{
 				return false;
 			}

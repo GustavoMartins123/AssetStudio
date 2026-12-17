@@ -1,5 +1,4 @@
-﻿using K4os.Compression.LZ4;
-using System;
+﻿using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
@@ -141,17 +140,12 @@ namespace AssetStudio
                 return;
             }
 
-            // LZ4 cannot expand more than ~255x; a header claiming more (or beyond the array limit) is corrupt and
-            // would otherwise allocate up to 4 GiB (OverflowException / OutOfMemoryException) before decoding.
-            long maxDecoded = (long)shader.m_SubProgramBlob.Length * 255L + 64L;
-            if (shader.decompressedSize > Array.MaxLength || shader.decompressedSize > maxDecoded)
-            {
-                throw new InvalidDataException(
-                    $"Legacy shader sub-program blob declares {shader.decompressedSize} decompressed bytes from {shader.m_SubProgramBlob.Length} LZ4 bytes.");
-            }
-            var decompressedBytes = new byte[shader.decompressedSize];
-            int decoded = LZ4Codec.Decode(shader.m_SubProgramBlob, decompressedBytes);
-            if (decoded < 0)
+            if (!Lz4BlockDecoder.TryDecodeExact(
+                    shader.m_SubProgramBlob,
+                    0,
+                    shader.m_SubProgramBlob.Length,
+                    shader.decompressedSize,
+                    out var decompressedBytes))
             {
                 throw new InvalidDataException("Legacy shader sub-program blob is not valid LZ4 data.");
             }
@@ -521,21 +515,13 @@ namespace AssetStudio
                 {
                     return null;
                 }
-                // LZ4 expands at most ~255x: a larger declared size is corrupt and would otherwise allocate up to 4 GiB.
-                if (decompressedLength > Array.MaxLength || decompressedLength > (long)compressedLength * 255L + 64L)
-                {
-                    return null;
-                }
 
-                var decompressedBytes = new byte[decompressedLength];
-                int decoded = LZ4Codec.Decode(
-                    _shader.compressedBlob,
-                    (int)offset,
-                    (int)compressedLength,
-                    decompressedBytes,
-                    0,
-                    (int)decompressedLength);
-                if (decoded < 0)
+                if (!Lz4BlockDecoder.TryDecodeExact(
+                        _shader.compressedBlob,
+                        (int)offset,
+                        (int)compressedLength,
+                        decompressedLength,
+                        out var decompressedBytes))
                 {
                     return null;
                 }

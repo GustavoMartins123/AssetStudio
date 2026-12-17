@@ -59,23 +59,11 @@ namespace AssetStudio
             {
                 throw new InvalidDataException("Invalid SMOL-V shader header");
             }
-            if (decodedSize > SmolvDecoder.GetMaxDecodedBufferSize(size))
+            // Grow lazily on demand instead of eagerly allocating the header-declared decodedSize up front.
+            int initialCapacity = (int)Math.Min((long)decodedSize, Math.Min(Math.Max((long)size * 4L, 4096L), 1024L * 1024L));
+            using (var decodedStream = new MemoryStream(initialCapacity))
             {
-                throw new InvalidDataException($"SMOL-V snippet declares {decodedSize} decoded bytes, more than {size} encoded bytes can produce.");
-            }
-            using (var decodedStream = new MemoryStream(new byte[decodedSize]))
-            {
-                bool decoded;
-                try
-                {
-                    decoded = SmolvDecoder.Decode(stream, size, decodedStream);
-                }
-                catch (NotSupportedException)
-                {
-                    // The fixed-size output stream overflowed: the stream decodes to more than its header declared.
-                    decoded = false;
-                }
-                if (decoded)
+                if (SmolvDecoder.Decode(stream, size, decodedStream))
                 {
                     decodedStream.Position = 0;
                     var module = Module.ReadFrom(decodedStream);

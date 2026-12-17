@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -27,10 +28,8 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid WebFile header length {headLength} (file length {streamLength}).");
             }
             var dataList = new List<WebData>();
-            long totalPayloadBytes = 0;
-            // UnityWebData is an uncompressed container: entries are laid out sequentially in the body.
-            // Reject overlapping entry tables that would amplify memory beyond 2x the container length.
-            long maxTotalPayloadBytes = streamLength <= long.MaxValue / 2 ? Math.Max(streamLength * 2L, 4096L) : long.MaxValue;
+            long minPayloadOffset = long.MaxValue;
+            long maxPayloadEnd = 0;
             while (reader.BaseStream.Position < headLength)
             {
                 if (headLength - reader.BaseStream.Position < 12)
@@ -49,28 +48,31 @@ namespace AssetStudio
                 {
                     throw new InvalidDataException($"Invalid WebFile entry range (offset {data.dataOffset}, length {data.dataLength}, file length {streamLength}).");
                 }
-                if (data.dataLength > maxTotalPayloadBytes - totalPayloadBytes)
-                {
-                    throw new InvalidDataException(
-                        $"WebFile overlapping entries declare {totalPayloadBytes + data.dataLength} total bytes, exceeding limit {maxTotalPayloadBytes} for a {streamLength}-byte container.");
-                }
-                totalPayloadBytes += data.dataLength;
                 data.path = Encoding.UTF8.GetString(reader.ReadBytes(pathLength));
+                if (data.dataLength > 0)
+                {
+                    if (data.dataOffset < minPayloadOffset)
+                    {
+                        minPayloadOffset = data.dataOffset;
+                    }
+                    long end = (long)data.dataOffset + data.dataLength;
+                    if (end > maxPayloadEnd)
+                    {
+                        maxPayloadEnd = end;
+                    }
+                }
                 dataList.Add(data);
             }
+
             fileList = new StreamFile[dataList.Count];
+            if (dataList.Count == 0)
+            {
+                return;
+            }
+
             try
             {
-                for (int i = 0; i < dataList.Count; i++)
-                {
-                    var data = dataList[i];
-                    var file = new StreamFile();
-                    file.path = data.path;
-                    file.fileName = Path.GetFileName(data.path.Replace('\\', '/'));
-                    reader.BaseStream.Position = data.dataOffset;
-                    file.stream = new MemoryStream(reader.ReadBytes(data.dataLength));
-                    fileList[i] = file;
-                }
+                PopulateFileStreams(reader.BaseStream, dataList, minPayloadOffset, maxPayloadEnd);
             }
             catch
             {
@@ -79,6 +81,259 @@ namespace AssetStudio
                     fileList[i]?.stream?.Dispose();
                 }
                 throw;
+            }
+        }
+
+        private void PopulateFileStreams(Stream baseStream, List<WebData> dataList, long minPayloadOffset, long maxPayloadEnd)
+        {
+            if (maxPayloadEnd <= minPayloadOffset)
+            {
+                for (int i = 0; i < dataList.Count; i++)
+                {
+                    fileList[i] = CreateEntry(dataList[i], new MemoryStream(Array.Empty<byte>(), writable: false));
+                }
+                return;
+            }
+
+            // 1. Direct zero-copy slice over an exposable in-memory buffer (survives reader disposal).
+            if (TryGetBackingMemoryBuffer(baseStream, out var memBuffer, out var memBaseOffset))
+            {
+                for (int i = 0; i < dataList.Count; i++)
+                {
+                    var data = dataList[i];
+                    Stream entryStream = data.dataLength == 0
+                        ? new MemoryStream(Array.Empty<byte>(), writable: false)
+                        : new MemoryStream(memBuffer, (int)(memBaseOffset + data.dataOffset), data.dataLength, writable: false, publiclyVisible: true);
+                    fileList[i] = CreateEntry(data, entryStream);
+                }
+                return;
+            }
+
+            // 2. Direct zero-copy ref-counted SubStream over a disk file or parent file-backed SubStream.
+            // EnsureHandle() opens the OS handle eagerly while the parent stream is still open so even
+            // DeleteOnClose temporary files stay readable after the caller disposes the parent reader.
+            if (TryAcquireSharedFileBacking(baseStream, out var sharedHandle, out var baseFileOffset, out var releaseLocalHandle))
+            {
+                try
+                {
+                    for (int i = 0; i < dataList.Count; i++)
+                    {
+                        var data = dataList[i];
+                        Stream entryStream = data.dataLength == 0
+                            ? new MemoryStream(Array.Empty<byte>(), writable: false)
+                            : new SubStream(sharedHandle, baseFileOffset + data.dataOffset, data.dataLength);
+                        fileList[i] = CreateEntry(data, entryStream);
+                    }
+                    return;
+                }
+                finally
+                {
+                    if (releaseLocalHandle)
+                    {
+                        sharedHandle.Release();
+                    }
+                }
+            }
+
+            // 3. Fallback for non-exposable MemoryStream or custom seekable streams (e.g., DecryptedStream):
+            // materialize the physical payload span [minPayloadOffset, maxPayloadEnd) ONCE and hand out zero-copy
+            // slices over it, so overlapping/deduplicated entries never amplify memory beyond the physical container.
+            long spanLength = maxPayloadEnd - minPayloadOffset;
+            if (spanLength <= Array.MaxLength)
+            {
+                var sharedBytes = new byte[(int)spanLength];
+                ReadSpanExact(baseStream, minPayloadOffset, sharedBytes);
+                for (int i = 0; i < dataList.Count; i++)
+                {
+                    var data = dataList[i];
+                    Stream entryStream = data.dataLength == 0
+                        ? new MemoryStream(Array.Empty<byte>(), writable: false)
+                        : new MemoryStream(sharedBytes, (int)(data.dataOffset - minPayloadOffset), data.dataLength, writable: false, publiclyVisible: true);
+                    fileList[i] = CreateEntry(data, entryStream);
+                }
+                return;
+            }
+
+            // Very large (>2 GiB) non-file seekable stream: spill the physical span once to a temp file and slice it.
+            using var tempStream = BundleFile.CreateTemporaryStream("webfile", "payload", spanLength);
+            CopySpanExact(baseStream, minPayloadOffset, spanLength, tempStream);
+            tempStream.Flush();
+            var tempHandle = SharedFileHandle.Acquire(tempStream.Name);
+            try
+            {
+                tempHandle.EnsureHandle();
+                for (int i = 0; i < dataList.Count; i++)
+                {
+                    var data = dataList[i];
+                    Stream entryStream = data.dataLength == 0
+                        ? new MemoryStream(Array.Empty<byte>(), writable: false)
+                        : new SubStream(tempHandle, data.dataOffset - minPayloadOffset, data.dataLength);
+                    fileList[i] = CreateEntry(data, entryStream);
+                }
+            }
+            finally
+            {
+                tempHandle.Release();
+            }
+        }
+
+        private static StreamFile CreateEntry(WebData data, Stream stream)
+        {
+            return new StreamFile
+            {
+                path = data.path,
+                fileName = Path.GetFileName(data.path.Replace('\\', '/')),
+                stream = stream
+            };
+        }
+
+        private static bool TryGetBackingMemoryBuffer(Stream stream, out byte[] buffer, out long baseOffset)
+        {
+            if (stream is MemoryStream memStream && memStream.TryGetBuffer(out var seg) && seg.Array != null)
+            {
+                buffer = seg.Array;
+                baseOffset = seg.Offset;
+                return true;
+            }
+
+            if (FileReader.TryGetPooledMemoryBuffer(stream, out var pooledBuf, out var pooledOffset, out _))
+            {
+                buffer = pooledBuf;
+                baseOffset = pooledOffset;
+                return true;
+            }
+
+            if (stream is SubStream subStream && subStream.BaseStream != null
+                && TryGetBackingMemoryBuffer(subStream.BaseStream, out var innerBuf, out var innerOffset))
+            {
+                long combinedOffset = innerOffset + subStream.Offset;
+                if (combinedOffset >= 0 && combinedOffset + subStream.Length <= innerBuf.Length)
+                {
+                    buffer = innerBuf;
+                    baseOffset = combinedOffset;
+                    return true;
+                }
+            }
+
+            buffer = Array.Empty<byte>();
+            baseOffset = 0;
+            return false;
+        }
+
+        private static bool TryAcquireSharedFileBacking(
+            Stream stream,
+            out SharedFileHandle sharedHandle,
+            out long baseFileOffset,
+            out bool releaseLocalHandle)
+        {
+            if (stream is SubStream subStream)
+            {
+                if (subStream.SharedHandle != null)
+                {
+                    try
+                    {
+                        subStream.SharedHandle.EnsureHandle();
+                        sharedHandle = subStream.SharedHandle;
+                        baseFileOffset = subStream.Offset;
+                        releaseLocalHandle = false;
+                        return true;
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
+                else if (!string.IsNullOrEmpty(subStream.FilePath))
+                {
+                    if (TryAcquireAndOpenHandle(subStream.FilePath, out sharedHandle))
+                    {
+                        baseFileOffset = subStream.Offset;
+                        releaseLocalHandle = true;
+                        return true;
+                    }
+                }
+            }
+            else if (stream is FileStream fileStream && !string.IsNullOrEmpty(fileStream.Name))
+            {
+                if (TryAcquireAndOpenHandle(fileStream.Name, out sharedHandle))
+                {
+                    baseFileOffset = 0;
+                    releaseLocalHandle = true;
+                    return true;
+                }
+            }
+
+            sharedHandle = null!;
+            baseFileOffset = 0;
+            releaseLocalHandle = false;
+            return false;
+        }
+
+        private static bool TryAcquireAndOpenHandle(string filePath, out SharedFileHandle sharedHandle)
+        {
+            SharedFileHandle? acquired = null;
+            try
+            {
+                acquired = SharedFileHandle.Acquire(filePath);
+                acquired.EnsureHandle();
+                sharedHandle = acquired;
+                return true;
+            }
+            catch (IOException)
+            {
+                acquired?.Release();
+            }
+            catch (UnauthorizedAccessException)
+            {
+                acquired?.Release();
+            }
+            catch (ArgumentException)
+            {
+                acquired?.Release();
+            }
+            sharedHandle = null!;
+            return false;
+        }
+
+        private static void ReadSpanExact(Stream source, long offset, byte[] destination)
+        {
+            source.Position = offset;
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int read = source.Read(destination, total, destination.Length - total);
+                if (read <= 0)
+                {
+                    throw new EndOfStreamException($"Unexpected end of WebFile stream while reading payload at offset {offset + total}.");
+                }
+                total += read;
+            }
+        }
+
+        private static void CopySpanExact(Stream source, long offset, long length, Stream destination)
+        {
+            source.Position = offset;
+            byte[] copyBuffer = ArrayPool<byte>.Shared.Rent(81920);
+            try
+            {
+                long remaining = length;
+                while (remaining > 0)
+                {
+                    int toRead = (int)Math.Min(copyBuffer.Length, remaining);
+                    int read = source.Read(copyBuffer, 0, toRead);
+                    if (read <= 0)
+                    {
+                        throw new EndOfStreamException($"Unexpected end of WebFile stream while copying payload ({remaining} bytes remaining).");
+                    }
+                    destination.Write(copyBuffer, 0, read);
+                    remaining -= read;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(copyBuffer);
             }
         }
     }

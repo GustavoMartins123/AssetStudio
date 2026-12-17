@@ -154,6 +154,7 @@ namespace SevenZip.Compression.LZMA
 
 		uint m_DictionarySize;
 		uint m_DictionarySizeCheck;
+		bool m_DictionarySizeInitialized;
 
 		uint m_PosStateMask;
 
@@ -166,8 +167,9 @@ namespace SevenZip.Compression.LZMA
 
 		void SetDictionarySize(uint dictionarySize)
 		{
-			if (m_DictionarySize != dictionarySize)
+			if (!m_DictionarySizeInitialized || m_DictionarySize != dictionarySize)
 			{
+				m_DictionarySizeInitialized = true;
 				m_DictionarySize = dictionarySize;
 				m_DictionarySizeCheck = Math.Max(m_DictionarySize, 1);
 				uint blockSize = Math.Max(m_DictionarySizeCheck, (1 << 12));

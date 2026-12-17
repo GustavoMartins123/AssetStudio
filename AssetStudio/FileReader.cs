@@ -160,11 +160,13 @@ namespace AssetStudio
             {
                 Stream newStream = subStream.BaseStream is UnityFsBlockStream
                     ? new SubStream(subStream.BaseStream, subStream.Offset, subStream.Length, subStream.SyncRoot, leaveOpen: true)
-                    : !string.IsNullOrEmpty(subStream.FilePath)
-                        ? new SubStream(subStream.FilePath, subStream.Offset, subStream.Length)
-                        : subStream.BaseStream != null
-                            ? new SubStream(CloneStream(subStream.BaseStream), subStream.Offset, subStream.Length, leaveOpen: false)
-                            : throw new NotSupportedException("Cannot clone detached SubStream.");
+                    : subStream.SharedHandle != null
+                        ? new SubStream(subStream.SharedHandle, subStream.Offset, subStream.Length)
+                        : !string.IsNullOrEmpty(subStream.FilePath)
+                            ? new SubStream(subStream.FilePath, subStream.Offset, subStream.Length)
+                            : subStream.BaseStream != null
+                                ? new SubStream(CloneStream(subStream.BaseStream), subStream.Offset, subStream.Length, leaveOpen: false)
+                                : throw new NotSupportedException("Cannot clone detached SubStream.");
                 return new FileReader(FullPath, newStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
             }
             else if (BaseStream is FileStream fileStream)
@@ -209,6 +211,10 @@ namespace AssetStudio
                 {
                     return new SubStream(subStream.BaseStream, subStream.Offset, subStream.Length, subStream.SyncRoot, leaveOpen: true);
                 }
+                if (subStream.SharedHandle != null)
+                {
+                    return new SubStream(subStream.SharedHandle, subStream.Offset, subStream.Length);
+                }
                 return new SubStream(subStream.FilePath, subStream.Offset, subStream.Length);
             }
             if (src is FileStream fileStream)
@@ -234,6 +240,18 @@ namespace AssetStudio
             base.Dispose(disposing);
         }
 
+        internal static bool TryGetPooledMemoryBuffer(Stream stream, out byte[] buffer, out int offset, out int count)
+        {
+            if (stream is PooledReadOnlyMemoryStream pooled && pooled.TryGetBuffer(out buffer, out offset, out count))
+            {
+                return true;
+            }
+            buffer = Array.Empty<byte>();
+            offset = 0;
+            count = 0;
+            return false;
+        }
+
         private sealed class PooledReadOnlyMemoryStream : Stream
         {
             private static readonly ConcurrentBag<PooledReadOnlyMemoryStream> Pool = new ConcurrentBag<PooledReadOnlyMemoryStream>();
@@ -242,6 +260,21 @@ namespace AssetStudio
             private int length;
             private int position;
             private bool isOpen;
+
+            public bool TryGetBuffer(out byte[] buf, out int offset, out int count)
+            {
+                if (!isOpen)
+                {
+                    buf = Array.Empty<byte>();
+                    offset = 0;
+                    count = 0;
+                    return false;
+                }
+                buf = buffer;
+                offset = origin;
+                count = length;
+                return true;
+            }
 
             public static PooledReadOnlyMemoryStream Rent(byte[] buffer, int offset, int count)
             {
