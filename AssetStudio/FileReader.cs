@@ -35,8 +35,8 @@ namespace AssetStudio
         private FileReader(string path, (Stream Stream, Stream Source, string? ProviderId, StreamEncryptionBarrier? Barrier) prepared, EndianType endian, bool isInitialOpen)
             : base(prepared.Stream, endian)
         {
-            FullPath = Path.GetFullPath(path);
-            FileName = Path.GetFileName(path);
+            FullPath = ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
+            FileName = ArchiveContainerReader.GetVirtualFileName(FullPath);
             AppliedDecryptionProvider = prepared.ProviderId;
             EncryptionBarrier = prepared.Barrier;
             DecryptionFingerprint = DecryptionFingerprints.Compute(prepared.Stream, prepared.Source, prepared.ProviderId);
@@ -46,7 +46,7 @@ namespace AssetStudio
         private FileReader(string path, Stream stream, EndianType endian, FileType fileType, byte[]? cachedMemoryBuffer, string? appliedDecryptionProvider = null, StreamEncryptionBarrier? encryptionBarrier = null, string? decryptionFingerprint = null) : base(stream, endian)
         {
             FullPath = path;
-            FileName = Path.GetFileName(path);
+            FileName = ArchiveContainerReader.GetVirtualFileName(path);
             FileType = fileType;
             AppliedDecryptionProvider = appliedDecryptionProvider;
             EncryptionBarrier = encryptionBarrier;
@@ -158,7 +158,7 @@ namespace AssetStudio
             }
             else if (BaseStream is SubStream subStream)
             {
-                Stream newStream = subStream.BaseStream is UnityFsBlockStream
+                Stream newStream = subStream.BaseStream is UnityFsBlockStream or RegisteredCodecBlockStream
                     ? new SubStream(subStream.BaseStream, subStream.Offset, subStream.Length, subStream.SyncRoot, leaveOpen: true)
                     : subStream.SharedHandle != null
                         ? new SubStream(subStream.SharedHandle, subStream.Offset, subStream.Length)
@@ -207,7 +207,7 @@ namespace AssetStudio
             }
             if (src is SubStream subStream)
             {
-                if (subStream.BaseStream is UnityFsBlockStream)
+                if (subStream.BaseStream is UnityFsBlockStream or RegisteredCodecBlockStream)
                 {
                     return new SubStream(subStream.BaseStream, subStream.Offset, subStream.Length, subStream.SyncRoot, leaveOpen: true);
                 }

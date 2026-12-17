@@ -1497,7 +1497,37 @@ namespace AssetStudio.Indexing
             EnsureV16ProjectsColumnsAndIndex(conn, transaction, caseSensitivePaths);
             EnsureV16SourceFilesColumns(conn, transaction);
             EnsureV16SceneTablesAndIndexes(conn, transaction);
+            EnsureIndexingCheckpointTables(conn, transaction);
             EnsurePreviewCacheSchemaUpgrades(conn, transaction);
+        }
+
+        internal static void EnsureIndexingCheckpointTables(SqliteConnection conn, SqliteTransaction? transaction)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = @"
+                CREATE TABLE IF NOT EXISTS IndexingCheckpoints (
+                    ProjectId INTEGER PRIMARY KEY REFERENCES Projects(Id) ON DELETE CASCADE,
+                    FolderSignature TEXT NOT NULL DEFAULT '',
+                    Stage TEXT NOT NULL DEFAULT '',
+                    SchemaVersion INTEGER NOT NULL DEFAULT 16,
+                    TotalFiles INTEGER NOT NULL DEFAULT 0,
+                    UpdatedAtUtc TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS IndexingCheckpointFiles (
+                    ProjectId INTEGER NOT NULL REFERENCES Projects(Id) ON DELETE CASCADE,
+                    RelativePathKey TEXT NOT NULL,
+                    RelativePath TEXT NOT NULL DEFAULT '',
+                    OriginalPath TEXT NOT NULL DEFAULT '',
+                    FileSize INTEGER NOT NULL DEFAULT 0,
+                    LastWriteUtcTicks INTEGER NOT NULL DEFAULT 0,
+                    ContentFingerprint TEXT NOT NULL DEFAULT '',
+                    Stage TEXT NOT NULL DEFAULT '',
+                    CommittedAtUtc TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (ProjectId, RelativePathKey)
+                ) WITHOUT ROWID;";
+            cmd.ExecuteNonQuery();
         }
 
         /// <summary>

@@ -1,8 +1,11 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -872,7 +875,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                return TryPublishStagedSidecar(tempPath, idxPath);
+                return TryPublishStagedSidecar(tempPath, idxPath, alreadyValidated: true);
             }
             finally
             {
@@ -1100,29 +1103,15 @@ namespace AssetStudio.Indexing
                 using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 65536))
                 {
                     fs.Write(fileSpan);
-                    fs.Flush(flushToDisk: beforeValidateHook != null);
+                    fs.Flush(flushToDisk: true);
                 }
 
-                if (beforeValidateHook != null)
+                beforeValidateHook?.Invoke(tempPath);
+                if (!ValidateFileImage(tempPath, signatureHash ?? string.Empty, schemaVersion, out _))
                 {
-                    beforeValidateHook.Invoke(tempPath);
-                    if (!ValidateFileImage(tempPath, signatureHash ?? string.Empty, schemaVersion, out _))
-                    {
-                        Logger.Warning($"Staged mmap .idx sidecar failed pre-publish validation: '{tempPath}'");
-                        TryDeleteFileQuietly(tempPath);
-                        return false;
-                    }
-                }
-                else
-                {
-                    // Checksum was already computed over the exact buffer written above; verify written file length without re-reading hundreds of MB.
-                    var writtenLength = new FileInfo(tempPath).Length;
-                    if (writtenLength != totalFileBytes)
-                    {
-                        Logger.Warning($"Staged mmap .idx sidecar length mismatch ({writtenLength} != {totalFileBytes}): '{tempPath}'");
-                        TryDeleteFileQuietly(tempPath);
-                        return false;
-                    }
+                    Logger.Warning($"Staged mmap .idx sidecar failed pre-publish validation: '{tempPath}'");
+                    TryDeleteFileQuietly(tempPath);
+                    return false;
                 }
 
                 stagedTempPath = tempPath;
@@ -1136,7 +1125,7 @@ namespace AssetStudio.Indexing
             }
         }
 
-        internal static bool TryPublishStagedSidecar(string stagedTempPath, string idxPath)
+        internal static bool TryPublishStagedSidecar(string stagedTempPath, string idxPath, bool alreadyValidated = false)
         {
             if (string.IsNullOrWhiteSpace(stagedTempPath) || string.IsNullOrWhiteSpace(idxPath) || !File.Exists(stagedTempPath))
             {
@@ -1145,6 +1134,13 @@ namespace AssetStudio.Indexing
 
             try
             {
+                if (!alreadyValidated && !ValidateFileImageCore(stagedTempPath, expectedSignature: null, expectedSchemaVersion: null, out _))
+                {
+                    Logger.Warning($"Refused to publish invalid mmap .idx sidecar '{stagedTempPath}' over '{idxPath}'.");
+                    TryDeleteFileQuietly(stagedTempPath);
+                    return false;
+                }
+
                 File.Move(stagedTempPath, idxPath, overwrite: true);
                 return true;
             }
@@ -1162,6 +1158,15 @@ namespace AssetStudio.Indexing
             int expectedSchemaVersion,
             out MmapIndexHeader header)
         {
+            return ValidateFileImageCore(filePath, expectedSignature ?? string.Empty, expectedSchemaVersion, out header);
+        }
+
+        private static bool ValidateFileImageCore(
+            string filePath,
+            string? expectedSignature,
+            int? expectedSchemaVersion,
+            out MmapIndexHeader header)
+        {
             header = default;
             if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
             {
@@ -1170,19 +1175,329 @@ namespace AssetStudio.Indexing
 
             try
             {
-                var info = new FileInfo(filePath);
-                if (info.Length < HeaderSize || info.Length > int.MaxValue)
+                using var fs = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    bufferSize: 65536,
+                    FileOptions.SequentialScan);
+
+                long fileLength = fs.Length;
+                if (fileLength < HeaderSize || fileLength > int.MaxValue)
                 {
                     return false;
                 }
 
-                var bytes = File.ReadAllBytes(filePath);
-                return ValidateFileImage(bytes, expectedSignature ?? string.Empty, expectedSchemaVersion, out header);
+                byte[] headerBytes = ArrayPool<byte>.Shared.Rent(HeaderSize);
+                try
+                {
+                    if (!ReadExactStream(fs, headerBytes.AsSpan(0, HeaderSize)))
+                    {
+                        return false;
+                    }
+
+                    header = MemoryMarshal.Read<MmapIndexHeader>(headerBytes.AsSpan(0, HeaderSize));
+                    if (!ValidateHeaderLayout(in header, fileLength, expectedSignature, expectedSchemaVersion, out byte[]? expectedSigUtf8))
+                    {
+                        header = default;
+                        return false;
+                    }
+
+                    if (header.SignatureLength > 0)
+                    {
+                        byte[] sigBuf = ArrayPool<byte>.Shared.Rent(header.SignatureLength);
+                        try
+                        {
+                            fs.Position = header.StringPoolOffset + header.SignatureOffset;
+                            if (!ReadExactStream(fs, sigBuf.AsSpan(0, header.SignatureLength)))
+                            {
+                                header = default;
+                                return false;
+                            }
+
+                            var sigSpan = sigBuf.AsSpan(0, header.SignatureLength);
+                            if (expectedSigUtf8 != null)
+                            {
+                                if (!sigSpan.SequenceEqual(expectedSigUtf8))
+                                {
+                                    header = default;
+                                    return false;
+                                }
+                            }
+                            else if (ComputeXxHash64(sigSpan) != header.SignatureHash64)
+                            {
+                                header = default;
+                                return false;
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(sigBuf);
+                        }
+                    }
+
+                    ulong seed = ComputeXxHash64(headerBytes.AsSpan(0, 16), 0x9E3779B97F4A7C15UL);
+                    var streamHasher = new IncrementalXxHash64(seed);
+                    if (HeaderSize > 24)
+                    {
+                        streamHasher.Append(headerBytes.AsSpan(24, HeaderSize - 24));
+                    }
+
+                    fs.Position = HeaderSize;
+                    byte[] chunk = ArrayPool<byte>.Shared.Rent(65536);
+                    try
+                    {
+                        long remaining = fileLength - HeaderSize;
+                        while (remaining > 0)
+                        {
+                            int toRead = (int)Math.Min(chunk.Length, remaining);
+                            int read = fs.Read(chunk, 0, toRead);
+                            if (read <= 0)
+                            {
+                                header = default;
+                                return false;
+                            }
+
+                            streamHasher.Append(chunk.AsSpan(0, read));
+                            remaining -= read;
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(chunk);
+                    }
+
+                    ulong actualChecksum = streamHasher.FinalizeHash();
+                    if (actualChecksum != header.PayloadChecksum)
+                    {
+                        header = default;
+                        return false;
+                    }
+
+                    return true;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(headerBytes);
+                }
             }
             catch
             {
                 header = default;
                 return false;
+            }
+        }
+
+        private static bool ValidateHeaderLayout(
+            in MmapIndexHeader header,
+            long fileLength,
+            string? expectedSignature,
+            int? expectedSchemaVersion,
+            out byte[]? expectedSigUtf8)
+        {
+            expectedSigUtf8 = null;
+            if (header.Magic != MagicValue
+                || header.FormatVersion != CurrentFormatVersion
+                || (expectedSchemaVersion.HasValue && header.SchemaVersion != expectedSchemaVersion.Value)
+                || header.TotalFileBytes != fileLength
+                || header.RecordCount < 0
+                || header.SourceFileCount < 0)
+            {
+                return false;
+            }
+
+            long expectedSourceFilesOffset = HeaderSize;
+            long expectedSourceFilesLength = (long)header.SourceFileCount * SourceRecordSize;
+            long expectedRecordsOffset = expectedSourceFilesOffset + expectedSourceFilesLength;
+            long expectedRecordsLength = (long)header.RecordCount * AssetRecordSize;
+            long expectedStringPoolOffset = expectedRecordsOffset + expectedRecordsLength;
+
+            if (header.SourceFilesOffset != expectedSourceFilesOffset
+                || header.SourceFilesLength != expectedSourceFilesLength
+                || header.RecordsOffset != expectedRecordsOffset
+                || header.RecordsLength != expectedRecordsLength
+                || header.StringPoolOffset != expectedStringPoolOffset
+                || header.StringPoolLength < 0
+                || expectedStringPoolOffset + header.StringPoolLength != fileLength)
+            {
+                return false;
+            }
+
+            if ((uint)header.SignatureOffset > (uint)header.StringPoolLength
+                || (uint)header.SignatureLength > (uint)(header.StringPoolLength - header.SignatureOffset))
+            {
+                return false;
+            }
+
+            if (expectedSignature != null)
+            {
+                expectedSigUtf8 = Encoding.UTF8.GetBytes(expectedSignature);
+                return header.SignatureLength == expectedSigUtf8.Length
+                    && header.SignatureHash64 == ComputeXxHash64(expectedSigUtf8);
+            }
+
+            return true;
+        }
+
+        private static bool ReadExactStream(Stream stream, Span<byte> destination)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int read = stream.Read(destination.Slice(total));
+                if (read <= 0)
+                {
+                    return false;
+                }
+                total += read;
+            }
+            return true;
+        }
+
+        private ref struct IncrementalXxHash64
+        {
+            private const ulong Prime64_1 = 11400714785074694791UL;
+            private const ulong Prime64_2 = 14029467366897019727UL;
+            private const ulong Prime64_3 = 1609587929392839161UL;
+            private const ulong Prime64_4 = 9650029242287828579UL;
+            private const ulong Prime64_5 = 2870177450012600261UL;
+
+            private readonly ulong _seed;
+            private ulong _v1;
+            private ulong _v2;
+            private ulong _v3;
+            private ulong _v4;
+            private ulong _totalLength;
+            private byte[] _mem;
+            private int _memSize;
+
+            public IncrementalXxHash64(ulong seed)
+            {
+                _seed = seed;
+                _v1 = seed + Prime64_1 + Prime64_2;
+                _v2 = seed + Prime64_2;
+                _v3 = seed;
+                _v4 = seed - Prime64_1;
+                _totalLength = 0;
+                _mem = new byte[32];
+                _memSize = 0;
+            }
+
+            public void Append(ReadOnlySpan<byte> data)
+            {
+                int offset = 0;
+                int length = data.Length;
+                _totalLength += (ulong)length;
+
+                if (_memSize + length < 32)
+                {
+                    data.CopyTo(_mem.AsSpan(_memSize));
+                    _memSize += length;
+                    return;
+                }
+
+                if (_memSize > 0)
+                {
+                    int fill = 32 - _memSize;
+                    data.Slice(0, fill).CopyTo(_mem.AsSpan(_memSize));
+                    ProcessStripe(_mem);
+                    offset += fill;
+                    _memSize = 0;
+                }
+
+                while (offset + 32 <= length)
+                {
+                    ProcessStripe(data.Slice(offset, 32));
+                    offset += 32;
+                }
+
+                if (offset < length)
+                {
+                    int rem = length - offset;
+                    data.Slice(offset, rem).CopyTo(_mem);
+                    _memSize = rem;
+                }
+            }
+
+            public ulong FinalizeHash()
+            {
+                ulong h64;
+                if (_totalLength >= 32)
+                {
+                    h64 = BitOperations.RotateLeft(_v1, 1)
+                        + BitOperations.RotateLeft(_v2, 7)
+                        + BitOperations.RotateLeft(_v3, 12)
+                        + BitOperations.RotateLeft(_v4, 18);
+                    h64 = MergeRound(h64, _v1);
+                    h64 = MergeRound(h64, _v2);
+                    h64 = MergeRound(h64, _v3);
+                    h64 = MergeRound(h64, _v4);
+                }
+                else
+                {
+                    h64 = _seed + Prime64_5;
+                }
+
+                h64 += _totalLength;
+
+                int offset = 0;
+                ReadOnlySpan<byte> rem = _mem.AsSpan(0, _memSize);
+                while (offset + 8 <= rem.Length)
+                {
+                    ulong k1 = Round(0UL, BinaryPrimitives.ReadUInt64LittleEndian(rem.Slice(offset, 8)));
+                    h64 ^= k1;
+                    h64 = (BitOperations.RotateLeft(h64, 27) * Prime64_1) + Prime64_4;
+                    offset += 8;
+                }
+
+                if (offset + 4 <= rem.Length)
+                {
+                    h64 ^= BinaryPrimitives.ReadUInt32LittleEndian(rem.Slice(offset, 4)) * Prime64_1;
+                    h64 = (BitOperations.RotateLeft(h64, 23) * Prime64_2) + Prime64_3;
+                    offset += 4;
+                }
+
+                while (offset < rem.Length)
+                {
+                    h64 ^= rem[offset] * Prime64_5;
+                    h64 = BitOperations.RotateLeft(h64, 11) * Prime64_1;
+                    offset++;
+                }
+
+                h64 ^= h64 >> 33;
+                h64 *= Prime64_2;
+                h64 ^= h64 >> 29;
+                h64 *= Prime64_3;
+                h64 ^= h64 >> 32;
+                return h64;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void ProcessStripe(ReadOnlySpan<byte> stripe)
+            {
+                _v1 = Round(_v1, BinaryPrimitives.ReadUInt64LittleEndian(stripe.Slice(0, 8)));
+                _v2 = Round(_v2, BinaryPrimitives.ReadUInt64LittleEndian(stripe.Slice(8, 8)));
+                _v3 = Round(_v3, BinaryPrimitives.ReadUInt64LittleEndian(stripe.Slice(16, 8)));
+                _v4 = Round(_v4, BinaryPrimitives.ReadUInt64LittleEndian(stripe.Slice(24, 8)));
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private static ulong Round(ulong acc, ulong input)
+            {
+                acc += input * Prime64_2;
+                acc = BitOperations.RotateLeft(acc, 31);
+                acc *= Prime64_1;
+                return acc;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private static ulong MergeRound(ulong acc, ulong val)
+            {
+                val = Round(0UL, val);
+                acc ^= val;
+                acc = (acc * Prime64_1) + Prime64_4;
+                return acc;
             }
         }
 

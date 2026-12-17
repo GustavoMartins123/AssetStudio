@@ -451,12 +451,194 @@ namespace AssetStudio.Indexing
 
         public string GetFolderSignature(ProjectScanResult scanResult)
         {
-            return ComputeFolderSignature(scanResult, _caseSensitivePaths);
+            return ComputeFolderSignature(scanResult, _caseSensitivePaths, forceFullContentHash: false);
+        }
+
+        public string GetFolderSignature(ProjectScanResult scanResult, bool forceFullContentHash)
+        {
+            return ComputeFolderSignature(scanResult, _caseSensitivePaths, forceFullContentHash);
+        }
+
+        public FolderManifest ComputeFolderManifest(
+            ProjectScanResult scanResult,
+            ContentFingerprintMode fingerprintMode = ContentFingerprintMode.Sampled)
+        {
+            return ComputeFolderManifest(scanResult, _caseSensitivePaths, fingerprintMode);
+        }
+
+        public static FolderManifest ComputeFolderManifest(
+            string folderPath,
+            bool caseSensitive,
+            ContentFingerprintMode fingerprintMode = ContentFingerprintMode.Sampled)
+        {
+            if (string.IsNullOrWhiteSpace(folderPath))
+            {
+                throw new ArgumentException("Folder path must not be empty.", nameof(folderPath));
+            }
+
+            var scanResult = ProjectScanner.ScanFolder(folderPath);
+            return ComputeFolderManifest(scanResult, caseSensitive, fingerprintMode);
+        }
+
+        public static FolderManifest ComputeFolderManifest(
+            ProjectScanResult scanResult,
+            bool caseSensitive,
+            ContentFingerprintMode fingerprintMode = ContentFingerprintMode.Sampled)
+        {
+            ArgumentNullException.ThrowIfNull(scanResult);
+            var rootFull = string.IsNullOrWhiteSpace(scanResult.RootPath)
+                ? string.Empty
+                : TrimTrailingDirectorySeparatorsPreservingRoot(GetFullPathOrOriginal(scanResult.RootPath));
+
+            var signature = ComputeFolderSignatureAndEntries(
+                scanResult,
+                caseSensitive,
+                fingerprintMode,
+                out var entries);
+
+            return new FolderManifest(
+                rootFull,
+                caseSensitive,
+                fingerprintMode,
+                scanResult.DecryptionContextDigest,
+                signature,
+                entries);
+        }
+
+        public static FolderManifestDiff DiffFolderManifests(
+            FolderManifest? baseline,
+            FolderManifest current,
+            bool verifyFullHashOnTimestampMatch = false)
+        {
+            ArgumentNullException.ThrowIfNull(current);
+
+            var added = new List<FolderManifestEntry>();
+            var removed = new List<FolderManifestEntry>();
+            var modified = new List<FolderManifestEntry>();
+            var unchanged = new List<FolderManifestEntry>();
+
+            if (baseline == null || baseline.Entries.Count == 0)
+            {
+                added.AddRange(current.Entries);
+                return new FolderManifestDiff(added, removed, modified, unchanged);
+            }
+
+            bool caseSensitive = current.CaseSensitive || baseline.CaseSensitive;
+            var keyComparer = caseSensitive ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var baselineMap = new Dictionary<string, FolderManifestEntry>(baseline.Entries.Count, keyComparer);
+            for (var i = 0; i < baseline.Entries.Count; i++)
+            {
+                var entry = baseline.Entries[i];
+                baselineMap[entry.RelativePath] = entry;
+            }
+
+            var matchedKeys = new HashSet<string>(keyComparer);
+            for (var i = 0; i < current.Entries.Count; i++)
+            {
+                var cur = current.Entries[i];
+                if (!baselineMap.TryGetValue(cur.RelativePath, out var prev))
+                {
+                    added.Add(cur);
+                    continue;
+                }
+
+                matchedKeys.Add(cur.RelativePath);
+
+                bool isDifferent = cur.Size != prev.Size
+                    || cur.Kind != prev.Kind
+                    || cur.LastWriteTimeUtcTicks != prev.LastWriteTimeUtcTicks
+                    || cur.ContentSampleHash != prev.ContentSampleHash
+                    || !string.Equals(cur.AppliedDecryptionProvider, prev.AppliedDecryptionProvider, StringComparison.Ordinal);
+
+                if (!isDifferent)
+                {
+                    bool sameFingerprintPrefix = cur.ContentFingerprint.Length >= 2
+                        && prev.ContentFingerprint.Length >= 2
+                        && cur.ContentFingerprint[0] == prev.ContentFingerprint[0]
+                        && cur.ContentFingerprint[1] == ':';
+
+                    if (sameFingerprintPrefix)
+                    {
+                        isDifferent = !string.Equals(cur.ContentFingerprint, prev.ContentFingerprint, StringComparison.Ordinal);
+                    }
+                    else if (verifyFullHashOnTimestampMatch && !string.IsNullOrWhiteSpace(cur.FullPath) && File.Exists(cur.FullPath))
+                    {
+                        string liveFull = "f:" + FolderContentFingerprinter.ComputeFileContentFingerprint(
+                            cur.FullPath,
+                            cur.Size,
+                            ContentFingerprintMode.Full,
+                            out _);
+                        string baselineFull = prev.ContentFingerprint.StartsWith("f:", StringComparison.Ordinal)
+                            ? prev.ContentFingerprint
+                            : (!string.IsNullOrWhiteSpace(prev.FullPath) && File.Exists(prev.FullPath)
+                                ? "f:" + FolderContentFingerprinter.ComputeFileContentFingerprint(
+                                    prev.FullPath,
+                                    prev.Size,
+                                    ContentFingerprintMode.Full,
+                                    out _)
+                                : prev.ContentFingerprint);
+                        isDifferent = !string.Equals(liveFull, baselineFull, StringComparison.Ordinal);
+                    }
+                    else
+                    {
+                        isDifferent = !string.Equals(cur.ContentFingerprint, prev.ContentFingerprint, StringComparison.Ordinal);
+                    }
+                }
+
+                if (!isDifferent
+                    && verifyFullHashOnTimestampMatch
+                    && cur.ContentFingerprint.StartsWith("s:", StringComparison.Ordinal)
+                    && prev.ContentFingerprint.StartsWith("f:", StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(cur.FullPath)
+                    && File.Exists(cur.FullPath))
+                {
+                    string liveFull = "f:" + FolderContentFingerprinter.ComputeFileContentFingerprint(
+                        cur.FullPath,
+                        cur.Size,
+                        ContentFingerprintMode.Full,
+                        out _);
+                    isDifferent = !string.Equals(liveFull, prev.ContentFingerprint, StringComparison.Ordinal);
+                }
+
+                if (isDifferent)
+                {
+                    modified.Add(cur);
+                }
+                else
+                {
+                    unchanged.Add(cur);
+                }
+            }
+
+            for (var i = 0; i < baseline.Entries.Count; i++)
+            {
+                var prev = baseline.Entries[i];
+                if (!matchedKeys.Contains(prev.RelativePath))
+                {
+                    removed.Add(prev);
+                }
+            }
+
+            return new FolderManifestDiff(added, removed, modified, unchanged);
         }
 
         internal static string ComputeFolderSignature(ProjectScanResult scanResult, bool caseSensitive)
         {
+            return ComputeFolderSignature(scanResult, caseSensitive, forceFullContentHash: false);
+        }
+
+        internal static string ComputeFolderSignature(ProjectScanResult scanResult, bool caseSensitive, bool forceFullContentHash)
+        {
             ArgumentNullException.ThrowIfNull(scanResult);
+
+            if (forceFullContentHash)
+            {
+                return ComputeFolderSignatureAndEntries(
+                    scanResult,
+                    caseSensitive,
+                    ContentFingerprintMode.Full,
+                    out _);
+            }
 
             var cacheEntry = s_folderSignatureCache.GetOrCreateValue(scanResult);
             lock (cacheEntry.Sync)
@@ -477,7 +659,11 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            var computed = ComputeFolderSignatureUncached(scanResult, caseSensitive);
+            var computed = ComputeFolderSignatureAndEntries(
+                scanResult,
+                caseSensitive,
+                ContentFingerprintMode.Sampled,
+                out _);
 
             lock (cacheEntry.Sync)
             {
@@ -501,7 +687,11 @@ namespace AssetStudio.Indexing
             return computed;
         }
 
-        private static string ComputeFolderSignatureUncached(ProjectScanResult scanResult, bool caseSensitive)
+        private static string ComputeFolderSignatureAndEntries(
+            ProjectScanResult scanResult,
+            bool caseSensitive,
+            ContentFingerprintMode fingerprintMode,
+            out List<FolderManifestEntry> manifestEntries)
         {
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var utf8Buf = ArrayPool<byte>.Shared.Rent(4096);
@@ -587,9 +777,8 @@ namespace AssetStudio.Indexing
 
                 if (hasIndexRelevantFiles)
                 {
-                    // Real Unity project folders: ignore non-asset noise (ProjectFileKind.Other such as screenshots,
-                    // logs, exported scripts, or README files) so adding/removing unrelated folders never invalidates
-                    // multi-gigabyte SQLite/mmap index caches.
+                    // Real Unity project folders: ignore non-asset noise (ProjectFileKind.Other)
+                    // so adding/removing unrelated files never invalidates project index caches.
                     AppendText("manifest-v2-assets\0C|");
                     AppendInt64(relevantCount);
                     AppendText("|");
@@ -631,13 +820,18 @@ namespace AssetStudio.Indexing
                     AppendText("\0");
                 }
 
+                manifestEntries = new List<FolderManifestEntry>(
+                    scanResult.Files.Count > 0
+                        ? (hasIndexRelevantFiles ? relevantCount : scanResult.Files.Count)
+                        : 0);
+
                 if (scanResult.Files.Count > 0)
                 {
                     var rootFull = string.IsNullOrWhiteSpace(scanResult.RootPath)
                         ? string.Empty
                         : TrimTrailingDirectorySeparatorsPreservingRoot(GetFullPathOrOriginal(scanResult.RootPath));
 
-                    var entries = new List<(string RelativePath, long Size, int Kind, long LastWriteTicks, ulong SampleHash, string AppliedProvider)>(
+                    var entries = new List<(string CanonicalKey, FolderManifestEntry Entry)>(
                         hasIndexRelevantFiles ? relevantCount : scanResult.Files.Count);
                     for (var i = 0; i < scanResult.Files.Count; i++)
                     {
@@ -647,46 +841,61 @@ namespace AssetStudio.Indexing
                             continue;
                         }
 
-                        var relPath = NormalizeRelativeManifestPath(rootFull, file.Path, caseSensitive);
-                        entries.Add((
-                            relPath,
-                            file.Size,
-                            (int)file.Kind,
-                            file.LastWriteTimeUtcTicks,
-                            file.ContentSampleHash,
-                            file.AppliedDecryptionProvider ?? string.Empty));
+                        var canonicalKey = NormalizeRelativeManifestPath(rootFull, file.Path, caseSensitive);
+                        var preservedRelPath = NormalizeRelativeManifestPath(rootFull, file.Path, caseSensitive: true);
+                        var contentFingerprint = FolderContentFingerprinter.ComputeOrFallbackFingerprint(
+                            file,
+                            fingerprintMode,
+                            requireExactMetadataMatch: fingerprintMode != ContentFingerprintMode.Full);
+
+                        var manifestEntry = new FolderManifestEntry(
+                            RelativePath: preservedRelPath,
+                            FullPath: file.Path ?? string.Empty,
+                            Size: file.Size,
+                            LastWriteTimeUtcTicks: file.LastWriteTimeUtcTicks,
+                            Kind: file.Kind,
+                            ContentSampleHash: file.ContentSampleHash,
+                            ContentFingerprint: contentFingerprint,
+                            AppliedDecryptionProvider: file.AppliedDecryptionProvider ?? string.Empty);
+
+                        entries.Add((canonicalKey, manifestEntry));
                     }
 
                     entries.Sort(static (a, b) =>
                     {
-                        var cmp = string.CompareOrdinal(a.RelativePath, b.RelativePath);
+                        var cmp = string.CompareOrdinal(a.CanonicalKey, b.CanonicalKey);
                         if (cmp != 0) return cmp;
-                        cmp = a.Size.CompareTo(b.Size);
+                        cmp = a.Entry.Size.CompareTo(b.Entry.Size);
                         if (cmp != 0) return cmp;
-                        cmp = a.Kind.CompareTo(b.Kind);
+                        cmp = ((int)a.Entry.Kind).CompareTo((int)b.Entry.Kind);
                         if (cmp != 0) return cmp;
-                        cmp = a.LastWriteTicks.CompareTo(b.LastWriteTicks);
+                        cmp = a.Entry.LastWriteTimeUtcTicks.CompareTo(b.Entry.LastWriteTimeUtcTicks);
                         if (cmp != 0) return cmp;
-                        cmp = a.SampleHash.CompareTo(b.SampleHash);
+                        cmp = a.Entry.ContentSampleHash.CompareTo(b.Entry.ContentSampleHash);
                         if (cmp != 0) return cmp;
-                        return string.CompareOrdinal(a.AppliedProvider, b.AppliedProvider);
+                        cmp = string.CompareOrdinal(a.Entry.ContentFingerprint, b.Entry.ContentFingerprint);
+                        if (cmp != 0) return cmp;
+                        return string.CompareOrdinal(a.Entry.AppliedDecryptionProvider, b.Entry.AppliedDecryptionProvider);
                     });
 
                     for (var i = 0; i < entries.Count; i++)
                     {
-                        var e = entries[i];
+                        var (canonicalKey, e) = entries[i];
+                        manifestEntries.Add(e);
                         AppendText("F|");
-                        AppendText(e.RelativePath);
+                        AppendText(canonicalKey);
                         AppendText("|");
                         AppendInt64(e.Size);
                         AppendText("|");
-                        AppendInt64(e.Kind);
+                        AppendInt64((int)e.Kind);
                         AppendText("|");
-                        AppendInt64(e.LastWriteTicks);
+                        AppendInt64(e.LastWriteTimeUtcTicks);
                         AppendText("|");
-                        AppendHexUInt64(e.SampleHash);
+                        AppendHexUInt64(e.ContentSampleHash);
                         AppendText("|");
-                        AppendText(e.AppliedProvider);
+                        AppendText(e.ContentFingerprint);
+                        AppendText("|");
+                        AppendText(e.AppliedDecryptionProvider);
                         AppendText("\0");
                     }
                 }
@@ -1610,8 +1819,9 @@ namespace AssetStudio.Indexing
                                     pragma.ExecuteNonQuery();
                                 }
 
-                                // Idempotent additive column/table guard for existing v16 caches (e.g. Scenes.GameObjectCount/RendererCount).
+                                // Idempotent additive column/table guards for existing v16 caches.
                                 EnsureV16SceneTablesAndIndexes(conn, transaction: null);
+                                EnsureIndexingCheckpointTables(conn, transaction: null);
 
                                 TryOptimizeDatabase(conn, "database initialization");
                             }
