@@ -72,7 +72,11 @@ public sealed record ModRestoreManifest(
 public sealed record ModApplyResult(
     string RestoreManifestPath,
     string BackupDirectory,
-    ModRestoreManifest Manifest);
+    ModRestoreManifest Manifest)
+{
+    public string? JournalPath { get; init; }
+    public bool IndependentReopenVerified { get; init; }
+}
 
 public sealed record ModRestoreExternalModification(
     string RelativePath,
@@ -97,7 +101,30 @@ public sealed record ModPatchApplyOptions(
     bool AutoDetectTargetUnityVersion = true,
     IReadOnlyList<ModPatchManifest>? InstalledPackageManifests = null,
     IReadOnlyCollection<string>? InstalledPackageIds = null,
-    IReadOnlyDictionary<string, string>? InstalledPackageVersions = null);
+    IReadOnlyDictionary<string, string>? InstalledPackageVersions = null)
+{
+    public bool RequireStrictContainerReopenValidation { get; init; }
+    public string? JournalDirectory { get; init; }
+    public Action<ModRestoreManifest, string>? PostApplyVerifier { get; init; }
+}
+
+public sealed record ModBatchInstallPlan(
+    bool CanApply,
+    IReadOnlyList<string> OrderedPackagePaths,
+    IReadOnlyList<string> OrderedPackageIds,
+    ModPatchDependencyResolutionResult DependencyResolution,
+    IReadOnlyList<ModPatchSafetyReport> SafetyReports,
+    IReadOnlyList<string> BlockingReasons);
+
+public sealed record ModBatchApplyResult(
+    IReadOnlyList<ModApplyResult> AppliedPackages,
+    IReadOnlyList<string> OrderedPackageIds,
+    ModPatchDependencyResolutionResult DependencyResolution);
+
+public sealed record ModBatchRestoreResult(
+    IReadOnlyList<ModRestoreResult> RestoredPackages,
+    int TotalRestoredFileCount,
+    int TotalRemovedAddedFileCount);
 
 public sealed record ModPatchRestoreOptions(
     bool DeleteBackupAfterRestore = false,
@@ -701,17 +728,64 @@ public static class ModPatchManager
         string backupsSubDir = Path.Combine(backupDir, BackupsDirectoryName);
         string restoreManifestPath = Path.Combine(backupDir, RestoreManifestFileName);
         string journalPath = Path.Combine(backupDir, InstallJournalFileName);
+        string walJournalDir = string.IsNullOrWhiteSpace(effectiveOptions.JournalDirectory)
+            ? backupDir
+            : Path.GetFullPath(effectiveOptions.JournalDirectory);
         var restoreEntries = new List<ModRestoreFileEntry>(manifest.Entries.Count);
+        var walFiles = new List<WriteJournalFileRecord>(manifest.Entries.Count);
         var preExistingAddPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         ModRestoreManifest restoreManifest;
+        WriteJournalRecord? walRecord = null;
 
         try
         {
             Directory.CreateDirectory(backupDir);
             Directory.CreateDirectory(backupsSubDir);
 
-            foreach (var entry in manifest.Entries)
+            // Persist initial WAL record in Preparing state before touching backups or target files.
+            var initialWalFiles = new List<WriteJournalFileRecord>(manifest.Entries.Count);
+            for (int idx = 0; idx < manifest.Entries.Count; idx++)
             {
+                var entry = manifest.Entries[idx];
+                string targetFilePath = ModPatchPackage.ResolvePathUnderRoot(fullTargetRoot, entry.RelativePath);
+                bool existed = File.Exists(targetFilePath);
+                string? preSha = null;
+                long preLen = 0;
+                if (existed)
+                {
+                    (preSha, preLen) = ModPatchPackage.ComputeFileSha256AndSize(targetFilePath);
+                }
+                string? plannedBackupPath = entry.Operation == ModPatchFileOperation.Override
+                    ? ModPatchPackage.ResolvePathUnderRoot(backupsSubDir, entry.RelativePath)
+                    : null;
+
+                initialWalFiles.Add(new WriteJournalFileRecord
+                {
+                    Index = idx,
+                    TargetPath = targetFilePath,
+                    StagedTempPath = Path.Combine(Path.GetDirectoryName(targetFilePath)!, $".asmod-apply-{installId}-{idx:D4}.tmp"),
+                    BackupPath = plannedBackupPath,
+                    ExistedBefore = existed,
+                    SourcePreSha256 = preSha,
+                    SourcePreLength = preLen,
+                    ExpectedNewSha256 = entry.PatchedSha256,
+                    ExpectedNewLength = entry.PatchedSize,
+                    Applied = false,
+                    Label = entry.RelativePath
+                });
+            }
+
+            walRecord = TransactionalWriteJournal.BeginPreparing(
+                walJournalDir,
+                backupDir,
+                initialWalFiles,
+                rootDirectory: fullTargetRoot,
+                transactionId: installId,
+                utcNow: appliedUtc);
+
+            for (int idx = 0; idx < manifest.Entries.Count; idx++)
+            {
+                var entry = manifest.Entries[idx];
                 string targetFilePath = ModPatchPackage.ResolvePathUnderRoot(fullTargetRoot, entry.RelativePath);
                 IReadOnlyList<ModPatchStructuredEditTarget>? effectiveEdits = entry.OperationKind == ModPatchOperationKind.StructuredAssetEdit
                     ? entry.GetEffectiveStructuredEdits()
@@ -757,6 +831,13 @@ public static class ModPatchManager
                         PatchedSize: entry.PatchedSize,
                         OperationKind: entry.OperationKind,
                         StructuredEdits: effectiveEdits));
+
+                    walFiles.Add(initialWalFiles[idx] with
+                    {
+                        BackupPath = backupFilePath,
+                        SourcePreSha256 = preModSha,
+                        SourcePreLength = preModSize
+                    });
                 }
                 else
                 {
@@ -785,6 +866,8 @@ public static class ModPatchManager
                         PatchedSize: entry.PatchedSize,
                         OperationKind: entry.OperationKind,
                         StructuredEdits: effectiveEdits));
+
+                    walFiles.Add(initialWalFiles[idx]);
                 }
             }
 
@@ -803,10 +886,29 @@ public static class ModPatchManager
                 Entries: restoreEntries.AsReadOnly(),
                 TargetCompatibility: manifest.TargetCompatibility);
 
-            // Persist restore-manifest.json and in-progress journal to disk BEFORE mutating targetGameRoot
+            // Persist restore-manifest.json and advance WAL Preparing -> Staged -> Applying before mutating targetGameRoot.
             byte[] restoreManifestBytes = ModPatchPackage.Utf8NoBom.GetBytes(
                 JsonSerializer.Serialize(restoreManifest, ModPatchPackage.JsonOptions));
             ModPatchPackage.WriteNewFileAtomic(restoreManifestPath, restoreManifestBytes);
+
+            walRecord = TransactionalWriteJournal.Transition(
+                walRecord,
+                WriteJournalState.Staged,
+                updatedFiles: walFiles,
+                note: "Verified pre-mod backups and restore-manifest persisted.");
+
+            // Fail-closed source pre-hash verification prior to entering Applying state.
+            var preApplyMismatches = TransactionalWriteJournal.VerifySourcePreHashes(walRecord);
+            if (preApplyMismatches.Count > 0)
+            {
+                string mismatchSummary = string.Join("; ", preApplyMismatches.Select(static m => $"{m.TargetPath}: {m.Reason}"));
+                throw new IOException($"Concurrent modification detected before applying mod '{manifest.Id}': {mismatchSummary}");
+            }
+
+            walRecord = TransactionalWriteJournal.Transition(
+                walRecord,
+                WriteJournalState.Applying,
+                note: "Applying verified package payloads.");
 
             byte[] journalBytes = ModPatchPackage.Utf8NoBom.GetBytes(
                 JsonSerializer.Serialize(
@@ -816,18 +918,28 @@ public static class ModPatchManager
         }
         catch
         {
+            if (walRecord != null && !string.Equals(walJournalDir, backupDir, SafePathValidator.PathComparison))
+            {
+                try
+                {
+                    TransactionalWriteJournal.Transition(walRecord, WriteJournalState.RolledBack, failureReason: "Failed during preparation/backup.");
+                }
+                catch { }
+            }
             TryDeleteDirectory(backupDir);
             throw;
         }
 
-        // 4. Apply entries into targetGameRoot with atomic temp-file writes and full automatic rollback on failure
+        // 4. Apply entries into targetGameRoot with atomic temp-file writes, mandatory independent reopen verification, and full automatic rollback on failure.
         var appliedEntries = new List<(ModRestoreFileEntry Entry, bool ExistedBeforeApply)>(restoreEntries.Count);
         var createdDirectories = new List<string>();
+        bool independentReopenVerified = false;
 
         try
         {
-            foreach (var restoreEntry in restoreEntries)
+            for (int entryIdx = 0; entryIdx < restoreEntries.Count; entryIdx++)
             {
+                var restoreEntry = restoreEntries[entryIdx];
                 string targetFilePath = ModPatchPackage.ResolvePathUnderRoot(fullTargetRoot, restoreEntry.RelativePath);
                 string targetParentDir = Path.GetDirectoryName(targetFilePath)!;
 
@@ -836,7 +948,7 @@ public static class ModPatchManager
                 bool isPreExistingAlreadyAppliedAdd = restoreEntry.Operation == ModPatchFileOperation.Add
                     && preExistingAddPaths.Contains(restoreEntry.RelativePath);
 
-                string tempTargetFile = Path.Combine(targetParentDir, $".asmod-apply-{Path.GetRandomFileName()}");
+                string tempTargetFile = walFiles[entryIdx].StagedTempPath;
                 try
                 {
                     session.ExtractEntryToNewFile(
@@ -907,6 +1019,7 @@ public static class ModPatchManager
                         throw new IOException($"Post-write SHA-256 verification failed for '{restoreEntry.RelativePath}'.");
                     }
 
+                    walFiles[entryIdx] = walFiles[entryIdx] with { Applied = true };
                     OnAfterWriteTargetForTesting?.Invoke(restoreEntry.RelativePath);
                 }
                 finally
@@ -917,14 +1030,94 @@ public static class ModPatchManager
                     }
                 }
             }
+
+            // 5. Transition WAL Applying -> Verifying and run mandatory independent reopen validation BEFORE marking committed.
+            walRecord = TransactionalWriteJournal.Transition(
+                walRecord,
+                WriteJournalState.Verifying,
+                updatedFiles: walFiles,
+                createdDirectories: createdDirectories,
+                note: "Running independent reopen validation across written targets.");
+
+            var reopenTargets = new List<IndependentReopenTarget>(restoreEntries.Count);
+            for (int entryIdx = 0; entryIdx < restoreEntries.Count; entryIdx++)
+            {
+                var restoreEntry = restoreEntries[entryIdx];
+                var manifestEntry = manifest.Entries[entryIdx];
+                string targetFilePath = ModPatchPackage.ResolvePathUnderRoot(fullTargetRoot, restoreEntry.RelativePath);
+                string? backupFilePath = restoreEntry.BackupRelativePath != null
+                    ? ModPatchPackage.ResolvePathUnderRoot(backupDir, restoreEntry.BackupRelativePath)
+                    : null;
+
+                reopenTargets.Add(new IndependentReopenTarget(
+                    TargetPath: targetFilePath,
+                    ExpectedSha256: restoreEntry.PatchedSha256,
+                    ExpectedLength: restoreEntry.PatchedSize,
+                    BackupPath: backupFilePath,
+                    IsCatalogUpdate: manifestEntry.IsCatalogUpdate,
+                    RequireContainerReopen: effectiveOptions.RequireStrictContainerReopenValidation
+                        || manifestEntry.OperationKind == ModPatchOperationKind.StructuredAssetEdit
+                        || manifestEntry.IsCatalogUpdate));
+            }
+
+            IndependentReopenValidationResult reopenValidation = TransactionalWriteJournal
+                .VerifyWrittenTargetsIndependentlyAsync(
+                    reopenTargets,
+                    strictContainerTypeCheck: effectiveOptions.RequireStrictContainerReopenValidation,
+                    CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
+
+            if (!reopenValidation.Passed)
+            {
+                throw new InvalidDataException(
+                    $"Independent post-apply reopen validation failed for mod '{manifest.Id}': {reopenValidation.FailureSummary}");
+            }
+
+            VerifyStructuredEditTargetsAfterApply(manifest, fullTargetRoot);
+            effectiveOptions.PostApplyVerifier?.Invoke(restoreManifest, fullTargetRoot);
+            independentReopenVerified = true;
+
+            walRecord = TransactionalWriteJournal.Transition(
+                walRecord,
+                WriteJournalState.Committed,
+                updatedFiles: walFiles,
+                createdDirectories: createdDirectories,
+                note: "Independent reopen validation passed; install committed.");
         }
         catch (Exception applyEx)
         {
             var rollbackErrors = RollbackAppliedChanges(fullTargetRoot, backupDir, appliedEntries, createdDirectories);
             if (rollbackErrors.Count == 0)
             {
+                if (walRecord != null && !string.Equals(walJournalDir, backupDir, SafePathValidator.PathComparison))
+                {
+                    try
+                    {
+                        TransactionalWriteJournal.Transition(
+                            walRecord,
+                            WriteJournalState.RolledBack,
+                            failureReason: applyEx.Message,
+                            note: "Rolled back all applied files to pre-mod SHA-256.");
+                    }
+                    catch { }
+                }
                 TryDeleteDirectory(backupDir);
                 throw;
+            }
+
+            if (walRecord != null)
+            {
+                try
+                {
+                    TransactionalWriteJournal.Transition(
+                        walRecord,
+                        WriteJournalState.RecoveryRequired,
+                        failureReason: applyEx.Message,
+                        manualRecoveryInstructions: rollbackErrors.Select(static e => e.Message).ToArray(),
+                        note: "Rollback encountered errors; backup preserved.");
+                }
+                catch { }
             }
 
             var allErrors = new List<Exception>(rollbackErrors.Count + 1) { applyEx };
@@ -943,7 +1136,306 @@ public static class ModPatchManager
         return new ModApplyResult(
             RestoreManifestPath: restoreManifestPath,
             BackupDirectory: backupDir,
-            Manifest: restoreManifest);
+            Manifest: restoreManifest)
+        {
+            JournalPath = walRecord?.JournalFilePath,
+            IndependentReopenVerified = independentReopenVerified
+        };
+    }
+
+    /// <summary>
+    /// Evaluates a multi-package mod batch with zero disk writes: safety-inspects every package,
+    /// resolves package dependency version bounds and topological install order, detects cycles and
+    /// fine-grained conflicts, and reports whether the batch can be safely applied.
+    /// </summary>
+    public static ModBatchInstallPlan PlanBatchApply(
+        IReadOnlyList<string> packagePaths,
+        string targetGameRoot,
+        ModPatchApplyOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(packagePaths);
+        if (packagePaths.Count == 0)
+        {
+            throw new ArgumentException("At least one mod package path is required.", nameof(packagePaths));
+        }
+        if (string.IsNullOrWhiteSpace(targetGameRoot))
+        {
+            throw new ArgumentException("Target game root directory is required.", nameof(targetGameRoot));
+        }
+
+        string fullTargetRoot = Path.GetFullPath(targetGameRoot);
+        ModPatchApplyOptions effectiveOptions = options ?? new ModPatchApplyOptions();
+        ModPatchSafetyLimits safetyLimits = effectiveOptions.SafetyLimits ?? ModPatchSafetyLimits.Default;
+        safetyLimits.Validate();
+
+        var blockingReasons = new List<string>();
+        var safetyReports = new List<ModPatchSafetyReport>(packagePaths.Count);
+        var manifests = new List<ModPatchManifest>(packagePaths.Count);
+        var pathByPackageId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!Directory.Exists(fullTargetRoot))
+        {
+            blockingReasons.Add($"Target game root directory not found: '{fullTargetRoot}'.");
+        }
+
+        foreach (string rawPath in packagePaths)
+        {
+            string fullPkgPath = Path.GetFullPath(rawPath);
+            using var session = ModPatchPackage.OpenInspectedPackageSession(fullPkgPath, safetyLimits, verifyManifestPayloadHashes: true);
+            safetyReports.Add(session.SafetyReport);
+            if (!session.SafetyReport.IsSafe || session.Manifest == null)
+            {
+                string summary = string.Join("; ", session.SafetyReport.Issues.Where(static i => i.Severity == ModPatchSafetySeverity.Error).Select(static i => i.Message));
+                blockingReasons.Add($"Package '{Path.GetFileName(fullPkgPath)}' failed safety inspection: {summary}");
+                continue;
+            }
+
+            manifests.Add(session.Manifest);
+            pathByPackageId.TryAdd(session.Manifest.Id, fullPkgPath);
+        }
+
+        var (_, installedIds, installedVersions) = GatherInstalledPackagesContext(
+            fullTargetRoot,
+            candidateModId: string.Empty,
+            effectiveOptions);
+
+        ModPatchDependencyResolutionResult resolution = ModPatchConflictAnalyzer.ResolveInstallOrder(
+            manifests,
+            installedIds,
+            installedVersions);
+
+        if (!resolution.IsResolved)
+        {
+            foreach (var issue in resolution.Issues)
+            {
+                blockingReasons.Add($"{issue.Kind}: {issue.Message}");
+            }
+        }
+
+        var orderedPaths = new List<string>(resolution.OrderedPackages.Count);
+        foreach (var orderedManifest in resolution.OrderedPackages)
+        {
+            if (pathByPackageId.TryGetValue(orderedManifest.Id, out string? pkgPath))
+            {
+                orderedPaths.Add(pkgPath);
+            }
+        }
+
+        return new ModBatchInstallPlan(
+            CanApply: blockingReasons.Count == 0 && resolution.IsResolved,
+            OrderedPackagePaths: orderedPaths.AsReadOnly(),
+            OrderedPackageIds: resolution.OrderedPackageIds,
+            DependencyResolution: resolution,
+            SafetyReports: safetyReports.AsReadOnly(),
+            BlockingReasons: blockingReasons.AsReadOnly());
+    }
+
+    /// <summary>
+    /// Applies a multi-package mod batch in topological dependency order with mandatory independent
+    /// reopen verification. Automatically rolls back ALL previously installed packages in strict
+    /// reverse order if any package fails at any stage.
+    /// </summary>
+    public static ModBatchApplyResult ApplyBatch(
+        IReadOnlyList<string> packagePaths,
+        string targetGameRoot,
+        string backupRootDirectory,
+        ModPatchApplyOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(packagePaths);
+        if (packagePaths.Count == 0)
+        {
+            throw new ArgumentException("At least one mod package path is required.", nameof(packagePaths));
+        }
+        if (string.IsNullOrWhiteSpace(targetGameRoot))
+        {
+            throw new ArgumentException("Target game root directory is required.", nameof(targetGameRoot));
+        }
+        if (string.IsNullOrWhiteSpace(backupRootDirectory))
+        {
+            throw new ArgumentException("Backup root directory is required.", nameof(backupRootDirectory));
+        }
+
+        string fullTargetRoot = Path.GetFullPath(targetGameRoot);
+        string fullBackupRoot = Path.GetFullPath(backupRootDirectory);
+
+        ModPatchApplyOptions effectiveOptions = (options ?? new ModPatchApplyOptions()) with
+        {
+            BackupRootDirectory = options?.BackupRootDirectory ?? fullBackupRoot,
+            RequireStrictContainerReopenValidation = true
+        };
+
+        ModBatchInstallPlan plan = PlanBatchApply(packagePaths, fullTargetRoot, effectiveOptions);
+        if (!plan.CanApply)
+        {
+            throw new InvalidOperationException(
+                $"Mod batch cannot be applied: {string.Join("; ", plan.BlockingReasons)}");
+        }
+
+        var applied = new List<ModApplyResult>(plan.OrderedPackagePaths.Count);
+        var installedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var installedVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (effectiveOptions.InstalledPackageIds != null)
+        {
+            foreach (var id in effectiveOptions.InstalledPackageIds)
+            {
+                if (!string.IsNullOrWhiteSpace(id)) installedIds.Add(id.Trim());
+            }
+        }
+        if (effectiveOptions.InstalledPackageVersions != null)
+        {
+            foreach (var kvp in effectiveOptions.InstalledPackageVersions)
+            {
+                if (!string.IsNullOrWhiteSpace(kvp.Key))
+                {
+                    installedIds.Add(kvp.Key.Trim());
+                    installedVersions[kvp.Key.Trim()] = kvp.Value;
+                }
+            }
+        }
+
+        try
+        {
+            for (int i = 0; i < plan.OrderedPackagePaths.Count; i++)
+            {
+                string pkgPath = plan.OrderedPackagePaths[i];
+                var stepOptions = effectiveOptions with
+                {
+                    InstalledPackageIds = installedIds.ToArray(),
+                    InstalledPackageVersions = new Dictionary<string, string>(installedVersions, StringComparer.OrdinalIgnoreCase)
+                };
+
+                ModApplyResult stepResult = Apply(pkgPath, fullTargetRoot, fullBackupRoot, stepOptions);
+                applied.Add(stepResult);
+                installedIds.Add(stepResult.Manifest.ModId);
+                installedVersions[stepResult.Manifest.ModId] = stepResult.Manifest.ModVersion;
+            }
+
+            return new ModBatchApplyResult(
+                AppliedPackages: applied.AsReadOnly(),
+                OrderedPackageIds: plan.OrderedPackageIds,
+                DependencyResolution: plan.DependencyResolution);
+        }
+        catch (Exception batchEx)
+        {
+            var rollbackErrors = new List<Exception>();
+            for (int i = applied.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    Restore(
+                        applied[i].RestoreManifestPath,
+                        fullTargetRoot,
+                        new ModPatchRestoreOptions(DeleteBackupAfterRestore: true, AllowExternalModifications: true));
+                }
+                catch (Exception rbEx)
+                {
+                    rollbackErrors.Add(rbEx);
+                }
+            }
+
+            if (rollbackErrors.Count == 0)
+            {
+                throw;
+            }
+
+            var allErrors = new List<Exception>(rollbackErrors.Count + 1) { batchEx };
+            allErrors.AddRange(rollbackErrors);
+            throw new AggregateException(
+                "Mod batch apply failed and reverse-order rollback encountered errors.",
+                allErrors);
+        }
+    }
+
+    /// <summary>
+    /// Uninstalls a sequence of applied mod packages in reverse order, verifying byte-identical restoration.
+    /// </summary>
+    public static ModBatchRestoreResult UninstallBatch(
+        IReadOnlyList<string> restoreManifestPaths,
+        string targetGameRoot,
+        ModPatchRestoreOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(restoreManifestPaths);
+        if (restoreManifestPaths.Count == 0)
+        {
+            throw new ArgumentException("At least one restore manifest path is required.", nameof(restoreManifestPaths));
+        }
+
+        var results = new List<ModRestoreResult>(restoreManifestPaths.Count);
+        int totalRestored = 0;
+        int totalRemoved = 0;
+
+        for (int i = restoreManifestPaths.Count - 1; i >= 0; i--)
+        {
+            ModRestoreResult res = Uninstall(restoreManifestPaths[i], targetGameRoot, options);
+            results.Add(res);
+            totalRestored += res.RestoredFileCount;
+            totalRemoved += res.RemovedAddedFileCount;
+        }
+
+        return new ModBatchRestoreResult(
+            RestoredPackages: results.AsReadOnly(),
+            TotalRestoredFileCount: totalRestored,
+            TotalRemovedAddedFileCount: totalRemoved);
+    }
+
+    private static void VerifyStructuredEditTargetsAfterApply(ModPatchManifest manifest, string fullTargetRoot)
+    {
+        foreach (var entry in manifest.Entries)
+        {
+            if (entry.OperationKind != ModPatchOperationKind.StructuredAssetEdit)
+            {
+                continue;
+            }
+
+            var edits = entry.GetEffectiveStructuredEdits();
+            if (edits.Count == 0)
+            {
+                continue;
+            }
+
+            string targetFilePath = ModPatchPackage.ResolvePathUnderRoot(fullTargetRoot, entry.RelativePath);
+            using var manager = new AssetsManager
+            {
+                AutoLoadCatalogDependencies = false,
+                AutoLoadExternalDependencies = false,
+                LazyLoading = false,
+                ReportInputFailures = false,
+                DecompressionCache = null
+            };
+            manager.LoadFiles(targetFilePath);
+            if (manager.assetsFileList.Count == 0)
+            {
+                throw new InvalidDataException(
+                    $"Structured edit target '{entry.RelativePath}' produced zero SerializedFiles during independent reopen.");
+            }
+
+            foreach (var edit in edits)
+            {
+                SerializedFile? sf = string.IsNullOrWhiteSpace(edit.TargetSerializedFileName)
+                    ? (manager.assetsFileList.Count == 1 ? manager.assetsFileList[0] : manager.assetsFileList.FirstOrDefault(f => f.ObjectInfoDic.ContainsKey(edit.TargetPathId)))
+                    : manager.assetsFileList.FirstOrDefault(f =>
+                        string.Equals(f.fileName, edit.TargetSerializedFileName, StringComparison.OrdinalIgnoreCase));
+
+                if (sf == null)
+                {
+                    throw new InvalidDataException(
+                        $"Structured edit target SerializedFile '{edit.TargetSerializedFileName ?? "<default>"}' was not found in '{entry.RelativePath}' upon reopen.");
+                }
+
+                if (!sf.ObjectInfoDic.TryGetValue(edit.TargetPathId, out var objInfo))
+                {
+                    throw new InvalidDataException(
+                        $"Structured edit target PathID {edit.TargetPathId} was not found in '{sf.fileName}' upon reopen.");
+                }
+
+                if (edit.TargetClassId.HasValue && objInfo.classID != edit.TargetClassId.Value)
+                {
+                    throw new InvalidDataException(
+                        $"Structured edit target PathID {edit.TargetPathId} class mismatch upon reopen (expected {edit.TargetClassId.Value}, found {objInfo.classID}).");
+                }
+            }
+        }
     }
 
     /// <summary>

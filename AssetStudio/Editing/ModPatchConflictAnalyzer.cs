@@ -83,6 +83,45 @@ public sealed record ModPatchConflictReport(
     public bool IsCompatible => !HasConflicts;
 }
 
+public sealed record ModPatchDependencyIssue(
+    ModPatchConflictKind Kind,
+    string PackageId,
+    string? RelatedPackageId,
+    string Message);
+
+public sealed record ModPatchDependencyResolutionResult(
+    bool IsResolved,
+    IReadOnlyList<ModPatchManifest> OrderedPackages,
+    IReadOnlyList<string> OrderedPackageIds,
+    IReadOnlyList<ModPatchDependencyIssue> Issues,
+    ModPatchConflictReport ConflictReport);
+
+public enum ModFieldOverlapClassification
+{
+    DisjointObjects,
+    DisjointFieldsSameObject,
+    ConflictingFieldOverlap,
+    ConflictingWholeObjectOverlap
+}
+
+public sealed record ModFieldLevelComparisonEntry(
+    string RelativePath,
+    string? TargetSerializedFileName,
+    long LeftPathId,
+    long RightPathId,
+    string LeftPackageId,
+    string RightPackageId,
+    string? LeftFieldPath,
+    string? RightFieldPath,
+    ModFieldOverlapClassification Classification,
+    string Reason);
+
+public sealed record ModFieldLevelConflictAnalysis(
+    bool HasFieldConflicts,
+    IReadOnlyList<ModFieldLevelComparisonEntry> Comparisons,
+    IReadOnlyList<ModFieldLevelComparisonEntry> ConflictingFieldEdits,
+    IReadOnlyList<ModFieldLevelComparisonEntry> DisjointFieldEditsOnSameObject);
+
 /// <summary>
 /// Evaluates mod patch compatibility against target projects (Unity version ranges, required files,
 /// target file hashes, dependencies, and incompatible package declarations) and classifies
@@ -171,6 +210,36 @@ public static class ModPatchConflictAnalyzer
         return StringComparer.OrdinalIgnoreCase.Compare(leftPre, rightPre);
     }
 
+    public static string NormalizeFieldPath(string? fieldPath)
+    {
+        if (string.IsNullOrWhiteSpace(fieldPath))
+        {
+            return string.Empty;
+        }
+
+        string normalized = fieldPath.Trim().Replace('\\', '.').Replace('/', '.');
+        while (normalized.Contains("..", StringComparison.Ordinal))
+        {
+            normalized = normalized.Replace("..", ".", StringComparison.Ordinal);
+        }
+
+        normalized = normalized.Trim('.');
+
+        // Canonicalize Unity TypeTree array syntax ".Array.data[" to "[" so equivalent paths compare identically.
+        int idx;
+        while ((idx = normalized.IndexOf(".Array.data[", StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            normalized = string.Concat(normalized.AsSpan(0, idx), "[", normalized.AsSpan(idx + ".Array.data[".Length));
+        }
+
+        if (normalized.StartsWith("Array.data[", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = "[" + normalized["Array.data[".Length..];
+        }
+
+        return normalized;
+    }
+
     /// <summary>
     /// Determines whether two field paths on the same object overlap (either whole-object edit,
     /// identical field path, or ancestor/descendant field path such as <c>m_LocalPosition</c> and <c>m_LocalPosition.x</c>).
@@ -178,13 +247,13 @@ public static class ModPatchConflictAnalyzer
     /// </summary>
     public static bool AreFieldPathsConflicting(string? fieldPathA, string? fieldPathB)
     {
-        if (string.IsNullOrWhiteSpace(fieldPathA) || string.IsNullOrWhiteSpace(fieldPathB))
+        string a = NormalizeFieldPath(fieldPathA);
+        string b = NormalizeFieldPath(fieldPathB);
+
+        if (a.Length == 0 || b.Length == 0)
         {
             return true;
         }
-
-        string a = fieldPathA.Trim();
-        string b = fieldPathB.Trim();
 
         if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
         {
@@ -493,6 +562,308 @@ public static class ModPatchConflictAnalyzer
             HasConflicts: conflicts.Count > 0,
             Conflicts: conflicts.AsReadOnly(),
             MergeableStructuredOverlaps: mergeable.AsReadOnly());
+    }
+
+    /// <summary>
+    /// Resolves multi-package dependencies (<see cref="ModPatchPackageDependency"/> version bounds,
+    /// missing required dependencies, dependency cycles, incompatibilities, and file/field conflicts)
+    /// and computes a deterministic topological install order where dependencies precede dependents.
+    /// </summary>
+    public static ModPatchDependencyResolutionResult ResolveInstallOrder(
+        IReadOnlyList<ModPatchManifest> packages,
+        IReadOnlyCollection<string>? alreadyInstalledPackageIds = null,
+        IReadOnlyDictionary<string, string>? alreadyInstalledPackageVersions = null,
+        bool allowMergeableStructuredOverlaps = true)
+    {
+        ArgumentNullException.ThrowIfNull(packages);
+        var conflictReport = DetectConflicts(packages, alreadyInstalledPackageIds, alreadyInstalledPackageVersions);
+        var issues = new List<ModPatchDependencyIssue>();
+
+        foreach (var conflict in conflictReport.Conflicts)
+        {
+            string pkgId = conflict.PackageIds.Count > 0 ? conflict.PackageIds[0] : string.Empty;
+            issues.Add(new ModPatchDependencyIssue(
+                Kind: conflict.Kind,
+                PackageId: pkgId,
+                RelatedPackageId: conflict.RelatedPackageId,
+                Message: conflict.Message));
+        }
+
+        if (!allowMergeableStructuredOverlaps && conflictReport.MergeableStructuredOverlaps.Count > 0)
+        {
+            foreach (var overlap in conflictReport.MergeableStructuredOverlaps)
+            {
+                string pkgId = overlap.PackageIds.Count > 0 ? overlap.PackageIds[0] : string.Empty;
+                issues.Add(new ModPatchDependencyIssue(
+                    Kind: ModPatchConflictKind.SameObjectFieldOverlap,
+                    PackageId: pkgId,
+                    RelatedPackageId: overlap.PackageIds.Count > 1 ? overlap.PackageIds[1] : null,
+                    Message: $"Structured overlap on '{overlap.RelativePath}' disallowed by strict overlap policy: {overlap.Reason}"));
+            }
+        }
+
+        if (issues.Count > 0 || packages.Count == 0)
+        {
+            return new ModPatchDependencyResolutionResult(
+                IsResolved: issues.Count == 0,
+                OrderedPackages: Array.Empty<ModPatchManifest>(),
+                OrderedPackageIds: Array.Empty<string>(),
+                Issues: issues.AsReadOnly(),
+                ConflictReport: conflictReport);
+        }
+
+        var byId = new Dictionary<string, ModPatchManifest>(packages.Count, StringComparer.OrdinalIgnoreCase);
+        var dependents = new Dictionary<string, List<string>>(packages.Count, StringComparer.OrdinalIgnoreCase);
+        var inDegree = new Dictionary<string, int>(packages.Count, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var pkg in packages)
+        {
+            byId[pkg.Id] = pkg;
+            dependents[pkg.Id] = new List<string>();
+            inDegree[pkg.Id] = 0;
+        }
+
+        foreach (var pkg in packages)
+        {
+            var pkgDeps = pkg.TargetCompatibility?.PackageDependencies;
+            if (pkgDeps == null)
+            {
+                continue;
+            }
+
+            var seenEdges = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var dep in pkgDeps)
+            {
+                if (dep == null || string.IsNullOrWhiteSpace(dep.PackageId))
+                {
+                    continue;
+                }
+
+                string depId = dep.PackageId.Trim();
+                if (!byId.ContainsKey(depId))
+                {
+                    continue;
+                }
+
+                if (string.Equals(depId, pkg.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    issues.Add(new ModPatchDependencyIssue(
+                        Kind: ModPatchConflictKind.CircularDependency,
+                        PackageId: pkg.Id,
+                        RelatedPackageId: depId,
+                        Message: $"Package '{pkg.Id}' declares a circular self-dependency."));
+                    continue;
+                }
+
+                if (seenEdges.Add(depId))
+                {
+                    dependents[depId].Add(pkg.Id);
+                    inDegree[pkg.Id] = inDegree[pkg.Id] + 1;
+                }
+            }
+        }
+
+        if (issues.Count > 0)
+        {
+            return new ModPatchDependencyResolutionResult(
+                IsResolved: false,
+                OrderedPackages: Array.Empty<ModPatchManifest>(),
+                OrderedPackageIds: Array.Empty<string>(),
+                Issues: issues.AsReadOnly(),
+                ConflictReport: conflictReport);
+        }
+
+        // Deterministic Kahn's topological sort breaking ties lexicographically by package ID.
+        var ready = new List<string>();
+        foreach (var kvp in inDegree)
+        {
+            if (kvp.Value == 0)
+            {
+                ready.Add(kvp.Key);
+            }
+        }
+        ready.Sort(StringComparer.OrdinalIgnoreCase);
+
+        var ordered = new List<ModPatchManifest>(packages.Count);
+        var orderedIds = new List<string>(packages.Count);
+
+        while (ready.Count > 0)
+        {
+            string nextId = ready[0];
+            ready.RemoveAt(0);
+            ordered.Add(byId[nextId]);
+            orderedIds.Add(byId[nextId].Id);
+
+            foreach (string dependentId in dependents[nextId])
+            {
+                int deg = inDegree[dependentId] - 1;
+                inDegree[dependentId] = deg;
+                if (deg == 0)
+                {
+                    int insertIdx = ready.BinarySearch(dependentId, StringComparer.OrdinalIgnoreCase);
+                    if (insertIdx < 0) insertIdx = ~insertIdx;
+                    ready.Insert(insertIdx, dependentId);
+                }
+            }
+        }
+
+        if (ordered.Count != packages.Count)
+        {
+            var unresolvedIds = inDegree
+                .Where(static kvp => kvp.Value > 0)
+                .Select(static kvp => kvp.Key)
+                .OrderBy(static id => id, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            issues.Add(new ModPatchDependencyIssue(
+                Kind: ModPatchConflictKind.CircularDependency,
+                PackageId: unresolvedIds.Length > 0 ? unresolvedIds[0] : string.Empty,
+                RelatedPackageId: unresolvedIds.Length > 1 ? unresolvedIds[1] : null,
+                Message: $"Dependency cycle prevented topological resolution across packages: {string.Join(", ", unresolvedIds)}."));
+
+            return new ModPatchDependencyResolutionResult(
+                IsResolved: false,
+                OrderedPackages: Array.Empty<ModPatchManifest>(),
+                OrderedPackageIds: Array.Empty<string>(),
+                Issues: issues.AsReadOnly(),
+                ConflictReport: conflictReport);
+        }
+
+        return new ModPatchDependencyResolutionResult(
+            IsResolved: true,
+            OrderedPackages: ordered.AsReadOnly(),
+            OrderedPackageIds: orderedIds.AsReadOnly(),
+            Issues: Array.Empty<ModPatchDependencyIssue>(),
+            ConflictReport: conflictReport);
+    }
+
+    /// <summary>
+    /// Performs fine-grained field-level comparison across all structured edits targeting the same
+    /// container file, separating conflicting edits on the same (file, pathId, propertyPath) from
+    /// non-conflicting disjoint-field edits on the same asset object.
+    /// </summary>
+    public static ModFieldLevelConflictAnalysis AnalyzeFieldLevelConflicts(IReadOnlyList<ModPatchManifest> packages)
+    {
+        ArgumentNullException.ThrowIfNull(packages);
+        var comparisons = new List<ModFieldLevelComparisonEntry>();
+        var conflicting = new List<ModFieldLevelComparisonEntry>();
+        var disjointSameObj = new List<ModFieldLevelComparisonEntry>();
+
+        var byFile = new Dictionary<string, (string CanonicalPath, List<(ModPatchManifest Package, ModPatchFileEntry Entry)> Items)>(
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (var pkg in packages)
+        {
+            if (pkg == null) continue;
+            foreach (var entry in pkg.Entries)
+            {
+                if (entry.OperationKind != ModPatchOperationKind.StructuredAssetEdit)
+                {
+                    continue;
+                }
+                if (!byFile.TryGetValue(entry.RelativePath, out var bucket))
+                {
+                    bucket = (entry.RelativePath, new List<(ModPatchManifest, ModPatchFileEntry)>());
+                    byFile[entry.RelativePath] = bucket;
+                }
+                bucket.Items.Add((pkg, entry));
+            }
+        }
+
+        foreach (var bucket in byFile.Values.OrderBy(static b => b.CanonicalPath, StringComparer.Ordinal))
+        {
+            for (int i = 0; i < bucket.Items.Count; i++)
+            {
+                for (int j = i + 1; j < bucket.Items.Count; j++)
+                {
+                    var left = bucket.Items[i];
+                    var right = bucket.Items[j];
+                    var leftEdits = left.Entry.GetEffectiveStructuredEdits();
+                    var rightEdits = right.Entry.GetEffectiveStructuredEdits();
+
+                    foreach (var le in leftEdits)
+                    {
+                        foreach (var re in rightEdits)
+                        {
+                            string? effectiveSf = le.TargetSerializedFileName ?? re.TargetSerializedFileName;
+                            bool sameSf = AreSerializedFileNamesMatching(le.TargetSerializedFileName, re.TargetSerializedFileName);
+                            if (!sameSf || le.TargetPathId != re.TargetPathId)
+                            {
+                                comparisons.Add(new ModFieldLevelComparisonEntry(
+                                    bucket.CanonicalPath,
+                                    effectiveSf,
+                                    le.TargetPathId,
+                                    re.TargetPathId,
+                                    left.Package.Id,
+                                    right.Package.Id,
+                                    le.FieldPath,
+                                    re.FieldPath,
+                                    ModFieldOverlapClassification.DisjointObjects,
+                                    "Edits target distinct serialized objects."));
+                                continue;
+                            }
+
+                            string normLeft = NormalizeFieldPath(le.FieldPath);
+                            string normRight = NormalizeFieldPath(re.FieldPath);
+                            if (normLeft.Length == 0 || normRight.Length == 0)
+                            {
+                                var item = new ModFieldLevelComparisonEntry(
+                                    bucket.CanonicalPath,
+                                    effectiveSf,
+                                    le.TargetPathId,
+                                    re.TargetPathId,
+                                    left.Package.Id,
+                                    right.Package.Id,
+                                    le.FieldPath,
+                                    re.FieldPath,
+                                    ModFieldOverlapClassification.ConflictingWholeObjectOverlap,
+                                    "Whole-object edit conflicts with another edit on the same PathID.");
+                                comparisons.Add(item);
+                                conflicting.Add(item);
+                            }
+                            else if (AreFieldPathsConflicting(normLeft, normRight))
+                            {
+                                var item = new ModFieldLevelComparisonEntry(
+                                    bucket.CanonicalPath,
+                                    effectiveSf,
+                                    le.TargetPathId,
+                                    re.TargetPathId,
+                                    left.Package.Id,
+                                    right.Package.Id,
+                                    le.FieldPath,
+                                    re.FieldPath,
+                                    ModFieldOverlapClassification.ConflictingFieldOverlap,
+                                    $"Field paths '{normLeft}' and '{normRight}' overlap on PathID {le.TargetPathId}.");
+                                comparisons.Add(item);
+                                conflicting.Add(item);
+                            }
+                            else
+                            {
+                                var item = new ModFieldLevelComparisonEntry(
+                                    bucket.CanonicalPath,
+                                    effectiveSf,
+                                    le.TargetPathId,
+                                    re.TargetPathId,
+                                    left.Package.Id,
+                                    right.Package.Id,
+                                    le.FieldPath,
+                                    re.FieldPath,
+                                    ModFieldOverlapClassification.DisjointFieldsSameObject,
+                                    $"Field paths '{normLeft}' and '{normRight}' are disjoint on PathID {le.TargetPathId}.");
+                                comparisons.Add(item);
+                                disjointSameObj.Add(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return new ModFieldLevelConflictAnalysis(
+            HasFieldConflicts: conflicting.Count > 0,
+            Comparisons: comparisons.AsReadOnly(),
+            ConflictingFieldEdits: conflicting.AsReadOnly(),
+            DisjointFieldEditsOnSameObject: disjointSameObj.AsReadOnly());
     }
 
     /// <summary>

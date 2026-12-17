@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using AssetStudio.Editing;
 
 namespace AssetStudio.UseCases;
@@ -54,6 +55,84 @@ public static class ModPackageUseCases
         }
         return result;
     }
+
+    public static ModPatchDependencyResolutionResult ResolveModInstallOrder(
+        IReadOnlyList<string> packagePaths,
+        IReadOnlyCollection<string>? alreadyInstalledPackageIds = null,
+        IReadOnlyDictionary<string, string>? alreadyInstalledPackageVersions = null)
+    {
+        ArgumentNullException.ThrowIfNull(packagePaths);
+        var manifests = packagePaths.Select(ModPatchPackage.ReadManifest).ToArray();
+        return ModPatchConflictAnalyzer.ResolveInstallOrder(
+            manifests,
+            alreadyInstalledPackageIds,
+            alreadyInstalledPackageVersions);
+    }
+
+    public static ModFieldLevelConflictAnalysis AnalyzeModFieldLevelConflicts(IReadOnlyList<string> packagePaths)
+    {
+        ArgumentNullException.ThrowIfNull(packagePaths);
+        var manifests = packagePaths.Select(ModPatchPackage.ReadManifest).ToArray();
+        return ModPatchConflictAnalyzer.AnalyzeFieldLevelConflicts(manifests);
+    }
+
+    public static ModBatchInstallPlan PlanModBatchInstall(
+        IReadOnlyList<string> packagePaths,
+        string targetGameRoot,
+        ModPatchApplyOptions? options = null)
+        => ModPatchManager.PlanBatchApply(packagePaths, targetGameRoot, options);
+
+    public static ModBatchApplyResult ApplyModPatchPackages(
+        IReadOnlyList<string> packagePaths,
+        string targetGameRoot,
+        string backupRootDirectory,
+        ModPatchApplyOptions? options = null,
+        ModHistoryStore? historyStore = null)
+    {
+        var plan = ModPatchManager.PlanBatchApply(packagePaths, targetGameRoot, options);
+        var result = ModPatchManager.ApplyBatch(packagePaths, targetGameRoot, backupRootDirectory, options);
+
+        var store = historyStore ?? ModHistoryStore.Default;
+        for (int i = 0; i < result.AppliedPackages.Count; i++)
+        {
+            string sourcePath = i < plan.OrderedPackagePaths.Count ? plan.OrderedPackagePaths[i] : string.Empty;
+            try
+            {
+                store.RecordModInstall(result.AppliedPackages[i], sourcePath);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to record applied mod '{result.AppliedPackages[i].Manifest.ModId}' in history: {ex.Message}");
+            }
+        }
+
+        return result;
+    }
+
+    public static ModBatchRestoreResult UninstallModPatchPackages(
+        IReadOnlyList<string> restoreManifestPaths,
+        string targetGameRoot,
+        ModPatchRestoreOptions? options = null,
+        ModHistoryStore? historyStore = null)
+    {
+        var result = ModPatchManager.UninstallBatch(restoreManifestPaths, targetGameRoot, options);
+        var store = historyStore ?? ModHistoryStore.Default;
+        foreach (var restored in result.RestoredPackages)
+        {
+            try
+            {
+                store.MarkModRestored(restored.RestoreManifestPath);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to mark mod restore '{restored.RestoreManifestPath}' in history: {ex.Message}");
+            }
+        }
+        return result;
+    }
+
+    public static WriteJournalRecoveryReport RecoverPendingWriteTransactions(string journalDirectory)
+        => TransactionalWriteJournal.RecoverPendingTransactions(journalDirectory);
 
     public static ModHistoryDocument LoadModHistory(ModHistoryStore? store = null)
         => (store ?? ModHistoryStore.Default).LoadSnapshot();

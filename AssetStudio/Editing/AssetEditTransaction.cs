@@ -32,9 +32,11 @@ public enum TransactionStatus
 /// </summary>
 public enum TransactionJournalState
 {
+    Preparing,
     Staged,
     BackupsCreated,
     Applying,
+    Verifying,
     Committed,
     RollingBack,
     RolledBack,
@@ -90,6 +92,7 @@ public enum TransactionFaultStage
     AfterBackupCreated,
     BeforeReplaceFile,
     AfterReplaceFile,
+    BeforePostApplyVerification,
     BeforeJournalCommitWrite,
     DuringRollback
 }
@@ -510,6 +513,21 @@ public sealed record TransactionBackupPolicy
 }
 
 /// <summary>
+/// Context supplied to post-apply independent verification callbacks during the Verifying stage.
+/// </summary>
+public sealed record PostApplyVerificationContext(
+    string TransactionId,
+    int OperationIndex,
+    string TargetPath,
+    string WrittenSha256,
+    long WrittenByteLength,
+    string? OriginalSha256,
+    string? BackupPath,
+    bool ExistedBefore,
+    string? Label,
+    IReadOnlyList<TransactionFileJournalEntry> AllEntries);
+
+/// <summary>
 /// Configuration for executing an <see cref="AssetEditTransaction"/>.
 /// </summary>
 public sealed record AssetEditTransactionOptions
@@ -528,6 +546,12 @@ public sealed record AssetEditTransactionOptions
 
     /// <summary>Optional independent verification callback executed on every staged temp file before any live target file is modified.</summary>
     public Func<StagedFileVerificationContext, CancellationToken, Task<StagedFileVerificationResult>>? StagedFileVerifier { get; init; }
+
+    /// <summary>Optional independent verification callback executed on live written files during the Verifying stage before marking committed.</summary>
+    public Func<PostApplyVerificationContext, CancellationToken, Task<StagedFileVerificationResult>>? PostApplyVerifier { get; init; }
+
+    /// <summary>When true (default), performs mandatory independent reopen validation on written UnityFS, SerializedFile, .resS/.resource, and Addressables catalog targets before marking committed.</summary>
+    public bool RequireIndependentReopenValidation { get; init; } = true;
 
     /// <summary>Optional fault-injection seam for deterministic failure and rollback testing.</summary>
     public ITransactionFaultInjector? FaultInjector { get; init; }
@@ -583,6 +607,7 @@ public sealed record AssetEditTransactionJournal
     public IReadOnlyList<string> ManualRecoveryInstructions { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> CreatedDirectories { get; init; } = Array.Empty<string>();
     public IReadOnlyList<TransactionFileJournalEntry> Entries { get; init; } = Array.Empty<TransactionFileJournalEntry>();
+    public IReadOnlyList<TransactionJournalState> StateHistory { get; init; } = Array.Empty<TransactionJournalState>();
 }
 
 /// <summary>
@@ -1092,7 +1117,7 @@ public static class AssetEditTransaction
         {
             SchemaVersion = CurrentJournalSchemaVersion,
             TransactionId = txId,
-            State = TransactionJournalState.Staged,
+            State = TransactionJournalState.Preparing,
             CreatedUtc = createdUtc,
             UpdatedUtc = createdUtc,
             RootDirectory = fullRootDir,
@@ -1101,7 +1126,8 @@ public static class AssetEditTransaction
             BackupMode = backupPolicy.Mode,
             BackupsAreTransient = backupsAreTransient,
             BackupsPruned = false,
-            Entries = entries.ToArray()
+            Entries = entries.ToArray(),
+            StateHistory = new[] { TransactionJournalState.Preparing }
         };
 
         bool journalCreated = false;
@@ -1190,6 +1216,14 @@ public static class AssetEditTransaction
                     item.TempStagedPath));
             }
 
+            // Transition WAL from Preparing -> Staged once every staged temp file is flushed and hash-verified.
+            journal = WithStateTransition(journal, TransactionJournalState.Staged, NowUtc()) with
+            {
+                CreatedDirectories = createdDirectories.ToArray(),
+                Entries = entries.ToArray()
+            };
+            PersistJournalAtomic(journal, fullJournalDir, options.SymlinkProbe);
+
             // Run independent pre-commit verification gate on ALL staged temp files BEFORE touching live targets.
             if (options.StagedFileVerifier != null)
             {
@@ -1266,10 +1300,8 @@ public static class AssetEditTransaction
                     CleanupStagedTempFiles(entries, fullRootDir, options.SymlinkProbe);
                     CleanupCreatedEmptyDirectories(createdDirectories, fullRootDir);
 
-                    journal = journal with
+                    journal = WithStateTransition(journal, TransactionJournalState.RolledBack, NowUtc()) with
                     {
-                        State = TransactionJournalState.RolledBack,
-                        UpdatedUtc = NowUtc(),
                         BackupsPruned = true,
                         FailureReason = $"Independent pre-commit verification failed: {failureSummary}",
                         Entries = entries.ToArray()
@@ -1391,10 +1423,8 @@ public static class AssetEditTransaction
                     entry.BackupPath));
             }
 
-            journal = journal with
+            journal = WithStateTransition(journal, TransactionJournalState.BackupsCreated, NowUtc()) with
             {
-                State = TransactionJournalState.BackupsCreated,
-                UpdatedUtc = NowUtc(),
                 Entries = entries.ToArray()
             };
             PersistJournalAtomic(journal, fullJournalDir, options.SymlinkProbe);
@@ -1428,10 +1458,8 @@ public static class AssetEditTransaction
             }
 
             // Transition WAL to Applying BEFORE touching file 0.
-            journal = journal with
+            journal = WithStateTransition(journal, TransactionJournalState.Applying, NowUtc()) with
             {
-                State = TransactionJournalState.Applying,
-                UpdatedUtc = NowUtc(),
                 Entries = entries.ToArray()
             };
             PersistJournalAtomic(journal, fullJournalDir, options.SymlinkProbe);
@@ -1547,7 +1575,159 @@ public static class AssetEditTransaction
                     entry.BackupPath));
             }
 
-            // Durable commit point: all target files replaced and verified; flush Committed WAL state.
+            // Transition WAL to Verifying BEFORE marking committed; run mandatory independent reopen validation.
+            journal = WithStateTransition(journal, TransactionJournalState.Verifying, NowUtc()) with
+            {
+                Entries = entries.ToArray()
+            };
+            PersistJournalAtomic(journal, fullJournalDir, options.SymlinkProbe);
+
+            options.FaultInjector?.OnStage(new TransactionFaultContext(
+                txId,
+                TransactionFaultStage.BeforePostApplyVerification,
+                -1,
+                null,
+                journalPath));
+
+            var postApplyFailures = new List<StagedFileVerificationFailure>();
+            if (options.RequireIndependentReopenValidation)
+            {
+                var reopenTargets = new IndependentReopenTarget[entries.Length];
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    reopenTargets[i] = new IndependentReopenTarget(
+                        TargetPath: entries[i].OriginalPath,
+                        ExpectedSha256: entries[i].ExpectedNewSha256,
+                        ExpectedLength: entries[i].ExpectedNewLength,
+                        BackupPath: entries[i].BackupPath,
+                        IsCatalogUpdate: false,
+                        RequireContainerReopen: true);
+                }
+
+                IndependentReopenValidationResult reopenResult = await TransactionalWriteJournal
+                    .VerifyWrittenTargetsIndependentlyAsync(reopenTargets, strictContainerTypeCheck: true, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!reopenResult.Passed)
+                {
+                    foreach (var failure in reopenResult.Failures)
+                    {
+                        int opIdx = Array.FindIndex(entries, e => string.Equals(e.OriginalPath, failure.TargetPath, SafePathValidator.PathComparison));
+                        postApplyFailures.Add(new StagedFileVerificationFailure(
+                            OperationIndex: opIdx,
+                            TargetPath: failure.TargetPath,
+                            StagedFilePath: opIdx >= 0 ? entries[opIdx].TempStagedPath : string.Empty,
+                            Reason: failure.Reason,
+                            Diagnostics: failure.Diagnostics));
+                        if (opIdx >= 0)
+                        {
+                            entries[opIdx] = entries[opIdx] with
+                            {
+                                StepState = TransactionFileStepState.Failed,
+                                StepMessage = failure.Reason
+                            };
+                        }
+                    }
+                }
+            }
+
+            if (postApplyFailures.Count == 0 && options.PostApplyVerifier != null)
+            {
+                IReadOnlyList<TransactionFileJournalEntry> entriesSnapshot = Array.AsReadOnly(entries.ToArray());
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var ctx = new PostApplyVerificationContext(
+                        TransactionId: txId,
+                        OperationIndex: i,
+                        TargetPath: entries[i].OriginalPath,
+                        WrittenSha256: entries[i].ExpectedNewSha256,
+                        WrittenByteLength: entries[i].ExpectedNewLength,
+                        OriginalSha256: entries[i].OriginalSha256,
+                        BackupPath: entries[i].BackupPath,
+                        ExistedBefore: entries[i].ExistedBefore,
+                        Label: entries[i].Label,
+                        AllEntries: entriesSnapshot);
+
+                    StagedFileVerificationResult verifyRes;
+                    try
+                    {
+                        verifyRes = await options.PostApplyVerifier(ctx, cancellationToken).ConfigureAwait(false)
+                            ?? StagedFileVerificationResult.Failed("Post-apply verification callback returned null.");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception verifyEx)
+                    {
+                        verifyRes = StagedFileVerificationResult.Failed(
+                            $"Post-apply verification threw {verifyEx.GetType().Name}: {verifyEx.Message}",
+                            new[] { verifyEx.Message });
+                    }
+
+                    if (!verifyRes.IsValid)
+                    {
+                        string reason = string.IsNullOrWhiteSpace(verifyRes.FailureReason)
+                            ? "Post-apply independent verification failed."
+                            : verifyRes.FailureReason;
+                        postApplyFailures.Add(new StagedFileVerificationFailure(
+                            OperationIndex: i,
+                            TargetPath: entries[i].OriginalPath,
+                            StagedFilePath: entries[i].TempStagedPath,
+                            Reason: reason,
+                            Diagnostics: verifyRes.Diagnostics ?? Array.Empty<string>()));
+                        entries[i] = entries[i] with
+                        {
+                            StepState = TransactionFileStepState.Failed,
+                            StepMessage = reason
+                        };
+                    }
+                }
+            }
+
+            if (postApplyFailures.Count > 0)
+            {
+                string verifyFailureSummary = "Independent post-apply verification failed: "
+                    + string.Join("; ", postApplyFailures.Select(static f => $"{f.TargetPath}: {f.Reason}"));
+                RollbackOutcome verifyRollback = ExecuteRollbackCore(
+                    journal,
+                    entries,
+                    fullJournalDir,
+                    fullBackupDir,
+                    txBackupDir,
+                    verifyFailureSummary,
+                    options.FaultInjector,
+                    options.SymlinkProbe,
+                    NowUtc);
+
+                if (verifyRollback.Success)
+                {
+                    return new TransactionResult
+                    {
+                        TransactionId = txId,
+                        Status = TransactionStatus.VerificationFailed,
+                        JournalPath = journalPath,
+                        FailureReason = verifyFailureSummary,
+                        Journal = verifyRollback.FinalJournal,
+                        VerificationFailures = postApplyFailures.AsReadOnly()
+                    };
+                }
+
+                return new TransactionResult
+                {
+                    TransactionId = txId,
+                    Status = TransactionStatus.RecoveryRequired,
+                    JournalPath = journalPath,
+                    BackupTransactionDirectory = Directory.Exists(txBackupDir) ? txBackupDir : null,
+                    FailureReason = verifyFailureSummary,
+                    Journal = verifyRollback.FinalJournal,
+                    VerificationFailures = postApplyFailures.AsReadOnly(),
+                    ManualRecoveryInstructions = verifyRollback.ManualInstructions
+                };
+            }
+
+            // Durable commit point: all target files replaced and independently verified; flush Committed WAL state.
             options.FaultInjector?.OnStage(new TransactionFaultContext(
                 txId,
                 TransactionFaultStage.BeforeJournalCommitWrite,
@@ -1555,10 +1735,8 @@ public static class AssetEditTransaction
                 null,
                 journalPath));
 
-            journal = journal with
+            journal = WithStateTransition(journal, TransactionJournalState.Committed, NowUtc()) with
             {
-                State = TransactionJournalState.Committed,
-                UpdatedUtc = NowUtc(),
                 Entries = entries.ToArray()
             };
             PersistJournalAtomic(journal, fullJournalDir, options.SymlinkProbe);
@@ -2482,10 +2660,8 @@ public static class AssetEditTransaction
         CleanupCreatedEmptyDirectories(createdDirectories, fullRootDir);
 
         string summary = FormatConcurrencySummary(conflicts);
-        AssetEditTransactionJournal rolledBack = journal with
+        AssetEditTransactionJournal rolledBack = WithStateTransition(journal, TransactionJournalState.RolledBack, nowUtc) with
         {
-            State = TransactionJournalState.RolledBack,
-            UpdatedUtc = nowUtc,
             BackupsPruned = true,
             FailureReason = summary,
             Entries = entries.ToArray()
@@ -2590,10 +2766,8 @@ public static class AssetEditTransaction
         }
 
         // Persist RollingBack transition before mutating targets back to original state.
-        AssetEditTransactionJournal current = journal with
+        AssetEditTransactionJournal current = WithStateTransition(journal, TransactionJournalState.RollingBack, nowUtc()) with
         {
-            State = TransactionJournalState.RollingBack,
-            UpdatedUtc = nowUtc(),
             FailureReason = failureReason,
             Entries = entries.ToArray()
         };
@@ -2780,7 +2954,7 @@ public static class AssetEditTransaction
                             };
                         }
                         else if (entry.StepState == TransactionFileStepState.Replaced
-                            || (initialState is TransactionJournalState.Applying or TransactionJournalState.RollingBack or TransactionJournalState.RecoveryRequired
+                            || (initialState is TransactionJournalState.Applying or TransactionJournalState.Verifying or TransactionJournalState.RollingBack or TransactionJournalState.RecoveryRequired
                                 && !tempExistedBeforeCleanup[i]))
                         {
                             string instr =
@@ -2833,10 +3007,8 @@ public static class AssetEditTransaction
         {
             CleanupCreatedEmptyDirectories(journal.CreatedDirectories, rootDir);
 
-            AssetEditTransactionJournal rolledBack = current with
+            AssetEditTransactionJournal rolledBack = WithStateTransition(current, TransactionJournalState.RolledBack, nowUtc()) with
             {
-                State = TransactionJournalState.RolledBack,
-                UpdatedUtc = nowUtc(),
                 BackupsPruned = true,
                 ManualRecoveryInstructions = Array.Empty<string>(),
                 Entries = entries.ToArray()
@@ -2853,10 +3025,8 @@ public static class AssetEditTransaction
                     $"({persistEx.GetType().Name}: {persistEx.Message}). Backups remain preserved at '{txBackupDir}' until journal persistence succeeds.";
                 manualInstructions.Add(instr);
 
-                AssetEditTransactionJournal persistFailed = current with
+                AssetEditTransactionJournal persistFailed = WithStateTransition(current, TransactionJournalState.RecoveryRequired, nowUtc()) with
                 {
-                    State = TransactionJournalState.RecoveryRequired,
-                    UpdatedUtc = nowUtc(),
                     BackupsPruned = false,
                     ManualRecoveryInstructions = manualInstructions.AsReadOnly(),
                     Entries = entries.ToArray()
@@ -2883,10 +3053,8 @@ public static class AssetEditTransaction
         }
 
         // Preserve backup folder untouched whenever manual recovery is required!
-        AssetEditTransactionJournal recoveryRequired = current with
+        AssetEditTransactionJournal recoveryRequired = WithStateTransition(current, TransactionJournalState.RecoveryRequired, nowUtc()) with
         {
-            State = TransactionJournalState.RecoveryRequired,
-            UpdatedUtc = nowUtc(),
             BackupsPruned = false,
             ManualRecoveryInstructions = manualInstructions.AsReadOnly(),
             Entries = entries.ToArray()
@@ -3559,6 +3727,35 @@ public static class AssetEditTransaction
         }
 
         return false;
+    }
+
+    private static AssetEditTransactionJournal WithStateTransition(
+        AssetEditTransactionJournal journal,
+        TransactionJournalState nextState,
+        DateTimeOffset timestampUtc)
+    {
+        var existing = journal.StateHistory ?? Array.Empty<TransactionJournalState>();
+        TransactionJournalState[] updatedHistory;
+        if (existing.Count == 0 || existing[existing.Count - 1] != nextState)
+        {
+            updatedHistory = new TransactionJournalState[existing.Count + 1];
+            for (int i = 0; i < existing.Count; i++)
+            {
+                updatedHistory[i] = existing[i];
+            }
+            updatedHistory[existing.Count] = nextState;
+        }
+        else
+        {
+            updatedHistory = existing.ToArray();
+        }
+
+        return journal with
+        {
+            State = nextState,
+            UpdatedUtc = timestampUtc,
+            StateHistory = updatedHistory
+        };
     }
 
     private static string FormatConcurrencySummary(IReadOnlyList<ConcurrentModificationConflict> conflicts)
