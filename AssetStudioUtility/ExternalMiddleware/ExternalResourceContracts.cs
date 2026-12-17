@@ -294,6 +294,7 @@ namespace AssetStudio.ExternalMiddleware
     {
         public ExternalResourceLimits? Limits { get; init; }
         public double? MaxDurationSeconds { get; init; }
+        public ulong? DecryptionKey { get; init; }
     }
 
     public sealed class ExternalDecodeResult
@@ -319,6 +320,7 @@ namespace AssetStudio.ExternalMiddleware
         public double MaxDurationSeconds { get; init; } = DefaultMaxPreviewDurationSeconds;
         public int MaxPreviewBytes { get; init; } = DefaultMaxPreviewBytes;
         public ExternalResourceLimits? Limits { get; init; }
+        public ulong? DecryptionKey { get; init; }
     }
 
     public sealed class ExternalPreviewResult
@@ -341,6 +343,8 @@ namespace AssetStudio.ExternalMiddleware
         public bool WriteMetadataSidecar { get; init; } = true;
         public bool InjectWavSmplLoopChunk { get; init; } = true;
         public bool OverwriteExisting { get; init; } = false;
+        public bool DecodeVideoAudioToWav { get; init; } = false;
+        public ulong? DecryptionKey { get; init; }
         public ExternalResourceLimits? Limits { get; init; }
     }
 

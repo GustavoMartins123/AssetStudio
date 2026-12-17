@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using AssetStudio.ExternalMiddleware;
+using AssetStudio.ExternalMiddleware.Video;
 
 namespace AssetStudio.CLI;
 
@@ -16,11 +17,13 @@ public static class CliExternalMiddlewareCommands
     public const string ScanCommand = "middleware-scan";
     public const string InspectCommand = "middleware-inspect";
     public const string ExportCommand = "middleware-export";
+    public const string DemuxCommand = "middleware-demux";
 
     public const string ModulesUsage = "middleware-modules [--format text|json]";
-    public const string ScanUsage = "middleware-scan <dir> [--no-recursive] [--probe-unknown] [--format text|json|jsonl]";
+    public const string ScanUsage = "middleware-scan <dir> [--no-recursive] [--probe-unknown] [--format text|json|jsonl|ndjson]";
     public const string InspectUsage = "middleware-inspect <file> [--format text|json]";
-    public const string ExportUsage = "middleware-export <file-or-dir> -o|--output <dir> [--stream <id>] [--raw] [--no-metadata] [--no-recursive] [--format text|json]";
+    public const string ExportUsage = "middleware-export <file-or-dir> -o|--output <dir> [--stream <id>] [--raw] [--decode-audio] [--key <u64-or-hex>] [--no-metadata] [--no-recursive] [--format text|json]";
+    public const string DemuxUsage = "middleware-demux <file> -o|--output <dir> [--track <id>] [--decode-audio] [--key <u64-or-hex>] [--no-metadata] [--format text|json|ndjson]";
 
     private enum MiddlewareOutputFormat
     {
@@ -75,6 +78,7 @@ public static class CliExternalMiddlewareCommands
             ScanCommand => RunScan(subArgs, stdout, stderr, facade, cancellationToken),
             InspectCommand => RunInspect(subArgs, stdout, stderr, facade, cancellationToken),
             ExportCommand => RunExport(subArgs, stdout, stderr, facade, cancellationToken),
+            DemuxCommand => RunDemux(subArgs, stdout, stderr, facade, cancellationToken),
             _ => CliRunner.ExitInvalidArguments
         };
 
@@ -119,13 +123,28 @@ public static class CliExternalMiddlewareCommands
                 stdout.WriteLine($"Usage: AssetStudio.CLI {ExportUsage}");
                 stdout.WriteLine("Exports decoded audio, elementary video streams, or raw payloads from a middleware file or directory.");
                 stdout.WriteLine("Options:");
-                stdout.WriteLine("  -o, --output <dir>    Destination output directory (required).");
-                stdout.WriteLine("  --stream <id>         Export only the stream/track matching the given ID or name.");
-                stdout.WriteLine("  --raw                 Export raw embedded/elementary payloads without WAV decoding.");
-                stdout.WriteLine("  --no-metadata         Skip writing per-resource .metadata.json sidecar files.");
-                stdout.WriteLine("  --no-recursive        When input is a directory, scan only the top-level directory.");
-                stdout.WriteLine("  --format text|json    Output format (default: text).");
+                stdout.WriteLine("  -o, --output <dir>      Destination output directory (required).");
+                stdout.WriteLine("  --stream <id>           Export only the stream/track matching the given ID or name.");
+                stdout.WriteLine("  --raw                   Export raw embedded/elementary payloads without WAV decoding.");
+                stdout.WriteLine("  --decode-audio          Also decode demuxed USM '@SFA' audio tracks to WAV when supported.");
+                stdout.WriteLine("  --key <u64-or-hex>      Optional user-supplied 64-bit decryption key (decimal or 0x hex).");
+                stdout.WriteLine("  --no-metadata           Skip writing per-resource .metadata.json sidecar files.");
+                stdout.WriteLine("  --no-recursive          When input is a directory, scan only the top-level directory.");
+                stdout.WriteLine("  --format text|json      Output format (default: text).");
                 stdout.WriteLine("Exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 3=partial failure, 130=cancelled.");
+                return true;
+
+            case DemuxCommand:
+                stdout.WriteLine($"Usage: AssetStudio.CLI {DemuxUsage}");
+                stdout.WriteLine("Demuxes elementary video/audio/subtitle/alpha tracks from a CRIWARE Sofdec (.usm) container.");
+                stdout.WriteLine("Options:");
+                stdout.WriteLine("  -o, --output <dir>         Destination output directory (required).");
+                stdout.WriteLine("  --track <id>               Demux only the specified track ID (may be repeated).");
+                stdout.WriteLine("  --decode-audio             Also decode demuxed '@SFA' audio tracks to PCM WAV.");
+                stdout.WriteLine("  --key <u64-or-hex>         Optional user-supplied 64-bit decryption key (decimal or 0x hex).");
+                stdout.WriteLine("  --no-metadata              Skip writing the .video.metadata.json sidecar file.");
+                stdout.WriteLine("  --format text|json|ndjson  Output format (default: text).");
+                stdout.WriteLine("Exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 130=cancelled.");
                 return true;
 
             default:
@@ -140,13 +159,15 @@ public static class CliExternalMiddlewareCommands
         writer.WriteLine($"  AssetStudio.CLI {ScanUsage}");
         writer.WriteLine($"  AssetStudio.CLI {InspectUsage}");
         writer.WriteLine($"  AssetStudio.CLI {ExportUsage}");
+        writer.WriteLine($"  AssetStudio.CLI {DemuxUsage}");
     }
 
     private static bool IsKnownCommand(string command) =>
         string.Equals(command, ModulesCommand, StringComparison.OrdinalIgnoreCase)
         || string.Equals(command, ScanCommand, StringComparison.OrdinalIgnoreCase)
         || string.Equals(command, InspectCommand, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(command, ExportCommand, StringComparison.OrdinalIgnoreCase);
+        || string.Equals(command, ExportCommand, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(command, DemuxCommand, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsHelpToken(string arg) =>
         string.Equals(arg, "--help", StringComparison.Ordinal)
@@ -629,6 +650,8 @@ public static class CliExternalMiddlewareCommands
         string? outputDir = null;
         string? streamId = null;
         bool exportRaw = false;
+        bool decodeAudio = false;
+        ulong? decryptionKey = null;
         bool writeMetadata = true;
         bool recursive = true;
         var format = MiddlewareOutputFormat.Text;
@@ -655,6 +678,20 @@ public static class CliExternalMiddlewareCommands
             else if (string.Equals(arg, "--raw", StringComparison.Ordinal))
             {
                 exportRaw = true;
+            }
+            else if (string.Equals(arg, "--decode-audio", StringComparison.Ordinal))
+            {
+                decodeAudio = true;
+            }
+            else if (string.Equals(arg, "--key", StringComparison.Ordinal))
+            {
+                if (!CliRunner.TryReadOptionValue(args, ref i, "--key", stderr, out string? keyRaw)
+                    || !TryParseDecryptionKey(keyRaw!, stderr, out ulong parsedKey))
+                {
+                    return CliRunner.ExitInvalidArguments;
+                }
+
+                decryptionKey = parsedKey;
             }
             else if (string.Equals(arg, "--no-metadata", StringComparison.Ordinal))
             {
@@ -719,7 +756,9 @@ public static class CliExternalMiddlewareCommands
         {
             WriteMetadataSidecar = writeMetadata,
             InjectWavSmplLoopChunk = true,
-            OverwriteExisting = false
+            OverwriteExisting = false,
+            DecodeVideoAudioToWav = decodeAudio,
+            DecryptionKey = decryptionKey
         };
 
         try
@@ -953,6 +992,246 @@ public static class CliExternalMiddlewareCommands
         return exitCode;
     }
 
+    private static int RunDemux(
+        string[] args,
+        TextWriter stdout,
+        TextWriter stderr,
+        ExternalMiddlewareUseCases useCases,
+        CancellationToken cancellationToken)
+    {
+        string? inputFile = null;
+        string? outputDir = null;
+        var trackIds = new List<string>();
+        bool decodeAudio = false;
+        ulong? decryptionKey = null;
+        bool writeMetadata = true;
+        var format = MiddlewareOutputFormat.Text;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--output", StringComparison.Ordinal) || string.Equals(arg, "-o", StringComparison.Ordinal))
+            {
+                if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out outputDir)
+                    || string.IsNullOrWhiteSpace(outputDir))
+                {
+                    return CliRunner.ExitInvalidArguments;
+                }
+            }
+            else if (string.Equals(arg, "--track", StringComparison.Ordinal) || string.Equals(arg, "--stream", StringComparison.Ordinal))
+            {
+                if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? trackId)
+                    || string.IsNullOrWhiteSpace(trackId))
+                {
+                    return CliRunner.ExitInvalidArguments;
+                }
+
+                trackIds.Add(trackId);
+            }
+            else if (string.Equals(arg, "--decode-audio", StringComparison.Ordinal))
+            {
+                decodeAudio = true;
+            }
+            else if (string.Equals(arg, "--key", StringComparison.Ordinal))
+            {
+                if (!CliRunner.TryReadOptionValue(args, ref i, "--key", stderr, out string? keyRaw)
+                    || !TryParseDecryptionKey(keyRaw!, stderr, out ulong parsedKey))
+                {
+                    return CliRunner.ExitInvalidArguments;
+                }
+
+                decryptionKey = parsedKey;
+            }
+            else if (string.Equals(arg, "--no-metadata", StringComparison.Ordinal))
+            {
+                writeMetadata = false;
+            }
+            else if (string.Equals(arg, "--format", StringComparison.Ordinal))
+            {
+                if (!CliRunner.TryReadOptionValue(args, ref i, "--format", stderr, out string? val)
+                    || !TryParseFormat(val!, allowJsonl: true, stderr, out format))
+                {
+                    return CliRunner.ExitInvalidArguments;
+                }
+            }
+            else if (arg.StartsWith('-'))
+            {
+                return CliRunner.InvalidArg(stderr, $"Unknown option '{arg}' for '{DemuxCommand}'.");
+            }
+            else if (inputFile == null)
+            {
+                inputFile = arg;
+            }
+            else
+            {
+                return CliRunner.InvalidArg(stderr, $"Unexpected positional argument '{arg}' for '{DemuxCommand}'.");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(inputFile))
+        {
+            return CliRunner.InvalidArg(stderr, $"Missing required <file> argument for '{DemuxCommand}'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(outputDir))
+        {
+            return CliRunner.InvalidArg(stderr, $"Missing required -o|--output <dir> option for '{DemuxCommand}'.");
+        }
+
+        if (!TryValidatePathSyntax(inputFile, "input file", stderr, out string fullInputFile)
+            || !TryValidatePathSyntax(outputDir, "output directory", stderr, out string fullOutputDir))
+        {
+            return CliRunner.ExitInvalidArguments;
+        }
+
+        if (File.Exists(fullOutputDir))
+        {
+            return CliRunner.InvalidArg(stderr, $"Output directory path '{outputDir}' points to an existing file.");
+        }
+
+        if (!File.Exists(fullInputFile))
+        {
+            stderr.WriteLine($"Error: file does not exist: '{inputFile}'.");
+            return CliRunner.ExitRuntimeError;
+        }
+
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var inspect = useCases.InspectFile(fullInputFile, Path.GetDirectoryName(fullInputFile), limits: null, cancellationToken);
+            if (!inspect.Success || inspect.Resource == null)
+            {
+                stderr.WriteLine($"Error: {inspect.ErrorMessage ?? $"Unable to inspect '{inputFile}'."}");
+                return CliRunner.ExitRuntimeError;
+            }
+
+            var result = useCases.DemuxVideoResource(
+                inspect.Resource,
+                fullOutputDir,
+                new VideoStreamExtractionOptions
+                {
+                    TrackIds = trackIds.Count > 0 ? trackIds : null,
+                    DecodeAudioToWav = decodeAudio,
+                    DecryptionKey = decryptionKey,
+                    WriteMetadataSidecar = writeMetadata,
+                    OverwriteExisting = false
+                },
+                cancellationToken);
+
+            switch (format)
+            {
+                case MiddlewareOutputFormat.Json:
+                    var payload = new
+                    {
+                        schemaVersion = 1,
+                        success = result.Success,
+                        sourcePath = fullInputFile,
+                        outputDirectory = result.OutputDirectory,
+                        decodeAudioToWav = decodeAudio,
+                        metadataSidecarPath = result.MetadataSidecarPath,
+                        tracks = result.Tracks,
+                        diagnostics = result.Diagnostics,
+                        errorMessage = result.ErrorMessage
+                    };
+                    stdout.WriteLine(JsonSerializer.Serialize(payload, CliRunner.JsonIndentedOptions));
+                    break;
+
+                case MiddlewareOutputFormat.Jsonl:
+                    foreach (var trk in result.Tracks)
+                    {
+                        var row = new
+                        {
+                            trackId = trk.TrackId,
+                            kind = trk.Kind,
+                            codec = trk.Codec,
+                            extracted = trk.Extracted,
+                            outputPath = trk.OutputPath,
+                            outputSizeBytes = trk.OutputSizeBytes,
+                            decodedAudioOutputPath = trk.DecodedAudioOutputPath,
+                            decodedAudioSizeBytes = trk.DecodedAudioSizeBytes,
+                            chunkCount = trk.ChunkCount,
+                            skippedReason = trk.SkippedReason
+                        };
+                        stdout.WriteLine(JsonSerializer.Serialize(row, CliRunner.JsonCompactOptions));
+                    }
+                    break;
+
+                default:
+                    if (result.Success)
+                    {
+                        stdout.WriteLine($"Demuxed '{inspect.Resource.DisplayName}' -> {result.OutputDirectory}");
+                        foreach (var trk in result.Tracks)
+                        {
+                            if (trk.Extracted)
+                            {
+                                string wavNote = !string.IsNullOrWhiteSpace(trk.DecodedAudioOutputPath)
+                                    ? $" + WAV -> {trk.DecodedAudioOutputPath} ({trk.DecodedAudioSizeBytes} bytes)"
+                                    : string.Empty;
+                                stdout.WriteLine($"  [ok]      {trk.TrackId,-14} ({trk.Codec}) -> {trk.OutputPath} ({trk.OutputSizeBytes} bytes){wavNote}");
+                            }
+                            else
+                            {
+                                stdout.WriteLine($"  [skipped] {trk.TrackId,-14} ({trk.SkippedReason})");
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(result.MetadataSidecarPath))
+                        {
+                            stdout.WriteLine($"  [meta]    {result.MetadataSidecarPath}");
+                        }
+                    }
+                    break;
+            }
+
+            if (!result.Success)
+            {
+                stderr.WriteLine($"Error: {result.ErrorMessage ?? $"Demux failed for '{inputFile}'."}");
+                return CliRunner.ExitRuntimeError;
+            }
+
+            return CliRunner.ExitSuccess;
+        }
+        catch (OperationCanceledException)
+        {
+            stderr.WriteLine("Middleware demux cancelled.");
+            return CliRunner.ExitCancelled;
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine($"Error demuxing '{inputFile}': {ex.Message}");
+            return CliRunner.ExitRuntimeError;
+        }
+    }
+
+    private static bool TryParseDecryptionKey(string raw, TextWriter stderr, out ulong key)
+    {
+        key = 0;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            stderr.WriteLine("Error: --key requires a non-empty unsigned 64-bit decimal or 0x-prefixed hexadecimal value.");
+            return false;
+        }
+
+        string trimmed = raw.Trim();
+        bool parsed;
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            parsed = ulong.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out key);
+        }
+        else
+        {
+            parsed = ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out key);
+        }
+
+        if (!parsed)
+        {
+            stderr.WriteLine($"Error: invalid --key value '{raw}'. Expected decimal or 0x-prefixed 64-bit hex.");
+            return false;
+        }
+
+        return true;
+    }
+
     private static object ProjectResourceSummary(ExternalResourceDescriptor res) => new
     {
         resourceId = res.ResourceId,
@@ -1007,11 +1286,12 @@ public static class CliExternalMiddlewareCommands
                 format = MiddlewareOutputFormat.Json;
                 return true;
             case "jsonl" when allowJsonl:
+            case "ndjson" when allowJsonl:
                 format = MiddlewareOutputFormat.Jsonl;
                 return true;
             default:
                 format = MiddlewareOutputFormat.Text;
-                string supported = allowJsonl ? "text, json, jsonl" : "text, json";
+                string supported = allowJsonl ? "text, json, jsonl, ndjson" : "text, json";
                 stderr.WriteLine($"Error: unsupported format '{raw}'. Supported: {supported}.");
                 return false;
         }

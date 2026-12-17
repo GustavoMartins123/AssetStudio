@@ -5,7 +5,10 @@
 // Strictly fails closed on encrypted streams (ciph != 0, masked header, or AWB subkey != 0).
 #nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
+using System.IO;
+using System.Threading;
 
 namespace AssetStudio.ExternalMiddleware.Criware
 {
@@ -20,6 +23,199 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public string? Diagnostic { get; init; }
     }
 
+    public sealed class CriHcaStreamDecodeResult
+    {
+        public bool Success { get; init; }
+        public CriHcaHeader? Header { get; init; }
+        public long BytesWritten { get; init; }
+        public long DecodedSamplesPerChannel { get; init; }
+        public bool SmplChunkWritten { get; init; }
+        public bool IsTruncated { get; init; }
+        public bool IsProtectedOrEncrypted { get; init; }
+        public string? Diagnostic { get; init; }
+    }
+
+    /// <summary>
+    /// Standard CRIWARE HCA byte-substitution cipher (Type 1 fixed table and Type 56 56-bit key
+    /// with optional 16-bit AFS2 subkey mixing). Only invoked when the caller explicitly supplies a key.
+    /// </summary>
+    public static class CriHcaCipher
+    {
+        public static byte[] BuildType1Table()
+        {
+            var table = new byte[256];
+            table[0] = 0x00;
+            table[0xFF] = 0xFF;
+
+            byte v = 0;
+            int pos = 1;
+            for (int i = 0; i < 256; i++)
+            {
+                v = (byte)((v * 13 + 11) & 0xFF);
+                if (v != 0 && v != 0xFF)
+                {
+                    table[pos++] = v;
+                }
+            }
+
+            return table;
+        }
+
+        public static byte[] BuildType56Table(ulong key, ushort awbSubkey = 0)
+        {
+            ulong effectiveKey = key;
+            if (awbSubkey != 0)
+            {
+                uint mulLow = (ushort)((~awbSubkey) + 2);
+                ulong subMix = ((ulong)awbSubkey << 16) | mulLow;
+                effectiveKey = unchecked(effectiveKey * subMix);
+            }
+
+            if (effectiveKey != 0)
+            {
+                effectiveKey--;
+            }
+
+            Span<byte> b = stackalloc byte[7];
+            b[0] = (byte)(effectiveKey & 0xFF);
+            b[1] = (byte)((effectiveKey >> 8) & 0xFF);
+            b[2] = (byte)((effectiveKey >> 16) & 0xFF);
+            b[3] = (byte)((effectiveKey >> 24) & 0xFF);
+            b[4] = (byte)((effectiveKey >> 32) & 0xFF);
+            b[5] = (byte)((effectiveKey >> 40) & 0xFF);
+            b[6] = (byte)((effectiveKey >> 48) & 0xFF);
+
+            Span<byte> rowTable = stackalloc byte[16];
+            BuildNibblePermutation(b[0], rowTable);
+
+            Span<byte> colSeeds = stackalloc byte[16];
+            colSeeds[0] = b[0];
+            colSeeds[1] = (byte)(b[0] ^ b[5]);
+            colSeeds[2] = (byte)(b[1] ^ b[2]);
+            colSeeds[3] = b[1];
+            colSeeds[4] = (byte)(b[1] ^ b[0]);
+            colSeeds[5] = (byte)(b[2] ^ b[3]);
+            colSeeds[6] = b[2];
+            colSeeds[7] = (byte)(b[2] ^ b[1]);
+            colSeeds[8] = (byte)(b[3] ^ b[4]);
+            colSeeds[9] = b[3];
+            colSeeds[10] = (byte)(b[3] ^ b[2]);
+            colSeeds[11] = (byte)(b[4] ^ b[5]);
+            colSeeds[12] = b[4];
+            colSeeds[13] = (byte)(b[4] ^ b[3]);
+            colSeeds[14] = (byte)(b[5] ^ b[6]);
+            colSeeds[15] = b[5];
+
+            Span<byte> colTables = stackalloc byte[256];
+            for (int r = 0; r < 16; r++)
+            {
+                BuildNibblePermutation(colSeeds[r], colTables.Slice(r * 16, 16));
+            }
+
+            var table = new byte[256];
+            table[0] = 0x00;
+            table[0xFF] = 0xFF;
+
+            int x = 0;
+            int pos = 1;
+            for (int i = 0; i < 256; i++)
+            {
+                x = (x + 17) & 0xFF;
+                int hi = x >> 4;
+                int lo = x & 0x0F;
+                byte mapped = (byte)((rowTable[hi] << 4) | colTables[hi * 16 + lo]);
+                if (mapped != 0 && mapped != 0xFF)
+                {
+                    table[pos++] = mapped;
+                }
+            }
+
+            return table;
+        }
+
+        public static byte[] InvertTable(ReadOnlySpan<byte> table)
+        {
+            if (table.Length != 256)
+            {
+                throw new ArgumentException("Cipher table must have length 256.", nameof(table));
+            }
+
+            var inverse = new byte[256];
+            for (int i = 0; i < 256; i++)
+            {
+                inverse[table[i]] = (byte)i;
+            }
+            return inverse;
+        }
+
+        public static void ApplyTable(Span<byte> data, ReadOnlySpan<byte> table)
+        {
+            for (int i = 0; i < data.Length; i++)
+            {
+                data[i] = table[data[i]];
+            }
+        }
+
+        internal static byte[]? BuildTableForHeader(CriHcaHeader header, ulong? userKey, ushort awbSubkey)
+        {
+            if (!header.IsEncrypted)
+            {
+                return null;
+            }
+
+            if (!userKey.HasValue)
+            {
+                return null;
+            }
+
+            if (header.CipherType == 1)
+            {
+                return BuildType1Table();
+            }
+
+            return BuildType56Table(userKey.Value, awbSubkey);
+        }
+
+        internal static bool TryDecryptFrameInPlace(Span<byte> frame, ReadOnlySpan<byte> decryptionTable, out string? error)
+        {
+            error = null;
+            if (frame.Length < 4 || frame[0] != 0xFF || frame[1] != 0xFF)
+            {
+                error = "CRI HCA frame does not start with 0xFFFF sync word.";
+                return false;
+            }
+
+            // Standard CRI HCA computes CRC16 over encrypted frame payload [0..^2].
+            if (CriHcaDecoder.ComputeCrc16(frame) == 0)
+            {
+                ApplyTable(frame.Slice(0, frame.Length - 2), decryptionTable);
+                return true;
+            }
+
+            // Alternate layout where CRC16 was computed prior to byte substitution.
+            ApplyTable(frame, decryptionTable);
+            if (CriHcaDecoder.ComputeCrc16(frame) == 0)
+            {
+                return true;
+            }
+
+            error = "CRI HCA frame CRC16 verification failed with supplied decryption key.";
+            return false;
+        }
+
+        private static void BuildNibblePermutation(byte seed, Span<byte> output)
+        {
+            int mul = ((seed & 1) << 3) | 5;
+            int add = (seed & 0x0E) | 1;
+            byte val = (byte)(seed >> 4);
+            for (int i = 0; i < 16; i++)
+            {
+                val = (byte)((val * mul + add) & 0x0F);
+                output[i] = val;
+            }
+        }
+    }
+
     public static class CriHcaDecoder
     {
         public const int SubframesPerFrame = 8;
@@ -30,9 +226,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
         private const int MdctBits = 7;
         private const int HcaVersionV200 = 0x0200;
         private const byte AmbisonicsFlag = 0x80;
-
-        // Physical ceiling only: WAV header (44) + PCM16 samples + optional smpl chunk (68) must fit in one byte[].
-        private const long MaxManagedWavBytes = 0x7FFFFFC7L;
 
         private static readonly ushort[] Crc16Table = BuildCrc16Table(0x8005);
         private static readonly double[][] DctSinTables = BuildAllSinTables(MdctBits);
@@ -88,6 +281,69 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public static bool CanDecode(CriHcaHeader header, ReadOnlySpan<byte> hcaData, out string? diagnostic)
         {
+            return CanDecode(header, hcaData, decryptionKey: null, awbSubkey: 0, out diagnostic);
+        }
+
+        public static bool CanDecode(
+            CriHcaHeader header,
+            ReadOnlySpan<byte> hcaData,
+            ulong? decryptionKey,
+            ushort awbSubkey,
+            out string? diagnostic)
+        {
+            if (!ValidateHeaderStructure(header, hcaData.Length, decryptionKey, out diagnostic))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> firstFrame = hcaData.Slice(header.HeaderSize, header.FrameSize);
+            return ValidateFirstFrame(header, firstFrame, decryptionKey, awbSubkey, out diagnostic);
+        }
+
+        public static bool CanDecode(
+            CriHcaHeader header,
+            Stream hcaStream,
+            out string? diagnostic,
+            ulong? decryptionKey = null,
+            ushort awbSubkey = 0)
+        {
+            diagnostic = null;
+            if (hcaStream == null || !hcaStream.CanRead || !hcaStream.CanSeek)
+            {
+                diagnostic = "CRI HCA stream must be readable and seekable.";
+                return false;
+            }
+
+            if (!ValidateHeaderStructure(header, hcaStream.Length, decryptionKey, out diagnostic))
+            {
+                return false;
+            }
+
+            byte[] frameBuf = ArrayPool<byte>.Shared.Rent(header.FrameSize);
+            try
+            {
+                hcaStream.Position = header.HeaderSize;
+                int got = ReadExactOrEof(hcaStream, frameBuf.AsSpan(0, header.FrameSize));
+                if (got < header.FrameSize)
+                {
+                    diagnostic = $"CRI HCA payload is truncated (first frame read {got}/{header.FrameSize} bytes).";
+                    return false;
+                }
+
+                return ValidateFirstFrame(header, frameBuf.AsSpan(0, header.FrameSize), decryptionKey, awbSubkey, out diagnostic);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(frameBuf);
+            }
+        }
+
+        private static bool ValidateHeaderStructure(
+            CriHcaHeader? header,
+            long streamLength,
+            ulong? decryptionKey,
+            out string? diagnostic)
+        {
             diagnostic = null;
             if (header == null)
             {
@@ -95,7 +351,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 return false;
             }
 
-            if (header.IsEncrypted)
+            if (header.IsEncrypted && !decryptionKey.HasValue)
             {
                 diagnostic = $"CRI HCA stream is encrypted (cipher={header.CipherType}, subkey={(header.HasAwbSubkey ? "present" : "none")}, masked={header.HasMaskedHeader}); decryption/protection bypass is not performed.";
                 return false;
@@ -155,17 +411,47 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 return false;
             }
 
-            if ((long)header.HeaderSize + header.FrameSize > hcaData.Length)
+            if ((long)header.HeaderSize + header.FrameSize > streamLength)
             {
-                diagnostic = $"CRI HCA payload is truncated (length={hcaData.Length}, need at least {header.HeaderSize + header.FrameSize} bytes for first frame).";
+                diagnostic = $"CRI HCA payload is truncated (length={streamLength}, need at least {header.HeaderSize + header.FrameSize} bytes for first frame).";
                 return false;
             }
 
-            ReadOnlySpan<byte> firstFrame = hcaData.Slice(header.HeaderSize, header.FrameSize);
+            return true;
+        }
+
+        private static bool ValidateFirstFrame(
+            CriHcaHeader header,
+            ReadOnlySpan<byte> firstFrame,
+            ulong? decryptionKey,
+            ushort awbSubkey,
+            out string? diagnostic)
+        {
+            diagnostic = null;
             if (firstFrame[0] != 0xFF || firstFrame[1] != 0xFF)
             {
                 diagnostic = "CRI HCA first frame does not start with 0xFFFF sync word (stream may be corrupt or encrypted).";
                 return false;
+            }
+
+            byte[]? cipherTable = CriHcaCipher.BuildTableForHeader(header, decryptionKey, awbSubkey);
+            if (cipherTable != null)
+            {
+                byte[] copy = ArrayPool<byte>.Shared.Rent(firstFrame.Length);
+                try
+                {
+                    firstFrame.CopyTo(copy.AsSpan(0, firstFrame.Length));
+                    if (!CriHcaCipher.TryDecryptFrameInPlace(copy.AsSpan(0, firstFrame.Length), cipherTable, out string? decErr))
+                    {
+                        diagnostic = decErr;
+                        return false;
+                    }
+                    return true;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(copy);
+                }
             }
 
             if (ComputeCrc16(firstFrame) != 0)
@@ -184,18 +470,70 @@ namespace AssetStudio.ExternalMiddleware.Criware
             long? maxOutputBytes = null,
             bool embedSmplLoopChunk = true)
         {
-            if (!CriHcaInspector.TryInspect(hcaData, awbSubkey, out var header, out string? inspectDiag) || header == null)
+            return DecodeToWav(hcaData, awbSubkey, decryptionKey: null, maxDurationSeconds, maxOutputBytes, embedSmplLoopChunk);
+        }
+
+        public static CriHcaDecodeResult DecodeToWav(
+            ReadOnlySpan<byte> hcaData,
+            ushort awbSubkey,
+            ulong? decryptionKey,
+            double? maxDurationSeconds = null,
+            long? maxOutputBytes = null,
+            bool embedSmplLoopChunk = true)
+        {
+            using var inputMs = new MemoryStream(hcaData.ToArray(), writable: false);
+            using var outMs = new MemoryStream();
+            var res = DecodeToStream(
+                inputMs,
+                outMs,
+                awbSubkey,
+                decryptionKey,
+                maxDurationSeconds,
+                maxOutputBytes,
+                embedSmplLoopChunk);
+
+            return new CriHcaDecodeResult
             {
-                return new CriHcaDecodeResult
+                Success = res.Success,
+                WavBytes = res.Success ? outMs.ToArray() : Array.Empty<byte>(),
+                Header = res.Header,
+                DecodedSamplesPerChannel = res.DecodedSamplesPerChannel,
+                SmplChunkWritten = res.SmplChunkWritten,
+                IsProtectedOrEncrypted = res.IsProtectedOrEncrypted,
+                Diagnostic = res.Diagnostic
+            };
+        }
+
+        /// <summary>
+        /// Decodes a CRI HCA stream frame-by-frame directly into <paramref name="outputWavStream"/>
+        /// using pooled buffers without buffering the input HCA or full decoded WAV in memory.
+        /// Encrypted HCA streams are refused unless <paramref name="decryptionKey"/> is explicitly supplied.
+        /// </summary>
+        public static CriHcaStreamDecodeResult DecodeToStream(
+            Stream hcaStream,
+            Stream outputWavStream,
+            ushort awbSubkey = 0,
+            ulong? decryptionKey = null,
+            double? maxDurationSeconds = null,
+            long? maxOutputBytes = null,
+            bool embedSmplLoopChunk = true,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(hcaStream);
+            ArgumentNullException.ThrowIfNull(outputWavStream);
+
+            if (!CriHcaInspector.TryInspect(hcaStream, awbSubkey, out var header, out string? inspectDiag) || header == null)
+            {
+                return new CriHcaStreamDecodeResult
                 {
                     Success = false,
                     Diagnostic = inspectDiag ?? "Failed to inspect CRI HCA header."
                 };
             }
 
-            if (header.IsEncrypted)
+            if (header.IsEncrypted && !decryptionKey.HasValue)
             {
-                return new CriHcaDecodeResult
+                return new CriHcaStreamDecodeResult
                 {
                     Success = false,
                     Header = header,
@@ -204,23 +542,24 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 };
             }
 
-            if (!CanDecode(header, hcaData, out string? canDiag))
+            if (!CanDecode(header, hcaStream, out string? canDiag, decryptionKey, awbSubkey))
             {
-                return new CriHcaDecodeResult
+                return new CriHcaStreamDecodeResult
                 {
                     Success = false,
                     Header = header,
+                    IsProtectedOrEncrypted = header.IsEncrypted && !decryptionKey.HasValue,
                     Diagnostic = canDiag ?? "CRI HCA stream is not decodable."
                 };
             }
 
             int channels = header.Channels;
             int frameSize = header.FrameSize;
-            int availableFrames = (hcaData.Length - header.HeaderSize) / frameSize;
+            long availableFrames = (hcaStream.Length - header.HeaderSize) / frameSize;
             long framesToDecodeMax = Math.Min((long)header.FrameCount, availableFrames);
             if (framesToDecodeMax <= 0)
             {
-                return new CriHcaDecodeResult
+                return new CriHcaStreamDecodeResult
                 {
                     Success = false,
                     Header = header,
@@ -233,6 +572,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 : Math.Max(0L, framesToDecodeMax * SamplesPerFrame - header.EncoderDelay - header.EncoderPadding);
             long maxAvailableSamples = Math.Max(0L, framesToDecodeMax * SamplesPerFrame - header.EncoderDelay);
             long targetSamples = Math.Min(totalDeclaredSamples, maxAvailableSamples);
+            bool truncated = false;
 
             if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d)
             {
@@ -240,25 +580,25 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 if (durCap > 0 && durCap < targetSamples)
                 {
                     targetSamples = durCap;
+                    truncated = true;
                 }
             }
 
             int frameBytesPcm = channels * 2;
-            long outputByteCap = MaxManagedWavBytes;
-            if (maxOutputBytes.HasValue && maxOutputBytes.Value > 128 && maxOutputBytes.Value < outputByteCap)
-            {
-                outputByteCap = maxOutputBytes.Value;
-            }
+            long outputByteCap = maxOutputBytes.HasValue && maxOutputBytes.Value > 128
+                ? maxOutputBytes.Value
+                : uint.MaxValue;
 
-            long maxSamplesByMemory = Math.Max(0L, (outputByteCap - 44L - 68L) / frameBytesPcm);
-            if (targetSamples > maxSamplesByMemory)
+            long maxSamplesByCap = Math.Max(0L, (outputByteCap - 44L - 68L) / frameBytesPcm);
+            if (targetSamples > maxSamplesByCap)
             {
-                targetSamples = maxSamplesByMemory;
+                targetSamples = maxSamplesByCap;
+                truncated = true;
             }
 
             if (targetSamples <= 0)
             {
-                return new CriHcaDecodeResult
+                return new CriHcaStreamDecodeResult
                 {
                     Success = false,
                     Header = header,
@@ -267,7 +607,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
 
             long framesNeeded = (targetSamples + header.EncoderDelay + SamplesPerFrame - 1L) / SamplesPerFrame;
-            int frameLoopCount = (int)Math.Min(framesToDecodeMax, framesNeeded);
+            long frameLoopCount = Math.Min(framesToDecodeMax, framesNeeded);
 
             int hcaVersion = (header.VersionMajor << 8) | header.VersionMinor;
             int trackCount = Math.Max(1, (int)header.TrackCount);
@@ -294,133 +634,234 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 : new byte[SamplesPerSubframe];
 
             bool writeSmpl = embedSmplLoopChunk
+                && !truncated
                 && header.HasLoop
                 && header.LoopEndSample > header.LoopStartSample
                 && header.LoopEndSample <= targetSamples;
 
-            int pcmDataBytes = checked((int)(targetSamples * frameBytesPcm));
+            long pcmDataBytes = checked(targetSamples * frameBytesPcm);
             int smplBytes = writeSmpl ? 68 : 0;
-            byte[] wav = new byte[44 + pcmDataBytes + smplBytes];
-            WriteWavHeader(wav, header.SampleRate, channels, pcmDataBytes, smplBytes);
-
-            uint lcgState = 1u;
-            int hfrChannelLimit = (header.ChannelConfig & AmbisonicsFlag) != 0 ? 1 : channels;
-            long writtenSamples = 0;
-
-            for (int f = 0; f < frameLoopCount; f++)
+            if (36L + pcmDataBytes + smplBytes > uint.MaxValue)
             {
-                ReadOnlySpan<byte> frameSpan = hcaData.Slice(header.HeaderSize + f * frameSize, frameSize);
-
-                if (frameSpan[0] != 0xFF || frameSpan[1] != 0xFF)
+                return new CriHcaStreamDecodeResult
                 {
-                    return new CriHcaDecodeResult
-                    {
-                        Success = false,
-                        Header = header,
-                        Diagnostic = $"CRI HCA frame {f} missing 0xFFFF sync word."
-                    };
-                }
+                    Success = false,
+                    Header = header,
+                    Diagnostic = "Decoded HCA WAV output exceeds 4 GiB RIFF/WAVE limit."
+                };
+            }
 
-                if (ComputeCrc16(frameSpan) != 0)
+            byte[]? cipherTable = CriHcaCipher.BuildTableForHeader(header, decryptionKey, awbSubkey);
+
+            Span<byte> wavHdr = stackalloc byte[44];
+            WriteWavHeaderSpan(wavHdr, header.SampleRate, channels, (uint)pcmDataBytes, (uint)(36L + pcmDataBytes + smplBytes));
+            outputWavStream.Write(wavHdr);
+
+            byte[] frameBuf = ArrayPool<byte>.Shared.Rent(frameSize);
+            byte[] pcmFrameBuf = ArrayPool<byte>.Shared.Rent(SamplesPerFrame * frameBytesPcm);
+
+            try
+            {
+                hcaStream.Position = header.HeaderSize;
+                uint lcgState = 1u;
+                int hfrChannelLimit = (header.ChannelConfig & AmbisonicsFlag) != 0 ? 1 : channels;
+                long writtenSamples = 0;
+
+                for (long f = 0; f < frameLoopCount; f++)
                 {
-                    return new CriHcaDecodeResult
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int read = ReadExactOrEof(hcaStream, frameBuf.AsSpan(0, frameSize));
+                    if (read < frameSize)
                     {
-                        Success = false,
-                        Header = header,
-                        Diagnostic = $"CRI HCA frame {f} CRC16 checksum mismatch."
-                    };
-                }
-
-                if (!UnpackFrame(
-                    frameSpan,
-                    channelStates,
-                    athCurve,
-                    hfrGroupCount,
-                    hcaVersion,
-                    header.MinResolution,
-                    header.MaxResolution,
-                    out string? frameErr))
-                {
-                    return new CriHcaDecodeResult
-                    {
-                        Success = false,
-                        Header = header,
-                        Diagnostic = $"CRI HCA frame {f} decode error: {frameErr}"
-                    };
-                }
-
-                TransformFrame(
-                    channelStates,
-                    header.MinResolution,
-                    header.MsStereo,
-                    hfrChannelLimit,
-                    hfrGroupCount,
-                    header.BandsPerHfrGroup,
-                    header.BaseBandCount,
-                    header.StereoBandCount,
-                    header.TotalBandCount,
-                    hcaVersion,
-                    ref lcgState);
-
-                // Copy frame PCM16 samples directly into WAV output respecting EncoderDelay and targetSamples
-                long frameStartSample = (long)f * SamplesPerFrame - header.EncoderDelay;
-                int srcStart = frameStartSample < 0 ? (int)Math.Min(SamplesPerFrame, -frameStartSample) : 0;
-                long destStart = Math.Max(0L, frameStartSample);
-                long remaining = targetSamples - destStart;
-                int copyLen = (int)Math.Min(SamplesPerFrame - srcStart, remaining);
-
-                if (copyLen > 0)
-                {
-                    var wavSpan = wav.AsSpan();
-                    int outBytePos = 44 + checked((int)(destStart * frameBytesPcm));
-
-                    for (int s = srcStart; s < srcStart + copyLen; s++)
-                    {
-                        int sf = s >> MdctBits;
-                        int idx = s & (SamplesPerSubframe - 1);
-                        for (int c = 0; c < channels; c++)
+                        return new CriHcaStreamDecodeResult
                         {
-                            double val = channelStates[c].Wave[sf][idx] * 32768.0;
-                            int pcm;
-                            if (double.IsNaN(val))
-                            {
-                                pcm = 0;
-                            }
-                            else if (val >= 32767.0)
-                            {
-                                pcm = 32767;
-                            }
-                            else if (val <= -32768.0)
-                            {
-                                pcm = -32768;
-                            }
-                            else
-                            {
-                                pcm = (int)val;
-                            }
+                            Success = false,
+                            Header = header,
+                            Diagnostic = $"CRI HCA frame {f} is truncated ({read}/{frameSize} bytes)."
+                        };
+                    }
 
-                            BinaryPrimitives.WriteInt16LittleEndian(wavSpan.Slice(outBytePos, 2), (short)pcm);
-                            outBytePos += 2;
+                    Span<byte> frameSpan = frameBuf.AsSpan(0, frameSize);
+                    if (cipherTable != null)
+                    {
+                        if (!CriHcaCipher.TryDecryptFrameInPlace(frameSpan, cipherTable, out string? decErr))
+                        {
+                            return new CriHcaStreamDecodeResult
+                            {
+                                Success = false,
+                                Header = header,
+                                Diagnostic = $"CRI HCA frame {f}: {decErr}"
+                            };
+                        }
+                    }
+                    else
+                    {
+                        if (frameSpan[0] != 0xFF || frameSpan[1] != 0xFF)
+                        {
+                            return new CriHcaStreamDecodeResult
+                            {
+                                Success = false,
+                                Header = header,
+                                Diagnostic = $"CRI HCA frame {f} missing 0xFFFF sync word."
+                            };
+                        }
+
+                        if (ComputeCrc16(frameSpan) != 0)
+                        {
+                            return new CriHcaStreamDecodeResult
+                            {
+                                Success = false,
+                                Header = header,
+                                Diagnostic = $"CRI HCA frame {f} CRC16 checksum mismatch."
+                            };
                         }
                     }
 
-                    writtenSamples = Math.Max(writtenSamples, destStart + copyLen);
+                    if (!UnpackFrame(
+                        frameSpan,
+                        channelStates,
+                        athCurve,
+                        hfrGroupCount,
+                        hcaVersion,
+                        header.MinResolution,
+                        header.MaxResolution,
+                        out string? frameErr))
+                    {
+                        return new CriHcaStreamDecodeResult
+                        {
+                            Success = false,
+                            Header = header,
+                            Diagnostic = $"CRI HCA frame {f} decode error: {frameErr}"
+                        };
+                    }
+
+                    TransformFrame(
+                        channelStates,
+                        header.MinResolution,
+                        header.MsStereo,
+                        hfrChannelLimit,
+                        hfrGroupCount,
+                        header.BandsPerHfrGroup,
+                        header.BaseBandCount,
+                        header.StereoBandCount,
+                        header.TotalBandCount,
+                        hcaVersion,
+                        ref lcgState);
+
+                    long frameStartSample = f * SamplesPerFrame - header.EncoderDelay;
+                    int srcStart = frameStartSample < 0 ? (int)Math.Min(SamplesPerFrame, -frameStartSample) : 0;
+                    long destStart = Math.Max(0L, frameStartSample);
+                    long remaining = targetSamples - destStart;
+                    int copyLen = (int)Math.Min(SamplesPerFrame - srcStart, remaining);
+
+                    if (copyLen > 0)
+                    {
+                        int outBytePos = 0;
+                        var outSpan = pcmFrameBuf.AsSpan(0, copyLen * frameBytesPcm);
+
+                        for (int s = srcStart; s < srcStart + copyLen; s++)
+                        {
+                            int sf = s >> MdctBits;
+                            int idx = s & (SamplesPerSubframe - 1);
+                            for (int c = 0; c < channels; c++)
+                            {
+                                double val = channelStates[c].Wave[sf][idx] * 32768.0;
+                                int pcm;
+                                if (double.IsNaN(val))
+                                {
+                                    pcm = 0;
+                                }
+                                else if (val >= 32767.0)
+                                {
+                                    pcm = 32767;
+                                }
+                                else if (val <= -32768.0)
+                                {
+                                    pcm = -32768;
+                                }
+                                else
+                                {
+                                    pcm = (int)val;
+                                }
+
+                                BinaryPrimitives.WriteInt16LittleEndian(outSpan.Slice(outBytePos, 2), (short)pcm);
+                                outBytePos += 2;
+                            }
+                        }
+
+                        outputWavStream.Write(pcmFrameBuf, 0, outBytePos);
+                        writtenSamples = Math.Max(writtenSamples, destStart + copyLen);
+                    }
                 }
-            }
 
-            if (writeSmpl)
-            {
-                WriteSmplChunk(wav.AsSpan(44 + pcmDataBytes, 68), header.SampleRate, header.LoopStartSample, header.LoopEndSample);
-            }
+                if (writeSmpl)
+                {
+                    Span<byte> smplSpan = stackalloc byte[68];
+                    WriteSmplChunk(smplSpan, header.SampleRate, header.LoopStartSample, header.LoopEndSample);
+                    outputWavStream.Write(smplSpan);
+                }
 
-            return new CriHcaDecodeResult
+                return new CriHcaStreamDecodeResult
+                {
+                    Success = true,
+                    Header = header,
+                    BytesWritten = 44L + writtenSamples * frameBytesPcm + smplBytes,
+                    DecodedSamplesPerChannel = writtenSamples,
+                    SmplChunkWritten = writeSmpl,
+                    IsTruncated = truncated || writtenSamples < header.SampleCount
+                };
+            }
+            finally
             {
-                Success = true,
-                WavBytes = wav,
-                Header = header,
-                DecodedSamplesPerChannel = writtenSamples,
-                SmplChunkWritten = writeSmpl
-            };
+                ArrayPool<byte>.Shared.Return(frameBuf);
+                ArrayPool<byte>.Shared.Return(pcmFrameBuf);
+            }
+        }
+
+        private static int ReadExactOrEof(Stream stream, Span<byte> destination)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int n = stream.Read(destination.Slice(total));
+                if (n <= 0)
+                {
+                    break;
+                }
+                total += n;
+            }
+            return total;
+        }
+
+        private static void WriteWavHeaderSpan(Span<byte> span, int sampleRate, int channels, uint pcmDataBytes, uint riffSize)
+        {
+            span[0] = (byte)'R';
+            span[1] = (byte)'I';
+            span[2] = (byte)'F';
+            span[3] = (byte)'F';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), riffSize);
+            span[8] = (byte)'W';
+            span[9] = (byte)'A';
+            span[10] = (byte)'V';
+            span[11] = (byte)'E';
+
+            span[12] = (byte)'f';
+            span[13] = (byte)'m';
+            span[14] = (byte)'t';
+            span[15] = (byte)' ';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(16, 4), 16u);
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(20, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(22, 2), (ushort)channels);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24, 4), (uint)sampleRate);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(28, 4), (uint)(sampleRate * channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(32, 2), (ushort)(channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(34, 2), 16);
+
+            span[36] = (byte)'d';
+            span[37] = (byte)'a';
+            span[38] = (byte)'t';
+            span[39] = (byte)'a';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(40, 4), pcmDataBytes);
         }
 
         private static bool UnpackFrame(
@@ -1178,38 +1619,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 table[i] = rev;
             }
             return table;
-        }
-
-        private static void WriteWavHeader(byte[] wav, int sampleRate, int channels, int pcmDataBytes, int trailingBytes)
-        {
-            var span = wav.AsSpan();
-            span[0] = (byte)'R';
-            span[1] = (byte)'I';
-            span[2] = (byte)'F';
-            span[3] = (byte)'F';
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), (uint)(36 + pcmDataBytes + trailingBytes));
-            span[8] = (byte)'W';
-            span[9] = (byte)'A';
-            span[10] = (byte)'V';
-            span[11] = (byte)'E';
-
-            span[12] = (byte)'f';
-            span[13] = (byte)'m';
-            span[14] = (byte)'t';
-            span[15] = (byte)' ';
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(16, 4), 16u);
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(20, 2), 1); // PCM
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(22, 2), (ushort)channels);
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24, 4), (uint)sampleRate);
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(28, 4), (uint)(sampleRate * channels * 2));
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(32, 2), (ushort)(channels * 2));
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(34, 2), 16);
-
-            span[36] = (byte)'d';
-            span[37] = (byte)'a';
-            span[38] = (byte)'t';
-            span[39] = (byte)'a';
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(40, 4), (uint)pcmDataBytes);
         }
 
         private static void WriteSmplChunk(Span<byte> span, int sampleRate, uint loopStartSample, uint loopEndSample)

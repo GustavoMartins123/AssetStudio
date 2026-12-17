@@ -1,7 +1,10 @@
+#nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 
 namespace AssetStudio.ExternalMiddleware.Criware
 {
@@ -50,6 +53,151 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 && data[3] == (byte)'2';
         }
 
+        /// <summary>
+        /// Reads an AFS2 (.awb) archive table directly from a seekable <see cref="Stream"/> without
+        /// buffering audio payloads into memory. Only the header, ID/offset tables, and up to 64 header
+        /// probe bytes per entry are read.
+        /// </summary>
+        public static CriAwbArchive Read(
+            Stream stream,
+            ExternalResourceLimits? limits = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            if (!stream.CanRead || !stream.CanSeek)
+            {
+                throw new ArgumentException("CRIWARE AFS2 streaming reader requires a readable and seekable stream.", nameof(stream));
+            }
+
+            var effectiveLimits = limits ?? ExternalResourceLimits.Default;
+            long archiveLength = stream.Length;
+            effectiveLimits.EnsureWithinSizeLimit(archiveLength, "CRIWARE AFS2 archive");
+
+            stream.Position = 0;
+            Span<byte> header = stackalloc byte[MinimumHeaderSize];
+            int headerRead = ReadExactOrEof(stream, header);
+            if (headerRead < 4 || !IsAfs2Archive(header.Slice(0, headerRead)))
+            {
+                throw new InvalidDataException("Input data does not start with a valid CRIWARE 'AFS2' signature.");
+            }
+
+            if (headerRead < MinimumHeaderSize)
+            {
+                throw new InvalidDataException("CRIWARE 'AFS2' header is truncated.");
+            }
+
+            byte version = header[4];
+            byte offsetFieldSize = header[5];
+            byte idFieldSize = header[6];
+
+            ValidateHeaderFields(version, offsetFieldSize, idFieldSize);
+
+            uint fileCount = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(8, 4));
+            effectiveLimits.EnsureWithinEntryLimit(fileCount, "CRIWARE AFS2 entries");
+
+            ushort alignment = BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(12, 2));
+            if (alignment == 0)
+            {
+                alignment = 1;
+            }
+
+            ushort subkey = BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(14, 2));
+
+            long idsBytes = (long)fileCount * idFieldSize;
+            long offsetsBytes = (long)(fileCount + 1) * offsetFieldSize;
+            long tableEnd = MinimumHeaderSize + idsBytes + offsetsBytes;
+            if (tableEnd > archiveLength || idsBytes + offsetsBytes > int.MaxValue)
+            {
+                throw new InvalidDataException(
+                    $"CRIWARE 'AFS2' entry table ({tableEnd} bytes) exceeds archive length ({archiveLength}).");
+            }
+
+            int totalTableBytes = (int)(idsBytes + offsetsBytes);
+            byte[] tableBuf = ArrayPool<byte>.Shared.Rent(Math.Max(1, totalTableBytes));
+            try
+            {
+                if (ReadExactOrEof(stream, tableBuf.AsSpan(0, totalTableBytes)) < totalTableBytes)
+                {
+                    throw new InvalidDataException("CRIWARE 'AFS2' entry table is truncated.");
+                }
+
+                ReadOnlySpan<byte> idsSpan = tableBuf.AsSpan(0, (int)idsBytes);
+                ReadOnlySpan<byte> offsetsSpan = tableBuf.AsSpan((int)idsBytes, (int)offsetsBytes);
+
+                var ids = new uint[fileCount];
+                for (int i = 0; i < fileCount; i++)
+                {
+                    int pos = i * idFieldSize;
+                    ids[i] = idFieldSize == 2
+                        ? BinaryPrimitives.ReadUInt16LittleEndian(idsSpan.Slice(pos, 2))
+                        : BinaryPrimitives.ReadUInt32LittleEndian(idsSpan.Slice(pos, 4));
+                }
+
+                var offsets = new long[fileCount + 1];
+                for (int i = 0; i <= fileCount; i++)
+                {
+                    int pos = i * offsetFieldSize;
+                    offsets[i] = offsetFieldSize == 2
+                        ? BinaryPrimitives.ReadUInt16LittleEndian(offsetsSpan.Slice(pos, 2))
+                        : BinaryPrimitives.ReadUInt32LittleEndian(offsetsSpan.Slice(pos, 4));
+                }
+
+                Span<byte> entryProbe = stackalloc byte[64];
+                var entries = new List<CriAwbEntry>((int)fileCount);
+                for (int i = 0; i < fileCount; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long start = AlignUp(offsets[i], alignment);
+                    long end = offsets[i + 1];
+                    if (end >= offsets[i] && end < start && end <= archiveLength)
+                    {
+                        start = end;
+                    }
+
+                    if (end < start || end > archiveLength)
+                    {
+                        throw new InvalidDataException(
+                            $"CRIWARE 'AFS2' entry {i} range ({start}..{end}) is invalid for archive length ({archiveLength}).");
+                    }
+
+                    long size = end - start;
+                    CriInnerCodec codec = CriInnerCodec.Unknown;
+                    bool encryptedSig = false;
+                    if (size > 0)
+                    {
+                        int probeLen = (int)Math.Min(size, 64L);
+                        stream.Position = start;
+                        int got = ReadExactOrEof(stream, entryProbe.Slice(0, probeLen));
+                        (codec, encryptedSig) = DetectInnerCodec(entryProbe.Slice(0, got));
+                    }
+
+                    entries.Add(new CriAwbEntry
+                    {
+                        Id = ids[i],
+                        Index = i,
+                        Offset = start,
+                        Size = size,
+                        DetectedCodec = codec,
+                        HasEncryptedHeaderSignature = encryptedSig
+                    });
+                }
+
+                return new CriAwbArchive
+                {
+                    Version = version,
+                    OffsetFieldSize = offsetFieldSize,
+                    IdFieldSize = idFieldSize,
+                    Alignment = alignment,
+                    Subkey = subkey,
+                    Entries = entries
+                };
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(tableBuf);
+            }
+        }
+
         public static CriAwbArchive Read(
             ReadOnlySpan<byte> data,
             ExternalResourceLimits? limits = null)
@@ -71,20 +219,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
             byte offsetFieldSize = data[5];
             byte idFieldSize = data[6];
 
-            if (version != 1 && version != 2)
-            {
-                throw new InvalidDataException($"Unsupported CRIWARE 'AFS2' version {version}.");
-            }
-
-            if (offsetFieldSize != 2 && offsetFieldSize != 4)
-            {
-                throw new InvalidDataException($"Unsupported CRIWARE 'AFS2' offset field size {offsetFieldSize}.");
-            }
-
-            if (idFieldSize != 2 && idFieldSize != 4)
-            {
-                throw new InvalidDataException($"Unsupported CRIWARE 'AFS2' ID field size {idFieldSize}.");
-            }
+            ValidateHeaderFields(version, offsetFieldSize, idFieldSize);
 
             uint fileCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
             effectiveLimits.EnsureWithinEntryLimit(fileCount, "CRIWARE AFS2 entries");
@@ -131,7 +266,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 long end = offsets[i + 1];
                 if (end >= offsets[i] && end < start && end <= data.Length)
                 {
-                    // Empty slot whose unaligned start equals the next offset: alignment padding only.
                     start = end;
                 }
 
@@ -231,6 +365,39 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
 
             return (CriInnerCodec.Unknown, false);
+        }
+
+        private static void ValidateHeaderFields(byte version, byte offsetFieldSize, byte idFieldSize)
+        {
+            if (version != 1 && version != 2)
+            {
+                throw new InvalidDataException($"Unsupported CRIWARE 'AFS2' version {version}.");
+            }
+
+            if (offsetFieldSize != 2 && offsetFieldSize != 4)
+            {
+                throw new InvalidDataException($"Unsupported CRIWARE 'AFS2' offset field size {offsetFieldSize}.");
+            }
+
+            if (idFieldSize != 2 && idFieldSize != 4)
+            {
+                throw new InvalidDataException($"Unsupported CRIWARE 'AFS2' ID field size {idFieldSize}.");
+            }
+        }
+
+        private static int ReadExactOrEof(Stream stream, Span<byte> destination)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int n = stream.Read(destination.Slice(total));
+                if (n <= 0)
+                {
+                    break;
+                }
+                total += n;
+            }
+            return total;
         }
 
         private static long AlignUp(long value, ushort alignment)

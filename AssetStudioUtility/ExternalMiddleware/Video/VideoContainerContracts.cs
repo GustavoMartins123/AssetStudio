@@ -50,6 +50,7 @@ namespace AssetStudio.ExternalMiddleware.Video
         public bool IsEncrypted { get; init; }
         public ExternalProtectionStatus ProtectionStatus { get; init; } = ExternalProtectionStatus.None;
         public IReadOnlyList<VideoTrackDescriptor> Tracks { get; init; } = Array.Empty<VideoTrackDescriptor>();
+        public IReadOnlyList<ExternalEventDescriptor> Events { get; init; } = Array.Empty<ExternalEventDescriptor>();
         public IReadOnlyDictionary<string, string> Metadata { get; init; } = EmptyStringDictionary.Instance;
         public IReadOnlyList<ExternalDiagnostic> Diagnostics { get; init; } = Array.Empty<ExternalDiagnostic>();
     }
@@ -60,6 +61,8 @@ namespace AssetStudio.ExternalMiddleware.Video
         public bool OverwriteExisting { get; init; }
         public IReadOnlyCollection<string>? TrackIds { get; init; }
         public bool WriteMetadataSidecar { get; init; } = true;
+        public bool DecodeAudioToWav { get; init; } = false;
+        public ulong? DecryptionKey { get; init; }
     }
 
     public sealed class VideoExtractedTrackEntry
@@ -70,6 +73,8 @@ namespace AssetStudio.ExternalMiddleware.Video
         public bool Extracted { get; init; }
         public string? OutputPath { get; init; }
         public long OutputSizeBytes { get; init; }
+        public string? DecodedAudioOutputPath { get; init; }
+        public long DecodedAudioSizeBytes { get; init; }
         public int ChunkCount { get; init; }
         public string? SkippedReason { get; init; }
     }

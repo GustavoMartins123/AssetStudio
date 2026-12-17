@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
+using System.Threading;
 
 namespace AssetStudio.ExternalMiddleware.Criware
 {
@@ -47,6 +48,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public string? Diagnostic { get; init; }
         public CriAwbSourceKind AwbSource { get; init; }
         public int AwbEntryIndex { get; init; } = -1;
+        public ushort AwbSubkey { get; init; }
         public long PayloadOffset { get; init; }
         public long PayloadSize { get; init; }
         public string? CueName { get; set; }
@@ -61,6 +63,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public IReadOnlyList<CriAcbWaveform> Waveforms { get; init; } = Array.Empty<CriAcbWaveform>();
         public CriAwbArchive? EmbeddedAwb { get; init; }
         public byte[]? EmbeddedAwbBytes { get; init; }
+        public long EmbeddedAwbFileOffset { get; init; } = -1;
+        public long EmbeddedAwbFileSize { get; init; }
         public string? CompanionAwbPath { get; init; }
         public CriAwbArchive? ExternalAwb { get; init; }
         public IReadOnlyList<string> Diagnostics { get; init; } = Array.Empty<string>();
@@ -68,6 +72,10 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
     public static class CriAcbParser
     {
+        private static readonly HashSet<string> SkippedStreamBlobColumns = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "AwbFile"
+        };
         public static bool IsAcbSchema(CriUtfTable table)
         {
             ArgumentNullException.ThrowIfNull(table);
@@ -141,6 +149,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             byte[]? embeddedAwbBytes = null;
             CriAwbArchive? embeddedAwb = null;
+            long embeddedAwbFileOffset = -1;
+            long embeddedAwbFileSize = 0;
+            if (CriUtfTableReader.TryGetBlobRange(acbBytes, "AwbFile", 0, out long embOffset, out long embLength) && embLength > 0)
+            {
+                embeddedAwbFileOffset = embOffset;
+                embeddedAwbFileSize = embLength;
+            }
+
             if (headerRow.TryGetBytes("AwbFile", out var awbBlob) && awbBlob.Length >= CriAwbReader.MinimumHeaderSize)
             {
                 if (CriAwbReader.IsAfs2Archive(awbBlob))
@@ -159,35 +175,250 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             string? companionAwbPath = null;
             CriAwbArchive? externalAwb = null;
-            byte[]? externalAwbBytes = null;
+            FileStream? externalAwbStream = null;
+            MemoryStream? embeddedAwbStream = embeddedAwbBytes != null
+                ? new MemoryStream(embeddedAwbBytes, writable: false)
+                : null;
 
-            if (!string.IsNullOrWhiteSpace(acbFilePath))
+            try
             {
-                companionAwbPath = FindCompanionAwbPath(acbFilePath, bankName, streamAwbHash, streamAwbHeader, effectiveLimits.MaxContainerSizeBytes);
-                if (companionAwbPath != null)
+                if (!string.IsNullOrWhiteSpace(acbFilePath))
                 {
-                    try
+                    companionAwbPath = FindCompanionAwbPath(acbFilePath, bankName, streamAwbHash, streamAwbHeader, effectiveLimits.MaxContainerSizeBytes);
+                    if (companionAwbPath != null)
                     {
-                        var fileInfo = new FileInfo(companionAwbPath);
-                        effectiveLimits.EnsureWithinSizeLimit(fileInfo.Length, $"Companion AWB '{Path.GetFileName(companionAwbPath)}'");
-                        byte[] rawExternal = File.ReadAllBytes(companionAwbPath);
-                        if (CriAwbReader.IsAfs2Archive(rawExternal))
+                        try
                         {
-                            externalAwb = CriAwbReader.Read(rawExternal, effectiveLimits);
-                            externalAwbBytes = rawExternal;
+                            var fileInfo = new FileInfo(companionAwbPath);
+                            effectiveLimits.EnsureWithinSizeLimit(fileInfo.Length, $"Companion AWB '{Path.GetFileName(companionAwbPath)}'");
+                            var fs = new FileStream(companionAwbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+                            Span<byte> sig = stackalloc byte[4];
+                            int sigRead = fs.Read(sig);
+                            if (sigRead == 4 && CriAwbReader.IsAfs2Archive(sig))
+                            {
+                                fs.Seek(0, SeekOrigin.Begin);
+                                externalAwb = CriAwbReader.Read(fs, effectiveLimits);
+                                externalAwbStream = fs;
+                            }
+                            else
+                            {
+                                fs.Dispose();
+                            }
+                        }
+                        catch (ExternalResourceLimitException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+                        {
+                            diagnostics.Add($"Failed to read companion AWB '{Path.GetFileName(companionAwbPath)}': {ex.Message}");
                         }
                     }
-                    catch (ExternalResourceLimitException)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
-                    {
-                        diagnostics.Add($"Failed to read companion AWB '{Path.GetFileName(companionAwbPath)}': {ex.Message}");
-                    }
+                }
+
+                var cueNamesByIndex = ReadCueNameMap(cueNameTable);
+                var waveforms = ParseWaveformsFromStreams(
+                    waveformTable,
+                    embeddedAwb,
+                    embeddedAwbStream,
+                    externalAwb,
+                    externalAwbStream,
+                    diagnostics,
+                    CancellationToken.None);
+
+                var cues = ParseCues(
+                    cueTable,
+                    cueNamesByIndex,
+                    synthTable,
+                    sequenceTable,
+                    trackTable,
+                    waveforms.Count);
+
+                LinkCuesToWaveforms(cues, waveforms);
+
+                return new CriAcbDocument
+                {
+                    Name = bankName,
+                    Version = version,
+                    Cues = cues,
+                    Waveforms = waveforms,
+                    EmbeddedAwb = embeddedAwb,
+                    EmbeddedAwbBytes = embeddedAwbBytes,
+                    EmbeddedAwbFileOffset = embeddedAwbFileOffset,
+                    EmbeddedAwbFileSize = embeddedAwbFileSize,
+                    CompanionAwbPath = companionAwbPath,
+                    ExternalAwb = externalAwb,
+                    Diagnostics = diagnostics
+                };
+            }
+            finally
+            {
+                externalAwbStream?.Dispose();
+                embeddedAwbStream?.Dispose();
+            }
+        }
+
+        public static CriAcbDocument Parse(
+            Stream acbStream,
+            string? acbFilePath = null,
+            ExternalResourceLimits? limits = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(acbStream);
+            if (!acbStream.CanSeek)
+            {
+                throw new ArgumentException("CRIWARE ACB streaming parser requires a seekable stream.", nameof(acbStream));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var effectiveLimits = limits ?? ExternalResourceLimits.Default;
+            var diagnostics = new List<string>();
+            var capturedBlobRanges = new Dictionary<string, (long FileOffset, long Length)>(StringComparer.OrdinalIgnoreCase);
+
+            var rootTable = CriUtfTableReader.Read(
+                acbStream,
+                effectiveLimits,
+                SkippedStreamBlobColumns,
+                capturedBlobRanges,
+                currentDepth: 0);
+
+            if (!IsAcbSchema(rootTable))
+            {
+                throw new InvalidDataException("CRIWARE '@UTF' table does not contain an ACB schema (CueTable/WaveformTable).");
+            }
+
+            if (rootTable.Rows.Count == 0)
+            {
+                throw new InvalidDataException("CRIWARE ACB header table has no rows.");
+            }
+
+            var headerRow = rootTable.Rows[0];
+            headerRow.TryGetString("Name", out string bankName);
+            if (string.IsNullOrWhiteSpace(bankName) && !string.IsNullOrWhiteSpace(acbFilePath))
+            {
+                bankName = Path.GetFileNameWithoutExtension(acbFilePath);
+            }
+
+            headerRow.TryGetUInt32("Version", out uint version);
+
+            CriUtfTable? cueTable = TryReadSubTable(headerRow, "CueTable", effectiveLimits, diagnostics);
+            CriUtfTable? cueNameTable = TryReadSubTable(headerRow, "CueNameTable", effectiveLimits, diagnostics);
+            CriUtfTable? waveformTable = TryReadSubTable(headerRow, "WaveformTable", effectiveLimits, diagnostics);
+            CriUtfTable? synthTable = TryReadSubTable(headerRow, "SynthTable", effectiveLimits, diagnostics);
+            CriUtfTable? sequenceTable = TryReadSubTable(headerRow, "SequenceTable", effectiveLimits, diagnostics);
+            CriUtfTable? trackTable = TryReadSubTable(headerRow, "TrackTable", effectiveLimits, diagnostics);
+
+            CriAwbArchive? embeddedAwb = null;
+            SubStream? embeddedAwbStream = null;
+            long embeddedAwbFileOffset = -1;
+            long embeddedAwbFileSize = 0;
+
+            if (capturedBlobRanges.TryGetValue("AwbFile", out var embeddedRange)
+                && embeddedRange.Length >= CriAwbReader.MinimumHeaderSize)
+            {
+                embeddedAwbFileOffset = embeddedRange.FileOffset;
+                embeddedAwbFileSize = embeddedRange.Length;
+
+                Span<byte> sig = stackalloc byte[4];
+                acbStream.Seek(embeddedRange.FileOffset, SeekOrigin.Begin);
+                if (acbStream.Read(sig) == 4 && CriAwbReader.IsAfs2Archive(sig))
+                {
+                    embeddedAwbStream = new SubStream(acbStream, embeddedRange.FileOffset, embeddedRange.Length, leaveOpen: true);
+                    embeddedAwb = CriAwbReader.Read(embeddedAwbStream, effectiveLimits, cancellationToken);
+                }
+                else
+                {
+                    diagnostics.Add("Embedded AwbFile payload does not have an AFS2 signature.");
                 }
             }
 
+            headerRow.TryGetBytes("StreamAwbHash", out byte[] streamAwbHash);
+            headerRow.TryGetBytes("StreamAwbAfs2Header", out byte[] streamAwbHeader);
+
+            string? companionAwbPath = null;
+            CriAwbArchive? externalAwb = null;
+            FileStream? externalAwbStream = null;
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(acbFilePath))
+                {
+                    companionAwbPath = FindCompanionAwbPath(acbFilePath, bankName, streamAwbHash, streamAwbHeader, effectiveLimits.MaxContainerSizeBytes);
+                    if (companionAwbPath != null)
+                    {
+                        try
+                        {
+                            var fileInfo = new FileInfo(companionAwbPath);
+                            effectiveLimits.EnsureWithinSizeLimit(fileInfo.Length, $"Companion AWB '{Path.GetFileName(companionAwbPath)}'");
+                            var fs = new FileStream(companionAwbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+                            Span<byte> sig = stackalloc byte[4];
+                            int sigRead = fs.Read(sig);
+                            if (sigRead == 4 && CriAwbReader.IsAfs2Archive(sig))
+                            {
+                                fs.Seek(0, SeekOrigin.Begin);
+                                externalAwb = CriAwbReader.Read(fs, effectiveLimits, cancellationToken);
+                                externalAwbStream = fs;
+                            }
+                            else
+                            {
+                                fs.Dispose();
+                            }
+                        }
+                        catch (ExternalResourceLimitException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+                        {
+                            diagnostics.Add($"Failed to read companion AWB '{Path.GetFileName(companionAwbPath)}': {ex.Message}");
+                        }
+                    }
+                }
+
+                var cueNamesByIndex = ReadCueNameMap(cueNameTable);
+                var waveforms = ParseWaveformsFromStreams(
+                    waveformTable,
+                    embeddedAwb,
+                    embeddedAwbStream,
+                    externalAwb,
+                    externalAwbStream,
+                    diagnostics,
+                    cancellationToken);
+
+                var cues = ParseCues(
+                    cueTable,
+                    cueNamesByIndex,
+                    synthTable,
+                    sequenceTable,
+                    trackTable,
+                    waveforms.Count);
+
+                LinkCuesToWaveforms(cues, waveforms);
+
+                return new CriAcbDocument
+                {
+                    Name = bankName,
+                    Version = version,
+                    Cues = cues,
+                    Waveforms = waveforms,
+                    EmbeddedAwb = embeddedAwb,
+                    EmbeddedAwbBytes = null,
+                    EmbeddedAwbFileOffset = embeddedAwbFileOffset,
+                    EmbeddedAwbFileSize = embeddedAwbFileSize,
+                    CompanionAwbPath = companionAwbPath,
+                    ExternalAwb = externalAwb,
+                    Diagnostics = diagnostics
+                };
+            }
+            finally
+            {
+                externalAwbStream?.Dispose();
+                embeddedAwbStream?.Dispose();
+            }
+        }
+
+        private static Dictionary<int, string> ReadCueNameMap(CriUtfTable? cueNameTable)
+        {
             var cueNamesByIndex = new Dictionary<int, string>();
             if (cueNameTable != null)
             {
@@ -201,22 +432,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 }
             }
 
-            var waveforms = ParseWaveforms(
-                waveformTable,
-                embeddedAwb,
-                embeddedAwbBytes,
-                externalAwb,
-                externalAwbBytes,
-                diagnostics);
+            return cueNamesByIndex;
+        }
 
-            var cues = ParseCues(
-                cueTable,
-                cueNamesByIndex,
-                synthTable,
-                sequenceTable,
-                trackTable,
-                waveforms.Count);
-
+        private static void LinkCuesToWaveforms(List<CriAcbCue> cues, List<CriAcbWaveform> waveforms)
+        {
             for (int i = 0; i < cues.Count; i++)
             {
                 var cue = cues[i];
@@ -230,19 +450,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     }
                 }
             }
-
-            return new CriAcbDocument
-            {
-                Name = bankName,
-                Version = version,
-                Cues = cues,
-                Waveforms = waveforms,
-                EmbeddedAwb = embeddedAwb,
-                EmbeddedAwbBytes = embeddedAwbBytes,
-                CompanionAwbPath = companionAwbPath,
-                ExternalAwb = externalAwb,
-                Diagnostics = diagnostics
-            };
         }
 
         private static CriUtfTable? TryReadSubTable(
@@ -265,13 +472,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
             return CriUtfTableReader.Read(blob, limits, currentDepth: 1);
         }
 
-        private static List<CriAcbWaveform> ParseWaveforms(
+        private static List<CriAcbWaveform> ParseWaveformsFromStreams(
             CriUtfTable? waveformTable,
             CriAwbArchive? embeddedAwb,
-            byte[]? embeddedAwbBytes,
+            Stream? embeddedAwbStream,
             CriAwbArchive? externalAwb,
-            byte[]? externalAwbBytes,
-            List<string> diagnostics)
+            Stream? externalAwbStream,
+            List<string> diagnostics,
+            CancellationToken cancellationToken)
         {
             var result = new List<CriAcbWaveform>();
             if (waveformTable == null)
@@ -281,9 +489,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             var embeddedById = BuildAwbIdMap(embeddedAwb);
             var externalById = BuildAwbIdMap(externalAwb);
+            Span<byte> probe = stackalloc byte[32];
 
             for (int i = 0; i < waveformTable.Rows.Count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var row = waveformTable.Rows[i];
 
                 ushort memoryAwbId = 0xFFFF;
@@ -330,31 +540,31 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 long payloadSize = 0;
 
                 CriAwbEntry? matchedEntry = null;
-                byte[]? matchedBuffer = null;
+                Stream? matchedStream = null;
                 ushort matchedSubkey = 0;
 
-                if (streamingMode == 0 && embeddedAwb != null && embeddedAwbBytes != null)
+                if (streamingMode == 0 && embeddedAwb != null && embeddedAwbStream != null)
                 {
                     if (embeddedById.TryGetValue(memoryAwbId, out var entry))
                     {
                         matchedEntry = entry;
-                        matchedBuffer = embeddedAwbBytes;
+                        matchedStream = embeddedAwbStream;
                         matchedSubkey = embeddedAwb.Subkey;
                         sourceKind = CriAwbSourceKind.Embedded;
                     }
                 }
-                else if (streamingMode != 0 && externalAwb != null && externalAwbBytes != null)
+                else if (streamingMode != 0 && externalAwb != null && externalAwbStream != null)
                 {
                     if (externalById.TryGetValue(streamAwbId, out var entry))
                     {
                         matchedEntry = entry;
-                        matchedBuffer = externalAwbBytes;
+                        matchedStream = externalAwbStream;
                         matchedSubkey = externalAwb.Subkey;
                         sourceKind = CriAwbSourceKind.ExternalCompanion;
                     }
                 }
 
-                if (matchedEntry != null && matchedBuffer != null)
+                if (matchedEntry != null && matchedStream != null)
                 {
                     awbEntryIndex = matchedEntry.Index;
                     payloadOffset = matchedEntry.Offset;
@@ -366,8 +576,12 @@ namespace AssetStudio.ExternalMiddleware.Criware
                         diag = $"AWB container declares encryption subkey (0x{matchedSubkey:X4}); content protection is respected.";
                     }
 
-                    ReadOnlySpan<byte> payload = CriAwbReader.SliceEntry(matchedBuffer, matchedEntry);
-                    if (CriAdxDecoder.IsAdxStream(payload) && CriAdxDecoder.TryParseHeader(payload, out var adxHeader, out _) && adxHeader != null)
+                    using var entrySub = new SubStream(matchedStream, matchedEntry.Offset, matchedEntry.Size, leaveOpen: true);
+                    int probeRead = entrySub.Read(probe);
+                    ReadOnlySpan<byte> probeSpan = probe.Slice(0, probeRead);
+                    entrySub.Seek(0, SeekOrigin.Begin);
+
+                    if (CriAdxDecoder.IsAdxStream(probeSpan) && CriAdxDecoder.TryParseHeader(entrySub, out var adxHeader, out _) && adxHeader != null)
                     {
                         codecName = "ADX";
                         channels = adxHeader.ChannelCount;
@@ -395,7 +609,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                             diag = $"CRI ADX encoding type {adxHeader.EncodingType} is not supported for PCM decoding.";
                         }
                     }
-                    else if (CriHcaInspector.IsHcaStream(payload) && CriHcaInspector.TryInspect(payload, matchedSubkey, out var hcaHeader, out _) && hcaHeader != null)
+                    else if (CriHcaInspector.IsHcaStream(probeSpan) && CriHcaInspector.TryInspect(entrySub, matchedSubkey, out var hcaHeader, out _) && hcaHeader != null)
                     {
                         codecName = encodeType == 6 || encodeType == 11 ? "HCA-MX" : "HCA";
                         channels = hcaHeader.Channels;
@@ -414,15 +628,19 @@ namespace AssetStudio.ExternalMiddleware.Criware
                             isDecodable = false;
                             diag = $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, subkey=0x{matchedSubkey:X4}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection.";
                         }
-                        else if (CriHcaDecoder.CanDecode(hcaHeader, payload, out string? hcaCanDiag))
-                        {
-                            isDecodable = true;
-                            diag = null;
-                        }
                         else
                         {
-                            isDecodable = false;
-                            diag = hcaCanDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                            entrySub.Seek(0, SeekOrigin.Begin);
+                            if (CriHcaDecoder.CanDecode(hcaHeader, entrySub, out string? hcaCanDiag))
+                            {
+                                isDecodable = true;
+                                diag = null;
+                            }
+                            else
+                            {
+                                isDecodable = false;
+                                diag = hcaCanDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                            }
                         }
                     }
                     else if (matchedEntry.DetectedCodec == CriInnerCodec.Wav)
@@ -461,6 +679,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     Diagnostic = diag,
                     AwbSource = sourceKind,
                     AwbEntryIndex = awbEntryIndex,
+                    AwbSubkey = matchedSubkey,
                     PayloadOffset = payloadOffset,
                     PayloadSize = payloadSize
                 });

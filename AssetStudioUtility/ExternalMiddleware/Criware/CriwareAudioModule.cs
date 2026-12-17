@@ -1,7 +1,13 @@
 #nullable enable
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using AssetStudio.SpecializedExport;
 
@@ -24,7 +30,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
             ContainerReader = reader;
             AudioDecoder = decoder;
             Previewer = new DefaultExternalResourcePreviewer(decoder);
-            Exporter = new DefaultExternalResourceExporter(decoder);
+            Exporter = new CriwareResourceExporter(decoder);
         }
 
         public string ModuleId => DefaultModuleId;
@@ -36,7 +42,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
             LicenseSpdx: "MIT",
             Redistributable: true,
             RequiresExternalSdk: false,
-            Notes: "Pure-C# managed @UTF table parser, AFS2 (.awb) archive reader, ACB cue/waveform inspector, ADX v3/v4 ADPCM decoder, and unencrypted HCA (v1.x/v2.0/v3.0, ciph=0) PCM decoder. No CRIWARE proprietary SDK required; encrypted streams are strictly refused and never decrypted.",
+            Notes: "Pure-C# streaming @UTF table parser, AFS2 (.awb) archive reader, ACB cue/waveform inspector, ADX v3/v4 ADPCM decoder, and HCA (v1.x/v2.0/v3.0) PCM decoder with opt-in user-supplied decryption key support. No CRIWARE proprietary SDK required; encrypted streams are strictly refused unless the user explicitly provides a decryption key.",
             UsesNativeCode: false);
 
         public ExternalModuleCapability Capabilities =>
@@ -195,76 +201,99 @@ namespace AssetStudio.ExternalMiddleware.Criware
             ArgumentNullException.ThrowIfNull(input);
             ArgumentNullException.ThrowIfNull(limits);
 
-            byte[] fileBytes;
-            if (!string.IsNullOrWhiteSpace(input.FilePath) && File.Exists(input.FilePath))
+            Stream? stream = null;
+            long fileSize = 0;
+
+            try
             {
-                var fileInfo = new FileInfo(input.FilePath);
-                limits.EnsureWithinSizeLimit(fileInfo.Length, input.FileName);
-                cancellationToken.ThrowIfCancellationRequested();
-                fileBytes = File.ReadAllBytes(input.FilePath);
-            }
-            else if (input.HeaderSignatureBytes.Length > 0)
-            {
-                limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
-                cancellationToken.ThrowIfCancellationRequested();
-                fileBytes = input.HeaderSignatureBytes.ToArray();
-            }
-            else
-            {
+                if (!string.IsNullOrWhiteSpace(input.FilePath) && File.Exists(input.FilePath))
+                {
+                    var fileInfo = new FileInfo(input.FilePath);
+                    limits.EnsureWithinSizeLimit(fileInfo.Length, input.FileName);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    stream = new FileStream(
+                        input.FilePath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite,
+                        bufferSize: 65536,
+                        FileOptions.RandomAccess);
+                    fileSize = stream.Length;
+                }
+                else if (input.HeaderSignatureBytes.Length > 0)
+                {
+                    limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    stream = new MemoryStream(input.HeaderSignatureBytes.ToArray(), writable: false);
+                    fileSize = stream.Length;
+                }
+                else
+                {
+                    return new ExternalContainerReadResult
+                    {
+                        Success = false,
+                        ErrorMessage = $"CRIWARE resource file does not exist: '{input.FilePath}'."
+                    };
+                }
+
+                Span<byte> probe = stackalloc byte[16];
+                int probeRead = stream.Read(probe);
+                ReadOnlySpan<byte> probeSpan = probe.Slice(0, probeRead);
+                stream.Seek(0, SeekOrigin.Begin);
+
+                if (CriAwbReader.IsAfs2Archive(probeSpan))
+                {
+                    return ReadAwbContainer(input, stream, fileSize, limits, cancellationToken);
+                }
+
+                if (CriUtfTableReader.IsUtfTable(probeSpan))
+                {
+                    return ReadAcbContainer(input, stream, fileSize, limits, cancellationToken);
+                }
+
+                if (CriHcaInspector.IsHcaStream(probeSpan))
+                {
+                    return ReadHcaContainer(input, stream, fileSize, limits, cancellationToken);
+                }
+
+                string ext = ExternalDiscoveryInput.NormalizeExtension(input.FilePath);
+                if (ext.Equals(".acb", StringComparison.OrdinalIgnoreCase))
+                {
+                    var diag = new ExternalDiagnostic(
+                        "CRI_ENCRYPTED_OR_INVALID_UTF",
+                        ExternalDiagnosticSeverity.Warning,
+                        "ACB file does not begin with a plain '@UTF' signature; it may be encrypted or obfuscated and is not decrypted.",
+                        input.FileName);
+
+                    return new ExternalContainerReadResult
+                    {
+                        Success = false,
+                        ErrorMessage = diag.Message,
+                        Diagnostics = new[] { diag }
+                    };
+                }
+
                 return new ExternalContainerReadResult
                 {
                     Success = false,
-                    ErrorMessage = $"CRIWARE resource file does not exist: '{input.FilePath}'."
+                    ErrorMessage = $"File '{input.FileName}' is not a supported CRIWARE ACB ('@UTF') or AWB ('AFS2') container."
                 };
             }
-
-            if (CriAwbReader.IsAfs2Archive(fileBytes))
+            finally
             {
-                return ReadAwbContainer(input, fileBytes, limits, cancellationToken);
+                stream?.Dispose();
             }
-
-            if (CriUtfTableReader.IsUtfTable(fileBytes))
-            {
-                return ReadAcbContainer(input, fileBytes, limits, cancellationToken);
-            }
-
-            if (CriHcaInspector.IsHcaStream(fileBytes))
-            {
-                return ReadHcaContainer(input, fileBytes, limits, cancellationToken);
-            }
-
-            string ext = ExternalDiscoveryInput.NormalizeExtension(input.FilePath);
-            if (ext.Equals(".acb", StringComparison.OrdinalIgnoreCase))
-            {
-                var diag = new ExternalDiagnostic(
-                    "CRI_ENCRYPTED_OR_INVALID_UTF",
-                    ExternalDiagnosticSeverity.Warning,
-                    "ACB file does not begin with a plain '@UTF' signature; it may be encrypted or obfuscated and is not decrypted.",
-                    input.FileName);
-
-                return new ExternalContainerReadResult
-                {
-                    Success = false,
-                    ErrorMessage = diag.Message,
-                    Diagnostics = new[] { diag }
-                };
-            }
-
-            return new ExternalContainerReadResult
-            {
-                Success = false,
-                ErrorMessage = $"File '{input.FileName}' is not a supported CRIWARE ACB ('@UTF') or AWB ('AFS2') container."
-            };
         }
 
         private static ExternalContainerReadResult ReadAcbContainer(
             ExternalDiscoveryInput input,
-            byte[] fileBytes,
+            Stream stream,
+            long fileSize,
             ExternalResourceLimits limits,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var doc = CriAcbParser.Parse(fileBytes, input.FilePath, limits);
+            var doc = CriAcbParser.Parse(stream, input.FilePath, limits, cancellationToken);
 
             var diagnostics = new List<ExternalDiagnostic>();
             for (int i = 0; i < doc.Diagnostics.Count; i++)
@@ -303,6 +332,17 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     ["awbSource"] = wf.AwbSource.ToString(),
                     ["awbEntryIndex"] = wf.AwbEntryIndex.ToString()
                 };
+
+                if (wf.AwbSubkey != 0)
+                {
+                    meta["awbSubkey"] = wf.AwbSubkey.ToString(CultureInfo.InvariantCulture);
+                }
+
+                if (wf.AwbSource == CriAwbSourceKind.Embedded && doc.EmbeddedAwbFileOffset >= 0)
+                {
+                    meta["embeddedAwbFileOffset"] = doc.EmbeddedAwbFileOffset.ToString(CultureInfo.InvariantCulture);
+                    meta["embeddedAwbFileSize"] = doc.EmbeddedAwbFileSize.ToString(CultureInfo.InvariantCulture);
+                }
 
                 if (!string.IsNullOrEmpty(doc.CompanionAwbPath) && wf.AwbSource == CriAwbSourceKind.ExternalCompanion)
                 {
@@ -406,6 +446,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 ["hasExternalAwb"] = (doc.ExternalAwb != null).ToString()
             };
 
+            if (doc.EmbeddedAwbFileOffset >= 0)
+            {
+                resourceMeta["embeddedAwbFileOffset"] = doc.EmbeddedAwbFileOffset.ToString(CultureInfo.InvariantCulture);
+            }
+
             if (doc.EmbeddedAwb != null)
             {
                 resourceMeta["embeddedAwbEntries"] = doc.EmbeddedAwb.Entries.Count.ToString();
@@ -433,7 +478,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 Kind = ExternalResourceKind.AudioCueSheet,
                 FilePath = input.FilePath,
                 RelativePath = input.RelativePath,
-                FileSizeBytes = fileBytes.Length,
+                FileSizeBytes = fileSize,
                 DetectionConfidence = 0.97,
                 IsEncrypted = anyEncrypted,
                 ProtectionStatus = anyEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
@@ -454,12 +499,13 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         private static ExternalContainerReadResult ReadAwbContainer(
             ExternalDiscoveryInput input,
-            byte[] fileBytes,
+            Stream stream,
+            long fileSize,
             ExternalResourceLimits limits,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var archive = CriAwbReader.Read(fileBytes, limits);
+            var archive = CriAwbReader.Read(stream, limits, cancellationToken);
 
             string bankName = Path.GetFileNameWithoutExtension(input.FilePath);
             var streams = new List<ExternalStreamDescriptor>(archive.Entries.Count);
@@ -479,7 +525,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var entry = archive.Entries[i];
-                ReadOnlySpan<byte> payload = CriAwbReader.SliceEntry(fileBytes, entry);
+                using var entrySub = new SubStream(stream, entry.Offset, entry.Size, leaveOpen: true);
 
                 string codec = entry.DetectedCodec.ToString().ToUpperInvariant();
                 int channels = 0;
@@ -495,7 +541,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 string? unsupportedReason = null;
 
                 if (entry.DetectedCodec == CriInnerCodec.Adx
-                    && CriAdxDecoder.TryParseHeader(payload, out var adxHeader, out _)
+                    && CriAdxDecoder.TryParseHeader(entrySub, out var adxHeader, out _)
                     && adxHeader != null)
                 {
                     codec = "ADX";
@@ -526,7 +572,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     }
                 }
                 else if (entry.DetectedCodec == CriInnerCodec.Hca
-                    && CriHcaInspector.TryInspect(payload, archive.Subkey, out var hcaHeader, out _)
+                    && CriHcaInspector.TryInspect(entrySub, archive.Subkey, out var hcaHeader, out _)
                     && hcaHeader != null)
                 {
                     codec = "HCA";
@@ -548,29 +594,42 @@ namespace AssetStudio.ExternalMiddleware.Criware
                         isDecodable = false;
                         unsupportedReason = $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, subkey=0x{archive.Subkey:X4}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection.";
                     }
-                    else if (CriHcaDecoder.CanDecode(hcaHeader, payload, out string? hcaCanDiag))
-                    {
-                        isDecodable = true;
-                        unsupportedReason = null;
-                    }
                     else
                     {
-                        isDecodable = false;
-                        unsupportedReason = hcaCanDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                        entrySub.Seek(0, SeekOrigin.Begin);
+                        if (CriHcaDecoder.CanDecode(hcaHeader, entrySub, out string? hcaCanDiag))
+                        {
+                            isDecodable = true;
+                            unsupportedReason = null;
+                        }
+                        else
+                        {
+                            isDecodable = false;
+                            unsupportedReason = hcaCanDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                        }
                     }
                 }
                 else if (entry.DetectedCodec == CriInnerCodec.Wav
-                    && AudioMetadataExporter.TryInspectWav(payload, out var wavInfo))
+                    && CriwareStreamHelpers.TryInspectWavHeader(
+                        entrySub,
+                        out int wavRate,
+                        out int wavCh,
+                        out int wavBits,
+                        out long wavSamples,
+                        out double wavDuration,
+                        out bool wavHasSmpl,
+                        out long? wavLoopStart,
+                        out long? wavLoopEnd))
                 {
                     codec = "WAV";
-                    channels = wavInfo.Channels;
-                    sampleRate = wavInfo.SampleRate;
-                    bitsPerSample = wavInfo.BitsPerSample;
-                    sampleCount = wavInfo.SampleCount;
-                    duration = wavInfo.DurationSeconds;
-                    isLooping = wavInfo.HasSmplChunk && wavInfo.LoopStartSample.HasValue && wavInfo.LoopEndSample.HasValue;
-                    loopStart = wavInfo.LoopStartSample;
-                    loopEnd = wavInfo.LoopEndSample;
+                    channels = wavCh;
+                    sampleRate = wavRate;
+                    bitsPerSample = wavBits;
+                    sampleCount = wavSamples;
+                    duration = wavDuration;
+                    isLooping = wavHasSmpl && wavLoopStart.HasValue && wavLoopEnd.HasValue;
+                    loopStart = wavLoopStart;
+                    loopEnd = wavLoopEnd;
                     isDecodable = !isEncrypted;
                 }
                 else
@@ -604,6 +663,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     ["awbEntryIndex"] = entry.Index.ToString(),
                     ["awbSource"] = "StandaloneAwb"
                 };
+
+                if (archive.Subkey != 0)
+                {
+                    entryMeta["awbSubkey"] = archive.Subkey.ToString(CultureInfo.InvariantCulture);
+                }
 
                 streams.Add(new ExternalStreamDescriptor
                 {
@@ -647,7 +711,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 Kind = ExternalResourceKind.AudioArchive,
                 FilePath = input.FilePath,
                 RelativePath = input.RelativePath,
-                FileSizeBytes = fileBytes.Length,
+                FileSizeBytes = fileSize,
                 DetectionConfidence = 0.99,
                 IsEncrypted = anyEncrypted,
                 ProtectionStatus = anyEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
@@ -666,13 +730,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         private static ExternalContainerReadResult ReadHcaContainer(
             ExternalDiscoveryInput input,
-            byte[] fileBytes,
+            Stream stream,
+            long fileSize,
             ExternalResourceLimits limits,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!CriHcaInspector.TryInspect(fileBytes, awbSubkey: 0, out var hcaHeader, out string? inspectDiag) || hcaHeader == null)
+            if (!CriHcaInspector.TryInspect(stream, awbSubkey: 0, out var hcaHeader, out string? inspectDiag) || hcaHeader == null)
             {
                 return new ExternalContainerReadResult
                 {
@@ -697,13 +762,17 @@ namespace AssetStudio.ExternalMiddleware.Criware
             {
                 unsupportedReason = $"CRI HCA stream is encrypted (cipher={hcaHeader.CipherType}, masked={hcaHeader.HasMaskedHeader}); decoding is skipped without bypassing protection.";
             }
-            else if (CriHcaDecoder.CanDecode(hcaHeader, fileBytes, out string? canDiag))
-            {
-                isDecodable = true;
-            }
             else
             {
-                unsupportedReason = canDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                stream.Seek(0, SeekOrigin.Begin);
+                if (CriHcaDecoder.CanDecode(hcaHeader, stream, out string? canDiag))
+                {
+                    isDecodable = true;
+                }
+                else
+                {
+                    unsupportedReason = canDiag ?? "CRI HCA header metadata extracted; stream payload cannot be decoded.";
+                }
             }
 
             var diagnostics = new List<ExternalDiagnostic>();
@@ -725,7 +794,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 ["frameCount"] = hcaHeader.FrameCount.ToString()
             };
 
-            var stream = new ExternalStreamDescriptor
+            var streamDescriptor = new ExternalStreamDescriptor
             {
                 Id = $"hca_{stem}",
                 Name = stem,
@@ -741,7 +810,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 IsEncrypted = isEncrypted,
                 IsDecodable = isDecodable,
                 ProtectionStatus = isEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
-                SizeBytes = fileBytes.Length,
+                SizeBytes = fileSize,
                 OffsetBytes = 0,
                 UnsupportedReason = unsupportedReason,
                 Metadata = streamMeta
@@ -764,11 +833,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 Kind = ExternalResourceKind.AudioStream,
                 FilePath = input.FilePath,
                 RelativePath = input.RelativePath,
-                FileSizeBytes = fileBytes.Length,
+                FileSizeBytes = fileSize,
                 DetectionConfidence = 0.99,
                 IsEncrypted = isEncrypted,
                 ProtectionStatus = isEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
-                Streams = new[] { stream },
+                Streams = new[] { streamDescriptor },
                 Metadata = resMeta,
                 Diagnostics = diagnostics
             };
@@ -802,8 +871,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
             ArgumentNullException.ThrowIfNull(stream);
 
             var limits = options?.Limits ?? ExternalResourceLimits.Default;
+            bool isHcaCodec = stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase);
+            bool hasExplicitHcaKey = isHcaCodec && options?.DecryptionKey.HasValue == true;
 
-            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !hasExplicitHcaKey)
             {
                 string message = $"CRIWARE stream '{stream.Name}' is encrypted/protected ({stream.ProtectionStatus}); decoding is skipped without bypassing protection.";
                 return new ExternalDecodeResult
@@ -838,8 +910,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            byte[]? payload = LoadStreamPayload(input, stream, limits, out string? loadError);
-            if (payload == null || payload.Length == 0)
+            if (!CriwareStreamHelpers.TryOpenStreamSlice(input, stream, limits, out Stream? sliceStream, out IDisposable? owner, out string? loadError)
+                || sliceStream == null)
             {
                 return new ExternalDecodeResult
                 {
@@ -849,154 +921,553 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 };
             }
 
-            if (stream.Codec.Equals("ADX", StringComparison.OrdinalIgnoreCase))
+            using (owner)
+            using (sliceStream)
             {
                 double? maxDuration = options?.MaxDurationSeconds;
-                if (limits.MaxMediaDurationSeconds > 0d)
+                if (limits.MaxMediaDurationSeconds > 0d && limits.MaxMediaDurationSeconds < double.MaxValue)
                 {
                     maxDuration = maxDuration.HasValue
                         ? Math.Min(maxDuration.Value, limits.MaxMediaDurationSeconds)
                         : limits.MaxMediaDurationSeconds;
                 }
 
-                var decoded = CriAdxDecoder.DecodeToWav(
-                    payload,
-                    maxDurationSeconds: maxDuration,
-                    maxOutputBytes: limits.MaxDecompressedBytes > 0 ? limits.MaxDecompressedBytes : null,
-                    embedSmplLoopChunk: true);
+                long? maxOutputBytes = limits.MaxDecompressedBytes > 0 && limits.MaxDecompressedBytes < long.MaxValue
+                    ? limits.MaxDecompressedBytes
+                    : null;
 
-                if (!decoded.Success || decoded.Header == null)
+                if (stream.Codec.Equals("ADX", StringComparison.OrdinalIgnoreCase))
                 {
-                    bool encrypted = decoded.Header?.IsEncrypted == true;
+                    using var wavOut = new MemoryStream();
+                    var decoded = CriAdxDecoder.DecodeToStream(
+                        sliceStream,
+                        wavOut,
+                        maxDurationSeconds: maxDuration,
+                        maxOutputBytes: maxOutputBytes,
+                        embedSmplLoopChunk: true,
+                        cancellationToken: cancellationToken);
+
+                    if (!decoded.Success || decoded.Header == null)
+                    {
+                        bool encrypted = decoded.Header?.IsEncrypted == true;
+                        return new ExternalDecodeResult
+                        {
+                            Success = false,
+                            StreamId = stream.Id,
+                            IsProtectedOrEncrypted = encrypted,
+                            ErrorMessage = decoded.Diagnostic ?? "CRI ADX decode failed.",
+                            Diagnostics = new[]
+                            {
+                                new ExternalDiagnostic(
+                                    encrypted ? "CRI_DECODE_PROTECTED" : "CRI_ADX_DECODE_ERROR",
+                                    encrypted ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
+                                    decoded.Diagnostic ?? "CRI ADX decode failed.",
+                                    stream.Id)
+                            }
+                        };
+                    }
+
+                    byte[] wavBytes = wavOut.ToArray();
+                    limits.EnsureWithinDecompressedSizeLimit(wavBytes.Length, stream.SizeBytes, stream.Name);
+                    double decodedDuration = decoded.Header.SampleRate > 0
+                        ? (double)decoded.DecodedSamplesPerChannel / decoded.Header.SampleRate
+                        : 0d;
+
                     return new ExternalDecodeResult
                     {
-                        Success = false,
+                        Success = true,
                         StreamId = stream.Id,
-                        IsProtectedOrEncrypted = encrypted,
-                        ErrorMessage = decoded.Diagnostic ?? "CRI ADX decode failed.",
-                        Diagnostics = new[]
-                        {
-                            new ExternalDiagnostic(
-                                encrypted ? "CRI_DECODE_PROTECTED" : "CRI_ADX_DECODE_ERROR",
-                                encrypted ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
-                                decoded.Diagnostic ?? "CRI ADX decode failed.",
-                                stream.Id)
-                        }
+                        WavBytes = wavBytes,
+                        SampleRate = decoded.Header.SampleRate,
+                        Channels = decoded.Header.ChannelCount,
+                        BitsPerSample = 16,
+                        DurationSeconds = Math.Round(decodedDuration, 6),
+                        IsTruncated = decoded.DecodedSamplesPerChannel < decoded.Header.TotalSamples
                     };
                 }
 
-                limits.EnsureWithinDecompressedSizeLimit(decoded.WavBytes.Length, payload.Length, stream.Name);
-                double decodedDuration = decoded.Header.SampleRate > 0
-                    ? (double)decoded.DecodedSamplesPerChannel / decoded.Header.SampleRate
-                    : 0d;
-
-                return new ExternalDecodeResult
+                if (isHcaCodec)
                 {
-                    Success = true,
-                    StreamId = stream.Id,
-                    WavBytes = decoded.WavBytes,
-                    SampleRate = decoded.Header.SampleRate,
-                    Channels = decoded.Header.ChannelCount,
-                    BitsPerSample = 16,
-                    DurationSeconds = Math.Round(decodedDuration, 6),
-                    IsTruncated = decoded.DecodedSamplesPerChannel < decoded.Header.TotalSamples
-                };
-            }
+                    ushort awbSubkey = CriwareStreamHelpers.ParseAwbSubkey(stream);
+                    using var wavOut = new MemoryStream();
+                    var decoded = CriHcaDecoder.DecodeToStream(
+                        sliceStream,
+                        wavOut,
+                        awbSubkey: awbSubkey,
+                        decryptionKey: options?.DecryptionKey,
+                        maxDurationSeconds: maxDuration,
+                        maxOutputBytes: maxOutputBytes,
+                        embedSmplLoopChunk: true,
+                        cancellationToken: cancellationToken);
 
-            if (stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
-                || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase))
-            {
-                double? maxDuration = options?.MaxDurationSeconds;
-                if (limits.MaxMediaDurationSeconds > 0d)
-                {
-                    maxDuration = maxDuration.HasValue
-                        ? Math.Min(maxDuration.Value, limits.MaxMediaDurationSeconds)
-                        : limits.MaxMediaDurationSeconds;
-                }
+                    if (!decoded.Success || decoded.Header == null)
+                    {
+                        bool encrypted = decoded.IsProtectedOrEncrypted || decoded.Header?.IsEncrypted == true;
+                        return new ExternalDecodeResult
+                        {
+                            Success = false,
+                            StreamId = stream.Id,
+                            IsProtectedOrEncrypted = encrypted,
+                            ErrorMessage = decoded.Diagnostic ?? "CRI HCA decode failed.",
+                            Diagnostics = new[]
+                            {
+                                new ExternalDiagnostic(
+                                    encrypted ? "CRI_DECODE_PROTECTED" : "CRI_HCA_DECODE_ERROR",
+                                    encrypted ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
+                                    decoded.Diagnostic ?? "CRI HCA decode failed.",
+                                    stream.Id)
+                            }
+                        };
+                    }
 
-                var decoded = CriHcaDecoder.DecodeToWav(
-                    payload,
-                    awbSubkey: 0,
-                    maxDurationSeconds: maxDuration,
-                    maxOutputBytes: limits.MaxDecompressedBytes > 0 ? limits.MaxDecompressedBytes : null,
-                    embedSmplLoopChunk: true);
+                    byte[] wavBytes = wavOut.ToArray();
+                    limits.EnsureWithinDecompressedSizeLimit(wavBytes.Length, stream.SizeBytes, stream.Name);
+                    double decodedDuration = decoded.Header.SampleRate > 0
+                        ? (double)decoded.DecodedSamplesPerChannel / decoded.Header.SampleRate
+                        : 0d;
 
-                if (!decoded.Success || decoded.Header == null)
-                {
-                    bool encrypted = decoded.IsProtectedOrEncrypted || decoded.Header?.IsEncrypted == true;
                     return new ExternalDecodeResult
                     {
-                        Success = false,
+                        Success = true,
                         StreamId = stream.Id,
-                        IsProtectedOrEncrypted = encrypted,
-                        ErrorMessage = decoded.Diagnostic ?? "CRI HCA decode failed.",
-                        Diagnostics = new[]
-                        {
-                            new ExternalDiagnostic(
-                                encrypted ? "CRI_DECODE_PROTECTED" : "CRI_HCA_DECODE_ERROR",
-                                encrypted ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
-                                decoded.Diagnostic ?? "CRI HCA decode failed.",
-                                stream.Id)
-                        }
+                        WavBytes = wavBytes,
+                        SampleRate = decoded.Header.SampleRate,
+                        Channels = decoded.Header.Channels,
+                        BitsPerSample = 16,
+                        DurationSeconds = Math.Round(decodedDuration, 6),
+                        IsTruncated = decoded.DecodedSamplesPerChannel < decoded.Header.SampleCount
                     };
                 }
 
-                limits.EnsureWithinDecompressedSizeLimit(decoded.WavBytes.Length, payload.Length, stream.Name);
-                double decodedDuration = decoded.Header.SampleRate > 0
-                    ? (double)decoded.DecodedSamplesPerChannel / decoded.Header.SampleRate
-                    : 0d;
+                if (stream.Codec.Equals("WAV", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var wavOut = new MemoryStream((int)Math.Min(sliceStream.Length, 16 * 1024 * 1024));
+                    CriwareStreamHelpers.CopyStreamPooled(sliceStream, wavOut, cancellationToken);
+                    byte[] payload = wavOut.ToArray();
+                    if (AudioMetadataExporter.TryInspectWav(payload, out var wavInfo))
+                    {
+                        return new ExternalDecodeResult
+                        {
+                            Success = true,
+                            StreamId = stream.Id,
+                            WavBytes = payload,
+                            SampleRate = wavInfo.SampleRate,
+                            Channels = wavInfo.Channels,
+                            BitsPerSample = wavInfo.BitsPerSample,
+                            DurationSeconds = wavInfo.DurationSeconds
+                        };
+                    }
+                }
 
                 return new ExternalDecodeResult
                 {
-                    Success = true,
+                    Success = false,
                     StreamId = stream.Id,
-                    WavBytes = decoded.WavBytes,
-                    SampleRate = decoded.Header.SampleRate,
-                    Channels = decoded.Header.Channels,
-                    BitsPerSample = 16,
-                    DurationSeconds = Math.Round(decodedDuration, 6),
-                    IsTruncated = decoded.DecodedSamplesPerChannel < decoded.Header.SampleCount
+                    ErrorMessage = $"Payload for stream '{stream.Name}' could not be decoded as '{stream.Codec}'."
                 };
             }
+        }
+    }
 
-            if (stream.Codec.Equals("WAV", StringComparison.OrdinalIgnoreCase)
-                && AudioMetadataExporter.TryInspectWav(payload, out var wavInfo))
+    internal sealed class CriwareResourceExporter : IExternalResourceExporter
+    {
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
+        };
+
+        private readonly CriwareAudioDecoder _decoder;
+
+        public CriwareResourceExporter(CriwareAudioDecoder decoder)
+        {
+            _decoder = decoder;
+        }
+
+        public ExternalExportResult Export(
+            ExternalDiscoveryInput input,
+            ExternalResourceDescriptor descriptor,
+            string outputDirectory,
+            ExternalExportOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(descriptor);
+
+            if (string.IsNullOrWhiteSpace(outputDirectory))
             {
-                return new ExternalDecodeResult
+                return new ExternalExportResult
                 {
-                    Success = true,
-                    StreamId = stream.Id,
-                    WavBytes = payload,
-                    SampleRate = wavInfo.SampleRate,
-                    Channels = wavInfo.Channels,
-                    BitsPerSample = wavInfo.BitsPerSample,
-                    DurationSeconds = wavInfo.DurationSeconds
+                    Success = false,
+                    ErrorMessage = "Output directory cannot be empty."
                 };
             }
 
-            return new ExternalDecodeResult
+            options ??= new ExternalExportOptions();
+            var limits = options.Limits ?? ExternalResourceLimits.Default;
+            string fullRoot = Path.GetFullPath(outputDirectory);
+            Directory.CreateDirectory(fullRoot);
+
+            var reservedPaths = SafePathValidator.CreateReservedPathSet();
+            var exportedEntries = new List<ExternalExportedStreamEntry>(descriptor.Streams.Count);
+            var diagnostics = new List<ExternalDiagnostic>();
+            var openSourceFiles = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+
+            try
             {
-                Success = false,
-                StreamId = stream.Id,
-                ErrorMessage = $"Payload for stream '{stream.Name}' could not be decoded as '{stream.Codec}'."
+                for (int i = 0; i < descriptor.Streams.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var stream = descriptor.Streams[i];
+
+                    bool isHcaCodec = stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                        || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase);
+                    bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
+                    bool canAttemptWithUserKey = isHcaCodec && options.DecryptionKey.HasValue;
+
+                    if (isProtected && !canAttemptWithUserKey)
+                    {
+                        string reason = $"Protected stream ({stream.ProtectionStatus}) was not decoded or exported.";
+                        diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                        exportedEntries.Add(new ExternalExportedStreamEntry
+                        {
+                            StreamId = stream.Id,
+                            StreamName = stream.Name,
+                            Codec = stream.Codec,
+                            Exported = false,
+                            SkippedReason = reason
+                        });
+                        continue;
+                    }
+
+                    if ((!stream.IsDecodable && !canAttemptWithUserKey) || !_decoder.CanDecodeCodec(stream.Codec))
+                    {
+                        string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
+                            ? stream.UnsupportedReason
+                            : $"Codec '{stream.Codec}' is not decodable.";
+                        diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_UNSUPPORTED_CODEC", ExternalDiagnosticSeverity.Loss, reason, stream.Id));
+                        exportedEntries.Add(new ExternalExportedStreamEntry
+                        {
+                            StreamId = stream.Id,
+                            StreamName = stream.Name,
+                            Codec = stream.Codec,
+                            Exported = false,
+                            SkippedReason = reason
+                        });
+                        continue;
+                    }
+
+                    if (!CriwareStreamHelpers.TryResolveStreamSource(
+                            input,
+                            stream,
+                            limits,
+                            openSourceFiles,
+                            out Stream? sliceStream,
+                            out IDisposable? ownedTemp,
+                            out string? loadError)
+                        || sliceStream == null)
+                    {
+                        string reason = loadError ?? $"Failed to open stream '{stream.Name}'.";
+                        exportedEntries.Add(new ExternalExportedStreamEntry
+                        {
+                            StreamId = stream.Id,
+                            StreamName = stream.Name,
+                            Codec = stream.Codec,
+                            Exported = false,
+                            SkippedReason = reason
+                        });
+                        continue;
+                    }
+
+                    string rawStem = !string.IsNullOrWhiteSpace(stream.Name)
+                        ? stream.Name
+                        : (!string.IsNullOrWhiteSpace(stream.Id) ? stream.Id : $"stream_{i:D4}");
+                    string safeFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(rawStem) + ".wav";
+                    string targetPath = options.OverwriteExisting
+                        ? SafePathValidator.ResolveSafeOutputPath(fullRoot, safeFileName)
+                        : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, safeFileName, reservedPaths, checkExistingOnDisk: true);
+
+                    bool wroteFile = false;
+                    bool loopWritten = false;
+                    long outputBytes = 0;
+                    string? failureMessage = null;
+                    bool failureProtected = false;
+
+                    using (ownedTemp)
+                    using (sliceStream)
+                    {
+                        long? maxOutputBytes = limits.MaxDecompressedBytes > 0 && limits.MaxDecompressedBytes < long.MaxValue
+                            ? limits.MaxDecompressedBytes
+                            : null;
+                        double? maxDuration = limits.MaxMediaDurationSeconds > 0d && limits.MaxMediaDurationSeconds < double.MaxValue
+                            ? limits.MaxMediaDurationSeconds
+                            : null;
+
+                        using (var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, bufferSize: 65536))
+                        {
+                            if (stream.Codec.Equals("ADX", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var dec = CriAdxDecoder.DecodeToStream(
+                                    sliceStream,
+                                    outFs,
+                                    maxDurationSeconds: maxDuration,
+                                    maxOutputBytes: maxOutputBytes,
+                                    embedSmplLoopChunk: options.InjectWavSmplLoopChunk,
+                                    cancellationToken: cancellationToken);
+                                if (dec.Success)
+                                {
+                                    wroteFile = true;
+                                    outputBytes = dec.BytesWritten;
+                                    loopWritten = options.InjectWavSmplLoopChunk && dec.Header?.HasLoop == true;
+                                }
+                                else
+                                {
+                                    failureProtected = dec.Header?.IsEncrypted == true;
+                                    failureMessage = dec.Diagnostic ?? "CRI ADX decode failed.";
+                                }
+                            }
+                            else if (isHcaCodec)
+                            {
+                                ushort awbSubkey = CriwareStreamHelpers.ParseAwbSubkey(stream);
+                                var dec = CriHcaDecoder.DecodeToStream(
+                                    sliceStream,
+                                    outFs,
+                                    awbSubkey: awbSubkey,
+                                    decryptionKey: options.DecryptionKey,
+                                    maxDurationSeconds: maxDuration,
+                                    maxOutputBytes: maxOutputBytes,
+                                    embedSmplLoopChunk: options.InjectWavSmplLoopChunk,
+                                    cancellationToken: cancellationToken);
+                                if (dec.Success)
+                                {
+                                    wroteFile = true;
+                                    outputBytes = dec.BytesWritten;
+                                    loopWritten = options.InjectWavSmplLoopChunk && dec.Header?.HasLoop == true;
+                                }
+                                else
+                                {
+                                    failureProtected = dec.IsProtectedOrEncrypted || dec.Header?.IsEncrypted == true;
+                                    failureMessage = dec.Diagnostic ?? "CRI HCA decode failed.";
+                                }
+                            }
+                            else if (stream.Codec.Equals("WAV", StringComparison.OrdinalIgnoreCase))
+                            {
+                                bool wavHasSmpl = CriwareStreamHelpers.TryInspectWavHeader(
+                                    sliceStream,
+                                    out int wavRate,
+                                    out _,
+                                    out _,
+                                    out _,
+                                    out _,
+                                    out bool hasSmplChunk,
+                                    out _,
+                                    out _);
+                                sliceStream.Seek(0, SeekOrigin.Begin);
+                                CriwareStreamHelpers.CopyStreamPooled(sliceStream, outFs, cancellationToken);
+
+                                if (options.InjectWavSmplLoopChunk
+                                    && wavHasSmpl
+                                    && !hasSmplChunk
+                                    && stream.IsLooping
+                                    && stream.LoopStart.HasValue
+                                    && stream.LoopEnd.HasValue
+                                    && stream.LoopStart.Value >= 0
+                                    && stream.LoopEnd.Value >= stream.LoopStart.Value
+                                    && stream.LoopEnd.Value <= uint.MaxValue)
+                                {
+                                    CriwareStreamHelpers.AppendSmplChunkInPlace(
+                                        outFs,
+                                        wavRate > 0 ? wavRate : stream.SampleRate,
+                                        (uint)stream.LoopStart.Value,
+                                        (uint)stream.LoopEnd.Value);
+                                    loopWritten = true;
+                                }
+
+                                wroteFile = true;
+                                outputBytes = outFs.Length;
+                            }
+                        }
+
+                        if (!wroteFile)
+                        {
+                            TryDeleteQuietly(targetPath);
+                        }
+                    }
+
+                    if (!wroteFile)
+                    {
+                        string reason = failureMessage ?? $"Decode failed for stream '{stream.Name}'.";
+                        diagnostics.Add(new ExternalDiagnostic(
+                            failureProtected ? "CRI_DECODE_PROTECTED" : "CRI_EXPORT_DECODE_ERROR",
+                            failureProtected ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
+                            reason,
+                            stream.Id));
+                        exportedEntries.Add(new ExternalExportedStreamEntry
+                        {
+                            StreamId = stream.Id,
+                            StreamName = stream.Name,
+                            Codec = stream.Codec,
+                            Exported = false,
+                            SkippedReason = reason
+                        });
+                        continue;
+                    }
+
+                    limits.EnsureWithinDecompressedSizeLimit(outputBytes, stream.SizeBytes, stream.Name);
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = stream.Id,
+                        StreamName = stream.Name,
+                        Codec = stream.Codec,
+                        Exported = true,
+                        OutputPath = targetPath,
+                        LoopChunkWritten = loopWritten,
+                        OutputSizeBytes = outputBytes
+                    });
+                }
+            }
+            finally
+            {
+                foreach (var fs in openSourceFiles.Values)
+                {
+                    fs.Dispose();
+                }
+            }
+
+            string? metadataSidecarPath = null;
+            if (options.WriteMetadataSidecar)
+            {
+                string baseName = !string.IsNullOrWhiteSpace(descriptor.DisplayName)
+                    ? descriptor.DisplayName
+                    : Path.GetFileNameWithoutExtension(descriptor.FilePath);
+                if (string.IsNullOrWhiteSpace(baseName))
+                {
+                    baseName = "external_resource";
+                }
+
+                string sidecarFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(baseName) + ".metadata.json";
+                metadataSidecarPath = options.OverwriteExisting
+                    ? SafePathValidator.ResolveSafeOutputPath(fullRoot, sidecarFileName)
+                    : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, sidecarFileName, reservedPaths, checkExistingOnDisk: true);
+
+                var payload = new
+                {
+                    schemaVersion = 1,
+                    resource = descriptor,
+                    exportedStreams = exportedEntries,
+                    diagnostics
+                };
+                string json = JsonSerializer.Serialize(payload, JsonOptions)
+                    .Replace("\r\n", "\n")
+                    .Replace("\r", "\n");
+                File.WriteAllText(metadataSidecarPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            }
+
+            return new ExternalExportResult
+            {
+                Success = true,
+                OutputDirectory = fullRoot,
+                MetadataSidecarPath = metadataSidecarPath,
+                Streams = exportedEntries,
+                Diagnostics = diagnostics
             };
         }
 
-        private static byte[]? LoadStreamPayload(
+        private static void TryDeleteQuietly(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    internal static class CriwareStreamHelpers
+    {
+        public static ushort ParseAwbSubkey(ExternalStreamDescriptor stream)
+        {
+            if (stream.Metadata.TryGetValue("awbSubkey", out string? raw) && !string.IsNullOrWhiteSpace(raw))
+            {
+                raw = raw.Trim();
+                if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    && ushort.TryParse(raw.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort hexKey))
+                {
+                    return hexKey;
+                }
+
+                if (ushort.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort decKey))
+                {
+                    return decKey;
+                }
+            }
+
+            return 0;
+        }
+
+        public static bool TryOpenStreamSlice(
             ExternalDiscoveryInput input,
             ExternalStreamDescriptor stream,
             ExternalResourceLimits limits,
+            out Stream? sliceStream,
+            out IDisposable? owner,
             out string? error)
         {
+            var singleUse = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+            bool ok = TryResolveStreamSource(input, stream, limits, singleUse, out sliceStream, out IDisposable? tempOwner, out error);
+            if (!ok)
+            {
+                foreach (var fs in singleUse.Values)
+                {
+                    fs.Dispose();
+                }
+
+                owner = null;
+                return false;
+            }
+
+            if (singleUse.Count > 0)
+            {
+                owner = new CompositeDisposable(singleUse.Values, tempOwner);
+            }
+            else
+            {
+                owner = tempOwner;
+            }
+
+            return true;
+        }
+
+        public static bool TryResolveStreamSource(
+            ExternalDiscoveryInput input,
+            ExternalStreamDescriptor stream,
+            ExternalResourceLimits limits,
+            Dictionary<string, FileStream> openSourceFiles,
+            out Stream? sliceStream,
+            out IDisposable? tempOwner,
+            out string? error)
+        {
+            sliceStream = null;
+            tempOwner = null;
             error = null;
+
             if (stream.SizeBytes <= 0 || stream.OffsetBytes < 0)
             {
                 error = $"Stream '{stream.Name}' has no valid payload slice (offset={stream.OffsetBytes}, size={stream.SizeBytes}).";
-                return null;
+                return false;
             }
 
             limits.EnsureWithinSizeLimit(stream.SizeBytes, stream.Name);
-
             stream.Metadata.TryGetValue("awbSource", out string? awbSource);
 
             if (string.Equals(awbSource, nameof(CriAwbSourceKind.Embedded), StringComparison.OrdinalIgnoreCase))
@@ -1004,28 +1475,59 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 if (string.IsNullOrWhiteSpace(input.FilePath) || !File.Exists(input.FilePath))
                 {
                     error = $"ACB source file not found: '{input.FilePath}'.";
-                    return null;
+                    return false;
                 }
 
-                var fileInfo = new FileInfo(input.FilePath);
-                limits.EnsureWithinSizeLimit(fileInfo.Length, input.FileName);
-                byte[] acbBytes = File.ReadAllBytes(input.FilePath);
-                var rootTable = CriUtfTableReader.Read(acbBytes, limits, currentDepth: 0);
-                if (rootTable.Rows.Count == 0 || !rootTable.Rows[0].TryGetBytes("AwbFile", out byte[] embeddedAwb))
+                var fs = GetOrOpenFile(openSourceFiles, input.FilePath, limits);
+
+                long embeddedBaseOffset = -1;
+                long embeddedBaseSize = -1;
+                if (stream.Metadata.TryGetValue("embeddedAwbFileOffset", out string? embOffRaw)
+                    && long.TryParse(embOffRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedOff)
+                    && parsedOff >= 0)
+                {
+                    embeddedBaseOffset = parsedOff;
+                    if (stream.Metadata.TryGetValue("embeddedAwbFileSize", out string? embSizeRaw)
+                        && long.TryParse(embSizeRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSize)
+                        && parsedSize > 0)
+                    {
+                        embeddedBaseSize = parsedSize;
+                    }
+                }
+                else
+                {
+                    fs.Seek(0, SeekOrigin.Begin);
+                    var captured = new Dictionary<string, (long FileOffset, long Length)>(StringComparer.OrdinalIgnoreCase);
+                    var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "AwbFile" };
+                    CriUtfTableReader.Read(fs, limits, skip, captured, currentDepth: 0);
+                    if (captured.TryGetValue("AwbFile", out var range) && range.Length > 0)
+                    {
+                        embeddedBaseOffset = range.FileOffset;
+                        embeddedBaseSize = range.Length;
+                    }
+                }
+
+                if (embeddedBaseOffset < 0)
                 {
                     error = "ACB file does not contain an embedded AwbFile payload.";
-                    return null;
+                    return false;
                 }
 
-                if (stream.OffsetBytes + stream.SizeBytes > embeddedAwb.Length)
+                if (embeddedBaseSize > 0 && stream.OffsetBytes + stream.SizeBytes > embeddedBaseSize)
                 {
                     error = "Embedded AWB payload slice is out of bounds.";
-                    return null;
+                    return false;
                 }
 
-                byte[] slice = new byte[(int)stream.SizeBytes];
-                Buffer.BlockCopy(embeddedAwb, (int)stream.OffsetBytes, slice, 0, slice.Length);
-                return slice;
+                long absoluteOffset = embeddedBaseOffset + stream.OffsetBytes;
+                if (absoluteOffset + stream.SizeBytes > fs.Length)
+                {
+                    error = $"Embedded AWB payload slice ({absoluteOffset}..{absoluteOffset + stream.SizeBytes}) exceeds file length ({fs.Length}).";
+                    return false;
+                }
+
+                sliceStream = new SubStream(fs, absoluteOffset, stream.SizeBytes, leaveOpen: true);
+                return true;
             }
 
             string targetFile = input.FilePath;
@@ -1042,43 +1544,242 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     && stream.OffsetBytes >= 0
                     && stream.OffsetBytes + stream.SizeBytes <= input.HeaderSignatureBytes.Length)
                 {
-                    return input.HeaderSignatureBytes.Slice((int)stream.OffsetBytes, (int)stream.SizeBytes).ToArray();
+                    var mem = new MemoryStream(input.HeaderSignatureBytes.Slice((int)stream.OffsetBytes, (int)stream.SizeBytes).ToArray(), writable: false);
+                    sliceStream = mem;
+                    tempOwner = null;
+                    return true;
                 }
 
                 error = $"AWB source file not found: '{targetFile}'.";
-                return null;
+                return false;
             }
 
-            var targetInfo = new FileInfo(targetFile);
-            limits.EnsureWithinSizeLimit(targetInfo.Length, Path.GetFileName(targetFile));
-            if (stream.OffsetBytes + stream.SizeBytes > targetInfo.Length)
+            var targetFs = GetOrOpenFile(openSourceFiles, targetFile, limits);
+            if (stream.OffsetBytes + stream.SizeBytes > targetFs.Length)
             {
-                error = $"Stream slice ({stream.OffsetBytes}..{stream.OffsetBytes + stream.SizeBytes}) exceeds file length ({targetInfo.Length}).";
-                return null;
+                error = $"Stream slice ({stream.OffsetBytes}..{stream.OffsetBytes + stream.SizeBytes}) exceeds file length ({targetFs.Length}).";
+                return false;
             }
 
-            byte[] buffer = new byte[(int)stream.SizeBytes];
-            using var fs = new FileStream(targetFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            fs.Seek(stream.OffsetBytes, SeekOrigin.Begin);
-            int totalRead = 0;
-            while (totalRead < buffer.Length)
+            sliceStream = new SubStream(targetFs, stream.OffsetBytes, stream.SizeBytes, leaveOpen: true);
+            return true;
+        }
+
+        private static FileStream GetOrOpenFile(
+            Dictionary<string, FileStream> cache,
+            string path,
+            ExternalResourceLimits limits)
+        {
+            if (cache.TryGetValue(path, out var existing))
             {
-                int n = fs.Read(buffer, totalRead, buffer.Length - totalRead);
-                if (n <= 0)
+                return existing;
+            }
+
+            var fi = new FileInfo(path);
+            limits.EnsureWithinSizeLimit(fi.Length, Path.GetFileName(path));
+            var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 65536, FileOptions.RandomAccess);
+            cache[path] = fs;
+            return fs;
+        }
+
+        public static void CopyStreamPooled(Stream source, Stream destination, CancellationToken cancellationToken)
+        {
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+            try
+            {
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int read = source.Read(buffer, 0, buffer.Length);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    destination.Write(buffer, 0, read);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        public static bool TryInspectWavHeader(
+            Stream stream,
+            out int sampleRate,
+            out int channels,
+            out int bitsPerSample,
+            out long sampleCount,
+            out double durationSeconds,
+            out bool hasSmplChunk,
+            out long? loopStart,
+            out long? loopEnd)
+        {
+            sampleRate = 0;
+            channels = 0;
+            bitsPerSample = 0;
+            sampleCount = 0;
+            durationSeconds = 0d;
+            hasSmplChunk = false;
+            loopStart = null;
+            loopEnd = null;
+
+            long basePos = stream.Position;
+            long len = stream.Length - basePos;
+            if (len < 44)
+            {
+                return false;
+            }
+
+            Span<byte> riff = stackalloc byte[12];
+            if (!TryReadExact(stream, riff)
+                || riff[0] != (byte)'R' || riff[1] != (byte)'I' || riff[2] != (byte)'F' || riff[3] != (byte)'F'
+                || riff[8] != (byte)'W' || riff[9] != (byte)'A' || riff[10] != (byte)'V' || riff[11] != (byte)'E')
+            {
+                return false;
+            }
+
+            bool foundFmt = false;
+            long dataBytes = 0;
+            int blockAlign = 0;
+            Span<byte> chunkHdr = stackalloc byte[8];
+            Span<byte> fmtBuf = stackalloc byte[16];
+            Span<byte> smplBuf = stackalloc byte[60];
+
+            while (stream.Position + 8 <= stream.Length)
+            {
+                if (!TryReadExact(stream, chunkHdr))
                 {
                     break;
                 }
 
-                totalRead += n;
+                uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(chunkHdr.Slice(4, 4));
+                long payloadStart = stream.Position;
+                long paddedNext = payloadStart + chunkSize + (chunkSize & 1u);
+
+                if (chunkHdr[0] == (byte)'f' && chunkHdr[1] == (byte)'m' && chunkHdr[2] == (byte)'t' && chunkHdr[3] == (byte)' ' && chunkSize >= 16)
+                {
+                    if (TryReadExact(stream, fmtBuf))
+                    {
+                        channels = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuf.Slice(2, 2));
+                        sampleRate = (int)BinaryPrimitives.ReadUInt32LittleEndian(fmtBuf.Slice(4, 4));
+                        blockAlign = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuf.Slice(12, 2));
+                        bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(fmtBuf.Slice(14, 2));
+                        foundFmt = true;
+                    }
+                }
+                else if (chunkHdr[0] == (byte)'d' && chunkHdr[1] == (byte)'a' && chunkHdr[2] == (byte)'t' && chunkHdr[3] == (byte)'a')
+                {
+                    dataBytes = Math.Min(chunkSize, stream.Length - payloadStart);
+                }
+                else if (chunkHdr[0] == (byte)'s' && chunkHdr[1] == (byte)'m' && chunkHdr[2] == (byte)'p' && chunkHdr[3] == (byte)'l')
+                {
+                    hasSmplChunk = true;
+                    if (chunkSize >= 60 && TryReadExact(stream, smplBuf))
+                    {
+                        uint loopCount = BinaryPrimitives.ReadUInt32LittleEndian(smplBuf.Slice(28, 4));
+                        if (loopCount > 0)
+                        {
+                            loopStart = BinaryPrimitives.ReadUInt32LittleEndian(smplBuf.Slice(44, 4));
+                            loopEnd = BinaryPrimitives.ReadUInt32LittleEndian(smplBuf.Slice(48, 4));
+                        }
+                    }
+                }
+
+                if (paddedNext > stream.Length)
+                {
+                    break;
+                }
+
+                stream.Seek(paddedNext, SeekOrigin.Begin);
             }
 
-            if (totalRead < buffer.Length)
+            if (!foundFmt || channels <= 0 || sampleRate <= 0)
             {
-                error = $"Unexpected end of file while reading stream '{stream.Name}'.";
-                return null;
+                return false;
             }
 
-            return buffer;
+            int frameBytes = blockAlign > 0 ? blockAlign : Math.Max(1, channels * Math.Max(1, bitsPerSample / 8));
+            sampleCount = dataBytes > 0 ? dataBytes / frameBytes : 0;
+            durationSeconds = sampleRate > 0 ? (double)sampleCount / sampleRate : 0d;
+            return true;
+        }
+
+        public static void AppendSmplChunkInPlace(Stream wavStream, int sampleRate, uint loopStartSample, uint loopEndSample)
+        {
+            wavStream.Seek(0, SeekOrigin.End);
+            if ((wavStream.Length & 1L) != 0)
+            {
+                wavStream.WriteByte(0);
+            }
+
+            Span<byte> smpl = stackalloc byte[68];
+            smpl.Clear();
+            smpl[0] = (byte)'s';
+            smpl[1] = (byte)'m';
+            smpl[2] = (byte)'p';
+            smpl[3] = (byte)'l';
+            BinaryPrimitives.WriteUInt32LittleEndian(smpl.Slice(4, 4), 60u);
+            uint samplePeriodNs = sampleRate > 0 ? (uint)Math.Round(1_000_000_000.0 / sampleRate) : 0u;
+            BinaryPrimitives.WriteUInt32LittleEndian(smpl.Slice(16, 4), samplePeriodNs);
+            BinaryPrimitives.WriteUInt32LittleEndian(smpl.Slice(20, 4), 60u);
+            BinaryPrimitives.WriteUInt32LittleEndian(smpl.Slice(36, 4), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(smpl.Slice(52, 4), loopStartSample);
+            BinaryPrimitives.WriteUInt32LittleEndian(smpl.Slice(56, 4), loopEndSample);
+            wavStream.Write(smpl);
+
+            long riffPayload = wavStream.Length - 8;
+            if (riffPayload <= uint.MaxValue)
+            {
+                Span<byte> sizeBytes = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(sizeBytes, (uint)riffPayload);
+                wavStream.Seek(4, SeekOrigin.Begin);
+                wavStream.Write(sizeBytes);
+            }
+        }
+
+        private static bool TryReadExact(Stream stream, Span<byte> destination)
+        {
+            int offset = 0;
+            while (offset < destination.Length)
+            {
+                int read = stream.Read(destination.Slice(offset));
+                if (read <= 0)
+                {
+                    return false;
+                }
+
+                offset += read;
+            }
+
+            return true;
+        }
+
+        private sealed class CompositeDisposable : IDisposable
+        {
+            private readonly List<IDisposable> _items = new();
+
+            public CompositeDisposable(IEnumerable<FileStream> files, IDisposable? extra)
+            {
+                foreach (var f in files)
+                {
+                    _items.Add(f);
+                }
+
+                if (extra != null)
+                {
+                    _items.Add(extra);
+                }
+            }
+
+            public void Dispose()
+            {
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    _items[i].Dispose();
+                }
+            }
         }
     }
 }

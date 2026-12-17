@@ -475,6 +475,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _probeUnknownExtensions;
         private bool _exportRawCopy;
         private bool _exportMetadataSidecar = true;
+        private bool _decodeVideoAudioToWav;
+        private string _userDecryptionKeyText = string.Empty;
         private bool _isScanning;
         private bool _isExporting;
         private string _statusText = "Select a folder and click Scan to discover external middleware resources.";
@@ -672,6 +674,47 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             get => _exportMetadataSidecar;
             set => SetProperty(ref _exportMetadataSidecar, value);
+        }
+
+        public bool DecodeVideoAudioToWav
+        {
+            get => _decodeVideoAudioToWav;
+            set => SetProperty(ref _decodeVideoAudioToWav, value);
+        }
+
+        public string UserDecryptionKeyText
+        {
+            get => _userDecryptionKeyText;
+            set
+            {
+                string normalized = value ?? string.Empty;
+                if (SetProperty(ref _userDecryptionKeyText, normalized))
+                {
+                    OnSelectedResourceChanged();
+                }
+            }
+        }
+
+        public ulong? TryGetUserDecryptionKey()
+        {
+            string trimmed = _userDecryptionKeyText.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                return null;
+            }
+
+            if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                && ulong.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong hexKey))
+            {
+                return hexKey;
+            }
+
+            if (ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong decKey))
+            {
+                return decKey;
+            }
+
+            return null;
         }
 
         public bool IsScanning
@@ -1119,8 +1162,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var resource = resourceItem.Descriptor;
             var stream = streamItem.Descriptor;
+            ulong? userKey = TryGetUserDecryptionKey();
 
-            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !userKey.HasValue)
             {
                 string msg = $"Stream '{stream.Name}' is protected ({stream.ProtectionStatus}) and cannot be previewed.";
                 var diag = new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream.Id);
@@ -1139,8 +1183,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
             AudioPreviewSummary = $"Preparing audio preview for '{stream.Name}' ({stream.Codec})...";
 
+            var previewOptions = new ExternalPreviewOptions
+            {
+                DecryptionKey = userKey
+            };
+
             ExternalPreviewResult previewResult = await Task.Run(
-                () => _registry.CreatePreview(resource, stream, new ExternalPreviewOptions(), cancellationToken),
+                () => IsCriUsmResource(resource) && ExternalVideoModule.SupportsUsmAudioPreview(resource, stream)
+                    ? CriUsmParser.CreateAudioPreview(resource.FilePath, stream.Id, previewOptions, cancellationToken)
+                    : _registry.CreatePreview(resource, stream, previewOptions, cancellationToken),
                 cancellationToken);
 
             if (!previewResult.Success || previewResult.WavBytes == null || previewResult.WavBytes.Length == 0)
@@ -1239,10 +1290,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 };
             }
 
+            ulong? userKey = TryGetUserDecryptionKey();
             bool isProtected = resource.IsEncrypted
                 || resource.ProtectionStatus != ExternalProtectionStatus.None
                 || (stream != null && (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None));
-            if (isProtected)
+            if (isProtected && !(isCriUsm && userKey.HasValue))
             {
                 var protection = stream != null && stream.ProtectionStatus != ExternalProtectionStatus.None
                     ? stream.ProtectionStatus
@@ -1321,7 +1373,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     };
                 }
 
-                ExternalStreamDescriptor? targetTrack = ResolveUsmPreviewTrack(resource, stream, out string? trackError);
+                ExternalStreamDescriptor? targetTrack = ResolveUsmPreviewTrack(resource, stream, allowEncrypted: userKey.HasValue, out string? trackError);
                 if (targetTrack == null)
                 {
                     string reason = trackError ?? "CRIWARE USM container has no demuxable video or audio elementary track.";
@@ -1357,7 +1409,8 @@ namespace AssetStudio.Avalonia.ViewModels
                             {
                                 TrackIds = new[] { targetTrack.Id },
                                 WriteMetadataSidecar = false,
-                                OverwriteExisting = true
+                                OverwriteExisting = true,
+                                DecryptionKey = userKey
                             },
                             cancellationToken),
                         cancellationToken);
@@ -1797,6 +1850,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 Directory.CreateDirectory(targetDir);
 
+                ulong? userKey = TryGetUserDecryptionKey();
+
                 if (IsCriUsmResource(descriptor))
                 {
                     var videoModule = ResolveExternalVideoModule();
@@ -1806,7 +1861,9 @@ namespace AssetStudio.Avalonia.ViewModels
                         new VideoStreamExtractionOptions
                         {
                             WriteMetadataSidecar = exportMetadata,
-                            OverwriteExisting = false
+                            OverwriteExisting = false,
+                            DecodeAudioToWav = DecodeVideoAudioToWav,
+                            DecryptionKey = userKey
                         },
                         cancellationToken);
 
@@ -1826,6 +1883,10 @@ namespace AssetStudio.Avalonia.ViewModels
                         if (track.Extracted && !string.IsNullOrWhiteSpace(track.OutputPath) && File.Exists(track.OutputPath))
                         {
                             exportedPaths.Add(track.OutputPath);
+                            if (!string.IsNullOrWhiteSpace(track.DecodedAudioOutputPath) && File.Exists(track.DecodedAudioOutputPath))
+                            {
+                                exportedPaths.Add(track.DecodedAudioOutputPath);
+                            }
                         }
                         else if (!track.Extracted)
                         {
@@ -1847,7 +1908,8 @@ namespace AssetStudio.Avalonia.ViewModels
                         {
                             WriteMetadataSidecar = exportMetadata,
                             InjectWavSmplLoopChunk = true,
-                            OverwriteExisting = false
+                            OverwriteExisting = false,
+                            DecryptionKey = userKey
                         },
                         cancellationToken);
 
@@ -1916,7 +1978,8 @@ namespace AssetStudio.Avalonia.ViewModels
             string outputDir,
             CancellationToken cancellationToken)
         {
-            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+            ulong? userKey = TryGetUserDecryptionKey();
+            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !userKey.HasValue)
             {
                 string msg = $"Protected stream '{stream.Name}' ({stream.ProtectionStatus}) was not decoded or exported.";
                 return new ExternalSingleStreamExportResult
@@ -1959,7 +2022,9 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         TrackIds = new[] { stream.Id },
                         WriteMetadataSidecar = false,
-                        OverwriteExisting = false
+                        OverwriteExisting = false,
+                        DecodeAudioToWav = DecodeVideoAudioToWav,
+                        DecryptionKey = userKey
                     },
                     cancellationToken);
 
@@ -1982,12 +2047,21 @@ namespace AssetStudio.Avalonia.ViewModels
                     };
                 }
 
+                string chosenPath = DecodeVideoAudioToWav
+                    && !string.IsNullOrWhiteSpace(entry.DecodedAudioOutputPath)
+                    && File.Exists(entry.DecodedAudioOutputPath)
+                    ? entry.DecodedAudioOutputPath
+                    : entry.OutputPath;
+                long chosenSize = string.Equals(chosenPath, entry.DecodedAudioOutputPath, StringComparison.OrdinalIgnoreCase)
+                    ? entry.DecodedAudioSizeBytes
+                    : entry.OutputSizeBytes;
+
                 return new ExternalSingleStreamExportResult
                 {
                     Success = true,
                     StreamId = stream.Id,
-                    OutputPath = entry.OutputPath,
-                    OutputSizeBytes = entry.OutputSizeBytes,
+                    OutputPath = chosenPath,
+                    OutputSizeBytes = chosenSize,
                     Diagnostics = extract.Diagnostics
                 };
             }
@@ -2010,7 +2084,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 };
             }
 
-            if (!stream.IsDecodable || !module.AudioDecoder.CanDecodeCodec(stream.Codec))
+            if ((!stream.IsDecodable && !userKey.HasValue) || !module.AudioDecoder.CanDecodeCodec(stream.Codec))
             {
                 string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
                     ? stream.UnsupportedReason
@@ -2028,7 +2102,11 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var input = ExternalDiscoveryInput.FromFile(resource.FilePath);
-            var decoded = module.AudioDecoder.DecodeStream(input, stream, new ExternalDecodeOptions(), cancellationToken);
+            var decoded = module.AudioDecoder.DecodeStream(
+                input,
+                stream,
+                new ExternalDecodeOptions { DecryptionKey = userKey },
+                cancellationToken);
             if (!decoded.Success || decoded.WavBytes == null || decoded.WavBytes.Length == 0)
             {
                 return new ExternalSingleStreamExportResult
@@ -2194,26 +2272,33 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var descriptor = resourceItem.Descriptor;
             var module = _registry.GetModule(descriptor.ModuleId);
+            bool hasUserKey = TryGetUserDecryptionKey().HasValue;
             bool moduleCanPreviewAudio = module != null && (module.Previewer != null || module.AudioDecoder != null);
             bool directVideo = IsDirectStandardVideoResource(descriptor)
                 && !descriptor.IsEncrypted
                 && descriptor.ProtectionStatus == ExternalProtectionStatus.None;
             bool isUsm = IsCriUsmResource(descriptor)
-                && !descriptor.IsEncrypted
-                && descriptor.ProtectionStatus == ExternalProtectionStatus.None;
+                && ((!descriptor.IsEncrypted && descriptor.ProtectionStatus == ExternalProtectionStatus.None) || hasUserKey);
 
             for (int i = 0; i < descriptor.Streams.Count; i++)
             {
                 var stream = descriptor.Streams[i];
                 bool streamProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
+                bool isUsmAudio = IsCriUsmResource(descriptor) && ExternalVideoModule.SupportsUsmAudioPreview(descriptor, stream);
 
-                bool canAudio = !streamProtected
-                    && stream.IsDecodable
-                    && moduleCanPreviewAudio
-                    && (module!.AudioDecoder == null || module.AudioDecoder.CanDecodeCodec(stream.Codec));
+                bool canAudio = ((!streamProtected
+                        && stream.IsDecodable
+                        && moduleCanPreviewAudio
+                        && (module!.AudioDecoder == null || module.AudioDecoder.CanDecodeCodec(stream.Codec)))
+                    || (hasUserKey
+                        && streamProtected
+                        && moduleCanPreviewAudio
+                        && module!.AudioDecoder != null
+                        && module.AudioDecoder.CanDecodeCodec(stream.Codec))
+                    || (isUsmAudio && (!streamProtected || hasUserKey)));
 
-                bool canVideo = !streamProtected
-                    && (directVideo || (isUsm && IsDemuxableUsmMediaTrack(stream)));
+                bool canVideo = (!streamProtected || (isUsm && hasUserKey))
+                    && (directVideo || (isUsm && (!IsSubtitleTrack(stream))));
 
                 SelectedResourceStreams.Add(new ExternalStreamItemViewModel(descriptor, stream, canAudio, canVideo));
             }
@@ -2743,6 +2828,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private static ExternalStreamDescriptor? ResolveUsmPreviewTrack(
             ExternalResourceDescriptor resource,
             ExternalStreamDescriptor? selectedStream,
+            bool allowEncrypted,
             out string? error)
         {
             error = null;
@@ -2754,7 +2840,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     return null;
                 }
 
-                if (selectedStream.IsEncrypted || selectedStream.ProtectionStatus != ExternalProtectionStatus.None)
+                if (!allowEncrypted && (selectedStream.IsEncrypted || selectedStream.ProtectionStatus != ExternalProtectionStatus.None))
                 {
                     error = $"Selected USM track '{selectedStream.Id}' is protected ({selectedStream.ProtectionStatus}) and cannot be previewed.";
                     return null;
@@ -2764,8 +2850,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             var videoTrack = resource.Streams.FirstOrDefault(s =>
-                !s.IsEncrypted
-                && s.ProtectionStatus == ExternalProtectionStatus.None
+                (allowEncrypted || (!s.IsEncrypted && s.ProtectionStatus == ExternalProtectionStatus.None))
                 && s.Metadata.TryGetValue("trackKind", out var kind)
                 && string.Equals(kind, nameof(VideoTrackKind.Video), StringComparison.OrdinalIgnoreCase));
             if (videoTrack != null)
@@ -2773,7 +2858,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 return videoTrack;
             }
 
-            return resource.Streams.FirstOrDefault(IsDemuxableUsmMediaTrack);
+            return allowEncrypted
+                ? resource.Streams.FirstOrDefault(s => !IsSubtitleTrack(s))
+                : resource.Streams.FirstOrDefault(IsDemuxableUsmMediaTrack);
         }
 
         private static bool IsDemuxableUsmMediaTrack(ExternalStreamDescriptor stream)

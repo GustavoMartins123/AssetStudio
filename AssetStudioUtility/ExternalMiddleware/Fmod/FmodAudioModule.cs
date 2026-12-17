@@ -3,6 +3,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using AssetStudio.SpecializedExport;
 
@@ -34,12 +37,12 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         };
 
         private readonly DefaultExternalResourcePreviewer _previewer;
-        private readonly DefaultExternalResourceExporter _exporter;
+        private readonly FmodResourceExporter _exporter;
 
         public FmodAudioModule()
         {
             _previewer = new DefaultExternalResourcePreviewer(this);
-            _exporter = new DefaultExternalResourceExporter(this);
+            _exporter = new FmodResourceExporter(this);
         }
 
         public string ModuleId => DefaultModuleId;
@@ -50,7 +53,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             LicenseSpdx: "MIT",
             Redistributable: true,
             RequiresExternalSdk: false,
-            Notes: "Pure-C# managed RIFF/FEV (.bank) and FSB5 parser with PCM/IMA-ADPCM/FADPCM/GCADPCM WAV decoding and Vorbis Ogg reconstruction; no proprietary FMOD SDK or native libraries required.",
+            Notes: "Pure-C# managed streaming RIFF/FEV (.bank) and FSB5 parser with companion .strings.bank/GUIDs.txt resolution, streaming PCM/IMA-ADPCM/FADPCM/GCADPCM WAV decoding, and Vorbis Ogg reconstruction; no proprietary FMOD SDK or native libraries required.",
             UsesNativeCode: false);
 
         public ExternalModuleCapability Capabilities =>
@@ -127,8 +130,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             limits ??= ExternalResourceLimits.Default;
             cancellationToken.ThrowIfCancellationRequested();
 
-            byte[]? rawData = LoadInputBytes(input, limits, out string? loadError);
-            if (rawData == null)
+            using Stream? stream = OpenInputStream(input, limits, out long sourceSize, out string? loadError);
+            if (stream == null)
             {
                 return new ExternalContainerReadResult
                 {
@@ -137,7 +140,12 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 };
             }
 
-            var parsed = FmodBankParser.Parse(rawData, limits);
+            IReadOnlyList<string>? explicitCompanions = ExtractExplicitCompanions(input);
+            string? diskPath = !string.IsNullOrWhiteSpace(input.FilePath) && File.Exists(input.FilePath)
+                ? input.FilePath
+                : null;
+
+            var parsed = FmodBankParser.Parse(stream, limits, diskPath, explicitCompanions, cancellationToken);
             var diagnostics = new List<ExternalDiagnostic>(parsed.Diagnostics.Count);
             for (int i = 0; i < parsed.Diagnostics.Count; i++)
             {
@@ -175,10 +183,16 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 {
                     ["fsbIndex"] = sub.FsbIndex.ToString(CultureInfo.InvariantCulture),
                     ["subsoundIndex"] = sub.SubsoundIndex.ToString(CultureInfo.InvariantCulture),
-                    ["fsbOffset"] = sub.FsbOffsetInContainer.ToString(CultureInfo.InvariantCulture),
-                    ["fsbLength"] = sub.FsbLength.ToString(CultureInfo.InvariantCulture),
+                    ["fsbOffset"] = sub.FsbOffsetInContainerLong.ToString(CultureInfo.InvariantCulture),
+                    ["fsbLength"] = sub.FsbLengthLong.ToString(CultureInfo.InvariantCulture),
+                    ["sampleDataOffset"] = sub.SampleDataOffsetInContainer.ToString(CultureInfo.InvariantCulture),
                     ["codecId"] = ((uint)sub.Codec).ToString(CultureInfo.InvariantCulture)
                 };
+
+                if (sub.VorbisSetupCrc.HasValue)
+                {
+                    streamMeta["vorbisSetupCrc"] = sub.VorbisSetupCrc.Value.ToString(CultureInfo.InvariantCulture);
+                }
 
                 streams.Add(new ExternalStreamDescriptor
                 {
@@ -203,7 +217,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     IsDecodable = sub.IsDecodable,
                     ProtectionStatus = sub.IsEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
                     SizeBytes = sub.PayloadSizeBytes,
-                    OffsetBytes = sub.FsbOffsetInContainer,
+                    OffsetBytes = sub.SampleDataOffsetInContainer >= 0 ? sub.SampleDataOffsetInContainer : sub.FsbOffsetInContainerLong,
                     UnsupportedReason = sub.Diagnostic,
                     Metadata = streamMeta
                 });
@@ -222,12 +236,23 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             for (int i = 0; i < parsed.Events.Count; i++)
             {
                 var evt = parsed.Events[i];
+                var evtMeta = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (evt.EventGuid.HasValue)
+                {
+                    evtMeta["guid"] = evt.EventGuid.Value.ToString("D");
+                }
+                if (!string.IsNullOrWhiteSpace(evt.Source))
+                {
+                    evtMeta["source"] = evt.Source;
+                }
+
                 events.Add(new ExternalEventDescriptor
                 {
                     Id = evt.Id,
                     Name = evt.Name,
                     Path = evt.Path,
-                    StreamIds = evt.LinkedStreamIds
+                    StreamIds = evt.LinkedStreamIds,
+                    Metadata = evtMeta
                 });
             }
 
@@ -245,10 +270,11 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 Kind = ExternalResourceKind.AudioBank,
                 FilePath = input.FilePath,
                 RelativePath = input.RelativePath,
-                FileSizeBytes = rawData.Length,
+                FileSizeBytes = sourceSize,
                 DetectionConfidence = detection.IsMatch ? detection.Confidence : 0.9,
                 IsEncrypted = anyEncrypted,
                 ProtectionStatus = anyEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
+                CompanionPaths = parsed.CompanionPaths,
                 Streams = streams,
                 Events = events,
                 Metadata = parsed.Metadata,
@@ -311,8 +337,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 };
             }
 
-            byte[]? rawData = LoadInputBytes(input, limits, out string? loadError);
-            if (rawData == null)
+            using Stream? containerStream = OpenInputStream(input, limits, out _, out string? loadError);
+            if (containerStream == null)
             {
                 return new ExternalDecodeResult
                 {
@@ -325,7 +351,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             FmodSubsoundInfo? subsound = TryBuildSubsoundFromMetadata(stream);
             if (subsound == null)
             {
-                var parsed = FmodBankParser.Parse(rawData, limits);
+                var parsed = FmodBankParser.Parse(containerStream, limits, bankFilePath: null, explicitCompanionPaths: null, cancellationToken);
                 for (int i = 0; i < parsed.Subsounds.Count; i++)
                 {
                     if (string.Equals(parsed.Subsounds[i].Id, stream.Id, StringComparison.Ordinal))
@@ -346,7 +372,15 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 };
             }
 
-            var output = FmodBankParser.DecodeSubsound(rawData, subsound);
+            using var outMs = new MemoryStream();
+            var output = FmodBankParser.DecodeSubsoundToStream(
+                containerStream,
+                subsound,
+                outMs,
+                maxDurationSeconds: options?.MaxDurationSeconds,
+                injectSmplLoopChunk: true,
+                cancellationToken: cancellationToken);
+
             if (!output.Success)
             {
                 return new ExternalDecodeResult
@@ -366,7 +400,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 };
             }
 
-            limits.EnsureWithinDecompressedSizeLimit(output.Data.Length, subsound.PayloadSizeBytes, $"FMOD stream {stream.Id}");
+            byte[] outBytes = outMs.ToArray();
+            limits.EnsureWithinDecompressedSizeLimit(outBytes.Length, subsound.PayloadSizeBytes, $"FMOD stream {stream.Id}");
 
             var decodeDiagnostics = new List<ExternalDiagnostic>();
             if (!string.IsNullOrEmpty(output.Diagnostic))
@@ -380,10 +415,10 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
             int sampleRate = stream.SampleRate;
             int channels = stream.Channels;
-            int bitsPerSample = stream.BitsPerSample > 0 ? stream.BitsPerSample : 16;
-            double duration = stream.DurationSeconds;
+            int bitsPerSample = output.OutputFormat == "WAV" ? 16 : (stream.BitsPerSample > 0 ? stream.BitsPerSample : 16);
+            double duration = output.DurationSeconds > 0 ? output.DurationSeconds : stream.DurationSeconds;
 
-            if (output.OutputFormat == "WAV" && AudioMetadataExporter.TryInspectWav(output.Data, out var wavInfo))
+            if (output.OutputFormat == "WAV" && AudioMetadataExporter.TryInspectWav(outBytes, out var wavInfo))
             {
                 sampleRate = wavInfo.SampleRate;
                 channels = wavInfo.Channels;
@@ -395,16 +430,17 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             {
                 Success = true,
                 StreamId = stream.Id,
-                WavBytes = output.Data,
+                WavBytes = outBytes,
                 SampleRate = sampleRate,
                 Channels = channels,
                 BitsPerSample = bitsPerSample,
                 DurationSeconds = duration,
+                IsTruncated = output.IsTruncated,
                 Diagnostics = decodeDiagnostics
             };
         }
 
-        private static FmodSubsoundInfo? TryBuildSubsoundFromMetadata(ExternalStreamDescriptor stream)
+        internal static FmodSubsoundInfo? TryBuildSubsoundFromMetadata(ExternalStreamDescriptor stream)
         {
             if (stream.Metadata == null
                 || !stream.Metadata.TryGetValue("fsbOffset", out var offStr)
@@ -415,8 +451,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 return null;
             }
 
-            if (!int.TryParse(offStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int fsbOffset)
-                || !int.TryParse(lenStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int fsbLength)
+            if (!long.TryParse(offStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long fsbOffset)
+                || !long.TryParse(lenStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long fsbLength)
                 || !int.TryParse(subStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int subIdx)
                 || !uint.TryParse(codecStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint codecId))
             {
@@ -429,14 +465,30 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 int.TryParse(fsbIdxStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out fsbIdx);
             }
 
+            long sampleDataOffset = -1;
+            if (stream.Metadata.TryGetValue("sampleDataOffset", out var sampleOffStr))
+            {
+                long.TryParse(sampleOffStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out sampleDataOffset);
+            }
+
+            uint? vorbisCrc = null;
+            if (stream.Metadata.TryGetValue("vorbisSetupCrc", out var crcStr)
+                && uint.TryParse(crcStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint parsedCrc))
+            {
+                vorbisCrc = parsedCrc;
+            }
+
             return new FmodSubsoundInfo
             {
                 Id = stream.Id,
                 Name = stream.Name,
                 FsbIndex = fsbIdx,
                 SubsoundIndex = subIdx,
-                FsbOffsetInContainer = fsbOffset,
-                FsbLength = fsbLength,
+                FsbOffsetInContainer = (int)Math.Min(fsbOffset, int.MaxValue),
+                FsbLength = (int)Math.Min(fsbLength, int.MaxValue),
+                FsbOffsetInContainerLong = fsbOffset,
+                FsbLengthLong = fsbLength,
+                SampleDataOffsetInContainer = sampleDataOffset,
                 Codec = (UnityAudioCodec)codecId,
                 CodecName = stream.Codec,
                 Channels = stream.Channels,
@@ -448,28 +500,295 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 LoopEndSample = stream.LoopEnd.HasValue && stream.LoopEnd.Value >= 0 ? (uint)stream.LoopEnd.Value : null,
                 IsEncrypted = stream.IsEncrypted,
                 IsDecodable = stream.IsDecodable,
-                PayloadSizeBytes = stream.SizeBytes
+                PayloadSizeBytes = stream.SizeBytes,
+                VorbisSetupCrc = vorbisCrc
             };
         }
 
-        private static byte[]? LoadInputBytes(ExternalDiscoveryInput input, ExternalResourceLimits limits, out string? error)
+        internal static Stream? OpenInputStream(
+            ExternalDiscoveryInput input,
+            ExternalResourceLimits limits,
+            out long length,
+            out string? error)
         {
             error = null;
+            length = 0;
+
             if (!string.IsNullOrWhiteSpace(input.FilePath) && File.Exists(input.FilePath))
             {
                 var info = new FileInfo(input.FilePath);
                 limits.EnsureWithinSizeLimit(info.Length, input.FileName);
-                return File.ReadAllBytes(input.FilePath);
+                length = info.Length;
+                return new FileStream(input.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024);
             }
 
             if (input.HeaderSignatureBytes.Length > 0)
             {
                 limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
-                return input.HeaderSignatureBytes.ToArray();
+                length = input.HeaderSignatureBytes.Length;
+                return new MemoryStream(input.HeaderSignatureBytes.ToArray(), writable: false);
             }
 
             error = $"FMOD input file not found: '{input.FilePath}'.";
             return null;
+        }
+
+        private static IReadOnlyList<string>? ExtractExplicitCompanions(ExternalDiscoveryInput input)
+        {
+            if (input.Metadata == null || input.Metadata.Count == 0)
+            {
+                return null;
+            }
+
+            List<string>? list = null;
+            if (input.Metadata.TryGetValue("fmod.stringsBankPath", out var sb) && !string.IsNullOrWhiteSpace(sb))
+            {
+                (list ??= new List<string>(2)).Add(sb);
+            }
+            if (input.Metadata.TryGetValue("fmod.guidsTxtPath", out var gt) && !string.IsNullOrWhiteSpace(gt))
+            {
+                (list ??= new List<string>(2)).Add(gt);
+            }
+            return list;
+        }
+    }
+
+    internal sealed class FmodResourceExporter : IExternalResourceExporter
+    {
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
+        };
+
+        private readonly FmodAudioModule _module;
+
+        public FmodResourceExporter(FmodAudioModule module)
+        {
+            _module = module;
+        }
+
+        public ExternalExportResult Export(
+            ExternalDiscoveryInput input,
+            ExternalResourceDescriptor descriptor,
+            string outputDirectory,
+            ExternalExportOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(descriptor);
+
+            if (string.IsNullOrWhiteSpace(outputDirectory))
+            {
+                return new ExternalExportResult
+                {
+                    Success = false,
+                    ErrorMessage = "Output directory cannot be empty."
+                };
+            }
+
+            options ??= new ExternalExportOptions();
+            var limits = options.Limits ?? ExternalResourceLimits.Default;
+            string fullRoot = Path.GetFullPath(outputDirectory);
+            Directory.CreateDirectory(fullRoot);
+
+            var reservedPaths = SafePathValidator.CreateReservedPathSet();
+            var exportedEntries = new List<ExternalExportedStreamEntry>(descriptor.Streams.Count);
+            var diagnostics = new List<ExternalDiagnostic>();
+
+            using Stream? containerStream = FmodAudioModule.OpenInputStream(input, limits, out _, out string? loadError);
+            if (containerStream == null)
+            {
+                return new ExternalExportResult
+                {
+                    Success = false,
+                    OutputDirectory = fullRoot,
+                    ErrorMessage = loadError ?? $"FMOD source file not found: '{input.FilePath}'."
+                };
+            }
+
+            FmodBankParseResult? fallbackParsed = null;
+
+            for (int i = 0; i < descriptor.Streams.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var stream = descriptor.Streams[i];
+
+                if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+                {
+                    string reason = $"Protected stream ({stream.ProtectionStatus}) was not decoded or exported.";
+                    diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = stream.Id,
+                        StreamName = stream.Name,
+                        Codec = stream.Codec,
+                        Exported = false,
+                        SkippedReason = reason
+                    });
+                    continue;
+                }
+
+                if (!stream.IsDecodable || !_module.CanDecodeCodec(stream.Codec))
+                {
+                    string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
+                        ? stream.UnsupportedReason
+                        : $"Codec '{stream.Codec}' is not decodable.";
+                    diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_UNSUPPORTED_CODEC", ExternalDiagnosticSeverity.Loss, reason, stream.Id));
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = stream.Id,
+                        StreamName = stream.Name,
+                        Codec = stream.Codec,
+                        Exported = false,
+                        SkippedReason = reason
+                    });
+                    continue;
+                }
+
+                FmodSubsoundInfo? subsound = FmodAudioModule.TryBuildSubsoundFromMetadata(stream);
+                if (subsound == null)
+                {
+                    fallbackParsed ??= FmodBankParser.Parse(containerStream, limits, bankFilePath: null, explicitCompanionPaths: null, cancellationToken);
+                    for (int s = 0; s < fallbackParsed.Subsounds.Count; s++)
+                    {
+                        if (string.Equals(fallbackParsed.Subsounds[s].Id, stream.Id, StringComparison.Ordinal))
+                        {
+                            subsound = fallbackParsed.Subsounds[s];
+                            break;
+                        }
+                    }
+                }
+
+                if (subsound == null)
+                {
+                    string reason = $"FMOD stream '{stream.Id}' was not found in container.";
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = stream.Id,
+                        StreamName = stream.Name,
+                        Codec = stream.Codec,
+                        Exported = false,
+                        SkippedReason = reason
+                    });
+                    continue;
+                }
+
+                string ext = subsound.Codec == UnityAudioCodec.Vorbis ? ".ogg" : ".wav";
+                string rawStem = !string.IsNullOrWhiteSpace(stream.Name)
+                    ? stream.Name
+                    : (!string.IsNullOrWhiteSpace(stream.Id) ? stream.Id : $"stream_{i:D4}");
+                string safeFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(rawStem) + ext;
+                string targetPath = options.OverwriteExisting
+                    ? SafePathValidator.ResolveSafeOutputPath(fullRoot, safeFileName)
+                    : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, safeFileName, reservedPaths, checkExistingOnDisk: true);
+
+                FmodStreamDecodeResult decodeRes;
+                try
+                {
+                    using var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
+                    decodeRes = FmodBankParser.DecodeSubsoundToStream(
+                        containerStream,
+                        subsound,
+                        outFs,
+                        maxDurationSeconds: null,
+                        injectSmplLoopChunk: options.InjectWavSmplLoopChunk,
+                        cancellationToken: cancellationToken);
+                }
+                catch
+                {
+                    TryDeleteQuietly(targetPath);
+                    throw;
+                }
+
+                if (!decodeRes.Success || decodeRes.BytesWritten <= 0)
+                {
+                    TryDeleteQuietly(targetPath);
+                    string reason = decodeRes.Diagnostic ?? $"Decode failed for stream '{stream.Name}'.";
+                    diagnostics.Add(new ExternalDiagnostic("FMOD_DECODE_FAILED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = stream.Id,
+                        StreamName = stream.Name,
+                        Codec = stream.Codec,
+                        Exported = false,
+                        SkippedReason = reason
+                    });
+                    continue;
+                }
+
+                limits.EnsureWithinDecompressedSizeLimit(decodeRes.BytesWritten, subsound.PayloadSizeBytes, $"FMOD stream {stream.Id}");
+
+                if (!string.IsNullOrWhiteSpace(decodeRes.Diagnostic))
+                {
+                    diagnostics.Add(new ExternalDiagnostic("FMOD_DECODE_NOTE", ExternalDiagnosticSeverity.Info, decodeRes.Diagnostic, stream.Id));
+                }
+
+                exportedEntries.Add(new ExternalExportedStreamEntry
+                {
+                    StreamId = stream.Id,
+                    StreamName = stream.Name,
+                    Codec = stream.Codec,
+                    Exported = true,
+                    OutputPath = targetPath,
+                    LoopChunkWritten = decodeRes.SmplChunkWritten,
+                    OutputSizeBytes = decodeRes.BytesWritten
+                });
+            }
+
+            string? metadataSidecarPath = null;
+            if (options.WriteMetadataSidecar)
+            {
+                string baseName = !string.IsNullOrWhiteSpace(descriptor.DisplayName)
+                    ? descriptor.DisplayName
+                    : Path.GetFileNameWithoutExtension(descriptor.FilePath);
+                if (string.IsNullOrWhiteSpace(baseName))
+                {
+                    baseName = "external_resource";
+                }
+
+                string sidecarFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(baseName) + ".metadata.json";
+                metadataSidecarPath = options.OverwriteExisting
+                    ? SafePathValidator.ResolveSafeOutputPath(fullRoot, sidecarFileName)
+                    : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, sidecarFileName, reservedPaths, checkExistingOnDisk: true);
+
+                var payload = new
+                {
+                    schemaVersion = 1,
+                    resource = descriptor,
+                    exportedStreams = exportedEntries,
+                    diagnostics
+                };
+                string json = JsonSerializer.Serialize(payload, JsonOptions)
+                    .Replace("\r\n", "\n")
+                    .Replace("\r", "\n");
+                File.WriteAllText(metadataSidecarPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            }
+
+            return new ExternalExportResult
+            {
+                Success = true,
+                OutputDirectory = fullRoot,
+                MetadataSidecarPath = metadataSidecarPath,
+                Streams = exportedEntries,
+                Diagnostics = diagnostics
+            };
+        }
+
+        private static void TryDeleteQuietly(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+            }
         }
     }
 }

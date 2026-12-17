@@ -92,7 +92,8 @@ namespace AssetStudio.ExternalMiddleware
             options ??= new ExternalPreviewOptions();
             var limits = options.Limits ?? ExternalResourceLimits.Default;
 
-            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+            bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
+            if (isProtected && !options.DecryptionKey.HasValue)
             {
                 return new ExternalPreviewResult
                 {
@@ -111,7 +112,7 @@ namespace AssetStudio.ExternalMiddleware
                 };
             }
 
-            if (!stream.IsDecodable || !_decoder.CanDecodeCodec(stream.Codec))
+            if ((!stream.IsDecodable && !options.DecryptionKey.HasValue) || !_decoder.CanDecodeCodec(stream.Codec))
             {
                 string reason = string.IsNullOrWhiteSpace(stream.UnsupportedReason)
                     ? $"Codec '{stream.Codec}' is not decodable by this module."
@@ -143,7 +144,8 @@ namespace AssetStudio.ExternalMiddleware
                 new ExternalDecodeOptions
                 {
                     Limits = limits,
-                    MaxDurationSeconds = maxDuration
+                    MaxDurationSeconds = maxDuration,
+                    DecryptionKey = options.DecryptionKey
                 },
                 cancellationToken);
 
@@ -480,7 +482,8 @@ namespace AssetStudio.ExternalMiddleware
                 cancellationToken.ThrowIfCancellationRequested();
                 var stream = descriptor.Streams[i];
 
-                if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+                bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
+                if (isProtected && !options.DecryptionKey.HasValue)
                 {
                     string reason = $"Protected stream ({stream.ProtectionStatus}) was not decoded or exported.";
                     diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
@@ -495,7 +498,7 @@ namespace AssetStudio.ExternalMiddleware
                     continue;
                 }
 
-                if (!stream.IsDecodable || _decoder == null || !_decoder.CanDecodeCodec(stream.Codec))
+                if ((!stream.IsDecodable && !options.DecryptionKey.HasValue) || _decoder == null || !_decoder.CanDecodeCodec(stream.Codec))
                 {
                     string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
                         ? stream.UnsupportedReason
@@ -515,7 +518,11 @@ namespace AssetStudio.ExternalMiddleware
                 var decoded = _decoder.DecodeStream(
                     input,
                     stream,
-                    new ExternalDecodeOptions { Limits = limits },
+                    new ExternalDecodeOptions
+                    {
+                        Limits = limits,
+                        DecryptionKey = options.DecryptionKey
+                    },
                     cancellationToken);
 
                 if (decoded.Diagnostics.Count > 0)

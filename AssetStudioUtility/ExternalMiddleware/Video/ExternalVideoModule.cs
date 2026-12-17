@@ -54,6 +54,41 @@ namespace AssetStudio.ExternalMiddleware.Video
 
         public IExternalVideoStreamExtractor StreamExtractor { get; }
         public IExternalVideoDecoder VideoDecoder { get; }
+
+        public static bool SupportsUsmAudioPreview(ExternalResourceDescriptor resource, ExternalStreamDescriptor stream)
+        {
+            if (resource == null || stream == null)
+            {
+                return false;
+            }
+
+            if (!string.Equals(resource.FormatId, CriUsmFormatId, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!stream.Metadata.TryGetValue("trackKind", out string? trackKind)
+                || !string.Equals(trackKind, nameof(VideoTrackKind.Audio), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return stream.Codec.Equals("ADX", StringComparison.OrdinalIgnoreCase)
+                || stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase)
+                || stream.Codec.Equals("PCM", StringComparison.OrdinalIgnoreCase)
+                || stream.Codec.Equals("WAV", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public ExternalPreviewResult CreateUsmAudioPreview(
+            ExternalDiscoveryInput input,
+            ExternalStreamDescriptor? stream = null,
+            ExternalPreviewOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            return CriUsmParser.CreateAudioPreview(input.FilePath, stream?.Id, options, cancellationToken);
+        }
     }
 
     internal sealed class ExternalVideoResourceDetector : IExternalResourceDetector
@@ -284,6 +319,19 @@ namespace AssetStudio.ExternalMiddleware.Video
             if (CriUsmParser.IsUsmHeader(header))
             {
                 var doc = CriUsmParser.Inspect(fs, input.FilePath, limits, cancellationToken);
+                var cueEvents = new List<ExternalEventDescriptor>(doc.Cues.Count);
+                for (int i = 0; i < doc.Cues.Count; i++)
+                {
+                    var cue = doc.Cues[i];
+                    cueEvents.Add(new ExternalEventDescriptor
+                    {
+                        Id = $"usm_cue_{cue.CueId}",
+                        Name = cue.Name,
+                        Path = $"usm/{Path.GetFileNameWithoutExtension(input.FilePath)}/{cue.Name}",
+                        Metadata = cue.Metadata
+                    });
+                }
+
                 videoMeta = new VideoContainerMetadata
                 {
                     FormatId = ExternalVideoModule.CriUsmFormatId,
@@ -294,6 +342,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                     IsEncrypted = doc.IsEncrypted,
                     ProtectionStatus = doc.ProtectionStatus,
                     Tracks = doc.Tracks,
+                    Events = cueEvents,
                     Metadata = doc.Metadata,
                     Diagnostics = doc.Diagnostics
                 };
@@ -352,6 +401,16 @@ namespace AssetStudio.ExternalMiddleware.Video
                 if (trk.TotalFrames > 0) streamMeta["totalFrames"] = trk.TotalFrames.ToString(CultureInfo.InvariantCulture);
                 if (trk.ChunkCount > 0) streamMeta["chunkCount"] = trk.ChunkCount.ToString(CultureInfo.InvariantCulture);
                 if (!string.IsNullOrWhiteSpace(trk.Language)) streamMeta["language"] = trk.Language;
+                if (string.Equals(meta.FormatId, ExternalVideoModule.CriUsmFormatId, StringComparison.OrdinalIgnoreCase)
+                    && trk.Kind == VideoTrackKind.Audio
+                    && (trk.Codec.Equals("ADX", StringComparison.OrdinalIgnoreCase)
+                        || trk.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                        || trk.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase)
+                        || trk.Codec.Equals("PCM", StringComparison.OrdinalIgnoreCase)
+                        || trk.Codec.Equals("WAV", StringComparison.OrdinalIgnoreCase)))
+                {
+                    streamMeta["audioPreviewSupported"] = "true";
+                }
 
                 streams.Add(new ExternalStreamDescriptor
                 {
@@ -400,6 +459,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                 IsEncrypted = meta.IsEncrypted,
                 ProtectionStatus = meta.ProtectionStatus,
                 Streams = streams,
+                Events = meta.Events,
                 Metadata = resourceMeta,
                 Diagnostics = diagnostics
             };

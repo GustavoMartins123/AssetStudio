@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -506,7 +507,54 @@ public sealed class ExternalMiddlewareUseCases
         ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(stream);
 
+        if (IsCriUsmContainer(descriptor) && ExternalVideoModule.SupportsUsmAudioPreview(descriptor, stream))
+        {
+            return CriUsmParser.CreateAudioPreview(descriptor.FilePath, stream.Id, options, cancellationToken);
+        }
+
         return _registry.CreatePreview(descriptor, stream, options, cancellationToken);
+    }
+
+    public VideoStreamExtractionResult DemuxVideoResource(
+        ExternalResourceDescriptor descriptor,
+        string outputDirectory,
+        VideoStreamExtractionOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (string.IsNullOrWhiteSpace(outputDirectory))
+        {
+            return new VideoStreamExtractionResult
+            {
+                Success = false,
+                ErrorMessage = "Output directory cannot be empty."
+            };
+        }
+
+        if (string.IsNullOrWhiteSpace(descriptor.FilePath) || !File.Exists(descriptor.FilePath))
+        {
+            return new VideoStreamExtractionResult
+            {
+                Success = false,
+                OutputDirectory = Path.GetFullPath(outputDirectory),
+                ErrorMessage = $"Video source file not found: '{descriptor.FilePath}'."
+            };
+        }
+
+        var extractor = ResolveVideoStreamExtractor();
+        if (!extractor.CanExtractFormat(descriptor.FormatId) && !IsCriUsmContainer(descriptor))
+        {
+            return new VideoStreamExtractionResult
+            {
+                Success = false,
+                OutputDirectory = Path.GetFullPath(outputDirectory),
+                ErrorMessage = $"Elementary stream demuxing is not supported for format '{descriptor.FormatId}'."
+            };
+        }
+
+        return extractor.ExtractStreams(descriptor.FilePath, outputDirectory, options, cancellationToken);
     }
 
     public ExternalVideoPreviewResult PrepareVideoPreviewFile(
@@ -1176,7 +1224,9 @@ public sealed class ExternalMiddlewareUseCases
                 Limits = options.Limits,
                 OverwriteExisting = options.OverwriteExisting,
                 TrackIds = trackIds,
-                WriteMetadataSidecar = options.WriteMetadataSidecar
+                WriteMetadataSidecar = options.WriteMetadataSidecar,
+                DecodeAudioToWav = options.DecodeVideoAudioToWav,
+                DecryptionKey = options.DecryptionKey
             },
             cancellationToken);
 
@@ -1194,6 +1244,21 @@ public sealed class ExternalMiddlewareUseCases
                 OutputSizeBytes = track.OutputSizeBytes,
                 SkippedReason = track.SkippedReason
             });
+
+            if (track.Extracted
+                && !string.IsNullOrWhiteSpace(track.DecodedAudioOutputPath)
+                && track.DecodedAudioSizeBytes > 0)
+            {
+                streamEntries.Add(new ExternalExportedStreamEntry
+                {
+                    StreamId = track.TrackId + "_wav",
+                    StreamName = track.TrackId + "_wav",
+                    Codec = "WAV",
+                    Exported = true,
+                    OutputPath = track.DecodedAudioOutputPath,
+                    OutputSizeBytes = track.DecodedAudioSizeBytes
+                });
+            }
         }
 
         return new ExternalExportResult
@@ -1287,6 +1352,34 @@ public sealed class ExternalMiddlewareUseCases
                 continue;
             }
 
+            if (stream.Metadata.TryGetValue("companionWemPath", out var compWemPath)
+                && !string.IsNullOrWhiteSpace(compWemPath))
+            {
+                if (!File.Exists(compWemPath))
+                {
+                    string reason = $"Companion external WEM file not found: '{compWemPath}'.";
+                    diagnostics.Add(new ExternalDiagnostic("EXT_RAW_COMPANION_MISSING", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                    exportedEntries.Add(CreateSkippedEntry(stream, reason));
+                    continue;
+                }
+
+                using var compFs = new FileStream(compWemPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536);
+                limits.EnsureWithinSizeLimit(compFs.Length, stream.Id);
+                string compStem = BuildSafeStreamStem(stream, i);
+                string compTarget = ResolveSafeExportPath(fullRoot, compStem + ".wem", options.OverwriteExisting, reservedPaths);
+                CopyFileSlice(compFs, 0, compFs.Length, compTarget, cancellationToken);
+                exportedEntries.Add(new ExternalExportedStreamEntry
+                {
+                    StreamId = stream.Id,
+                    StreamName = stream.Name,
+                    Codec = stream.Codec,
+                    Exported = true,
+                    OutputPath = compTarget,
+                    OutputSizeBytes = compFs.Length
+                });
+                continue;
+            }
+
             long offset = stream.OffsetBytes;
             long length = stream.SizeBytes;
             if (stream.Metadata.TryGetValue("wemOffset", out var offStr)
@@ -1333,110 +1426,155 @@ public sealed class ExternalMiddlewareUseCases
         List<ExternalDiagnostic> diagnostics,
         CancellationToken cancellationToken)
     {
-        byte[]? embeddedAwb = null;
-        bool loadedEmbeddedAwb = false;
+        var openFiles = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+        long resolvedEmbeddedAwbOffset = -1;
+        long resolvedEmbeddedAwbSize = -1;
+        bool probedEmbeddedAwb = false;
 
-        for (int i = 0; i < descriptor.Streams.Count; i++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var stream = descriptor.Streams[i];
-
-            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+            for (int i = 0; i < descriptor.Streams.Count; i++)
             {
-                string reason = $"Protected stream ({stream.ProtectionStatus}) was not exported.";
-                diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
-                exportedEntries.Add(CreateSkippedEntry(stream, reason));
-                continue;
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                var stream = descriptor.Streams[i];
 
-            if (stream.SizeBytes <= 0 || stream.OffsetBytes < 0)
-            {
-                string reason = $"CRIWARE stream '{stream.Id}' has no raw payload slice.";
-                diagnostics.Add(new ExternalDiagnostic("EXT_RAW_SLICE_INVALID", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
-                exportedEntries.Add(CreateSkippedEntry(stream, reason));
-                continue;
-            }
-
-            limits.EnsureWithinSizeLimit(stream.SizeBytes, stream.Name);
-            string ext = GetCriwareRawExtension(stream.Codec);
-            string stem = BuildSafeStreamStem(stream, i);
-            stream.Metadata.TryGetValue("awbSource", out string? awbSource);
-
-            if (string.Equals(awbSource, nameof(CriAwbSourceKind.Embedded), StringComparison.OrdinalIgnoreCase))
-            {
-                if (!loadedEmbeddedAwb)
+                if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
                 {
-                    loadedEmbeddedAwb = true;
-                    byte[] acbBytes = File.ReadAllBytes(descriptor.FilePath);
-                    var rootTable = CriUtfTableReader.Read(acbBytes, limits, currentDepth: 0);
-                    if (rootTable.Rows.Count > 0 && rootTable.Rows[0].TryGetBytes("AwbFile", out byte[] parsedAwb))
-                    {
-                        embeddedAwb = parsedAwb;
-                    }
+                    string reason = $"Protected stream ({stream.ProtectionStatus}) was not exported.";
+                    diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                    exportedEntries.Add(CreateSkippedEntry(stream, reason));
+                    continue;
                 }
 
-                if (embeddedAwb == null || stream.OffsetBytes + stream.SizeBytes > embeddedAwb.Length)
+                if (stream.SizeBytes <= 0 || stream.OffsetBytes < 0)
                 {
-                    string reason = $"Embedded AWB payload slice for '{stream.Id}' is unavailable or out of bounds.";
+                    string reason = $"CRIWARE stream '{stream.Id}' has no raw payload slice.";
                     diagnostics.Add(new ExternalDiagnostic("EXT_RAW_SLICE_INVALID", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
                     exportedEntries.Add(CreateSkippedEntry(stream, reason));
                     continue;
                 }
 
-                string targetPath = ResolveSafeExportPath(fullRoot, stem + ext, options.OverwriteExisting, reservedPaths);
-                using (var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                limits.EnsureWithinSizeLimit(stream.SizeBytes, stream.Name);
+                string ext = GetCriwareRawExtension(stream.Codec);
+                string stem = BuildSafeStreamStem(stream, i);
+                stream.Metadata.TryGetValue("awbSource", out string? awbSource);
+
+                if (string.Equals(awbSource, nameof(CriAwbSourceKind.Embedded), StringComparison.OrdinalIgnoreCase))
                 {
-                    outFs.Write(embeddedAwb, (int)stream.OffsetBytes, (int)stream.SizeBytes);
+                    if (!openFiles.TryGetValue(descriptor.FilePath, out var acbFs))
+                    {
+                        acbFs = new FileStream(descriptor.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+                        openFiles[descriptor.FilePath] = acbFs;
+                    }
+
+                    long embOff = -1;
+                    long embSize = -1;
+                    if (stream.Metadata.TryGetValue("embeddedAwbFileOffset", out string? offStr)
+                        && long.TryParse(offStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedOff)
+                        && parsedOff >= 0)
+                    {
+                        embOff = parsedOff;
+                        if (stream.Metadata.TryGetValue("embeddedAwbFileSize", out string? szStr)
+                            && long.TryParse(szStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSz)
+                            && parsedSz > 0)
+                        {
+                            embSize = parsedSz;
+                        }
+                    }
+                    else
+                    {
+                        if (!probedEmbeddedAwb)
+                        {
+                            probedEmbeddedAwb = true;
+                            acbFs.Seek(0, SeekOrigin.Begin);
+                            var captured = new Dictionary<string, (long FileOffset, long Length)>(StringComparer.OrdinalIgnoreCase);
+                            var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "AwbFile" };
+                            CriUtfTableReader.Read(acbFs, limits, skip, captured, currentDepth: 0);
+                            if (captured.TryGetValue("AwbFile", out var range) && range.Length > 0)
+                            {
+                                resolvedEmbeddedAwbOffset = range.FileOffset;
+                                resolvedEmbeddedAwbSize = range.Length;
+                            }
+                        }
+
+                        embOff = resolvedEmbeddedAwbOffset;
+                        embSize = resolvedEmbeddedAwbSize;
+                    }
+
+                    if (embOff < 0
+                        || (embSize > 0 && stream.OffsetBytes + stream.SizeBytes > embSize)
+                        || embOff + stream.OffsetBytes + stream.SizeBytes > acbFs.Length)
+                    {
+                        string reason = $"Embedded AWB payload slice for '{stream.Id}' is unavailable or out of bounds.";
+                        diagnostics.Add(new ExternalDiagnostic("EXT_RAW_SLICE_INVALID", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                        exportedEntries.Add(CreateSkippedEntry(stream, reason));
+                        continue;
+                    }
+
+                    string targetPath = ResolveSafeExportPath(fullRoot, stem + ext, options.OverwriteExisting, reservedPaths);
+                    CopyFileSlice(acbFs, embOff + stream.OffsetBytes, stream.SizeBytes, targetPath, cancellationToken);
+
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = stream.Id,
+                        StreamName = stream.Name,
+                        Codec = stream.Codec,
+                        Exported = true,
+                        OutputPath = targetPath,
+                        OutputSizeBytes = stream.SizeBytes
+                    });
+                    continue;
                 }
 
+                string sourceFile = descriptor.FilePath;
+                if (string.Equals(awbSource, nameof(CriAwbSourceKind.ExternalCompanion), StringComparison.OrdinalIgnoreCase)
+                    && stream.Metadata.TryGetValue("companionAwbPath", out string? companionPath)
+                    && !string.IsNullOrWhiteSpace(companionPath))
+                {
+                    sourceFile = companionPath;
+                }
+
+                if (!File.Exists(sourceFile))
+                {
+                    string reason = $"Companion AWB source file not found: '{sourceFile}'.";
+                    diagnostics.Add(new ExternalDiagnostic("EXT_RAW_COMPANION_MISSING", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                    exportedEntries.Add(CreateSkippedEntry(stream, reason));
+                    continue;
+                }
+
+                if (!openFiles.TryGetValue(sourceFile, out var srcFs))
+                {
+                    srcFs = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+                    openFiles[sourceFile] = srcFs;
+                }
+
+                if (stream.OffsetBytes + stream.SizeBytes > srcFs.Length)
+                {
+                    string reason = $"AWB payload slice for '{stream.Id}' exceeds source file length.";
+                    diagnostics.Add(new ExternalDiagnostic("EXT_RAW_SLICE_INVALID", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                    exportedEntries.Add(CreateSkippedEntry(stream, reason));
+                    continue;
+                }
+
+                string outPath = ResolveSafeExportPath(fullRoot, stem + ext, options.OverwriteExisting, reservedPaths);
+                CopyFileSlice(srcFs, stream.OffsetBytes, stream.SizeBytes, outPath, cancellationToken);
                 exportedEntries.Add(new ExternalExportedStreamEntry
                 {
                     StreamId = stream.Id,
                     StreamName = stream.Name,
                     Codec = stream.Codec,
                     Exported = true,
-                    OutputPath = targetPath,
+                    OutputPath = outPath,
                     OutputSizeBytes = stream.SizeBytes
                 });
-                continue;
             }
-
-            string sourceFile = descriptor.FilePath;
-            if (string.Equals(awbSource, nameof(CriAwbSourceKind.ExternalCompanion), StringComparison.OrdinalIgnoreCase)
-                && stream.Metadata.TryGetValue("companionAwbPath", out string? companionPath)
-                && !string.IsNullOrWhiteSpace(companionPath))
+        }
+        finally
+        {
+            foreach (var fs in openFiles.Values)
             {
-                sourceFile = companionPath;
+                fs.Dispose();
             }
-
-            if (!File.Exists(sourceFile))
-            {
-                string reason = $"Companion AWB source file not found: '{sourceFile}'.";
-                diagnostics.Add(new ExternalDiagnostic("EXT_RAW_COMPANION_MISSING", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
-                exportedEntries.Add(CreateSkippedEntry(stream, reason));
-                continue;
-            }
-
-            using var srcFs = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            if (stream.OffsetBytes + stream.SizeBytes > srcFs.Length)
-            {
-                string reason = $"AWB payload slice for '{stream.Id}' exceeds source file length.";
-                diagnostics.Add(new ExternalDiagnostic("EXT_RAW_SLICE_INVALID", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
-                exportedEntries.Add(CreateSkippedEntry(stream, reason));
-                continue;
-            }
-
-            string outPath = ResolveSafeExportPath(fullRoot, stem + ext, options.OverwriteExisting, reservedPaths);
-            CopyFileSlice(srcFs, stream.OffsetBytes, stream.SizeBytes, outPath, cancellationToken);
-            exportedEntries.Add(new ExternalExportedStreamEntry
-            {
-                StreamId = stream.Id,
-                StreamName = stream.Name,
-                Codec = stream.Codec,
-                Exported = true,
-                OutputPath = outPath,
-                OutputSizeBytes = stream.SizeBytes
-            });
         }
     }
 
@@ -1943,22 +2081,30 @@ public sealed class ExternalMiddlewareUseCases
         CancellationToken cancellationToken)
     {
         source.Seek(offset, SeekOrigin.Begin);
-        byte[] buffer = new byte[(int)Math.Min(length, 64 * 1024)];
+        int bufLen = (int)Math.Min(Math.Max(length, 1L), 64 * 1024);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufLen);
         long remaining = length;
 
-        using var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
-        while (remaining > 0)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            int toRead = (int)Math.Min(remaining, buffer.Length);
-            int read = source.Read(buffer, 0, toRead);
-            if (read <= 0)
+            using var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+            while (remaining > 0)
             {
-                throw new EndOfStreamException("Unexpected end of file while exporting raw external middleware slice.");
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                int toRead = (int)Math.Min(remaining, buffer.Length);
+                int read = source.Read(buffer, 0, toRead);
+                if (read <= 0)
+                {
+                    throw new EndOfStreamException("Unexpected end of file while exporting raw external middleware slice.");
+                }
 
-            dst.Write(buffer, 0, read);
-            remaining -= read;
+                dst.Write(buffer, 0, read);
+                remaining -= read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

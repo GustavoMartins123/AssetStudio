@@ -1,8 +1,11 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
+using System.Threading;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.ExternalMiddleware.Wwise
@@ -14,6 +17,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         MsAdpcm = 0x0002,
         IeeeFloat = 0x0003,
         ImaAdpcm = 0x0011,
+        XboxImaAdpcm = 0x0069,
         Xma2 = 0x0166,
         OpusNx = 0x3040,
         Opus = 0x3041,
@@ -49,6 +53,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public bool IsDecodable { get; init; }
         public int DataOffset { get; init; }
         public int DataLength { get; init; }
+        public long DataOffsetLong { get; init; }
+        public long DataLengthLong { get; init; }
         public IReadOnlyList<string> ChunkIds { get; init; } = Array.Empty<string>();
         public string? Diagnostic { get; init; }
     }
@@ -65,8 +71,23 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public string? Diagnostic { get; init; }
     }
 
+    public sealed class WwiseStreamDecodeResult
+    {
+        public bool Success { get; init; }
+        public string OutputExtension { get; init; } = string.Empty;
+        public string OutputFormat { get; init; } = string.Empty;
+        public long BytesWritten { get; init; }
+        public long DecodedSamplesPerChannel { get; init; }
+        public bool SmplChunkWritten { get; init; }
+        public bool IsTruncated { get; init; }
+        public double DurationSeconds { get; init; }
+        public string? Diagnostic { get; init; }
+    }
+
     public static class WwiseWemParser
     {
+        private const int StreamBufferSize = 64 * 1024;
+
         private static readonly int[] ImaStepTable = new int[89]
         {
             7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
@@ -113,6 +134,18 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         private static int ReadI32(ReadOnlySpan<byte> span, bool littleEndian) =>
             littleEndian ? BinaryPrimitives.ReadInt32LittleEndian(span) : BinaryPrimitives.ReadInt32BigEndian(span);
 
+        private static void WriteU32(Span<byte> span, uint value, bool littleEndian)
+        {
+            if (littleEndian)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(span, value);
+            }
+            else
+            {
+                BinaryPrimitives.WriteUInt32BigEndian(span, value);
+            }
+        }
+
         private static bool LooksLikeAsciiFourCc(ReadOnlySpan<byte> tag)
         {
             if (tag.Length < 4) return false;
@@ -121,6 +154,361 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 if (tag[i] < 0x20 || tag[i] > 0x7E) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Streams WEM container metadata directly from a seekable <see cref="Stream"/> without
+        /// buffering the audio <c>data</c> chunk into RAM.
+        /// </summary>
+        public static WwiseWemInfo Parse(
+            Stream stream,
+            ExternalResourceLimits? limits = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            if (!stream.CanRead || !stream.CanSeek)
+            {
+                throw new ArgumentException("Wwise WEM streaming parser requires a readable and seekable stream.", nameof(stream));
+            }
+
+            limits ??= ExternalResourceLimits.Default;
+            long streamLength = stream.Length;
+            limits.EnsureWithinSizeLimit(streamLength, "Wwise WEM");
+
+            stream.Position = 0;
+            Span<byte> riffHeader = stackalloc byte[12];
+            int hdrRead = ReadExactOrEof(stream, riffHeader);
+            if (hdrRead < 12 || !HasRiffWaveSignature(riffHeader))
+            {
+                return new WwiseWemInfo
+                {
+                    IsValid = false,
+                    Diagnostic = "Input does not start with a RIFF/WAVE header."
+                };
+            }
+
+            bool littleEndian = riffHeader[3] == (byte)'F';
+            ushort formatTag = 0;
+            int channels = 0;
+            int sampleRate = 0;
+            uint avgBytesPerSec = 0;
+            ushort blockAlign = 0;
+            int bitsPerSample = 0;
+            bool hasFmt = false;
+            byte[]? fmtPayloadBytes = null;
+            byte[]? vorbPayloadBytes = null;
+            byte[]? smplPayloadBytes = null;
+
+            long dataOffset = 0;
+            long dataLength = 0;
+            bool hasData = false;
+
+            bool hasLoop = false;
+            uint? loopStart = null;
+            uint? loopEnd = null;
+
+            bool hasVorb = false;
+            bool hasJunk = false;
+            bool hasAkd = false;
+            uint vorbSampleCount = 0;
+
+            var chunkIds = new List<string>();
+            Span<byte> chunkHdr = stackalloc byte[8];
+            Span<byte> peekPad = stackalloc byte[9];
+            long pos = 12;
+
+            while (pos + 8 <= streamLength)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                stream.Position = pos;
+                if (ReadExactOrEof(stream, chunkHdr) < 8)
+                {
+                    break;
+                }
+
+                string fourCc = Encoding.ASCII.GetString(chunkHdr.Slice(0, 4));
+                uint chunkSize = ReadU32(chunkHdr.Slice(4, 4), littleEndian);
+                long payloadStart = pos + 8;
+                if (chunkSize > (ulong)(streamLength - payloadStart))
+                {
+                    break;
+                }
+
+                long payloadLen = chunkSize;
+                chunkIds.Add(fourCc);
+
+                if (fourCc == "fmt " && payloadLen >= 16 && payloadLen <= 4096)
+                {
+                    byte[] buf = new byte[(int)payloadLen];
+                    if (ReadExactOrEof(stream, buf) == buf.Length)
+                    {
+                        fmtPayloadBytes = buf;
+                        formatTag = ReadU16(buf.AsSpan(0, 2), littleEndian);
+                        channels = ReadU16(buf.AsSpan(2, 2), littleEndian);
+                        sampleRate = ReadI32(buf.AsSpan(4, 4), littleEndian);
+                        avgBytesPerSec = ReadU32(buf.AsSpan(8, 4), littleEndian);
+                        blockAlign = ReadU16(buf.AsSpan(12, 2), littleEndian);
+                        bitsPerSample = ReadU16(buf.AsSpan(14, 2), littleEndian);
+                        hasFmt = true;
+
+                        if (formatTag == (ushort)WwiseWemCodec.Vorbis && buf.Length >= 28 && vorbSampleCount == 0)
+                        {
+                            vorbSampleCount = ReadU32(buf.AsSpan(24, 4), littleEndian);
+                        }
+                    }
+                }
+                else if (fourCc == "data")
+                {
+                    dataOffset = payloadStart;
+                    dataLength = payloadLen;
+                    hasData = true;
+                }
+                else if (fourCc == "smpl" && payloadLen >= 36 && payloadLen <= 4096)
+                {
+                    byte[] buf = new byte[(int)payloadLen];
+                    if (ReadExactOrEof(stream, buf) == buf.Length)
+                    {
+                        smplPayloadBytes = buf;
+                        uint numLoops = ReadU32(buf.AsSpan(28, 4), littleEndian);
+                        if (numLoops > 0 && buf.Length >= 60)
+                        {
+                            hasLoop = true;
+                            loopStart = ReadU32(buf.AsSpan(44, 4), littleEndian);
+                            loopEnd = ReadU32(buf.AsSpan(48, 4), littleEndian);
+                        }
+                    }
+                }
+                else if (fourCc == "vorb")
+                {
+                    hasVorb = true;
+                    if (payloadLen >= 4 && payloadLen <= 4096)
+                    {
+                        byte[] buf = new byte[(int)payloadLen];
+                        if (ReadExactOrEof(stream, buf) == buf.Length)
+                        {
+                            vorbPayloadBytes = buf;
+                            vorbSampleCount = ReadU32(buf.AsSpan(0, 4), littleEndian);
+                        }
+                    }
+                }
+                else if (fourCc == "JUNK")
+                {
+                    hasJunk = true;
+                }
+                else if (fourCc == "akd ")
+                {
+                    hasAkd = true;
+                }
+
+                long nextPos = payloadStart + payloadLen;
+                if ((payloadLen & 1L) == 1L && nextPos < streamLength)
+                {
+                    stream.Position = nextPos;
+                    int peekLen = (int)Math.Min(9L, streamLength - nextPos);
+                    int got = ReadExactOrEof(stream, peekPad.Slice(0, peekLen));
+                    bool unpaddedLooksLikeTag = got >= 8 && LooksLikeAsciiFourCc(peekPad.Slice(0, 4));
+                    bool paddedLooksLikeTag = got >= 9 && peekPad[0] == 0 && LooksLikeAsciiFourCc(peekPad.Slice(1, 4));
+                    if (!unpaddedLooksLikeTag && paddedLooksLikeTag)
+                    {
+                        nextPos++;
+                    }
+                }
+
+                if (nextPos > streamLength || nextPos <= pos)
+                {
+                    break;
+                }
+                pos = nextPos;
+            }
+
+            if (!hasFmt || channels <= 0 || sampleRate <= 0)
+            {
+                return new WwiseWemInfo
+                {
+                    IsValid = false,
+                    ChunkIds = chunkIds,
+                    Diagnostic = "WEM container is missing a valid 'fmt ' chunk."
+                };
+            }
+
+            var codec = ResolveCodec(formatTag);
+            long sampleCount = EstimateSampleCount(codec, channels, bitsPerSample, blockAlign, dataLength, vorbSampleCount, avgBytesPerSec, sampleRate);
+            double duration = sampleRate > 0 ? (double)sampleCount / sampleRate : 0.0;
+
+            limits.EnsureWithinDurationLimit(duration, "Wwise WEM");
+
+            bool isDecodable;
+            string? diagnostic = null;
+            if (!hasData)
+            {
+                isDecodable = false;
+                diagnostic = "WEM container does not contain a 'data' chunk.";
+            }
+            else if (codec == WwiseWemCodec.Vorbis)
+            {
+                var vorbisInspect = InspectVorbisFromStream(
+                    stream,
+                    littleEndian,
+                    fmtPayloadBytes,
+                    vorbPayloadBytes,
+                    smplPayloadBytes,
+                    dataOffset,
+                    dataLength);
+                isDecodable = vorbisInspect.IsDecodable;
+                if (!isDecodable)
+                {
+                    diagnostic = vorbisInspect.Diagnostic
+                        ?? "WWISE_VORBIS stream cannot be decoded by the managed Wwise Vorbis reconstructor.";
+                }
+            }
+            else
+            {
+                isDecodable = IsDecodableCodec(codec, bitsPerSample, blockAlign, channels);
+                if (!isDecodable)
+                {
+                    diagnostic = $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) is inspected for metadata only and is not decoded by the managed PCM/ADPCM/Vorbis decoder.";
+                }
+            }
+
+            return new WwiseWemInfo
+            {
+                IsValid = true,
+                FormatTag = formatTag,
+                Codec = codec,
+                CodecName = FormatCodecName(codec, formatTag),
+                Channels = channels,
+                SampleRate = sampleRate,
+                BitsPerSample = bitsPerSample,
+                BlockAlign = blockAlign,
+                AvgBytesPerSec = avgBytesPerSec,
+                SampleCount = sampleCount,
+                DurationSeconds = Math.Round(duration, 6),
+                HasLoop = hasLoop,
+                LoopStartSample = loopStart,
+                LoopEndSample = loopEnd,
+                HasVorbChunk = hasVorb,
+                HasJunkChunk = hasJunk,
+                HasAkdChunk = hasAkd,
+                IsEncrypted = false,
+                IsDecodable = isDecodable,
+                DataOffset = (int)Math.Min(dataOffset, int.MaxValue),
+                DataLength = (int)Math.Min(dataLength, int.MaxValue),
+                DataOffsetLong = dataOffset,
+                DataLengthLong = dataLength,
+                ChunkIds = chunkIds,
+                Diagnostic = diagnostic
+            };
+        }
+
+        private static WwiseVorbisInspectionResult InspectVorbisFromStream(
+            Stream stream,
+            bool littleEndian,
+            byte[]? fmtPayload,
+            byte[]? vorbPayload,
+            byte[]? smplPayload,
+            long dataOffset,
+            long dataLength)
+        {
+            if (fmtPayload == null || dataLength <= 0)
+            {
+                return new WwiseVorbisInspectionResult
+                {
+                    IsValid = false,
+                    IsDecodable = false,
+                    Diagnostic = "WWISE_VORBIS stream is missing required fmt or data chunks."
+                };
+            }
+
+            // Determine minimal data prefix needed to inspect setup packet + first audio packet without buffering a huge WEM.
+            long dataPrefixLen = Math.Min(dataLength, 64L * 1024L);
+            uint firstAudioHint = 0;
+            if (vorbPayload != null && vorbPayload.Length >= 0x1C)
+            {
+                firstAudioHint = ReadU32(vorbPayload.AsSpan(0x18, 4), littleEndian);
+            }
+            else if (fmtPayload.Length == 0x42)
+            {
+                firstAudioHint = ReadU32(fmtPayload.AsSpan(0x18 + 0x14, 4), littleEndian);
+            }
+
+            if (firstAudioHint > 0 && firstAudioHint < (ulong)dataLength)
+            {
+                dataPrefixLen = Math.Min(dataLength, Math.Max(dataPrefixLen, (long)firstAudioHint + 4096L));
+            }
+
+            if (dataPrefixLen > 16L * 1024L * 1024L)
+            {
+                dataPrefixLen = Math.Min(dataLength, 16L * 1024L * 1024L);
+            }
+
+            int probeDataLen = (int)dataPrefixLen;
+            int totalBody = 4
+                + 8 + fmtPayload.Length
+                + (vorbPayload != null ? 8 + vorbPayload.Length : 0)
+                + (smplPayload != null ? 8 + smplPayload.Length : 0)
+                + 8 + probeDataLen;
+
+            byte[] probeWem = ArrayPool<byte>.Shared.Rent(8 + totalBody);
+            try
+            {
+                var span = probeWem.AsSpan(0, 8 + totalBody);
+                span[0] = (byte)'R';
+                span[1] = (byte)'I';
+                span[2] = (byte)'F';
+                span[3] = littleEndian ? (byte)'F' : (byte)'X';
+                WriteU32(span.Slice(4, 4), (uint)totalBody, littleEndian);
+                span[8] = (byte)'W';
+                span[9] = (byte)'A';
+                span[10] = (byte)'V';
+                span[11] = (byte)'E';
+
+                int cursor = 12;
+                WriteChunk(span, ref cursor, "fmt ", fmtPayload, littleEndian);
+                if (vorbPayload != null)
+                {
+                    WriteChunk(span, ref cursor, "vorb", vorbPayload, littleEndian);
+                }
+                if (smplPayload != null)
+                {
+                    WriteChunk(span, ref cursor, "smpl", smplPayload, littleEndian);
+                }
+
+                span[cursor] = (byte)'d';
+                span[cursor + 1] = (byte)'a';
+                span[cursor + 2] = (byte)'t';
+                span[cursor + 3] = (byte)'a';
+                WriteU32(span.Slice(cursor + 4, 4), (uint)probeDataLen, littleEndian);
+                cursor += 8;
+
+                stream.Position = dataOffset;
+                int got = ReadExactOrEof(stream, span.Slice(cursor, probeDataLen));
+                if (got < probeDataLen)
+                {
+                    return new WwiseVorbisInspectionResult
+                    {
+                        IsValid = false,
+                        IsDecodable = false,
+                        Diagnostic = "WWISE_VORBIS stream data chunk is truncated."
+                    };
+                }
+
+                return WwiseVorbisDecoder.Inspect(span);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(probeWem);
+            }
+        }
+
+        private static void WriteChunk(Span<byte> dst, ref int cursor, string fourCc, byte[] payload, bool littleEndian)
+        {
+            dst[cursor] = (byte)fourCc[0];
+            dst[cursor + 1] = (byte)fourCc[1];
+            dst[cursor + 2] = (byte)fourCc[2];
+            dst[cursor + 3] = (byte)fourCc[3];
+            WriteU32(dst.Slice(cursor + 4, 4), (uint)payload.Length, littleEndian);
+            payload.AsSpan().CopyTo(dst.Slice(cursor + 8, payload.Length));
+            cursor += 8 + payload.Length;
         }
 
         public static WwiseWemInfo Parse(
@@ -187,7 +575,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     bitsPerSample = ReadU16(payload.Slice(14, 2), littleEndian);
                     hasFmt = true;
 
-                    // Wwise Vorbis fmt chunk >= 0x30 bytes embeds sample count at offset 0x18 (24)
                     if (formatTag == (ushort)WwiseWemCodec.Vorbis && payloadLen >= 28 && vorbSampleCount == 0)
                     {
                         vorbSampleCount = ReadU32(payload.Slice(24, 4), littleEndian);
@@ -309,8 +696,138 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 IsDecodable = isDecodable,
                 DataOffset = dataOffset,
                 DataLength = dataLength,
+                DataOffsetLong = dataOffset,
+                DataLengthLong = dataLength,
                 ChunkIds = chunkIds,
                 Diagnostic = diagnostic
+            };
+        }
+
+        /// <summary>
+        /// Decodes a WEM stream directly into <paramref name="outputStream"/> using pooled chunk buffers
+        /// without loading the entire WEM or decoded WAV into RAM.
+        /// </summary>
+        public static WwiseStreamDecodeResult DecodeToStream(
+            Stream wemStream,
+            Stream outputStream,
+            WwiseWemInfo? parsedInfo = null,
+            double maxDurationSeconds = 0.0,
+            bool injectSmplLoopChunk = true,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(wemStream);
+            ArgumentNullException.ThrowIfNull(outputStream);
+
+            if (!wemStream.CanRead || !wemStream.CanSeek)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WEM streaming decode requires a readable and seekable input stream."
+                };
+            }
+
+            var info = parsedInfo ?? Parse(wemStream, ExternalResourceLimits.Default, cancellationToken);
+            if (!info.IsValid)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = info.Diagnostic ?? "Invalid WEM stream."
+                };
+            }
+
+            if (info.IsEncrypted)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WEM stream is encrypted; protection bypass is not performed."
+                };
+            }
+
+            if (!info.IsDecodable)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = info.Diagnostic ?? $"WEM codec '{info.CodecName}' is not decodable."
+                };
+            }
+
+            if (info.Codec == WwiseWemCodec.Vorbis)
+            {
+                if (wemStream.Length > int.MaxValue)
+                {
+                    return new WwiseStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = "WWISE_VORBIS stream exceeds single-stream buffer size."
+                    };
+                }
+
+                byte[] wemBuf = ArrayPool<byte>.Shared.Rent((int)wemStream.Length);
+                try
+                {
+                    wemStream.Position = 0;
+                    int got = ReadExactOrEof(wemStream, wemBuf.AsSpan(0, (int)wemStream.Length));
+                    var vorbisOut = WwiseVorbisDecoder.ReconstructOgg(wemBuf.AsSpan(0, got), maxDurationSeconds);
+                    if (!vorbisOut.Success)
+                    {
+                        return new WwiseStreamDecodeResult
+                        {
+                            Success = false,
+                            Diagnostic = vorbisOut.Diagnostic ?? "Failed to reconstruct WWISE_VORBIS stream to Ogg Vorbis."
+                        };
+                    }
+
+                    outputStream.Write(vorbisOut.OggBytes, 0, vorbisOut.OggBytes.Length);
+                    return new WwiseStreamDecodeResult
+                    {
+                        Success = true,
+                        OutputExtension = ".ogg",
+                        OutputFormat = "OGG",
+                        BytesWritten = vorbisOut.OggBytes.Length,
+                        DecodedSamplesPerChannel = vorbisOut.SampleCount,
+                        SmplChunkWritten = false,
+                        IsTruncated = vorbisOut.IsTruncated,
+                        DurationSeconds = vorbisOut.DurationSeconds
+                    };
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(wemBuf);
+                }
+            }
+
+            long dataOffset = info.DataOffsetLong > 0 || info.DataOffset == 0 ? info.DataOffsetLong : info.DataOffset;
+            long dataLength = info.DataLengthLong > 0 ? info.DataLengthLong : info.DataLength;
+            if (dataOffset < 0 || dataLength <= 0 || dataOffset + dataLength > wemStream.Length)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WEM 'data' chunk bounds are invalid."
+                };
+            }
+
+            return info.Codec switch
+            {
+                WwiseWemCodec.Pcm => StreamDecodePcmToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken),
+                WwiseWemCodec.IeeeFloat => StreamDecodeFloatToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken),
+                WwiseWemCodec.ImaAdpcm => StreamDecodeStandardImaAdpcmToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken),
+                WwiseWemCodec.WwiseImaAdpcm => StreamDecodeWwiseImaAdpcmToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken),
+                WwiseWemCodec.XboxImaAdpcm => info.BlockAlign == 0 || info.BlockAlign == info.Channels * 36
+                    ? StreamDecodeWwiseImaAdpcmToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken)
+                    : StreamDecodeStandardImaAdpcmToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken),
+                WwiseWemCodec.MsAdpcm => info.Channels > 0 && info.BlockAlign == info.Channels * 36
+                    ? StreamDecodeWwiseImaAdpcmToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken)
+                    : StreamDecodeStandardImaAdpcmToWav(wemStream, info, dataOffset, dataLength, outputStream, maxDurationSeconds, injectSmplLoopChunk, cancellationToken),
+                _ => new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = $"Failed to decode WEM payload for codec '{info.CodecName}'."
+                }
             };
         }
 
@@ -392,6 +909,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 WwiseWemCodec.IeeeFloat => DecodeFloatToPcm16(payload, info.BitsPerSample),
                 WwiseWemCodec.ImaAdpcm => DecodeStandardImaAdpcm(payload, info.Channels, info.BlockAlign),
                 WwiseWemCodec.WwiseImaAdpcm => DecodeWwiseImaAdpcm(payload, info.Channels, info.BlockAlign),
+                WwiseWemCodec.XboxImaAdpcm => info.BlockAlign == 0 || info.BlockAlign == info.Channels * 36
+                    ? DecodeWwiseImaAdpcm(payload, info.Channels, info.BlockAlign)
+                    : DecodeStandardImaAdpcm(payload, info.Channels, info.BlockAlign),
                 WwiseWemCodec.MsAdpcm => DecodeWwiseOrStandardAdpcm(payload, info.Channels, info.BlockAlign),
                 _ => null
             };
@@ -426,6 +946,563 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 SmplChunkWritten = smplWritten,
                 DurationSeconds = info.DurationSeconds
             };
+        }
+
+        private static WwiseStreamDecodeResult StreamDecodePcmToWav(
+            Stream wemStream,
+            WwiseWemInfo info,
+            long dataOffset,
+            long dataLength,
+            Stream outputStream,
+            double maxDurationSeconds,
+            bool injectSmplLoopChunk,
+            CancellationToken cancellationToken)
+        {
+            int bytesPerSample = info.BitsPerSample switch
+            {
+                8 => 1,
+                16 => 2,
+                24 => 3,
+                32 => 4,
+                _ => 0
+            };
+
+            if (bytesPerSample == 0 || info.Channels <= 0)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = $"Unsupported PCM bit depth {info.BitsPerSample}." };
+            }
+
+            int srcFrameBytes = info.Channels * bytesPerSample;
+            long totalFrames = dataLength / srcFrameBytes;
+            if (totalFrames <= 0)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "WEM PCM payload contains zero frames." };
+            }
+
+            long targetFrames = totalFrames;
+            bool truncated = false;
+            if (maxDurationSeconds > 0.0 && info.SampleRate > 0)
+            {
+                long cap = (long)Math.Floor(maxDurationSeconds * info.SampleRate);
+                if (cap > 0 && cap < targetFrames)
+                {
+                    targetFrames = cap;
+                    truncated = true;
+                }
+            }
+
+            long pcmOutBytes = targetFrames * info.Channels * 2L;
+            bool writeSmpl = injectSmplLoopChunk && !truncated && info.HasLoop && info.LoopStartSample.HasValue && info.LoopEndSample.HasValue;
+            long smplBytes = writeSmpl ? 68L : 0L;
+            if (36L + pcmOutBytes + smplBytes > uint.MaxValue)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Decoded WEM WAV exceeds 4 GiB RIFF size limit." };
+            }
+
+            Span<byte> wavHdr = stackalloc byte[44];
+            WriteWavHeader(wavHdr, info.Channels, info.SampleRate, (uint)pcmOutBytes, (uint)(36L + pcmOutBytes + smplBytes));
+            outputStream.Write(wavHdr);
+
+            int framesPerChunk = Math.Max(1, StreamBufferSize / Math.Max(srcFrameBytes, info.Channels * 2));
+            byte[] inBuf = ArrayPool<byte>.Shared.Rent(framesPerChunk * srcFrameBytes);
+            byte[]? outBuf = info.BitsPerSample == 16 ? null : ArrayPool<byte>.Shared.Rent(framesPerChunk * info.Channels * 2);
+
+            try
+            {
+                wemStream.Position = dataOffset;
+                long remainingFrames = targetFrames;
+
+                while (remainingFrames > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int batchFrames = (int)Math.Min(remainingFrames, framesPerChunk);
+                    int got = ReadExactOrEof(wemStream, inBuf.AsSpan(0, batchFrames * srcFrameBytes));
+                    int actualFrames = got / srcFrameBytes;
+                    if (actualFrames <= 0)
+                    {
+                        break;
+                    }
+
+                    if (info.BitsPerSample == 16)
+                    {
+                        outputStream.Write(inBuf, 0, actualFrames * srcFrameBytes);
+                    }
+                    else
+                    {
+                        int totalSamples = actualFrames * info.Channels;
+                        var src = inBuf.AsSpan(0, actualFrames * srcFrameBytes);
+                        var dst = outBuf!.AsSpan(0, totalSamples * 2);
+                        for (int i = 0; i < totalSamples; i++)
+                        {
+                            int off = i * bytesPerSample;
+                            short s = info.BitsPerSample switch
+                            {
+                                8 => (short)((src[off] - 128) * 256),
+                                24 => (short)(src[off + 1] | (src[off + 2] << 8)),
+                                32 => (short)(BinaryPrimitives.ReadInt32LittleEndian(src.Slice(off, 4)) >> 16),
+                                _ => 0
+                            };
+                            BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(i * 2, 2), s);
+                        }
+                        outputStream.Write(outBuf!, 0, totalSamples * 2);
+                    }
+
+                    remainingFrames -= actualFrames;
+                    if (actualFrames < batchFrames)
+                    {
+                        break;
+                    }
+                }
+
+                if (writeSmpl)
+                {
+                    Span<byte> smpl = stackalloc byte[68];
+                    WriteWavSmplChunk(smpl, info.LoopStartSample!.Value, info.LoopEndSample!.Value, info.SampleRate);
+                    outputStream.Write(smpl);
+                }
+
+                long decodedFrames = targetFrames - remainingFrames;
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = 44L + decodedFrames * info.Channels * 2L + smplBytes,
+                    DecodedSamplesPerChannel = decodedFrames,
+                    SmplChunkWritten = writeSmpl,
+                    IsTruncated = truncated,
+                    DurationSeconds = info.SampleRate > 0 ? Math.Round((double)decodedFrames / info.SampleRate, 6) : 0.0
+                };
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(inBuf);
+                if (outBuf != null)
+                {
+                    ArrayPool<byte>.Shared.Return(outBuf);
+                }
+            }
+        }
+
+        private static WwiseStreamDecodeResult StreamDecodeFloatToWav(
+            Stream wemStream,
+            WwiseWemInfo info,
+            long dataOffset,
+            long dataLength,
+            Stream outputStream,
+            double maxDurationSeconds,
+            bool injectSmplLoopChunk,
+            CancellationToken cancellationToken)
+        {
+            if (info.BitsPerSample != 32 || info.Channels <= 0)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = $"Unsupported IEEE Float bit depth {info.BitsPerSample}." };
+            }
+
+            int srcFrameBytes = info.Channels * 4;
+            long totalFrames = dataLength / srcFrameBytes;
+            if (totalFrames <= 0)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "WEM IEEE Float payload contains zero frames." };
+            }
+
+            long targetFrames = totalFrames;
+            bool truncated = false;
+            if (maxDurationSeconds > 0.0 && info.SampleRate > 0)
+            {
+                long cap = (long)Math.Floor(maxDurationSeconds * info.SampleRate);
+                if (cap > 0 && cap < targetFrames)
+                {
+                    targetFrames = cap;
+                    truncated = true;
+                }
+            }
+
+            long pcmOutBytes = targetFrames * info.Channels * 2L;
+            bool writeSmpl = injectSmplLoopChunk && !truncated && info.HasLoop && info.LoopStartSample.HasValue && info.LoopEndSample.HasValue;
+            long smplBytes = writeSmpl ? 68L : 0L;
+            if (36L + pcmOutBytes + smplBytes > uint.MaxValue)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Decoded WEM WAV exceeds 4 GiB RIFF size limit." };
+            }
+
+            Span<byte> wavHdr = stackalloc byte[44];
+            WriteWavHeader(wavHdr, info.Channels, info.SampleRate, (uint)pcmOutBytes, (uint)(36L + pcmOutBytes + smplBytes));
+            outputStream.Write(wavHdr);
+
+            int framesPerChunk = Math.Max(1, StreamBufferSize / srcFrameBytes);
+            byte[] inBuf = ArrayPool<byte>.Shared.Rent(framesPerChunk * srcFrameBytes);
+            byte[] outBuf = ArrayPool<byte>.Shared.Rent(framesPerChunk * info.Channels * 2);
+
+            try
+            {
+                wemStream.Position = dataOffset;
+                long remainingFrames = targetFrames;
+
+                while (remainingFrames > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int batchFrames = (int)Math.Min(remainingFrames, framesPerChunk);
+                    int got = ReadExactOrEof(wemStream, inBuf.AsSpan(0, batchFrames * srcFrameBytes));
+                    int actualFrames = got / srcFrameBytes;
+                    if (actualFrames <= 0)
+                    {
+                        break;
+                    }
+
+                    int totalSamples = actualFrames * info.Channels;
+                    var src = inBuf.AsSpan(0, actualFrames * srcFrameBytes);
+                    var dst = outBuf.AsSpan(0, totalSamples * 2);
+                    for (int i = 0; i < totalSamples; i++)
+                    {
+                        float sample = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(src.Slice(i * 4, 4)));
+                        short pcm;
+                        if (float.IsNaN(sample))
+                        {
+                            pcm = 0;
+                        }
+                        else
+                        {
+                            float clamped = Math.Clamp(sample, -1f, 1f);
+                            float scaled = clamped < 0f ? clamped * 32768f : clamped * 32767f;
+                            pcm = (short)Math.Clamp((int)MathF.Round(scaled), short.MinValue, short.MaxValue);
+                        }
+                        BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(i * 2, 2), pcm);
+                    }
+
+                    outputStream.Write(outBuf, 0, totalSamples * 2);
+                    remainingFrames -= actualFrames;
+                    if (actualFrames < batchFrames)
+                    {
+                        break;
+                    }
+                }
+
+                if (writeSmpl)
+                {
+                    Span<byte> smpl = stackalloc byte[68];
+                    WriteWavSmplChunk(smpl, info.LoopStartSample!.Value, info.LoopEndSample!.Value, info.SampleRate);
+                    outputStream.Write(smpl);
+                }
+
+                long decodedFrames = targetFrames - remainingFrames;
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = 44L + decodedFrames * info.Channels * 2L + smplBytes,
+                    DecodedSamplesPerChannel = decodedFrames,
+                    SmplChunkWritten = writeSmpl,
+                    IsTruncated = truncated,
+                    DurationSeconds = info.SampleRate > 0 ? Math.Round((double)decodedFrames / info.SampleRate, 6) : 0.0
+                };
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(inBuf);
+                ArrayPool<byte>.Shared.Return(outBuf);
+            }
+        }
+
+        private static WwiseStreamDecodeResult StreamDecodeStandardImaAdpcmToWav(
+            Stream wemStream,
+            WwiseWemInfo info,
+            long dataOffset,
+            long dataLength,
+            Stream outputStream,
+            double maxDurationSeconds,
+            bool injectSmplLoopChunk,
+            CancellationToken cancellationToken)
+        {
+            int channels = info.Channels;
+            int blockAlign = info.BlockAlign;
+            if (channels <= 0 || channels > 8 || blockAlign < channels * 4)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Invalid IMA-ADPCM channel or blockAlign configuration." };
+            }
+
+            long totalBlocks = dataLength / blockAlign;
+            if (totalBlocks <= 0)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "IMA-ADPCM payload contains zero complete blocks." };
+            }
+
+            int dataBytesPerBlock = blockAlign - (4 * channels);
+            int samplesPerChannelPerBlock = 1 + (dataBytesPerBlock * 2) / channels;
+            long totalFrames = totalBlocks * samplesPerChannelPerBlock;
+            long targetFrames = totalFrames;
+            bool truncated = false;
+            if (maxDurationSeconds > 0.0 && info.SampleRate > 0)
+            {
+                long cap = (long)Math.Floor(maxDurationSeconds * info.SampleRate);
+                if (cap > 0 && cap < targetFrames)
+                {
+                    targetFrames = cap;
+                    truncated = true;
+                }
+            }
+
+            long pcmOutBytes = targetFrames * channels * 2L;
+            bool writeSmpl = injectSmplLoopChunk && !truncated && info.HasLoop && info.LoopStartSample.HasValue && info.LoopEndSample.HasValue;
+            long smplBytes = writeSmpl ? 68L : 0L;
+            if (36L + pcmOutBytes + smplBytes > uint.MaxValue)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Decoded IMA-ADPCM WAV exceeds 4 GiB RIFF limit." };
+            }
+
+            Span<byte> wavHdr = stackalloc byte[44];
+            WriteWavHeader(wavHdr, channels, info.SampleRate, (uint)pcmOutBytes, (uint)(36L + pcmOutBytes + smplBytes));
+            outputStream.Write(wavHdr);
+
+            int outBytesPerBlock = samplesPerChannelPerBlock * channels * 2;
+            int blocksPerBatch = Math.Max(1, StreamBufferSize / Math.Max(blockAlign, outBytesPerBlock));
+            byte[] inBuf = ArrayPool<byte>.Shared.Rent(blocksPerBatch * blockAlign);
+            byte[] outBuf = ArrayPool<byte>.Shared.Rent(blocksPerBatch * outBytesPerBlock);
+            Span<int> predictors = stackalloc int[channels];
+            Span<int> stepIndices = stackalloc int[channels];
+
+            try
+            {
+                wemStream.Position = dataOffset;
+                long decodedFrames = 0;
+
+                while (decodedFrames < targetFrames)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long blocksRemaining = (targetFrames - decodedFrames + samplesPerChannelPerBlock - 1L) / samplesPerChannelPerBlock;
+                    int batchBlocks = (int)Math.Min(blocksPerBatch, blocksRemaining);
+                    int got = ReadExactOrEof(wemStream, inBuf.AsSpan(0, batchBlocks * blockAlign));
+                    int fullBlocks = got / blockAlign;
+                    if (fullBlocks <= 0)
+                    {
+                        break;
+                    }
+
+                    int outBytePos = 0;
+                    for (int b = 0; b < fullBlocks && decodedFrames < targetFrames; b++)
+                    {
+                        int blockStart = b * blockAlign;
+                        int pos = blockStart;
+                        int blockFramesToWrite = (int)Math.Min(samplesPerChannelPerBlock, targetFrames - decodedFrames);
+                        int blockOutBase = outBytePos;
+
+                        for (int ch = 0; ch < channels; ch++)
+                        {
+                            predictors[ch] = BinaryPrimitives.ReadInt16LittleEndian(inBuf.AsSpan(pos, 2));
+                            stepIndices[ch] = Math.Clamp((int)inBuf[pos + 2], 0, 88);
+                            pos += 4;
+                            BinaryPrimitives.WriteInt16LittleEndian(outBuf.AsSpan(blockOutBase + ch * 2, 2), (short)predictors[ch]);
+                        }
+
+                        int frameIdx = 1;
+                        int blockEnd = blockStart + blockAlign;
+                        while (pos + (4 * channels) <= blockEnd && frameIdx < blockFramesToWrite)
+                        {
+                            int groupBase = frameIdx;
+                            for (int ch = 0; ch < channels; ch++)
+                            {
+                                int pred = predictors[ch];
+                                int si = stepIndices[ch];
+                                for (int byteIdx = 0; byteIdx < 4; byteIdx++)
+                                {
+                                    byte packed = inBuf[pos++];
+                                    short s0 = DecodeImaNibble(packed & 0x0F, ref pred, ref si);
+                                    short s1 = DecodeImaNibble((packed >> 4) & 0x0F, ref pred, ref si);
+                                    int f0 = groupBase + byteIdx * 2;
+                                    int f1 = f0 + 1;
+                                    if (f0 < blockFramesToWrite)
+                                    {
+                                        BinaryPrimitives.WriteInt16LittleEndian(outBuf.AsSpan(blockOutBase + (f0 * channels + ch) * 2, 2), s0);
+                                    }
+                                    if (f1 < blockFramesToWrite)
+                                    {
+                                        BinaryPrimitives.WriteInt16LittleEndian(outBuf.AsSpan(blockOutBase + (f1 * channels + ch) * 2, 2), s1);
+                                    }
+                                }
+                                predictors[ch] = pred;
+                                stepIndices[ch] = si;
+                            }
+                            frameIdx += 8;
+                        }
+
+                        outBytePos += blockFramesToWrite * channels * 2;
+                        decodedFrames += blockFramesToWrite;
+                    }
+
+                    if (outBytePos > 0)
+                    {
+                        outputStream.Write(outBuf, 0, outBytePos);
+                    }
+                }
+
+                if (writeSmpl)
+                {
+                    Span<byte> smpl = stackalloc byte[68];
+                    WriteWavSmplChunk(smpl, info.LoopStartSample!.Value, info.LoopEndSample!.Value, info.SampleRate);
+                    outputStream.Write(smpl);
+                }
+
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = 44L + decodedFrames * channels * 2L + smplBytes,
+                    DecodedSamplesPerChannel = decodedFrames,
+                    SmplChunkWritten = writeSmpl,
+                    IsTruncated = truncated,
+                    DurationSeconds = info.SampleRate > 0 ? Math.Round((double)decodedFrames / info.SampleRate, 6) : 0.0
+                };
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(inBuf);
+                ArrayPool<byte>.Shared.Return(outBuf);
+            }
+        }
+
+        private static WwiseStreamDecodeResult StreamDecodeWwiseImaAdpcmToWav(
+            Stream wemStream,
+            WwiseWemInfo info,
+            long dataOffset,
+            long dataLength,
+            Stream outputStream,
+            double maxDurationSeconds,
+            bool injectSmplLoopChunk,
+            CancellationToken cancellationToken)
+        {
+            int channels = info.Channels;
+            if (channels <= 0 || channels > 8)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Invalid Wwise IMA-ADPCM channel count." };
+            }
+
+            int effectiveBlockAlign = info.BlockAlign >= channels * 36 ? info.BlockAlign : channels * 36;
+            int perChannelBlockBytes = effectiveBlockAlign / channels;
+            if (perChannelBlockBytes < 8)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Invalid Wwise IMA-ADPCM per-channel block size." };
+            }
+
+            long totalBlocks = dataLength / effectiveBlockAlign;
+            if (totalBlocks <= 0)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Wwise IMA-ADPCM payload contains zero complete blocks." };
+            }
+
+            int samplesPerChannelBlock = (perChannelBlockBytes - 4) * 2;
+            long totalFrames = totalBlocks * samplesPerChannelBlock;
+            long targetFrames = totalFrames;
+            bool truncated = false;
+            if (maxDurationSeconds > 0.0 && info.SampleRate > 0)
+            {
+                long cap = (long)Math.Floor(maxDurationSeconds * info.SampleRate);
+                if (cap > 0 && cap < targetFrames)
+                {
+                    targetFrames = cap;
+                    truncated = true;
+                }
+            }
+
+            long pcmOutBytes = targetFrames * channels * 2L;
+            bool writeSmpl = injectSmplLoopChunk && !truncated && info.HasLoop && info.LoopStartSample.HasValue && info.LoopEndSample.HasValue;
+            long smplBytes = writeSmpl ? 68L : 0L;
+            if (36L + pcmOutBytes + smplBytes > uint.MaxValue)
+            {
+                return new WwiseStreamDecodeResult { Success = false, Diagnostic = "Decoded Wwise IMA-ADPCM WAV exceeds 4 GiB RIFF limit." };
+            }
+
+            Span<byte> wavHdr = stackalloc byte[44];
+            WriteWavHeader(wavHdr, channels, info.SampleRate, (uint)pcmOutBytes, (uint)(36L + pcmOutBytes + smplBytes));
+            outputStream.Write(wavHdr);
+
+            int outBytesPerBlock = samplesPerChannelBlock * channels * 2;
+            int blocksPerBatch = Math.Max(1, StreamBufferSize / Math.Max(effectiveBlockAlign, outBytesPerBlock));
+            byte[] inBuf = ArrayPool<byte>.Shared.Rent(blocksPerBatch * effectiveBlockAlign);
+            byte[] outBuf = ArrayPool<byte>.Shared.Rent(blocksPerBatch * outBytesPerBlock);
+
+            try
+            {
+                wemStream.Position = dataOffset;
+                long decodedFrames = 0;
+
+                while (decodedFrames < targetFrames)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long blocksRemaining = (targetFrames - decodedFrames + samplesPerChannelBlock - 1L) / samplesPerChannelBlock;
+                    int batchBlocks = (int)Math.Min(blocksPerBatch, blocksRemaining);
+                    int got = ReadExactOrEof(wemStream, inBuf.AsSpan(0, batchBlocks * effectiveBlockAlign));
+                    int fullBlocks = got / effectiveBlockAlign;
+                    if (fullBlocks <= 0)
+                    {
+                        break;
+                    }
+
+                    int outBytePos = 0;
+                    for (int b = 0; b < fullBlocks && decodedFrames < targetFrames; b++)
+                    {
+                        int blockStart = b * effectiveBlockAlign;
+                        int blockFramesToWrite = (int)Math.Min(samplesPerChannelBlock, targetFrames - decodedFrames);
+                        int blockOutBase = outBytePos;
+
+                        for (int ch = 0; ch < channels; ch++)
+                        {
+                            int chOffset = blockStart + ch * perChannelBlockBytes;
+                            int predictor = BinaryPrimitives.ReadInt16LittleEndian(inBuf.AsSpan(chOffset, 2));
+                            int stepIndex = Math.Clamp((int)inBuf[chOffset + 2], 0, 88);
+                            int nibblePos = chOffset + 4;
+                            int sampleIdx = 0;
+
+                            for (int i = 0; i < perChannelBlockBytes - 4 && sampleIdx < blockFramesToWrite; i++)
+                            {
+                                byte packed = inBuf[nibblePos + i];
+                                short s0 = DecodeImaNibble(packed & 0x0F, ref predictor, ref stepIndex);
+                                BinaryPrimitives.WriteInt16LittleEndian(outBuf.AsSpan(blockOutBase + (sampleIdx * channels + ch) * 2, 2), s0);
+                                sampleIdx++;
+                                if (sampleIdx < blockFramesToWrite)
+                                {
+                                    short s1 = DecodeImaNibble((packed >> 4) & 0x0F, ref predictor, ref stepIndex);
+                                    BinaryPrimitives.WriteInt16LittleEndian(outBuf.AsSpan(blockOutBase + (sampleIdx * channels + ch) * 2, 2), s1);
+                                    sampleIdx++;
+                                }
+                            }
+                        }
+
+                        outBytePos += blockFramesToWrite * channels * 2;
+                        decodedFrames += blockFramesToWrite;
+                    }
+
+                    if (outBytePos > 0)
+                    {
+                        outputStream.Write(outBuf, 0, outBytePos);
+                    }
+                }
+
+                if (writeSmpl)
+                {
+                    Span<byte> smpl = stackalloc byte[68];
+                    WriteWavSmplChunk(smpl, info.LoopStartSample!.Value, info.LoopEndSample!.Value, info.SampleRate);
+                    outputStream.Write(smpl);
+                }
+
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = 44L + decodedFrames * channels * 2L + smplBytes,
+                    DecodedSamplesPerChannel = decodedFrames,
+                    SmplChunkWritten = writeSmpl,
+                    IsTruncated = truncated,
+                    DurationSeconds = info.SampleRate > 0 ? Math.Round((double)decodedFrames / info.SampleRate, 6) : 0.0
+                };
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(inBuf);
+                ArrayPool<byte>.Shared.Return(outBuf);
+            }
         }
 
         private static short[]? DecodePcmToPcm16(ReadOnlySpan<byte> payload, int bitsPerSample)
@@ -529,7 +1606,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 int blockStart = b * blockAlign;
                 int pos = blockStart;
 
-                // 4-byte preamble per channel (predictor is sample 0)
                 for (int ch = 0; ch < channels; ch++)
                 {
                     predictors[ch] = BinaryPrimitives.ReadInt16LittleEndian(payload.Slice(pos, 2));
@@ -538,7 +1614,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     output[outPos++] = (short)predictors[ch];
                 }
 
-                // Interleaved 4-byte (8-nibble) chunks per channel
                 int blockEnd = blockStart + blockAlign;
                 while (pos + (4 * channels) <= blockEnd)
                 {
@@ -622,7 +1697,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
         private static short[]? DecodeWwiseOrStandardAdpcm(ReadOnlySpan<byte> payload, int channels, ushort blockAlign)
         {
-            // Wwise sometimes tags its 36-byte-per-channel IMA ADPCM blocks with format tag 0x0002.
             if (channels > 0 && blockAlign == channels * 36)
             {
                 return DecodeWwiseImaAdpcm(payload, channels, blockAlign);
@@ -651,37 +1725,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             int dataBytes = checked(pcmSamples.Length * 2);
             var wav = new byte[44 + dataBytes];
             var span = wav.AsSpan();
-
-            // RIFF header
-            span[0] = (byte)'R';
-            span[1] = (byte)'I';
-            span[2] = (byte)'F';
-            span[3] = (byte)'F';
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), (uint)(36 + dataBytes));
-            span[8] = (byte)'W';
-            span[9] = (byte)'A';
-            span[10] = (byte)'V';
-            span[11] = (byte)'E';
-
-            // fmt chunk
-            span[12] = (byte)'f';
-            span[13] = (byte)'m';
-            span[14] = (byte)'t';
-            span[15] = (byte)' ';
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(16, 4), 16u);
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(20, 2), 1); // PCM
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(22, 2), (ushort)channels);
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24, 4), (uint)sampleRate);
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(28, 4), (uint)(sampleRate * channels * 2));
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(32, 2), (ushort)(channels * 2));
-            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(34, 2), 16);
-
-            // data chunk
-            span[36] = (byte)'d';
-            span[37] = (byte)'a';
-            span[38] = (byte)'t';
-            span[39] = (byte)'a';
-            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(40, 4), (uint)dataBytes);
+            WriteWavHeader(span.Slice(0, 44), channels, sampleRate, (uint)dataBytes, (uint)(36 + dataBytes));
 
             int offset = 44;
             for (int i = 0; i < pcmSamples.Length; i++)
@@ -693,12 +1737,76 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             return wav;
         }
 
+        private static void WriteWavHeader(Span<byte> span, int channels, int sampleRate, uint dataBytes, uint riffSize)
+        {
+            span[0] = (byte)'R';
+            span[1] = (byte)'I';
+            span[2] = (byte)'F';
+            span[3] = (byte)'F';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), riffSize);
+            span[8] = (byte)'W';
+            span[9] = (byte)'A';
+            span[10] = (byte)'V';
+            span[11] = (byte)'E';
+
+            span[12] = (byte)'f';
+            span[13] = (byte)'m';
+            span[14] = (byte)'t';
+            span[15] = (byte)' ';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(16, 4), 16u);
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(20, 2), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(22, 2), (ushort)channels);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24, 4), (uint)sampleRate);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(28, 4), (uint)(sampleRate * channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(32, 2), (ushort)(channels * 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(34, 2), 16);
+
+            span[36] = (byte)'d';
+            span[37] = (byte)'a';
+            span[38] = (byte)'t';
+            span[39] = (byte)'a';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(40, 4), dataBytes);
+        }
+
+        private static void WriteWavSmplChunk(Span<byte> span, uint loopStartSample, uint loopEndSample, int sampleRate)
+        {
+            span.Clear();
+            span[0] = (byte)'s';
+            span[1] = (byte)'m';
+            span[2] = (byte)'p';
+            span[3] = (byte)'l';
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), 60u);
+            uint samplePeriodNs = sampleRate > 0
+                ? (uint)Math.Clamp((long)Math.Round(1_000_000_000.0 / sampleRate), 1L, uint.MaxValue)
+                : 22676u;
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(16, 4), samplePeriodNs);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(20, 4), 60u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(36, 4), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(52, 4), loopStartSample);
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(56, 4), loopEndSample);
+        }
+
+        private static int ReadExactOrEof(Stream stream, Span<byte> destination)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int n = stream.Read(destination.Slice(total));
+                if (n <= 0)
+                {
+                    break;
+                }
+                total += n;
+            }
+            return total;
+        }
+
         private static long EstimateSampleCount(
             WwiseWemCodec codec,
             int channels,
             int bitsPerSample,
             ushort blockAlign,
-            int dataLength,
+            long dataLength,
             uint vorbSampleCount,
             uint avgBytesPerSec,
             int sampleRate)
@@ -721,17 +1829,18 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             if (codec == WwiseWemCodec.ImaAdpcm && blockAlign >= channels * 4)
             {
-                int blocks = dataLength / blockAlign;
+                long blocks = dataLength / blockAlign;
                 int samplesPerBlock = 1 + ((blockAlign - 4 * channels) * 2) / channels;
-                return (long)blocks * samplesPerBlock;
+                return blocks * samplesPerBlock;
             }
 
-            if ((codec == WwiseWemCodec.WwiseImaAdpcm || codec == WwiseWemCodec.MsAdpcm) && blockAlign >= channels * 8)
+            if ((codec == WwiseWemCodec.WwiseImaAdpcm || codec == WwiseWemCodec.XboxImaAdpcm || codec == WwiseWemCodec.MsAdpcm))
             {
-                int blocks = dataLength / blockAlign;
-                int perChBlock = blockAlign / channels;
+                int effectiveBlockAlign = blockAlign >= channels * 8 ? blockAlign : channels * 36;
+                long blocks = dataLength / effectiveBlockAlign;
+                int perChBlock = effectiveBlockAlign / channels;
                 int samplesPerBlock = (perChBlock - 4) * 2;
-                return (long)blocks * samplesPerBlock;
+                return blocks * samplesPerBlock;
             }
 
             if (avgBytesPerSec > 0 && sampleRate > 0)
@@ -750,6 +1859,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 WwiseWemCodec.IeeeFloat => bitsPerSample == 32,
                 WwiseWemCodec.ImaAdpcm => channels > 0 && blockAlign >= channels * 4,
                 WwiseWemCodec.WwiseImaAdpcm => channels > 0 && (blockAlign == 0 || blockAlign >= channels * 8),
+                WwiseWemCodec.XboxImaAdpcm => channels > 0 && (blockAlign == 0 || blockAlign >= channels * 4),
                 WwiseWemCodec.MsAdpcm => channels > 0 && blockAlign >= channels * 8,
                 _ => false
             };
@@ -770,6 +1880,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 WwiseWemCodec.MsAdpcm => "Wwise/MS-ADPCM",
                 WwiseWemCodec.IeeeFloat => "IEEE_FLOAT",
                 WwiseWemCodec.ImaAdpcm => "IMA_ADPCM",
+                WwiseWemCodec.XboxImaAdpcm => "WWISE_XBOX_IMA_ADPCM",
                 WwiseWemCodec.WwiseImaAdpcm => "WWISE_IMA_ADPCM",
                 WwiseWemCodec.Vorbis => "WWISE_VORBIS",
                 WwiseWemCodec.OpusNx => "WWISE_OPUS_NX",

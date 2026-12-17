@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -538,6 +539,656 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 Rows = rows
             };
         }
+
+        public static bool TryGetBlobRange(
+            ReadOnlySpan<byte> data,
+            string columnName,
+            int rowIndex,
+            out long fileOffset,
+            out long length)
+        {
+            fileOffset = -1;
+            length = 0;
+
+            if (string.IsNullOrEmpty(columnName) || rowIndex < 0 || !IsUtfTable(data) || data.Length < MinimumTableSize)
+            {
+                return false;
+            }
+
+            uint tableSize = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(4, 4));
+            if (tableSize < 24 || (long)tableSize + 8 > data.Length)
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> payload = data.Slice(8, (int)tableSize);
+            ushort rowsOffset = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(2, 2));
+            uint stringsOffset = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(4, 4));
+            uint dataOffset = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(8, 4));
+            ushort columnCount = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(16, 2));
+            ushort rowLength = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(18, 2));
+            uint rowCount = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(20, 4));
+
+            if (rowIndex >= rowCount
+                || rowsOffset < 24
+                || rowsOffset > payload.Length
+                || stringsOffset > (uint)payload.Length
+                || dataOffset > (uint)payload.Length
+                || (long)rowsOffset + (long)rowCount * rowLength > payload.Length)
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> stringPool = payload.Slice((int)stringsOffset);
+            long dataPoolLength = payload.Length - dataOffset;
+            var cache = new CellCache(payload.Length);
+            int schemaCursor = 24;
+            int rowCursor = 0;
+
+            for (int c = 0; c < columnCount; c++)
+            {
+                if (schemaCursor >= rowsOffset)
+                {
+                    return false;
+                }
+
+                byte flags = payload[schemaCursor++];
+                var colType = (CriUtfColumnType)(flags & 0x0F);
+                var storage = (CriUtfColumnStorage)(flags & 0xF0);
+
+                string colName = string.Empty;
+                if ((storage & CriUtfColumnStorage.HasName) != 0)
+                {
+                    if (schemaCursor + 4 > rowsOffset)
+                    {
+                        return false;
+                    }
+
+                    uint nameOffset = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(schemaCursor, 4));
+                    schemaCursor += 4;
+                    if (nameOffset >= (uint)stringPool.Length)
+                    {
+                        return false;
+                    }
+
+                    colName = ReadNullTerminatedString(stringPool, nameOffset, cache);
+                }
+
+                if (string.IsNullOrEmpty(colName))
+                {
+                    colName = $"Column_{c}";
+                }
+
+                int constantOffset = -1;
+                if ((storage & CriUtfColumnStorage.Constant) != 0)
+                {
+                    int wireSize = TryGetWireSize(colType);
+                    if (wireSize <= 0 || schemaCursor + wireSize > rowsOffset)
+                    {
+                        return false;
+                    }
+
+                    constantOffset = schemaCursor;
+                    schemaCursor += wireSize;
+                }
+
+                int colRowOffset = -1;
+                if ((storage & CriUtfColumnStorage.PerRow) != 0)
+                {
+                    int wireSize = TryGetWireSize(colType);
+                    if (wireSize <= 0 || rowCursor + wireSize > rowLength)
+                    {
+                        return false;
+                    }
+
+                    colRowOffset = rowCursor;
+                    rowCursor += wireSize;
+                }
+
+                if (!colName.Equals(columnName, StringComparison.OrdinalIgnoreCase) || colType != CriUtfColumnType.Data)
+                {
+                    continue;
+                }
+
+                uint blobOffset;
+                uint blobSize;
+                if ((storage & CriUtfColumnStorage.PerRow) != 0)
+                {
+                    int cellPos = rowsOffset + rowIndex * rowLength + colRowOffset;
+                    if (cellPos + 8 > payload.Length)
+                    {
+                        return false;
+                    }
+
+                    blobOffset = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(cellPos, 4));
+                    blobSize = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(cellPos + 4, 4));
+                }
+                else if ((storage & CriUtfColumnStorage.Constant) != 0 && constantOffset >= 0)
+                {
+                    blobOffset = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(constantOffset, 4));
+                    blobSize = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(constantOffset + 4, 4));
+                }
+                else
+                {
+                    fileOffset = 8L + dataOffset;
+                    length = 0;
+                    return true;
+                }
+
+                if ((long)blobOffset + blobSize > dataPoolLength)
+                {
+                    return false;
+                }
+
+                fileOffset = 8L + dataOffset + blobOffset;
+                length = blobSize;
+                return true;
+            }
+
+            return false;
+        }
+
+        public static CriUtfTable Read(
+            Stream stream,
+            ExternalResourceLimits? limits = null,
+            IReadOnlySet<string>? skipBlobColumns = null,
+            IDictionary<string, (long FileOffset, long Length)>? capturedBlobRanges = null,
+            int currentDepth = 0)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            if (!stream.CanSeek)
+            {
+                throw new ArgumentException("CRIWARE '@UTF' streaming parser requires a seekable stream.", nameof(stream));
+            }
+
+            var effectiveLimits = limits ?? ExternalResourceLimits.Default;
+            effectiveLimits.EnsureWithinNestingLimit(currentDepth, "CRIWARE @UTF table");
+
+            long baseOffset = stream.Position;
+            long available = stream.Length - baseOffset;
+            effectiveLimits.EnsureWithinSizeLimit(available, "CRIWARE @UTF stream");
+
+            if (available < MinimumTableSize)
+            {
+                throw new InvalidDataException("CRIWARE '@UTF' header is truncated.");
+            }
+
+            Span<byte> header = stackalloc byte[MinimumTableSize];
+            if (!TryReadExact(stream, header))
+            {
+                throw new InvalidDataException("CRIWARE '@UTF' header is truncated.");
+            }
+
+            if (!IsUtfTable(header))
+            {
+                throw new InvalidDataException("Input data does not start with a valid CRIWARE '@UTF' signature.");
+            }
+
+            uint tableSize = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(4, 4));
+            if (tableSize < 24 || (long)tableSize + 8 > available)
+            {
+                throw new InvalidDataException(
+                    $"CRIWARE '@UTF' declared table size ({tableSize}) is invalid for stream length ({available}).");
+            }
+
+            effectiveLimits.EnsureWithinSizeLimit(tableSize, "CRIWARE @UTF table");
+
+            ReadOnlySpan<byte> payloadHeader = header.Slice(8, 24);
+            ushort encodingVersion = BinaryPrimitives.ReadUInt16BigEndian(payloadHeader.Slice(0, 2));
+            ushort rowsOffset = BinaryPrimitives.ReadUInt16BigEndian(payloadHeader.Slice(2, 2));
+            uint stringsOffset = BinaryPrimitives.ReadUInt32BigEndian(payloadHeader.Slice(4, 4));
+            uint dataOffset = BinaryPrimitives.ReadUInt32BigEndian(payloadHeader.Slice(8, 4));
+            uint tableNameOffset = BinaryPrimitives.ReadUInt32BigEndian(payloadHeader.Slice(12, 4));
+            ushort columnCount = BinaryPrimitives.ReadUInt16BigEndian(payloadHeader.Slice(16, 2));
+            ushort rowLength = BinaryPrimitives.ReadUInt16BigEndian(payloadHeader.Slice(18, 2));
+            uint rowCount = BinaryPrimitives.ReadUInt32BigEndian(payloadHeader.Slice(20, 4));
+
+            effectiveLimits.EnsureWithinEntryLimit(columnCount, "CRIWARE @UTF columns");
+            effectiveLimits.EnsureWithinEntryLimit(rowCount, "CRIWARE @UTF rows");
+            if (rowCount > int.MaxValue)
+            {
+                throw new InvalidDataException($"CRIWARE '@UTF' row count ({rowCount}) is not representable.");
+            }
+
+            if (rowsOffset < 24 || rowsOffset > tableSize)
+            {
+                throw new InvalidDataException($"CRIWARE '@UTF' rows offset ({rowsOffset}) is out of bounds.");
+            }
+
+            if (stringsOffset > tableSize)
+            {
+                throw new InvalidDataException($"CRIWARE '@UTF' strings offset ({stringsOffset}) is out of bounds.");
+            }
+
+            if (dataOffset > tableSize)
+            {
+                throw new InvalidDataException($"CRIWARE '@UTF' data offset ({dataOffset}) is out of bounds.");
+            }
+
+            long rowsEnd = (long)rowsOffset + (long)rowCount * rowLength;
+            if (rowsEnd > tableSize || rowsEnd > int.MaxValue)
+            {
+                throw new InvalidDataException(
+                    $"CRIWARE '@UTF' rows region ({rowsOffset}..{rowsEnd}) exceeds table payload length ({tableSize}).");
+            }
+
+            long payloadStart = baseOffset + 8L;
+            long dataPoolLength = tableSize - dataOffset;
+            long stringRegionEnd = stringsOffset < dataOffset ? dataOffset : tableSize;
+            long stringRegionLengthLong = stringRegionEnd - stringsOffset;
+            if (stringRegionLengthLong < 0 || stringRegionLengthLong > int.MaxValue)
+            {
+                throw new InvalidDataException($"CRIWARE '@UTF' string pool length ({stringRegionLengthLong}) is not representable.");
+            }
+
+            int rowsRegionLength = (int)rowsEnd;
+            int stringRegionLength = (int)stringRegionLengthLong;
+
+            byte[]? rentedRows = rowsRegionLength > 0 ? ArrayPool<byte>.Shared.Rent(rowsRegionLength) : null;
+            byte[]? rentedStrings = stringRegionLength > 0 ? ArrayPool<byte>.Shared.Rent(stringRegionLength) : null;
+
+            try
+            {
+                if (rowsRegionLength > 0)
+                {
+                    stream.Seek(payloadStart, SeekOrigin.Begin);
+                    if (!TryReadExact(stream, rentedRows!.AsSpan(0, rowsRegionLength)))
+                    {
+                        throw new InvalidDataException("CRIWARE '@UTF' schema/rows region is truncated.");
+                    }
+                }
+
+                if (stringRegionLength > 0)
+                {
+                    stream.Seek(payloadStart + stringsOffset, SeekOrigin.Begin);
+                    if (!TryReadExact(stream, rentedStrings!.AsSpan(0, stringRegionLength)))
+                    {
+                        throw new InvalidDataException("CRIWARE '@UTF' string pool region is truncated.");
+                    }
+                }
+
+                ReadOnlySpan<byte> rowsBuffer = rowsRegionLength > 0 ? rentedRows!.AsSpan(0, rowsRegionLength) : ReadOnlySpan<byte>.Empty;
+                ReadOnlySpan<byte> stringPool = stringRegionLength > 0 ? rentedStrings!.AsSpan(0, stringRegionLength) : ReadOnlySpan<byte>.Empty;
+                long fullStringPoolLength = tableSize - stringsOffset;
+                var cache = new CellCache((int)Math.Min(tableSize, int.MaxValue));
+
+                string tableName = ReadNullTerminatedStringFromStream(
+                    stream,
+                    payloadStart + stringsOffset,
+                    fullStringPoolLength,
+                    stringPool,
+                    tableNameOffset,
+                    cache);
+
+                var columns = new List<CriUtfColumn>(columnCount);
+                int schemaCursor = 24;
+                int rowCursor = 0;
+
+                for (int c = 0; c < columnCount; c++)
+                {
+                    if (schemaCursor >= rowsOffset)
+                    {
+                        throw new InvalidDataException("CRIWARE '@UTF' schema section is truncated.");
+                    }
+
+                    byte flags = rowsBuffer[schemaCursor++];
+                    var colType = (CriUtfColumnType)(flags & 0x0F);
+                    var storage = (CriUtfColumnStorage)(flags & 0xF0);
+
+                    string colName = string.Empty;
+                    if ((storage & CriUtfColumnStorage.HasName) != 0)
+                    {
+                        EnsureRange(schemaCursor, 4, rowsOffset, "column name offset");
+                        uint nameOffset = BinaryPrimitives.ReadUInt32BigEndian(rowsBuffer.Slice(schemaCursor, 4));
+                        schemaCursor += 4;
+                        colName = ReadNullTerminatedStringFromStream(
+                            stream,
+                            payloadStart + stringsOffset,
+                            fullStringPoolLength,
+                            stringPool,
+                            nameOffset,
+                            cache);
+                    }
+
+                    if (string.IsNullOrEmpty(colName))
+                    {
+                        colName = $"Column_{c}";
+                    }
+
+                    object? constantValue = null;
+                    if ((storage & CriUtfColumnStorage.Constant) != 0)
+                    {
+                        constantValue = ReadTypedValueFromStream(
+                            rowsBuffer,
+                            ref schemaCursor,
+                            rowsOffset,
+                            colName,
+                            colType,
+                            rowIndex: 0,
+                            stream,
+                            payloadStart + stringsOffset,
+                            fullStringPoolLength,
+                            stringPool,
+                            payloadStart + dataOffset,
+                            dataPoolLength,
+                            effectiveLimits,
+                            skipBlobColumns,
+                            capturedBlobRanges,
+                            cache);
+                    }
+
+                    int colRowOffset = -1;
+                    if ((storage & CriUtfColumnStorage.PerRow) != 0)
+                    {
+                        int wireSize = GetWireSize(colType);
+                        if (rowCursor + wireSize > rowLength)
+                        {
+                            throw new InvalidDataException(
+                                $"CRIWARE '@UTF' per-row column '{colName}' exceeds row length ({rowLength}).");
+                        }
+
+                        colRowOffset = rowCursor;
+                        rowCursor += wireSize;
+                    }
+
+                    columns.Add(new CriUtfColumn
+                    {
+                        Name = colName,
+                        Type = colType,
+                        Storage = storage,
+                        ConstantValue = constantValue,
+                        RowOffset = colRowOffset
+                    });
+                }
+
+                var rows = new List<CriUtfRow>(rowLength > 0 ? (int)rowCount : (int)Math.Min(rowCount, 4096u));
+                var schema = new CriUtfRowSchema(columns, out int perRowCount);
+                if (rowCount > 0 && schema.InvalidZeroColumnType is CriUtfColumnType invalidType)
+                {
+                    throw new InvalidDataException($"Unsupported CRIWARE '@UTF' column type 0x{(byte)invalidType:X2}.");
+                }
+
+                var perRowColumns = new CriUtfColumn[perRowCount];
+                for (int c = 0, p = 0; c < columnCount; c++)
+                {
+                    if ((columns[c].Storage & CriUtfColumnStorage.PerRow) != 0)
+                    {
+                        perRowColumns[p++] = columns[c];
+                    }
+                }
+
+                for (int r = 0; r < rowCount; r++)
+                {
+                    int rowBase = rowsOffset + r * rowLength;
+                    object?[] cells = perRowCount == 0 ? Array.Empty<object?>() : new object?[perRowCount];
+
+                    for (int p = 0; p < perRowCount; p++)
+                    {
+                        var col = perRowColumns[p];
+                        int cellCursor = rowBase + col.RowOffset;
+                        cells[p] = ReadTypedValueFromStream(
+                            rowsBuffer,
+                            ref cellCursor,
+                            rowBase + rowLength,
+                            col.Name,
+                            col.Type,
+                            r,
+                            stream,
+                            payloadStart + stringsOffset,
+                            fullStringPoolLength,
+                            stringPool,
+                            payloadStart + dataOffset,
+                            dataPoolLength,
+                            effectiveLimits,
+                            skipBlobColumns,
+                            capturedBlobRanges,
+                            cache);
+                    }
+
+                    rows.Add(new CriUtfRow(schema, cells));
+                }
+
+                return new CriUtfTable
+                {
+                    TableName = tableName,
+                    EncodingVersion = encodingVersion,
+                    Columns = columns,
+                    Rows = rows
+                };
+            }
+            finally
+            {
+                if (rentedRows != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedRows);
+                }
+
+                if (rentedStrings != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedStrings);
+                }
+            }
+        }
+
+        private static object ReadTypedValueFromStream(
+            ReadOnlySpan<byte> buffer,
+            ref int cursor,
+            int limitEnd,
+            string columnName,
+            CriUtfColumnType type,
+            int rowIndex,
+            Stream stream,
+            long stringPoolFileOffset,
+            long fullStringPoolLength,
+            ReadOnlySpan<byte> stringPoolBuffer,
+            long dataPoolFileOffset,
+            long dataPoolLength,
+            ExternalResourceLimits limits,
+            IReadOnlySet<string>? skipBlobColumns,
+            IDictionary<string, (long FileOffset, long Length)>? capturedBlobRanges,
+            CellCache cache)
+        {
+            switch (type)
+            {
+                case CriUtfColumnType.String:
+                {
+                    EnsureRange(cursor, 4, limitEnd, "string offset");
+                    uint strOffset = BinaryPrimitives.ReadUInt32BigEndian(buffer.Slice(cursor, 4));
+                    cursor += 4;
+                    return ReadNullTerminatedStringFromStream(
+                        stream,
+                        stringPoolFileOffset,
+                        fullStringPoolLength,
+                        stringPoolBuffer,
+                        strOffset,
+                        cache);
+                }
+
+                case CriUtfColumnType.Data:
+                {
+                    EnsureRange(cursor, 8, limitEnd, "data descriptor");
+                    uint blobOffset = BinaryPrimitives.ReadUInt32BigEndian(buffer.Slice(cursor, 4));
+                    uint blobSize = BinaryPrimitives.ReadUInt32BigEndian(buffer.Slice(cursor + 4, 4));
+                    cursor += 8;
+                    if (blobSize == 0)
+                    {
+                        if (capturedBlobRanges != null && rowIndex == 0 && !capturedBlobRanges.ContainsKey(columnName))
+                        {
+                            capturedBlobRanges[columnName] = (dataPoolFileOffset + blobOffset, 0L);
+                        }
+
+                        return Array.Empty<byte>();
+                    }
+
+                    if ((long)blobOffset + blobSize > dataPoolLength)
+                    {
+                        throw new InvalidDataException(
+                            $"CRIWARE '@UTF' binary cell ({blobOffset}+{blobSize}) exceeds data pool length ({dataPoolLength}).");
+                    }
+
+                    long blobFileOffset = dataPoolFileOffset + blobOffset;
+                    if (capturedBlobRanges != null && rowIndex == 0 && !capturedBlobRanges.ContainsKey(columnName))
+                    {
+                        capturedBlobRanges[columnName] = (blobFileOffset, blobSize);
+                    }
+
+                    if (skipBlobColumns != null && skipBlobColumns.Contains(columnName))
+                    {
+                        return Array.Empty<byte>();
+                    }
+
+                    limits.EnsureWithinSizeLimit(blobSize, "CRIWARE @UTF binary cell");
+
+                    ulong blobKey = ((ulong)blobOffset << 32) | blobSize;
+                    if (!cache.Blobs.TryGetValue(blobKey, out byte[]? blob))
+                    {
+                        if (blobSize > int.MaxValue)
+                        {
+                            throw new InvalidDataException($"CRIWARE '@UTF' binary cell size ({blobSize}) exceeds maximum managed array size.");
+                        }
+
+                        blob = new byte[(int)blobSize];
+                        stream.Seek(blobFileOffset, SeekOrigin.Begin);
+                        if (!TryReadExact(stream, blob))
+                        {
+                            throw new InvalidDataException("CRIWARE '@UTF' binary cell is truncated.");
+                        }
+
+                        cache.Blobs[blobKey] = blob;
+                    }
+
+                    return blob;
+                }
+
+                default:
+                    return ReadTypedValue(
+                        buffer,
+                        ref cursor,
+                        limitEnd,
+                        type,
+                        stringPoolBuffer,
+                        ReadOnlySpan<byte>.Empty,
+                        limits,
+                        cache);
+            }
+        }
+
+        private static string ReadNullTerminatedStringFromStream(
+            Stream stream,
+            long stringPoolFileOffset,
+            long fullStringPoolLength,
+            ReadOnlySpan<byte> stringPoolBuffer,
+            uint offset,
+            CellCache cache)
+        {
+            if (offset >= (ulong)fullStringPoolLength)
+            {
+                throw new InvalidDataException(
+                    $"CRIWARE '@UTF' string offset ({offset}) is outside string pool ({fullStringPoolLength}).");
+            }
+
+            if (cache.Strings.TryGetValue(offset, out string? cached))
+            {
+                return cached;
+            }
+
+            if (offset < (uint)stringPoolBuffer.Length)
+            {
+                ReadOnlySpan<byte> slice = stringPoolBuffer.Slice((int)offset);
+                int nullIndex = slice.IndexOf((byte)0);
+                if (nullIndex >= 0 || stringPoolBuffer.Length == fullStringPoolLength)
+                {
+                    if (nullIndex < 0)
+                    {
+                        nullIndex = slice.Length;
+                    }
+
+                    cache.DecodedStringBytes += nullIndex;
+                    if (cache.DecodedStringBytes > cache.DecodedStringBudget)
+                    {
+                        throw new InvalidDataException(
+                            $"CRIWARE '@UTF' string references decode to more than {cache.DecodedStringBudget} bytes from a {fullStringPoolLength}-byte string pool (overlapping unterminated strings).");
+                    }
+
+                    string value = nullIndex == 0 ? string.Empty : Encoding.UTF8.GetString(slice.Slice(0, nullIndex));
+                    cache.Strings[offset] = value;
+                    return value;
+                }
+            }
+
+            long remaining = fullStringPoolLength - offset;
+            long maxRead = Math.Min(remaining, Math.Max(0L, cache.DecodedStringBudget - cache.DecodedStringBytes) + 1);
+            using var ms = new MemoryStream();
+            stream.Seek(stringPoolFileOffset + offset, SeekOrigin.Begin);
+            byte[] chunk = ArrayPool<byte>.Shared.Rent(256);
+            try
+            {
+                long readSoFar = 0;
+                while (readSoFar < maxRead)
+                {
+                    int toRead = (int)Math.Min(chunk.Length, maxRead - readSoFar);
+                    int n = stream.Read(chunk, 0, toRead);
+                    if (n <= 0)
+                    {
+                        break;
+                    }
+
+                    int nul = Array.IndexOf(chunk, (byte)0, 0, n);
+                    if (nul >= 0)
+                    {
+                        ms.Write(chunk, 0, nul);
+                        readSoFar += nul;
+                        break;
+                    }
+
+                    ms.Write(chunk, 0, n);
+                    readSoFar += n;
+                }
+
+                cache.DecodedStringBytes += ms.Length;
+                if (cache.DecodedStringBytes > cache.DecodedStringBudget)
+                {
+                    throw new InvalidDataException(
+                        $"CRIWARE '@UTF' string references decode to more than {cache.DecodedStringBudget} bytes from a {fullStringPoolLength}-byte string pool (overlapping unterminated strings).");
+                }
+
+                string value = ms.Length == 0
+                    ? string.Empty
+                    : Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                cache.Strings[offset] = value;
+                return value;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk);
+            }
+        }
+
+        private static bool TryReadExact(Stream stream, Span<byte> destination)
+        {
+            int offset = 0;
+            while (offset < destination.Length)
+            {
+                int read = stream.Read(destination.Slice(offset));
+                if (read <= 0)
+                {
+                    return false;
+                }
+
+                offset += read;
+            }
+
+            return true;
+        }
+
+        private static int TryGetWireSize(CriUtfColumnType type) => type switch
+        {
+            CriUtfColumnType.Byte or CriUtfColumnType.SByte => 1,
+            CriUtfColumnType.UInt16 or CriUtfColumnType.Int16 => 2,
+            CriUtfColumnType.UInt32 or CriUtfColumnType.Int32 or CriUtfColumnType.Single or CriUtfColumnType.String => 4,
+            CriUtfColumnType.UInt64 or CriUtfColumnType.Int64 or CriUtfColumnType.Double or CriUtfColumnType.Data => 8,
+            _ => -1
+        };
 
         private static object ReadTypedValue(
             ReadOnlySpan<byte> buffer,

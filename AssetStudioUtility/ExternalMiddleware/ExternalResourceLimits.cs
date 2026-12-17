@@ -50,18 +50,18 @@ namespace AssetStudio.ExternalMiddleware
 
     public sealed class ExternalResourceLimits
     {
-        public const int DefaultMaxNestingDepth = 16;
-        public const long DefaultMaxDecompressedBytes = 512L * 1024 * 1024;
-        public const double DefaultMaxDecompressionRatio = 100.0;
+        public const int DefaultMaxNestingDepth = 64;
 
         /// <summary>
-        /// No container-size cap by default: real games ship multi-GB .awb/.bank/.usm/.mp4 archives, and the
-        /// streaming readers handle them without loading the whole file. Parsers bound every allocation by the
-        /// bytes actually present, so a tiny corrupt file cannot trigger a large allocation either way.
+        /// Unbounded by default so legitimate large banks, archives, long audio tracks, and multi-GB
+        /// videos are never truncated or rejected. Parsers validate structural bounds against actual
+        /// stream lengths and stream in constant memory; callers can still opt into finite budgets.
         /// </summary>
+        public const long DefaultMaxDecompressedBytes = long.MaxValue;
+        public const double DefaultMaxDecompressionRatio = 0.0;
         public const long DefaultMaxContainerSizeBytes = long.MaxValue;
-        public const int DefaultMaxEntryCount = 131_072;
-        public const double DefaultMaxMediaDurationSeconds = 86_400.0;
+        public const int DefaultMaxEntryCount = int.MaxValue;
+        public const double DefaultMaxMediaDurationSeconds = double.MaxValue;
 
         public static ExternalResourceLimits Default { get; } = new();
 

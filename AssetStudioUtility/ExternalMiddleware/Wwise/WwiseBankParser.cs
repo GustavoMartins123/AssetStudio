@@ -1,8 +1,12 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio.ExternalMiddleware.Wwise
 {
@@ -28,6 +32,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public uint MediaId { get; init; }
         public int DataOffsetInContainer { get; init; }
         public int DataSize { get; init; }
+        public long DataOffsetInContainerLong { get; init; }
+        public long DataSizeLong { get; init; }
         public WwiseWemInfo? WemInfo { get; init; }
         public string? Diagnostic { get; init; }
     }
@@ -37,8 +43,16 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public uint ObjectId { get; init; }
         public uint PluginId { get; init; }
         public byte StreamType { get; init; }
+        public bool IsExternalStreamed => StreamType != 0;
         public uint SourceMediaId { get; init; }
         public uint InMemoryMediaSize { get; init; }
+    }
+
+    public sealed class WwiseHircContainerEntry
+    {
+        public uint ObjectId { get; init; }
+        public WwiseHircObjectType ObjectType { get; init; }
+        public IReadOnlyList<uint> ChildIds { get; init; } = Array.Empty<uint>();
     }
 
     public sealed class WwiseHircActionEntry
@@ -66,6 +80,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public IReadOnlyList<string> ChunkIds { get; init; } = Array.Empty<string>();
         public IReadOnlyList<WwiseEmbeddedMediaEntry> EmbeddedMedia { get; init; } = Array.Empty<WwiseEmbeddedMediaEntry>();
         public IReadOnlyList<WwiseHircSoundEntry> Sounds { get; init; } = Array.Empty<WwiseHircSoundEntry>();
+        public IReadOnlyList<WwiseHircContainerEntry> Containers { get; init; } = Array.Empty<WwiseHircContainerEntry>();
         public IReadOnlyList<WwiseHircActionEntry> Actions { get; init; } = Array.Empty<WwiseHircActionEntry>();
         public IReadOnlyList<WwiseHircEventEntry> Events { get; init; } = Array.Empty<WwiseHircEventEntry>();
         public IReadOnlyDictionary<uint, string> BankNames { get; init; } = new Dictionary<uint, string>();
@@ -82,6 +97,201 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 && header[1] == (byte)'K'
                 && header[2] == (byte)'H'
                 && header[3] == (byte)'D';
+        }
+
+        /// <summary>
+        /// Streams a Wwise SoundBank (.bnk) directly from a seekable <see cref="Stream"/> without
+        /// reading embedded <c>DATA</c> audio payloads into RAM.
+        /// </summary>
+        public static WwiseBankParseResult Parse(
+            Stream stream,
+            ExternalResourceLimits? limits = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            if (!stream.CanRead || !stream.CanSeek)
+            {
+                throw new ArgumentException("Wwise BNK streaming parser requires a readable and seekable stream.", nameof(stream));
+            }
+
+            limits ??= ExternalResourceLimits.Default;
+            long streamLength = stream.Length;
+            limits.EnsureWithinSizeLimit(streamLength, "Wwise BNK");
+
+            var diagnostics = new List<string>();
+            stream.Position = 0;
+            Span<byte> firstTag = stackalloc byte[4];
+            if (ReadExactOrEof(stream, firstTag) < 4 || !HasBkhdSignature(firstTag))
+            {
+                diagnostics.Add("Input does not start with a Wwise 'BKHD' header.");
+                return new WwiseBankParseResult
+                {
+                    IsValid = false,
+                    Diagnostics = diagnostics
+                };
+            }
+
+            uint bankVersion = 0;
+            uint bankId = 0;
+            uint languageId = 0;
+            uint projectId = 0;
+
+            var chunkIds = new List<string>();
+            var didxEntries = new List<(uint MediaId, uint Offset, uint Size)>();
+            var sounds = new List<WwiseHircSoundEntry>();
+            var rawContainers = new List<(uint ObjectId, WwiseHircObjectType Type, byte[] Body)>();
+            var actions = new List<WwiseHircActionEntry>();
+            var rawEvents = new List<(uint ObjectId, uint[] ActionIds)>();
+            var bankNames = new Dictionary<uint, string>();
+
+            long dataChunkPayloadStart = -1;
+            long dataChunkPayloadLength = 0;
+
+            Span<byte> chunkHdr = stackalloc byte[8];
+            Span<byte> bkhdBuf = stackalloc byte[20];
+            long pos = 0;
+            int chunkCount = 0;
+
+            while (pos + 8 <= streamLength)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                chunkCount++;
+                limits.EnsureWithinEntryLimit(chunkCount, "Wwise BNK chunks");
+
+                stream.Position = pos;
+                if (ReadExactOrEof(stream, chunkHdr) < 8)
+                {
+                    break;
+                }
+
+                string fourCc = Encoding.ASCII.GetString(chunkHdr.Slice(0, 4));
+                uint chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(chunkHdr.Slice(4, 4));
+                long payloadStart = pos + 8;
+                if (chunkSize > (ulong)(streamLength - payloadStart))
+                {
+                    diagnostics.Add($"Truncated Wwise BNK chunk '{fourCc}' at offset {pos} (declared {chunkSize} bytes).");
+                    break;
+                }
+
+                long payloadLen = chunkSize;
+                chunkIds.Add(fourCc);
+
+                if (fourCc == "DATA")
+                {
+                    // Record DATA offset/length and skip payload without reading audio bytes.
+                    dataChunkPayloadStart = payloadStart;
+                    dataChunkPayloadLength = payloadLen;
+                }
+                else if (fourCc == "BKHD")
+                {
+                    int toRead = (int)Math.Min(payloadLen, 20L);
+                    if (toRead > 0 && ReadExactOrEof(stream, bkhdBuf.Slice(0, toRead)) == toRead)
+                    {
+                        if (toRead >= 4) bankVersion = BinaryPrimitives.ReadUInt32LittleEndian(bkhdBuf.Slice(0, 4));
+                        if (toRead >= 8) bankId = BinaryPrimitives.ReadUInt32LittleEndian(bkhdBuf.Slice(4, 4));
+                        if (toRead >= 12) languageId = BinaryPrimitives.ReadUInt32LittleEndian(bkhdBuf.Slice(8, 4));
+                        if (toRead >= 20) projectId = BinaryPrimitives.ReadUInt32LittleEndian(bkhdBuf.Slice(16, 4));
+                    }
+                }
+                else if ((fourCc == "DIDX" || fourCc == "HIRC" || fourCc == "STID") && payloadLen > 0 && payloadLen <= int.MaxValue)
+                {
+                    byte[] chunkBuf = ArrayPool<byte>.Shared.Rent((int)payloadLen);
+                    try
+                    {
+                        int got = ReadExactOrEof(stream, chunkBuf.AsSpan(0, (int)payloadLen));
+                        ReadOnlySpan<byte> payload = chunkBuf.AsSpan(0, got);
+                        if (fourCc == "DIDX")
+                        {
+                            ParseDidxChunk(payload, didxEntries, limits);
+                        }
+                        else if (fourCc == "HIRC")
+                        {
+                            ParseHircChunk(payload, sounds, rawContainers, actions, rawEvents, diagnostics, limits);
+                        }
+                        else if (fourCc == "STID")
+                        {
+                            ParseStidChunk(payload, bankNames, diagnostics, limits);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(chunkBuf);
+                    }
+                }
+
+                pos = payloadStart + payloadLen;
+            }
+
+            var embeddedMedia = new List<WwiseEmbeddedMediaEntry>(didxEntries.Count);
+            if (didxEntries.Count > 0)
+            {
+                if (dataChunkPayloadStart < 0)
+                {
+                    diagnostics.Add("DIDX chunk is present without a companion DATA chunk.");
+                }
+                else
+                {
+                    for (int i = 0; i < didxEntries.Count; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var entry = didxEntries[i];
+                        if ((long)entry.Offset + entry.Size > dataChunkPayloadLength)
+                        {
+                            diagnostics.Add($"DIDX media {entry.MediaId} bounds ({entry.Offset}+{entry.Size}) exceed DATA chunk size ({dataChunkPayloadLength}).");
+                            long clampedOff = dataChunkPayloadStart + Math.Min(entry.Offset, dataChunkPayloadLength);
+                            embeddedMedia.Add(new WwiseEmbeddedMediaEntry
+                            {
+                                MediaId = entry.MediaId,
+                                DataOffsetInContainer = (int)Math.Min(clampedOff, int.MaxValue),
+                                DataSize = 0,
+                                DataOffsetInContainerLong = clampedOff,
+                                DataSizeLong = 0,
+                                Diagnostic = "Embedded WEM bounds exceed DATA chunk."
+                            });
+                            continue;
+                        }
+
+                        long absOffset = dataChunkPayloadStart + entry.Offset;
+                        long size = entry.Size;
+                        WwiseWemInfo wemInfo;
+                        try
+                        {
+                            using var subStream = new SubStream(stream, absOffset, size, leaveOpen: true);
+                            wemInfo = WwiseWemParser.Parse(subStream, limits, cancellationToken);
+                        }
+                        catch (ExternalResourceLimitException ex)
+                        {
+                            diagnostics.Add($"DIDX media {entry.MediaId}: {ex.Message}");
+                            wemInfo = new WwiseWemInfo { IsValid = false, Diagnostic = ex.Message };
+                        }
+
+                        embeddedMedia.Add(new WwiseEmbeddedMediaEntry
+                        {
+                            MediaId = entry.MediaId,
+                            DataOffsetInContainer = (int)Math.Min(absOffset, int.MaxValue),
+                            DataSize = (int)Math.Min(size, int.MaxValue),
+                            DataOffsetInContainerLong = absOffset,
+                            DataSizeLong = size,
+                            WemInfo = wemInfo,
+                            Diagnostic = wemInfo.Diagnostic
+                        });
+                    }
+                }
+            }
+
+            return FinalizeBankResult(
+                bankVersion,
+                bankId,
+                languageId,
+                projectId,
+                chunkIds,
+                embeddedMedia,
+                sounds,
+                rawContainers,
+                actions,
+                rawEvents,
+                bankNames,
+                diagnostics);
         }
 
         public static WwiseBankParseResult Parse(
@@ -110,6 +320,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             var chunkIds = new List<string>();
             var didxEntries = new List<(uint MediaId, uint Offset, uint Size)>();
             var sounds = new List<WwiseHircSoundEntry>();
+            var rawContainers = new List<(uint ObjectId, WwiseHircObjectType Type, byte[] Body)>();
             var actions = new List<WwiseHircActionEntry>();
             var rawEvents = new List<(uint ObjectId, uint[] ActionIds)>();
             var bankNames = new Dictionary<uint, string>();
@@ -146,16 +357,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 }
                 else if (fourCc == "DIDX")
                 {
-                    int entryCount = payloadLen / 12;
-                    limits.EnsureWithinEntryLimit(entryCount, "Wwise DIDX entries");
-                    for (int i = 0; i < entryCount; i++)
-                    {
-                        int off = i * 12;
-                        uint mediaId = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(off, 4));
-                        uint mediaOffset = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(off + 4, 4));
-                        uint mediaSize = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(off + 8, 4));
-                        didxEntries.Add((mediaId, mediaOffset, mediaSize));
-                    }
+                    ParseDidxChunk(payload, didxEntries, limits);
                 }
                 else if (fourCc == "DATA")
                 {
@@ -164,7 +366,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 }
                 else if (fourCc == "HIRC")
                 {
-                    ParseHircChunk(payload, sounds, actions, rawEvents, diagnostics, limits);
+                    ParseHircChunk(payload, sounds, rawContainers, actions, rawEvents, diagnostics, limits);
                 }
                 else if (fourCc == "STID")
                 {
@@ -174,7 +376,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 pos = payloadStart + payloadLen;
             }
 
-            // Slice and inspect embedded WEMs from DATA using DIDX
             var embeddedMedia = new List<WwiseEmbeddedMediaEntry>(didxEntries.Count);
             if (didxEntries.Count > 0)
             {
@@ -190,11 +391,14 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         if ((long)entry.Offset + entry.Size > dataChunkPayloadLength)
                         {
                             diagnostics.Add($"DIDX media {entry.MediaId} bounds ({entry.Offset}+{entry.Size}) exceed DATA chunk size ({dataChunkPayloadLength}).");
+                            int clampedOff = dataChunkPayloadStart + (int)Math.Min(entry.Offset, (uint)dataChunkPayloadLength);
                             embeddedMedia.Add(new WwiseEmbeddedMediaEntry
                             {
                                 MediaId = entry.MediaId,
-                                DataOffsetInContainer = dataChunkPayloadStart + (int)Math.Min(entry.Offset, (uint)dataChunkPayloadLength),
+                                DataOffsetInContainer = clampedOff,
                                 DataSize = 0,
+                                DataOffsetInContainerLong = clampedOff,
+                                DataSizeLong = 0,
                                 Diagnostic = "Embedded WEM bounds exceed DATA chunk."
                             });
                             continue;
@@ -210,7 +414,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         }
                         catch (ExternalResourceLimitException ex)
                         {
-                            // One implausible embedded WEM (e.g. corrupt duration) must not discard the whole bank.
                             diagnostics.Add($"DIDX media {entry.MediaId}: {ex.Message}");
                             wemInfo = new WwiseWemInfo { IsValid = false, Diagnostic = ex.Message };
                         }
@@ -220,6 +423,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                             MediaId = entry.MediaId,
                             DataOffsetInContainer = absOffset,
                             DataSize = size,
+                            DataOffsetInContainerLong = absOffset,
+                            DataSizeLong = size,
                             WemInfo = wemInfo,
                             Diagnostic = wemInfo.Diagnostic
                         });
@@ -227,11 +432,62 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 }
             }
 
-            // Resolve Event -> Action -> Sound SFX/Voice -> SourceMediaId links
+            return FinalizeBankResult(
+                bankVersion,
+                bankId,
+                languageId,
+                projectId,
+                chunkIds,
+                embeddedMedia,
+                sounds,
+                rawContainers,
+                actions,
+                rawEvents,
+                bankNames,
+                diagnostics);
+        }
+
+        private static WwiseBankParseResult FinalizeBankResult(
+            uint bankVersion,
+            uint bankId,
+            uint languageId,
+            uint projectId,
+            List<string> chunkIds,
+            List<WwiseEmbeddedMediaEntry> embeddedMedia,
+            List<WwiseHircSoundEntry> sounds,
+            List<(uint ObjectId, WwiseHircObjectType Type, byte[] Body)> rawContainers,
+            List<WwiseHircActionEntry> actions,
+            List<(uint ObjectId, uint[] ActionIds)> rawEvents,
+            Dictionary<uint, string> bankNames,
+            List<string> diagnostics)
+        {
             var soundById = new Dictionary<uint, WwiseHircSoundEntry>(sounds.Count);
+            var knownNodeIds = new HashSet<uint>();
             for (int i = 0; i < sounds.Count; i++)
             {
                 soundById[sounds[i].ObjectId] = sounds[i];
+                knownNodeIds.Add(sounds[i].ObjectId);
+            }
+
+            for (int i = 0; i < rawContainers.Count; i++)
+            {
+                knownNodeIds.Add(rawContainers[i].ObjectId);
+            }
+
+            var containers = new List<WwiseHircContainerEntry>(rawContainers.Count);
+            var containerById = new Dictionary<uint, WwiseHircContainerEntry>(rawContainers.Count);
+            for (int i = 0; i < rawContainers.Count; i++)
+            {
+                var (objId, type, body) = rawContainers[i];
+                uint[] childIds = ExtractContainerChildIds(objId, body, knownNodeIds);
+                var entry = new WwiseHircContainerEntry
+                {
+                    ObjectId = objId,
+                    ObjectType = type,
+                    ChildIds = childIds
+                };
+                containers.Add(entry);
+                containerById[objId] = entry;
             }
 
             var actionById = new Dictionary<uint, WwiseHircActionEntry>(actions.Count);
@@ -245,14 +501,14 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             {
                 var (evtId, actionIds) = rawEvents[i];
                 var linkedMedia = new List<uint>();
+                var linkedSet = new HashSet<uint>();
+                var visitedNodes = new HashSet<uint>();
+
                 for (int a = 0; a < actionIds.Length; a++)
                 {
-                    if (actionById.TryGetValue(actionIds[a], out var act)
-                        && soundById.TryGetValue(act.ReferencedObjectId, out var snd)
-                        && snd.SourceMediaId != 0
-                        && !linkedMedia.Contains(snd.SourceMediaId))
+                    if (actionById.TryGetValue(actionIds[a], out var act))
                     {
-                        linkedMedia.Add(snd.SourceMediaId);
+                        CollectMediaIdsFromNode(act.ReferencedObjectId, soundById, containerById, visitedNodes, linkedMedia, linkedSet);
                     }
                 }
 
@@ -267,13 +523,14 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["containerKind"] = "WwiseBNK",
-                ["bankVersion"] = bankVersion.ToString(),
-                ["bankId"] = bankId.ToString(),
-                ["languageId"] = languageId.ToString(),
-                ["embeddedMediaCount"] = embeddedMedia.Count.ToString(),
-                ["hircSoundCount"] = sounds.Count.ToString(),
-                ["hircActionCount"] = actions.Count.ToString(),
-                ["hircEventCount"] = events.Count.ToString()
+                ["bankVersion"] = bankVersion.ToString(CultureInfo.InvariantCulture),
+                ["bankId"] = bankId.ToString(CultureInfo.InvariantCulture),
+                ["languageId"] = languageId.ToString(CultureInfo.InvariantCulture),
+                ["embeddedMediaCount"] = embeddedMedia.Count.ToString(CultureInfo.InvariantCulture),
+                ["hircSoundCount"] = sounds.Count.ToString(CultureInfo.InvariantCulture),
+                ["hircContainerCount"] = containers.Count.ToString(CultureInfo.InvariantCulture),
+                ["hircActionCount"] = actions.Count.ToString(CultureInfo.InvariantCulture),
+                ["hircEventCount"] = events.Count.ToString(CultureInfo.InvariantCulture)
             };
 
             if (bankNames.TryGetValue(bankId, out var resolvedBankName) && !string.IsNullOrEmpty(resolvedBankName))
@@ -291,6 +548,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 ChunkIds = chunkIds,
                 EmbeddedMedia = embeddedMedia,
                 Sounds = sounds,
+                Containers = containers,
                 Actions = actions,
                 Events = events,
                 BankNames = bankNames,
@@ -299,9 +557,106 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             };
         }
 
+        private static void CollectMediaIdsFromNode(
+            uint nodeId,
+            Dictionary<uint, WwiseHircSoundEntry> soundById,
+            Dictionary<uint, WwiseHircContainerEntry> containerById,
+            HashSet<uint> visitedNodes,
+            List<uint> linkedMedia,
+            HashSet<uint> linkedSet)
+        {
+            if (nodeId == 0 || !visitedNodes.Add(nodeId))
+            {
+                return;
+            }
+
+            if (soundById.TryGetValue(nodeId, out var snd))
+            {
+                if (snd.SourceMediaId != 0 && linkedSet.Add(snd.SourceMediaId))
+                {
+                    linkedMedia.Add(snd.SourceMediaId);
+                }
+                return;
+            }
+
+            if (containerById.TryGetValue(nodeId, out var container))
+            {
+                for (int i = 0; i < container.ChildIds.Count; i++)
+                {
+                    CollectMediaIdsFromNode(container.ChildIds[i], soundById, containerById, visitedNodes, linkedMedia, linkedSet);
+                }
+            }
+        }
+
+        private static uint[] ExtractContainerChildIds(uint selfId, ReadOnlySpan<byte> body, HashSet<uint> knownNodeIds)
+        {
+            if (body.Length < 12 || knownNodeIds.Count == 0)
+            {
+                return Array.Empty<uint>();
+            }
+
+            // Scan for a [uint32 childCount][uint32[childCount] childIds] block whose elements all match known HIRC node IDs.
+            // Checking 1-byte alignment handles variable-length NodeBaseParams headers across Wwise versions.
+            uint[]? best = null;
+            for (int pos = 4; pos + 8 <= body.Length; pos++)
+            {
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(pos, 4));
+                if (count == 0 || count > 1024u)
+                {
+                    continue;
+                }
+
+                long neededBytes = 4L + (long)count * 4L;
+                if (pos + neededBytes > body.Length)
+                {
+                    continue;
+                }
+
+                bool allValid = true;
+                for (int i = 0; i < count; i++)
+                {
+                    uint cid = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(pos + 4 + i * 4, 4));
+                    if (cid == 0 || cid == selfId || !knownNodeIds.Contains(cid))
+                    {
+                        allValid = false;
+                        break;
+                    }
+                }
+
+                if (allValid && (best == null || count > best.Length))
+                {
+                    best = new uint[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        best[i] = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(pos + 4 + i * 4, 4));
+                    }
+                }
+            }
+
+            return best ?? Array.Empty<uint>();
+        }
+
+        private static void ParseDidxChunk(
+            ReadOnlySpan<byte> payload,
+            List<(uint MediaId, uint Offset, uint Size)> didxEntries,
+            ExternalResourceLimits limits)
+        {
+            int entryCount = payload.Length / 12;
+            limits.EnsureWithinEntryLimit(entryCount, "Wwise DIDX entries");
+            for (int i = 0; i < entryCount; i++)
+            {
+                int off = i * 12;
+                uint mediaId = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(off, 4));
+                uint mediaOffset = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(off + 4, 4));
+                uint mediaSize = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(off + 8, 4));
+                didxEntries.Add((mediaId, mediaOffset, mediaSize));
+            }
+        }
+
         private static void ParseHircChunk(
             ReadOnlySpan<byte> payload,
             List<WwiseHircSoundEntry> sounds,
+            List<(uint ObjectId, WwiseHircObjectType Type, byte[] Body)> rawContainers,
             List<WwiseHircActionEntry> actions,
             List<(uint ObjectId, uint[] ActionIds)> rawEvents,
             List<string> diagnostics,
@@ -376,6 +731,13 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         uint[] actionIds = ParseEventActionIds(body, limits);
                         rawEvents.Add((objectId, actionIds));
                     }
+                    else if (objectType == (byte)WwiseHircObjectType.RandomSequenceContainer
+                        || objectType == (byte)WwiseHircObjectType.SwitchContainer
+                        || objectType == (byte)WwiseHircObjectType.ActorMixer
+                        || objectType == (byte)WwiseHircObjectType.BlendContainer)
+                    {
+                        rawContainers.Add((objectId, (WwiseHircObjectType)objectType, body.ToArray()));
+                    }
                 }
 
                 pos = sectionStart + sectionLen;
@@ -384,7 +746,6 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
         private static uint[] ParseEventActionIds(ReadOnlySpan<byte> body, ExternalResourceLimits limits)
         {
-            // Wwise >= 122 encodes actionCount as 1 byte; older versions encode it as 4 bytes.
             int bodyLen = body.Length;
             int byteCount = body[4];
             if (bodyLen == 5 + byteCount * 4)
@@ -452,6 +813,21 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 pos += nameLen;
                 bankNames[entryBankId] = name;
             }
+        }
+
+        private static int ReadExactOrEof(Stream stream, Span<byte> destination)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                int n = stream.Read(destination.Slice(total));
+                if (n <= 0)
+                {
+                    break;
+                }
+                total += n;
+            }
+            return total;
         }
     }
 }
