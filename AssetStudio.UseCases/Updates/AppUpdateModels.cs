@@ -567,17 +567,27 @@ public static class AppUpdateEnvironmentDetector
             return false;
         }
 
-        var normalized = installDirectory.Replace('\\', '/');
+        var normalized = installDirectory.Replace('\\', '/').TrimEnd('/');
         if (normalized.Contains("/bin/Debug/", StringComparison.OrdinalIgnoreCase)
-            || normalized.Contains("/bin/Release/", StringComparison.OrdinalIgnoreCase))
+            || normalized.Contains("/bin/Release/", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith("/bin/Debug", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith("/bin/Release", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("/obj/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Detect SDK UseArtifactsOutput=true layouts such as .../bin/AssetStudio.CLI/release.
+        if ((normalized.EndsWith("/debug", StringComparison.OrdinalIgnoreCase)
+                || normalized.EndsWith("/release", StringComparison.OrdinalIgnoreCase))
+            && normalized.Contains("/bin/AssetStudio.", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
         try
         {
-            var current = new DirectoryInfo(installDirectory);
-            for (var depth = 0; depth < 6 && current != null; depth++, current = current.Parent)
+            for (var current = new DirectoryInfo(installDirectory); current != null; current = current.Parent)
             {
                 if (File.Exists(Path.Combine(current.FullName, "AssetStudio.Avalonia.csproj"))
                     || File.Exists(Path.Combine(current.FullName, "AssetStudio.CLI.csproj"))

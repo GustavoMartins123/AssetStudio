@@ -864,6 +864,71 @@ public sealed class CliUpdateTests
         }
     }
 
+    [Fact]
+    public void LooksLikeDevelopmentBuild_DetectsDeepRepoAndArtifactsOutputLayouts_WithoutFalsePositiveOnPortableBinDir()
+    {
+        var root = CreateTempDirectory("dev_detect");
+        try
+        {
+            var repoRoot = Path.Combine(root, "repo");
+            Directory.CreateDirectory(repoRoot);
+            File.WriteAllText(Path.Combine(repoRoot, "AssetStudio.sln"), string.Empty);
+
+            // Deeply nested (> 6 levels) output inside the repository tree must still be detected as DevelopmentBuild.
+            var deepDir = Path.Combine(repoRoot, "a", "b", "c", "d", "e", "f", "g", "out");
+            Directory.CreateDirectory(deepDir);
+            Assert.True(AppUpdateEnvironmentDetector.LooksLikeDevelopmentBuild(deepDir));
+
+            var deepEnv = AppUpdateEnvironmentDetector.Detect(
+                SemanticVersion.Parse("0.25.1"),
+                deepDir,
+                Path.Combine(deepDir, "AssetStudio.CLI.exe"),
+                appImagePath: null,
+                updatesRootDirectory: Path.Combine(root, "updates"),
+                isWindows: true,
+                isLinux: false,
+                isX64: true,
+                isWritableOverride: true,
+                productKind: AppUpdateProductKind.Cli,
+                architecture: Architecture.X64);
+            Assert.Equal(AppUpdateInstallKind.DevelopmentBuild, deepEnv.InstallKind);
+            Assert.False(deepEnv.SupportsAtomicSelfUpdate);
+
+            // SDK UseArtifactsOutput=true paths outside a repo must still be treated as dev outputs.
+            var artifactsOut = Path.Combine(root, "artifacts", "bin", "AssetStudio.CLI", "release");
+            Directory.CreateDirectory(artifactsOut);
+            Assert.True(AppUpdateEnvironmentDetector.LooksLikeDevelopmentBuild(artifactsOut));
+
+            var objOut = Path.Combine(root, "sandbox", "obj", "verify", "out");
+            Directory.CreateDirectory(objOut);
+            Assert.True(AppUpdateEnvironmentDetector.LooksLikeDevelopmentBuild(objOut));
+
+            // A genuine portable install placed under a user's tools/bin folder must remain self-updatable.
+            var portableBin = Path.Combine(root, "tools", "bin", "AssetStudio.CLI");
+            Directory.CreateDirectory(portableBin);
+            Assert.False(AppUpdateEnvironmentDetector.LooksLikeDevelopmentBuild(portableBin));
+
+            var portableEnv = AppUpdateEnvironmentDetector.Detect(
+                SemanticVersion.Parse("0.25.1"),
+                portableBin,
+                Path.Combine(portableBin, "AssetStudio.CLI.exe"),
+                appImagePath: null,
+                updatesRootDirectory: Path.Combine(root, "updates"),
+                isWindows: true,
+                isLinux: false,
+                isX64: true,
+                isWritableOverride: true,
+                productKind: AppUpdateProductKind.Cli,
+                architecture: Architecture.X64);
+            Assert.Equal(AppUpdateInstallKind.WindowsPortableZip, portableEnv.InstallKind);
+            Assert.True(portableEnv.SupportsAtomicSelfUpdate);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     private static GitHubReleaseInfo BuildRelease(string version, bool isPrerelease = false)
     {
         var assets = new List<GitHubReleaseAsset>

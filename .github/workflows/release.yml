@@ -463,6 +463,113 @@ jobs:
             dist/SHA256SUMS-linux-x64.txt
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS (${{ matrix.rid }})
+    needs: build-windows-x64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, rid: osx-arm64, arch: arm64, macho_arch: arm64 }
+          - { runner: macos-15-intel, rid: osx-x64, arch: x64, macho_arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Verify runner architecture and macOS packaging scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_arch="$(uname -m)"
+          if [[ "$host_arch" != "${{ matrix.macho_arch }}" ]]; then
+            echo "Expected runner architecture '${{ matrix.macho_arch }}', found '$host_arch'." >&2
+            exit 1
+          fi
+          bash -n scripts/publish-macos.sh scripts/verify-macos-local.sh
+
+      - name: Build Texture2DDecoderNative (${{ matrix.rid }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S Texture2DDecoderNative \
+            -B "Texture2DDecoderNative/build-${{ matrix.rid }}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.macho_arch }}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          cmake --build "Texture2DDecoderNative/build-${{ matrix.rid }}" --config Release --parallel
+          dylib="Texture2DDecoderNative/build-${{ matrix.rid }}/libTexture2DDecoderNative.dylib"
+          if [[ ! -s "$dylib" ]]; then
+            echo "Expected native library not found: $dylib" >&2
+            exit 1
+          fi
+          archs="$(lipo -archs "$dylib")"
+          if [[ " $archs " != *" ${{ matrix.macho_arch }} "* ]]; then
+            echo "Architecture mismatch in $dylib: expected ${{ matrix.macho_arch }}, found $archs" >&2
+            exit 1
+          fi
+          mkdir -p Texture2DDecoderNative/build
+          cp -f "$dylib" Texture2DDecoderNative/build/libTexture2DDecoderNative.dylib
+
+      - name: Publish and package macOS GUI (.app + .tar.gz)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.build-windows-x64.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/publish-macos.sh \
+            --rid "${{ matrix.rid }}" \
+            --configuration Release \
+            --version "${RELEASE_VERSION}" \
+            --self-contained true \
+            --skip-native \
+            --skip-cli \
+            --package-app
+
+      - name: Verify macOS GUI bundle, archives, and runtime probe
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.build-windows-x64.outputs.version }}
+        run: |
+          set -euo pipefail
+          app_bundle="dist/AssetStudio.app"
+          plutil -lint "$app_bundle/Contents/Info.plist"
+          app_exe="$app_bundle/Contents/MacOS/AssetStudio.Avalonia"
+          [[ -x "$app_exe" ]]
+          exe_archs="$(lipo -archs "$app_exe")"
+          [[ " $exe_archs " == *" ${{ matrix.macho_arch }} "* ]]
+          codesign --verify --deep --strict "$app_bundle"
+
+          "$app_exe" --verify-macos-runtime --headless
+
+          app_tar="dist/AssetStudio-${{ matrix.rid }}-${RELEASE_VERSION}.app.tar.gz"
+          portable_tar="dist/AssetStudio-${{ matrix.rid }}-${RELEASE_VERSION}.tar.gz"
+          [[ -s "$app_tar" ]]
+          [[ -s "$portable_tar" ]]
+
+          tmp_verify="$(mktemp -d)"
+          trap 'rm -rf "$tmp_verify"' EXIT
+          tar -xzf "$app_tar" -C "$tmp_verify"
+          codesign --verify --deep --strict "$tmp_verify/AssetStudio.app"
+
+      - name: Upload macOS GUI release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.rid }}
+          path: |
+            dist/AssetStudio-${{ matrix.rid }}-*.app.tar.gz
+            dist/AssetStudio-${{ matrix.rid }}-*.tar.gz
+          if-no-files-found: error
+
   build-portable-cli:
     needs: build-windows-x64
     uses: ./.github/workflows/cli-portability.yml
@@ -471,7 +578,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows-x64, build-linux-x64, build-portable-cli]
+    needs: [build-windows-x64, build-linux-x64, build-macos, build-portable-cli]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -483,6 +590,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: release-*-x64
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download macOS GUI release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-macos-*
           path: release-assets
           merge-multiple: true
 
@@ -513,10 +627,18 @@ jobs:
           gui_appimage=(AssetStudio-*-x86_64.AppImage)
           gui_deb=(assetstudio_*_amd64.deb)
           gui_linux_tar=(AssetStudio-linux-x64-*.tar.gz)
+          gui_mac_arm_app=(AssetStudio-osx-arm64-*.app.tar.gz)
+          gui_mac_arm_tar=(AssetStudio-osx-arm64-*.tar.gz)
+          gui_mac_x64_app=(AssetStudio-osx-x64-*.app.tar.gz)
+          gui_mac_x64_tar=(AssetStudio-osx-x64-*.tar.gz)
           cli_win=(AssetStudio.CLI-win-x64-*.zip)
           cli_linux=(AssetStudio.CLI-linux-x64-*.tar.gz)
           if [[ ${#gui_win[@]} -eq 0 || ${#gui_appimage[@]} -eq 0 || ${#gui_deb[@]} -eq 0 || ${#gui_linux_tar[@]} -eq 0 ]]; then
             echo "Expected packaged AssetStudio GUI archives for Windows (.zip) and Linux (.AppImage, .deb, .tar.gz)." >&2
+            exit 1
+          fi
+          if [[ ${#gui_mac_arm_app[@]} -eq 0 || ${#gui_mac_arm_tar[@]} -lt 2 || ${#gui_mac_x64_app[@]} -eq 0 || ${#gui_mac_x64_tar[@]} -lt 2 ]]; then
+            echo "Expected packaged AssetStudio GUI archives for macOS osx-arm64 and osx-x64 (.app.tar.gz and portable .tar.gz)." >&2
             exit 1
           fi
           if [[ ${#cli_win[@]} -eq 0 || ${#cli_linux[@]} -eq 0 ]]; then
