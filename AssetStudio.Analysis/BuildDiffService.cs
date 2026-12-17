@@ -421,6 +421,29 @@ namespace AssetStudio.Analysis
             return result;
         }
 
+        public static SemanticBuildDiffReport CompareFoldersSemantically(
+            string baselineFolder,
+            string targetFolder,
+            SemanticBuildDiffOptions? options = null,
+            CancellationToken ct = default)
+        {
+            return AssetSemanticDiffService.CompareBuilds(
+                baselineFolder,
+                targetFolder,
+                baselineLabel: null,
+                targetLabel: null,
+                options: options,
+                ct: ct);
+        }
+
+        public static DuplicateDetectionReport DetectDuplicatesInFolder(
+            string folderPath,
+            DuplicateDetectionOptions? options = null,
+            CancellationToken ct = default)
+        {
+            return AssetDuplicateDetector.DetectFromDirectory(folderPath, options, ct);
+        }
+
         public static void ExportJson(BuildDiffReport report, string outputPath)
         {
             ArgumentNullException.ThrowIfNull(report);

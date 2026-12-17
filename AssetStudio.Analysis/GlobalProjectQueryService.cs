@@ -71,9 +71,13 @@ namespace AssetStudio.Analysis
         public bool UseRegex { get; init; }
         public bool SearchTextAssetContents { get; init; }
         public int MaxResults { get; init; } = DefaultMaxResults;
+        public bool UnlimitedResults { get; init; }
         public int MaxTextAssetsScanned { get; init; } = DefaultMaxTextAssetsScanned;
         public long MaxTextAssetBytes { get; init; } = DefaultMaxTextAssetBytes;
         public bool ReturnPartialOnCancellation { get; init; }
+        public AssetDependencyGraph? DependencyGraph { get; init; }
+        public PortableBuildSnapshot? SnapshotForContentHashes { get; init; }
+        public IReadOnlyDictionary<string, string>? ContentHashesByUniqueId { get; init; }
     }
 
     public sealed class GlobalSearchHit
@@ -186,9 +190,11 @@ namespace AssetStudio.Analysis
         {
             var sw = Stopwatch.StartNew();
             query ??= new GlobalSearchQuery();
-            var maxResults = Math.Clamp(query.MaxResults > 0 ? query.MaxResults : GlobalSearchQuery.DefaultMaxResults, 1, 5000);
+            var maxResults = query.UnlimitedResults
+                ? int.MaxValue
+                : (query.MaxResults > 0 ? query.MaxResults : GlobalSearchQuery.DefaultMaxResults);
             var maxTextBytes = query.MaxTextAssetBytes > 0 ? query.MaxTextAssetBytes : MaxTextAssetBytes;
-            var maxTextCount = Math.Clamp(query.MaxTextAssetsScanned > 0 ? query.MaxTextAssetsScanned : MaxTextAssetsScanned, 1, 5000);
+            var maxTextCount = query.MaxTextAssetsScanned > 0 ? query.MaxTextAssetsScanned : MaxTextAssetsScanned;
 
             if (!TryParseQuery(query, out var parsed, out var parseError))
             {
@@ -206,7 +212,7 @@ namespace AssetStudio.Analysis
                 sw.Stop();
                 return new GlobalSearchResult
                 {
-                    Summary = "Enter a query term, filter (pathid:, guid:, type:, file:, -exclude), or choose an asset type.",
+                    Summary = "Enter a query term, filter (pathid:, guid:, type:, file:, container:, size:, hash:, uses:, usedby:, -exclude), or choose an asset type.",
                     ElapsedMs = sw.ElapsedMilliseconds
                 };
             }
@@ -233,6 +239,9 @@ namespace AssetStudio.Analysis
             var loadedAssetsCount = CountLoadedAssets(assetsManager);
             var indexedAssetsCount = effectiveIndex?.Count ?? 0;
 
+            var relationContext = BuildRelationFilterContext(parsed, query, assetsManager, sqliteCache, folderPath, signature, ct);
+            var hashContext = BuildHashLookupContext(parsed, query);
+
             var hits = new List<GlobalSearchHit>(Math.Min(64, maxResults));
             var hitUniqueIds = new HashSet<string>(StringComparer.Ordinal);
             var totalScanned = 0;
@@ -254,6 +263,8 @@ namespace AssetStudio.Analysis
                         assetsManager,
                         parsed,
                         query,
+                        relationContext,
+                        hashContext,
                         maxResults,
                         maxTextCount,
                         maxTextBytes,
@@ -277,6 +288,8 @@ namespace AssetStudio.Analysis
                         assetsManager,
                         parsed,
                         query,
+                        relationContext,
+                        hashContext,
                         maxResults,
                         maxTextCount,
                         maxTextBytes,
@@ -526,6 +539,8 @@ namespace AssetStudio.Analysis
             AssetsManager? assetsManager,
             ParsedQuery parsed,
             GlobalSearchQuery query,
+            RelationFilterContext? relationContext,
+            HashLookupContext? hashContext,
             int maxResults,
             int maxTextCount,
             long maxTextBytes,
@@ -557,7 +572,6 @@ namespace AssetStudio.Analysis
 
                 totalScanned++;
 
-                // 1) Cheapest primitive column checks first (zero allocations on misses).
                 var assetType = arena.GetType(i);
                 if (!MatchesTypeConstraints(assetType, query.TypeFilter, parsed))
                 {
@@ -570,6 +584,12 @@ namespace AssetStudio.Analysis
                     continue;
                 }
 
+                var byteSize = arena.GetByteSize(i);
+                if (!MatchesSizeConstraints(byteSize, parsed))
+                {
+                    continue;
+                }
+
                 var origin = arena.GetOrigin(i);
                 var sfName = origin.SerializedFileName;
                 var origPath = origin.OriginalPath;
@@ -578,14 +598,35 @@ namespace AssetStudio.Analysis
                     continue;
                 }
 
-                // 2) String/metadata checks only after cheap filters pass.
-                var name = arena.GetName(i);
                 var container = arena.GetContainer(i);
+                if (!MatchesContainerConstraints(container, parsed))
+                {
+                    continue;
+                }
+
+                var uid = arena.GetUniqueId(i);
+                if (relationContext != null && !relationContext.Matches(uid, sfName, origPath, pathId))
+                {
+                    continue;
+                }
+
+                var name = arena.GetName(i);
                 var typeName = AssetItem.GetCachedTypeString(assetType);
 
                 if (MatchesNegativeTerms(name, container, sfName, typeName, parsed))
                 {
                     continue;
+                }
+
+                var hashDetail = string.Empty;
+                if (hashContext != null)
+                {
+                    var sfForHash = arena.GetSourceFile(i);
+                    var realObjForHash = arena.GetRealObject(i);
+                    if (!hashContext.Matches(uid, sfName, origPath, pathId, origin.SourceHash, sfForHash, realObjForHash, assetsManager, parsed, ct, out hashDetail))
+                    {
+                        continue;
+                    }
                 }
 
                 var guidDetail = string.Empty;
@@ -606,17 +647,14 @@ namespace AssetStudio.Analysis
                         break;
                     }
 
-                    var uid = arena.GetUniqueId(i);
                     if (hitUniqueIds.Add(uid))
                     {
-                        var reason = !string.IsNullOrEmpty(guidDetail)
-                            ? "GUID"
-                            : (parsed.IncludePathIds.Count > 0 && parsed.PositiveTerms.Count == 0 && parsed.PositiveRegexes.Count == 0
-                                ? "PathID"
-                                : matchReason);
+                        var reason = ResolveMatchReason(guidDetail, hashDetail, parsed, matchReason);
                         var detail = !string.IsNullOrEmpty(guidDetail)
                             ? guidDetail
-                            : BuildMetadataDetail(container, pathId, arena.GetByteSize(i));
+                            : (!string.IsNullOrEmpty(hashDetail)
+                                ? hashDetail
+                                : BuildMetadataDetail(container, pathId, byteSize));
 
                         hits.Add(new GlobalSearchHit
                         {
@@ -628,7 +666,7 @@ namespace AssetStudio.Analysis
                             SerializedFileName = sfName,
                             OriginalPath = origPath,
                             PathId = pathId,
-                            ByteSize = arena.GetByteSize(i),
+                            ByteSize = byteSize,
                             MatchReason = reason,
                             Detail = detail
                         });
@@ -638,7 +676,6 @@ namespace AssetStudio.Analysis
                     && assetType == ClassIDType.TextAsset
                     && parsed.IncludeGuids.Count == 0)
                 {
-                    // Remember for bounded TextAsset content search pass.
                     candidateTextIndices.Add(i);
                 }
             }
@@ -733,6 +770,8 @@ namespace AssetStudio.Analysis
             AssetsManager assetsManager,
             ParsedQuery parsed,
             GlobalSearchQuery query,
+            RelationFilterContext? relationContext,
+            HashLookupContext? hashContext,
             int maxResults,
             int maxTextCount,
             long maxTextBytes,
@@ -766,6 +805,7 @@ namespace AssetStudio.Analysis
                     continue;
                 }
 
+                var containersByPathId = BuildLoadedContainerMap(sf);
                 var objectsSnapshot = sf.SnapshotObjects();
                 for (var i = 0; i < objectsSnapshot.Length; i++)
                 {
@@ -786,23 +826,50 @@ namespace AssetStudio.Analysis
                         continue;
                     }
 
-                    var name = obj is NamedObject named ? (named.m_Name ?? string.Empty) : string.Empty;
-                    var typeName = AssetItem.GetCachedTypeString(assetType);
-                    if (MatchesNegativeTerms(name, string.Empty, sfName, typeName, parsed))
+                    if (!MatchesSizeConstraints(obj.byteSize, parsed))
                     {
                         continue;
                     }
 
-                    var guidDetail = string.Empty;
-                    if (parsed.IncludeGuids.Count > 0)
+                    containersByPathId.TryGetValue(pathId, out var container);
+                    container ??= string.Empty;
+                    if (!MatchesContainerConstraints(container, parsed))
                     {
-                        if (!MatchesAnyGuid(parsed.IncludeGuids, assetType, typeName, sfName, pathId, name, string.Empty, obj, out guidDetail))
+                        continue;
+                    }
+
+                    var uid = AssetHandle.BuildUniqueID(sf, pathId);
+                    if (relationContext != null && !relationContext.Matches(uid, sfName, origPath, pathId))
+                    {
+                        continue;
+                    }
+
+                    var name = obj is NamedObject named ? (named.m_Name ?? string.Empty) : string.Empty;
+                    var typeName = AssetItem.GetCachedTypeString(assetType);
+                    if (MatchesNegativeTerms(name, container, sfName, typeName, parsed))
+                    {
+                        continue;
+                    }
+
+                    var hashDetail = string.Empty;
+                    if (hashContext != null)
+                    {
+                        if (!hashContext.Matches(uid, sfName, origPath, pathId, string.Empty, sf, obj, assetsManager, parsed, ct, out hashDetail))
                         {
                             continue;
                         }
                     }
 
-                    if (MatchesPositiveMetadata(name, string.Empty, sfName, typeName, pathId, parsed, out var matchReason))
+                    var guidDetail = string.Empty;
+                    if (parsed.IncludeGuids.Count > 0)
+                    {
+                        if (!MatchesAnyGuid(parsed.IncludeGuids, assetType, typeName, sfName, pathId, name, container, obj, out guidDetail))
+                        {
+                            continue;
+                        }
+                    }
+
+                    if (MatchesPositiveMetadata(name, container, sfName, typeName, pathId, parsed, out var matchReason))
                     {
                         if (hits.Count >= maxResults)
                         {
@@ -810,22 +877,28 @@ namespace AssetStudio.Analysis
                             return;
                         }
 
-                        var uid = AssetHandle.BuildUniqueID(sf, pathId);
                         if (hitUniqueIds.Add(uid))
                         {
+                            var reason = ResolveMatchReason(guidDetail, hashDetail, parsed, matchReason);
+                            var detail = !string.IsNullOrEmpty(guidDetail)
+                                ? guidDetail
+                                : (!string.IsNullOrEmpty(hashDetail)
+                                    ? hashDetail
+                                    : BuildMetadataDetail(container, pathId, obj.byteSize));
+
                             hits.Add(new GlobalSearchHit
                             {
                                 AssetUniqueId = uid,
                                 Name = string.IsNullOrWhiteSpace(name) ? $"{typeName} ({pathId})" : name,
                                 AssetType = assetType,
                                 TypeName = typeName,
-                                Container = string.Empty,
+                                Container = container,
                                 SerializedFileName = sfName,
                                 OriginalPath = origPath,
                                 PathId = pathId,
                                 ByteSize = obj.byteSize,
-                                MatchReason = !string.IsNullOrEmpty(guidDetail) ? "GUID" : matchReason,
-                                Detail = !string.IsNullOrEmpty(guidDetail) ? guidDetail : BuildMetadataDetail(string.Empty, pathId, obj.byteSize)
+                                MatchReason = reason,
+                                Detail = detail
                             });
                         }
                     }
@@ -856,7 +929,6 @@ namespace AssetStudio.Analysis
                                 return;
                             }
 
-                            var uid = AssetHandle.BuildUniqueID(sf, pathId);
                             if (hitUniqueIds.Add(uid))
                             {
                                 hits.Add(new GlobalSearchHit
@@ -865,7 +937,7 @@ namespace AssetStudio.Analysis
                                     Name = string.IsNullOrWhiteSpace(name) ? $"TextAsset ({pathId})" : name,
                                     AssetType = ClassIDType.TextAsset,
                                     TypeName = typeName,
-                                    Container = string.Empty,
+                                    Container = container,
                                     SerializedFileName = sfName,
                                     OriginalPath = origPath,
                                     PathId = pathId,
@@ -1391,6 +1463,60 @@ namespace AssetStudio.Analysis
                         }
                         continue;
                     }
+
+                    if (key.Equals("container", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.IsNullOrWhiteSpace(value))
+                        {
+                            if (isNegated) parsed.ExcludeContainers.Add(value);
+                            else parsed.IncludeContainers.Add(value);
+                        }
+                        continue;
+                    }
+
+                    if (key.Equals("size", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (TryParseSizeConstraint(value, isNegated, out var sizeConstraint))
+                        {
+                            parsed.SizeConstraints.Add(sizeConstraint);
+                        }
+                        else
+                        {
+                            parsed.HasInvalidSizeFilter = true;
+                        }
+                        continue;
+                    }
+
+                    if (key.Equals("hash", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var cleanHash = value.Trim().ToLowerInvariant();
+                        if (!string.IsNullOrEmpty(cleanHash))
+                        {
+                            if (isNegated) parsed.ExcludeHashes.Add(cleanHash);
+                            else parsed.IncludeHashes.Add(cleanHash);
+                        }
+                        continue;
+                    }
+
+                    if (key.Equals("uses", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.IsNullOrWhiteSpace(value))
+                        {
+                            if (isNegated) parsed.ExcludeUsesTerms.Add(value.Trim());
+                            else parsed.IncludeUsesTerms.Add(value.Trim());
+                        }
+                        continue;
+                    }
+
+                    if (key.Equals("usedby", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.IsNullOrWhiteSpace(value))
+                        {
+                            if (isNegated) parsed.ExcludeUsedByTerms.Add(value.Trim());
+                            else parsed.IncludeUsedByTerms.Add(value.Trim());
+                        }
+                        continue;
+                    }
                 }
 
                 var textToken = Unquote(token);
@@ -1556,6 +1682,662 @@ namespace AssetStudio.Analysis
             return $"{bytes:N0} B";
         }
 
+        private static bool MatchesContainerConstraints(string container, ParsedQuery parsed)
+        {
+            for (var i = 0; i < parsed.IncludeContainers.Count; i++)
+            {
+                if (!container.Contains(parsed.IncludeContainers[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            for (var i = 0; i < parsed.ExcludeContainers.Count; i++)
+            {
+                if (container.Contains(parsed.ExcludeContainers[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool MatchesSizeConstraints(long byteSize, ParsedQuery parsed)
+        {
+            if (parsed.HasInvalidSizeFilter)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < parsed.SizeConstraints.Count; i++)
+            {
+                if (!parsed.SizeConstraints[i].Matches(byteSize))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool TryParseSizeConstraint(string raw, bool isNegated, out SizeConstraint constraint)
+        {
+            constraint = default;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            var text = raw.Trim();
+            SizeComparisonOp op;
+            int valueStart;
+
+            if (text.StartsWith(">=", StringComparison.Ordinal))
+            {
+                op = SizeComparisonOp.GreaterOrEqual;
+                valueStart = 2;
+            }
+            else if (text.StartsWith("<=", StringComparison.Ordinal))
+            {
+                op = SizeComparisonOp.LessOrEqual;
+                valueStart = 2;
+            }
+            else if (text.StartsWith(">", StringComparison.Ordinal))
+            {
+                op = SizeComparisonOp.Greater;
+                valueStart = 1;
+            }
+            else if (text.StartsWith("<", StringComparison.Ordinal))
+            {
+                op = SizeComparisonOp.Less;
+                valueStart = 1;
+            }
+            else if (text.StartsWith("=", StringComparison.Ordinal))
+            {
+                op = SizeComparisonOp.Equal;
+                valueStart = 1;
+            }
+            else
+            {
+                op = SizeComparisonOp.Equal;
+                valueStart = 0;
+            }
+
+            var numberPart = text.Substring(valueStart).Trim();
+            if (numberPart.Length == 0)
+            {
+                return false;
+            }
+
+            long multiplier = 1;
+            if (numberPart.EndsWith("GiB", StringComparison.OrdinalIgnoreCase) || numberPart.EndsWith("GB", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024L * 1024L * 1024L;
+                numberPart = numberPart.Substring(0, numberPart.Length - (numberPart.EndsWith("GiB", StringComparison.OrdinalIgnoreCase) ? 3 : 2));
+            }
+            else if (numberPart.EndsWith("MiB", StringComparison.OrdinalIgnoreCase) || numberPart.EndsWith("MB", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024L * 1024L;
+                numberPart = numberPart.Substring(0, numberPart.Length - (numberPart.EndsWith("MiB", StringComparison.OrdinalIgnoreCase) ? 3 : 2));
+            }
+            else if (numberPart.EndsWith("KiB", StringComparison.OrdinalIgnoreCase) || numberPart.EndsWith("KB", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024L;
+                numberPart = numberPart.Substring(0, numberPart.Length - (numberPart.EndsWith("KiB", StringComparison.OrdinalIgnoreCase) ? 3 : 2));
+            }
+            else if (numberPart.EndsWith("G", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024L * 1024L * 1024L;
+                numberPart = numberPart.Substring(0, numberPart.Length - 1);
+            }
+            else if (numberPart.EndsWith("M", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024L * 1024L;
+                numberPart = numberPart.Substring(0, numberPart.Length - 1);
+            }
+            else if (numberPart.EndsWith("K", StringComparison.OrdinalIgnoreCase))
+            {
+                multiplier = 1024L;
+                numberPart = numberPart.Substring(0, numberPart.Length - 1);
+            }
+            else if (numberPart.EndsWith("B", StringComparison.OrdinalIgnoreCase))
+            {
+                numberPart = numberPart.Substring(0, numberPart.Length - 1);
+            }
+
+            numberPart = numberPart.Trim();
+            if (!long.TryParse(numberPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rawVal) || rawVal < 0)
+            {
+                return false;
+            }
+
+            if (rawVal > long.MaxValue / multiplier)
+            {
+                return false;
+            }
+
+            constraint = new SizeConstraint(op, rawVal * multiplier, isNegated);
+            return true;
+        }
+
+        private static string ResolveMatchReason(string guidDetail, string hashDetail, ParsedQuery parsed, string fallbackReason)
+        {
+            if (!string.IsNullOrEmpty(guidDetail))
+            {
+                return "GUID";
+            }
+            if (!string.IsNullOrEmpty(hashDetail))
+            {
+                return "Hash";
+            }
+            if (parsed.IncludePathIds.Count > 0 && parsed.PositiveTerms.Count == 0 && parsed.PositiveRegexes.Count == 0)
+            {
+                return "PathID";
+            }
+            if ((parsed.IncludeUsesTerms.Count > 0 || parsed.IncludeUsedByTerms.Count > 0)
+                && parsed.PositiveTerms.Count == 0 && parsed.PositiveRegexes.Count == 0)
+            {
+                return parsed.IncludeUsesTerms.Count > 0 ? "Uses" : "UsedBy";
+            }
+            if (parsed.IncludeContainers.Count > 0 && parsed.PositiveTerms.Count == 0 && parsed.PositiveRegexes.Count == 0)
+            {
+                return "Container";
+            }
+            if (parsed.SizeConstraints.Count > 0 && parsed.PositiveTerms.Count == 0 && parsed.PositiveRegexes.Count == 0)
+            {
+                return "Size";
+            }
+
+            return fallbackReason;
+        }
+
+        private static Dictionary<long, string> BuildLoadedContainerMap(SerializedFile sf)
+        {
+            var map = new Dictionary<long, string>();
+            var objects = sf.SnapshotObjects();
+            for (int i = 0; i < objects.Length; i++)
+            {
+                if (objects[i] is AssetBundle ab && ab.m_Container != null)
+                {
+                    foreach (var kvp in ab.m_Container)
+                    {
+                        var pptr = kvp.Value?.asset;
+                        if (pptr != null && pptr.m_FileID == 0 && pptr.m_PathID != 0 && !string.IsNullOrWhiteSpace(kvp.Key))
+                        {
+                            map.TryAdd(pptr.m_PathID, kvp.Key);
+                        }
+                    }
+                }
+                else if (objects[i] is ResourceManager rm && rm.m_Container != null)
+                {
+                    foreach (var kvp in rm.m_Container)
+                    {
+                        var pptr = kvp.Value;
+                        if (pptr != null && pptr.m_FileID == 0 && pptr.m_PathID != 0 && !string.IsNullOrWhiteSpace(kvp.Key))
+                        {
+                            map.TryAdd(pptr.m_PathID, kvp.Key);
+                        }
+                    }
+                }
+            }
+
+            return map;
+        }
+
+        private static RelationFilterContext? BuildRelationFilterContext(
+            ParsedQuery parsed,
+            GlobalSearchQuery query,
+            AssetsManager? assetsManager,
+            SQLiteProjectIndexCache? sqliteCache,
+            string? folderPath,
+            string? signature,
+            CancellationToken ct)
+        {
+            if (parsed.IncludeUsesTerms.Count == 0
+                && parsed.ExcludeUsesTerms.Count == 0
+                && parsed.IncludeUsedByTerms.Count == 0
+                && parsed.ExcludeUsedByTerms.Count == 0)
+            {
+                return null;
+            }
+
+            AssetDependencyGraph? graph = query.DependencyGraph;
+            if (graph == null && assetsManager != null && assetsManager.assetsFileList.Count > 0)
+            {
+                graph = AssetDependencyGraph.Build(assetsManager.assetsFileList);
+            }
+
+            bool hasSqlite = sqliteCache != null && !string.IsNullOrWhiteSpace(folderPath) && !string.IsNullOrWhiteSpace(signature);
+
+            RelationMatchSet ResolveSet(string term, bool isUses)
+            {
+                var set = new RelationMatchSet();
+                if (hasSqlite)
+                {
+                    var ids = isUses
+                        ? sqliteCache!.FindAssetUniqueIdsUsingTerm(folderPath!, signature!, term, ct)
+                        : sqliteCache!.FindAssetUniqueIdsUsedByTerm(folderPath!, signature!, term, ct);
+                    foreach (var id in ids)
+                    {
+                        set.UniqueIds.Add(id);
+                    }
+                }
+
+                if (graph != null)
+                {
+                    var anchorNodes = FindGraphNodesMatchingTerm(graph, term);
+                    for (int i = 0; i < anchorNodes.Count; i++)
+                    {
+                        var anchor = anchorNodes[i];
+                        if (isUses)
+                        {
+                            var consumers = graph.GetDirectConsumers(anchor.Key);
+                            for (int e = 0; e < consumers.Count; e++)
+                            {
+                                if (graph.TryGetNode(consumers[e].Source, out var srcNode) && srcNode != null)
+                                {
+                                    set.AddNode(srcNode);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            var deps = graph.GetDirectDependencies(anchor.Key);
+                            for (int e = 0; e < deps.Count; e++)
+                            {
+                                if (deps[e].Target is { } targetKey
+                                    && graph.TryGetNode(targetKey, out var targetNode)
+                                    && targetNode != null)
+                                {
+                                    set.AddNode(targetNode);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                return set;
+            }
+
+            var includeSets = new List<RelationMatchSet>();
+            var excludeSets = new List<RelationMatchSet>();
+
+            for (int i = 0; i < parsed.IncludeUsesTerms.Count; i++)
+            {
+                includeSets.Add(ResolveSet(parsed.IncludeUsesTerms[i], isUses: true));
+            }
+            for (int i = 0; i < parsed.IncludeUsedByTerms.Count; i++)
+            {
+                includeSets.Add(ResolveSet(parsed.IncludeUsedByTerms[i], isUses: false));
+            }
+            for (int i = 0; i < parsed.ExcludeUsesTerms.Count; i++)
+            {
+                excludeSets.Add(ResolveSet(parsed.ExcludeUsesTerms[i], isUses: true));
+            }
+            for (int i = 0; i < parsed.ExcludeUsedByTerms.Count; i++)
+            {
+                excludeSets.Add(ResolveSet(parsed.ExcludeUsedByTerms[i], isUses: false));
+            }
+
+            return new RelationFilterContext(includeSets, excludeSets);
+        }
+
+        private static List<AssetGraphNode> FindGraphNodesMatchingTerm(AssetDependencyGraph graph, string term)
+        {
+            var matched = new List<AssetGraphNode>();
+            bool hasPathId = long.TryParse(term, NumberStyles.Integer, CultureInfo.InvariantCulture, out long pathId);
+
+            foreach (var node in graph.Nodes)
+            {
+                if ((hasPathId && node.Key.PathId == pathId)
+                    || node.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || node.ContainerPath.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || node.Key.FormattedKey.Contains(term, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched.Add(node);
+                }
+            }
+
+            return matched;
+        }
+
+        private static HashLookupContext? BuildHashLookupContext(ParsedQuery parsed, GlobalSearchQuery query)
+        {
+            if (parsed.IncludeHashes.Count == 0 && parsed.ExcludeHashes.Count == 0)
+            {
+                return null;
+            }
+
+            return new HashLookupContext(query.ContentHashesByUniqueId, query.SnapshotForContentHashes);
+        }
+
+        private enum SizeComparisonOp
+        {
+            Equal = 0,
+            Greater = 1,
+            GreaterOrEqual = 2,
+            Less = 3,
+            LessOrEqual = 4
+        }
+
+        private readonly record struct SizeConstraint(SizeComparisonOp Operator, long Value, bool IsNegated)
+        {
+            public bool Matches(long byteSize)
+            {
+                bool matched = Operator switch
+                {
+                    SizeComparisonOp.Greater => byteSize > Value,
+                    SizeComparisonOp.GreaterOrEqual => byteSize >= Value,
+                    SizeComparisonOp.Less => byteSize < Value,
+                    SizeComparisonOp.LessOrEqual => byteSize <= Value,
+                    _ => byteSize == Value
+                };
+                return IsNegated ? !matched : matched;
+            }
+        }
+
+        private sealed class RelationMatchSet
+        {
+            public HashSet<string> UniqueIds { get; } = new(StringComparer.Ordinal);
+            public HashSet<(string FileName, long PathId)> FileAndPathIds { get; } = new();
+            public HashSet<(string RelativePath, long PathId)> RelativePathAndPathIds { get; } = new();
+
+            public void AddNode(AssetGraphNode node)
+            {
+                if (!string.IsNullOrWhiteSpace(node.FileName))
+                {
+                    FileAndPathIds.Add((NormalizeFileKey(node.FileName), node.Key.PathId));
+                }
+                if (!string.IsNullOrWhiteSpace(node.RelativeFilePath))
+                {
+                    RelativePathAndPathIds.Add((NormalizePathKey(node.RelativeFilePath), node.Key.PathId));
+                }
+            }
+
+            public bool Contains(string uid, string sfName, string origPath, long pathId)
+            {
+                if (!string.IsNullOrEmpty(uid) && UniqueIds.Contains(uid))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrEmpty(origPath) && RelativePathAndPathIds.Count > 0)
+                {
+                    var normOrig = NormalizePathKey(origPath);
+                    foreach (var (rel, pid) in RelativePathAndPathIds)
+                    {
+                        if (pid == pathId && (string.Equals(normOrig, rel, StringComparison.OrdinalIgnoreCase)
+                            || normOrig.EndsWith("/" + rel, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(sfName) && FileAndPathIds.Contains((NormalizeFileKey(sfName), pathId)))
+                {
+                    return true;
+                }
+
+                return false;
+            }
+
+            private static string NormalizeFileKey(string fileName) =>
+                fileName.Trim().Replace('\\', '/').ToUpperInvariant();
+
+            private static string NormalizePathKey(string path) =>
+                path.Trim().Replace('\\', '/').TrimStart('/');
+        }
+
+        private sealed class RelationFilterContext
+        {
+            private readonly List<RelationMatchSet> _includeSets;
+            private readonly List<RelationMatchSet> _excludeSets;
+
+            public RelationFilterContext(List<RelationMatchSet> includeSets, List<RelationMatchSet> excludeSets)
+            {
+                _includeSets = includeSets;
+                _excludeSets = excludeSets;
+            }
+
+            public bool Matches(string uid, string sfName, string origPath, long pathId)
+            {
+                for (int i = 0; i < _includeSets.Count; i++)
+                {
+                    if (!_includeSets[i].Contains(uid, sfName, origPath, pathId))
+                    {
+                        return false;
+                    }
+                }
+
+                for (int i = 0; i < _excludeSets.Count; i++)
+                {
+                    if (_excludeSets[i].Contains(uid, sfName, origPath, pathId))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        private sealed class HashLookupContext
+        {
+            private readonly record struct SnapshotHashEntry(
+                string NormalizedRelPath,
+                string? ContentHash,
+                string StructuralHash);
+
+            private readonly IReadOnlyDictionary<string, string>? _byUniqueId;
+            private readonly Dictionary<(string RelativePath, string FileName, long PathId), SnapshotHashEntry>? _snapshotByRelAndFile;
+            private readonly Dictionary<(string FileName, long PathId), List<SnapshotHashEntry>>? _snapshotByFileName;
+            private readonly Dictionary<string, string?> _computedCache = new(StringComparer.Ordinal);
+
+            public HashLookupContext(
+                IReadOnlyDictionary<string, string>? byUniqueId,
+                PortableBuildSnapshot? snapshot)
+            {
+                _byUniqueId = byUniqueId;
+                if (snapshot != null && snapshot.Assets.Count > 0)
+                {
+                    _snapshotByRelAndFile = new Dictionary<(string RelativePath, string FileName, long PathId), SnapshotHashEntry>(snapshot.Assets.Count);
+                    _snapshotByFileName = new Dictionary<(string FileName, long PathId), List<SnapshotHashEntry>>(snapshot.Assets.Count);
+                    for (int i = 0; i < snapshot.Assets.Count; i++)
+                    {
+                        var a = snapshot.Assets[i];
+                        var relNorm = NormalizePathKey(a.RelativeFilePath);
+                        var sfKey = (!string.IsNullOrEmpty(a.SerializedFileName) ? a.SerializedFileName : a.RelativeFilePath)
+                            .Trim().Replace('\\', '/').ToUpperInvariant();
+                        var entry = new SnapshotHashEntry(relNorm, a.ContentHash, a.StructuralFingerprint ?? string.Empty);
+
+                        if (!string.IsNullOrEmpty(relNorm) && !string.IsNullOrEmpty(sfKey))
+                        {
+                            _snapshotByRelAndFile[(relNorm.ToUpperInvariant(), sfKey, a.PathId)] = entry;
+                        }
+
+                        if (!string.IsNullOrEmpty(sfKey))
+                        {
+                            if (!_snapshotByFileName.TryGetValue((sfKey, a.PathId), out var list))
+                            {
+                                list = new List<SnapshotHashEntry>(1);
+                                _snapshotByFileName[(sfKey, a.PathId)] = list;
+                            }
+                            list.Add(entry);
+                        }
+                    }
+                }
+            }
+
+            public bool Matches(
+                string uid,
+                string sfName,
+                string origPath,
+                long pathId,
+                string originSourceHash,
+                SerializedFile? sourceFile,
+                AssetStudio.Object? realObject,
+                AssetsManager? assetsManager,
+                ParsedQuery parsed,
+                CancellationToken ct,
+                out string detail)
+            {
+                detail = string.Empty;
+                var candidates = new List<string>(3);
+
+                if (_byUniqueId != null && !string.IsNullOrEmpty(uid) && _byUniqueId.TryGetValue(uid, out var mapped) && !string.IsNullOrEmpty(mapped))
+                {
+                    candidates.Add(mapped);
+                }
+
+                if (_snapshotByRelAndFile != null || _snapshotByFileName != null)
+                {
+                    if (TryResolveSnapshotEntry(sfName, origPath, pathId, out var snapEntry))
+                    {
+                        if (!string.IsNullOrEmpty(snapEntry.ContentHash)) candidates.Add(snapEntry.ContentHash);
+                        if (!string.IsNullOrEmpty(snapEntry.StructuralHash)) candidates.Add(snapEntry.StructuralHash);
+                    }
+                }
+
+                if (candidates.Count == 0)
+                {
+                    var sf = sourceFile;
+                    if (sf == null && assetsManager != null)
+                    {
+                        assetsManager.TryFindSerializedFile(sfName, origPath, out sf);
+                    }
+
+                    if (sf != null && sf.ObjectInfoDic != null && sf.ObjectInfoDic.TryGetValue(pathId, out var info))
+                    {
+                        string cacheKey = !string.IsNullOrEmpty(uid) ? uid : $"{origPath}|{sfName}#{pathId}";
+                        if (!_computedCache.TryGetValue(cacheKey, out var computed))
+                        {
+                            var objForHash = realObject;
+                            if (objForHash == null && (!sf.TryGetObject(pathId, out objForHash) || objForHash == null))
+                            {
+                                var classType = ClassIDTypeHelper.FromClassId(info.classID);
+                                if (PortableBuildSnapshotBuilder.MayHaveExternalStreamedResource(classType, sf))
+                                {
+                                    try
+                                    {
+                                        using var localReader = sf.reader.Clone();
+                                        objForHash = AssetsManager.CreateObjectFromReader(new ObjectReader(localReader, sf, info));
+                                        objForHash?.DetachTemporaryReader();
+                                    }
+                                    catch (OperationCanceledException)
+                                    {
+                                        throw;
+                                    }
+                                    catch
+                                    {
+                                        objForHash = null;
+                                    }
+                                }
+                            }
+
+                            computed = AssetDuplicateDetector.ComputeStreamingAssetSha256(sf, info, objForHash, out _, ct);
+                            _computedCache[cacheKey] = computed;
+                        }
+
+                        if (!string.IsNullOrEmpty(computed))
+                        {
+                            candidates.Add(computed);
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(originSourceHash))
+                {
+                    candidates.Add(originSourceHash);
+                }
+
+                for (int i = 0; i < parsed.ExcludeHashes.Count; i++)
+                {
+                    var excl = parsed.ExcludeHashes[i];
+                    for (int c = 0; c < candidates.Count; c++)
+                    {
+                        if (candidates[c].StartsWith(excl, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < parsed.IncludeHashes.Count; i++)
+                {
+                    var incl = parsed.IncludeHashes[i];
+                    string? hitHash = null;
+                    for (int c = 0; c < candidates.Count; c++)
+                    {
+                        if (candidates[c].StartsWith(incl, StringComparison.OrdinalIgnoreCase))
+                        {
+                            hitHash = candidates[c];
+                            break;
+                        }
+                    }
+
+                    if (hitHash == null)
+                    {
+                        return false;
+                    }
+
+                    detail = $"Hash: {hitHash}";
+                }
+
+                return true;
+            }
+
+            private bool TryResolveSnapshotEntry(string sfName, string origPath, long pathId, out SnapshotHashEntry matched)
+            {
+                matched = default;
+                var normOrig = NormalizePathKey(origPath);
+                var sfKey = !string.IsNullOrEmpty(sfName)
+                    ? sfName.Trim().Replace('\\', '/').ToUpperInvariant()
+                    : string.Empty;
+
+                if (_snapshotByRelAndFile != null && !string.IsNullOrEmpty(normOrig) && !string.IsNullOrEmpty(sfKey))
+                {
+                    if (_snapshotByRelAndFile.TryGetValue((normOrig.ToUpperInvariant(), sfKey, pathId), out matched))
+                    {
+                        return true;
+                    }
+                }
+
+                if (_snapshotByFileName != null && !string.IsNullOrEmpty(sfKey))
+                {
+                    if (_snapshotByFileName.TryGetValue((sfKey, pathId), out var list))
+                    {
+                        if (!string.IsNullOrEmpty(normOrig))
+                        {
+                            for (int i = 0; i < list.Count; i++)
+                            {
+                                var rel = list[i].NormalizedRelPath;
+                                if (!string.IsNullOrEmpty(rel)
+                                    && (string.Equals(normOrig, rel, StringComparison.OrdinalIgnoreCase)
+                                        || normOrig.EndsWith("/" + rel, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    matched = list[i];
+                                    return true;
+                                }
+                            }
+                        }
+
+                        if (list.Count == 1)
+                        {
+                            matched = list[0];
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            }
+
+            private static string NormalizePathKey(string? path) =>
+                string.IsNullOrWhiteSpace(path) ? string.Empty : path.Trim().Replace('\\', '/').TrimStart('/');
+        }
+
         private sealed class ParsedQuery
         {
             public List<string> PositiveTerms { get; } = new();
@@ -1565,11 +2347,21 @@ namespace AssetStudio.Analysis
             public HashSet<long> IncludePathIds { get; } = new();
             public HashSet<long> ExcludePathIds { get; } = new();
             public bool HasInvalidPathIdFilter { get; set; }
+            public bool HasInvalidSizeFilter { get; set; }
             public List<string> IncludeGuids { get; } = new();
             public HashSet<ClassIDType> IncludeTypes { get; } = new();
             public HashSet<ClassIDType> ExcludeTypes { get; } = new();
             public List<string> IncludeFiles { get; } = new();
             public List<string> ExcludeFiles { get; } = new();
+            public List<string> IncludeContainers { get; } = new();
+            public List<string> ExcludeContainers { get; } = new();
+            public List<SizeConstraint> SizeConstraints { get; } = new();
+            public List<string> IncludeHashes { get; } = new();
+            public List<string> ExcludeHashes { get; } = new();
+            public List<string> IncludeUsesTerms { get; } = new();
+            public List<string> ExcludeUsesTerms { get; } = new();
+            public List<string> IncludeUsedByTerms { get; } = new();
+            public List<string> ExcludeUsedByTerms { get; } = new();
 
             public bool IsEmpty =>
                 PositiveTerms.Count == 0
@@ -1579,11 +2371,21 @@ namespace AssetStudio.Analysis
                 && IncludePathIds.Count == 0
                 && ExcludePathIds.Count == 0
                 && !HasInvalidPathIdFilter
+                && !HasInvalidSizeFilter
                 && IncludeGuids.Count == 0
                 && IncludeTypes.Count == 0
                 && ExcludeTypes.Count == 0
                 && IncludeFiles.Count == 0
-                && ExcludeFiles.Count == 0;
+                && ExcludeFiles.Count == 0
+                && IncludeContainers.Count == 0
+                && ExcludeContainers.Count == 0
+                && SizeConstraints.Count == 0
+                && IncludeHashes.Count == 0
+                && ExcludeHashes.Count == 0
+                && IncludeUsesTerms.Count == 0
+                && ExcludeUsesTerms.Count == 0
+                && IncludeUsedByTerms.Count == 0
+                && ExcludeUsedByTerms.Count == 0;
         }
     }
 }

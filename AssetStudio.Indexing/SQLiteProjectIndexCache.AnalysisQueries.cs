@@ -78,6 +78,23 @@ namespace AssetStudio.Indexing
         public string DiagnosticNote { get; init; } = string.Empty;
         public IReadOnlyList<BuildDiffAssetSnapshot> Snapshots { get; init; } = Array.Empty<BuildDiffAssetSnapshot>();
     }
+
+    public sealed class IndexedAssetProvenanceRecord
+    {
+        public string AssetUniqueId { get; init; } = string.Empty;
+        public string Name { get; init; } = string.Empty;
+        public ClassIDType AssetType { get; init; }
+        public string Container { get; init; } = string.Empty;
+        public long PathId { get; init; }
+        public long ByteStart { get; init; }
+        public long ByteSize { get; init; }
+        public string SerializedFileName { get; init; } = string.Empty;
+        public string OriginalPath { get; init; } = string.Empty;
+        public string RelativePath { get; init; } = string.Empty;
+        public string UnityVersion { get; init; } = string.Empty;
+        public IReadOnlyList<AssetReferenceItem> IncomingReferences { get; init; } = Array.Empty<AssetReferenceItem>();
+        public IReadOnlyList<AssetReferenceItem> OutgoingReferences { get; init; } = Array.Empty<AssetReferenceItem>();
+    }
 }
 
 namespace AssetStudio.Indexing
@@ -1974,6 +1991,305 @@ namespace AssetStudio.Indexing
                 .Replace("\\", "\\\\", StringComparison.Ordinal)
                 .Replace("%", "\\%", StringComparison.Ordinal)
                 .Replace("_", "\\_", StringComparison.Ordinal);
+        }
+
+        public HashSet<string> FindAssetUniqueIdsUsingTerm(
+            string folderPath,
+            string signature,
+            string targetTerm,
+            CancellationToken cancellationToken = default)
+        {
+            var results = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(targetTerm)
+                || !File.Exists(GetDbPath(folderPath)))
+            {
+                return results;
+            }
+
+            string trimmed = targetTerm.Trim();
+            string likePattern = $"%{EscapeLikePattern(trimmed)}%";
+            bool hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedPathId);
+
+            ExecuteProjectReadQuery(folderPath, signature, "assets using term", (conn, transaction, projectId) =>
+            {
+                var matchedTargets = ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken);
+
+                // 1) MaterialCache ShaderName match (built-in or named shaders not present as Assets rows).
+                using (var shaderCmd = conn.CreateCommand())
+                {
+                    shaderCmd.Transaction = transaction;
+                    shaderCmd.CommandText = @"
+                        SELECT MaterialAssetUniqueID
+                        FROM MaterialCache
+                        WHERE ProjectId = @projectId
+                          AND MaterialAssetUniqueID <> ''
+                          AND ShaderName <> ''
+                          AND LOWER(ShaderName) LIKE LOWER(@likePattern) ESCAPE '\'";
+                    shaderCmd.Parameters.AddWithValue("@projectId", projectId);
+                    shaderCmd.Parameters.AddWithValue("@likePattern", likePattern);
+                    using var reader = shaderCmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        AddNonEmpty(results, reader.GetString(0));
+                    }
+                }
+
+                if (matchedTargets.Count == 0)
+                {
+                    return;
+                }
+
+                var targetList = matchedTargets.ToList();
+                const int chunkSize = 200;
+                for (int offset = 0; offset < targetList.Count; offset += chunkSize)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var chunk = targetList.Skip(offset).Take(chunkSize).ToList();
+
+                    CollectColumnMatches(conn, transaction, projectId, "AssetEdges", "SourceAssetUniqueID", "TargetAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MaterialTextures", "MaterialAssetUniqueID", "TextureAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "MaterialAssetUniqueID", "MainTextureAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "MaterialAssetUniqueID", "ParentMaterialAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterials", "MeshAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterialResolvedCache", "MeshAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "ClipAssetUniqueID", "AvatarAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "ClipAssetUniqueID", "MeshAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "ClipAssetUniqueID", "AnimatorAssetUniqueID", chunk, results, cancellationToken);
+                }
+            });
+
+            return results;
+        }
+
+        public HashSet<string> FindAssetUniqueIdsUsedByTerm(
+            string folderPath,
+            string signature,
+            string sourceTerm,
+            CancellationToken cancellationToken = default)
+        {
+            var results = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(sourceTerm)
+                || !File.Exists(GetDbPath(folderPath)))
+            {
+                return results;
+            }
+
+            string trimmed = sourceTerm.Trim();
+            string likePattern = $"%{EscapeLikePattern(trimmed)}%";
+            bool hasPathId = long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedPathId);
+
+            ExecuteProjectReadQuery(folderPath, signature, "assets used by term", (conn, transaction, projectId) =>
+            {
+                var matchedSources = ResolveMatchingAssetIds(conn, transaction, projectId, trimmed, likePattern, hasPathId, parsedPathId, cancellationToken);
+                if (matchedSources.Count == 0)
+                {
+                    return;
+                }
+
+                var sourceList = matchedSources.ToList();
+                const int chunkSize = 200;
+                for (int offset = 0; offset < sourceList.Count; offset += chunkSize)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var chunk = sourceList.Skip(offset).Take(chunkSize).ToList();
+
+                    CollectColumnMatches(conn, transaction, projectId, "AssetEdges", "TargetAssetUniqueID", "SourceAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MaterialTextures", "TextureAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "MainTextureAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MaterialCache", "ParentMaterialAssetUniqueID", "MaterialAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterials", "MaterialAssetUniqueID", "MeshAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "MeshMaterialResolvedCache", "MaterialAssetUniqueID", "MeshAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "AvatarAssetUniqueID", "ClipAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "MeshAssetUniqueID", "ClipAssetUniqueID", chunk, results, cancellationToken);
+                    CollectColumnMatches(conn, transaction, projectId, "AnimationClipTargets", "AnimatorAssetUniqueID", "ClipAssetUniqueID", chunk, results, cancellationToken);
+                }
+            });
+
+            return results;
+        }
+
+        public IndexedAssetProvenanceRecord? LoadAssetProvenanceMetadata(
+            string folderPath,
+            string signature,
+            string assetUniqueId,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(folderPath)
+                || string.IsNullOrWhiteSpace(signature)
+                || string.IsNullOrWhiteSpace(assetUniqueId)
+                || !File.Exists(GetDbPath(folderPath)))
+            {
+                return null;
+            }
+
+            IndexedAssetProvenanceRecord? record = null;
+            string uid = assetUniqueId.Trim();
+
+            ExecuteProjectReadQuery(folderPath, signature, "asset provenance metadata", (conn, transaction, projectId) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                string unityVersion = string.Empty;
+                using (var projCmd = conn.CreateCommand())
+                {
+                    projCmd.Transaction = transaction;
+                    projCmd.CommandText = "SELECT COALESCE(UnityVersion, '') FROM Projects WHERE Id = @projectId LIMIT 1;";
+                    projCmd.Parameters.AddWithValue("@projectId", projectId);
+                    unityVersion = projCmd.ExecuteScalar()?.ToString() ?? string.Empty;
+                }
+
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = @"
+                    SELECT
+                        a.UniqueID,
+                        COALESCE(a.Name, ''),
+                        a.Type,
+                        COALESCE(a.Container, ''),
+                        a.PathID,
+                        a.ByteStart,
+                        a.ByteSize,
+                        COALESCE(sf.SerializedFileName, ''),
+                        COALESCE(sf.OriginalPath, ''),
+                        COALESCE(sf.RelativePath, '')
+                    FROM Assets a
+                    LEFT JOIN SourceFiles sf
+                      ON sf.ProjectId = a.ProjectId
+                     AND sf.Id = a.SourceFileId
+                    WHERE a.ProjectId = @projectId
+                      AND a.UniqueID = @uid
+                    LIMIT 1;";
+                cmd.Parameters.AddWithValue("@projectId", projectId);
+                cmd.Parameters.AddWithValue("@uid", uid);
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read())
+                {
+                    return;
+                }
+
+                record = new IndexedAssetProvenanceRecord
+                {
+                    AssetUniqueId = reader.GetString(0),
+                    Name = reader.GetString(1),
+                    AssetType = (ClassIDType)reader.GetInt32(2),
+                    Container = reader.GetString(3),
+                    PathId = reader.GetInt64(4),
+                    ByteStart = reader.GetInt64(5),
+                    ByteSize = reader.GetInt64(6),
+                    SerializedFileName = reader.GetString(7),
+                    OriginalPath = reader.GetString(8),
+                    RelativePath = reader.GetString(9),
+                    UnityVersion = unityVersion
+                };
+            });
+
+            if (record == null)
+            {
+                return null;
+            }
+
+            var incoming = new List<AssetReferenceItem>();
+            var outgoing = new List<AssetReferenceItem>();
+            LoadAssetReferencesFromSemanticCache(folderPath, signature, uid, incoming, outgoing, int.MaxValue);
+
+            return new IndexedAssetProvenanceRecord
+            {
+                AssetUniqueId = record.AssetUniqueId,
+                Name = record.Name,
+                AssetType = record.AssetType,
+                Container = record.Container,
+                PathId = record.PathId,
+                ByteStart = record.ByteStart,
+                ByteSize = record.ByteSize,
+                SerializedFileName = record.SerializedFileName,
+                OriginalPath = record.OriginalPath,
+                RelativePath = record.RelativePath,
+                UnityVersion = record.UnityVersion,
+                IncomingReferences = incoming,
+                OutgoingReferences = outgoing
+            };
+        }
+
+        private static HashSet<string> ResolveMatchingAssetIds(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            string exactTerm,
+            string likePattern,
+            bool hasPathId,
+            long parsedPathId,
+            CancellationToken cancellationToken)
+        {
+            var matched = new HashSet<string>(StringComparer.Ordinal);
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = hasPathId
+                ? @"
+                    SELECT UniqueID
+                    FROM Assets
+                    WHERE ProjectId = @projectId
+                      AND (UniqueID = @exact
+                           OR PathID = @pathId
+                           OR LOWER(Name) LIKE LOWER(@likePattern) ESCAPE '\'
+                           OR LOWER(Container) LIKE LOWER(@likePattern) ESCAPE '\')"
+                : @"
+                    SELECT UniqueID
+                    FROM Assets
+                    WHERE ProjectId = @projectId
+                      AND (UniqueID = @exact
+                           OR LOWER(Name) LIKE LOWER(@likePattern) ESCAPE '\'
+                           OR LOWER(Container) LIKE LOWER(@likePattern) ESCAPE '\')";
+            cmd.Parameters.AddWithValue("@projectId", projectId);
+            cmd.Parameters.AddWithValue("@exact", exactTerm);
+            cmd.Parameters.AddWithValue("@likePattern", likePattern);
+            if (hasPathId)
+            {
+                cmd.Parameters.AddWithValue("@pathId", parsedPathId);
+            }
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                AddNonEmpty(matched, reader.GetString(0));
+            }
+
+            matched.Add(exactTerm);
+            return matched;
+        }
+
+        private static void CollectColumnMatches(
+            SqliteConnection conn,
+            SqliteTransaction transaction,
+            long projectId,
+            string tableName,
+            string selectColumn,
+            string filterColumn,
+            IReadOnlyList<string> filterValues,
+            HashSet<string> results,
+            CancellationToken cancellationToken)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            string placeholders = AddChunkParameters(cmd, "@v", filterValues);
+            cmd.CommandText = $@"
+                SELECT {selectColumn}
+                FROM {tableName}
+                WHERE ProjectId = @projectId
+                  AND {filterColumn} IN ({placeholders})
+                  AND {selectColumn} <> ''";
+            cmd.Parameters.AddWithValue("@projectId", projectId);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                AddNonEmpty(results, reader.GetString(0));
+            }
         }
 
         private static int ClampAnalysisLimit(int maxResults)
