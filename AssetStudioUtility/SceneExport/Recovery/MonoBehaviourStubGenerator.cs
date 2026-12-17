@@ -4,8 +4,10 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
+using Mono.Cecil;
 
 namespace AssetStudio.SceneExport.Recovery;
 
@@ -18,14 +20,26 @@ public sealed record MonoBehaviourStubFieldDescriptor(
     bool IsCollection = false,
     bool UseListCollection = false,
     string? ElementUnityTypeName = null,
-    bool IsPublic = true);
+    bool IsPublic = true,
+    bool IsSerializeReference = false,
+    bool IsUnityEvent = false,
+    string? UnityEventGenericArgs = null);
 
 /// <summary>
 /// Describes a nested [System.Serializable] class or struct referenced by a MonoBehaviour stub.
 /// </summary>
 public sealed record MonoBehaviourStubNestedTypeDescriptor(
     string TypeName,
-    IReadOnlyList<MonoBehaviourStubFieldDescriptor> Fields);
+    IReadOnlyList<MonoBehaviourStubFieldDescriptor> Fields,
+    bool IsStruct = false);
+
+/// <summary>
+/// Describes a nested enum type referenced by serialized fields in a MonoBehaviour stub.
+/// </summary>
+public sealed record MonoBehaviourStubEnumDescriptor(
+    string EnumName,
+    IReadOnlyList<(string Name, long Value)> Members,
+    string UnderlyingType = "int");
 
 /// <summary>
 /// Input schema used to generate a compilable C# structural stub and Unity .cs.meta file.
@@ -36,7 +50,9 @@ public sealed record MonoBehaviourStubSchema(
     string? AssemblyName,
     IReadOnlyList<MonoBehaviourStubFieldDescriptor> Fields,
     IReadOnlyList<MonoBehaviourStubNestedTypeDescriptor>? NestedTypes = null,
-    string BaseClassName = "UnityEngine.MonoBehaviour");
+    string BaseClassName = "UnityEngine.MonoBehaviour",
+    ScriptSourceOrigin SourceOrigin = ScriptSourceOrigin.TypeTree,
+    IReadOnlyList<MonoBehaviourStubEnumDescriptor>? NestedEnums = null);
 
 /// <summary>
 /// Preview and generation output for a single compilable MonoBehaviour C# stub.
@@ -54,7 +70,9 @@ public sealed record MonoBehaviourStubResult(
     int FieldCount,
     int NestedTypeCount,
     int FallbackFieldCount,
-    IReadOnlyList<string> Diagnostics);
+    IReadOnlyList<string> Diagnostics,
+    ScriptRecoveryKind RecoveryKind = ScriptRecoveryKind.StructuralStub,
+    ScriptSourceOrigin SourceOrigin = ScriptSourceOrigin.TypeTree);
 
 /// <summary>
 /// Generates deterministic, compilable C# structural stubs and matching Unity .cs.meta files
@@ -289,7 +307,267 @@ public static class MonoBehaviourStubGenerator
             AssemblyName: assemblyName,
             Fields: fieldList,
             NestedTypes: nestedTypes.Values.OrderBy(t => t.TypeName, StringComparer.Ordinal).ToList(),
-            BaseClassName: string.IsNullOrWhiteSpace(baseClassName) ? DefaultBaseClassName : baseClassName!);
+            BaseClassName: string.IsNullOrWhiteSpace(baseClassName) ? DefaultBaseClassName : baseClassName!,
+            SourceOrigin: ScriptSourceOrigin.DumpedFields);
+    }
+
+    /// <summary>
+    /// Extracts structural MonoBehaviour/ScriptableObject stub schemas directly from a Mono or IL2CPP DummyDll
+    /// managed assembly using metadata-only Cecil inspection (never executing loaded assemblies).
+    /// </summary>
+    public static List<MonoBehaviourStubSchema> BuildSchemasFromAssemblyFile(
+        string assemblyFilePath,
+        bool? isIl2CppDummyDll = null,
+        string? searchDirectory = null,
+        bool includeScriptableObjects = true)
+    {
+        if (string.IsNullOrWhiteSpace(assemblyFilePath) || !File.Exists(assemblyFilePath))
+        {
+            return new List<MonoBehaviourStubSchema>();
+        }
+
+        string fullPath = Path.GetFullPath(assemblyFilePath);
+        string dir = !string.IsNullOrWhiteSpace(searchDirectory) && Directory.Exists(searchDirectory)
+            ? Path.GetFullPath(searchDirectory)
+            : (Path.GetDirectoryName(fullPath) ?? string.Empty);
+
+        using var resolver = CreateNonExecutingResolver(dir);
+        var readerParams = new ReaderParameters
+        {
+            ReadingMode = ReadingMode.Deferred,
+            InMemory = true,
+            AssemblyResolver = resolver
+        };
+
+        using var assembly = AssemblyDefinition.ReadAssembly(fullPath, readerParams);
+        bool detectedDummy = isIl2CppDummyDll ?? DetectIl2CppDummyDll(assembly);
+        var origin = detectedDummy ? ScriptSourceOrigin.Il2CppDummyDll : ScriptSourceOrigin.MonoAssembly;
+        string assemblyShortName = assembly.Name?.Name ?? Path.GetFileNameWithoutExtension(fullPath);
+
+        var schemas = new List<MonoBehaviourStubSchema>();
+        foreach (var typeDef in assembly.MainModule.Types)
+        {
+            if (typeDef == null || typeDef.IsInterface || typeDef.IsEnum || typeDef.IsValueType
+                || typeDef.IsAbstract || typeDef.HasGenericParameters
+                || string.Equals(typeDef.Name, "<Module>", StringComparison.Ordinal)
+                || typeDef.Name.StartsWith("<", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (TryClassifyUnityBehaviourBase(typeDef, includeScriptableObjects, out string canonicalBase))
+            {
+                schemas.Add(BuildSchemaFromCecilTypeDefinition(typeDef, assemblyShortName, canonicalBase, origin));
+            }
+        }
+
+        return schemas;
+    }
+
+    /// <summary>
+    /// Searches a Mono Managed or IL2CPP DummyDll directory (metadata-only, never executing assemblies)
+    /// for a specific Unity MonoScript type and extracts its structural serialization stub schema.
+    /// </summary>
+    public static bool TryBuildSchemaFromAssemblyDirectory(
+        string directoryPath,
+        string? assemblyName,
+        string? namespaceName,
+        string className,
+        bool? isIl2CppDummyDll,
+        out MonoBehaviourStubSchema? schema)
+    {
+        schema = null;
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath) || string.IsNullOrWhiteSpace(className))
+        {
+            return false;
+        }
+
+        string fullDir = Path.GetFullPath(directoryPath);
+        string targetShortAsm = UnityProjectGuidUtility.NormalizeAssemblyShortName(assemblyName);
+        string targetNs = (namespaceName ?? string.Empty).Trim();
+        string targetClass = className.Trim();
+
+        var candidateDlls = new List<string>();
+        if (!string.IsNullOrWhiteSpace(targetShortAsm))
+        {
+            string exactDll = Path.Combine(fullDir, targetShortAsm + ".dll");
+            if (File.Exists(exactDll))
+            {
+                candidateDlls.Add(exactDll);
+            }
+        }
+
+        if (candidateDlls.Count == 0)
+        {
+            foreach (var dll in Directory.EnumerateFiles(fullDir, "*.dll", SearchOption.TopDirectoryOnly))
+            {
+                candidateDlls.Add(dll);
+            }
+        }
+
+        using var resolver = CreateNonExecutingResolver(fullDir);
+        var readerParams = new ReaderParameters
+        {
+            ReadingMode = ReadingMode.Deferred,
+            InMemory = true,
+            AssemblyResolver = resolver
+        };
+
+        foreach (var dllPath in candidateDlls)
+        {
+            try
+            {
+                using var assembly = AssemblyDefinition.ReadAssembly(dllPath, readerParams);
+                string asmShort = assembly.Name?.Name ?? Path.GetFileNameWithoutExtension(dllPath);
+                if (!string.IsNullOrWhiteSpace(targetShortAsm)
+                    && candidateDlls.Count > 1
+                    && !string.Equals(asmShort, targetShortAsm, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                TypeDefinition? match = null;
+                foreach (var td in assembly.MainModule.Types)
+                {
+                    if (td != null
+                        && string.Equals(td.Name, targetClass, StringComparison.Ordinal)
+                        && string.Equals(td.Namespace ?? string.Empty, targetNs, StringComparison.Ordinal))
+                    {
+                        match = td;
+                        break;
+                    }
+                }
+
+                if (match != null)
+                {
+                    bool detectedDummy = isIl2CppDummyDll ?? DetectIl2CppDummyDll(assembly);
+                    var origin = detectedDummy ? ScriptSourceOrigin.Il2CppDummyDll : ScriptSourceOrigin.MonoAssembly;
+                    string canonicalBase = TryClassifyUnityBehaviourBase(match, includeScriptableObjects: true, out string baseName)
+                        ? baseName
+                        : DefaultBaseClassName;
+                    schema = BuildSchemaFromCecilTypeDefinition(match, string.IsNullOrWhiteSpace(targetShortAsm) ? asmShort : targetShortAsm, canonicalBase, origin);
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Parses the machine-readable RecoveryKind and SourceOrigin comments from a C# script header.
+    /// </summary>
+    public static (ScriptRecoveryKind RecoveryKind, ScriptSourceOrigin SourceOrigin) ParseScriptRecoveryHeader(string? csharpSource)
+    {
+        if (string.IsNullOrWhiteSpace(csharpSource))
+        {
+            return (ScriptRecoveryKind.Unavailable, ScriptSourceOrigin.Unknown);
+        }
+
+        ScriptRecoveryKind? parsedKind = null;
+        ScriptSourceOrigin parsedOrigin = ScriptSourceOrigin.Unknown;
+        bool sawLegacyDummyStub = false;
+        bool sawLegacyFailedStub = false;
+
+        using var sr = new StringReader(csharpSource);
+        for (int lineIdx = 0; lineIdx < 24; lineIdx++)
+        {
+            string? line = sr.ReadLine();
+            if (line == null) break;
+            var trimmed = line.Trim();
+            if (!trimmed.StartsWith("//", StringComparison.Ordinal))
+            {
+                if (trimmed.Length > 0 && !trimmed.StartsWith("using ", StringComparison.Ordinal))
+                {
+                    break;
+                }
+                continue;
+            }
+
+            const string kindPrefix = "// RecoveryKind:";
+            if (trimmed.StartsWith(kindPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var token = trimmed[kindPrefix.Length..].Trim();
+                if (Enum.TryParse<ScriptRecoveryKind>(token, ignoreCase: true, out var k))
+                {
+                    parsedKind = k;
+                }
+            }
+
+            const string originPrefix = "// SourceOrigin:";
+            if (trimmed.StartsWith(originPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var token = trimmed[originPrefix.Length..].Trim();
+                if (Enum.TryParse<ScriptSourceOrigin>(token, ignoreCase: true, out var o))
+                {
+                    parsedOrigin = o;
+                }
+            }
+
+            if (trimmed.Contains("IL2CPP DummyDll stub", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("IL2CPP dump.cs stub", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("IL2CPP global-metadata.dat stub", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("structural MonoBehaviour stub", StringComparison.OrdinalIgnoreCase))
+            {
+                sawLegacyDummyStub = true;
+            }
+
+            if (trimmed.Contains("Decompilation failed", StringComparison.OrdinalIgnoreCase))
+            {
+                sawLegacyFailedStub = true;
+            }
+        }
+
+        if (parsedKind.HasValue)
+        {
+            return (parsedKind.Value, parsedOrigin);
+        }
+
+        if (sawLegacyFailedStub)
+        {
+            return (ScriptRecoveryKind.Unavailable, parsedOrigin);
+        }
+
+        if (sawLegacyDummyStub)
+        {
+            return (ScriptRecoveryKind.StructuralStub, parsedOrigin == ScriptSourceOrigin.Unknown ? ScriptSourceOrigin.Il2CppDummyDll : parsedOrigin);
+        }
+
+        return (ScriptRecoveryKind.RecoveredSource, parsedOrigin == ScriptSourceOrigin.Unknown ? ScriptSourceOrigin.MonoAssembly : parsedOrigin);
+    }
+
+    public static bool TryParseScriptRecoveryHeaderFromFile(
+        string filePath,
+        out ScriptRecoveryKind recoveryKind,
+        out ScriptSourceOrigin sourceOrigin)
+    {
+        recoveryKind = ScriptRecoveryKind.Unavailable;
+        sourceOrigin = ScriptSourceOrigin.Unknown;
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var sb = new StringBuilder(512);
+            using var sr = new StreamReader(filePath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            for (int i = 0; i < 24; i++)
+            {
+                string? line = sr.ReadLine();
+                if (line == null) break;
+                sb.AppendLine(line);
+            }
+            (recoveryKind, sourceOrigin) = ParseScriptRecoveryHeader(sb.ToString());
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -329,10 +607,28 @@ public static class MonoBehaviourStubGenerator
             rawClassName);
         string metaContent = UnityProjectGuidUtility.BuildMonoScriptMetaContent(deterministicGuid);
 
-        // Build sanitized nested type lookup first so fields can reference them cleanly.
+        // Build sanitized nested type & enum lookups first so fields can reference them cleanly.
         var nestedTypeMap = new Dictionary<string, string>(StringComparer.Ordinal);
-        var orderedNestedTypes = new List<(string SafeName, IReadOnlyList<MonoBehaviourStubFieldDescriptor> Fields)>();
+        var orderedNestedTypes = new List<(string SafeName, IReadOnlyList<MonoBehaviourStubFieldDescriptor> Fields, bool IsStruct)>();
+        var orderedNestedEnums = new List<(string SafeName, IReadOnlyList<(string Name, long Value)> Members, string UnderlyingType)>();
         var usedNestedNames = new HashSet<string>(StringComparer.Ordinal) { StripAtPrefix(safeClassName) };
+
+        if (schema.NestedEnums != null)
+        {
+            foreach (var nestedEnum in schema.NestedEnums)
+            {
+                if (nestedEnum == null || string.IsNullOrWhiteSpace(nestedEnum.EnumName))
+                {
+                    continue;
+                }
+
+                string candidate = SanitizeTypeIdentifier(nestedEnum.EnumName, "NestedEnum");
+                string uniqueName = DeduplicateIdentifier(candidate, usedNestedNames);
+                nestedTypeMap[nestedEnum.EnumName.Trim()] = uniqueName;
+                string underlying = SanitizeEnumUnderlyingType(nestedEnum.UnderlyingType);
+                orderedNestedEnums.Add((uniqueName, nestedEnum.Members ?? Array.Empty<(string, long)>(), underlying));
+            }
+        }
 
         if (schema.NestedTypes != null)
         {
@@ -346,18 +642,29 @@ public static class MonoBehaviourStubGenerator
                 string candidate = SanitizeTypeIdentifier(nested.TypeName, "NestedData");
                 string uniqueName = DeduplicateIdentifier(candidate, usedNestedNames);
                 nestedTypeMap[nested.TypeName.Trim()] = uniqueName;
-                orderedNestedTypes.Add((uniqueName, nested.Fields ?? Array.Empty<MonoBehaviourStubFieldDescriptor>()));
+                orderedNestedTypes.Add((uniqueName, nested.Fields ?? Array.Empty<MonoBehaviourStubFieldDescriptor>(), nested.IsStruct));
             }
         }
 
+        var rootFields = schema.Fields ?? Array.Empty<MonoBehaviourStubFieldDescriptor>();
+        bool usesUnityEvents = rootFields.Any(static f => f != null && (f.IsUnityEvent || IsUnityEventTypeName(f.UnityTypeName) || IsUnityEventTypeName(f.ElementUnityTypeName)))
+            || orderedNestedTypes.Any(static nt => nt.Fields.Any(static f => f != null && (f.IsUnityEvent || IsUnityEventTypeName(f.UnityTypeName) || IsUnityEventTypeName(f.ElementUnityTypeName))));
+
         int fallbackCount = 0;
         var sb = new StringBuilder(1024);
-        sb.Append("// Auto-generated structural MonoBehaviour stub for Unity project recovery.\n");
+        sb.Append("// RecoveryKind: StructuralStub\n");
+        sb.Append("// SourceOrigin: ").Append(schema.SourceOrigin).Append('\n');
         sb.Append("// Assembly: ").Append(normalizedAssembly).Append('\n');
         sb.Append("// Script GUID: ").Append(deterministicGuid).Append('\n');
+        sb.Append("// NOTE: Structural serialization stub only — original runtime behavior is not recovered.\n");
         sb.Append("using System;\n");
         sb.Append("using System.Collections.Generic;\n");
-        sb.Append("using UnityEngine;\n\n");
+        sb.Append("using UnityEngine;\n");
+        if (usesUnityEvents)
+        {
+            sb.Append("using UnityEngine.Events;\n");
+        }
+        sb.Append('\n');
 
         bool hasNamespace = !string.IsNullOrEmpty(safeNamespace);
         string classIndent = hasNamespace ? "    " : string.Empty;
@@ -376,7 +683,6 @@ public static class MonoBehaviourStubGenerator
             .Append('\n');
         sb.Append(classIndent).Append("{\n");
 
-        var rootFields = schema.Fields ?? Array.Empty<MonoBehaviourStubFieldDescriptor>();
         var usedFieldNames = new HashSet<string>(StringComparer.Ordinal) { StripAtPrefix(safeClassName) };
         int emittedFieldCount = 0;
 
@@ -391,18 +697,53 @@ public static class MonoBehaviourStubGenerator
             emittedFieldCount++;
         }
 
-        if (orderedNestedTypes.Count > 0)
+        if (orderedNestedEnums.Count > 0)
         {
             if (emittedFieldCount > 0)
             {
                 sb.Append('\n');
             }
 
+            for (int i = 0; i < orderedNestedEnums.Count; i++)
+            {
+                var (enumName, members, underlying) = orderedNestedEnums[i];
+                sb.Append(memberIndent).Append("public enum ").Append(enumName);
+                if (!string.Equals(underlying, "int", StringComparison.Ordinal))
+                {
+                    sb.Append(" : ").Append(underlying);
+                }
+                sb.Append('\n').Append(memberIndent).Append("{\n");
+
+                var usedEnumMembers = new HashSet<string>(StringComparer.Ordinal);
+                string enumMemberIndent = memberIndent + "    ";
+                for (int m = 0; m < members.Count; m++)
+                {
+                    string safeMem = DeduplicateIdentifier(SanitizeTypeIdentifier(members[m].Name, $"Value_{m}"), usedEnumMembers);
+                    sb.Append(enumMemberIndent).Append(safeMem).Append(" = ")
+                        .Append(members[m].Value.ToString(CultureInfo.InvariantCulture))
+                        .Append(m + 1 < members.Count ? ",\n" : "\n");
+                }
+
+                sb.Append(memberIndent).Append("}\n");
+                if (i + 1 < orderedNestedEnums.Count || orderedNestedTypes.Count > 0)
+                {
+                    sb.Append('\n');
+                }
+            }
+        }
+
+        if (orderedNestedTypes.Count > 0)
+        {
+            if (emittedFieldCount > 0 && orderedNestedEnums.Count == 0)
+            {
+                sb.Append('\n');
+            }
+
             for (int i = 0; i < orderedNestedTypes.Count; i++)
             {
-                var (nestedName, nestedFields) = orderedNestedTypes[i];
+                var (nestedName, nestedFields, isStruct) = orderedNestedTypes[i];
                 sb.Append(memberIndent).Append("[System.Serializable]\n");
-                sb.Append(memberIndent).Append("public class ").Append(nestedName).Append('\n');
+                sb.Append(memberIndent).Append(isStruct ? "public struct " : "public class ").Append(nestedName).Append('\n');
                 sb.Append(memberIndent).Append("{\n");
 
                 var nestedUsedFields = new HashSet<string>(StringComparer.Ordinal) { StripAtPrefix(nestedName) };
@@ -452,9 +793,11 @@ public static class MonoBehaviourStubGenerator
             CSharpSource: sb.ToString(),
             MetaFileContent: metaContent,
             FieldCount: emittedFieldCount,
-            NestedTypeCount: orderedNestedTypes.Count,
+            NestedTypeCount: orderedNestedTypes.Count + orderedNestedEnums.Count,
             FallbackFieldCount: fallbackCount,
-            Diagnostics: diagnostics);
+            Diagnostics: diagnostics,
+            RecoveryKind: ScriptRecoveryKind.StructuralStub,
+            SourceOrigin: schema.SourceOrigin);
     }
 
     private static void EmitField(
@@ -478,9 +821,17 @@ public static class MonoBehaviourStubGenerator
 
         string csharpType = ResolveFieldCSharpType(field, nestedTypeMap, diagnostics, rawName, ref fallbackCount);
 
+        if (field.IsSerializeReference)
+        {
+            sb.Append(indent).Append("[UnityEngine.SerializeReference]\n");
+        }
+
         if (!field.IsPublic)
         {
-            sb.Append(indent).Append("[UnityEngine.SerializeField]\n");
+            if (!field.IsSerializeReference)
+            {
+                sb.Append(indent).Append("[UnityEngine.SerializeField]\n");
+            }
             sb.Append(indent).Append("private ").Append(csharpType).Append(' ').Append(emittedName).Append(";\n");
         }
         else
@@ -496,6 +847,29 @@ public static class MonoBehaviourStubGenerator
         string rawFieldName,
         ref int fallbackCount)
     {
+        if (field.IsUnityEvent)
+        {
+            string eventType = BuildUnityEventCSharpType(field.UnityEventGenericArgs, nestedTypeMap);
+            if (field.IsCollection)
+            {
+                return field.UseListCollection
+                    ? $"System.Collections.Generic.List<{eventType}>"
+                    : $"{eventType}[]";
+            }
+            return eventType;
+        }
+
+        if (field.IsSerializeReference && !field.IsCollection)
+        {
+            string mappedRef = MapSingleUnityType(field.UnityTypeName, nestedTypeMap, out bool usedRefFallback);
+            if (usedRefFallback)
+            {
+                // [SerializeReference] supports polymorphic System.Object references cleanly.
+                return "object";
+            }
+            return mappedRef;
+        }
+
         if (field.IsCollection)
         {
             string elementUnityType = !string.IsNullOrWhiteSpace(field.ElementUnityTypeName)
@@ -504,8 +878,15 @@ public static class MonoBehaviourStubGenerator
             string elementCSharp = MapSingleUnityType(elementUnityType, nestedTypeMap, out bool elementFallback);
             if (elementFallback)
             {
-                fallbackCount++;
-                diagnostics.Add($"Field '{rawFieldName}' collection element type '{elementUnityType}' fell back to '{elementCSharp}'.");
+                if (field.IsSerializeReference)
+                {
+                    elementCSharp = "object";
+                }
+                else
+                {
+                    fallbackCount++;
+                    diagnostics.Add($"Field '{rawFieldName}' collection element type '{elementUnityType}' fell back to '{elementCSharp}'.");
+                }
             }
 
             return field.UseListCollection
@@ -660,6 +1041,9 @@ public static class MonoBehaviourStubGenerator
                 return "UnityEngine.Gradient";
             case "GUIStyle":
                 return "UnityEngine.GUIStyle";
+            case "UnityEvent":
+            case "UnityEngine.Events.UnityEvent":
+                return "UnityEngine.Events.UnityEvent";
             case "UnityEngine.Object":
                 return "UnityEngine.Object";
         }
@@ -672,6 +1056,562 @@ public static class MonoBehaviourStubGenerator
         usedFallback = true;
         return "UnityEngine.Object";
     }
+
+    // =========================================================================
+    // Metadata-Only Cecil Assembly Inspection (Mono & IL2CPP DummyDll)
+    // =========================================================================
+
+    private static DefaultAssemblyResolver CreateNonExecutingResolver(string searchDirectory)
+    {
+        var resolver = new DefaultAssemblyResolver();
+        if (!string.IsNullOrWhiteSpace(searchDirectory) && Directory.Exists(searchDirectory))
+        {
+            resolver.AddSearchDirectory(searchDirectory);
+        }
+        return resolver;
+    }
+
+    private static bool DetectIl2CppDummyDll(AssemblyDefinition assembly)
+    {
+        var main = assembly.MainModule;
+        if (main == null) return false;
+        foreach (var asmRef in main.AssemblyReferences)
+        {
+            if (string.Equals(asmRef.Name, "Il2CppDummyDll", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        foreach (var td in main.Types)
+        {
+            if (td == null) continue;
+            if (td.HasCustomAttributes)
+            {
+                for (int i = 0; i < td.CustomAttributes.Count; i++)
+                {
+                    var ns = td.CustomAttributes[i].AttributeType?.Namespace;
+                    if (string.Equals(ns, "Il2CppDummyDll", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (td.HasFields)
+            {
+                for (int f = 0; f < td.Fields.Count; f++)
+                {
+                    var fld = td.Fields[f];
+                    if (fld.HasCustomAttributes)
+                    {
+                        for (int a = 0; a < fld.CustomAttributes.Count; a++)
+                        {
+                            var attrType = fld.CustomAttributes[a].AttributeType;
+                            if (string.Equals(attrType?.Namespace, "Il2CppDummyDll", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(attrType?.Name, "FieldOffsetAttribute", StringComparison.Ordinal))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryClassifyUnityBehaviourBase(TypeDefinition typeDef, bool includeScriptableObjects, out string canonicalBase)
+    {
+        canonicalBase = DefaultBaseClassName;
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        TypeReference? currentBase = typeDef.BaseType;
+        while (currentBase != null && visited.Add(currentBase.FullName))
+        {
+            if (string.Equals(currentBase.FullName, "UnityEngine.MonoBehaviour", StringComparison.Ordinal))
+            {
+                canonicalBase = "UnityEngine.MonoBehaviour";
+                return true;
+            }
+            if (includeScriptableObjects && string.Equals(currentBase.FullName, "UnityEngine.ScriptableObject", StringComparison.Ordinal))
+            {
+                canonicalBase = "UnityEngine.ScriptableObject";
+                return true;
+            }
+            if (string.Equals(currentBase.FullName, "System.Object", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            try
+            {
+                var resolved = currentBase.Resolve();
+                currentBase = resolved?.BaseType;
+            }
+            catch
+            {
+                break;
+            }
+        }
+
+        return false;
+    }
+
+    private static MonoBehaviourStubSchema BuildSchemaFromCecilTypeDefinition(
+        TypeDefinition typeDef,
+        string assemblyShortName,
+        string canonicalBaseClass,
+        ScriptSourceOrigin sourceOrigin)
+    {
+        var fields = new List<MonoBehaviourStubFieldDescriptor>();
+        var nestedTypes = new Dictionary<string, MonoBehaviourStubNestedTypeDescriptor>(StringComparer.Ordinal);
+        var nestedEnums = new Dictionary<string, MonoBehaviourStubEnumDescriptor>(StringComparer.Ordinal);
+
+        // Walk inheritance chain top-down (base custom MonoBehaviour -> derived class) so inherited serialized
+        // fields are preserved and the stub compiles cleanly standalone against UnityEngine.MonoBehaviour.
+        var chain = new List<TypeDefinition>();
+        var seenTypes = new HashSet<string>(StringComparer.Ordinal);
+        TypeDefinition? cur = typeDef;
+        while (cur != null && seenTypes.Add(cur.FullName))
+        {
+            if (string.Equals(cur.FullName, "UnityEngine.MonoBehaviour", StringComparison.Ordinal)
+                || string.Equals(cur.FullName, "UnityEngine.ScriptableObject", StringComparison.Ordinal)
+                || string.Equals(cur.FullName, "UnityEngine.Behaviour", StringComparison.Ordinal)
+                || string.Equals(cur.FullName, "UnityEngine.Component", StringComparison.Ordinal)
+                || string.Equals(cur.FullName, "UnityEngine.Object", StringComparison.Ordinal)
+                || string.Equals(cur.FullName, "System.Object", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            chain.Add(cur);
+            try
+            {
+                cur = cur.BaseType?.Resolve();
+            }
+            catch
+            {
+                break;
+            }
+        }
+
+        chain.Reverse();
+        var seenFieldNames = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < chain.Count; i++)
+        {
+            ExtractCecilSerializedFields(chain[i], fields, nestedTypes, nestedEnums, seenFieldNames, depth: 0);
+        }
+
+        return new MonoBehaviourStubSchema(
+            ClassName: typeDef.Name,
+            NamespaceName: typeDef.Namespace,
+            AssemblyName: assemblyShortName,
+            Fields: fields,
+            NestedTypes: nestedTypes.Values.OrderBy(static t => t.TypeName, StringComparer.Ordinal).ToList(),
+            BaseClassName: canonicalBaseClass,
+            SourceOrigin: sourceOrigin,
+            NestedEnums: nestedEnums.Values.OrderBy(static e => e.EnumName, StringComparer.Ordinal).ToList());
+    }
+
+    private static void ExtractCecilSerializedFields(
+        TypeDefinition ownerType,
+        List<MonoBehaviourStubFieldDescriptor> targetFields,
+        Dictionary<string, MonoBehaviourStubNestedTypeDescriptor> nestedTypes,
+        Dictionary<string, MonoBehaviourStubEnumDescriptor> nestedEnums,
+        HashSet<string>? seenFieldNames,
+        int depth)
+    {
+        if (ownerType == null || !ownerType.HasFields || depth > 32)
+        {
+            return;
+        }
+
+        for (int i = 0; i < ownerType.Fields.Count; i++)
+        {
+            var field = ownerType.Fields[i];
+            if (field == null || field.IsStatic || field.IsLiteral || field.IsInitOnly
+                || field.Name.StartsWith("<", StringComparison.Ordinal)
+                || UnityBaseMonoBehaviourFields.Contains(field.Name))
+            {
+                continue;
+            }
+
+            bool hasNonSerialized = field.IsNotSerialized || HasCustomAttribute(field, "NonSerializedAttribute");
+            if (hasNonSerialized)
+            {
+                continue;
+            }
+
+            bool hasSerializeField = HasCustomAttribute(field, "SerializeField");
+            bool hasSerializeReference = HasCustomAttribute(field, "SerializeReference");
+            bool isPublic = field.IsPublic;
+
+            if (!isPublic && !hasSerializeField && !hasSerializeReference)
+            {
+                continue;
+            }
+
+            if (seenFieldNames != null && !seenFieldNames.Add(field.Name))
+            {
+                continue;
+            }
+
+            var descriptor = MapCecilFieldDescriptor(
+                field.Name,
+                field.FieldType,
+                isPublic,
+                hasSerializeReference,
+                nestedTypes,
+                nestedEnums,
+                depth);
+
+            if (descriptor != null)
+            {
+                targetFields.Add(descriptor);
+            }
+        }
+    }
+
+    private static MonoBehaviourStubFieldDescriptor? MapCecilFieldDescriptor(
+        string fieldName,
+        TypeReference fieldType,
+        bool isPublic,
+        bool isSerializeReference,
+        Dictionary<string, MonoBehaviourStubNestedTypeDescriptor> nestedTypes,
+        Dictionary<string, MonoBehaviourStubEnumDescriptor> nestedEnums,
+        int depth)
+    {
+        if (fieldType == null)
+        {
+            return null;
+        }
+
+        // Array T[]
+        if (fieldType is ArrayType arrayType)
+        {
+            if (arrayType.Rank != 1)
+            {
+                return null; // Unity does not serialize multidimensional arrays
+            }
+            var elemType = arrayType.ElementType;
+            if (IsCecilUnityEventType(elemType, out string? evArgs))
+            {
+                return new MonoBehaviourStubFieldDescriptor(
+                    Name: fieldName,
+                    UnityTypeName: "UnityEvent",
+                    IsCollection: true,
+                    UseListCollection: false,
+                    ElementUnityTypeName: "UnityEvent",
+                    IsPublic: isPublic,
+                    IsSerializeReference: isSerializeReference,
+                    IsUnityEvent: true,
+                    UnityEventGenericArgs: evArgs);
+            }
+
+            string elemName = MapCecilSingleTypeName(elemType, nestedTypes, nestedEnums, depth + 1);
+            return new MonoBehaviourStubFieldDescriptor(
+                Name: fieldName,
+                UnityTypeName: "Array",
+                IsCollection: true,
+                UseListCollection: false,
+                ElementUnityTypeName: elemName,
+                IsPublic: isPublic,
+                IsSerializeReference: isSerializeReference);
+        }
+
+        // Generic List<T>
+        if (fieldType is GenericInstanceType git
+            && string.Equals(git.ElementType.FullName, "System.Collections.Generic.List`1", StringComparison.Ordinal)
+            && git.GenericArguments.Count == 1)
+        {
+            var elemType = git.GenericArguments[0];
+            if (IsCecilUnityEventType(elemType, out string? evArgs))
+            {
+                return new MonoBehaviourStubFieldDescriptor(
+                    Name: fieldName,
+                    UnityTypeName: "UnityEvent",
+                    IsCollection: true,
+                    UseListCollection: true,
+                    ElementUnityTypeName: "UnityEvent",
+                    IsPublic: isPublic,
+                    IsSerializeReference: isSerializeReference,
+                    IsUnityEvent: true,
+                    UnityEventGenericArgs: evArgs);
+            }
+
+            string elemName = MapCecilSingleTypeName(elemType, nestedTypes, nestedEnums, depth + 1);
+            return new MonoBehaviourStubFieldDescriptor(
+                Name: fieldName,
+                UnityTypeName: "vector",
+                IsCollection: true,
+                UseListCollection: true,
+                ElementUnityTypeName: elemName,
+                IsPublic: isPublic,
+                IsSerializeReference: isSerializeReference);
+        }
+
+        // UnityEvent / UnityEvent<T...>
+        if (IsCecilUnityEventType(fieldType, out string? unityEventArgs))
+        {
+            return new MonoBehaviourStubFieldDescriptor(
+                Name: fieldName,
+                UnityTypeName: "UnityEvent",
+                IsCollection: false,
+                UseListCollection: false,
+                ElementUnityTypeName: null,
+                IsPublic: isPublic,
+                IsSerializeReference: isSerializeReference,
+                IsUnityEvent: true,
+                UnityEventGenericArgs: unityEventArgs);
+        }
+
+        string mappedTypeName = MapCecilSingleTypeName(fieldType, nestedTypes, nestedEnums, depth + 1);
+        return new MonoBehaviourStubFieldDescriptor(
+            Name: fieldName,
+            UnityTypeName: mappedTypeName,
+            IsCollection: false,
+            UseListCollection: false,
+            ElementUnityTypeName: null,
+            IsPublic: isPublic,
+            IsSerializeReference: isSerializeReference);
+    }
+
+    private static string MapCecilSingleTypeName(
+        TypeReference typeRef,
+        Dictionary<string, MonoBehaviourStubNestedTypeDescriptor> nestedTypes,
+        Dictionary<string, MonoBehaviourStubEnumDescriptor> nestedEnums,
+        int depth)
+    {
+        string fullName = typeRef.FullName;
+        switch (fullName)
+        {
+            case "System.Boolean": return "bool";
+            case "System.Byte": return "byte";
+            case "System.SByte": return "sbyte";
+            case "System.Int16": return "short";
+            case "System.UInt16": return "ushort";
+            case "System.Int32": return "int";
+            case "System.UInt32": return "uint";
+            case "System.Int64": return "long";
+            case "System.UInt64": return "ulong";
+            case "System.Single": return "float";
+            case "System.Double": return "double";
+            case "System.String": return "string";
+            case "System.Char": return "char";
+        }
+
+        if (fullName.StartsWith("UnityEngine.", StringComparison.Ordinal))
+        {
+            string leaf = typeRef.Name;
+            if (UnityIntrinsicValueTypes.Contains(leaf) || KnownUnityEngineObjectTypes.ContainsKey(leaf))
+            {
+                return leaf;
+            }
+        }
+
+        TypeDefinition? resolved = null;
+        try
+        {
+            resolved = typeRef.Resolve();
+        }
+        catch
+        {
+        }
+
+        if (resolved == null)
+        {
+            return "UnityEngine.Object";
+        }
+
+        if (resolved.IsEnum)
+        {
+            string enumName = SanitizeTypeIdentifier(resolved.Name, "NestedEnum");
+            if (!nestedEnums.ContainsKey(enumName))
+            {
+                var members = new List<(string Name, long Value)>();
+                string underlying = "int";
+                for (int i = 0; i < resolved.Fields.Count; i++)
+                {
+                    var ef = resolved.Fields[i];
+                    if (ef.IsSpecialName && string.Equals(ef.Name, "value__", StringComparison.Ordinal))
+                    {
+                        underlying = ef.FieldType.FullName switch
+                        {
+                            "System.Byte" => "byte",
+                            "System.SByte" => "sbyte",
+                            "System.Int16" => "short",
+                            "System.UInt16" => "ushort",
+                            "System.UInt32" => "uint",
+                            "System.Int64" => "long",
+                            "System.UInt64" => "ulong",
+                            _ => "int"
+                        };
+                    }
+                    else if (ef.IsStatic && ef.HasConstant)
+                    {
+                        long val = 0;
+                        try
+                        {
+                            val = Convert.ToInt64(ef.Constant, CultureInfo.InvariantCulture);
+                        }
+                        catch
+                        {
+                        }
+                        members.Add((ef.Name, val));
+                    }
+                }
+                nestedEnums[enumName] = new MonoBehaviourStubEnumDescriptor(enumName, members, underlying);
+            }
+            return enumName;
+        }
+
+        if (DerivesFromUnityEngineObject(resolved))
+        {
+            if (KnownUnityEngineObjectTypes.ContainsKey(resolved.Name))
+            {
+                return resolved.Name;
+            }
+            return "UnityEngine.Object";
+        }
+
+        if (depth <= 16 && (resolved.IsSerializable || HasCustomAttribute(resolved, "SerializableAttribute") || resolved.IsValueType))
+        {
+            string nestedName = SanitizeTypeIdentifier(resolved.Name, "NestedData");
+            if (!nestedTypes.ContainsKey(nestedName))
+            {
+                // Reserve to break recursive cycles.
+                nestedTypes[nestedName] = new MonoBehaviourStubNestedTypeDescriptor(nestedName, Array.Empty<MonoBehaviourStubFieldDescriptor>(), resolved.IsValueType);
+                var childFields = new List<MonoBehaviourStubFieldDescriptor>();
+                ExtractCecilSerializedFields(resolved, childFields, nestedTypes, nestedEnums, seenFieldNames: null, depth: depth + 1);
+                nestedTypes[nestedName] = new MonoBehaviourStubNestedTypeDescriptor(nestedName, childFields, resolved.IsValueType);
+            }
+            return nestedName;
+        }
+
+        return "UnityEngine.Object";
+    }
+
+    private static bool DerivesFromUnityEngineObject(TypeDefinition typeDef)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        TypeReference? cur = typeDef;
+        while (cur != null && visited.Add(cur.FullName))
+        {
+            if (string.Equals(cur.FullName, "UnityEngine.Object", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (string.Equals(cur.FullName, "System.Object", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            try
+            {
+                cur = cur.Resolve()?.BaseType;
+            }
+            catch
+            {
+                break;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsCecilUnityEventType(TypeReference typeRef, out string? genericArgs)
+    {
+        genericArgs = null;
+        if (typeRef == null) return false;
+
+        if (typeRef is GenericInstanceType git
+            && git.ElementType.FullName.StartsWith("UnityEngine.Events.UnityEvent`", StringComparison.Ordinal))
+        {
+            genericArgs = string.Join(", ", git.GenericArguments.Select(static a => a.Name));
+            return true;
+        }
+
+        if (string.Equals(typeRef.FullName, "UnityEngine.Events.UnityEvent", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Custom subclass of UnityEvent / UnityEvent<T>
+        try
+        {
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            TypeReference? cur = typeRef.Resolve()?.BaseType;
+            while (cur != null && visited.Add(cur.FullName))
+            {
+                if (string.Equals(cur.FullName, "UnityEngine.Events.UnityEventBase", StringComparison.Ordinal)
+                    || string.Equals(cur.FullName, "UnityEngine.Events.UnityEvent", StringComparison.Ordinal)
+                    || cur.FullName.StartsWith("UnityEngine.Events.UnityEvent`", StringComparison.Ordinal))
+                {
+                    if (cur is GenericInstanceType baseGit)
+                    {
+                        genericArgs = string.Join(", ", baseGit.GenericArguments.Select(static a => a.Name));
+                    }
+                    return true;
+                }
+                cur = cur.Resolve()?.BaseType;
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private static bool HasCustomAttribute(ICustomAttributeProvider provider, string attributeShortName)
+    {
+        if (!provider.HasCustomAttributes) return false;
+        for (int i = 0; i < provider.CustomAttributes.Count; i++)
+        {
+            var name = provider.CustomAttributes[i].AttributeType?.Name;
+            if (string.Equals(name, attributeShortName, StringComparison.Ordinal)
+                || string.Equals(name, attributeShortName + "Attribute", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsUnityEventTypeName(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName)) return false;
+        return string.Equals(typeName, "UnityEvent", StringComparison.Ordinal)
+            || string.Equals(typeName, "UnityEngine.Events.UnityEvent", StringComparison.Ordinal)
+            || typeName.StartsWith("UnityEvent<", StringComparison.Ordinal)
+            || typeName.StartsWith("UnityEngine.Events.UnityEvent<", StringComparison.Ordinal);
+    }
+
+    private static string BuildUnityEventCSharpType(string? genericArgs, IReadOnlyDictionary<string, string> nestedTypeMap)
+    {
+        if (string.IsNullOrWhiteSpace(genericArgs))
+        {
+            return "UnityEngine.Events.UnityEvent";
+        }
+
+        var parts = genericArgs.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0 || parts.Length > 4)
+        {
+            return "UnityEngine.Events.UnityEvent";
+        }
+
+        var mapped = new string[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            mapped[i] = MapSingleUnityType(parts[i], nestedTypeMap, out _);
+        }
+
+        return $"UnityEngine.Events.UnityEvent<{string.Join(", ", mapped)}>";
+    }
+
+    private static string SanitizeEnumUnderlyingType(string? underlying) => underlying?.Trim() switch
+    {
+        "byte" or "sbyte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong" => underlying.Trim(),
+        _ => "int"
+    };
 
     private static MonoBehaviourStubFieldDescriptor? ParseTypeTreeField(
         List<TypeTreeNode> nodes,

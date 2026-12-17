@@ -4,12 +4,14 @@ using System.Linq;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 public static class UnityRoundtripVerifier
 {
     [Serializable]
     private sealed class Report
     {
+        public string effectiveRenderPipeline;
         public string scriptGuid;
         public string prefabGuid;
         public int missingScripts;
@@ -49,6 +51,14 @@ public static class UnityRoundtripVerifier
         public bool prefabLoaded;
         public int prefabSmrBindposeCount;
         public int prefabSmrBoneCount;
+        public int uiCanvasCount;
+        public int tmpComponentCount;
+        public int uiToolkitAssetCount;
+        public int uxmlLoadedCount;
+        public int ussLoadedCount;
+        public int recoveredScriptsCount;
+        public int approximateScriptsCount;
+        public int structuralStubScriptsCount;
     }
 
     public static void Run()
@@ -158,7 +168,74 @@ public static class UnityRoundtripVerifier
             rep.prefabSmrBoneCount = prefabSmr.bones != null ? prefabSmr.bones.Length : 0;
         }
 
+        if (GraphicsSettings.defaultRenderPipeline != null)
+        {
+            var rpName = GraphicsSettings.defaultRenderPipeline.GetType().FullName ?? "";
+            rep.effectiveRenderPipeline = rpName.IndexOf("Universal", StringComparison.OrdinalIgnoreCase) >= 0
+                ? "URP"
+                : (rpName.IndexOf("HD", StringComparison.OrdinalIgnoreCase) >= 0 ? "HDRP" : "BuiltIn");
+        }
+        else
+        {
+            rep.effectiveRenderPipeline = "BuiltIn";
+        }
+
+        foreach (var go in allGos)
+        {
+            var comps = go.GetComponents<Component>();
+            if (comps == null) continue;
+            for (int i = 0; i < comps.Length; i++)
+            {
+                var c = comps[i];
+                if (c == null) continue;
+                var tn = c.GetType().FullName ?? "";
+                if (tn == "UnityEngine.Canvas") rep.uiCanvasCount++;
+                else if (tn.StartsWith("TMPro.", StringComparison.Ordinal)) rep.tmpComponentCount++;
+            }
+        }
+
+        foreach (var p in AssetDatabase.GetAllAssetPaths())
+        {
+            if (!p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)) continue;
+            if (p.EndsWith(".uxml", StringComparison.OrdinalIgnoreCase))
+            {
+                rep.uiToolkitAssetCount++;
+                if (AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p) != null) rep.uxmlLoadedCount++;
+            }
+            else if (p.EndsWith(".uss", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".tss", StringComparison.OrdinalIgnoreCase))
+            {
+                rep.uiToolkitAssetCount++;
+                if (AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p) != null) rep.ussLoadedCount++;
+            }
+        }
+
         var projectRoot = Directory.GetParent(Application.dataPath).FullName;
+        var assetsDir = Path.Combine(projectRoot, "Assets");
+        if (Directory.Exists(assetsDir))
+        {
+            foreach (var cs in Directory.EnumerateFiles(assetsDir, "*.cs", SearchOption.AllDirectories))
+            {
+                if (cs.Replace('\\', '/').IndexOf("/Editor/", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                using (var sr = new StreamReader(cs))
+                {
+                    for (int li = 0; li < 20; li++)
+                    {
+                        var line = sr.ReadLine();
+                        if (line == null) break;
+                        var t = line.Trim();
+                        if (t.StartsWith("// RecoveryKind:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var val = t.Substring("// RecoveryKind:".Length).Trim();
+                            if (string.Equals(val, "RecoveredSource", StringComparison.OrdinalIgnoreCase)) rep.recoveredScriptsCount++;
+                            else if (string.Equals(val, "ApproximateDecompiled", StringComparison.OrdinalIgnoreCase)) rep.approximateScriptsCount++;
+                            else if (string.Equals(val, "StructuralStub", StringComparison.OrdinalIgnoreCase)) rep.structuralStubScriptsCount++;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         File.WriteAllText(Path.Combine(projectRoot, "roundtrip_report.json"), JsonUtility.ToJson(rep, true));
     }
 }

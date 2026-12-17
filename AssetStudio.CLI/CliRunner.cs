@@ -101,6 +101,10 @@ namespace AssetStudio.CLI
                 {
                     CliSceneExport.PrintHelp(stdout);
                 }
+                else if (string.Equals(command, CliSceneExport.UnityRoundtripCommandName, StringComparison.OrdinalIgnoreCase))
+                {
+                    CliSceneExport.PrintUnityRoundtripHelp(stdout);
+                }
                 else if (string.Equals(command, "export-object", StringComparison.OrdinalIgnoreCase))
                 {
                     PrintObjectExportHelp(stdout);
@@ -216,6 +220,9 @@ namespace AssetStudio.CLI
 
             if (string.Equals(command, "export-live2d", StringComparison.OrdinalIgnoreCase))
                 return CliLive2DExport.Run(subArgs, stdout, stderr, cancellationToken);
+
+            if (string.Equals(command, CliSceneExport.UnityRoundtripCommandName, StringComparison.OrdinalIgnoreCase))
+                return CliSceneExport.RunUnityRoundtrip(subArgs, stdout, stderr, cancellationToken);
 
             if (!CliDecryption.TryExtractOptions(subArgs, stderr, out string[] remaining, out DecryptionOptions decryptionOptions))
             {
@@ -1594,6 +1601,7 @@ namespace AssetStudio.CLI
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
             writer.WriteLine($"  AssetStudio.CLI {CliUpdateCommand.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {CliSceneExport.Usage}");
+            writer.WriteLine($"  AssetStudio.CLI {CliSceneExport.UnityRoundtripUsage}");
             writer.WriteLine($"  AssetStudio.CLI {ObjectExportUsage}");
             writer.WriteLine($"  AssetStudio.CLI {ExtractBundleUsage}");
             writer.WriteLine("  AssetStudio.CLI scan <path> [--format text|json|jsonl|ndjson|csv] [--json]");

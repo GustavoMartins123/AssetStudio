@@ -95,6 +95,7 @@ public sealed partial class UnityProjectExporterService
     internal const long VisualEffectAssetMainObjectFileId = 8926484042661614526L;
     internal const long VisualTreeAssetMainObjectFileId = 9197481963319205126L;
     internal const long StyleSheetMainObjectFileId = 7433441132597879392L;
+    internal const long ThemeStyleSheetMainObjectFileId = -4733365628477956816L;
     internal const long PanelSettingsMainObjectFileId = 11400000L;
     internal const long BuiltInUiDocumentScriptFileId = 19102L;
 
@@ -134,7 +135,8 @@ public sealed partial class UnityProjectExporterService
     {
         PanelSettings,
         VisualTreeAsset,
-        StyleSheet
+        StyleSheet,
+        ThemeStyleSheet
     }
 
     private sealed class ExportedUiToolkitAsset
@@ -143,6 +145,9 @@ public sealed partial class UnityProjectExporterService
         public required AssetStudio.Object SourceObject { get; init; }
         public required string SafeName { get; init; }
         public required string Guid { get; init; }
+        public bool IsTmpAsset { get; init; }
+        public string? TmpScriptClassName { get; init; }
+        public string? TmpScriptGuid { get; init; }
         public bool Exported { get; set; }
     }
 
@@ -610,6 +615,7 @@ public sealed partial class UnityProjectExporterService
         {
             UiToolkitAssetKind.VisualTreeAsset => "Document",
             UiToolkitAssetKind.StyleSheet => "Style",
+            UiToolkitAssetKind.ThemeStyleSheet => "Theme",
             _ => "PanelSettings"
         };
         string rawName = uiObj is NamedObject no && !string.IsNullOrWhiteSpace(no.m_Name)
@@ -634,7 +640,7 @@ public sealed partial class UnityProjectExporterService
         state.UiToolkitAssetsToExport.Add(asset);
         state.RequiresUiToolkitPackage = true;
 
-        // Discover nested StyleSheets referenced inside VisualTreeAsset or PanelSettings!
+        // Discover nested StyleSheets, ThemeStyleSheets, VisualTreeAsset templates, and referenced visual assets.
         var fields = uiObj is MonoBehaviour mbObj
             ? ReadMonoBehaviourFields(mbObj, state)
             : ReadNativeObjectFields(uiObj, state);
@@ -642,26 +648,231 @@ public sealed partial class UnityProjectExporterService
         {
             if (kind == UiToolkitAssetKind.PanelSettings)
             {
-                TryRegisterUiToolkitFieldAsset(fields, "themeStyleSheet", UiToolkitAssetKind.StyleSheet, uiObj.assetsFile, state);
-                TryRegisterUiToolkitFieldAsset(fields, "m_ThemeStyleSheet", UiToolkitAssetKind.StyleSheet, uiObj.assetsFile, state);
+                TryRegisterPanelThemeStyleSheetField(fields, "themeStyleSheet", uiObj.assetsFile, state);
+                TryRegisterPanelThemeStyleSheetField(fields, "m_ThemeStyleSheet", uiObj.assetsFile, state);
             }
-            else if (kind == UiToolkitAssetKind.VisualTreeAsset && fields["stylesheets"] is IEnumerable sheets)
+            else if (kind == UiToolkitAssetKind.VisualTreeAsset)
             {
-                foreach (var item in sheets)
+                IndexUiToolkitStyleSheetList(fields["stylesheets"], uiObj.assetsFile, state);
+                IndexUiToolkitStyleSheetList(fields["m_Stylesheets"], uiObj.assetsFile, state);
+
+                if (fields["m_UsingEntries"] is IEnumerable usingEntries)
                 {
-                    if (item is IDictionary sd && TryReadPPtrPair(sd, out int sfId, out long spId) && spId != 0)
+                    foreach (var ueObj in usingEntries)
                     {
-                        var sheetObj = ResolveExternalOrLocalObject(uiObj.assetsFile, sfId, spId, state);
-                        if (sheetObj != null)
+                        if (ueObj is not IDictionary ue) continue;
+                        var assetRef = ue["asset"] ?? ue["m_Asset"];
+                        if (assetRef is IDictionary ad && TryReadPPtrPair(ad, out int tfId, out long tpId) && tpId != 0)
                         {
-                            RegisterUiToolkitAsset(sheetObj, UiToolkitAssetKind.StyleSheet, state);
+                            var tplObj = ResolveExternalOrLocalObject(uiObj.assetsFile, tfId, tpId, state);
+                            if (tplObj != null)
+                            {
+                                RegisterUiToolkitAsset(tplObj, UiToolkitAssetKind.VisualTreeAsset, state);
+                            }
                         }
+                    }
+                }
+
+                IndexVisualElementAssetDependencies(fields["m_VisualElementAssets"], uiObj.assetsFile, state);
+                IndexVisualElementAssetDependencies(fields["m_TemplateAssets"], uiObj.assetsFile, state);
+
+                var inlineSheetVal = fields["m_InlineSheet"] ?? fields["inlineSheet"];
+                if (inlineSheetVal is IDictionary inlineDict)
+                {
+                    if (TryReadPPtrPair(inlineDict, out int isfId, out long ispId) && ispId != 0)
+                    {
+                        var inlineObj = ResolveExternalOrLocalObject(uiObj.assetsFile, isfId, ispId, state);
+                        if (inlineObj != null)
+                        {
+                            var inlineObjFields = inlineObj is MonoBehaviour imb
+                                ? ReadMonoBehaviourFields(imb, state)
+                                : ReadNativeObjectFields(inlineObj, state);
+                            if (inlineObjFields != null && inlineObj.assetsFile != null)
+                            {
+                                IndexStyleSheetReferencedAssets(inlineObjFields, inlineObj.assetsFile, state);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        IndexStyleSheetReferencedAssets(inlineDict, uiObj.assetsFile, state);
+                    }
+                }
+            }
+            else if (kind == UiToolkitAssetKind.StyleSheet || kind == UiToolkitAssetKind.ThemeStyleSheet)
+            {
+                IndexStyleSheetReferencedAssets(fields, uiObj.assetsFile, state);
+            }
+        }
+
+        return asset;
+    }
+
+    private static ExportedUiToolkitAsset RegisterTmpScriptableAsset(
+        MonoBehaviour tmpObj,
+        string tmpClassName,
+        string tmpScriptGuid,
+        ExportState state)
+    {
+        if (state.UiToolkitAssetsByRef.TryGetValue(tmpObj, out var byRef))
+        {
+            return byRef;
+        }
+
+        var sfName = tmpObj.assetsFile?.fileName ?? string.Empty;
+        var key = (sfName, tmpObj.m_PathID);
+        if (tmpObj.m_PathID != 0 && state.UiToolkitAssetsByKey.TryGetValue(key, out var existing))
+        {
+            state.UiToolkitAssetsByRef[tmpObj] = existing;
+            return existing;
+        }
+
+        string rawName = !string.IsNullOrWhiteSpace(tmpObj.m_Name) ? tmpObj.m_Name : $"{tmpClassName}_{tmpObj.m_PathID}";
+        var safeName = state.AllocateUniqueAssetName(state.UsedUiToolkitFileNames, rawName, tmpClassName, tmpObj.m_PathID);
+        var guid = ComputeUnityAssetGuid("tmp-" + tmpClassName.ToLowerInvariant(), sfName, tmpObj.m_PathID, safeName);
+
+        var asset = new ExportedUiToolkitAsset
+        {
+            Kind = UiToolkitAssetKind.PanelSettings,
+            SourceObject = tmpObj,
+            SafeName = safeName,
+            Guid = guid,
+            IsTmpAsset = true,
+            TmpScriptClassName = tmpClassName,
+            TmpScriptGuid = tmpScriptGuid
+        };
+
+        state.UiToolkitAssetsByRef[tmpObj] = asset;
+        if (tmpObj.m_PathID != 0)
+        {
+            state.UiToolkitAssetsByKey[key] = asset;
+        }
+        state.UiToolkitAssetsToExport.Add(asset);
+
+        // Index atlas textures, materials, fonts, and sprites referenced inside TMP ScriptableObjects.
+        var fields = ReadMonoBehaviourFields(tmpObj, state);
+        if (fields != null && tmpObj.assetsFile != null)
+        {
+            ScanDictionaryForReferencedAssets(fields, tmpObj.assetsFile, state, depth: 0);
+        }
+
+        return asset;
+    }
+
+    private static UiToolkitAssetKind ClassifyStyleSheetAssetKind(AssetStudio.Object sheetObj, ExportState state)
+    {
+        if (sheetObj is MonoBehaviour mb)
+        {
+            var ms = ResolveMonoScript(mb, state);
+            if (string.Equals(ms?.m_ClassName?.Trim(), "ThemeStyleSheet", StringComparison.OrdinalIgnoreCase))
+            {
+                return UiToolkitAssetKind.ThemeStyleSheet;
+            }
+        }
+        return UiToolkitAssetKind.StyleSheet;
+    }
+
+    private static void TryRegisterPanelThemeStyleSheetField(
+        IDictionary fields,
+        string fieldName,
+        SerializedFile ownerFile,
+        ExportState state)
+    {
+        if (!fields.Contains(fieldName) || fields[fieldName] is not IDictionary pptrDict
+            || !TryReadPPtrPair(pptrDict, out int fId, out long pId) || pId == 0)
+        {
+            return;
+        }
+
+        var resolved = ResolveExternalOrLocalObject(ownerFile, fId, pId, state);
+        if (resolved != null)
+        {
+            RegisterUiToolkitAsset(resolved, ClassifyStyleSheetAssetKind(resolved, state), state);
+        }
+    }
+
+    private static void IndexUiToolkitStyleSheetList(object? rawSheets, SerializedFile ownerFile, ExportState state)
+    {
+        if (rawSheets is not IEnumerable sheets) return;
+        foreach (var item in sheets)
+        {
+            if (item is IDictionary sd && TryReadPPtrPair(sd, out int sfId, out long spId) && spId != 0)
+            {
+                var sheetObj = ResolveExternalOrLocalObject(ownerFile, sfId, spId, state);
+                if (sheetObj != null)
+                {
+                    RegisterUiToolkitAsset(sheetObj, ClassifyStyleSheetAssetKind(sheetObj, state), state);
+                }
+            }
+        }
+    }
+
+    private static void IndexVisualElementAssetDependencies(object? rawElements, SerializedFile ownerFile, ExportState state)
+    {
+        if (rawElements is not IEnumerable elements) return;
+        foreach (var item in elements)
+        {
+            if (item is not IDictionary ed) continue;
+            IndexUiToolkitStyleSheetList(ed["stylesheets"], ownerFile, state);
+            IndexUiToolkitStyleSheetList(ed["m_Stylesheets"], ownerFile, state);
+        }
+    }
+
+    private static void IndexStyleSheetReferencedAssets(IDictionary fields, SerializedFile ownerFile, ExportState state)
+    {
+        if (fields["m_Imports"] is IEnumerable imports)
+        {
+            foreach (var impObj in imports)
+            {
+                if (impObj is not IDictionary imp) continue;
+                var sheetRef = imp["styleSheet"] ?? imp["m_StyleSheet"];
+                if (sheetRef is IDictionary sd && TryReadPPtrPair(sd, out int fId, out long pId) && pId != 0)
+                {
+                    var resolved = ResolveExternalOrLocalObject(ownerFile, fId, pId, state);
+                    if (resolved != null)
+                    {
+                        RegisterUiToolkitAsset(resolved, ClassifyStyleSheetAssetKind(resolved, state), state);
                     }
                 }
             }
         }
 
-        return asset;
+        var assetsPool = fields["assets"] ?? fields["m_Assets"];
+        if (assetsPool is IEnumerable rawAssets)
+        {
+            foreach (var assetItem in rawAssets)
+            {
+                if (assetItem is IDictionary ad && TryReadPPtrPair(ad, out int fId, out long pId) && pId != 0)
+                {
+                    var resolved = ResolveExternalOrLocalObject(ownerFile, fId, pId, state);
+                    if (resolved != null)
+                    {
+                        if (resolved is MonoBehaviour mb && TryRegisterDiscoveredUiToolkitMonoBehaviourAsset(mb, state))
+                        {
+                            continue;
+                        }
+                        RegisterDiscoveredReferencedAsset(resolved, state);
+                    }
+                }
+            }
+        }
+
+        var scalablePool = fields["scalableImages"] ?? fields["m_ScalableImages"];
+        if (scalablePool is IEnumerable rawScalable)
+        {
+            foreach (var scItem in rawScalable)
+            {
+                if (scItem is not IDictionary sc) continue;
+                foreach (var slotKey in new[] { "normalImage", "resolution2xImage" })
+                {
+                    if (sc[slotKey] is IDictionary imgDict && TryReadPPtrPair(imgDict, out int fId, out long pId) && pId != 0)
+                    {
+                        var resolved = ResolveExternalOrLocalObject(ownerFile, fId, pId, state);
+                        RegisterDiscoveredReferencedAsset(resolved, state);
+                    }
+                }
+            }
+        }
     }
 
     private static bool TryRegisterDiscoveredUiToolkitMonoBehaviourAsset(MonoBehaviour mb, ExportState state)
@@ -683,8 +894,12 @@ public sealed partial class UnityProjectExporterService
             RegisterUiToolkitAsset(mb, UiToolkitAssetKind.VisualTreeAsset, state);
             return true;
         }
-        if (string.Equals(cls, "StyleSheet", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(cls, "ThemeStyleSheet", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(cls, "ThemeStyleSheet", StringComparison.OrdinalIgnoreCase))
+        {
+            RegisterUiToolkitAsset(mb, UiToolkitAssetKind.ThemeStyleSheet, state);
+            return true;
+        }
+        if (string.Equals(cls, "StyleSheet", StringComparison.OrdinalIgnoreCase))
         {
             RegisterUiToolkitAsset(mb, UiToolkitAssetKind.StyleSheet, state);
             return true;
@@ -1259,6 +1474,7 @@ public sealed partial class UnityProjectExporterService
     {
         UiToolkitAssetKind.VisualTreeAsset => VisualTreeAssetMainObjectFileId,
         UiToolkitAssetKind.StyleSheet => StyleSheetMainObjectFileId,
+        UiToolkitAssetKind.ThemeStyleSheet => ThemeStyleSheetMainObjectFileId,
         _ => PanelSettingsMainObjectFileId
     };
 
@@ -1453,16 +1669,31 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
-        // 4) UI Toolkit (PanelSettings .asset, VisualTreeAsset .uxml, StyleSheet .uss)
+        // 4) UI Toolkit (PanelSettings .asset, VisualTreeAsset .uxml, StyleSheet .uss, ThemeStyleSheet .tss) & TMP ScriptableObject assets
         if (state.UiToolkitAssetsToExport.Count > 0)
         {
             var uiDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(assetsDir, "UI"));
             WriteFolderMeta(state.RootDirWithSep, Path.Combine(assetsDir, "UI.meta"), "UI");
+            string? tmpDir = null;
 
             for (int i = 0; i < state.UiToolkitAssetsToExport.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var uiAsset = state.UiToolkitAssetsToExport[i];
+                if (uiAsset.IsTmpAsset)
+                {
+                    if (tmpDir == null)
+                    {
+                        tmpDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(uiDir, "TMP"));
+                        WriteFolderMeta(state.RootDirWithSep, Path.Combine(uiDir, "TMP.meta"), "UI/TMP");
+                    }
+                    var tmpPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(tmpDir, uiAsset.SafeName + ".asset"));
+                    WriteTmpScriptableAssetStreaming(tmpPath, uiAsset, state);
+                    WriteNativeAssetMetaFile(EnsureConfinedPath(state.RootDirWithSep, tmpPath + ".meta"), uiAsset.Guid, PanelSettingsMainObjectFileId);
+                    uiAsset.Exported = true;
+                    continue;
+                }
+
                 switch (uiAsset.Kind)
                 {
                     case UiToolkitAssetKind.PanelSettings:
@@ -1486,6 +1717,14 @@ public sealed partial class UnityProjectExporterService
                         var path = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(uiDir, uiAsset.SafeName + ".uss"));
                         WriteStyleSheetUssStreaming(path, uiAsset, state);
                         WriteUiToolkitImporterMetaFile(EnsureConfinedPath(state.RootDirWithSep, path + ".meta"), uiAsset.Guid, "StyleSheetImporter");
+                        uiAsset.Exported = true;
+                        break;
+                    }
+                    case UiToolkitAssetKind.ThemeStyleSheet:
+                    {
+                        var path = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(uiDir, uiAsset.SafeName + ".tss"));
+                        WriteStyleSheetUssStreaming(path, uiAsset, state);
+                        WriteUiToolkitImporterMetaFile(EnsureConfinedPath(state.RootDirWithSep, path + ".meta"), uiAsset.Guid, "TSSImporter");
                         uiAsset.Exported = true;
                         break;
                     }
@@ -1717,6 +1956,95 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
+    private static void WriteTmpScriptableAssetStreaming(string assetPath, ExportedUiToolkitAsset asset, ExportState state)
+    {
+        var obj = asset.SourceObject;
+        var fields = obj is MonoBehaviour mb
+            ? ReadMonoBehaviourFields(mb, state, recordDiagnostics: false, ownerGameObjectName: asset.SafeName)
+            : ReadNativeObjectFields(obj, state, recordDiagnostics: false, ownerGameObjectName: asset.SafeName);
+
+        using var fs = new FileStream(assetPath, FileMode.Create, FileAccess.Write, FileShare.None, FileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SceneStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.WriteLine("%YAML 1.1");
+        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+        sw.Write("--- !u!114 &");
+        WriteInvariant(sw, PanelSettingsMainObjectFileId);
+        sw.WriteLine();
+        sw.WriteLine("MonoBehaviour:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 0}");
+        sw.WriteLine("  m_Enabled: 1");
+        sw.WriteLine("  m_EditorHideFlags: 0");
+        if (!string.IsNullOrEmpty(asset.TmpScriptGuid))
+        {
+            sw.Write("  m_Script: {fileID: 11500000, guid: ");
+            sw.Write(asset.TmpScriptGuid);
+            sw.WriteLine(", type: 3}");
+        }
+        else
+        {
+            sw.WriteLine("  m_Script: {fileID: 0}");
+        }
+        sw.Write("  m_Name: ");
+        WriteYamlScalarString(sw, asset.SafeName);
+        sw.WriteLine();
+        sw.WriteLine("  m_EditorClassIdentifier: ");
+
+        if (fields != null && fields.Count > 0)
+        {
+            state.YamlFieldPathScratch.Clear();
+            var ctx = CreateYamlContext(asset.SafeName, asset.TmpScriptClassName ?? "TMP_Asset", obj, state);
+            foreach (DictionaryEntry entry in fields)
+            {
+                var key = entry.Key?.ToString();
+                if (string.IsNullOrWhiteSpace(key) || MonoBehaviourHeaderFields.Contains(key))
+                {
+                    continue;
+                }
+                int savedLen = ctx.PushRootSegment(key);
+                try
+                {
+                    WriteYamlProperty(sw, key, entry.Value, indentSpaces: 2, depth: 0, ctx);
+                }
+                finally
+                {
+                    ctx.PopSegment(savedLen);
+                }
+            }
+        }
+    }
+
+    private sealed class UxmlNodeEntry
+    {
+        public int Id;
+        public int ParentId;
+        public int Order;
+        public bool IsTemplateInstance;
+        public string FullTypeName = "UnityEngine.UIElements.VisualElement";
+        public string TemplateAlias = string.Empty;
+        public int RuleIndex = -1;
+        public List<string> Classes = new();
+        public List<(string Key, string Value)> Properties = new();
+        public List<string> StyleSources = new();
+        public List<(string ElementName, string AttributeName, string Value)> AttributeOverrides = new();
+        public string? SerializedDataComment;
+    }
+
+    private sealed class UssValuePools
+    {
+        public List<float> Floats { get; init; } = new();
+        public List<string> Strings { get; init; } = new();
+        public List<Color> Colors { get; init; } = new();
+        public List<(float Value, int Unit)> Dimensions { get; init; } = new();
+        public List<IDictionary?> Assets { get; init; } = new();
+        public List<(IDictionary? NormalImage, IDictionary? HighDpiImage)> ScalableImages { get; init; } = new();
+        public List<IDictionary> Rules { get; init; } = new();
+    }
+
     private static void WriteVisualTreeAssetUxmlStreaming(string uxmlPath, ExportedUiToolkitAsset asset, ExportState state)
     {
         var obj = asset.SourceObject;
@@ -1724,96 +2052,237 @@ public sealed partial class UnityProjectExporterService
             ? ReadMonoBehaviourFields(mb, state, recordDiagnostics: false, ownerGameObjectName: asset.SafeName)
             : ReadNativeObjectFields(obj, state, recordDiagnostics: false, ownerGameObjectName: asset.SafeName);
 
-        using var fs = new FileStream(uxmlPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
-        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
-
-        sw.WriteLine("<ui:UXML xmlns:ui=\"UnityEngine.UIElements\" xmlns:uie=\"UnityEditor.UIElements\" editor-extension-mode=\"False\">");
-
-        // Emit <Style src="..." /> references from stylesheets or m_VisualElementAssets stylesheet paths.
-        var emittedStyles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (fields != null && fields["stylesheets"] is IEnumerable sheets && obj.assetsFile != null)
+        // Parse optional m_InlineSheet so m_RuleIndex inline styles reconstruct into style="..." attributes.
+        UssValuePools? inlinePools = null;
+        SerializedFile? inlineOwnerFile = obj.assetsFile;
+        if (fields != null)
         {
-            foreach (var item in sheets)
+            var rawInline = fields["m_InlineSheet"] ?? fields["inlineSheet"];
+            if (rawInline is IDictionary inlineDict)
             {
-                if (item is IDictionary sd && TryReadPPtrPair(sd, out int fId, out long pId) && pId != 0)
+                if (TryReadPPtrPair(inlineDict, out int isfId, out long ispId) && ispId != 0 && obj.assetsFile != null)
                 {
-                    var key = (ResolvePPtrFileName(obj.assetsFile, fId), pId);
-                    if (state.UiToolkitAssetsByKey.TryGetValue(key, out var styleAsset))
+                    var resolvedInline = ResolveExternalOrLocalObject(obj.assetsFile, isfId, ispId, state);
+                    if (resolvedInline != null)
                     {
-                        var src = $"project://database/Assets/UI/{styleAsset.SafeName}.uss?fileID={StyleSheetMainObjectFileId}&guid={styleAsset.Guid}&type=3#{styleAsset.SafeName}";
-                        if (emittedStyles.Add(src))
+                        var resolvedFields = resolvedInline is MonoBehaviour imb
+                            ? ReadMonoBehaviourFields(imb, state, recordDiagnostics: false, ownerGameObjectName: asset.SafeName)
+                            : ReadNativeObjectFields(resolvedInline, state, recordDiagnostics: false, ownerGameObjectName: asset.SafeName);
+                        if (resolvedFields != null)
                         {
-                            sw.Write("    <Style src=\"");
-                            WriteXmlAttributeEscaped(sw, src);
-                            sw.WriteLine("\" />");
+                            inlinePools = ExtractUssValuePools(resolvedFields);
+                            inlineOwnerFile = resolvedInline.assetsFile ?? obj.assetsFile;
                         }
                     }
+                }
+                else
+                {
+                    inlinePools = ExtractUssValuePools(inlineDict);
                 }
             }
         }
 
-        // Parse m_VisualElementAssets tree (m_Id, m_ParentId, m_OrderInDocument, m_FullTypeName, m_Classes, m_Properties)
-        var elements = new List<(int Id, int ParentId, int Order, string FullTypeName, List<string> Classes, List<(string Key, string Value)> Properties)>();
+        // Collect template definitions from m_UsingEntries.
+        var templates = new List<(string Alias, string Src)>();
+        var seenTemplateAliases = new HashSet<string>(StringComparer.Ordinal);
+        if (fields != null && fields["m_UsingEntries"] is IEnumerable rawUsing)
+        {
+            foreach (var item in rawUsing)
+            {
+                if (item is not IDictionary ue) continue;
+                string alias = (ue["alias"] ?? ue["m_Alias"])?.ToString()?.Trim() ?? string.Empty;
+                string pathFallback = (ue["path"] ?? ue["m_Path"])?.ToString()?.Trim() ?? string.Empty;
+                string resolvedSrc = string.Empty;
+
+                var assetRef = ue["asset"] ?? ue["m_Asset"];
+                if (assetRef is IDictionary ad && TryReadPPtrPair(ad, out int tfId, out long tpId) && tpId != 0 && obj.assetsFile != null)
+                {
+                    var key = (ResolvePPtrFileName(obj.assetsFile, tfId), tpId);
+                    if (state.UiToolkitAssetsByKey.TryGetValue(key, out var tplAsset))
+                    {
+                        resolvedSrc = $"project://database/Assets/UI/{tplAsset.SafeName}.uxml?fileID={VisualTreeAssetMainObjectFileId}&guid={tplAsset.Guid}&type=3#{tplAsset.SafeName}";
+                        if (string.IsNullOrEmpty(alias)) alias = tplAsset.SafeName;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(resolvedSrc))
+                {
+                    resolvedSrc = pathFallback;
+                }
+
+                if (string.IsNullOrEmpty(alias) && !string.IsNullOrEmpty(resolvedSrc))
+                {
+                    alias = Path.GetFileNameWithoutExtension(resolvedSrc);
+                }
+
+                if (string.IsNullOrEmpty(resolvedSrc))
+                {
+                    state.RecordAssetPartial(
+                        "VisualTreeAsset",
+                        asset.SafeName,
+                        obj.assetsFile?.fileName,
+                        obj.m_PathID,
+                        "UiToolkitMissingTemplateSource",
+                        alias,
+                        $"VisualTreeAsset '{asset.SafeName}' template entry '{alias}' had neither a resolved VisualTreeAsset reference nor a path.");
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(alias) && seenTemplateAliases.Add(alias))
+                {
+                    templates.Add((alias, resolvedSrc));
+                }
+            }
+        }
+
+        // Collect root stylesheets from stylesheets / m_Stylesheets / m_StylesheetPaths.
+        var rootStyles = new List<string>();
+        var emittedRootStyles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (fields != null)
+        {
+            CollectStyleSourcesFromField(fields["stylesheets"], obj.assetsFile, state, rootStyles, emittedRootStyles);
+            CollectStyleSourcesFromField(fields["m_Stylesheets"], obj.assetsFile, state, rootStyles, emittedRootStyles);
+            CollectStylePathsFromField(fields["m_StylesheetPaths"], rootStyles, emittedRootStyles);
+        }
+
+        // Parse unified node list from m_VisualElementAssets + m_TemplateAssets.
+        var nodes = new List<UxmlNodeEntry>();
+        int fallbackOrder = 0;
+
         if (fields != null && fields["m_VisualElementAssets"] is IEnumerable rawElements)
         {
-            int fallbackOrder = 0;
             foreach (var item in rawElements)
             {
                 if (item is not IDictionary ed) continue;
-                int id = ReadIntField(ed, "m_Id", fallbackOrder + 1);
-                int parentId = ReadIntField(ed, "m_ParentId", 0);
-                int order = ReadIntField(ed, "m_OrderInDocument", fallbackOrder++);
-                string fullType = ed["m_FullTypeName"]?.ToString() ?? "UnityEngine.UIElements.VisualElement";
-
-                var classes = new List<string>();
-                if (ed["m_Classes"] is IEnumerable rawClasses)
-                {
-                    foreach (var c in rawClasses)
-                    {
-                        var cs = c?.ToString();
-                        if (!string.IsNullOrWhiteSpace(cs)) classes.Add(cs);
-                    }
-                }
-
-                var props = new List<(string Key, string Value)>();
-                if (ed["m_Properties"] is IEnumerable rawProps)
-                {
-                    // Unity VisualElementAsset stores m_Properties as flat alternating [key0, val0, key1, val1, ...]
-                    string? pendingKey = null;
-                    foreach (var p in rawProps)
-                    {
-                        var s = p?.ToString() ?? string.Empty;
-                        if (pendingKey == null)
-                        {
-                            pendingKey = s;
-                        }
-                        else
-                        {
-                            props.Add((pendingKey, s));
-                            pendingKey = null;
-                        }
-                    }
-                }
-
-                if (ed["m_StylesheetPaths"] is IEnumerable stylePaths)
-                {
-                    foreach (var sp in stylePaths)
-                    {
-                        var pathStr = sp?.ToString();
-                        if (!string.IsNullOrWhiteSpace(pathStr) && emittedStyles.Add(pathStr))
-                        {
-                            sw.Write("    <Style src=\"");
-                            WriteXmlAttributeEscaped(sw, pathStr);
-                            sw.WriteLine("\" />");
-                        }
-                    }
-                }
-
-                elements.Add((id, parentId, order, fullType, classes, props));
+                var entry = ParseUxmlElementEntry(ed, isTemplateInstance: false, ref fallbackOrder, obj, asset.SafeName, state);
+                nodes.Add(entry);
             }
         }
 
-        if (elements.Count == 0)
+        if (fields != null && fields["m_TemplateAssets"] is IEnumerable rawTemplates)
+        {
+            foreach (var item in rawTemplates)
+            {
+                if (item is not IDictionary td) continue;
+                var entry = ParseUxmlElementEntry(td, isTemplateInstance: true, ref fallbackOrder, obj, asset.SafeName, state);
+                nodes.Add(entry);
+            }
+        }
+
+        // Parse m_UxmlObjectEntries (UXML nested objects associated with parentId).
+        var uxmlObjectsByParent = new Dictionary<int, List<(string FullTypeName, List<(string Key, string Value)> Properties)>>();
+        if (fields != null && fields["m_UxmlObjectEntries"] is IEnumerable rawObjEntries)
+        {
+            foreach (var item in rawObjEntries)
+            {
+                if (item is not IDictionary oe) continue;
+                int parentId = ReadIntField(oe, "parentId", ReadIntField(oe, "m_ParentId", 0));
+                if (oe["uxmlObjectAssets"] is IEnumerable objAssets)
+                {
+                    foreach (var oaObj in objAssets)
+                    {
+                        if (oaObj is not IDictionary oa) continue;
+                        string ft = oa["m_FullTypeName"]?.ToString() ?? "UnityEngine.UIElements.UxmlObject";
+                        var props = ParseAlternatingProperties(oa["m_Properties"]);
+                        if (!uxmlObjectsByParent.TryGetValue(parentId, out var list))
+                        {
+                            list = new List<(string, List<(string, string)>)>();
+                            uxmlObjectsByParent[parentId] = list;
+                        }
+                        list.Add((ft, props));
+                    }
+                }
+            }
+        }
+
+        // Check Unity 6 document-level UxmlSerializedData / stripped metadata diagnostics.
+        string? docSerializedDataComment = null;
+        if (fields != null)
+        {
+            var docSer = fields["m_SerializedData"] ?? fields["m_UxmlSerializedData"] ?? fields["serializedData"];
+            if (docSer != null)
+            {
+                docSerializedDataComment = DescribeSerializedUxmlMetadata(docSer, asset.SafeName, obj, state);
+            }
+        }
+
+        // Discover custom XML namespaces dynamically so non-Unity controls are never mis-prefixed as ui:.
+        var customNamespaceToPrefix = new Dictionary<string, string>(StringComparer.Ordinal);
+        var customNamespaceList = new List<(string Prefix, string Namespace)>();
+
+        void RegisterTypeNamespace(string fullTypeName)
+        {
+            if (string.IsNullOrWhiteSpace(fullTypeName)) return;
+            var (ns, _) = SplitUxmlTypeName(fullTypeName);
+            if (string.IsNullOrEmpty(ns)
+                || string.Equals(ns, "UnityEngine.UIElements", StringComparison.Ordinal)
+                || string.Equals(ns, "UnityEditor.UIElements", StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (!customNamespaceToPrefix.ContainsKey(ns))
+            {
+                string prefix = string.Create(CultureInfo.InvariantCulture, $"ns{customNamespaceList.Count}");
+                customNamespaceToPrefix[ns] = prefix;
+                customNamespaceList.Add((prefix, ns));
+            }
+        }
+
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (!nodes[i].IsTemplateInstance)
+            {
+                RegisterTypeNamespace(nodes[i].FullTypeName);
+            }
+        }
+        foreach (var objList in uxmlObjectsByParent.Values)
+        {
+            for (int i = 0; i < objList.Count; i++)
+            {
+                RegisterTypeNamespace(objList[i].FullTypeName);
+            }
+        }
+
+        using var fs = new FileStream(uxmlPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.Write("<ui:UXML xmlns:ui=\"UnityEngine.UIElements\" xmlns:uie=\"UnityEditor.UIElements\"");
+        for (int i = 0; i < customNamespaceList.Count; i++)
+        {
+            sw.Write(" xmlns:");
+            sw.Write(customNamespaceList[i].Prefix);
+            sw.Write("=\"");
+            WriteXmlAttributeEscaped(sw, customNamespaceList[i].Namespace);
+            sw.Write('"');
+        }
+        sw.WriteLine(" editor-extension-mode=\"False\">");
+
+        if (!string.IsNullOrEmpty(docSerializedDataComment))
+        {
+            sw.Write("    <!-- ");
+            WriteXmlCommentEscaped(sw, docSerializedDataComment);
+            sw.WriteLine(" -->");
+        }
+
+        // Emit <ui:Template name="..." src="..." /> declarations first.
+        for (int i = 0; i < templates.Count; i++)
+        {
+            sw.Write("    <ui:Template name=\"");
+            WriteXmlAttributeEscaped(sw, templates[i].Alias);
+            sw.Write("\" src=\"");
+            WriteXmlAttributeEscaped(sw, templates[i].Src);
+            sw.WriteLine("\" />");
+        }
+
+        // Emit root <Style src="..." /> declarations.
+        for (int i = 0; i < rootStyles.Count; i++)
+        {
+            sw.Write("    <Style src=\"");
+            WriteXmlAttributeEscaped(sw, rootStyles[i]);
+            sw.WriteLine("\" />");
+        }
+
+        if (nodes.Count == 0 && uxmlObjectsByParent.Count == 0)
         {
             sw.Write("    <ui:VisualElement name=\"");
             WriteXmlAttributeEscaped(sw, asset.SafeName);
@@ -1823,11 +2292,11 @@ public sealed partial class UnityProjectExporterService
         {
             var byParent = new Dictionary<int, List<int>>();
             var knownIds = new HashSet<int>();
-            for (int i = 0; i < elements.Count; i++) knownIds.Add(elements[i].Id);
+            for (int i = 0; i < nodes.Count; i++) knownIds.Add(nodes[i].Id);
 
-            for (int i = 0; i < elements.Count; i++)
+            for (int i = 0; i < nodes.Count; i++)
             {
-                int parentKey = elements[i].ParentId != 0 && knownIds.Contains(elements[i].ParentId) ? elements[i].ParentId : 0;
+                int parentKey = nodes[i].ParentId != 0 && knownIds.Contains(nodes[i].ParentId) ? nodes[i].ParentId : 0;
                 if (!byParent.TryGetValue(parentKey, out var list))
                 {
                     list = new List<int>();
@@ -1838,17 +2307,32 @@ public sealed partial class UnityProjectExporterService
 
             foreach (var list in byParent.Values)
             {
-                list.Sort((a, b) => elements[a].Order.CompareTo(elements[b].Order));
+                list.Sort((a, b) => nodes[a].Order.CompareTo(nodes[b].Order));
             }
+
+            var inlineStyleSb = new StringBuilder(128);
 
             void WriteElementRecursive(int idx, int indentLevel, int depth)
             {
-                if (depth > 64) return;
-                var el = elements[idx];
-                string tagName = FormatUxmlTagName(el.FullTypeName);
+                if (depth > 128) return;
+                var el = nodes[idx];
+                string tagName = el.IsTemplateInstance
+                    ? "ui:Instance"
+                    : FormatUxmlTagName(el.FullTypeName, customNamespaceToPrefix);
+
                 WriteIndent(sw, indentLevel * 4);
                 sw.Write('<');
                 sw.Write(tagName);
+
+                var emittedAttrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                if (el.IsTemplateInstance && !string.IsNullOrWhiteSpace(el.TemplateAlias))
+                {
+                    sw.Write(" template=\"");
+                    WriteXmlAttributeEscaped(sw, el.TemplateAlias);
+                    sw.Write('"');
+                    emittedAttrs.Add("template");
+                }
 
                 if (el.Classes.Count > 0)
                 {
@@ -1859,26 +2343,117 @@ public sealed partial class UnityProjectExporterService
                         WriteXmlAttributeEscaped(sw, el.Classes[c]);
                     }
                     sw.Write('"');
+                    emittedAttrs.Add("class");
                 }
 
                 for (int p = 0; p < el.Properties.Count; p++)
                 {
                     var (k, v) = el.Properties[p];
                     if (string.IsNullOrWhiteSpace(k)) continue;
+                    string attrName = SanitizeXmlAttributeName(k);
+                    if (!emittedAttrs.Add(attrName)) continue;
                     sw.Write(' ');
-                    sw.Write(SanitizeXmlAttributeName(k));
+                    sw.Write(attrName);
                     sw.Write("=\"");
                     WriteXmlAttributeEscaped(sw, v);
                     sw.Write('"');
                 }
 
-                if (byParent.TryGetValue(el.Id, out var children) && children.Count > 0)
+                // Inline style="..." reconstructed from m_RuleIndex against m_InlineSheet.
+                if (el.RuleIndex >= 0 && inlinePools != null && el.RuleIndex < inlinePools.Rules.Count && !emittedAttrs.Contains("style"))
+                {
+                    inlineStyleSb.Clear();
+                    FormatUssRuleInline(inlinePools.Rules[el.RuleIndex], inlinePools, inlineOwnerFile, asset, state, inlineStyleSb);
+                    if (inlineStyleSb.Length > 0)
+                    {
+                        sw.Write(" style=\"");
+                        WriteXmlAttributeEscaped(sw, inlineStyleSb.ToString());
+                        sw.Write('"');
+                    }
+                }
+
+                bool hasChildren = byParent.TryGetValue(el.Id, out var children) && children.Count > 0;
+                bool hasStyleChildren = el.StyleSources.Count > 0;
+                bool hasOverrides = el.IsTemplateInstance && el.AttributeOverrides.Count > 0;
+                bool hasUxmlObjects = uxmlObjectsByParent.TryGetValue(el.Id, out var childUxmlObjects) && childUxmlObjects.Count > 0;
+                bool hasComment = !string.IsNullOrEmpty(el.SerializedDataComment);
+
+                if (hasChildren || hasStyleChildren || hasOverrides || hasUxmlObjects || hasComment)
                 {
                     sw.WriteLine(">");
-                    for (int c = 0; c < children.Count; c++)
+
+                    if (hasComment)
                     {
-                        WriteElementRecursive(children[c], indentLevel + 1, depth + 1);
+                        WriteIndent(sw, (indentLevel + 1) * 4);
+                        sw.Write("<!-- ");
+                        WriteXmlCommentEscaped(sw, el.SerializedDataComment!);
+                        sw.WriteLine(" -->");
                     }
+
+                    for (int s = 0; s < el.StyleSources.Count; s++)
+                    {
+                        WriteIndent(sw, (indentLevel + 1) * 4);
+                        sw.Write("<Style src=\"");
+                        WriteXmlAttributeEscaped(sw, el.StyleSources[s]);
+                        sw.WriteLine("\" />");
+                    }
+
+                    if (hasOverrides)
+                    {
+                        // Group overrides by element-name preserving encounter order.
+                        var overrideGroups = new List<(string ElementName, List<(string Attr, string Val)> Attrs)>();
+                        var groupIdx = new Dictionary<string, int>(StringComparer.Ordinal);
+                        for (int o = 0; o < el.AttributeOverrides.Count; o++)
+                        {
+                            var (elemName, attrName, val) = el.AttributeOverrides[o];
+                            if (string.IsNullOrWhiteSpace(elemName) || string.IsNullOrWhiteSpace(attrName)) continue;
+                            if (!groupIdx.TryGetValue(elemName, out int gi))
+                            {
+                                gi = overrideGroups.Count;
+                                groupIdx[elemName] = gi;
+                                overrideGroups.Add((elemName, new List<(string, string)>()));
+                            }
+                            overrideGroups[gi].Attrs.Add((attrName, val));
+                        }
+
+                        for (int g = 0; g < overrideGroups.Count; g++)
+                        {
+                            var (elemName, attrs) = overrideGroups[g];
+                            WriteIndent(sw, (indentLevel + 1) * 4);
+                            sw.Write("<AttributeOverrides element-name=\"");
+                            WriteXmlAttributeEscaped(sw, elemName);
+                            sw.Write('"');
+                            var usedOverrideAttrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "element-name" };
+                            for (int a = 0; a < attrs.Count; a++)
+                            {
+                                string sanitized = SanitizeXmlAttributeName(attrs[a].Attr);
+                                if (!usedOverrideAttrs.Add(sanitized)) continue;
+                                sw.Write(' ');
+                                sw.Write(sanitized);
+                                sw.Write("=\"");
+                                WriteXmlAttributeEscaped(sw, attrs[a].Val);
+                                sw.Write('"');
+                            }
+                            sw.WriteLine(" />");
+                        }
+                    }
+
+                    if (hasUxmlObjects && childUxmlObjects != null)
+                    {
+                        for (int u = 0; u < childUxmlObjects.Count; u++)
+                        {
+                            WriteUxmlObjectElement(sw, childUxmlObjects[u].FullTypeName, childUxmlObjects[u].Properties, customNamespaceToPrefix, indentLevel + 1);
+                        }
+                    }
+
+                    if (hasChildren && children != null)
+                    {
+                        for (int c = 0; c < children.Count; c++)
+                        {
+                            WriteElementRecursive(children[c], indentLevel + 1, depth + 1);
+                        }
+                    }
+
                     WriteIndent(sw, indentLevel * 4);
                     sw.Write("</");
                     sw.Write(tagName);
@@ -1887,6 +2462,14 @@ public sealed partial class UnityProjectExporterService
                 else
                 {
                     sw.WriteLine(" />");
+                }
+            }
+
+            if (uxmlObjectsByParent.TryGetValue(0, out var rootUxmlObjs))
+            {
+                for (int u = 0; u < rootUxmlObjs.Count; u++)
+                {
+                    WriteUxmlObjectElement(sw, rootUxmlObjs[u].FullTypeName, rootUxmlObjs[u].Properties, customNamespaceToPrefix, indentLevel: 1);
                 }
             }
 
@@ -1902,25 +2485,357 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("</ui:UXML>");
     }
 
-    private static string FormatUxmlTagName(string fullTypeName)
+    private static UxmlNodeEntry ParseUxmlElementEntry(
+        IDictionary ed,
+        bool isTemplateInstance,
+        ref int fallbackOrder,
+        AssetStudio.Object ownerObj,
+        string assetName,
+        ExportState state)
+    {
+        int id = ReadIntField(ed, "m_Id", fallbackOrder + 1);
+        int parentId = ReadIntField(ed, "m_ParentId", 0);
+        int order = ReadIntField(ed, "m_OrderInDocument", fallbackOrder++);
+        int ruleIndex = ReadIntField(ed, "m_RuleIndex", -1);
+        string fullType = ed["m_FullTypeName"]?.ToString() ?? "UnityEngine.UIElements.VisualElement";
+        string templateAlias = (ed["m_TemplateAlias"] ?? ed["templateAlias"])?.ToString()?.Trim() ?? string.Empty;
+
+        var classes = new List<string>();
+        if (ed["m_Classes"] is IEnumerable rawClasses)
+        {
+            foreach (var c in rawClasses)
+            {
+                var cs = c?.ToString();
+                if (!string.IsNullOrWhiteSpace(cs)) classes.Add(cs);
+            }
+        }
+
+        var props = ParseAlternatingProperties(ed["m_Properties"]);
+
+        // Preserve Unity 6 UxmlSerializedData / m_SerializedData cleanly when present.
+        string? serComment = null;
+        var rawSerialized = ed["m_SerializedData"] ?? ed["serializedData"] ?? ed["m_UxmlSerializedData"];
+        if (rawSerialized != null)
+        {
+            ExtractUnity6SerializedAttributes(rawSerialized, props, assetName, ownerObj, state, out serComment);
+        }
+
+        var elementStyles = new List<string>();
+        var seenElemStyles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectStyleSourcesFromField(ed["stylesheets"], ownerObj.assetsFile, state, elementStyles, seenElemStyles);
+        CollectStyleSourcesFromField(ed["m_Stylesheets"], ownerObj.assetsFile, state, elementStyles, seenElemStyles);
+        CollectStylePathsFromField(ed["m_StylesheetPaths"], elementStyles, seenElemStyles);
+
+        var overrides = new List<(string ElementName, string AttributeName, string Value)>();
+        if (isTemplateInstance && ed["m_AttributeOverrides"] is IEnumerable rawOverrides)
+        {
+            foreach (var ovObj in rawOverrides)
+            {
+                if (ovObj is not IDictionary ov) continue;
+                string elName = (ov["m_ElementName"] ?? ov["elementName"])?.ToString() ?? string.Empty;
+                string atName = (ov["m_AttributeName"] ?? ov["attributeName"])?.ToString() ?? string.Empty;
+                string atVal = (ov["m_Value"] ?? ov["value"])?.ToString() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(elName) && !string.IsNullOrWhiteSpace(atName))
+                {
+                    overrides.Add((elName, atName, atVal));
+                }
+            }
+        }
+
+        return new UxmlNodeEntry
+        {
+            Id = id,
+            ParentId = parentId,
+            Order = order,
+            IsTemplateInstance = isTemplateInstance,
+            FullTypeName = fullType,
+            TemplateAlias = templateAlias,
+            RuleIndex = ruleIndex,
+            Classes = classes,
+            Properties = props,
+            StyleSources = elementStyles,
+            AttributeOverrides = overrides,
+            SerializedDataComment = serComment
+        };
+    }
+
+    private static List<(string Key, string Value)> ParseAlternatingProperties(object? rawPropsObj)
+    {
+        var props = new List<(string Key, string Value)>();
+        if (rawPropsObj is IEnumerable rawProps)
+        {
+            string? pendingKey = null;
+            foreach (var p in rawProps)
+            {
+                var s = p?.ToString() ?? string.Empty;
+                if (pendingKey == null)
+                {
+                    pendingKey = s;
+                }
+                else
+                {
+                    props.Add((pendingKey, s));
+                    pendingKey = null;
+                }
+            }
+        }
+        return props;
+    }
+
+    private static void CollectStyleSourcesFromField(
+        object? rawSheets,
+        SerializedFile? ownerFile,
+        ExportState state,
+        List<string> target,
+        HashSet<string> dedup)
+    {
+        if (rawSheets is not IEnumerable sheets || ownerFile == null) return;
+        foreach (var item in sheets)
+        {
+            if (item is IDictionary sd && TryReadPPtrPair(sd, out int fId, out long pId) && pId != 0)
+            {
+                var key = (ResolvePPtrFileName(ownerFile, fId), pId);
+                if (state.UiToolkitAssetsByKey.TryGetValue(key, out var styleAsset))
+                {
+                    string ext = styleAsset.Kind == UiToolkitAssetKind.ThemeStyleSheet ? "tss" : "uss";
+                    long mainId = GetUiToolkitMainObjectFileId(styleAsset.Kind);
+                    var src = $"project://database/Assets/UI/{styleAsset.SafeName}.{ext}?fileID={mainId}&guid={styleAsset.Guid}&type=3#{styleAsset.SafeName}";
+                    if (dedup.Add(src))
+                    {
+                        target.Add(src);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void CollectStylePathsFromField(object? rawPaths, List<string> target, HashSet<string> dedup)
+    {
+        if (rawPaths is not IEnumerable stylePaths) return;
+        foreach (var sp in stylePaths)
+        {
+            var pathStr = sp?.ToString()?.Trim();
+            if (!string.IsNullOrWhiteSpace(pathStr) && dedup.Add(pathStr))
+            {
+                target.Add(pathStr);
+            }
+        }
+    }
+
+    private static void ExtractUnity6SerializedAttributes(
+        object rawSerialized,
+        List<(string Key, string Value)> targetProps,
+        string assetName,
+        AssetStudio.Object ownerObj,
+        ExportState state,
+        out string? comment)
+    {
+        comment = null;
+        if (rawSerialized is IDictionary serDict)
+        {
+            if (serDict.Count == 0 || (serDict.Count == 1 && serDict.Contains("rid") && TryConvertLong(serDict["rid"], out long rid) && rid == -2))
+            {
+                state.RecordAssetPartial(
+                    "VisualTreeAsset",
+                    assetName,
+                    ownerObj.assetsFile?.fileName,
+                    ownerObj.m_PathID,
+                    "UiToolkitSerializedDataStripped",
+                    "m_SerializedData",
+                    $"VisualTreeAsset '{assetName}' contains Unity 6 UxmlSerializedData reference stripped by build pipeline.");
+                comment = "UxmlSerializedData: stripped in build";
+                return;
+            }
+
+            var existingKeys = new HashSet<string>(targetProps.Select(static kv => kv.Key), StringComparer.OrdinalIgnoreCase);
+            int extracted = 0;
+            foreach (DictionaryEntry entry in serDict)
+            {
+                string key = entry.Key?.ToString() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(key) || key.EndsWith("_UxmlAttributeFlags", StringComparison.Ordinal)
+                    || string.Equals(key, "rid", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string uxmlKey = ConvertPascalOrCamelToKebab(key);
+                if (existingKeys.Contains(uxmlKey) || existingKeys.Contains(key))
+                {
+                    continue;
+                }
+
+                if (entry.Value is string sv)
+                {
+                    targetProps.Add((uxmlKey, sv));
+                    existingKeys.Add(uxmlKey);
+                    extracted++;
+                }
+                else if (entry.Value is bool bv)
+                {
+                    targetProps.Add((uxmlKey, bv ? "true" : "false"));
+                    existingKeys.Add(uxmlKey);
+                    extracted++;
+                }
+                else if (entry.Value is int or long or float or double)
+                {
+                    targetProps.Add((uxmlKey, Convert.ToString(entry.Value, CultureInfo.InvariantCulture) ?? "0"));
+                    existingKeys.Add(uxmlKey);
+                    extracted++;
+                }
+            }
+
+            comment = extracted > 0
+                ? $"UxmlSerializedData preserved ({extracted} attribute(s))"
+                : "UxmlSerializedData metadata present";
+        }
+        else if (rawSerialized is byte[] bytes && bytes.Length == 0)
+        {
+            state.RecordAssetPartial(
+                "VisualTreeAsset",
+                assetName,
+                ownerObj.assetsFile?.fileName,
+                ownerObj.m_PathID,
+                "UiToolkitSerializedDataStripped",
+                "m_SerializedData",
+                $"VisualTreeAsset '{assetName}' had an empty Unity 6 UxmlSerializedData payload.");
+            comment = "UxmlSerializedData: empty payload";
+        }
+    }
+
+    private static string? DescribeSerializedUxmlMetadata(object docSer, string assetName, AssetStudio.Object ownerObj, ExportState state)
+    {
+        if (docSer is IDictionary d)
+        {
+            if (d.Count == 0)
+            {
+                state.RecordAssetPartial(
+                    "VisualTreeAsset",
+                    assetName,
+                    ownerObj.assetsFile?.fileName,
+                    ownerObj.m_PathID,
+                    "UiToolkitSerializedDataStripped",
+                    "m_SerializedData",
+                    $"VisualTreeAsset '{assetName}' document-level UxmlSerializedData dictionary is empty (stripped).");
+                return "UxmlSerializedData: stripped";
+            }
+            return $"UxmlSerializedData: {d.Count} metadata field(s)";
+        }
+        return null;
+    }
+
+    private static string ConvertPascalOrCamelToKebab(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "attr";
+        var s = raw.StartsWith("m_", StringComparison.Ordinal) && raw.Length > 2 ? raw[2..] : raw;
+        var sb = new StringBuilder(s.Length + 4);
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (char.IsUpper(c))
+            {
+                if (i > 0 && sb.Length > 0 && sb[^1] != '-') sb.Append('-');
+                sb.Append(char.ToLowerInvariant(c));
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static void WriteUxmlObjectElement(
+        StreamWriter sw,
+        string fullTypeName,
+        List<(string Key, string Value)> properties,
+        Dictionary<string, string> customNamespaceToPrefix,
+        int indentLevel)
+    {
+        string tag = FormatUxmlTagName(fullTypeName, customNamespaceToPrefix);
+        WriteIndent(sw, indentLevel * 4);
+        sw.Write('<');
+        sw.Write(tag);
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < properties.Count; i++)
+        {
+            var (k, v) = properties[i];
+            if (string.IsNullOrWhiteSpace(k)) continue;
+            string attr = SanitizeXmlAttributeName(k);
+            if (!used.Add(attr)) continue;
+            sw.Write(' ');
+            sw.Write(attr);
+            sw.Write("=\"");
+            WriteXmlAttributeEscaped(sw, v);
+            sw.Write('"');
+        }
+        sw.WriteLine(" />");
+    }
+
+    private static (string Namespace, string TypeLeaf) SplitUxmlTypeName(string fullTypeName)
+    {
+        string trimmed = fullTypeName.Trim();
+        // Strip optional assembly qualifier "Type, Assembly"
+        int commaIdx = trimmed.IndexOf(',');
+        if (commaIdx > 0)
+        {
+            trimmed = trimmed[..commaIdx].Trim();
+        }
+
+        int lastDot = trimmed.LastIndexOf('.');
+        if (lastDot <= 0 || lastDot + 1 >= trimmed.Length)
+        {
+            return (string.Empty, trimmed);
+        }
+
+        return (trimmed[..lastDot], trimmed[(lastDot + 1)..]);
+    }
+
+    private static string FormatUxmlTagName(string fullTypeName, IReadOnlyDictionary<string, string>? customNamespaces = null)
     {
         if (string.IsNullOrWhiteSpace(fullTypeName))
         {
             return "ui:VisualElement";
         }
 
-        string trimmed = fullTypeName.Trim();
-        if (trimmed.StartsWith("UnityEngine.UIElements.", StringComparison.Ordinal))
+        var (ns, rawLeaf) = SplitUxmlTypeName(fullTypeName);
+        string leaf = SanitizeXmlLocalName(rawLeaf, "VisualElement");
+
+        if (string.Equals(ns, "UnityEngine.UIElements", StringComparison.Ordinal))
         {
-            return "ui:" + trimmed["UnityEngine.UIElements.".Length..];
+            return "ui:" + leaf;
         }
-        if (trimmed.StartsWith("UnityEditor.UIElements.", StringComparison.Ordinal))
+        if (string.Equals(ns, "UnityEditor.UIElements", StringComparison.Ordinal))
         {
-            return "uie:" + trimmed["UnityEditor.UIElements.".Length..];
+            return "uie:" + leaf;
         }
-        int lastDot = trimmed.LastIndexOf('.');
-        string leaf = lastDot >= 0 && lastDot + 1 < trimmed.Length ? trimmed[(lastDot + 1)..] : trimmed;
-        return "ui:" + leaf;
+        if (!string.IsNullOrEmpty(ns) && customNamespaces != null && customNamespaces.TryGetValue(ns, out string? customPrefix))
+        {
+            return customPrefix + ":" + leaf;
+        }
+
+        // Global-namespace custom control (unprefixed valid XML element name).
+        return leaf;
+    }
+
+    private static string SanitizeXmlLocalName(string raw, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        var sb = new StringBuilder(raw.Length);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            if (char.IsLetterOrDigit(c) || c == '_' || c == '-' || c == '.')
+            {
+                sb.Append(c);
+            }
+            else if (c == '+')
+            {
+                sb.Append('_');
+            }
+        }
+        if (sb.Length == 0) return fallback;
+        if (!char.IsLetter(sb[0]) && sb[0] != '_') sb.Insert(0, '_');
+        return sb.ToString();
     }
 
     private static string SanitizeXmlAttributeName(string raw)
@@ -1934,7 +2849,9 @@ public sealed partial class UnityProjectExporterService
                 sb.Append(c);
             }
         }
-        return sb.Length > 0 ? sb.ToString() : "attr";
+        if (sb.Length == 0) return "attr";
+        if (!char.IsLetter(sb[0]) && sb[0] != '_') sb.Insert(0, '_');
+        return sb.ToString();
     }
 
     private static void WriteXmlAttributeEscaped(StreamWriter sw, string value)
@@ -1948,9 +2865,65 @@ public sealed partial class UnityProjectExporterService
                 case '"': sw.Write("&quot;"); break;
                 case '<': sw.Write("&lt;"); break;
                 case '>': sw.Write("&gt;"); break;
+                case '\r': sw.Write("&#xD;"); break;
+                case '\n': sw.Write("&#xA;"); break;
                 default: sw.Write(c); break;
             }
         }
+    }
+
+    private static void WriteXmlCommentEscaped(StreamWriter sw, string value)
+    {
+        // XML comments cannot contain "--" or end with "-".
+        string safe = value.Replace("--", "- -", StringComparison.Ordinal).TrimEnd('-');
+        sw.Write(safe);
+    }
+
+    private static UssValuePools ExtractUssValuePools(IDictionary fields)
+    {
+        var assets = new List<IDictionary?>();
+        var rawAssets = fields["assets"] ?? fields["m_Assets"];
+        if (rawAssets is IEnumerable ae)
+        {
+            foreach (var item in ae) assets.Add(item as IDictionary);
+        }
+
+        var scalable = new List<(IDictionary?, IDictionary?)>();
+        var rawScalable = fields["scalableImages"] ?? fields["m_ScalableImages"];
+        if (rawScalable is IEnumerable se)
+        {
+            foreach (var item in se)
+            {
+                if (item is IDictionary sd)
+                {
+                    scalable.Add((sd["normalImage"] as IDictionary, sd["resolution2xImage"] as IDictionary));
+                }
+                else
+                {
+                    scalable.Add((null, null));
+                }
+            }
+        }
+
+        var rules = new List<IDictionary>();
+        if (fields["m_Rules"] is IEnumerable rawRules)
+        {
+            foreach (var r in rawRules)
+            {
+                if (r is IDictionary rd) rules.Add(rd);
+            }
+        }
+
+        return new UssValuePools
+        {
+            Floats = ReadFloatPool(fields["floats"]),
+            Strings = ReadStringPool(fields["strings"]),
+            Colors = ReadColorPool(fields["colors"]),
+            Dimensions = ReadDimensionPool(fields["dimensions"]),
+            Assets = assets,
+            ScalableImages = scalable,
+            Rules = rules
+        };
     }
 
     private static void WriteStyleSheetUssStreaming(string ussPath, ExportedUiToolkitAsset asset, ExportState state)
@@ -1963,28 +2936,73 @@ public sealed partial class UnityProjectExporterService
         using var fs = new FileStream(ussPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
         using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
 
+        string sheetKindLabel = asset.Kind == UiToolkitAssetKind.ThemeStyleSheet ? "TSS ThemeStyleSheet" : "USS StyleSheet";
         if (fields == null)
         {
-            sw.Write("/* Reconstructed USS StyleSheet: ");
+            sw.Write("/* Reconstructed ");
+            sw.Write(sheetKindLabel);
+            sw.Write(": ");
             sw.Write(asset.SafeName);
             sw.WriteLine(" */");
             return;
         }
 
-        // Extract Unity StyleSheet value pools
-        var floats = ReadFloatPool(fields["floats"]);
-        var strings = ReadStringPool(fields["strings"]);
-        var colors = ReadColorPool(fields["colors"]);
-        var dimensions = ReadDimensionPool(fields["dimensions"]);
-
-        var rules = new List<IDictionary>();
-        if (fields["m_Rules"] is IEnumerable rawRules)
+        // 1) Reconstruct @import url("..."); directives from m_Imports.
+        int emittedImports = 0;
+        if (fields["m_Imports"] is IEnumerable rawImports)
         {
-            foreach (var r in rawRules)
+            foreach (var impObj in rawImports)
             {
-                if (r is IDictionary rd) rules.Add(rd);
+                if (impObj is not IDictionary imp) continue;
+                string? resolvedUrl = null;
+                var sheetRef = imp["styleSheet"] ?? imp["m_StyleSheet"];
+                if (sheetRef is IDictionary sd && TryReadPPtrPair(sd, out int fId, out long pId) && pId != 0 && obj.assetsFile != null)
+                {
+                    var key = (ResolvePPtrFileName(obj.assetsFile, fId), pId);
+                    if (state.UiToolkitAssetsByKey.TryGetValue(key, out var impAsset))
+                    {
+                        string ext = impAsset.Kind == UiToolkitAssetKind.ThemeStyleSheet ? "tss" : "uss";
+                        long mainId = GetUiToolkitMainObjectFileId(impAsset.Kind);
+                        resolvedUrl = $"project://database/Assets/UI/{impAsset.SafeName}.{ext}?fileID={mainId}&guid={impAsset.Guid}&type=3#{impAsset.SafeName}";
+                    }
+                }
+
+                if (string.IsNullOrEmpty(resolvedUrl))
+                {
+                    var fallbackPath = (imp["path"] ?? imp["m_Path"] ?? imp["entry"])?.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(fallbackPath))
+                    {
+                        resolvedUrl = fallbackPath;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(resolvedUrl))
+                {
+                    sw.Write("@import url(\"");
+                    sw.Write(resolvedUrl.Replace("\"", "\\\"", StringComparison.Ordinal));
+                    sw.WriteLine("\");");
+                    emittedImports++;
+                }
+                else
+                {
+                    state.RecordAssetPartial(
+                        asset.Kind == UiToolkitAssetKind.ThemeStyleSheet ? "ThemeStyleSheet" : "StyleSheet",
+                        asset.SafeName,
+                        obj.assetsFile?.fileName,
+                        obj.m_PathID,
+                        "StyleSheetMissingImportReference",
+                        "m_Imports",
+                        $"StyleSheet '{asset.SafeName}' contains an @import entry whose target StyleSheet could not be resolved.");
+                }
+            }
+
+            if (emittedImports > 0)
+            {
+                sw.WriteLine();
             }
         }
+
+        var pools = ExtractUssValuePools(fields);
 
         int emittedRules = 0;
         if (fields["m_ComplexSelectors"] is IEnumerable rawSelectors)
@@ -1993,7 +3011,7 @@ public sealed partial class UnityProjectExporterService
             {
                 if (csObj is not IDictionary cs) continue;
                 int ruleIndex = ReadIntField(cs, "ruleIndex", -1);
-                if (ruleIndex < 0 || ruleIndex >= rules.Count) continue;
+                if (ruleIndex < 0 || ruleIndex >= pools.Rules.Count) continue;
 
                 // Build USS selector string
                 bool wroteSelector = false;
@@ -2005,7 +3023,7 @@ public sealed partial class UnityProjectExporterService
                         int prevRel = ReadIntField(sel, "m_PreviousRelationship", 0);
                         if (wroteSelector)
                         {
-                            sw.Write(prevRel == 2 ? " > " : " ");
+                            sw.Write(prevRel == 1 || prevRel == 2 ? (prevRel == 1 ? " > " : " ") : " ");
                         }
                         if (sel["m_Parts"] is IEnumerable parts)
                         {
@@ -2020,7 +3038,11 @@ public sealed partial class UnityProjectExporterService
                                     case 2: sw.Write(val); break; // Type
                                     case 3: sw.Write('.'); sw.Write(val); break; // Class
                                     case 4: sw.Write(':'); sw.Write(val); break; // PseudoClass
-                                    case 5: sw.Write('#'); sw.Write(val); break; // ID
+                                    case 5: // ID (or RecursivePseudoClass if starts with ':')
+                                        if (val.StartsWith(':')) sw.Write(val);
+                                        else { sw.Write('#'); sw.Write(val); }
+                                        break;
+                                    case 6: sw.Write('#'); sw.Write(val); break; // ID (Unity 6 StyleSelectorPartType.Id)
                                     default: sw.Write(val); break;
                                 }
                                 wroteSelector = true;
@@ -2035,7 +3057,7 @@ public sealed partial class UnityProjectExporterService
                 }
 
                 sw.WriteLine(" {");
-                var rule = rules[ruleIndex];
+                var rule = pools.Rules[ruleIndex];
                 if (rule["m_Properties"] is IEnumerable props)
                 {
                     foreach (var propObj in props)
@@ -2047,20 +3069,7 @@ public sealed partial class UnityProjectExporterService
                         sw.Write("    ");
                         sw.Write(propName);
                         sw.Write(": ");
-                        bool wroteVal = false;
-                        if (prop["m_Values"] is IEnumerable vals)
-                        {
-                            foreach (var valObj in vals)
-                            {
-                                if (valObj is not IDictionary vh) continue;
-                                if (wroteVal) sw.Write(' ');
-                                int vType = ReadIntField(vh, "m_ValueType", 0);
-                                int vIdx = ReadIntField(vh, "valueIndex", -1);
-                                WriteUssStyleValue(sw, vType, vIdx, floats, dimensions, colors, strings);
-                                wroteVal = true;
-                            }
-                        }
-                        if (!wroteVal) sw.Write("initial");
+                        WriteUssPropertyValueList(sw, prop["m_Values"], pools, obj.assetsFile, asset, propName, state);
                         sw.WriteLine(";");
                     }
                 }
@@ -2070,28 +3079,116 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
-        if (emittedRules == 0)
+        if (emittedRules == 0 && emittedImports == 0)
         {
-            sw.Write("/* Reconstructed USS StyleSheet: ");
+            sw.Write("/* Reconstructed ");
+            sw.Write(sheetKindLabel);
+            sw.Write(": ");
             sw.Write(asset.SafeName);
             sw.WriteLine(" (no complex selectors present) */");
         }
     }
 
-    private static void WriteUssStyleValue(
-        StreamWriter sw,
-        int valueType,
-        int valueIndex,
-        List<float> floats,
-        List<(float Value, int Unit)> dimensions,
-        List<Color> colors,
-        List<string> strings)
+    private static void FormatUssRuleInline(
+        IDictionary rule,
+        UssValuePools pools,
+        SerializedFile? ownerFile,
+        ExportedUiToolkitAsset asset,
+        ExportState state,
+        StringBuilder output)
     {
-        // Unity StyleValueType enum: 1=Keyword, 2=Float, 3=Dimension, 4=Color, 5=ResourcePath, 6=AssetReference, 7=Enum, 8=Variable, 9=String
+        if (rule["m_Properties"] is not IEnumerable props) return;
+        using var sw = new StringWriter(output, CultureInfo.InvariantCulture);
+        bool wroteAny = false;
+        foreach (var propObj in props)
+        {
+            if (propObj is not IDictionary prop) continue;
+            string propName = prop["m_Name"]?.ToString() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(propName)) continue;
+            if (wroteAny) sw.Write(' ');
+            sw.Write(propName);
+            sw.Write(": ");
+            WriteUssPropertyValueList(sw, prop["m_Values"], pools, ownerFile, asset, propName, state);
+            sw.Write(';');
+            wroteAny = true;
+        }
+    }
+
+    private static void WriteUssPropertyValueList(
+        TextWriter tw,
+        object? rawValues,
+        UssValuePools pools,
+        SerializedFile? ownerFile,
+        ExportedUiToolkitAsset asset,
+        string propName,
+        ExportState state)
+    {
+        var handles = new List<(int ValueType, int ValueIndex)>();
+        if (rawValues is IEnumerable vals)
+        {
+            foreach (var valObj in vals)
+            {
+                if (valObj is not IDictionary vh) continue;
+                int vType = ReadIntField(vh, "m_ValueType", 0);
+                int vIdx = ReadIntField(vh, "valueIndex", -1);
+                handles.Add((vType, vIdx));
+            }
+        }
+
+        if (handles.Count == 0)
+        {
+            tw.Write("initial");
+            return;
+        }
+
+        int cursor = 0;
+        bool wroteAny = false;
+        while (cursor < handles.Count)
+        {
+            var current = handles[cursor];
+            if (current.ValueType == 11) // CommaSeparator
+            {
+                tw.Write(", ");
+                cursor++;
+                wroteAny = false;
+                continue;
+            }
+
+            if (wroteAny)
+            {
+                tw.Write(' ');
+            }
+
+            WriteUssStyleHandleRecursive(tw, handles, ref cursor, pools, ownerFile, asset, propName, state, depth: 0);
+            wroteAny = true;
+        }
+    }
+
+    private static void WriteUssStyleHandleRecursive(
+        TextWriter tw,
+        List<(int ValueType, int ValueIndex)> handles,
+        ref int cursor,
+        UssValuePools pools,
+        SerializedFile? ownerFile,
+        ExportedUiToolkitAsset asset,
+        string propName,
+        ExportState state,
+        int depth)
+    {
+        if (cursor >= handles.Count || depth > 32)
+        {
+            return;
+        }
+
+        var (valueType, valueIndex) = handles[cursor++];
+
+        // Unity StyleValueType enum:
+        // 1=Keyword, 2=Float, 3=Dimension, 4=Color, 5=ResourcePath, 6=AssetReference,
+        // 7=Enum, 8=Variable, 9=String, 10=Function, 11=CommaSeparator, 12=ScalableImage, 13=MissingAssetReference
         switch (valueType)
         {
             case 1: // StyleValueKeyword
-                sw.Write(valueIndex switch
+                tw.Write(valueIndex switch
                 {
                     0 => "inherit",
                     1 => "initial",
@@ -2100,20 +3197,29 @@ public sealed partial class UnityProjectExporterService
                     4 => "true",
                     5 => "false",
                     6 => "none",
+                    7 => "center",
+                    8 => "flex-start",
+                    9 => "flex-end",
+                    10 => "stretch",
+                    11 => "space-between",
+                    12 => "space-around",
                     _ => "initial"
                 });
                 break;
+
             case 2: // Float
-                if (valueIndex >= 0 && valueIndex < floats.Count) WriteFloat(sw, floats[valueIndex]);
-                else sw.Write('0');
+                if (valueIndex >= 0 && valueIndex < pools.Floats.Count) WriteTextFloat(tw, pools.Floats[valueIndex]);
+                else tw.Write('0');
                 break;
+
             case 3: // Dimension
-                if (valueIndex >= 0 && valueIndex < dimensions.Count)
+                if (valueIndex >= 0 && valueIndex < pools.Dimensions.Count)
                 {
-                    var (dv, unit) = dimensions[valueIndex];
-                    WriteFloat(sw, dv);
-                    sw.Write(unit switch
+                    var (dv, unit) = pools.Dimensions[valueIndex];
+                    WriteTextFloat(tw, dv);
+                    tw.Write(unit switch
                     {
+                        0 => string.Empty,
                         1 => "px",
                         2 => "%",
                         3 => "s",
@@ -2125,51 +3231,249 @@ public sealed partial class UnityProjectExporterService
                         _ => "px"
                     });
                 }
-                else sw.Write("0px");
+                else tw.Write("0px");
                 break;
+
             case 4: // Color
-                if (valueIndex >= 0 && valueIndex < colors.Count)
+                if (valueIndex >= 0 && valueIndex < pools.Colors.Count)
                 {
-                    var c = colors[valueIndex];
+                    var c = pools.Colors[valueIndex];
                     int r = Math.Clamp((int)MathF.Round(c.R * 255f), 0, 255);
                     int g = Math.Clamp((int)MathF.Round(c.G * 255f), 0, 255);
                     int b = Math.Clamp((int)MathF.Round(c.B * 255f), 0, 255);
-                    sw.Write("rgba(");
-                    WriteInvariant(sw, r); sw.Write(", ");
-                    WriteInvariant(sw, g); sw.Write(", ");
-                    WriteInvariant(sw, b); sw.Write(", ");
-                    WriteFloat(sw, Math.Clamp(c.A, 0f, 1f));
-                    sw.Write(')');
+                    tw.Write("rgba(");
+                    tw.Write(r.ToString(CultureInfo.InvariantCulture));
+                    tw.Write(", ");
+                    tw.Write(g.ToString(CultureInfo.InvariantCulture));
+                    tw.Write(", ");
+                    tw.Write(b.ToString(CultureInfo.InvariantCulture));
+                    tw.Write(", ");
+                    WriteTextFloat(tw, Math.Clamp(c.A, 0f, 1f));
+                    tw.Write(')');
                 }
-                else sw.Write("rgba(0, 0, 0, 1)");
+                else tw.Write("rgba(0, 0, 0, 1)");
                 break;
+
             case 5: // ResourcePath
-                if (valueIndex >= 0 && valueIndex < strings.Count)
+                if (valueIndex >= 0 && valueIndex < pools.Strings.Count)
                 {
-                    sw.Write("resource(\"");
-                    sw.Write(strings[valueIndex].Replace("\"", "\\\"", StringComparison.Ordinal));
-                    sw.Write("\")");
+                    tw.Write("resource(\"");
+                    tw.Write(pools.Strings[valueIndex].Replace("\"", "\\\"", StringComparison.Ordinal));
+                    tw.Write("\")");
                 }
-                else sw.Write("none");
+                else tw.Write("none");
                 break;
+
+            case 6: // AssetReference
+            {
+                if (valueIndex >= 0 && valueIndex < pools.Assets.Count
+                    && TryFormatUssAssetUrl(pools.Assets[valueIndex], ownerFile, state, out string url))
+                {
+                    tw.Write("url(\"");
+                    tw.Write(url.Replace("\"", "\\\"", StringComparison.Ordinal));
+                    tw.Write("\")");
+                }
+                else
+                {
+                    state.RecordAssetPartial(
+                        asset.Kind == UiToolkitAssetKind.ThemeStyleSheet ? "ThemeStyleSheet" : "StyleSheet",
+                        asset.SafeName,
+                        ownerFile?.fileName,
+                        asset.SourceObject.m_PathID,
+                        "StyleSheetUnresolvedAssetReference",
+                        propName,
+                        $"USS property '{propName}' in '{asset.SafeName}' references an unresolved asset at index {valueIndex}.");
+                    tw.Write("none");
+                }
+                break;
+            }
+
             case 7: // Enum
+                if (valueIndex >= 0 && valueIndex < pools.Strings.Count) tw.Write(pools.Strings[valueIndex]);
+                else tw.Write("initial");
+                break;
+
             case 8: // Variable
-                if (valueIndex >= 0 && valueIndex < strings.Count) sw.Write(strings[valueIndex]);
-                else sw.Write("initial");
-                break;
-            case 9: // String
-                if (valueIndex >= 0 && valueIndex < strings.Count)
+                if (valueIndex >= 0 && valueIndex < pools.Strings.Count)
                 {
-                    sw.Write('"');
-                    sw.Write(strings[valueIndex].Replace("\"", "\\\"", StringComparison.Ordinal));
-                    sw.Write('"');
+                    var varName = pools.Strings[valueIndex];
+                    if (!string.IsNullOrEmpty(varName) && !varName.StartsWith("--", StringComparison.Ordinal))
+                    {
+                        tw.Write("--");
+                    }
+                    tw.Write(varName);
                 }
-                else sw.Write("\"\"");
+                else tw.Write("--unknown");
                 break;
+
+            case 9: // String
+                if (valueIndex >= 0 && valueIndex < pools.Strings.Count)
+                {
+                    tw.Write('"');
+                    tw.Write(pools.Strings[valueIndex].Replace("\"", "\\\"", StringComparison.Ordinal));
+                    tw.Write('"');
+                }
+                else tw.Write("\"\"");
+                break;
+
+            case 10: // Function: var(...), env(...), linear-gradient(...), rgb(...), rgba(...)
+            {
+                string funcName = valueIndex switch
+                {
+                    1 => "var",
+                    2 => "env",
+                    3 => "linear-gradient",
+                    4 => "rgb",
+                    5 => "rgba",
+                    _ => "var"
+                };
+
+                int paramCount = 0;
+                if (cursor < handles.Count && handles[cursor].ValueType == 2)
+                {
+                    int poolIdx = handles[cursor].ValueIndex;
+                    cursor++;
+                    if (poolIdx >= 0 && poolIdx < pools.Floats.Count)
+                    {
+                        int fromPool = (int)MathF.Round(pools.Floats[poolIdx]);
+                        if (fromPool > 0)
+                        {
+                            paramCount = fromPool;
+                        }
+                    }
+                    else if (poolIdx > 0 && cursor + poolIdx <= handles.Count)
+                    {
+                        paramCount = poolIdx;
+                    }
+                }
+
+                tw.Write(funcName);
+                tw.Write('(');
+                int consumedArgs = 0;
+                bool wroteTokenInCurrentArg = false;
+                while (cursor < handles.Count && consumedArgs < paramCount)
+                {
+                    if (handles[cursor].ValueType == 11) // CommaSeparator
+                    {
+                        tw.Write(", ");
+                        cursor++;
+                        wroteTokenInCurrentArg = false;
+                        continue;
+                    }
+                    if (wroteTokenInCurrentArg)
+                    {
+                        tw.Write(' ');
+                    }
+                    WriteUssStyleHandleRecursive(tw, handles, ref cursor, pools, ownerFile, asset, propName, state, depth + 1);
+                    consumedArgs++;
+                    wroteTokenInCurrentArg = true;
+                }
+                tw.Write(')');
+                break;
+            }
+
+            case 11: // CommaSeparator
+                tw.Write(',');
+                break;
+
+            case 12: // ScalableImage
+            {
+                if (valueIndex >= 0 && valueIndex < pools.ScalableImages.Count)
+                {
+                    var (normalImg, highDpiImg) = pools.ScalableImages[valueIndex];
+                    if (TryFormatUssAssetUrl(normalImg, ownerFile, state, out string normalUrl)
+                        || TryFormatUssAssetUrl(highDpiImg, ownerFile, state, out normalUrl))
+                    {
+                        tw.Write("url(\"");
+                        tw.Write(normalUrl.Replace("\"", "\\\"", StringComparison.Ordinal));
+                        tw.Write("\")");
+                    }
+                    else
+                    {
+                        tw.Write("none");
+                    }
+                }
+                else
+                {
+                    tw.Write("none");
+                }
+                break;
+            }
+
+            case 13: // MissingAssetReference
+                state.RecordAssetPartial(
+                    asset.Kind == UiToolkitAssetKind.ThemeStyleSheet ? "ThemeStyleSheet" : "StyleSheet",
+                    asset.SafeName,
+                    ownerFile?.fileName,
+                    asset.SourceObject.m_PathID,
+                    "StyleSheetMissingAssetReference",
+                    propName,
+                    $"USS property '{propName}' in '{asset.SafeName}' has a MissingAssetReference placeholder (rule preserved with 'none').");
+                tw.Write("none");
+                break;
+
             default:
-                sw.Write("initial");
+                tw.Write("initial");
                 break;
         }
+    }
+
+    private static bool TryFormatUssAssetUrl(IDictionary? pptrDict, SerializedFile? ownerFile, ExportState state, out string url)
+    {
+        url = string.Empty;
+        if (pptrDict == null || ownerFile == null || !TryReadPPtrPair(pptrDict, out int fId, out long pId) || pId == 0)
+        {
+            return false;
+        }
+
+        var key = (ResolvePPtrFileName(ownerFile, fId), pId);
+        if (state.TexturesByKey.TryGetValue(key, out var texAsset))
+        {
+            url = $"project://database/Assets/Textures/{texAsset.SafeName}.png?fileID=2800000&guid={texAsset.Guid}&type=3#{texAsset.SafeName}";
+            return true;
+        }
+        if (state.SpritesByKey.TryGetValue(key, out var spriteAsset))
+        {
+            url = $"project://database/Assets/Sprites/{spriteAsset.SafeName}.png?fileID=21300000&guid={spriteAsset.Guid}&type=3#{spriteAsset.SafeName}";
+            return true;
+        }
+        if (state.FontsByKey.TryGetValue(key, out var fontAsset))
+        {
+            url = $"project://database/Assets/Fonts/{fontAsset.SafeName}{fontAsset.Extension}?fileID=12800000&guid={fontAsset.Guid}&type=3#{fontAsset.SafeName}";
+            return true;
+        }
+        if (state.UiToolkitAssetsByKey.TryGetValue(key, out var uiAsset))
+        {
+            string ext = uiAsset.Kind switch
+            {
+                UiToolkitAssetKind.ThemeStyleSheet => "tss",
+                UiToolkitAssetKind.StyleSheet => "uss",
+                UiToolkitAssetKind.VisualTreeAsset => "uxml",
+                _ => "asset"
+            };
+            string folder = uiAsset.IsTmpAsset ? "Assets/UI/TMP" : "Assets/UI";
+            int typeCode = uiAsset.Kind == UiToolkitAssetKind.PanelSettings ? 2 : 3;
+            url = $"project://database/{folder}/{uiAsset.SafeName}.{ext}?fileID={GetUiToolkitMainObjectFileId(uiAsset.Kind)}&guid={uiAsset.Guid}&type={typeCode}#{uiAsset.SafeName}";
+            return true;
+        }
+        if (state.MaterialsByKey.TryGetValue(key, out var matAsset))
+        {
+            url = $"project://database/Assets/Materials/{matAsset.SafeName}.mat?fileID=2100000&guid={matAsset.Guid}&type=2#{matAsset.SafeName}";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void WriteTextFloat(TextWriter tw, float value)
+    {
+        float safe = float.IsFinite(value) ? value : 0f;
+        if (safe == 0f)
+        {
+            tw.Write('0');
+            return;
+        }
+        tw.Write(safe.ToString(CultureInfo.InvariantCulture));
     }
 
     private static List<float> ReadFloatPool(object? raw)
@@ -3019,17 +4323,24 @@ public sealed partial class UnityProjectExporterService
             // Write ProjectSettings/EditorBuildSettings.asset linking every additive scene with exact GUID!
             WriteEditorBuildSettingsAsset(rootDirWithSep, Path.Combine(projectSettingsDir, "EditorBuildSettings.asset"), buildSettingsScenes);
 
-            // Pass 2g: Optional managed C# scripts callback (matches ExportCore).
-            UnityProjectScriptExportSummary? scriptSummary = null;
-            if (options.IncludeScriptsCallback != null)
+            // Pass 2g: Optional managed C# scripts callback & structural MonoBehaviour stub generation (matches ExportCore).
+            UnityProjectScriptExportSummary? scriptSummary = RunScriptRecoveryAndStubGeneration(
+                rootDirFull,
+                rootDirWithSep,
+                assetsDir,
+                options,
+                state,
+                progressCallback,
+                cancellationToken);
+
+            if (options.ValidateMultiResolutionUi)
             {
-                var scriptsDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Scripts"));
-                scriptSummary = options.IncludeScriptsCallback(scriptsDir, cancellationToken);
-                var scriptsMetaPath = EnsureConfinedPath(rootDirWithSep, Path.Combine(assetsDir, "Scripts.meta"));
-                if (!File.Exists(scriptsMetaPath))
-                {
-                    WriteFolderMeta(rootDirWithSep, scriptsMetaPath, "Scripts");
-                }
+                state.UiValidationReport = UiMultiResolutionValidator.ValidateSceneHierarchy(
+                    firstRoots,
+                    options.UiValidationResolutions,
+                    options.MonoBehaviourFieldProvider,
+                    options.NativeObjectFieldProvider,
+                    options.ObjectResolver);
             }
 
             state.AdditiveSceneEntries.AddRange(additiveManifestEntries);

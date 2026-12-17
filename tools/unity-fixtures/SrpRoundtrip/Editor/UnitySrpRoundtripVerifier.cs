@@ -63,6 +63,7 @@ public static class UnitySrpRoundtripVerifier
     private sealed class Report
     {
         public string unityVersion;
+        public string effectiveRenderPipeline;
         public string activeRenderPipelineAsset;
         public string qualityRenderPipelineAsset;
         public string installedSrpPackage;
@@ -94,6 +95,25 @@ public static class UnitySrpRoundtripVerifier
         public int validSkinnedMeshRenderers;
         public bool terrainMeshValid;
         public float terrainBoundsY;
+        public int uiCanvasCount;
+        public int uiCanvasScalerCount;
+        public int uiRectTransformCount;
+        public int uiZeroAreaRects;
+        public int uiMultiResZeroAreaRects;
+        public int tmpComponentCount;
+        public int tmpMissingFontCount;
+        public int uiToolkitAssetCount;
+        public int uiDocumentCount;
+        public int uxmlLoadedCount;
+        public int uxmlElementCount;
+        public int ussLoadedCount;
+        public int tssLoadedCount;
+        public int panelSettingsLoadedCount;
+        public int totalScriptsCount;
+        public int recoveredScriptsCount;
+        public int approximateScriptsCount;
+        public int structuralStubScriptsCount;
+        public int unknownProvenanceScriptsCount;
         public int verifierErrorCount;
         public string[] verifierErrors;
         public MaterialEntry[] materials;
@@ -352,9 +372,15 @@ public static class UnitySrpRoundtripVerifier
                             rep.terrainMeshValid = true;
                             rep.terrainBoundsY = mf.sharedMesh.bounds.size.y;
                         }
+
+                        InspectUiAndTmpOnGameObject(go, rep);
                     }
                 }
             }
+
+            InspectUiToolkitAssets(rep, errors);
+            InspectScriptProvenance(rep);
+            rep.effectiveRenderPipeline = ResolveEffectivePipeline(rep);
 
             rep.verifierErrorCount = errors.Count;
             rep.verifierErrors = errors.ToArray();
@@ -365,6 +391,280 @@ public static class UnitySrpRoundtripVerifier
         finally
         {
             Application.logMessageReceived -= handler;
+        }
+    }
+
+    private static readonly Vector2[] StandardUiResolutions =
+    {
+        new Vector2(1280f, 720f),
+        new Vector2(1920f, 1080f),
+        new Vector2(2560f, 1440f),
+        new Vector2(3840f, 2160f),
+        new Vector2(1080f, 1920f),
+        new Vector2(2560f, 1080f)
+    };
+
+    private static string ResolveEffectivePipeline(Report rep)
+    {
+        if (!string.IsNullOrEmpty(rep.activeRenderPipelineAsset))
+        {
+            if (rep.activeRenderPipelineAsset.IndexOf("Universal", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "URP";
+            if (rep.activeRenderPipelineAsset.IndexOf("HD", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "HDRP";
+        }
+        if (!string.IsNullOrEmpty(rep.qualityRenderPipelineAsset))
+        {
+            if (rep.qualityRenderPipelineAsset.IndexOf("Universal", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "URP";
+            if (rep.qualityRenderPipelineAsset.IndexOf("HD", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "HDRP";
+        }
+        if (rep.installedSrpPackage == "com.unity.render-pipelines.universal" || rep.resolvedUrpMaterials > 0)
+            return "URP";
+        if (rep.installedSrpPackage == "com.unity.render-pipelines.high-definition" || rep.resolvedHdrpMaterials > 0)
+            return "HDRP";
+        return "BuiltIn";
+    }
+
+    private static void InspectUiAndTmpOnGameObject(GameObject go, Report rep)
+    {
+        var components = go.GetComponents<Component>();
+        if (components == null) return;
+
+        bool isCanvas = false;
+        Component canvasScalerComp = null;
+
+        for (int i = 0; i < components.Length; i++)
+        {
+            var comp = components[i];
+            if (comp == null) continue;
+            var typeName = comp.GetType().FullName ?? string.Empty;
+
+            if (typeName == "UnityEngine.Canvas")
+            {
+                isCanvas = true;
+                rep.uiCanvasCount++;
+            }
+            else if (typeName == "UnityEngine.UI.CanvasScaler")
+            {
+                canvasScalerComp = comp;
+                rep.uiCanvasScalerCount++;
+            }
+            else if (typeName == "UnityEngine.UIElements.UIDocument")
+            {
+                rep.uiDocumentCount++;
+            }
+            else if (typeName.StartsWith("TMPro.", StringComparison.Ordinal))
+            {
+                rep.tmpComponentCount++;
+                var fontProp = comp.GetType().GetProperty("font");
+                if (fontProp != null && fontProp.GetValue(comp, null) == null)
+                {
+                    rep.tmpMissingFontCount++;
+                }
+            }
+        }
+
+        var rt = go.GetComponent<RectTransform>();
+        if (rt != null)
+        {
+            rep.uiRectTransformCount++;
+            var r = rt.rect;
+            if (r.width <= 0.0001f || r.height <= 0.0001f)
+            {
+                rep.uiZeroAreaRects++;
+            }
+        }
+
+        if (isCanvas && rt != null)
+        {
+            EvaluateCanvasMultiResolutionBounds(go, canvasScalerComp, rep);
+        }
+    }
+
+    private static void EvaluateCanvasMultiResolutionBounds(GameObject canvasGo, Component canvasScalerComp, Report rep)
+    {
+        var rects = canvasGo.GetComponentsInChildren<RectTransform>(true);
+        if (rects == null || rects.Length == 0) return;
+
+        int scaleMode = 0;
+        float scaleFactor = 1f;
+        Vector2 refRes = new Vector2(800f, 600f);
+        int matchMode = 0;
+        float matchWeight = 0f;
+
+        if (canvasScalerComp != null)
+        {
+            var t = canvasScalerComp.GetType();
+            var modeProp = t.GetProperty("uiScaleMode");
+            if (modeProp != null) scaleMode = Convert.ToInt32(modeProp.GetValue(canvasScalerComp, null));
+            var sfProp = t.GetProperty("scaleFactor");
+            if (sfProp != null) scaleFactor = Convert.ToSingle(sfProp.GetValue(canvasScalerComp, null));
+            var refProp = t.GetProperty("referenceResolution");
+            if (refProp != null)
+            {
+                var v = refProp.GetValue(canvasScalerComp, null);
+                if (v is Vector2 vec) refRes = vec;
+            }
+            var smmProp = t.GetProperty("screenMatchMode");
+            if (smmProp != null) matchMode = Convert.ToInt32(smmProp.GetValue(canvasScalerComp, null));
+            var mwProp = t.GetProperty("matchWidthOrHeight");
+            if (mwProp != null) matchWeight = Convert.ToSingle(mwProp.GetValue(canvasScalerComp, null));
+        }
+
+        for (int rIdx = 0; rIdx < StandardUiResolutions.Length; rIdx++)
+        {
+            var screen = StandardUiResolutions[rIdx];
+            float sf = scaleFactor > 0.0001f ? scaleFactor : 1f;
+            if (scaleMode == 1 && refRes.x > 0.0001f && refRes.y > 0.0001f)
+            {
+                if (matchMode == 0)
+                {
+                    float logW = Mathf.Log(screen.x / refRes.x, 2f);
+                    float logH = Mathf.Log(screen.y / refRes.y, 2f);
+                    sf = Mathf.Pow(2f, Mathf.Lerp(logW, logH, matchWeight));
+                }
+                else if (matchMode == 1)
+                {
+                    sf = Mathf.Min(screen.x / refRes.x, screen.y / refRes.y);
+                }
+                else if (matchMode == 2)
+                {
+                    sf = Mathf.Max(screen.x / refRes.x, screen.y / refRes.y);
+                }
+            }
+            if (sf <= 0.0001f || float.IsNaN(sf) || float.IsInfinity(sf)) sf = 1f;
+
+            var canvasSize = new Vector2(screen.x / sf, screen.y / sf);
+            var sizeByTransform = new Dictionary<Transform, Vector2>();
+            sizeByTransform[canvasGo.transform] = canvasSize;
+
+            for (int i = 0; i < rects.Length; i++)
+            {
+                var rt = rects[i];
+                if (rt.gameObject == canvasGo) continue;
+                Vector2 parentSize = canvasSize;
+                if (rt.parent != null && sizeByTransform.TryGetValue(rt.parent, out var pSize))
+                {
+                    parentSize = pSize;
+                }
+
+                float w = (rt.anchorMax.x - rt.anchorMin.x) * parentSize.x + rt.sizeDelta.x;
+                float h = (rt.anchorMax.y - rt.anchorMin.y) * parentSize.y + rt.sizeDelta.y;
+                sizeByTransform[rt.transform] = new Vector2(w, h);
+                if (w <= 0.0001f || h <= 0.0001f || float.IsNaN(w) || float.IsNaN(h))
+                {
+                    rep.uiMultiResZeroAreaRects++;
+                }
+            }
+        }
+    }
+
+    private static void InspectUiToolkitAssets(Report rep, List<string> errors)
+    {
+        var allPaths = AssetDatabase.GetAllAssetPaths();
+        for (int i = 0; i < allPaths.Length; i++)
+        {
+            var p = allPaths[i];
+            if (!p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)) continue;
+
+            if (p.EndsWith(".uxml", StringComparison.OrdinalIgnoreCase))
+            {
+                rep.uiToolkitAssetCount++;
+                var obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p);
+                if (obj != null)
+                {
+                    rep.uxmlLoadedCount++;
+                    try
+                    {
+                        var cloneMethod = obj.GetType().GetMethod("CloneTree", Type.EmptyTypes);
+                        if (cloneMethod != null)
+                        {
+                            var tree = cloneMethod.Invoke(obj, null);
+                            if (tree != null)
+                            {
+                                var childCountProp = tree.GetType().GetProperty("childCount");
+                                if (childCountProp != null && childCountProp.GetValue(tree, null) is int cc)
+                                {
+                                    rep.uxmlElementCount += Math.Max(1, cc);
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add("UxmlCloneError(" + p + "): " + ex.Message);
+                    }
+                }
+                else
+                {
+                    errors.Add("Failed to load VisualTreeAsset at " + p);
+                }
+            }
+            else if (p.EndsWith(".uss", StringComparison.OrdinalIgnoreCase))
+            {
+                rep.uiToolkitAssetCount++;
+                var obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p);
+                if (obj != null) rep.ussLoadedCount++;
+                else errors.Add("Failed to load StyleSheet at " + p);
+            }
+            else if (p.EndsWith(".tss", StringComparison.OrdinalIgnoreCase))
+            {
+                rep.uiToolkitAssetCount++;
+                var obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p);
+                if (obj != null) rep.tssLoadedCount++;
+                else errors.Add("Failed to load ThemeStyleSheet at " + p);
+            }
+            else if (p.EndsWith(".asset", StringComparison.OrdinalIgnoreCase)
+                && p.IndexOf("/UI/", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                var obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p);
+                if (obj != null && obj.GetType().Name == "PanelSettings")
+                {
+                    rep.uiToolkitAssetCount++;
+                    rep.panelSettingsLoadedCount++;
+                }
+            }
+        }
+    }
+
+    private static void InspectScriptProvenance(Report rep)
+    {
+        var projectRoot = Directory.GetParent(Application.dataPath).FullName;
+        var assetsDir = Path.Combine(projectRoot, "Assets");
+        if (!Directory.Exists(assetsDir)) return;
+
+        foreach (var file in Directory.EnumerateFiles(assetsDir, "*.cs", SearchOption.AllDirectories))
+        {
+            var rel = file.Substring(assetsDir.Length).Replace('\\', '/');
+            if (rel.IndexOf("/Editor/", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+
+            rep.totalScriptsCount++;
+            string kind = null;
+            using (var sr = new StreamReader(file))
+            {
+                for (int lineIdx = 0; lineIdx < 20; lineIdx++)
+                {
+                    var line = sr.ReadLine();
+                    if (line == null) break;
+                    var trimmed = line.Trim();
+                    if (trimmed.StartsWith("// RecoveryKind:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        kind = trimmed.Substring("// RecoveryKind:".Length).Trim();
+                        break;
+                    }
+                }
+            }
+
+            if (string.Equals(kind, "RecoveredSource", StringComparison.OrdinalIgnoreCase))
+                rep.recoveredScriptsCount++;
+            else if (string.Equals(kind, "ApproximateDecompiled", StringComparison.OrdinalIgnoreCase))
+                rep.approximateScriptsCount++;
+            else if (string.Equals(kind, "StructuralStub", StringComparison.OrdinalIgnoreCase))
+                rep.structuralStubScriptsCount++;
+            else
+                rep.unknownProvenanceScriptsCount++;
         }
     }
 }

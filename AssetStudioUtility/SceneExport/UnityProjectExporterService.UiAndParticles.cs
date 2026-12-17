@@ -457,7 +457,38 @@ public sealed partial class UnityProjectExporterService
             case Mesh mesh when state.Options.ExportMeshes:
                 RegisterMeshAsset(mesh, state);
                 break;
+            case MonoBehaviour mb when state.Options.ExportUiComponents && (mb.m_GameObject == null || mb.m_GameObject.IsNull):
+                TryRegisterReferencedTmpScriptableAsset(mb, state);
+                break;
         }
+    }
+
+    private static bool TryRegisterReferencedTmpScriptableAsset(MonoBehaviour mb, ExportState state)
+    {
+        var ms = ResolveMonoScript(mb, state);
+        if (ms == null)
+        {
+            return false;
+        }
+
+        var cls = ms.m_ClassName?.Trim() ?? string.Empty;
+        if (!string.Equals(cls, "TMP_FontAsset", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(cls, "TMP_SpriteAsset", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(cls, "TMP_StyleSheet", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(cls, "TMP_ColorGradient", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!TryResolveOfficialUnityPackageScriptGuid(ms, out var officialScriptGuid, out _))
+        {
+            officialScriptGuid = ComputeMonoScriptGuid(ms.m_AssemblyName, ms.m_Namespace, ms.m_ClassName);
+        }
+
+        state.RequiresUguiPackage = true;
+        state.RequiresTextMeshProPackage = true;
+        RegisterTmpScriptableAsset(mb, cls, officialScriptGuid, state);
+        return true;
     }
 
     private static bool TryRegisterUiOrParticleComponent(

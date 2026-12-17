@@ -15,12 +15,54 @@ using System.Threading.Tasks;
 
 namespace AssetStudio;
 
+public enum ScriptRecoveryKind
+{
+    RecoveredSource = 0,
+    ApproximateDecompiled = 1,
+    StructuralStub = 2,
+    Unavailable = 3
+}
+
+public enum ScriptSourceOrigin
+{
+    Unknown = 0,
+    MonoAssembly = 1,
+    Il2CppDummyDll = 2,
+    TypeTree = 3,
+    DumpedFields = 4,
+    OfficialUnityPackage = 5
+}
+
+public enum UnityProjectScriptRecoveryMode
+{
+    None = 0,
+    RecoveredOnly = 1,
+    StubsForMissing = 2,
+    StubsOnly = 3
+}
+
 public sealed class UnityProjectScriptExportSummary
 {
     public int ExportedScriptFiles { get; init; }
     public int ExportedAssemblies { get; init; }
     public string OutputDirectory { get; init; } = string.Empty;
+    public int RecoveredSourceCount { get; init; }
+    public int ApproximateDecompiledCount { get; init; }
+    public int StructuralStubCount { get; init; }
+    public int UnavailableCount { get; init; }
     public List<string> Warnings { get; init; } = new();
+}
+
+public sealed class UnityProjectScriptRecoverySummary
+{
+    public string Mode { get; init; } = "None";
+    public int TotalScriptsReferenced { get; init; }
+    public int OfficialUnityPackageCount { get; init; }
+    public int RecoveredSourceCount { get; init; }
+    public int ApproximateDecompiledCount { get; init; }
+    public int StructuralStubCount { get; init; }
+    public int UnavailableCount { get; init; }
+    public int GeneratedStubFilesCount { get; init; }
 }
 
 public sealed class UnityProjectExportOptions
@@ -75,6 +117,40 @@ public sealed class UnityProjectExportOptions
     /// using the exact same deterministic MonoScript GUIDs referenced by the generated .unity scene.
     /// </summary>
     public Func<string, CancellationToken, UnityProjectScriptExportSummary?>? IncludeScriptsCallback { get; init; }
+
+    /// <summary>
+    /// Controls how custom MonoBehaviour scripts are recovered or stubbed into Assets/Scripts.
+    /// Defaults to <see cref="UnityProjectScriptRecoveryMode.None"/> to preserve existing project output when scripts are not requested.
+    /// </summary>
+    public UnityProjectScriptRecoveryMode ScriptRecoveryMode { get; init; } = UnityProjectScriptRecoveryMode.None;
+
+    /// <summary>
+    /// Opt-in shorthand enabling structural MonoBehaviour stub generation for missing custom scripts
+    /// when <see cref="ScriptRecoveryMode"/> is <see cref="UnityProjectScriptRecoveryMode.None"/>.
+    /// </summary>
+    public bool GenerateMonoBehaviourStubs { get; init; } = false;
+
+    /// <summary>
+    /// Optional IL2CPP DummyDll directory inspected metadata-only (never executed) for structural MonoBehaviour stub fields.
+    /// </summary>
+    public string? Il2CppDummyDllDirectory { get; init; }
+
+    /// <summary>
+    /// Optional Mono Managed assemblies directory inspected metadata-only (never executed) when generating structural stubs.
+    /// </summary>
+    public string? ManagedAssembliesDirectory { get; init; }
+
+    /// <summary>
+    /// When true, runs multi-resolution Canvas/CanvasScaler/RectTransform/TextMeshPro layout validation
+    /// and emits <see cref="UnityProjectExportManifest.UiValidationReport"/>.
+    /// </summary>
+    public bool ValidateMultiResolutionUi { get; init; } = false;
+
+    /// <summary>
+    /// Optional custom viewport resolutions for multi-resolution UI validation (unbounded).
+    /// When null or empty, <see cref="UiMultiResolutionValidator.StandardResolutions"/> is used.
+    /// </summary>
+    public IReadOnlyList<UiViewportResolution>? UiValidationResolutions { get; init; }
 
     public Func<Renderer, Mesh?>? MeshResolver { get; init; }
     public Func<Renderer, Mesh, int, Material?>? MaterialResolver { get; init; }
@@ -153,6 +229,15 @@ public sealed class UnityProjectScriptReference
     public string ClassName { get; init; } = string.Empty;
     public string DeterministicGuid { get; init; } = string.Empty;
     public int InstanceCount { get; init; }
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public ScriptRecoveryKind RecoveryKind { get; init; } = ScriptRecoveryKind.Unavailable;
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public ScriptSourceOrigin SourceOrigin { get; init; } = ScriptSourceOrigin.Unknown;
+
+    public string? RelativeAssetPath { get; init; }
+    public int FieldCount { get; init; }
 }
 
 public sealed class UnityProjectExportStatistics
@@ -182,6 +267,7 @@ public sealed class UnityProjectExportStatistics
     public int VisualEffectAssets { get; init; }
     public int UiDocuments { get; init; }
     public int UiToolkitAssets { get; init; }
+    public int TmpAssets { get; init; }
     public int MonoBehaviours { get; init; }
     public int Canvases { get; init; }
     public int CanvasGroups { get; init; }
@@ -232,6 +318,8 @@ public sealed class UnityProjectExportManifest
     public List<UnityProjectTruncationDiagnostic> TruncationDiagnostics { get; init; } = new();
     public List<ExportDiagnostic> Diagnostics { get; init; } = new();
     public UnityProjectScriptExportSummary? ScriptExportSummary { get; init; }
+    public UnityProjectScriptRecoverySummary ScriptRecoverySummary { get; init; } = new();
+    public UiMultiResolutionValidationReport? UiValidationReport { get; init; }
 }
 
 public sealed class UnityProjectExportResult
@@ -675,18 +763,26 @@ public sealed partial class UnityProjectExporterService
                     ComputeUnityAssetGuid("scene", options.ScenePath, 0, safePrimaryName));
             }
 
-            // Pass 2g: Optional managed C# scripts callback (Block 1 integration hook).
-            UnityProjectScriptExportSummary? scriptSummary = null;
-            if (options.IncludeScriptsCallback != null)
+            // Pass 2g: Optional managed C# scripts callback & structural MonoBehaviour stub generation.
+            UnityProjectScriptExportSummary? scriptSummary = RunScriptRecoveryAndStubGeneration(
+                rootDirFull,
+                rootDirWithSep,
+                assetsDir,
+                options,
+                state,
+                progressCallback,
+                cancellationToken);
+
+            // Pass 2g2: Optional multi-resolution Canvas & TextMeshPro layout validation.
+            if (options.ValidateMultiResolutionUi)
             {
-                progressCallback?.Invoke(88, 100, "Exporting managed C# scripts...");
-                var scriptsDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Scripts"));
-                scriptSummary = options.IncludeScriptsCallback(scriptsDir, cancellationToken);
-                var scriptsMetaPath = EnsureConfinedPath(rootDirWithSep, Path.Combine(assetsDir, "Scripts.meta"));
-                if (!File.Exists(scriptsMetaPath))
-                {
-                    WriteFolderMeta(rootDirWithSep, scriptsMetaPath, "Scripts");
-                }
+                progressCallback?.Invoke(91, 100, "Validating multi-resolution Canvas & TextMeshPro layouts...");
+                state.UiValidationReport = UiMultiResolutionValidator.ValidateSceneHierarchy(
+                    rootGameObjects,
+                    options.UiValidationResolutions,
+                    options.MonoBehaviourFieldProvider,
+                    options.NativeObjectFieldProvider,
+                    options.ObjectResolver);
             }
 
             // Pass 2h: Optional unified .unitypackage packing (SCENE-13).
@@ -1174,6 +1270,13 @@ public sealed partial class UnityProjectExporterService
         public required string Namespace { get; init; }
         public required string ClassName { get; init; }
         public required string Guid { get; init; }
+        public bool IsOfficialUnityPackage { get; init; }
+        public MonoBehaviour? SampleBehaviour { get; set; }
+        public MonoScript? SampleScript { get; set; }
+        public ScriptRecoveryKind RecoveryKind { get; set; } = ScriptRecoveryKind.Unavailable;
+        public ScriptSourceOrigin SourceOrigin { get; set; } = ScriptSourceOrigin.Unknown;
+        public string? RelativeAssetPath { get; set; }
+        public int FieldCount { get; set; }
         public int Count { get; set; }
     }
 
@@ -1325,6 +1428,8 @@ public sealed partial class UnityProjectExporterService
         public int ColliderMeshesExported;
         public int LodGroupsFiltered;
         public int RenderersSkippedByLodFilter;
+        public int GeneratedStubFilesCount;
+        public UiMultiResolutionValidationReport? UiValidationReport;
 
         private AssetsManager? _cachedAssetsManager;
         private int _cachedAssetsFileCount = -1;
@@ -2187,6 +2292,7 @@ public sealed partial class UnityProjectExporterService
 
                 string? scriptGuid = null;
                 bool isBuiltInUiDocument = false;
+                bool isOfficialUiPackageScript = false;
                 var monoScript = ResolveMonoScript(mb, state);
                 if (monoScript != null)
                 {
@@ -2197,6 +2303,7 @@ public sealed partial class UnityProjectExporterService
                     else if (TryResolveOfficialUnityPackageScriptGuid(monoScript, out var officialGuid, out var isTmp))
                     {
                         scriptGuid = officialGuid;
+                        isOfficialUiPackageScript = true;
                         state.RequiresUguiPackage = true;
                         if (isTmp)
                         {
@@ -2217,9 +2324,19 @@ public sealed partial class UnityProjectExporterService
                                 Assembly = monoScript.m_AssemblyName ?? string.Empty,
                                 Namespace = monoScript.m_Namespace ?? string.Empty,
                                 ClassName = monoScript.m_ClassName ?? string.Empty,
-                                Guid = scriptGuid
+                                Guid = scriptGuid,
+                                IsOfficialUnityPackage = isOfficialUiPackageScript,
+                                SampleBehaviour = mb,
+                                SampleScript = monoScript,
+                                RecoveryKind = isOfficialUiPackageScript ? ScriptRecoveryKind.RecoveredSource : ScriptRecoveryKind.Unavailable,
+                                SourceOrigin = isOfficialUiPackageScript ? ScriptSourceOrigin.OfficialUnityPackage : ScriptSourceOrigin.Unknown
                             };
                             state.ScriptUsage[scriptGuid] = counter;
+                        }
+                        else if (counter.SampleBehaviour == null)
+                        {
+                            counter.SampleBehaviour = mb;
+                            counter.SampleScript ??= monoScript;
                         }
                         counter.Count++;
                     }
@@ -4055,7 +4172,8 @@ public sealed partial class UnityProjectExporterService
             VisualEffects = state.VisualEffectCount,
             VisualEffectAssets = state.VfxAssetsToExport.Count(static v => v.Exported),
             UiDocuments = state.UiDocumentCount,
-            UiToolkitAssets = state.UiToolkitAssetsToExport.Count(static u => u.Exported),
+            UiToolkitAssets = state.UiToolkitAssetsToExport.Count(static u => u.Exported && !u.IsTmpAsset),
+            TmpAssets = state.UiToolkitAssetsToExport.Count(static u => u.Exported && u.IsTmpAsset),
             MonoBehaviours = state.MonoBehaviourCount,
             Canvases = state.CanvasCount,
             CanvasGroups = state.CanvasGroupCount,
@@ -4136,9 +4254,26 @@ public sealed partial class UnityProjectExporterService
                 Namespace = s.Namespace,
                 ClassName = s.ClassName,
                 DeterministicGuid = s.Guid,
-                InstanceCount = s.Count
+                InstanceCount = s.Count,
+                RecoveryKind = s.RecoveryKind,
+                SourceOrigin = s.SourceOrigin,
+                RelativeAssetPath = s.RelativeAssetPath,
+                FieldCount = s.FieldCount
             })
             .ToList();
+
+        var effectiveScriptMode = ResolveEffectiveScriptRecoveryMode(options);
+        var scriptRecoverySummary = new UnityProjectScriptRecoverySummary
+        {
+            Mode = effectiveScriptMode.ToString(),
+            TotalScriptsReferenced = scriptsReferenced.Count,
+            OfficialUnityPackageCount = scriptsReferenced.Count(static s => s.SourceOrigin == ScriptSourceOrigin.OfficialUnityPackage),
+            RecoveredSourceCount = scriptsReferenced.Count(static s => s.RecoveryKind == ScriptRecoveryKind.RecoveredSource && s.SourceOrigin != ScriptSourceOrigin.OfficialUnityPackage),
+            ApproximateDecompiledCount = scriptsReferenced.Count(static s => s.RecoveryKind == ScriptRecoveryKind.ApproximateDecompiled),
+            StructuralStubCount = scriptsReferenced.Count(static s => s.RecoveryKind == ScriptRecoveryKind.StructuralStub),
+            UnavailableCount = scriptsReferenced.Count(static s => s.RecoveryKind == ScriptRecoveryKind.Unavailable),
+            GeneratedStubFilesCount = state.GeneratedStubFilesCount
+        };
 
         var missingAssetsSorted = state.MissingAssets
             .OrderBy(static m => m.AssetType, StringComparer.Ordinal)
@@ -4199,8 +4334,319 @@ public sealed partial class UnityProjectExporterService
             IsPartial = state.TruncationDiagnostics.Count > 0 || status == ExportOutcomeStatus.Partial,
             TruncationDiagnostics = new List<UnityProjectTruncationDiagnostic>(state.TruncationDiagnostics),
             Diagnostics = unifiedDiagnostics,
-            ScriptExportSummary = scriptSummary
+            ScriptExportSummary = scriptSummary,
+            ScriptRecoverySummary = scriptRecoverySummary,
+            UiValidationReport = state.UiValidationReport
         };
+    }
+
+    private static UnityProjectScriptRecoveryMode ResolveEffectiveScriptRecoveryMode(UnityProjectExportOptions options)
+    {
+        if (options.ScriptRecoveryMode != UnityProjectScriptRecoveryMode.None)
+        {
+            return options.ScriptRecoveryMode;
+        }
+        return options.GenerateMonoBehaviourStubs
+            ? UnityProjectScriptRecoveryMode.StubsForMissing
+            : UnityProjectScriptRecoveryMode.None;
+    }
+
+    private static UnityProjectScriptExportSummary? RunScriptRecoveryAndStubGeneration(
+        string rootDirFull,
+        string rootDirWithSep,
+        string assetsDir,
+        UnityProjectExportOptions options,
+        ExportState state,
+        Action<int, int, string>? progressCallback,
+        CancellationToken cancellationToken)
+    {
+        var effectiveMode = ResolveEffectiveScriptRecoveryMode(options);
+        UnityProjectScriptExportSummary? scriptSummary = null;
+
+        string? scriptsDir = null;
+        if (options.IncludeScriptsCallback != null && effectiveMode != UnityProjectScriptRecoveryMode.StubsOnly)
+        {
+            progressCallback?.Invoke(88, 100, "Exporting managed C# scripts...");
+            scriptsDir = EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Scripts"));
+            scriptSummary = options.IncludeScriptsCallback(scriptsDir, cancellationToken);
+            var scriptsMetaPath = EnsureConfinedPath(rootDirWithSep, Path.Combine(assetsDir, "Scripts.meta"));
+            if (!File.Exists(scriptsMetaPath))
+            {
+                WriteFolderMeta(rootDirWithSep, scriptsMetaPath, "Scripts");
+            }
+        }
+
+        // Index any scripts already emitted under Assets/Scripts so we classify recovered vs approximate vs stub honestly.
+        var existingByGuid = new Dictionary<string, (string RelPath, ScriptRecoveryKind Kind, ScriptSourceOrigin Origin)>(StringComparer.OrdinalIgnoreCase);
+        string candidateScriptsDir = scriptsDir ?? Path.Combine(assetsDir, "Scripts");
+        if (Directory.Exists(candidateScriptsDir))
+        {
+            foreach (var csPath in Directory.EnumerateFiles(candidateScriptsDir, "*.cs", SearchOption.AllDirectories))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string metaPath = csPath + ".meta";
+                string guid = ReadGuidFromMetaFile(metaPath);
+                if (string.IsNullOrEmpty(guid))
+                {
+                    continue;
+                }
+
+                string relPath = Path.GetRelativePath(rootDirFull, csPath).Replace('\\', '/');
+                if (!AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.TryParseScriptRecoveryHeaderFromFile(csPath, out var kind, out var origin))
+                {
+                    kind = ScriptRecoveryKind.RecoveredSource;
+                    origin = ScriptSourceOrigin.MonoAssembly;
+                }
+                existingByGuid[guid] = (relPath, kind, origin);
+            }
+        }
+
+        foreach (var counter in state.ScriptUsage.Values)
+        {
+            if (counter.IsOfficialUnityPackage)
+            {
+                continue;
+            }
+            if (existingByGuid.TryGetValue(counter.Guid, out var existing))
+            {
+                counter.RecoveryKind = existing.Kind;
+                counter.SourceOrigin = existing.Origin;
+                counter.RelativeAssetPath = existing.RelPath;
+            }
+        }
+
+        bool shouldGenerateStubs = effectiveMode == UnityProjectScriptRecoveryMode.StubsForMissing
+            || effectiveMode == UnityProjectScriptRecoveryMode.StubsOnly;
+
+        int generatedStubs = 0;
+        var stubWarnings = new List<string>();
+        if (shouldGenerateStubs)
+        {
+            var targets = state.ScriptUsage.Values
+                .Where(s => !s.IsOfficialUnityPackage
+                    && (effectiveMode == UnityProjectScriptRecoveryMode.StubsOnly || !existingByGuid.ContainsKey(s.Guid)))
+                .OrderBy(static s => s.Assembly, StringComparer.Ordinal)
+                .ThenBy(static s => s.Namespace, StringComparer.Ordinal)
+                .ThenBy(static s => s.ClassName, StringComparer.Ordinal)
+                .ToList();
+
+            if (targets.Count > 0)
+            {
+                progressCallback?.Invoke(89, 100, $"Generating {targets.Count:N0} structural MonoBehaviour stub(s)...");
+                scriptsDir ??= EnsureConfinedDirectory(rootDirWithSep, Path.Combine(assetsDir, "Scripts"));
+                var scriptsMetaPath = EnsureConfinedPath(rootDirWithSep, Path.Combine(assetsDir, "Scripts.meta"));
+                if (!File.Exists(scriptsMetaPath))
+                {
+                    WriteFolderMeta(rootDirWithSep, scriptsMetaPath, "Scripts");
+                }
+
+                var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var existing in existingByGuid.Values)
+                {
+                    reservedPaths.Add(existing.RelPath);
+                }
+
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var counter = targets[i];
+                    var schema = BuildStubSchemaForScriptCounter(counter, options, state);
+                    var stub = AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.GeneratePreview(schema);
+
+                    string relPath = ReserveUniqueScriptRelativePath(stub.RelativeAssetPath, reservedPaths);
+                    string fullCsPath = EnsureConfinedPath(rootDirWithSep, Path.Combine(rootDirFull, relPath.Replace('/', Path.DirectorySeparatorChar)));
+                    string fullMetaPath = EnsureConfinedPath(rootDirWithSep, fullCsPath + ".meta");
+
+                    string parentDir = Path.GetDirectoryName(fullCsPath)!;
+                    Directory.CreateDirectory(parentDir);
+                    EnsureFolderMetaChain(rootDirFull, rootDirWithSep, assetsDir, parentDir);
+
+                    File.WriteAllText(fullCsPath, stub.CSharpSource, Utf8NoBom);
+                    File.WriteAllText(fullMetaPath, stub.MetaFileContent, Utf8NoBom);
+
+                    counter.RecoveryKind = ScriptRecoveryKind.StructuralStub;
+                    counter.SourceOrigin = stub.SourceOrigin;
+                    counter.RelativeAssetPath = relPath;
+                    counter.FieldCount = stub.FieldCount;
+                    generatedStubs++;
+                }
+
+                state.GeneratedStubFilesCount = generatedStubs;
+            }
+        }
+
+        if (scriptSummary == null && generatedStubs > 0)
+        {
+            scriptSummary = new UnityProjectScriptExportSummary
+            {
+                ExportedScriptFiles = generatedStubs,
+                ExportedAssemblies = state.ScriptUsage.Values
+                    .Where(static s => s.RecoveryKind == ScriptRecoveryKind.StructuralStub)
+                    .Select(static s => UnityProjectGuidUtility.NormalizeAssemblyShortName(s.Assembly))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Count(),
+                OutputDirectory = scriptsDir ?? string.Empty,
+                RecoveredSourceCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.RecoveredSource && !s.IsOfficialUnityPackage),
+                ApproximateDecompiledCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.ApproximateDecompiled),
+                StructuralStubCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.StructuralStub),
+                UnavailableCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.Unavailable),
+                Warnings = stubWarnings
+            };
+        }
+        else if (scriptSummary != null)
+        {
+            var mergedWarnings = new List<string>(scriptSummary.Warnings);
+            mergedWarnings.AddRange(stubWarnings);
+            scriptSummary = new UnityProjectScriptExportSummary
+            {
+                ExportedScriptFiles = scriptSummary.ExportedScriptFiles + generatedStubs,
+                ExportedAssemblies = scriptSummary.ExportedAssemblies,
+                OutputDirectory = scriptSummary.OutputDirectory,
+                RecoveredSourceCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.RecoveredSource && !s.IsOfficialUnityPackage),
+                ApproximateDecompiledCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.ApproximateDecompiled),
+                StructuralStubCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.StructuralStub),
+                UnavailableCount = state.ScriptUsage.Values.Count(static s => s.RecoveryKind == ScriptRecoveryKind.Unavailable),
+                Warnings = mergedWarnings
+            };
+        }
+
+        return scriptSummary;
+    }
+
+    private static AssetStudio.SceneExport.Recovery.MonoBehaviourStubSchema BuildStubSchemaForScriptCounter(
+        ScriptUsageCounter counter,
+        UnityProjectExportOptions options,
+        ExportState state)
+    {
+        // Priority 1: IL2CPP DummyDll metadata-only inspection
+        if (!string.IsNullOrWhiteSpace(options.Il2CppDummyDllDirectory)
+            && AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.TryBuildSchemaFromAssemblyDirectory(
+                options.Il2CppDummyDllDirectory,
+                counter.Assembly,
+                counter.Namespace,
+                counter.ClassName,
+                isIl2CppDummyDll: true,
+                out var il2cppSchema)
+            && il2cppSchema != null)
+        {
+            return il2cppSchema;
+        }
+
+        // Priority 2: Mono Managed assemblies metadata-only inspection
+        if (!string.IsNullOrWhiteSpace(options.ManagedAssembliesDirectory)
+            && AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.TryBuildSchemaFromAssemblyDirectory(
+                options.ManagedAssembliesDirectory,
+                counter.Assembly,
+                counter.Namespace,
+                counter.ClassName,
+                isIl2CppDummyDll: false,
+                out var monoSchema)
+            && monoSchema != null)
+        {
+            return monoSchema;
+        }
+
+        // Priority 3: Live MonoBehaviour TypeTree
+        if (counter.SampleBehaviour?.serializedType?.m_Type?.m_Nodes is { Count: > 0 } typeTreeNodes)
+        {
+            _ = typeTreeNodes;
+            return AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.BuildSchemaFromTypeTree(
+                counter.SampleScript,
+                counter.SampleBehaviour.serializedType.m_Type,
+                counter.ClassName);
+        }
+
+        // Priority 4: Dumped fields from MonoBehaviourFieldProvider / AssemblyLoader
+        if (counter.SampleBehaviour != null)
+        {
+            var dumped = ReadMonoBehaviourFields(counter.SampleBehaviour, state, recordDiagnostics: false);
+            if (dumped != null && dumped.Count > 0)
+            {
+                return AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.BuildSchemaFromOrderedDictionary(
+                    counter.ClassName,
+                    counter.Namespace,
+                    counter.Assembly,
+                    dumped);
+            }
+        }
+
+        // Priority 5: Metadata-only empty structural stub (preserves exact MonoScript GUID and compiles cleanly)
+        return new AssetStudio.SceneExport.Recovery.MonoBehaviourStubSchema(
+            ClassName: counter.ClassName,
+            NamespaceName: counter.Namespace,
+            AssemblyName: counter.Assembly,
+            Fields: Array.Empty<AssetStudio.SceneExport.Recovery.MonoBehaviourStubFieldDescriptor>(),
+            SourceOrigin: ScriptSourceOrigin.Unknown);
+    }
+
+    private static string ReadGuidFromMetaFile(string metaPath)
+    {
+        if (!File.Exists(metaPath)) return string.Empty;
+        try
+        {
+            using var sr = new StreamReader(metaPath, Encoding.UTF8);
+            for (int i = 0; i < 8; i++)
+            {
+                string? line = sr.ReadLine();
+                if (line == null) break;
+                if (line.StartsWith("guid:", StringComparison.Ordinal))
+                {
+                    var guid = line["guid:".Length..].Trim();
+                    return guid.Length == 32 ? guid.ToLowerInvariant() : string.Empty;
+                }
+            }
+        }
+        catch
+        {
+        }
+        return string.Empty;
+    }
+
+    private static string ReserveUniqueScriptRelativePath(string relativePath, HashSet<string> reservedPaths)
+    {
+        var normalized = relativePath.Replace('\\', '/');
+        if (reservedPaths.Add(normalized))
+        {
+            return normalized;
+        }
+
+        string dir = Path.GetDirectoryName(normalized)?.Replace('\\', '/') ?? string.Empty;
+        string stem = Path.GetFileNameWithoutExtension(normalized);
+        string ext = Path.GetExtension(normalized);
+        for (int suffix = 2; suffix < int.MaxValue; suffix++)
+        {
+            string candidate = string.IsNullOrEmpty(dir) ? $"{stem}_{suffix}{ext}" : $"{dir}/{stem}_{suffix}{ext}";
+            if (reservedPaths.Add(candidate))
+            {
+                return candidate;
+            }
+        }
+        return normalized;
+    }
+
+    private static void EnsureFolderMetaChain(string rootDirFull, string rootDirWithSep, string assetsDir, string leafDir)
+    {
+        string current = Path.GetFullPath(leafDir);
+        string assetsFull = Path.GetFullPath(assetsDir);
+        while (!string.IsNullOrEmpty(current) && !string.Equals(current, assetsFull, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!current.StartsWith(assetsFull, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+            string metaPath = EnsureConfinedPath(rootDirWithSep, current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + ".meta");
+            if (!File.Exists(metaPath))
+            {
+                string relKey = Path.GetRelativePath(rootDirFull, current).Replace('\\', '/');
+                WriteFolderMeta(rootDirWithSep, metaPath, relKey);
+            }
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+            current = parent;
+        }
     }
 
     private static SortedDictionary<string, string> BuildExportOptionsDictionary(UnityProjectExportOptions options)

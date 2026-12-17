@@ -8,7 +8,7 @@ WORK="${SRP_ROUNDTRIP_WORK:-${TMPDIR:-/tmp}/as-srp-rt}"
 LOGS="$WORK/logs"
 
 VERSIONS=(${SRP_UNITY_VERSIONS:-2022.3.62f3 6000.0.85f2 6000.3.18f1})
-PIPELINES=(${SRP_PIPELINES:-urp hdrp})
+PIPELINES=(${SRP_PIPELINES:-builtin urp hdrp})
 
 mkdir -p "$WORK" "$LOGS"
 
@@ -17,7 +17,7 @@ native_path() {
 }
 
 unity_verify() {
-    local ver=$1 project=$2 log=$3
+    local ver=$1 pipe=$2 project=$3 log=$4
     local exe="$EDITORS/$ver/Editor/Unity.exe"
     if [ ! -f "$exe" ]; then exe="$EDITORS/$ver/Editor/Unity"; fi
     if [ ! -f "$exe" ]; then
@@ -28,7 +28,7 @@ unity_verify() {
     mkdir -p "$project/Assets/Editor"
     cp "$HERE/SrpRoundtrip/Editor/UnitySrpRoundtripVerifier.cs" "$project/Assets/Editor/"
 
-    echo "== [$ver] Importing & verifying SRP project: $project"
+    echo "== [$ver] Importing & verifying $pipe project: $project"
     if ! "$exe" -batchmode -nographics -quit \
         -projectPath "$(native_path "$project")" \
         -executeMethod UnitySrpRoundtripVerifier.Run \
@@ -49,14 +49,18 @@ unity_verify() {
 
     if ! grep -q '"pinkErrorMaterials": 0' "$project/srp_roundtrip_report.json" \
         || ! grep -q '"nullShaderMaterials": 0' "$project/srp_roundtrip_report.json" \
-        || ! grep -q '"verifierErrorCount": 0' "$project/srp_roundtrip_report.json" \
-        || grep -q '"activeRenderPipelineAsset": ""' "$project/srp_roundtrip_report.json"; then
-        echo "SRP verification failed assertions in $project/srp_roundtrip_report.json" >&2
+        || ! grep -q '"verifierErrorCount": 0' "$project/srp_roundtrip_report.json"; then
+        echo "Roundtrip verification failed material/error assertions in $project/srp_roundtrip_report.json" >&2
+        exit 1
+    fi
+
+    if [ "$pipe" != "builtin" ] && grep -q '"activeRenderPipelineAsset": ""' "$project/srp_roundtrip_report.json"; then
+        echo "SRP verification failed activeRenderPipelineAsset assertion in $project/srp_roundtrip_report.json" >&2
         exit 1
     fi
 }
 
-echo "== Exporting synthetic URP & HDRP Unity projects via AssetStudio.Tests"
+echo "== Exporting synthetic Built-in, URP & HDRP Unity projects via AssetStudio.Tests"
 ASSETSTUDIO_SRP_ROUNDTRIP_EXPORT_DIR="$(native_path "$WORK/projects")" \
     dotnet test "$(native_path "$REPO/AssetStudio.Tests/AssetStudio.Tests.csproj")" \
     -c Release --filter "FullyQualifiedName~UnityEditorSrpRoundtripTests" \
@@ -66,9 +70,9 @@ for ver in "${VERSIONS[@]}"; do
     for pipe in "${PIPELINES[@]}"; do
         proj="$WORK/projects/srp-${pipe}-${ver}"
         if [ -d "$proj" ]; then
-            unity_verify "$ver" "$proj" "srp-${pipe}-${ver}"
+            unity_verify "$ver" "$pipe" "$proj" "srp-${pipe}-${ver}"
         fi
     done
 done
 
-echo "All SRP Unity Editor roundtrips passed. Reports stored under $WORK/projects/*/srp_roundtrip_report.json"
+echo "All Built-in/URP/HDRP Unity Editor roundtrips passed. Reports stored under $WORK/projects/*/srp_roundtrip_report.json"

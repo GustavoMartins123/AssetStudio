@@ -308,6 +308,7 @@ public sealed class CSharpProjectExportOptions
     public bool CopyReferenceDlls { get; init; } = true;
     public bool EnableConservativeDecompilerFallback { get; init; } = true;
     public bool SanitizeStrippedEditorAttributes { get; init; } = false;
+    public bool EmitCompilableMonoBehaviourStubsForIl2Cpp { get; init; } = false;
     public IReadOnlyCollection<string>? SelectedAssemblyNames { get; init; }
     public int MaxDegreeOfParallelism { get; init; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
 
@@ -345,6 +346,14 @@ public sealed record FailedTypeExportRecord(
     string TypeFullName,
     string ErrorMessage);
 
+public sealed record ExportedScriptProvenanceEntry(
+    string AssemblyName,
+    string TypeFullName,
+    string RelativePath,
+    string DeterministicGuid,
+    [property: JsonConverter(typeof(JsonStringEnumConverter))] ScriptRecoveryKind RecoveryKind,
+    [property: JsonConverter(typeof(JsonStringEnumConverter))] ScriptSourceOrigin SourceOrigin);
+
 public sealed class ExportedAssemblyReport
 {
     public string AssemblyName { get; init; } = string.Empty;
@@ -354,6 +363,10 @@ public sealed class ExportedAssemblyReport
     public int TypesExported { get; init; }
     public int TypesFailed { get; init; }
     public int ConservativeFallbackCount { get; init; }
+    public int RecoveredSourceCount { get; init; }
+    public int ApproximateDecompiledCount { get; init; }
+    public int StructuralStubCount { get; init; }
+    public int UnavailableCount { get; init; }
     public List<string> ProjectReferences { get; init; } = new();
     public List<string> DllReferences { get; init; } = new();
     public List<string> UnresolvedReferences { get; init; } = new();
@@ -653,10 +666,19 @@ public sealed class CSharpProjectExportResult
     public int FailedTypesCount { get; init; }
     public int ConservativeFallbackCount { get; init; }
     public int SanitizedAttributeFilesCount { get; init; }
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public ScriptRecoveryKind PrimaryRecoveryKind { get; init; } = ScriptRecoveryKind.Unavailable;
+
+    public int RecoveredSourceCount { get; init; }
+    public int ApproximateDecompiledCount { get; init; }
+    public int StructuralStubCount { get; init; }
+    public int UnavailableCount { get; init; }
     public List<BrokenDependencyCycle> BrokenCycles { get; init; } = new();
     public List<string> UnresolvedReferences { get; init; } = new();
     public List<FailedTypeExportRecord> FailedTypes { get; init; } = new();
     public List<ExportedAssemblyReport> Assemblies { get; init; } = new();
+    public List<ExportedScriptProvenanceEntry> ScriptProvenance { get; init; } = new();
     public Dictionary<string, string> ScriptGuidMap { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
     public string SummaryMessage => Success
@@ -966,6 +988,7 @@ public sealed class CSharpProjectExporterService
         var estimatedTotalTypes = assembliesToExport.Sum(static a => a.EstimatedTypeCount);
         var failedTypesBag = new ConcurrentBag<FailedTypeExportRecord>();
         var assemblyReportsBag = new ConcurrentBag<ExportedAssemblyReport>();
+        var provenanceBag = new ConcurrentBag<ExportedScriptProvenanceEntry>();
         var scriptGuidMap = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         var parallelOptions = new ParallelOptions
@@ -999,8 +1022,34 @@ public sealed class CSharpProjectExporterService
             var exportedCount = 0;
             var failedCount = 0;
             var asmConservativeFallbacks = 0;
+            var asmRecoveredCount = 0;
+            var asmApproximateCount = 0;
+            var asmStubCount = 0;
+            var asmUnavailableCount = 0;
             var usedRelativePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var createdDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Dictionary<string, AssetStudio.SceneExport.Recovery.MonoBehaviourStubSchema>? il2cppMonoBehaviourSchemas = null;
+            if (isDummyDll && options.EmitCompilableMonoBehaviourStubsForIl2Cpp)
+            {
+                try
+                {
+                    var extractedSchemas = AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.BuildSchemasFromAssemblyFile(
+                        asmMeta.FilePath,
+                        isIl2CppDummyDll: true,
+                        searchDirectory: Path.GetDirectoryName(asmMeta.FilePath));
+                    il2cppMonoBehaviourSchemas = new Dictionary<string, AssetStudio.SceneExport.Recovery.MonoBehaviourStubSchema>(StringComparer.Ordinal);
+                    foreach (var schema in extractedSchemas)
+                    {
+                        var key = string.IsNullOrEmpty(schema.NamespaceName) ? schema.ClassName : $"{schema.NamespaceName}.{schema.ClassName}";
+                        il2cppMonoBehaviourSchemas[key] = schema;
+                    }
+                }
+                catch
+                {
+                    il2cppMonoBehaviourSchemas = null;
+                }
+            }
 
             using var peFile = OpenPrefetchedPeFile(asmMeta.FilePath);
             var resolver = CreateResolver(asmMeta.FilePath, dllDirectories);
@@ -1028,116 +1077,142 @@ public sealed class CSharpProjectExporterService
                 TrackDirectoriesForMeta(asmOutDir, targetDir, createdDirs);
 
                 string sourceText;
-                try
+                ScriptRecoveryKind typeRecoveryKind;
+                ScriptSourceOrigin typeSourceOrigin = isDummyDll ? ScriptSourceOrigin.Il2CppDummyDll : ScriptSourceOrigin.MonoAssembly;
+
+                if (isDummyDll && il2cppMonoBehaviourSchemas != null && il2cppMonoBehaviourSchemas.TryGetValue(fullName, out var stubSchema))
                 {
-                    var code = decompiler.DecompileTypeAsString(typeDef.FullTypeName);
-                    if (options.EnableConservativeDecompilerFallback && HasLikelyDecompilerSyntaxAnomaly(code))
-                    {
-                        var usedFallback = false;
-                        var primaryAnomalies = CountLikelyDecompilerSyntaxAnomalies(code);
-                        conservativeDecompiler ??= new CSharpDecompiler(peFile, resolver, CreateConservativeDecompilerSettings());
-                        try
-                        {
-                            var conservativeCode = conservativeDecompiler.DecompileTypeAsString(typeDef.FullTypeName);
-                            var conservativeAnomalies = CountLikelyDecompilerSyntaxAnomalies(conservativeCode);
-                            if (conservativeAnomalies < primaryAnomalies)
-                            {
-                                code = conservativeCode;
-                                usedFallback = true;
-                            }
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch
-                        {
-                            // Keep primary decompilation when conservative retry throws
-                        }
-
-                        if (code.Contains("set;", StringComparison.Ordinal))
-                        {
-                            code = RepairSetOnlyAutoProperties(code, out var repairedSetOnlyCount);
-                            if (repairedSetOnlyCount > 0)
-                            {
-                                usedFallback = true;
-                            }
-                        }
-
-                        if (usedFallback)
-                        {
-                            asmConservativeFallbacks++;
-                            Interlocked.Increment(ref totalConservativeFallbacks);
-                        }
-                    }
-
-                    if (sanitizeStrippedCreateAssetMenu)
-                    {
-                        code = SanitizeStrippedCreateAssetMenuAttributes(code, out var attrModified);
-                        if (attrModified)
-                        {
-                            Interlocked.Increment(ref sanitizedAttributeFilesCount);
-                        }
-                    }
-
-                    if (isDummyDll)
-                    {
-                        sourceText = FormatDummyDllSource(asmMeta.AssemblyShortName, fullName, ns, className, code, scriptJsonByType);
-                    }
-                    else
-                    {
-                        sourceText = code;
-                    }
+                    var stubPreview = AssetStudio.SceneExport.Recovery.MonoBehaviourStubGenerator.GeneratePreview(stubSchema);
+                    sourceText = AppendScriptJsonRvaComments(stubPreview.CSharpSource, ns, className, scriptJsonByType);
+                    typeRecoveryKind = ScriptRecoveryKind.StructuralStub;
                     exportedCount++;
+                    asmStubCount++;
                 }
-                catch (OperationCanceledException)
+                else
                 {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    var rescued = false;
-                    string? rescuedCode = null;
-                    if (options.EnableConservativeDecompilerFallback)
+                    bool usedFallbackForThisType = false;
+                    try
                     {
-                        try
+                        var code = decompiler.DecompileTypeAsString(typeDef.FullTypeName);
+                        if (options.EnableConservativeDecompilerFallback && HasLikelyDecompilerSyntaxAnomaly(code))
                         {
+                            var usedFallback = false;
+                            var primaryAnomalies = CountLikelyDecompilerSyntaxAnomalies(code);
                             conservativeDecompiler ??= new CSharpDecompiler(peFile, resolver, CreateConservativeDecompilerSettings());
-                            rescuedCode = conservativeDecompiler.DecompileTypeAsString(typeDef.FullTypeName);
-                            if (sanitizeStrippedCreateAssetMenu)
+                            try
                             {
-                                rescuedCode = SanitizeStrippedCreateAssetMenuAttributes(rescuedCode, out var attrModified);
-                                if (attrModified)
+                                var conservativeCode = conservativeDecompiler.DecompileTypeAsString(typeDef.FullTypeName);
+                                var conservativeAnomalies = CountLikelyDecompilerSyntaxAnomalies(conservativeCode);
+                                if (conservativeAnomalies < primaryAnomalies)
                                 {
-                                    Interlocked.Increment(ref sanitizedAttributeFilesCount);
+                                    code = conservativeCode;
+                                    usedFallback = true;
                                 }
                             }
-                            rescued = true;
-                            asmConservativeFallbacks++;
-                            Interlocked.Increment(ref totalConservativeFallbacks);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch
-                        {
-                            rescued = false;
-                        }
-                    }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch
+                            {
+                                // Keep primary decompilation when conservative retry throws
+                            }
 
-                    if (rescued && rescuedCode != null)
-                    {
-                        sourceText = isDummyDll
-                            ? FormatDummyDllSource(asmMeta.AssemblyShortName, fullName, ns, className, rescuedCode, scriptJsonByType)
-                            : rescuedCode;
+                            if (code.Contains("set;", StringComparison.Ordinal))
+                            {
+                                code = RepairSetOnlyAutoProperties(code, out var repairedSetOnlyCount);
+                                if (repairedSetOnlyCount > 0)
+                                {
+                                    usedFallback = true;
+                                }
+                            }
+
+                            if (usedFallback)
+                            {
+                                usedFallbackForThisType = true;
+                                asmConservativeFallbacks++;
+                                Interlocked.Increment(ref totalConservativeFallbacks);
+                            }
+                        }
+
+                        if (sanitizeStrippedCreateAssetMenu)
+                        {
+                            code = SanitizeStrippedCreateAssetMenuAttributes(code, out var attrModified);
+                            if (attrModified)
+                            {
+                                Interlocked.Increment(ref sanitizedAttributeFilesCount);
+                            }
+                        }
+
+                        if (isDummyDll)
+                        {
+                            sourceText = FormatDummyDllSource(asmMeta.AssemblyShortName, fullName, ns, className, code, scriptJsonByType);
+                            typeRecoveryKind = ScriptRecoveryKind.StructuralStub;
+                            asmStubCount++;
+                        }
+                        else
+                        {
+                            sourceText = code;
+                            typeRecoveryKind = usedFallbackForThisType ? ScriptRecoveryKind.ApproximateDecompiled : ScriptRecoveryKind.RecoveredSource;
+                            if (usedFallbackForThisType) asmApproximateCount++;
+                            else asmRecoveredCount++;
+                        }
                         exportedCount++;
                     }
-                    else
+                    catch (OperationCanceledException)
                     {
-                        failedCount++;
-                        failedTypesBag.Add(new FailedTypeExportRecord(asmMeta.AssemblyShortName, fullName, ex.Message));
-                        sourceText = BuildFailedTypeStub(asmMeta.AssemblyShortName, ns, className, ex.Message);
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        var rescued = false;
+                        string? rescuedCode = null;
+                        if (options.EnableConservativeDecompilerFallback)
+                        {
+                            try
+                            {
+                                conservativeDecompiler ??= new CSharpDecompiler(peFile, resolver, CreateConservativeDecompilerSettings());
+                                rescuedCode = conservativeDecompiler.DecompileTypeAsString(typeDef.FullTypeName);
+                                if (sanitizeStrippedCreateAssetMenu)
+                                {
+                                    rescuedCode = SanitizeStrippedCreateAssetMenuAttributes(rescuedCode, out var attrModified);
+                                    if (attrModified)
+                                    {
+                                        Interlocked.Increment(ref sanitizedAttributeFilesCount);
+                                    }
+                                }
+                                rescued = true;
+                                asmConservativeFallbacks++;
+                                Interlocked.Increment(ref totalConservativeFallbacks);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch
+                            {
+                                rescued = false;
+                            }
+                        }
+
+                        if (rescued && rescuedCode != null)
+                        {
+                            sourceText = isDummyDll
+                                ? FormatDummyDllSource(asmMeta.AssemblyShortName, fullName, ns, className, rescuedCode, scriptJsonByType)
+                                : rescuedCode;
+                            typeRecoveryKind = isDummyDll ? ScriptRecoveryKind.StructuralStub : ScriptRecoveryKind.ApproximateDecompiled;
+                            if (isDummyDll) asmStubCount++;
+                            else asmApproximateCount++;
+                            exportedCount++;
+                        }
+                        else
+                        {
+                            failedCount++;
+                            asmUnavailableCount++;
+                            typeRecoveryKind = ScriptRecoveryKind.Unavailable;
+                            failedTypesBag.Add(new FailedTypeExportRecord(asmMeta.AssemblyShortName, fullName, ex.Message));
+                            sourceText = BuildFailedTypeStub(asmMeta.AssemblyShortName, ns, className, ex.Message);
+                        }
                     }
                 }
 
@@ -1145,6 +1220,14 @@ public sealed class CSharpProjectExporterService
 
                 var scriptGuid = UnityProjectGuidUtility.ComputeScriptGuid(asmMeta.AssemblyShortName, ns, className);
                 scriptGuidMap[$"{asmMeta.AssemblyShortName}|{fullName}"] = scriptGuid;
+                var relFromRoot = Path.GetRelativePath(outputRoot, targetFile).Replace('\\', '/');
+                provenanceBag.Add(new ExportedScriptProvenanceEntry(
+                    asmMeta.AssemblyShortName,
+                    fullName,
+                    relFromRoot,
+                    scriptGuid,
+                    typeRecoveryKind,
+                    typeSourceOrigin));
 
                 if (options.GenerateUnityMetaFiles)
                 {
@@ -1203,6 +1286,10 @@ public sealed class CSharpProjectExporterService
                 TypesExported = exportedCount,
                 TypesFailed = failedCount,
                 ConservativeFallbackCount = asmConservativeFallbacks,
+                RecoveredSourceCount = asmRecoveredCount,
+                ApproximateDecompiledCount = asmApproximateCount,
+                StructuralStubCount = asmStubCount,
+                UnavailableCount = asmUnavailableCount,
                 ProjectReferences = projRefs.ToList(),
                 DllReferences = dllRefs,
                 UnresolvedReferences = unresolved
@@ -1237,6 +1324,22 @@ public sealed class CSharpProjectExporterService
             ? CSharpProjectExportSourceMode.Il2CppDummyDlls
             : CSharpProjectExportSourceMode.MonoManagedAssemblies;
 
+        var sortedProvenance = provenanceBag
+            .OrderBy(static p => p.AssemblyName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static p => p.TypeFullName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var totalRecovered = sortedReports.Sum(static r => r.RecoveredSourceCount);
+        var totalApproximate = sortedReports.Sum(static r => r.ApproximateDecompiledCount);
+        var totalStubs = sortedReports.Sum(static r => r.StructuralStubCount);
+        var totalUnavailable = sortedReports.Sum(static r => r.UnavailableCount);
+        var primaryKind = isDummyDll
+            ? ScriptRecoveryKind.StructuralStub
+            : (totalRecovered > 0
+                ? ScriptRecoveryKind.RecoveredSource
+                : totalApproximate > 0
+                    ? ScriptRecoveryKind.ApproximateDecompiled
+                    : ScriptRecoveryKind.Unavailable);
+
         var result = new CSharpProjectExportResult
         {
             Success = true,
@@ -1252,10 +1355,16 @@ public sealed class CSharpProjectExporterService
             FailedTypesCount = failedTypesBag.Count,
             ConservativeFallbackCount = Volatile.Read(ref totalConservativeFallbacks),
             SanitizedAttributeFilesCount = Volatile.Read(ref sanitizedAttributeFilesCount),
+            PrimaryRecoveryKind = primaryKind,
+            RecoveredSourceCount = totalRecovered,
+            ApproximateDecompiledCount = totalApproximate,
+            StructuralStubCount = totalStubs,
+            UnavailableCount = totalUnavailable,
             BrokenCycles = graphResolution.BrokenCycles,
             UnresolvedReferences = unresolvedRefsGlobal.Keys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).ToList(),
             FailedTypes = failedTypesBag.OrderBy(static f => f.AssemblyName, StringComparer.OrdinalIgnoreCase).ThenBy(static f => f.TypeFullName, StringComparer.OrdinalIgnoreCase).ToList(),
             Assemblies = sortedReports,
+            ScriptProvenance = sortedProvenance,
             ScriptGuidMap = new Dictionary<string, string>(scriptGuidMap, StringComparer.OrdinalIgnoreCase)
         };
 
@@ -1420,7 +1529,11 @@ public sealed class CSharpProjectExporterService
         Directory.CreateDirectory(srcRoot);
 
         var reports = new List<ExportedAssemblyReport>(batches.Count);
+        var provenance = new List<ExportedScriptProvenanceEntry>();
         var scriptGuidMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var stubSourceOrigin = sourceMode == CSharpProjectExportSourceMode.Il2CppDummyDlls
+            ? ScriptSourceOrigin.Il2CppDummyDll
+            : ScriptSourceOrigin.DumpedFields;
         var totalTypes = batches.Sum(static b => b.Types.Count);
         var completedTypes = 0;
 
@@ -1449,6 +1562,13 @@ public sealed class CSharpProjectExporterService
                 var fullName = string.IsNullOrWhiteSpace(ns) ? className : $"{ns}.{className}";
                 var guid = UnityProjectGuidUtility.ComputeScriptGuid(asmName, ns, className);
                 scriptGuidMap[$"{asmName}|{fullName}"] = guid;
+                provenance.Add(new ExportedScriptProvenanceEntry(
+                    asmName,
+                    fullName,
+                    Path.GetRelativePath(outputRoot, targetPath).Replace('\\', '/'),
+                    guid,
+                    ScriptRecoveryKind.StructuralStub,
+                    stubSourceOrigin));
 
                 if (options.GenerateUnityMetaFiles)
                 {
@@ -1500,7 +1620,8 @@ public sealed class CSharpProjectExporterService
                 ProjectFilePath = csprojPath,
                 AsmdefFilePath = asmdefPath,
                 TypesExported = types.Count,
-                TypesFailed = 0
+                TypesFailed = 0,
+                StructuralStubCount = types.Count
             });
 
             progress?.Report(new CSharpProjectExportProgress(
@@ -1521,6 +1642,7 @@ public sealed class CSharpProjectExporterService
         }
 
         sw.Stop();
+        var totalExportedStubs = reports.Sum(static r => r.TypesExported);
         var result = new CSharpProjectExportResult
         {
             Success = true,
@@ -1532,9 +1654,12 @@ public sealed class CSharpProjectExporterService
             ElapsedMs = sw.ElapsedMilliseconds,
             GameAssembliesCount = reports.Count,
             ReferenceAssembliesCount = 0,
-            TotalTypesExported = reports.Sum(static r => r.TypesExported),
+            TotalTypesExported = totalExportedStubs,
             FailedTypesCount = 0,
+            PrimaryRecoveryKind = ScriptRecoveryKind.StructuralStub,
+            StructuralStubCount = totalExportedStubs,
             Assemblies = reports,
+            ScriptProvenance = provenance,
             ScriptGuidMap = scriptGuidMap
         };
 
@@ -3184,9 +3309,11 @@ public sealed class CSharpProjectExporterService
         string decompiledCode,
         Dictionary<string, List<ScriptMethodSymbol>>? scriptJsonByType)
     {
-        var sb = new StringBuilder(decompiledCode.Length + 256);
+        var sb = new StringBuilder(decompiledCode.Length + 320);
+        sb.AppendLine("// RecoveryKind: StructuralStub");
+        sb.AppendLine("// SourceOrigin: Il2CppDummyDll");
         sb.AppendLine($"// IL2CPP DummyDll stub — Assembly: {assemblyName} | Type: {fullName}");
-        sb.AppendLine("// Method bodies are compiled to native code; see RVA comments below if script.json was provided.");
+        sb.AppendLine("// NOTE: Structural stub only — method bodies are compiled to native code; see RVA comments below if script.json was provided.");
         sb.AppendLine();
         sb.Append(decompiledCode.TrimEnd());
         return AppendScriptJsonRvaComments(sb.ToString(), ns, className, scriptJsonByType);
@@ -3200,7 +3327,9 @@ public sealed class CSharpProjectExporterService
         Dictionary<string, List<ScriptMethodSymbol>>? scriptJsonByType)
     {
         var fullName = string.IsNullOrWhiteSpace(ns) ? className : $"{ns}.{className}";
-        var sb = new StringBuilder(rawBlock.Length + 256);
+        var sb = new StringBuilder(rawBlock.Length + 320);
+        sb.AppendLine("// RecoveryKind: StructuralStub");
+        sb.AppendLine("// SourceOrigin: DumpedFields");
         sb.AppendLine($"// IL2CPP dump.cs stub — Assembly: {assemblyName} | Type: {fullName}");
         if (!string.IsNullOrWhiteSpace(ns))
         {
@@ -3233,6 +3362,8 @@ public sealed class CSharpProjectExporterService
             _ => "class"
         };
         var sb = new StringBuilder();
+        sb.AppendLine("// RecoveryKind: StructuralStub");
+        sb.AppendLine("// SourceOrigin: DumpedFields");
         sb.AppendLine($"// IL2CPP global-metadata.dat stub — Assembly: {assemblyName}");
         if (!string.IsNullOrWhiteSpace(ns))
         {
@@ -3292,6 +3423,8 @@ public sealed class CSharpProjectExporterService
         var fullName = string.IsNullOrWhiteSpace(ns) ? className : $"{ns}.{className}";
         var safeError = (errorMessage ?? "Unknown error").Replace("\r", " ").Replace("\n", " ");
         var sb = new StringBuilder();
+        sb.AppendLine("// RecoveryKind: Unavailable");
+        sb.AppendLine("// SourceOrigin: Unknown");
         sb.AppendLine($"// Decompilation failed for {assemblyName} :: {fullName}");
         sb.AppendLine($"// Reason: {safeError}");
         sb.AppendLine("// Emitted as empty comment stub to preserve project export integrity.");
@@ -3340,6 +3473,11 @@ public sealed class CSharpProjectExporterService
         {
             mode = result.Mode,
             sourceMode = result.SourceMode.ToString(),
+            primaryRecoveryKind = result.PrimaryRecoveryKind.ToString(),
+            recoveredSourceCount = result.RecoveredSourceCount,
+            approximateDecompiledCount = result.ApproximateDecompiledCount,
+            structuralStubCount = result.StructuralStubCount,
+            unavailableCount = result.UnavailableCount,
             elapsedMs = result.ElapsedMs,
             gameAssembliesCount = result.GameAssembliesCount,
             referenceAssembliesCount = result.ReferenceAssembliesCount,
@@ -3352,6 +3490,7 @@ public sealed class CSharpProjectExporterService
             unresolvedReferences = result.UnresolvedReferences,
             failedTypes = result.FailedTypes,
             assemblies = result.Assemblies,
+            scriptProvenance = result.ScriptProvenance,
             scriptGuidMap = sortedGuidMap
         };
 

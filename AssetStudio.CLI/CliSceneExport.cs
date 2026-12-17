@@ -14,7 +14,12 @@ namespace AssetStudio.CLI
         public const string CommandName = "export-scene";
 
         public const string Usage =
-            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--additive-scene <file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--render-pipeline builtin|auto|urp|hdrp] [--terrain-mode mesh|native] [--native-terrain] [--include-physics] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
+            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--additive-scene <file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--render-pipeline builtin|auto|urp|hdrp] [--terrain-mode mesh|native] [--native-terrain] [--include-physics] [--script-recovery-mode none|recovered|stubs-for-missing|stubs-only] [--generate-stubs] [--il2cpp-dummy-dir <dir>] [--validate-ui-resolutions] [--verify-unity-editor] [--unity-editor-exe <path>] [--roundtrip-report <json>] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
+
+        public const string UnityRoundtripCommandName = "unity-roundtrip";
+
+        public const string UnityRoundtripUsage =
+            "unity-roundtrip <unity-project-dir> [--unity-editor-exe <path>] [--report <file.json>] [--require-editor] [--no-stub-compile-check] [--no-ui-validation] [--skip-auto-discovery] [--format text|json] [--json]";
 
         internal enum SceneTargetMode
         {
@@ -81,6 +86,13 @@ namespace AssetStudio.CLI
             stdout.WriteLine("  --terrain-mode mesh|native     Unity project terrain export mode: mesh (default) or native (.asset + .terrainlayer)");
             stdout.WriteLine("  --native-terrain               Shorthand for --terrain-mode native");
             stdout.WriteLine("  --include-physics              Export Rigidbody and Joint physics components in unity-project/prefab");
+            stdout.WriteLine("  --script-recovery-mode <mode>  Script recovery mode: none | recovered | stubs-for-missing | stubs-only");
+            stdout.WriteLine("  --generate-stubs               Generate compilable structural MonoBehaviour stubs for missing scripts");
+            stdout.WriteLine("  --il2cpp-dummy-dir <dir>       IL2CPP DummyDll directory for structural MonoBehaviour field extraction");
+            stdout.WriteLine("  --validate-ui-resolutions      Validate exported Canvas/TextMeshPro layouts across multi-resolution matrix");
+            stdout.WriteLine("  --verify-unity-editor          Verify exported Unity project via Unity Editor batchmode or honest offline audit");
+            stdout.WriteLine("  --unity-editor-exe <path>      Explicit Unity Editor binary path for --verify-unity-editor");
+            stdout.WriteLine("  --roundtrip-report <file.json> Write UnityReconstructionIntegrityReport JSON after verification");
             stdout.WriteLine("  --no-ui                        Disable UI Canvas component export in unity-project/prefab");
             stdout.WriteLine("  --no-particles                 Disable ParticleSystem component export in unity-project/prefab");
             stdout.WriteLine("  --no-cameras-lights            Exclude Camera and Light components in glb/gltf");
@@ -115,6 +127,13 @@ namespace AssetStudio.CLI
             SceneLodExportMode lodMode = SceneLodExportMode.Lod0Only;
             UnityProjectRenderPipelineMode renderPipelineMode = UnityProjectRenderPipelineMode.BuiltIn;
             UnityTerrainExportMode terrainExportMode = UnityTerrainExportMode.ConvertedMesh;
+            UnityProjectScriptRecoveryMode scriptRecoveryMode = UnityProjectScriptRecoveryMode.None;
+            bool generateStubs = false;
+            string? il2CppDummyDir = null;
+            bool validateUiResolutions = false;
+            bool verifyUnityEditor = false;
+            string? unityEditorExe = null;
+            string? roundtripReportPath = null;
             bool exportUi = true;
             bool exportParticles = true;
             bool exportPhysics = false;
@@ -288,6 +307,47 @@ namespace AssetStudio.CLI
                 {
                     exportPhysics = true;
                 }
+                else if (string.Equals(arg, "--script-recovery-mode", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? rawRecoveryMode)
+                        || !TryParseScriptRecoveryMode(rawRecoveryMode!, out scriptRecoveryMode))
+                    {
+                        return CliRunner.InvalidArg(stderr, $"Unsupported --script-recovery-mode '{rawRecoveryMode}'. Supported: none, recovered, stubs-for-missing, stubs-only.");
+                    }
+                }
+                else if (string.Equals(arg, "--generate-stubs", StringComparison.Ordinal))
+                {
+                    generateStubs = true;
+                }
+                else if (string.Equals(arg, "--il2cpp-dummy-dir", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out il2CppDummyDir) || string.IsNullOrWhiteSpace(il2CppDummyDir))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                }
+                else if (string.Equals(arg, "--validate-ui-resolutions", StringComparison.Ordinal))
+                {
+                    validateUiResolutions = true;
+                }
+                else if (string.Equals(arg, "--verify-unity-editor", StringComparison.Ordinal))
+                {
+                    verifyUnityEditor = true;
+                }
+                else if (string.Equals(arg, "--unity-editor-exe", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out unityEditorExe) || string.IsNullOrWhiteSpace(unityEditorExe))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                }
+                else if (string.Equals(arg, "--roundtrip-report", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out roundtripReportPath) || string.IsNullOrWhiteSpace(roundtripReportPath))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                }
                 else if (string.Equals(arg, "--no-ui", StringComparison.Ordinal))
                 {
                     exportUi = false;
@@ -415,6 +475,26 @@ namespace AssetStudio.CLI
             if (exportPhysics)
             {
                 reportOptions["includePhysics"] = "true";
+            }
+            if (scriptRecoveryMode != UnityProjectScriptRecoveryMode.None)
+            {
+                reportOptions["scriptRecoveryMode"] = scriptRecoveryMode.ToString();
+            }
+            if (generateStubs)
+            {
+                reportOptions["generateStubs"] = "true";
+            }
+            if (!string.IsNullOrWhiteSpace(il2CppDummyDir))
+            {
+                reportOptions["il2cppDummyDir"] = il2CppDummyDir;
+            }
+            if (validateUiResolutions)
+            {
+                reportOptions["validateUiResolutions"] = "true";
+            }
+            if (verifyUnityEditor)
+            {
+                reportOptions["verifyUnityEditor"] = "true";
             }
             if (additiveSceneInputs.Count > 0)
             {
@@ -919,6 +999,11 @@ namespace AssetStudio.CLI
                                 ExportUiComponents = exportUi,
                                 ExportParticleSystems = exportParticles,
                                 ExportPhysicsComponents = exportPhysics,
+                                ScriptRecoveryMode = scriptRecoveryMode,
+                                GenerateMonoBehaviourStubs = generateStubs,
+                                Il2CppDummyDllDirectory = il2CppDummyDir,
+                                ManagedAssembliesDirectory = assembliesDir,
+                                ValidateMultiResolutionUi = validateUiResolutions,
                                 TargetLodLevel = lodMode == SceneLodExportMode.Lod0Only ? 0 : null,
                                 AlsoBuildUnityPackage = buildPackage,
                                 UnityPackageOutputPath = packageOutPath,
@@ -1059,6 +1144,75 @@ namespace AssetStudio.CLI
                             successTextLine = isPackageOnly && !string.IsNullOrWhiteSpace(packageOutPath)
                                 ? $"Exported Unity package to {packageOutPath}"
                                 : $"Exported Unity project to {projectDir}";
+
+                            if (unityResult.Success
+                                && !isPackageOnly
+                                && (verifyUnityEditor || !string.IsNullOrWhiteSpace(roundtripReportPath)))
+                            {
+                                var roundtripService = new UnityEditorRoundtripAutomationService();
+                                var integrityReport = roundtripService.RunRoundtripVerification(
+                                    new UnityEditorRoundtripOptions
+                                    {
+                                        ProjectDirectory = projectDir,
+                                        ExplicitUnityEditorPath = unityEditorExe,
+                                        ReportOutputPath = roundtripReportPath,
+                                        AllowOfflineValidationWhenEditorUnavailable = true,
+                                        ValidateCSharpStubCompilation = true,
+                                        ValidateMultiResolutionUi = true
+                                    },
+                                    cancellationToken);
+
+                                reportOptions["roundtripStatus"] = integrityReport.EditorExecutionStatus.ToString();
+                                reportOptions["roundtripPassed"] = integrityReport.Passed ? "true" : "false";
+                                if (!string.IsNullOrWhiteSpace(roundtripReportPath))
+                                {
+                                    reportOptions["roundtripReport"] = Path.GetFullPath(roundtripReportPath);
+                                }
+                                successTextLine = $"{successTextLine} ({integrityReport.SummaryMessage})";
+
+                                if (!integrityReport.Passed)
+                                {
+                                    var diags = report.Diagnostics != null
+                                        ? new List<ExportDiagnostic>(report.Diagnostics)
+                                        : new List<ExportDiagnostic>();
+                                    foreach (var loss in integrityReport.LossRegister)
+                                    {
+                                        if (!string.Equals(loss.Severity, "Error", StringComparison.OrdinalIgnoreCase)) continue;
+                                        diags.Add(new ExportDiagnostic
+                                        {
+                                            Severity = ExportDiagnosticSeverity.Error,
+                                            Outcome = ExportItemOutcome.Failed,
+                                            Code = loss.Code,
+                                            AssetType = loss.LossCategory.ToString(),
+                                            AssetName = loss.AssetPath,
+                                            Message = loss.Message
+                                        });
+                                    }
+
+                                    report = new ExportReport
+                                    {
+                                        SchemaVersion = report.SchemaVersion,
+                                        Operation = report.Operation,
+                                        Status = ExportOutcomeStatus.Failed,
+                                        ExporterVersion = report.ExporterVersion,
+                                        CommitHash = report.CommitHash,
+                                        BuildChannel = report.BuildChannel,
+                                        TimestampUtc = report.TimestampUtc,
+                                        ElapsedMs = sw.ElapsedMilliseconds,
+                                        InputPath = report.InputPath,
+                                        OutputDirectory = report.OutputDirectory,
+                                        DryRun = report.DryRun,
+                                        Options = report.Options,
+                                        ExportedCount = report.ExportedCount,
+                                        SkippedCount = report.SkippedCount,
+                                        PartialCount = report.PartialCount,
+                                        FailedCount = Math.Max(1, report.FailedCount + 1),
+                                        CancelledCount = report.CancelledCount,
+                                        MissingDependencies = report.MissingDependencies,
+                                        Diagnostics = diags
+                                    };
+                                }
+                            }
                         }
                         finally
                         {
@@ -1533,6 +1687,195 @@ namespace AssetStudio.CLI
                     return true;
                 default:
                     mode = UnityTerrainExportMode.ConvertedMesh;
+                    return false;
+            }
+        }
+
+        public static void PrintUnityRoundtripHelp(TextWriter stdout)
+        {
+            stdout.WriteLine("AssetStudio.CLI unity-roundtrip - Verify reconstructed Unity projects (Built-in, URP, HDRP) via Unity Editor batchmode or honest offline audit");
+            stdout.WriteLine("Usage:");
+            stdout.WriteLine($"  AssetStudio.CLI {UnityRoundtripUsage}");
+            stdout.WriteLine();
+            stdout.WriteLine("Options:");
+            stdout.WriteLine("  --unity-editor-exe <path>      Explicit Unity Editor binary path");
+            stdout.WriteLine("  --report <file.json>           Write UnityReconstructionIntegrityReport JSON to file");
+            stdout.WriteLine("  --require-editor               Fail instead of running offline validation if Unity Editor is not installed");
+            stdout.WriteLine("  --no-stub-compile-check        Skip dotnet compilation check for exported C# scripts/stubs");
+            stdout.WriteLine("  --no-ui-validation             Skip multi-resolution Canvas/TextMeshPro layout validation");
+            stdout.WriteLine("  --skip-auto-discovery          Do not auto-discover Unity Editor installations");
+            stdout.WriteLine("  --format text|json | --json    Write pure UnityReconstructionIntegrityReport JSON to stdout");
+            stdout.WriteLine("Exit codes: 0=passed, 1=failed/error, 2=invalid arguments, 130=cancelled.");
+        }
+
+        public static int RunUnityRoundtrip(
+            string[] args,
+            TextWriter stdout,
+            TextWriter stderr,
+            CancellationToken cancellationToken)
+        {
+            string? projectDir = null;
+            string? unityEditorExe = null;
+            string? reportPath = null;
+            bool requireEditor = false;
+            bool validateStubCompile = true;
+            bool validateUi = true;
+            bool skipAutoDiscovery = false;
+            bool jsonStdout = false;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string arg = args[i];
+                if (string.Equals(arg, "--unity-editor-exe", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out unityEditorExe) || string.IsNullOrWhiteSpace(unityEditorExe))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                }
+                else if (string.Equals(arg, "--report", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out reportPath) || string.IsNullOrWhiteSpace(reportPath))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                }
+                else if (string.Equals(arg, "--require-editor", StringComparison.Ordinal))
+                {
+                    requireEditor = true;
+                }
+                else if (string.Equals(arg, "--no-stub-compile-check", StringComparison.Ordinal))
+                {
+                    validateStubCompile = false;
+                }
+                else if (string.Equals(arg, "--no-ui-validation", StringComparison.Ordinal))
+                {
+                    validateUi = false;
+                }
+                else if (string.Equals(arg, "--skip-auto-discovery", StringComparison.Ordinal))
+                {
+                    skipAutoDiscovery = true;
+                }
+                else if (string.Equals(arg, "--json", StringComparison.Ordinal))
+                {
+                    jsonStdout = true;
+                }
+                else if (string.Equals(arg, "--format", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? rawFmt))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                    if (string.Equals(rawFmt, "json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        jsonStdout = true;
+                    }
+                    else if (string.Equals(rawFmt, "text", StringComparison.OrdinalIgnoreCase))
+                    {
+                        jsonStdout = false;
+                    }
+                    else
+                    {
+                        return CliRunner.InvalidArg(stderr, $"Unsupported --format '{rawFmt}'. Supported: text, json.");
+                    }
+                }
+                else if (arg.StartsWith('-'))
+                {
+                    return CliRunner.InvalidArg(stderr, $"Unknown option '{arg}' for '{UnityRoundtripCommandName}'.");
+                }
+                else if (projectDir == null)
+                {
+                    projectDir = arg;
+                }
+                else
+                {
+                    return CliRunner.InvalidArg(stderr, $"Unexpected positional argument '{arg}' for '{UnityRoundtripCommandName}'.");
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(projectDir))
+            {
+                return CliRunner.InvalidArg(stderr, $"Missing required <unity-project-dir> argument for '{UnityRoundtripCommandName}'.");
+            }
+
+            if (!Directory.Exists(projectDir))
+            {
+                stderr.WriteLine($"Error: Unity project directory does not exist: '{projectDir}'.");
+                return CliRunner.ExitRuntimeError;
+            }
+
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var service = new UnityEditorRoundtripAutomationService();
+                var integrityReport = service.RunRoundtripVerification(
+                    new UnityEditorRoundtripOptions
+                    {
+                        ProjectDirectory = projectDir,
+                        ExplicitUnityEditorPath = unityEditorExe,
+                        ReportOutputPath = reportPath,
+                        AllowOfflineValidationWhenEditorUnavailable = !requireEditor,
+                        ValidateCSharpStubCompilation = validateStubCompile,
+                        ValidateMultiResolutionUi = validateUi,
+                        SkipAutoDiscovery = skipAutoDiscovery
+                    },
+                    cancellationToken);
+
+                if (jsonStdout)
+                {
+                    stdout.WriteLine(integrityReport.ToJson());
+                }
+                else
+                {
+                    stdout.WriteLine(integrityReport.SummaryMessage);
+                    if (integrityReport.LossRegister.Count > 0)
+                    {
+                        foreach (var loss in integrityReport.LossRegister)
+                        {
+                            stdout.WriteLine($"  [{loss.LossCategory}/{loss.Severity}] {loss.Code}: {loss.Message} ({loss.AssetPath})");
+                        }
+                    }
+                }
+
+                return integrityReport.Passed ? CliRunner.ExitSuccess : CliRunner.ExitRuntimeError;
+            }
+            catch (OperationCanceledException)
+            {
+                stderr.WriteLine("Unity roundtrip verification cancelled.");
+                return CliRunner.ExitCancelled;
+            }
+            catch (Exception ex)
+            {
+                stderr.WriteLine($"Error verifying Unity project '{projectDir}': {ex.Message}");
+                return CliRunner.ExitRuntimeError;
+            }
+        }
+
+        private static bool TryParseScriptRecoveryMode(string raw, out UnityProjectScriptRecoveryMode mode)
+        {
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "none":
+                case "off":
+                    mode = UnityProjectScriptRecoveryMode.None;
+                    return true;
+                case "recovered":
+                case "recovered-only":
+                case "recoveredonly":
+                    mode = UnityProjectScriptRecoveryMode.RecoveredOnly;
+                    return true;
+                case "stubs-for-missing":
+                case "stubsformissing":
+                case "missing-stubs":
+                    mode = UnityProjectScriptRecoveryMode.StubsForMissing;
+                    return true;
+                case "stubs-only":
+                case "stubsonly":
+                case "stubs":
+                    mode = UnityProjectScriptRecoveryMode.StubsOnly;
+                    return true;
+                default:
+                    mode = UnityProjectScriptRecoveryMode.None;
                     return false;
             }
         }
