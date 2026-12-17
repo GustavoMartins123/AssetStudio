@@ -1584,13 +1584,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearBindings();
         }
 
-        private static void SwizzleBgraToRgbaInPlace(byte[] pixels)
-        {
-            for (int i = 0; i + 3 < pixels.Length; i += 4)
-            {
-                (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
-            }
-        }
+        private static void SwizzleBgraToRgbaInPlace(byte[] pixels) =>
+            Texture2DConverter.SwizzleRgbaBgra(pixels, pixels);
 
         private ShaderPreviewRenderer.GpuTexture CreateSolidInternalTexture2D(byte r, byte g, byte b, byte a, int wrapMode)
         {

@@ -775,6 +775,38 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         Assert.Equal(255, frame.RgbaPixels[center + 3]);
     }
 
+    [Fact]
+    public void DrawVertices_UsesBoundVertexStreamWithoutAnIndexBuffer()
+    {
+        using var device = new OpenGlPreviewDevice(forceSoftware: null);
+        using var context = device.EnterContextScope();
+        const int size = 32;
+        var (vertices, _) = CreateFullscreenQuadBuffers(device);
+        var target = device.CreateTexture(new PreviewTextureDesc(size, size, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        var pipeline = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            Vertex: new ShaderPreviewStage(TestDxbc.BuildFullscreenQuadVs(), [], []),
+            Fragment: new ShaderPreviewStage(TestDxbc.BuildConstantColorPs(1f, 0f, 0f, 1f), [], []),
+            State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.Off, ZWrite = false },
+            VertexAttributes: FullscreenQuadAttributes,
+            VertexStride: QuadVertexStride));
+        device.ClearColor(target, NumericsVector4.Zero);
+        device.SetRenderPass(new PreviewRenderPassDesc(target, default, pipeline, 0, 0, size, size));
+        device.SetVertexStreams([new(vertices, QuadVertexStride)], default);
+        device.DrawVertices(3);
+
+        byte[] pixels = device.ReadPixels(target, size, size, PreviewTextureFormat.Rgba8Unorm);
+        int redPixels = 0;
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            if (pixels[i] == 255) redPixels++;
+        }
+        Assert.InRange(redPixels, size * (size - 1) / 2, size * (size + 1) / 2);
+
+        device.SetVertexStreams([], default);
+        Assert.Throws<InvalidOperationException>(() => device.DrawVertices(3));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

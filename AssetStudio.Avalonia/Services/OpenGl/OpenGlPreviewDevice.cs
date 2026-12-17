@@ -1399,7 +1399,7 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawVertices.");
         ApplyGraphicsBindings(pipeline);
-        _gl.BindVertexArray(_emptyVao);
+        BindPipelineVao(pipeline, indexBuffer: null);
         PrepareTopology(_activeTopology, pipeline.Translated.TessellationControlPoints);
         _gl.DrawArrays(MapTopology(_activeTopology), 0, vertexCount);
         _gl.BindVertexArray(0);
@@ -1837,20 +1837,21 @@ internal sealed unsafe class OpenGlPreviewDevice : IShaderPreviewDevice
         throw new NotSupportedException("Append buffers cannot be bound as GL 4.1 texture buffers.");
     }
 
-    private void BindPipelineVao(GlGraphicsPipelineResource pipeline, GlBufferResource ib)
+    private void BindPipelineVao(GlGraphicsPipelineResource pipeline, GlBufferResource? indexBuffer)
     {
         _gl.BindVertexArray(pipeline.Vao);
-        _gl.BindBuffer(GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER, ib.GlBuffer);
+        if (indexBuffer != null)
+        {
+            _gl.BindBuffer(GlDispatchTable.GL_ELEMENT_ARRAY_BUFFER, indexBuffer.GlBuffer);
+        }
 
         uint lastArrayBuffer = 0;
         foreach (var attr in pipeline.VertexAttributes)
         {
-            int streamIndex = (uint)attr.InputSlot < (uint)_boundVertexStreamCount ? attr.InputSlot : 0;
-            var stream = _boundVertexStreams[streamIndex];
-            if (stream.Buffer == null)
+            if ((uint)attr.InputSlot >= (uint)_boundVertexStreamCount ||
+                _boundVertexStreams[attr.InputSlot] is not { Buffer: not null } stream)
             {
-                _gl.DisableVertexAttribArray((uint)attr.Location);
-                continue;
+                throw new InvalidOperationException($"No vertex buffer is bound to input slot {attr.InputSlot}.");
             }
 
             if (stream.Stride == 0)

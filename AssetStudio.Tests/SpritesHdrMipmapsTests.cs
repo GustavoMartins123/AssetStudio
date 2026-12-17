@@ -662,6 +662,49 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void HdrTextureExporter_DecodesSixteenBitUnormFormatsWithoutPrecisionLoss()
+        {
+            const ushort r = 0x1234;
+            const ushort g = 0xABCD;
+            const ushort b = 0x4567;
+            const ushort a = 0xFEDC;
+            const float scale = 1f / ushort.MaxValue;
+
+            var rgBytes = new byte[4];
+            BinaryPrimitives.WriteUInt16LittleEndian(rgBytes.AsSpan(0, 2), r);
+            BinaryPrimitives.WriteUInt16LittleEndian(rgBytes.AsSpan(2, 2), g);
+            var rg = CreateSyntheticTexture(1, 1, TextureFormat.RG32, new ResourceReader(rgBytes), 214);
+            Assert.True(HdrTextureExporter.TryDecodeLinearRgbaFloat(rg, out var decodedRg, out _, out _, flipVertical: false));
+            Assert.Equal(r * scale, decodedRg[0], precision: 6);
+            Assert.Equal(g * scale, decodedRg[1], precision: 6);
+            Assert.Equal(0f, decodedRg[2]);
+            Assert.Equal(1f, decodedRg[3]);
+
+            var rgbBytes = new byte[6];
+            BinaryPrimitives.WriteUInt16LittleEndian(rgbBytes.AsSpan(0, 2), r);
+            BinaryPrimitives.WriteUInt16LittleEndian(rgbBytes.AsSpan(2, 2), g);
+            BinaryPrimitives.WriteUInt16LittleEndian(rgbBytes.AsSpan(4, 2), b);
+            var rgb = CreateSyntheticTexture(1, 1, TextureFormat.RGB48, new ResourceReader(rgbBytes), 215);
+            Assert.True(HdrTextureExporter.TryDecodeLinearRgbaFloat(rgb, out var decodedRgb, out _, out _, flipVertical: false));
+            Assert.Equal(r * scale, decodedRgb[0], precision: 6);
+            Assert.Equal(g * scale, decodedRgb[1], precision: 6);
+            Assert.Equal(b * scale, decodedRgb[2], precision: 6);
+            Assert.Equal(1f, decodedRgb[3]);
+
+            var rgbaBytes = new byte[8];
+            BinaryPrimitives.WriteUInt16LittleEndian(rgbaBytes.AsSpan(0, 2), r);
+            BinaryPrimitives.WriteUInt16LittleEndian(rgbaBytes.AsSpan(2, 2), g);
+            BinaryPrimitives.WriteUInt16LittleEndian(rgbaBytes.AsSpan(4, 2), b);
+            BinaryPrimitives.WriteUInt16LittleEndian(rgbaBytes.AsSpan(6, 2), a);
+            var rgba = CreateSyntheticTexture(1, 1, TextureFormat.RGBA64, new ResourceReader(rgbaBytes), 216);
+            Assert.True(HdrTextureExporter.TryDecodeLinearRgbaFloat(rgba, out var decodedRgba, out _, out _, flipVertical: false));
+            Assert.Equal(r * scale, decodedRgba[0], precision: 6);
+            Assert.Equal(g * scale, decodedRgba[1], precision: 6);
+            Assert.Equal(b * scale, decodedRgba[2], precision: 6);
+            Assert.Equal(a * scale, decodedRgba[3], precision: 6);
+        }
+
+        [Fact]
         public void HdrTextureExporter_WriteExr_HalfAndFloat32_RoundTripsWithHeaderValidation()
         {
             const int width = 3;
