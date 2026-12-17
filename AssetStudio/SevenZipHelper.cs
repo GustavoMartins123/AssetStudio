@@ -50,6 +50,18 @@ namespace AssetStudio
                 newOutStream.Dispose();
                 throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
             }
+            catch
+            {
+                newOutStream.Dispose();
+                throw;
+            }
+
+            if (newOutStream.Length != outSize)
+            {
+                long actualLength = newOutStream.Length;
+                newOutStream.Dispose();
+                throw new InvalidDataException($"LZMA decompression wrote {actualLength} bytes, expected {outSize} bytes.");
+            }
 
             newOutStream.Position = 0;
             return newOutStream;

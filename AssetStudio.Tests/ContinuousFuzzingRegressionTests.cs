@@ -135,6 +135,32 @@ namespace AssetStudio.Tests
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.True(ex == null || ex is InvalidDataException or EndOfStreamException, ex?.ToString());
             Assert.True(allocated < StrictAllocationBudget, $"LZMA window bomb allocated {allocated:N0} bytes.");
+
+            // Truncated 10-byte LZMA payload whose RangeCoderBit EOF previously synthesized infinite 0xFF bytes,
+            // looping rep0 CopyBlock(0, 273) until hitting 2 GiB OOM on both StreamDecompress overloads.
+            byte[] truncatedBlock = { 0x5D, 0x00, 0x00, 0x00, 0x40, 0x00, 0x7F, 0xFF, 0xFB, 0xFF };
+            byte[] truncatedAlone = new byte[5 + 8 + 5];
+            truncatedBlock.AsSpan(0, 5).CopyTo(truncatedAlone);
+            BinaryPrimitives.WriteInt64LittleEndian(truncatedAlone.AsSpan(5, 8), int.MaxValue);
+            truncatedBlock.AsSpan(5, 5).CopyTo(truncatedAlone.AsSpan(13));
+
+            long beforeAlone = GC.GetAllocatedBytesForCurrentThread();
+            using (var aloneMs = new MemoryStream(truncatedAlone, writable: false))
+            {
+                Assert.Throws<EndOfStreamException>(() => SevenZipHelper.StreamDecompress(aloneMs));
+            }
+            long allocAlone = GC.GetAllocatedBytesForCurrentThread() - beforeAlone;
+            Assert.True(allocAlone < 1024 * 1024, $"Truncated LZMA-alone EOF bomb allocated {allocAlone:N0} bytes.");
+
+            long beforeBlock = GC.GetAllocatedBytesForCurrentThread();
+            using (var blockIn = new MemoryStream(truncatedBlock, writable: false))
+            using (var blockOut = new MemoryStream())
+            {
+                Assert.Throws<EndOfStreamException>(() =>
+                    SevenZipHelper.StreamDecompress(blockIn, blockOut, truncatedBlock.Length, int.MaxValue));
+            }
+            long allocBlock = GC.GetAllocatedBytesForCurrentThread() - beforeBlock;
+            Assert.True(allocBlock < 1024 * 1024, $"Truncated LZMA block EOF bomb allocated {allocBlock:N0} bytes.");
         }
 
         [Fact]

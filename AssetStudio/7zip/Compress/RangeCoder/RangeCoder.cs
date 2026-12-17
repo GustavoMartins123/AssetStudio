@@ -10,7 +10,7 @@ namespace SevenZip.Compression.RangeCoder
 		// public Buffer.InBuffer Stream = new Buffer.InBuffer(1 << 16);
 		public System.IO.Stream? Stream;
 
-		private byte ReadByteChecked()
+		internal byte ReadByteChecked()
 		{
 			int next = Stream!.ReadByte();
 			if (next < 0)
