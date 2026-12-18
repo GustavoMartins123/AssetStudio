@@ -10,6 +10,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Editing;
 using UnityObject = AssetStudio.Object;
 
@@ -471,6 +472,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _lastJournalPath = string.Empty;
         private string _lastBackupDirectory = string.Empty;
         private string _lastWrittenOutputPath = string.Empty;
+        private StructuredEndToEndVerificationReport? _lastVisualVerificationReport;
+        private string _visualVerificationSummary = "Run End-to-End Verification to capture live preview, write a verified copy, and check post-reopen visual parity.";
 
         // Journals & recovery
         private TransactionJournalRowViewModel? _selectedJournal;
@@ -531,6 +534,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             PreviewImpactCommand = new AsyncRelayCommand(ct => PreviewImpactAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
             ExecuteCommitCommand = new AsyncRelayCommand(ct => ExecuteCommitAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
+            RunEndToEndVerificationCommand = new AsyncRelayCommand(ct => RunEndToEndVerificationAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
             ExecuteNoOpRepackCommand = new AsyncRelayCommand(ct => ExecuteNoOpRepackAsync(ct), () => !IsBusy && IsProbed && CanRepackOrCommitCurrentContainer());
 
             RefreshJournalsCommand = new RelayCommand(RefreshJournals, () => !IsBusy);
@@ -616,6 +620,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand PreviewImpactCommand { get; }
 
         public AsyncRelayCommand ExecuteCommitCommand { get; }
+
+        public AsyncRelayCommand RunEndToEndVerificationCommand { get; }
 
         public AsyncRelayCommand ExecuteNoOpRepackCommand { get; }
 
@@ -1215,6 +1221,31 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             get => _lastWrittenOutputPath;
             private set => SetProperty(ref _lastWrittenOutputPath, value);
+        }
+
+        public StructuredEndToEndVerificationReport? LastVisualVerificationReport
+        {
+            get => _lastVisualVerificationReport;
+            private set
+            {
+                if (SetProperty(ref _lastVisualVerificationReport, value))
+                {
+                    OnPropertyChanged(nameof(HasVisualVerificationReport));
+                    OnPropertyChanged(nameof(VisualVerificationBadgeText));
+                }
+            }
+        }
+
+        public bool HasVisualVerificationReport => _lastVisualVerificationReport != null;
+
+        public string VisualVerificationBadgeText => _lastVisualVerificationReport == null
+            ? "NOT RUN"
+            : (_lastVisualVerificationReport.Passed ? "PARITY OK" : "DIVERGENCE");
+
+        public string VisualVerificationSummary
+        {
+            get => _visualVerificationSummary;
+            private set => SetProperty(ref _visualVerificationSummary, value);
         }
 
         public TransactionJournalRowViewModel? SelectedJournal
@@ -2016,6 +2047,86 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             return await ExecuteVerifiedCopyCommitAsync(cancellationToken).ConfigureAwait(true);
+        }
+
+        public async Task<StructuredEndToEndVerificationReport?> RunEndToEndVerificationAsync(
+            CancellationToken cancellationToken = default)
+        {
+            if (!IsProbed || string.IsNullOrWhiteSpace(ContainerFilePath) || !File.Exists(ContainerFilePath))
+            {
+                VisualVerificationSummary = "Probe a valid container before running end-to-end verification.";
+                StatusMessage = VisualVerificationSummary;
+                return null;
+            }
+
+            string sourcePath = Path.GetFullPath(ContainerFilePath.Trim());
+            if (string.IsNullOrWhiteSpace(OutputCopyPath))
+            {
+                OutputCopyPath = BuildDefaultOutputCopyPath(sourcePath);
+            }
+
+            string outputPath = Path.GetFullPath(OutputCopyPath.Trim());
+            if (string.Equals(sourcePath, outputPath, SafePathValidator.PathComparison))
+            {
+                VisualVerificationSummary = "Verified copy output path must differ from source container path.";
+                StatusMessage = VisualVerificationSummary;
+                return null;
+            }
+
+            IsBusy = true;
+            try
+            {
+                var coalesced = GetCoalescedCommands();
+                UnityFsCompressionMode? targetCompression = ResolveTargetBundleCompression();
+                string? outputDir = Path.GetDirectoryName(outputPath);
+                string stem = Path.GetFileNameWithoutExtension(outputPath);
+                string backupPath = Path.Combine(outputDir ?? ".", stem + ".backup" + Path.GetExtension(sourcePath));
+                string manifestPath = Path.Combine(outputDir ?? ".", stem + ".rollback.json");
+                string packagePath = Path.Combine(outputDir ?? ".", stem + ".asmod");
+
+                var options = new StructuredEndToEndVerificationOptions(
+                    SourceContainerPath: sourcePath,
+                    OutputCopyPath: outputPath,
+                    StagedCommands: coalesced,
+                    PreviewFrameSize: 64,
+                    BundleCompression: targetCompression,
+                    BackupFilePath: backupPath,
+                    RollbackManifestPath: manifestPath,
+                    PatchPackagePath: packagePath,
+                    CapabilityRegistry: _capabilityRegistry);
+
+                var report = await Task.Run(
+                    () => StructuredLiveVisualVerificationService.RunEndToEndVerification(options, cancellationToken),
+                    cancellationToken).ConfigureAwait(true);
+
+                LastVisualVerificationReport = report;
+                VisualVerificationSummary = report.Summary;
+                LastWrittenOutputPath = report.OutputCopyPath;
+                if (report.RoundTripReport != null)
+                {
+                    ApplyVerificationReport(report.RoundTripReport);
+                }
+
+                StatusMessage = report.Summary;
+                return report;
+            }
+            catch (OperationCanceledException)
+            {
+                VisualVerificationSummary = "End-to-end verification canceled.";
+                StatusMessage = VisualVerificationSummary;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                LastVisualVerificationReport = null;
+                VisualVerificationSummary = $"End-to-end verification failed: {ex.Message}";
+                StatusMessage = VisualVerificationSummary;
+                return null;
+            }
+            finally
+            {
+                IsBusy = false;
+            }
         }
 
         public void RefreshJournals()
@@ -3195,6 +3306,7 @@ namespace AssetStudio.Avalonia.ViewModels
             RedoStagedEditCommand.NotifyCanExecuteChanged();
             PreviewImpactCommand.NotifyCanExecuteChanged();
             ExecuteCommitCommand.NotifyCanExecuteChanged();
+            RunEndToEndVerificationCommand.NotifyCanExecuteChanged();
             ExecuteNoOpRepackCommand.NotifyCanExecuteChanged();
             RefreshJournalsCommand.NotifyCanExecuteChanged();
             RecoverIncompleteJournalsCommand.NotifyCanExecuteChanged();
@@ -3410,7 +3522,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            if (node.m_Type is "TypelessData" or "map"
+            if (StructuredTypeContractBuilder.IsUnsupportedContainerType(node.m_Type)
                 || StructuredTypeContractBuilder.IsManagedReferenceType(node.m_Type))
             {
                 i = nodeEnd - 1;
@@ -3492,7 +3604,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            if (elemNode.m_Type is "TypelessData" or "map"
+            if (StructuredTypeContractBuilder.IsUnsupportedContainerType(elemNode.m_Type)
                 || StructuredTypeContractBuilder.IsManagedReferenceType(elemNode.m_Type))
             {
                 return;
@@ -3517,6 +3629,23 @@ namespace AssetStudio.Avalonia.ViewModels
                         string nestedPath = string.Create(CultureInfo.InvariantCulture, $"{elemPath}[{idx}]");
                         ExtractArrayElement(nodes, nextSibling, nestedElemIdx, nestedPath, nestedList[idx], output, depth + 1);
                     }
+                }
+                return;
+            }
+
+            if (elemValue is KeyValuePair<object, object> kvp
+                && elemNode.m_Type == "pair"
+                && elemNodeIdx + 1 < elemEnd)
+            {
+                int firstIdx = elemNodeIdx + 1;
+                int secondIdx = firstIdx < elemEnd ? nextSibling[firstIdx] : elemEnd;
+                if (firstIdx < elemEnd && string.Equals(nodes[firstIdx].m_Name, "first", StringComparison.Ordinal))
+                {
+                    ExtractArrayElement(nodes, nextSibling, firstIdx, $"{elemPath}.first", kvp.Key, output, depth + 1);
+                }
+                if (secondIdx < elemEnd && string.Equals(nodes[secondIdx].m_Name, "second", StringComparison.Ordinal))
+                {
+                    ExtractArrayElement(nodes, nextSibling, secondIdx, $"{elemPath}.second", kvp.Value, output, depth + 1);
                 }
                 return;
             }

@@ -330,16 +330,15 @@ namespace AssetStudio.Avalonia.Services
             }
 
             var segments = new Stack<string>();
+            var visited = new HashSet<GameObjectNode>(ReferenceEqualityComparer.Instance);
             var current = node;
-            var guard = 0;
-            while (current != null && guard < 256)
+            while (current != null && visited.Add(current))
             {
                 if (!string.IsNullOrWhiteSpace(current.Name))
                 {
                     segments.Push(current.Name);
                 }
                 current = current.Parent;
-                guard++;
             }
 
             return string.Join(" / ", segments);

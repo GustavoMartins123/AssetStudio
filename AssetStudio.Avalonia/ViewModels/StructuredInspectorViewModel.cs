@@ -318,6 +318,9 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public string OwningGameObjectLabel => _document.OwningGameObject != null
         ? $"GameObject: {_document.OwningGameObject.Name}"
         : string.Empty;
+    public IReadOnlyList<AssetReferenceItem> SiblingComponents => _document.SiblingComponents;
+    public bool HasSiblingComponents => _document.HasSiblingComponents;
+    public string SiblingComponentsHeader => $"Sibling Components ({_document.SiblingComponents.Count.ToString("N0", CultureInfo.InvariantCulture)})";
     public IReadOnlyList<AssetReferenceItem> LinkedMaterials => _document.LinkedMaterials;
     public bool HasLinkedMaterials => _document.HasLinkedMaterials;
     public IReadOnlyList<AssetReferenceItem> OutgoingDependencies => _document.OutgoingDependencies;
@@ -326,7 +329,7 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
     public IReadOnlyList<AssetReferenceItem> IncomingConsumers => _document.IncomingConsumers;
     public bool HasIncomingConsumers => _document.HasIncomingConsumers;
     public string IncomingConsumersHeader => $"Used By ({_document.IncomingConsumers.Count.ToString("N0", CultureInfo.InvariantCulture)})";
-    public bool HasReferenceGraphLinks => _document.HasOutgoingDependencies || _document.HasIncomingConsumers || _document.HasLinkedMaterials;
+    public bool HasReferenceGraphLinks => _document.HasOutgoingDependencies || _document.HasIncomingConsumers || _document.HasLinkedMaterials || _document.HasSiblingComponents;
     public bool IsDocumentEditable => _document.IsEditable;
     public string EditSupportBadgeText => _document.EditableFieldCount > 0
         ? $"{_document.EditSupportLevel} • {_document.EditableFieldCount.ToString("N0", CultureInfo.InvariantCulture)} editable"
@@ -560,6 +563,9 @@ public sealed class StructuredInspectorViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(OwningGameObject));
         OnPropertyChanged(nameof(HasOwningGameObject));
         OnPropertyChanged(nameof(OwningGameObjectLabel));
+        OnPropertyChanged(nameof(SiblingComponents));
+        OnPropertyChanged(nameof(HasSiblingComponents));
+        OnPropertyChanged(nameof(SiblingComponentsHeader));
         OnPropertyChanged(nameof(LinkedMaterials));
         OnPropertyChanged(nameof(HasLinkedMaterials));
         OnPropertyChanged(nameof(OutgoingDependencies));

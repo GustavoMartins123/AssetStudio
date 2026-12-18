@@ -189,7 +189,10 @@ public static class StructuredTypeContractBuilder
     }
 
     public static bool IsUnsupportedContainerType(string? typeName) =>
-        typeName is "TypelessData" or "map";
+        typeName is "TypelessData";
+
+    public static bool IsMapContainerType(string? typeName) =>
+        typeName is "map";
 
     public static void ValidateTypeTreeIntegrity(
         TypeTree? typeTree,
@@ -379,6 +382,19 @@ public static class StructuredTypeContractBuilder
             return false;
         }
 
+        // Typed Unity map/Array/pair container: accept only when Array -> (int size, pair data { first, second }) is explicit and well-formed.
+        if (IsMapContainerType(node.m_Type))
+        {
+            if (nodeIndex + 1 >= nodeEnd || nodes[nodeIndex + 1].m_Type != "Array")
+            {
+                rejection = new StructuredContractRejection(
+                    "CONTRACT_MALFORMED_MAP",
+                    $"Map container '{fieldPath}' is missing its explicit Array/pair layout.",
+                    fieldPath);
+                return false;
+            }
+        }
+
         if (IsPPtrType(node.m_Type))
         {
             if (!TryInspectPPtrContract(nodes, nextSibling, nodeIndex, out int pathIdByteSize, out bool fileIdAlign, out bool pathIdAlign, out string pptrError))
@@ -475,6 +491,27 @@ public static class StructuredTypeContractBuilder
                     $"Array container '{fieldPath}' must declare an int/SInt32 size followed by a single element node.",
                     fieldPath);
                 return false;
+            }
+
+            if (IsMapContainerType(node.m_Type))
+            {
+                var pairNode = nodes[elemIdx];
+                int pairEnd = nextSibling[elemIdx];
+                int firstIdx = elemIdx + 1;
+                int secondIdx = firstIdx < pairEnd ? nextSibling[firstIdx] : pairEnd;
+                if (pairNode.m_Type != "pair"
+                    || firstIdx >= pairEnd
+                    || secondIdx >= pairEnd
+                    || nextSibling[secondIdx] != pairEnd
+                    || !string.Equals(nodes[firstIdx].m_Name, "first", StringComparison.Ordinal)
+                    || !string.Equals(nodes[secondIdx].m_Name, "second", StringComparison.Ordinal))
+                {
+                    rejection = new StructuredContractRejection(
+                        "CONTRACT_MALFORMED_MAP",
+                        $"Map container '{fieldPath}' element must be a 'pair' containing direct 'first' and 'second' child nodes.",
+                        fieldPath);
+                    return false;
+                }
             }
 
             if (!TryBuildContract(nodes, nextSibling, elemIdx, $"{fieldPath}[]", out var elemContract, out var elemRejection, depth + 1)
@@ -651,6 +688,86 @@ public static class StructuredTypeContractBuilder
             maxDepth,
             rejections);
     }
+
+        public static bool TryFindContractForPath(
+            TypeTree? typeTree,
+            string? fieldPath,
+            out StructuredTypeContract? contract)
+        {
+            contract = null;
+            if (typeTree == null || typeTree.m_Nodes == null || typeTree.m_Nodes.Count <= 1 || string.IsNullOrWhiteSpace(fieldPath))
+            {
+                return false;
+            }
+
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+            int containerStart = 1;
+            int containerEnd = nodes.Count;
+            int matchedNode = -1;
+
+            foreach (var rawSegment in fieldPath.Trim().Split('.'))
+            {
+                int firstBracket = rawSegment.IndexOf('[');
+                string name = firstBracket >= 0 ? rawSegment[..firstBracket] : rawSegment;
+
+                if (name.Length > 0)
+                {
+                    int found = -1;
+                    for (int idx = containerStart; idx < containerEnd; idx = nextSibling[idx])
+                    {
+                        if (string.Equals(nodes[idx].m_Name, name, StringComparison.Ordinal))
+                        {
+                            found = idx;
+                            break;
+                        }
+                    }
+                    if (found < 0)
+                    {
+                        return false;
+                    }
+                    matchedNode = found;
+                }
+
+                if (matchedNode < 0)
+                {
+                    return false;
+                }
+
+                if (firstBracket >= 0)
+                {
+                    int cursor = firstBracket;
+                    while (cursor < rawSegment.Length)
+                    {
+                        if (rawSegment[cursor] != '[')
+                        {
+                            return false;
+                        }
+                        int close = rawSegment.IndexOf(']', cursor + 1);
+                        if (close < 0)
+                        {
+                            return false;
+                        }
+
+                        int mEnd = nextSibling[matchedNode];
+                        if (matchedNode + 1 >= mEnd
+                            || nodes[matchedNode + 1].m_Type != "Array"
+                            || matchedNode + 3 >= nextSibling[matchedNode + 1])
+                        {
+                            return false;
+                        }
+
+                        matchedNode += 3;
+                        cursor = close + 1;
+                    }
+                }
+
+                containerStart = matchedNode + 1;
+                containerEnd = nextSibling[matchedNode];
+            }
+
+            return matchedNode >= 1 && TryBuildContract(nodes, nextSibling, matchedNode, fieldPath.Trim(), out contract, out _);
+        }
 
     private static bool TryInspectPPtrContract(
         IReadOnlyList<TypeTreeNode> nodes,
@@ -1324,15 +1441,6 @@ public static class StructuredContractValueCodec
                         fieldPath));
                     return false;
                 }
-                if (Encoding.UTF8.GetByteCount(text) > SerializedFileObjectPatcher.DefaultSizeLimit)
-                {
-                    issues.Add(new AssetEditValidationIssue(
-                        "PAYLOAD_TOO_LARGE",
-                        AssetEditValidationSeverity.Error,
-                        $"String field '{fieldPath}' exceeds maximum serialized editing limit.",
-                        fieldPath));
-                    return false;
-                }
                 parsedValue = new StructuredStringValue(text);
                 return true;
 
@@ -1428,6 +1536,16 @@ public static class StructuredContractValueCodec
         StructuredContractValue value,
         string fieldPath)
     {
+        WriteBinary(outMs, contract, value, fieldPath, alignmentBaseOffset: 0);
+    }
+
+    public static void WriteBinary(
+        MemoryStream outMs,
+        StructuredTypeContract contract,
+        StructuredContractValue value,
+        string fieldPath,
+        long alignmentBaseOffset)
+    {
         ArgumentNullException.ThrowIfNull(outMs);
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(value);
@@ -1442,7 +1560,7 @@ public static class StructuredContractValueCodec
                 WritePrimitiveBinary(outMs, contract.TypeName, contract.ByteSize, prim.Value, fieldPath);
                 if (contract.Align4)
                 {
-                    AlignStream4(outMs);
+                    AlignStream4(outMs, alignmentBaseOffset);
                 }
                 break;
 
@@ -1452,16 +1570,12 @@ public static class StructuredContractValueCodec
                     throw new InvalidDataException($"Expected string value for '{fieldPath}'.");
                 }
                 byte[] utf8 = Encoding.UTF8.GetBytes(strVal.Text);
-                if (utf8.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-                {
-                    throw new InvalidDataException($"String length ({utf8.Length} bytes) exceeds editing limit at '{fieldPath}'.");
-                }
                 WriteInt32LE(outMs, utf8.Length);
                 if (utf8.Length > 0)
                 {
                     outMs.Write(utf8);
                 }
-                AlignStream4(outMs);
+                AlignStream4(outMs, alignmentBaseOffset);
                 break;
 
             case StructuredContractKind.PPtr:
@@ -1472,7 +1586,7 @@ public static class StructuredContractValueCodec
                 WriteInt32LE(outMs, pptr.FileId);
                 if (contract.PPtrFileIdAlign4)
                 {
-                    AlignStream4(outMs);
+                    AlignStream4(outMs, alignmentBaseOffset);
                 }
                 if (contract.PPtrPathIdByteSize == 8)
                 {
@@ -1484,7 +1598,7 @@ public static class StructuredContractValueCodec
                 }
                 if (contract.PPtrPathIdAlign4 || contract.Align4)
                 {
-                    AlignStream4(outMs);
+                    AlignStream4(outMs, alignmentBaseOffset);
                 }
                 break;
 
@@ -1500,11 +1614,11 @@ public static class StructuredContractValueCodec
                     {
                         throw new InvalidDataException($"Missing required field '{field.Name}' in '{fieldPath}' ({contract.TypeName}).");
                     }
-                    WriteBinary(outMs, field.Contract, childVal, $"{fieldPath}.{field.Name}");
+                    WriteBinary(outMs, field.Contract, childVal, $"{fieldPath}.{field.Name}", alignmentBaseOffset);
                 }
                 if (contract.Align4)
                 {
-                    AlignStream4(outMs);
+                    AlignStream4(outMs, alignmentBaseOffset);
                 }
                 break;
 
@@ -1516,11 +1630,11 @@ public static class StructuredContractValueCodec
                 WriteInt32LE(outMs, arrVal.Elements.Count);
                 for (int idx = 0; idx < arrVal.Elements.Count; idx++)
                 {
-                    WriteBinary(outMs, contract.ElementContract, arrVal.Elements[idx], $"{fieldPath}[{idx}]");
+                    WriteBinary(outMs, contract.ElementContract, arrVal.Elements[idx], $"{fieldPath}[{idx}]", alignmentBaseOffset);
                 }
                 if (contract.Align4 || contract.ArrayNodeAlign4)
                 {
-                    AlignStream4(outMs);
+                    AlignStream4(outMs, alignmentBaseOffset);
                 }
                 break;
 
@@ -1594,7 +1708,20 @@ public static class StructuredContractValueCodec
 
             case StructuredContractKind.FlatFloatComposite:
             case StructuredContractKind.CompositeStruct:
-                if (expected is not StructuredStructValue expStruct || actual is not IDictionary actDict)
+                if (expected is not StructuredStructValue expStruct)
+                {
+                    error = $"Struct read-back type mismatch at '{path}'.";
+                    return false;
+                }
+                if (actual is KeyValuePair<object, object> kvp
+                    && contract.Fields.Count == 2
+                    && string.Equals(contract.Fields[0].Name, "first", StringComparison.Ordinal)
+                    && string.Equals(contract.Fields[1].Name, "second", StringComparison.Ordinal))
+                {
+                    return VerifyValueRecursive(kvp.Key, contract.Fields[0].Contract, expStruct.Fields["first"], $"{path}.first", out error)
+                        && VerifyValueRecursive(kvp.Value, contract.Fields[1].Contract, expStruct.Fields["second"], $"{path}.second", out error);
+                }
+                if (actual is not IDictionary actDict)
                 {
                     error = $"Struct read-back type mismatch at '{path}'.";
                     return false;
@@ -1663,6 +1790,25 @@ public static class StructuredContractValueCodec
 
             case StructuredContractKind.FlatFloatComposite:
             case StructuredContractKind.CompositeStruct:
+                if (value is KeyValuePair<object, object> kvp
+                    && contract.Fields.Count == 2
+                    && string.Equals(contract.Fields[0].Name, "first", StringComparison.Ordinal)
+                    && string.Equals(contract.Fields[1].Name, "second", StringComparison.Ordinal))
+                {
+                    writer.WriteStartObject();
+                    writer.WritePropertyName("first");
+                    if (!TryWriteJsonValue(writer, kvp.Key, contract.Fields[0].Contract))
+                    {
+                        return false;
+                    }
+                    writer.WritePropertyName("second");
+                    if (!TryWriteJsonValue(writer, kvp.Value, contract.Fields[1].Contract))
+                    {
+                        return false;
+                    }
+                    writer.WriteEndObject();
+                    return true;
+                }
                 if (value is not IDictionary dict)
                 {
                     return false;
@@ -1798,15 +1944,6 @@ public static class StructuredContractValueCodec
                     return null;
                 }
                 string str = element.GetString() ?? string.Empty;
-                if (Encoding.UTF8.GetByteCount(str) > SerializedFileObjectPatcher.DefaultSizeLimit)
-                {
-                    issues.Add(new AssetEditValidationIssue(
-                        "PAYLOAD_TOO_LARGE",
-                        AssetEditValidationSeverity.Error,
-                        $"String field '{fieldPath}' exceeds maximum editing limit.",
-                        fieldPath));
-                    return null;
-                }
                 return new StructuredStringValue(str);
 
             case StructuredContractKind.PPtr:
@@ -2524,9 +2661,9 @@ public static class StructuredContractValueCodec
         return count;
     }
 
-    private static void AlignStream4(MemoryStream ms)
+    private static void AlignStream4(MemoryStream ms, long alignmentBaseOffset = 0)
     {
-        while ((ms.Position & 3) != 0)
+        while (((ms.Position + alignmentBaseOffset) & 3) != 0)
         {
             ms.WriteByte(0);
         }

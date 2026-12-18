@@ -1520,16 +1520,25 @@ public static class TransactionalEditUseCases
 
             foreach (KeyValuePair<string, (string ValueText, TypeTree? ExternalTree)> kv in genericFieldExpectations)
             {
-                VerifyParsedTypeTreeField(parsed, kv.Key, kv.Value.ValueText);
+                VerifyParsedTypeTreeField(kv.Value.ExternalTree ?? effectiveTree, parsed, kv.Key, kv.Value.ValueText);
             }
         }
     }
 
-    private static void VerifyParsedTypeTreeField(OrderedDictionary root, string fieldPath, string expectedText)
+    private static void VerifyParsedTypeTreeField(TypeTree typeTree, OrderedDictionary root, string fieldPath, string expectedText)
     {
         if (!TryResolveParsedValue(root, fieldPath, out object? current))
         {
             throw new InvalidDataException($"Verification could not resolve field path '{fieldPath}'.");
+        }
+
+        if (StructuredTypeContractBuilder.TryFindContractForPath(typeTree, fieldPath, out var contract) && contract != null)
+        {
+            if (!StructuredContractValueCodec.VerifyParsedValue(current, contract, expectedText, fieldPath, out string verifyErr))
+            {
+                throw new InvalidDataException($"Field '{fieldPath}' read-back mismatch: {verifyErr}");
+            }
+            return;
         }
 
         CultureInfo inv = CultureInfo.InvariantCulture;
@@ -1563,39 +1572,67 @@ public static class TransactionalEditUseCases
         object? current = root;
         foreach (string rawSegment in fieldPath.Split('.'))
         {
-            int bracket = rawSegment.IndexOf('[');
-            if (bracket >= 0 && rawSegment.EndsWith(']'))
+            int firstBracket = rawSegment.IndexOf('[');
+            string name = firstBracket >= 0 ? rawSegment[..firstBracket] : rawSegment;
+
+            if (name.Length > 0)
             {
-                string name = rawSegment[..bracket];
-                if (!int.TryParse(rawSegment[(bracket + 1)..^1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int index))
+                if (current is KeyValuePair<object, object> kvp)
+                {
+                    if (string.Equals(name, "first", StringComparison.Ordinal)
+                        || string.Equals(name, "Key", StringComparison.Ordinal))
+                    {
+                        current = kvp.Key;
+                    }
+                    else if (string.Equals(name, "second", StringComparison.Ordinal)
+                        || string.Equals(name, "Value", StringComparison.Ordinal))
+                    {
+                        current = kvp.Value;
+                    }
+                    else
+                    {
+                        value = null;
+                        return false;
+                    }
+                }
+                else if (current is not OrderedDictionary dict || !dict.Contains(name))
                 {
                     value = null;
                     return false;
                 }
-
-                if (current is not OrderedDictionary dict || !dict.Contains(name))
+                else
                 {
-                    value = null;
-                    return false;
+                    current = dict[name];
                 }
-
-                if (dict[name] is not IList list || index < 0 || index >= list.Count)
-                {
-                    value = null;
-                    return false;
-                }
-
-                current = list[index];
             }
-            else
-            {
-                if (current is not OrderedDictionary dict || !dict.Contains(rawSegment))
-                {
-                    value = null;
-                    return false;
-                }
 
-                current = dict[rawSegment];
+            if (firstBracket >= 0)
+            {
+                int cursor = firstBracket;
+                while (cursor < rawSegment.Length)
+                {
+                    if (rawSegment[cursor] != '[')
+                    {
+                        value = null;
+                        return false;
+                    }
+                    int close = rawSegment.IndexOf(']', cursor + 1);
+                    if (close < 0
+                        || !int.TryParse(rawSegment.AsSpan(cursor + 1, close - cursor - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int index))
+                    {
+                        value = null;
+                        return false;
+                    }
+
+                    if (current is not IList list || index < 0 || index >= list.Count)
+                    {
+                        value = null;
+                        return false;
+                    }
+
+                    current = list[index];
+                    cursor = close + 1;
+                }
             }
         }
 

@@ -522,7 +522,55 @@
                                    FontSize="12"
                                    Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
 
-                        <!-- Unified Linked Materials & Reference Graph Bridge -->
+                        <!-- Unified Sibling Components, Linked Materials & Reference Graph Bridge -->
+                        <Border Background="{DynamicResource AppCardBackgroundBrush}"
+                                BorderBrush="{DynamicResource AppCardBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="8,6"
+                                IsVisible="{Binding HasSiblingComponents}">
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="{Binding SiblingComponentsHeader}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold" />
+                                <ItemsControl ItemsSource="{Binding SiblingComponents}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="idx:AssetReferenceItem" x:CompileBindings="True">
+                                            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Margin="0,2">
+                                                <StackPanel Grid.Column="0">
+                                                    <TextBlock Text="{Binding Name}"
+                                                               FontSize="11"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               ToolTip.Tip="{Binding AssetUniqueId}" />
+                                                    <TextBlock FontSize="10"
+                                                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                               TextTrimming="CharacterEllipsis">
+                                                        <Run Text="{Binding TypeName}" />
+                                                        <Run Text=" • " />
+                                                        <Run Text="{Binding Relation}" />
+                                                    </TextBlock>
+                                                </StackPanel>
+                                                <Button Grid.Column="1"
+                                                        Classes="toolbar-btn"
+                                                        Content="Inspect"
+                                                        Padding="6,2"
+                                                        FontSize="10"
+                                                        Command="{Binding $parent[local:StructuredInspectorWindow].ViewModel.InspectReferenceCommand}"
+                                                        CommandParameter="{Binding}" />
+                                                <Button Grid.Column="2"
+                                                        Classes="toolbar-btn"
+                                                        Content="Reveal"
+                                                        Padding="6,2"
+                                                        FontSize="10"
+                                                        Command="{Binding $parent[local:StructuredInspectorWindow].ViewModel.RevealReferenceCommand}"
+                                                        CommandParameter="{Binding}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
                         <Border Background="{DynamicResource AppCardBackgroundBrush}"
                                 BorderBrush="{DynamicResource AppCardBorderBrush}"
                                 BorderThickness="1"

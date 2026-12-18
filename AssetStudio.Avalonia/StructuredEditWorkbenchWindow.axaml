@@ -602,6 +602,10 @@
                                             Padding="14,6"
                                             FontWeight="SemiBold"
                                             Command="{Binding ExecuteCommitCommand}" />
+                                    <Button Content="Verify End-to-End (Visual Parity)"
+                                            Margin="0,0,8,4"
+                                            Padding="12,6"
+                                            Command="{Binding RunEndToEndVerificationCommand}" />
                                     <Button Content="Run No-Op Verified Repack (0 Edits)"
                                             Margin="0,0,0,4"
                                             Padding="12,6"
@@ -650,6 +654,37 @@
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Post-Reopen Visual Parity Verification -->
+                        <Border Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="12,10">
+                            <StackPanel Spacing="6">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Grid.Column="0"
+                                               Text="Post-Reopen Visual Verification"
+                                               FontWeight="SemiBold"
+                                               FontSize="12.5"
+                                               VerticalAlignment="Center" />
+                                    <Border Grid.Column="1"
+                                            Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="10,3">
+                                        <TextBlock Text="{Binding VisualVerificationBadgeText}"
+                                                   FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="11" />
+                                    </Border>
+                                </Grid>
+                                <TextBlock Text="{Binding VisualVerificationSummary}"
+                                           FontSize="11.5"
+                                           TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
 

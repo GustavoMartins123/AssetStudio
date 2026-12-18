@@ -35,10 +35,10 @@ public sealed class StructuredInspectorBuildOptions
 {
     public static readonly StructuredInspectorBuildOptions Default = new();
 
-    public int MaxDepth { get; init; } = 24;
-    public int MaxTotalNodes { get; init; } = 50_000;
-    public int MaxArrayElements { get; init; } = 4_096;
-    public int MaxValueStringLength { get; init; } = 65_536;
+    public int MaxDepth { get; init; } = int.MaxValue;
+    public int MaxTotalNodes { get; init; } = int.MaxValue;
+    public int MaxArrayElements { get; init; } = int.MaxValue;
+    public int MaxValueStringLength { get; init; } = int.MaxValue;
 }
 
 public sealed class StructuredInspectorMetadata
@@ -254,6 +254,8 @@ public sealed class StructuredInspectorDocument
     public bool HasHierarchyPath => !string.IsNullOrWhiteSpace(HierarchyPath);
     public AssetReferenceItem? OwningGameObject { get; init; }
     public bool HasOwningGameObject => OwningGameObject != null;
+    public IReadOnlyList<AssetReferenceItem> SiblingComponents { get; init; } = Array.Empty<AssetReferenceItem>();
+    public bool HasSiblingComponents => SiblingComponents.Count > 0;
     public IReadOnlyList<AssetReferenceItem> LinkedMaterials { get; init; } = Array.Empty<AssetReferenceItem>();
     public bool HasLinkedMaterials => LinkedMaterials.Count > 0;
     public IReadOnlyList<AssetReferenceItem> OutgoingDependencies { get; init; } = Array.Empty<AssetReferenceItem>();
@@ -412,6 +414,7 @@ public static class StructuredInspectorService
         var outgoingDeps = resolvedRefs.References;
         var incomingConsumers = resolvedRefs.ReferencedBy;
         var owningGameObject = ResolveOwningGameObjectReference(target, incomingConsumers, state);
+        var siblingComponents = CollectSiblingComponents(target, owningGameObject, effectiveLoadedFiles, state);
         var hierarchyPath = !string.IsNullOrWhiteSpace(hierarchyPathOverride)
             ? hierarchyPathOverride!.Trim()
             : ResolveHierarchyPath(target, owningGameObject, effectiveLoadedFiles);
@@ -436,6 +439,7 @@ public static class StructuredInspectorService
             SourceOrigin = sourceOrigin,
             HierarchyPath = hierarchyPath,
             OwningGameObject = owningGameObject,
+            SiblingComponents = siblingComponents,
             LinkedMaterials = linkedMaterials,
             OutgoingDependencies = outgoingDeps,
             IncomingConsumers = incomingConsumers,
@@ -706,6 +710,7 @@ public static class StructuredInspectorService
             writer.WriteNumber("editableFieldCount", doc.EditableFieldCount);
             writer.WriteNumber("outgoingDependencyCount", doc.OutgoingDependencies.Count);
             writer.WriteNumber("incomingConsumerCount", doc.IncomingConsumers.Count);
+            writer.WriteNumber("siblingComponentCount", doc.SiblingComponents.Count);
             writer.WriteBoolean("isMultiComponent", doc.IsMultiComponent);
             writer.WriteBoolean("usedMetadataFallback", doc.UsedMetadataFallback);
             writer.WriteBoolean("wasTruncated", doc.WasTruncated);
@@ -2433,7 +2438,7 @@ public static class StructuredInspectorService
         }
 
         var path = CombineFieldPath(parentPath, name);
-        var children = new List<StructuredInspectorNode>(Math.Min(items.Count, state.Options.MaxArrayElements));
+        var children = new List<StructuredInspectorNode>(Math.Min(items.Count, Math.Min(state.Options.MaxArrayElements, 256)));
         for (int i = 0; i < items.Count; i++)
         {
             state.CancellationToken.ThrowIfCancellationRequested();
@@ -2593,7 +2598,7 @@ public static class StructuredInspectorService
         }
 
         var path = CombineFieldPath(parentPath, name);
-        var children = new List<StructuredInspectorNode>(Math.Min(items.Length, state.Options.MaxArrayElements));
+        var children = new List<StructuredInspectorNode>(Math.Min(items.Length, Math.Min(state.Options.MaxArrayElements, 256)));
         for (var i = 0; i < items.Length; i++)
         {
             if (i >= state.Options.MaxArrayElements)
@@ -3277,10 +3282,10 @@ public static class StructuredInspectorService
         var source = options ?? StructuredInspectorBuildOptions.Default;
         return new StructuredInspectorBuildOptions
         {
-            MaxDepth = Math.Clamp(source.MaxDepth, 1, 128),
-            MaxTotalNodes = Math.Clamp(source.MaxTotalNodes, 1, 500_000),
-            MaxArrayElements = Math.Clamp(source.MaxArrayElements, 1, 100_000),
-            MaxValueStringLength = Math.Clamp(source.MaxValueStringLength, 64, 1_048_576)
+            MaxDepth = Math.Max(1, source.MaxDepth),
+            MaxTotalNodes = Math.Max(1, source.MaxTotalNodes),
+            MaxArrayElements = Math.Max(1, source.MaxArrayElements),
+            MaxValueStringLength = Math.Max(64, source.MaxValueStringLength)
         };
     }
 
@@ -3583,6 +3588,8 @@ public static class StructuredInspectorService
         {
             if (TryLocateTypeTreeNode(ttNodes, nextSibling, editablePath, out int nodeIdx))
             {
+                string canonicalTreePath = NormalizeMapPairAliases(ttNodes, nextSibling, editablePath);
+                editablePath = canonicalTreePath;
                 typeTreeTypeName = ttNodes[nodeIdx].m_Type;
                 if (StructuredTypeContractBuilder.TryBuildContract(
                     ttNodes,
@@ -3654,6 +3661,90 @@ public static class StructuredInspectorService
             children: annotatedChildren);
     }
 
+    private static string NormalizeMapPairAliases(List<TypeTreeNode> nodes, int[] nextSibling, string fieldPath)
+    {
+        if (fieldPath.IndexOf(".Key", StringComparison.Ordinal) < 0
+            && fieldPath.IndexOf(".Value", StringComparison.Ordinal) < 0)
+        {
+            return fieldPath;
+        }
+
+        var parts = fieldPath.Split('.');
+        int containerStart = 1;
+        int containerEnd = nodes.Count;
+        int matchedNode = -1;
+        bool changed = false;
+
+        for (int p = 0; p < parts.Length; p++)
+        {
+            string rawSegment = parts[p];
+            int firstBracket = rawSegment.IndexOf('[');
+            string name = firstBracket >= 0 ? rawSegment[..firstBracket] : rawSegment;
+            string suffix = firstBracket >= 0 ? rawSegment[firstBracket..] : string.Empty;
+
+            if (name.Length > 0)
+            {
+                bool isPairParent = matchedNode >= 0 && nodes[matchedNode].m_Type == "pair";
+                string mappedName = name;
+                if (isPairParent && string.Equals(name, "Key", StringComparison.Ordinal))
+                {
+                    mappedName = "first";
+                    changed = true;
+                }
+                else if (isPairParent && string.Equals(name, "Value", StringComparison.Ordinal))
+                {
+                    mappedName = "second";
+                    changed = true;
+                }
+
+                int found = -1;
+                for (int idx = containerStart; idx < containerEnd; idx = nextSibling[idx])
+                {
+                    if (string.Equals(nodes[idx].m_Name, mappedName, StringComparison.Ordinal))
+                    {
+                        found = idx;
+                        break;
+                    }
+                }
+                if (found < 0)
+                {
+                    return fieldPath;
+                }
+
+                matchedNode = found;
+                parts[p] = mappedName + suffix;
+            }
+
+            if (firstBracket >= 0 && matchedNode >= 0)
+            {
+                int cursor = firstBracket;
+                while (cursor < rawSegment.Length)
+                {
+                    if (rawSegment[cursor] != '[') return fieldPath;
+                    int close = rawSegment.IndexOf(']', cursor + 1);
+                    if (close < 0) return fieldPath;
+                    int mEnd = nextSibling[matchedNode];
+                    if (matchedNode + 1 >= mEnd
+                        || nodes[matchedNode + 1].m_Type != "Array"
+                        || matchedNode + 3 >= nextSibling[matchedNode + 1])
+                    {
+                        return fieldPath;
+                    }
+                    matchedNode += 3;
+                    cursor = close + 1;
+                }
+            }
+
+            if (matchedNode >= 0)
+            {
+                containerStart = matchedNode + 1;
+                containerEnd = nextSibling[matchedNode];
+            }
+        }
+
+        return changed ? string.Join(".", parts) : fieldPath;
+    }
+
     private static string ExtractRelativeEditablePath(string canonicalPath, string pathPrefix)
     {
         if (string.IsNullOrWhiteSpace(canonicalPath))
@@ -3696,7 +3787,11 @@ public static class StructuredInspectorService
                 int found = -1;
                 for (int idx = containerStart; idx < containerEnd; idx = nextSibling[idx])
                 {
-                    if (string.Equals(nodes[idx].m_Name, name, StringComparison.Ordinal))
+                    if (string.Equals(nodes[idx].m_Name, name, StringComparison.Ordinal)
+                    || (matchedNode >= 0
+                        && nodes[matchedNode].m_Type == "pair"
+                        && ((string.Equals(name, "Key", StringComparison.Ordinal) && string.Equals(nodes[idx].m_Name, "first", StringComparison.Ordinal))
+                            || (string.Equals(name, "Value", StringComparison.Ordinal) && string.Equals(nodes[idx].m_Name, "second", StringComparison.Ordinal)))))
                     {
                         found = idx;
                         break;
@@ -3759,12 +3854,31 @@ public static class StructuredInspectorService
 
             if (name.Length > 0)
             {
-                if (current is not OrderedDictionary dict || !dict.Contains(name))
+                if (current is KeyValuePair<object, object> kvp)
+                {
+                    if (string.Equals(name, "first", StringComparison.Ordinal) || string.Equals(name, "Key", StringComparison.Ordinal))
+                    {
+                        current = kvp.Key;
+                    }
+                    else if (string.Equals(name, "second", StringComparison.Ordinal) || string.Equals(name, "Value", StringComparison.Ordinal))
+                    {
+                        current = kvp.Value;
+                    }
+                    else
+                    {
+                        value = null;
+                        return false;
+                    }
+                }
+                else if (current is not OrderedDictionary dict || !dict.Contains(name))
                 {
                     value = null;
                     return false;
                 }
-                current = dict[name];
+                else
+                {
+                    current = dict[name];
+                }
             }
 
             if (firstBracket >= 0)
@@ -3815,7 +3929,7 @@ public static class StructuredInspectorService
                 {
                     LoadedFiles = loadedFiles,
                     ProjectIndex = projectIndex,
-                    MaxItemsPerDirection = 500
+                    MaxItemsPerDirection = int.MaxValue / 2
                 },
                 cancellationToken: cancellationToken);
         }
@@ -3889,6 +4003,121 @@ public static class StructuredInspectorService
         return null;
     }
 
+    private static IReadOnlyList<AssetReferenceItem> CollectSiblingComponents(
+        AssetStudio.Object target,
+        AssetReferenceItem? owningGameObject,
+        IReadOnlyList<SerializedFile> loadedFiles,
+        BuildState state)
+    {
+        if (target is not Component && target is not Material)
+        {
+            return Array.Empty<AssetReferenceItem>();
+        }
+
+        GameObject? ownerGo = null;
+        if (target is Component comp && comp.m_GameObject != null && !comp.m_GameObject.IsNull)
+        {
+            ownerGo = TryGetLoadedObjectRaw(comp.assetsFile, comp.m_GameObject.m_FileID, comp.m_GameObject.m_PathID) as GameObject;
+        }
+
+        if (ownerGo == null && owningGameObject != null && owningGameObject.PathId != 0)
+        {
+            for (int i = 0; i < loadedFiles.Count; i++)
+            {
+                var sf = loadedFiles[i];
+                if ((string.IsNullOrWhiteSpace(owningGameObject.SerializedFileName)
+                     || string.Equals(sf.fileName, owningGameObject.SerializedFileName, StringComparison.OrdinalIgnoreCase))
+                    && sf.TryGetObject(owningGameObject.PathId, out var obj)
+                    && obj is GameObject foundGo)
+                {
+                    ownerGo = foundGo;
+                    break;
+                }
+            }
+        }
+
+        if (ownerGo == null)
+        {
+            return Array.Empty<AssetReferenceItem>();
+        }
+
+        var siblings = new List<AssetReferenceItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddSibling(int fileId, long pathId, string relation)
+        {
+            if (pathId == 0)
+            {
+                return;
+            }
+
+            if (pathId == target.m_PathID
+                && fileId == 0
+                && ReferenceEquals(ownerGo.assetsFile, target.assetsFile))
+            {
+                return;
+            }
+
+            var resolved = ResolvePPtrTarget(
+                ownerGo.assetsFile,
+                fileId,
+                pathId,
+                ClassIDType.Component,
+                relation,
+                state,
+                out bool isUnresolved,
+                out _);
+            if (!isUnresolved && resolved != null)
+            {
+                string key = !string.IsNullOrWhiteSpace(resolved.AssetUniqueId)
+                    ? resolved.AssetUniqueId
+                    : $"{resolved.SerializedFileName}#{resolved.PathId.ToString(CultureInfo.InvariantCulture)}";
+                if (seen.Add(key))
+                {
+                    siblings.Add(resolved);
+                }
+            }
+        }
+
+        if (ownerGo.m_Components != null)
+        {
+            for (int i = 0; i < ownerGo.m_Components.Length; i++)
+            {
+                var cp = ownerGo.m_Components[i];
+                if (cp != null && !cp.IsNull)
+                {
+                    AddSibling(cp.m_FileID, cp.m_PathID, $"Component[{i.ToString(CultureInfo.InvariantCulture)}]");
+                }
+            }
+        }
+        else
+        {
+            var shortcuts = CollectGameObjectShortcutComponents(ownerGo);
+            for (int i = 0; i < shortcuts.Count; i++)
+            {
+                var sc = shortcuts[i];
+                if (sc.m_PathID == target.m_PathID && ReferenceEquals(sc.assetsFile, target.assetsFile))
+                {
+                    continue;
+                }
+
+                var item = BuildReferenceFromObject(sc, $"Component[{i.ToString(CultureInfo.InvariantCulture)}]");
+                if (item != null)
+                {
+                    string key = !string.IsNullOrWhiteSpace(item.AssetUniqueId)
+                        ? item.AssetUniqueId
+                        : $"{item.SerializedFileName}#{item.PathId.ToString(CultureInfo.InvariantCulture)}";
+                    if (seen.Add(key))
+                    {
+                        siblings.Add(item);
+                    }
+                }
+            }
+        }
+
+        return siblings;
+    }
+
     private static string ResolveHierarchyPath(
         AssetStudio.Object target,
         AssetReferenceItem? owningGameObject,
@@ -3943,8 +4172,7 @@ public static class StructuredInspectorService
         var segments = new Stack<string>();
         var visited = new HashSet<long>();
         var cursor = currentTransform;
-        int guard = 0;
-        while (cursor != null && guard++ < 256 && visited.Add(cursor.m_PathID))
+        while (cursor != null && visited.Add(cursor.m_PathID))
         {
             GameObject? ownerGo = null;
             if (cursor.m_GameObject != null && !cursor.m_GameObject.IsNull)

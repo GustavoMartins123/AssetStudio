@@ -4111,6 +4111,30 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
+        if (StructuredTypeContractBuilder.IsMapContainerType(node.m_Type))
+        {
+            int mapEnd = nextSibling[i];
+            if (i + 1 >= mapEnd || nodes[i + 1].m_Type != "Array")
+            {
+                foreach (var key in patchMap.Keys)
+                {
+                    if (key == currentPath
+                        || key.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                        || key.StartsWith(currentPath + "[", StringComparison.Ordinal))
+                    {
+                        matchedPaths.Add(key);
+                        issues.Add(new AssetEditValidationIssue(
+                            "CONTRACT_MALFORMED_MAP",
+                            AssetEditValidationSeverity.Error,
+                            $"Map container '{key}' is missing its explicit Array/pair layout.",
+                            key));
+                    }
+                }
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                return;
+            }
+        }
+
         int nodeEnd = nextSibling[i];
         if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
         {
@@ -4307,7 +4331,7 @@ internal static class TypeTreeFieldPatcher
 
         for (int i = 1; i < nodes.Count; i++)
         {
-            RewriteNode(nodes, nextSibling, reader, ctx.SerializedFile, ctx.TargetInfo, ctx.FileBytes, outMs, ref i, string.Empty, patchMap, appliedPaths, depth: 0);
+            RewriteNode(nodes, nextSibling, reader, ctx.SerializedFile, ctx.TargetInfo, ctx.FileBytes, outMs, objStart, ref i, string.Empty, patchMap, appliedPaths, depth: 0);
         }
 
         if (reader.Position != objStart + ctx.TargetInfo.byteSize)
@@ -4332,6 +4356,7 @@ internal static class TypeTreeFieldPatcher
         ObjectInfo ownerInfo,
         byte[] sourceBytes,
         MemoryStream outMs,
+        long alignmentBaseOffset,
         ref int i,
         string parentPath,
         Dictionary<string, GenericSerializedFieldPatch> patchMap,
@@ -4341,7 +4366,7 @@ internal static class TypeTreeFieldPatcher
         TypeTreeHelper.ValidateDepth(depth);
         var node = nodes[i];
         string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
-        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref i, currentPath, patchMap, appliedPaths, depth);
+        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref i, currentPath, patchMap, appliedPaths, depth);
     }
 
     private static void RewriteArrayElement(
@@ -4352,6 +4377,7 @@ internal static class TypeTreeFieldPatcher
         ObjectInfo ownerInfo,
         byte[] sourceBytes,
         MemoryStream outMs,
+        long alignmentBaseOffset,
         ref int elemIndex,
         string elemPath,
         Dictionary<string, GenericSerializedFieldPatch> patchMap,
@@ -4359,7 +4385,7 @@ internal static class TypeTreeFieldPatcher
         int depth)
     {
         TypeTreeHelper.ValidateDepth(depth);
-        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref elemIndex, elemPath, patchMap, appliedPaths, depth);
+        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref elemIndex, elemPath, patchMap, appliedPaths, depth);
     }
 
     private static void RewriteNodeCore(
@@ -4370,6 +4396,7 @@ internal static class TypeTreeFieldPatcher
         ObjectInfo ownerInfo,
         byte[] sourceBytes,
         MemoryStream outMs,
+        long alignmentBaseOffset,
         ref int i,
         string currentPath,
         Dictionary<string, GenericSerializedFieldPatch> patchMap,
@@ -4430,10 +4457,10 @@ internal static class TypeTreeFieldPatcher
                 {
                     throw new InvalidDataException($"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
                 }
-                WriteScalarValue(outMs, node, patch.ValueText, currentPath);
+                WriteScalarValue(outMs, node, patch.ValueText, currentPath, alignmentBaseOffset);
                 if (node.m_Type != "string" && align)
                 {
-                    AlignStream4(outMs);
+                    AlignStream4(outMs, alignmentBaseOffset);
                 }
                 appliedPaths.Add(currentPath);
             }
@@ -4470,6 +4497,22 @@ internal static class TypeTreeFieldPatcher
             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
             outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
             return;
+        }
+
+        if (string.Equals(node.m_Type, "map", StringComparison.Ordinal))
+        {
+            int mapEnd = nextSibling[i];
+            if (i + 1 >= mapEnd || nodes[i + 1].m_Type != "Array")
+            {
+                if (patchMap.Keys.Any(k => k == currentPath || k.StartsWith(currentPath + ".", StringComparison.Ordinal) || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+                {
+                    throw new NotSupportedException($"Map container '{currentPath}' is missing its explicit Array/pair layout.");
+                }
+                long startPos = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+                return;
+            }
         }
 
         int nodeEnd = nextSibling[i];
@@ -4544,7 +4587,7 @@ internal static class TypeTreeFieldPatcher
             }
 
             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            StructuredContractValueCodec.WriteBinary(outMs, contract, parsedValue, currentPath);
+            StructuredContractValueCodec.WriteBinary(outMs, contract, parsedValue, currentPath, alignmentBaseOffset);
             appliedPaths.Add(currentPath);
             return;
         }
@@ -4578,13 +4621,13 @@ internal static class TypeTreeFieldPatcher
             {
                 int tmp = elemNodeIdx;
                 string elemPath = $"{currentPath}[{elem}]";
-                RewriteArrayElement(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref tmp, elemPath, patchMap, appliedPaths, depth + 1);
+                RewriteArrayElement(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref tmp, elemPath, patchMap, appliedPaths, depth + 1);
             }
 
             if (align || arrayAlign)
             {
                 reader.AlignStream();
-                AlignStream4(outMs);
+                AlignStream4(outMs, alignmentBaseOffset);
             }
 
             i = nodeEnd - 1;
@@ -4602,13 +4645,13 @@ internal static class TypeTreeFieldPatcher
 
         for (int child = i + 1; child < nodeEnd; child++)
         {
-            RewriteNode(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, ref child, currentPath, patchMap, appliedPaths, depth + 1);
+            RewriteNode(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref child, currentPath, patchMap, appliedPaths, depth + 1);
         }
 
         if (align)
         {
             reader.AlignStream();
-            AlignStream4(outMs);
+            AlignStream4(outMs, alignmentBaseOffset);
         }
 
         i = nodeEnd - 1;
@@ -5070,7 +5113,7 @@ internal static class TypeTreeFieldPatcher
         "long long" or "SInt64" or "UInt64" or "unsigned long long" or "FileSize" or
         "float" or "double" or "bool" or "string";
 
-    private static void WriteScalarValue(MemoryStream outMs, TypeTreeNode node, string text, string fieldPath)
+    private static void WriteScalarValue(MemoryStream outMs, TypeTreeNode node, string text, string fieldPath, long alignmentBaseOffset = 0)
     {
         if (text == null)
         {
@@ -5188,16 +5231,12 @@ internal static class TypeTreeFieldPatcher
                 case "string":
                     {
                         byte[] utf8 = Encoding.UTF8.GetBytes(text);
-                        if (utf8.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-                        {
-                            throw new OverflowException($"String length ({utf8.Length} bytes) exceeds editing limit.");
-                        }
                         WriteInt32LE(outMs, utf8.Length);
                         if (utf8.Length > 0)
                         {
                             outMs.Write(utf8);
                         }
-                        AlignStream4(outMs);
+                        AlignStream4(outMs, alignmentBaseOffset);
                         break;
                     }
                 default:
@@ -5217,12 +5256,33 @@ internal static class TypeTreeFieldPatcher
         {
             if (segment.Name.Length > 0)
             {
-                if (current is not OrderedDictionary dict || !dict.Contains(segment.Name))
+                if (current is KeyValuePair<object, object> kvp)
+                {
+                    if (string.Equals(segment.Name, "first", StringComparison.Ordinal)
+                        || string.Equals(segment.Name, "Key", StringComparison.Ordinal))
+                    {
+                        current = kvp.Key;
+                    }
+                    else if (string.Equals(segment.Name, "second", StringComparison.Ordinal)
+                        || string.Equals(segment.Name, "Value", StringComparison.Ordinal))
+                    {
+                        current = kvp.Value;
+                    }
+                    else
+                    {
+                        value = null;
+                        return false;
+                    }
+                }
+                else if (current is not OrderedDictionary dict || !dict.Contains(segment.Name))
                 {
                     value = null;
                     return false;
                 }
-                current = dict[segment.Name];
+                else
+                {
+                    current = dict[segment.Name];
+                }
             }
 
             if (segment.Indices != null)
@@ -5243,69 +5303,8 @@ internal static class TypeTreeFieldPatcher
         return true;
     }
 
-    private static bool TryFindContractForPath(TypeTree typeTree, string fieldPath, out StructuredTypeContract? contract)
-    {
-        contract = null;
-        var nodes = typeTree.m_Nodes;
-        if (nodes.Count <= 1 || string.IsNullOrWhiteSpace(fieldPath))
-        {
-            return false;
-        }
-
-        var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
-        int currentContainerStart = 1;
-        int currentContainerEnd = nodes.Count;
-        int matchedNode = -1;
-
-        foreach (var segment in SplitPathSegments(fieldPath))
-        {
-            if (segment.Name.Length > 0)
-            {
-                int found = -1;
-                for (int idx = currentContainerStart; idx < currentContainerEnd; idx = nextSibling[idx])
-                {
-                    if (string.Equals(nodes[idx].m_Name, segment.Name, StringComparison.Ordinal))
-                    {
-                        found = idx;
-                        break;
-                    }
-                }
-                if (found < 0)
-                {
-                    return false;
-                }
-                matchedNode = found;
-            }
-
-            if (matchedNode < 0)
-            {
-                return false;
-            }
-
-            if (segment.Indices != null)
-            {
-                foreach (int _ in segment.Indices)
-                {
-                    int mEnd = nextSibling[matchedNode];
-                    if (matchedNode + 1 >= mEnd || nodes[matchedNode + 1].m_Type != "Array" || matchedNode + 3 >= nextSibling[matchedNode + 1])
-                    {
-                        return false;
-                    }
-                    matchedNode = matchedNode + 3;
-                }
-            }
-
-            currentContainerStart = matchedNode + 1;
-            currentContainerEnd = nextSibling[matchedNode];
-        }
-
-        if (matchedNode < 1)
-        {
-            return false;
-        }
-
-        return StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, matchedNode, fieldPath, out contract, out _);
-    }
+    private static bool TryFindContractForPath(TypeTree typeTree, string fieldPath, out StructuredTypeContract? contract) =>
+        StructuredTypeContractBuilder.TryFindContractForPath(typeTree, fieldPath, out contract);
 
     private static string? FormatParsedValue(object? value)
     {
@@ -5480,9 +5479,9 @@ internal static class TypeTreeFieldPatcher
         return byte.Parse(trimmed, formatProvider);
     }
 
-    private static void AlignStream4(MemoryStream ms)
+    private static void AlignStream4(MemoryStream ms, long alignmentBaseOffset = 0)
     {
-        while ((ms.Position & 3) != 0)
+        while (((ms.Position + alignmentBaseOffset) & 3) != 0)
         {
             ms.WriteByte(0);
         }
