@@ -1153,9 +1153,7 @@ internal sealed class DxilToSpirVTranslator
             }
         }
 
-        // -------------------------------------------------------------------------
         // Function Body Lowering (Single-Block Fast Path + Multi-Block Structured CFG)
-        // -------------------------------------------------------------------------
 
         private void EmitFunctionBody()
         {
@@ -2348,9 +2346,7 @@ internal sealed class DxilToSpirVTranslator
             }
         }
 
-        // -------------------------------------------------------------------------
         // LLVM Value Evaluation & ALU / Cast / Compare / Memory Lowering
-        // -------------------------------------------------------------------------
 
         private SpvVal EvalValue(int valId)
         {
@@ -2948,9 +2944,7 @@ internal sealed class DxilToSpirVTranslator
             ]);
         }
 
-        // -------------------------------------------------------------------------
         // DXIL Intrinsic Lowering (dx.op.*)
-        // -------------------------------------------------------------------------
 
         private SpvVal? EmitDxilCall(LlvmInstruction inst)
         {
@@ -3227,6 +3221,9 @@ internal sealed class DxilToSpirVTranslator
 
                 case 72: // GetDimensions
                     return EmitGetDimensions(inst);
+                case 73: // TextureGather
+                case 74: // TextureGatherCmp
+                    return EmitTextureGather(inst, isCmp: dxOp == 74, retTy);
 
                 // Atomics & Barriers (78, 79, 80)
                 case 78:
@@ -3585,6 +3582,41 @@ internal sealed class DxilToSpirVTranslator
             Emit(_funcBody, spvOp, ops.ToArray());
         }
 
+        private SpvVal EmitTextureGather(LlvmInstruction inst, bool isCmp, LlvmType retTy)
+        {
+            var srv = ResolveSrvHandle(inst.OperandValueIds[1]);
+            var samp = ResolveSamplerHandle(inst.OperandValueIds[2]);
+            if (srv.IsBufferSsbo)
+            {
+                throw new InvalidDataException($"DXIL textureGather cannot target buffer SRV '{srv.Decl.Name}'.");
+            }
+
+            uint img = AllocId(); Emit(_funcBody, 61, srv.ImageTypeId, img, srv.VarId);
+            uint smp = AllocId(); Emit(_funcBody, 61, _tSampler, smp, samp.VarId);
+            uint combined = AllocId(); Emit(_funcBody, 86, srv.SampledImageTypeId, combined, img, smp);
+
+            uint coord = BuildSampleCoord(srv.Decl.Kind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5], inst.OperandValueIds[6]);
+            bool hasOffset = TryBuildConstTexOffset(srv.Decl.Kind, inst.OperandValueIds[7], inst.OperandValueIds[8], -1, out uint offsetId);
+
+            uint resultVecType = isCmp ? _tVec4 : Vec4ForComp(srv.SampledCompType);
+            uint gatheredId = AllocId();
+            var ops = new List<uint>(8) { resultVecType, gatheredId, combined, coord };
+            if (isCmp)
+            {
+                uint dref = CoerceScalar(EvalValue(inst.OperandValueIds[10]), SpvScalarKind.Float);
+                ops.Add(dref);
+                if (hasOffset) { ops.Add(0x08u); ops.Add(offsetId); }
+                Emit(_funcBody, 97u, ops.ToArray()); // OpImageDrefGather
+                return BuildResRetFromVec4(gatheredId, _tFloat, retTy);
+            }
+
+            uint compId = BitcastToInt(CoerceScalar(EvalValue(inst.OperandValueIds[9]), SpvScalarKind.Uint));
+            ops.Add(compId);
+            if (hasOffset) { ops.Add(0x08u); ops.Add(offsetId); }
+            Emit(_funcBody, 96u, ops.ToArray()); // OpImageGather
+            return BuildResRetFromVec4(gatheredId, srv.SampledCompType, retTy);
+        }
+
         private SpvVal EmitTextureLoad(LlvmInstruction inst, LlvmType retTy)
         {
             int handleId = inst.OperandValueIds[1];
@@ -3901,9 +3933,7 @@ internal sealed class DxilToSpirVTranslator
             return new SpvVal(r, SpvScalarKind.Uint, 32);
         }
 
-        // -------------------------------------------------------------------------
         // Resource, Coordinate, Type & SPIR-V Binary Helpers
-        // -------------------------------------------------------------------------
 
         private uint ComputeBufferWordIndex(DxilResourceDecl decl, int coord0ValId, int coord1ValId)
         {

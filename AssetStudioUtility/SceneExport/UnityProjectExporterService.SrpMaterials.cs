@@ -61,6 +61,22 @@ public sealed partial class UnityProjectExporterService
     internal const string UrpDefaultPostProcessDataGuid = "41439944d30ece34e96484bdb6645b55";
     internal const string HdrpPipelineAssetScriptGuid = "0cf1dab834d4ec34195b920ea7bbf9ec";
 
+    // Official stable Unity SRP / CoreRP package script GUIDs verified from Unity 6000.0 package cache.
+    private static readonly Dictionary<string, (string Guid, UnityProjectRenderPipelineMode RequiredPipeline)> OfficialUnitySrpScriptGuids = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["UnityEngine.Rendering.Volume"] = ("172515602e62fb746b5d573b38a5fe58", UnityProjectRenderPipelineMode.Auto),
+        ["UnityEngine.Rendering.Universal.UniversalAdditionalCameraData"] = ("a79441f348de89743a2939f4d699eac1", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.UniversalAdditionalLightData"] = ("474bcb49853aa07438625e644c072ee6", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.DecalProjector"] = ("0777d029ed3dffa4692f417d4aba19ca", UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset"] = (UrpPipelineAssetScriptGuid, UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.Universal.UniversalRendererData"] = (UrpRendererDataScriptGuid, UnityProjectRenderPipelineMode.Urp),
+        ["UnityEngine.Rendering.HighDefinition.HDAdditionalCameraData"] = ("23c1ce4fb46143f46bc5cb5224c934f6", UnityProjectRenderPipelineMode.Hdrp),
+        ["UnityEngine.Rendering.HighDefinition.HDAdditionalLightData"] = ("7a68c43fe1f2a47cfa234b5eeaa98012", UnityProjectRenderPipelineMode.Hdrp),
+        ["UnityEngine.Rendering.HighDefinition.DecalProjector"] = ("f19d9143a39eb3b46bc4563e9889cfbd", UnityProjectRenderPipelineMode.Hdrp),
+        ["UnityEngine.Rendering.HighDefinition.CustomPassVolume"] = ("26d6499a6bd256e47b859377446493a1", UnityProjectRenderPipelineMode.Hdrp),
+        ["UnityEngine.Rendering.HighDefinition.HDRenderPipelineAsset"] = (HdrpPipelineAssetScriptGuid, UnityProjectRenderPipelineMode.Hdrp)
+    };
+
     private static readonly Dictionary<string, (string CanonicalName, string Guid)> UrpPackageShaders = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Universal Render Pipeline/Lit"] = ("Universal Render Pipeline/Lit", UrpLitShaderGuid),
@@ -132,9 +148,13 @@ public sealed partial class UnityProjectExporterService
             && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int major)
             && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int minor))
         {
+            if (major >= 7000)
+            {
+                return "17.7.0";
+            }
             if (major >= 6000)
             {
-                return minor >= 5 ? "17.5.0" : minor >= 3 ? "17.3.0" : "17.0.4";
+                return minor >= 7 ? "17.7.0" : minor >= 5 ? "17.5.0" : minor >= 3 ? "17.3.0" : "17.0.4";
             }
             if (major == 2023)
             {
@@ -260,12 +280,114 @@ public sealed partial class UnityProjectExporterService
         if (effective == UnityProjectRenderPipelineMode.Urp)
         {
             state.RequiresUrpPackage = true;
+            RemapOfficialSrpPackageScripts(state, effective);
             WriteSrpPipelineAssetsAndProjectSettings(state);
         }
         else if (effective == UnityProjectRenderPipelineMode.Hdrp)
         {
             state.RequiresHdrpPackage = true;
+            RemapOfficialSrpPackageScripts(state, effective);
             WriteSrpPipelineAssetsAndProjectSettings(state);
+        }
+    }
+
+    internal static bool TryResolveOfficialSrpScriptGuid(
+        string? ns,
+        string? className,
+        UnityProjectRenderPipelineMode effectivePipeline,
+        out string officialGuid)
+    {
+        officialGuid = string.Empty;
+        var cls = className?.Trim();
+        if (string.IsNullOrEmpty(cls)) return false;
+
+        var trimmedNs = ns?.Trim();
+        if (!string.IsNullOrEmpty(trimmedNs)
+            && OfficialUnitySrpScriptGuids.TryGetValue($"{trimmedNs}.{cls}", out var exact)
+            && (exact.RequiredPipeline == UnityProjectRenderPipelineMode.Auto || exact.RequiredPipeline == effectivePipeline))
+        {
+            officialGuid = exact.Guid;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void RemapOfficialSrpPackageScripts(ExportState state, UnityProjectRenderPipelineMode effectivePipeline)
+    {
+        if (state.ScriptUsage.Count == 0) return;
+
+        var guidRemap = new Dictionary<string, (string OfficialGuid, ScriptUsageCounter Source)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kvp in state.ScriptUsage)
+        {
+            var counter = kvp.Value;
+            if (counter.IsOfficialUnityPackage) continue;
+            if (TryResolveOfficialSrpScriptGuid(counter.Namespace, counter.ClassName, effectivePipeline, out var officialGuid)
+                && !string.Equals(kvp.Key, officialGuid, StringComparison.OrdinalIgnoreCase))
+            {
+                guidRemap[kvp.Key] = (officialGuid, counter);
+            }
+        }
+
+        if (guidRemap.Count == 0) return;
+
+        foreach (var kvp in guidRemap)
+        {
+            var oldGuid = kvp.Key;
+            var (officialGuid, oldCounter) = kvp.Value;
+            state.ScriptUsage.Remove(oldGuid);
+            if (state.ScriptUsage.TryGetValue(officialGuid, out var existing))
+            {
+                existing.Count += oldCounter.Count;
+            }
+            else
+            {
+                state.ScriptUsage[officialGuid] = new ScriptUsageCounter
+                {
+                    Assembly = oldCounter.Assembly,
+                    Namespace = oldCounter.Namespace,
+                    ClassName = oldCounter.ClassName,
+                    Guid = officialGuid,
+                    IsOfficialUnityPackage = true,
+                    SampleBehaviour = oldCounter.SampleBehaviour,
+                    SampleScript = oldCounter.SampleScript,
+                    RecoveryKind = ScriptRecoveryKind.RecoveredSource,
+                    SourceOrigin = ScriptSourceOrigin.OfficialUnityPackage,
+                    RelativeAssetPath = oldCounter.RelativeAssetPath,
+                    FieldCount = oldCounter.FieldCount,
+                    Count = oldCounter.Count
+                };
+            }
+        }
+
+        for (int n = 0; n < state.SceneNodes.Count; n++)
+        {
+            var comps = state.SceneNodes[n].Components;
+            for (int c = 0; c < comps.Count; c++)
+            {
+                var comp = comps[c];
+                if (!string.IsNullOrEmpty(comp.MonoScriptGuid)
+                    && guidRemap.TryGetValue(comp.MonoScriptGuid, out var mapped))
+                {
+                    comps[c] = new ExportedComponentRecord
+                    {
+                        Kind = comp.Kind,
+                        FileId = comp.FileId,
+                        OwnerGameObjectFileId = comp.OwnerGameObjectFileId,
+                        OwnerGameObjectName = comp.OwnerGameObjectName,
+                        OwnerNode = comp.OwnerNode,
+                        SourceObject = comp.SourceObject,
+                        ResolvedMesh = comp.ResolvedMesh,
+                        ExtraResolvedMeshes = comp.ExtraResolvedMeshes,
+                        ResolvedMaterials = comp.ResolvedMaterials,
+                        ResolvedTerrain = comp.ResolvedTerrain,
+                        ResolvedNativeTerrain = comp.ResolvedNativeTerrain,
+                        ResolvedVfxAsset = comp.ResolvedVfxAsset,
+                        MonoScriptGuid = mapped.OfficialGuid,
+                        IsBuiltInUiDocument = comp.IsBuiltInUiDocument
+                    };
+                }
+            }
         }
     }
 

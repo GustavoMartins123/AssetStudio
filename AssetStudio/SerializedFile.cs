@@ -108,12 +108,13 @@ namespace AssetStudio
                 return false;
             }
 
-            if (rawVersion is 2 or 3 or (>= 5 and <= 23) or 28)
+            if (rawVersion is 2 or 3 or (>= 5 and <= 23) or 26 or 28)
             {
                 classification = AssetReadClassification.Supported;
                 diagnosticReason = rawVersion switch
                 {
                     23 => "Supported Unity 6000.5+ ExtractableTypeTree serialized file format 23.",
+                    26 => "Supported Unity 6000.7+ SharedTypeTrees serialized file format 26.",
                     28 => "Supported Unity 7000.0 alpha SharedTypeTrees serialized file format 28.",
                     _ => $"Supported Unity serialized file format {rawVersion}."
                 };
@@ -123,9 +124,9 @@ namespace AssetStudio
             classification = AssetReadClassification.VersionIncompatible;
             diagnosticReason = rawVersion switch
             {
-                > 28 => $"Unsupported future Unity serialized file format {rawVersion} (exceeds SharedTypeTrees format 28; supported formats: 2-3, 5-23, 28).",
-                >= 24 and <= 27 => $"Unrecognized transitional Unity serialized file format {rawVersion} between ExtractableTypeTree (23) and SharedTypeTrees (28) (supported formats: 2-3, 5-23, 28).",
-                _ => $"Unrecognized or unsupported Unity serialized file format {rawVersion} (supported formats: 2-3, 5-23, 28)."
+                > 28 => $"Unsupported future Unity serialized file format {rawVersion} (exceeds SharedTypeTrees format 28; supported formats: 2-3, 5-23, 26, 28).",
+                24 or 25 or 27 => $"Unrecognized transitional Unity serialized file format {rawVersion} between ExtractableTypeTree (23) and SharedTypeTrees (26/28) (supported formats: 2-3, 5-23, 26, 28).",
+                _ => $"Unrecognized or unsupported Unity serialized file format {rawVersion} (supported formats: 2-3, 5-23, 26, 28)."
             };
             return false;
         }
@@ -197,7 +198,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"SerializedFile dataOffset {header.m_DataOffset} is outside the stream bounds ({reader.BaseStream.Length} bytes).");
             }
-            if (header.m_Version is SerializedFileFormatVersion.ExtractableTypeTree or SerializedFileFormatVersion.SharedTypeTrees &&
+            if (header.m_Version is SerializedFileFormatVersion.ExtractableTypeTree or (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees &&
                 48L + header.m_MetadataSize > header.m_DataOffset)
                 throw new InvalidDataException($"Unity format {(uint)header.m_Version} metadata overlaps the object data in {fileName}.");
 
@@ -408,7 +409,7 @@ namespace AssetStudio
                 }
             }
 
-            if (header.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            if (header.m_Version is (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees)
                 ReadSharedTypeTrees();
 
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_5)
@@ -856,7 +857,7 @@ namespace AssetStudio
             {
                 return false;
             }
-            if (header.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            if (header.m_Version is (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees)
                 ReadSharedTreeBlock(blockSize, m_Type);
             else
                 ReadTypeTreeData(reader, blockSize, m_Type, fileName);
@@ -884,9 +885,12 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid TypeTree data block in {sourceName}: expected 'tthm' header, found 0x{magic:X8}.");
             }
             uint dataVersion = reader.ReadUInt32();
-            uint expectedVersion = shared ? 35u : (uint)SerializedFileFormatVersion.ExtractableTypeTree;
-            if (dataVersion != expectedVersion)
+            bool validVersion = shared
+                ? dataVersion is 33u or 35u
+                : dataVersion == (uint)SerializedFileFormatVersion.ExtractableTypeTree;
+            if (!validVersion)
             {
+                uint expectedVersion = shared ? 35u : (uint)SerializedFileFormatVersion.ExtractableTypeTree;
                 throw new InvalidDataException($"Unsupported TypeTree data version {dataVersion} in {sourceName} (expected {expectedVersion}).");
             }
             int numberOfNodes = reader.ReadInt32();

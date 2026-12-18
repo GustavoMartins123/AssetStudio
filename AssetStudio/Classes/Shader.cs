@@ -57,9 +57,12 @@ namespace AssetStudio
     public readonly record struct ShaderResourceBinding(uint EncodedData, uint Slot, uint ExtraData)
     {
         internal static ShaderResourceBinding Read(BinaryReader reader) =>
-            reader is ObjectReader { m_Version: SerializedFileFormatVersion.SharedTypeTrees }
-                ? new(reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32())
-                : new(0, reader.ReadUInt32(), 0);
+            reader switch
+            {
+                ObjectReader { m_Version: SerializedFileFormatVersion.SharedTypeTrees } => new(reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32()),
+                ObjectReader { m_Version: (SerializedFileFormatVersion)26 } => new(reader.ReadUInt32(), reader.ReadUInt32(), 0),
+                _ => new(0, reader.ReadUInt32(), 0)
+            };
     }
 
     public class SamplerParameter
@@ -410,6 +413,7 @@ namespace AssetStudio
         public int m_NameIndex;
         public int m_Index;
         public int m_ArraySize;
+        public int m_ResourceType;
         public ShaderResourceBinding m_Binding;
 
         public BufferBinding(ObjectReader reader)
@@ -422,6 +426,10 @@ namespace AssetStudio
             if (version[0] >= 2020) //2020.1 and up
             {
                 m_ArraySize = reader.ReadInt32();
+            }
+            if (reader.m_Version == (SerializedFileFormatVersion)26)
+            {
+                m_ResourceType = reader.ReadInt32();
             }
         }
     }
@@ -567,7 +575,7 @@ namespace AssetStudio
 
         public SerializedProgramParameters(ObjectReader reader)
         {
-            if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            if (reader.m_Version is (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees)
             {
                 int count = reader.ReadInt32();
                 reader.CheckArrayLength(count);
@@ -943,7 +951,7 @@ namespace AssetStudio
             m_Name = reader.ReadAlignedString();
             m_TextureName = reader.ReadAlignedString();
             m_Tags = new SerializedTagMap(reader);
-            if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+            if (reader.m_Version is (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees)
             {
                 m_SerializedDynamicBranchKeywordMask = reader.ReadUInt16Array();
                 reader.AlignStream();

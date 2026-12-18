@@ -118,6 +118,7 @@ internal sealed partial class SceneCameraReader
     private const string ContactShadowsHash13 = "80F119DDF4D60296F5B37339ED7B088A";
     private const string ContactShadowsHash14 = "4EE522268A4A674C67AE84FED33C642A";
     private const string ContactShadowsHash17Point5 = "45AA7A37329DD4BFB193A1D43FAB8C5F";
+    private const string DecalProjectorHash7 = "996BAE7400CE00EE0F2D6A28614C9BC1";
     private const string DecalProjectorHash10 = "468F1B53C774D3339641AAD77135F1C9";
     private const string DecalProjectorHash12 = "02DE488C37A830507B1C6EEF802C6199";
     private const string DecalProjectorHash13 = "4BBF364F2DBB8476C3E9CFE9FDCF2F7C";
@@ -206,7 +207,6 @@ internal sealed partial class SceneCameraReader
         {
             throw new InvalidDataException("The player's HDRP global settings are unavailable.");
         }
-        var frame = defaults.ForCamera(null);
         Scene3DHdrpFrameSettings? active = null;
         uint? mainCameraVolumeMask = null;
         uint? firstActiveCameraVolumeMask = null;
@@ -214,13 +214,9 @@ internal sealed partial class SceneCameraReader
         {
             var source = sources[i];
             var (cameraFields, cameraData) = ReadHdrpCameraData(source.Owner, source.Transform);
-            var settings = defaults.ForCamera(cameraFields);
             if (cameraData.HasValue)
             {
-                cameras[i] = source.Info with
-                {
-                    Hdrp = cameraData.Value with { SubsurfaceSampleBudget = settings.SubsurfaceSampleBudget }
-                };
+                cameras[i] = source.Info with { Hdrp = cameraData.Value };
                 if (source.Info.IsActive)
                 {
                     firstActiveCameraVolumeMask ??= cameraData.Value.VolumeLayerMask;
@@ -230,13 +226,12 @@ internal sealed partial class SceneCameraReader
             }
 
             if (!source.Info.IsActive) continue;
-            // Quality changes the diffusion pass, not the scene's material variants.
-            settings = settings with { SubsurfaceSampleBudget = frame.SubsurfaceSampleBudget };
+            var settings = defaults.ForCamera(cameraFields);
             if (active.HasValue && active != settings)
                 throw new NotSupportedException("The active HDRP cameras require different material variants in the same scene.");
             active = settings;
         }
-        frame = active ?? frame;
+        var frame = active ?? defaults.ForCamera(null);
         var vectors = new Dictionary<string, Vec4>(StringComparer.Ordinal)
         {
             ["_EnableLightLayers"] = new(frame.LightLayers ? 1 : 0, 0, 0, 0),
@@ -833,38 +828,44 @@ internal sealed partial class SceneCameraReader
             && IsStrippedBehaviourWithoutSchema(pipeline)
             && !hasKnownLegacyOr170PipelineHash)
         {
-            HdrpSubsurfaceLevels? levels = null;
-            HdrpSubsurfaceSelection? selection = null;
             var capabilities = ReadBinaryBody(pipeline, (reader, end) =>
-                ReadStrippedHdrp17Point3Or5Capabilities(reader, end, IsHdrp17Point5OrNewer(pipeline), out levels));
+                ReadStrippedHdrp17Point3Or5Capabilities(reader, end, IsHdrp17Point5OrNewer(pipeline)));
             var (d1, d2) = TryReadFields(globals, globalScript, out var globalFields) && globalFields != null
-                ? HdrpFrameSettings.ReadGlobalFrameBits(globalFields, out selection)
-                : ReadBinaryBody(globals, (reader, _) =>
-                    HdrpFrameSettings.ReadStrippedHdrp17CameraFrameBits(reader, levels.HasValue, out selection));
-            return new HdrpFrameSettings(capabilities, d1, d2, levels, selection);
+                ? ReadGlobalCameraFrameBitsFromFields(globalFields)
+                : ReadBinaryBody(globals, static (reader, end) =>
+                {
+                    if (!HdrpFrameSettings.TrySeekManagedReferenceData(reader, end, "RenderingPathFrameSettings"))
+                        throw new InvalidDataException("Missing RenderingPathFrameSettings in stripped HDRP 17 global settings.");
+                    SkipBytes(reader, end, sizeof(int)); // m_Version
+                    RequireBytes(reader, end, 2 * sizeof(ulong));
+                    return (reader.ReadUInt64(), reader.ReadUInt64());
+                });
+            return new HdrpFrameSettings(capabilities, d1, d2);
         }
 
         if (IsHdrp17Point3OrNewer(globals)
             && IsStrippedBehaviourWithoutSchema(globals)
             && !HasLayout(globals, HdrpFrameSettings.Hdrp17GlobalSettingsHash))
         {
-            HdrpSubsurfaceLevels? levels = null;
-            HdrpSubsurfaceSelection? selection = null;
+            var (d1, d2) = ReadBinaryBody(globals, static (reader, end) =>
+            {
+                if (!HdrpFrameSettings.TrySeekManagedReferenceData(reader, end, "RenderingPathFrameSettings"))
+                    throw new InvalidDataException("Missing RenderingPathFrameSettings in stripped HDRP 17 global settings.");
+                SkipBytes(reader, end, sizeof(int)); // m_Version
+                RequireBytes(reader, end, 2 * sizeof(ulong));
+                return (reader.ReadUInt64(), reader.ReadUInt64());
+            });
             Scene3DHdrpFrameSettings capabilities;
             if (TryReadFields(pipeline, pipelineScript, out var pFields) && pFields != null)
             {
-                var settings = EffectPreviewAssets.Fields(pFields, "m_RenderPipelineSettings");
-                capabilities = ReadPipelineCapabilitiesFromFields(settings, generation: 17);
-                levels = HdrpFrameSettings.ReadSubsurfaceLevels(settings);
+                capabilities = ReadPipelineCapabilitiesFromFields(EffectPreviewAssets.Fields(pFields, "m_RenderPipelineSettings"), generation: 17);
             }
             else
             {
                 capabilities = ReadBinaryBody(pipeline, (reader, end) =>
-                    ReadStrippedHdrp17Point3Or5Capabilities(reader, end, IsHdrp17Point5OrNewer(pipeline), out levels));
+                    ReadStrippedHdrp17Point3Or5Capabilities(reader, end, IsHdrp17Point5OrNewer(pipeline)));
             }
-            var (d1, d2) = ReadBinaryBody(globals, (reader, _) =>
-                HdrpFrameSettings.ReadStrippedHdrp17CameraFrameBits(reader, levels.HasValue, out selection));
-            return new HdrpFrameSettings(capabilities, d1, d2, levels, selection);
+            return new HdrpFrameSettings(capabilities, d1, d2);
         }
 
         return HdrpFrameSettings.Read(pipeline, pipelineScript, globals, globalScript, behaviourFields);
@@ -876,6 +877,7 @@ internal sealed partial class SceneCameraReader
         Hdrp9NoObsolete = 1,
         Hdrp9WithObsolete = 2,
         Hdrp7WithObsolete = 3,
+        Hdrp7Serialized = 4,
     }
 
     private static bool IsPlausibleBinaryPPtr(ObjectReader reader, long offset, long end, int maxFileId, out bool isNonNull)
@@ -1004,6 +1006,56 @@ internal sealed partial class SceneCameraReader
         }
     }
 
+    private static bool HasValidHdrp7SerializedSettings(ObjectReader reader, long settingsOffset, long end)
+    {
+        if (settingsOffset < 0 || end - settingsOffset < 8 * sizeof(int) + 8 * sizeof(int) + 9 * sizeof(int))
+            return false;
+
+        long saved = reader.Position;
+        try
+        {
+            reader.Position = settingsOffset;
+            for (int i = 0; i < 8; i++)
+            {
+                if (reader.ReadUInt32() > 1u)
+                    return false;
+            }
+            for (int i = 0; i < 8; i++)
+            {
+                if (end - reader.Position < sizeof(int))
+                    return false;
+                int len = reader.ReadInt32();
+                if (len < 0 || len > 256)
+                    return false;
+                long padded = ((long)len + 3L) & ~3L;
+                if (end - reader.Position < padded)
+                    return false;
+                reader.Position += padded;
+            }
+            if (end - reader.Position < 9 * sizeof(int))
+                return false;
+            for (int i = 0; i < 4; i++)
+            {
+                if (reader.ReadUInt32() > 1u)
+                    return false;
+            }
+            uint colorBufferFormat = reader.ReadUInt32();
+            uint supportCustomPass = reader.ReadUInt32();
+            uint customBufferFormat = reader.ReadUInt32();
+            uint litShaderMode = reader.ReadUInt32();
+            uint supportDecals = reader.ReadUInt32();
+            return colorBufferFormat > 0u && colorBufferFormat <= 200u
+                && supportCustomPass <= 1u
+                && customBufferFormat > 0u && customBufferFormat <= 200u
+                && litShaderMode <= 2u
+                && supportDecals <= 1u;
+        }
+        finally
+        {
+            reader.Position = saved;
+        }
+    }
+
     private static Hdrp7Or9StrippedLayout ClassifyHdrp7Or9StrippedLayout(ObjectReader reader, long bodyStart, long end)
     {
         long bodySize = end - bodyStart;
@@ -1030,6 +1082,23 @@ internal sealed partial class SceneCameraReader
                     && HasValidHdrp10RenderPipelineSettings(reader, bodyStart + 752, end))
                 {
                     return Hdrp7Or9StrippedLayout.Hdrp9WithObsolete;
+                }
+            }
+
+            // Layout D: Real Unity 2019.4 HDRP 7.7.1 (hash 151730E5936BA73E158096308F47B232, m_Version=14):
+            // m_Version (1..16) + 3x172B ObsoleteFrameSettings (516B) + 3 PPtrs (36B) + 3x44B FrameSettings (BitArray128 = 132B) + RenderPipelineSettings at +688.
+            if (firstWord is >= 1 and <= 16 && bodySize >= 688 + 25 * sizeof(int))
+            {
+                bool p0 = IsPlausibleBinaryPPtr(reader, bodyStart + 520, end, maxFileId, out bool nn0);
+                bool p1 = IsPlausibleBinaryPPtr(reader, bodyStart + 532, end, maxFileId, out bool nn1);
+                bool p2 = IsPlausibleBinaryPPtr(reader, bodyStart + 544, end, maxFileId, out bool nn2);
+                reader.Position = bodyStart + 556;
+                ulong d1 = reader.ReadUInt64();
+                ulong d2 = reader.ReadUInt64();
+                if (p0 && p1 && p2 && (nn0 || nn1 || nn2 || d1 != 0UL || d2 != 0UL)
+                    && HasValidHdrp7SerializedSettings(reader, bodyStart + 688, end))
+                {
+                    return Hdrp7Or9StrippedLayout.Hdrp7Serialized;
                 }
             }
 
@@ -1137,6 +1206,16 @@ internal sealed partial class SceneCameraReader
                     var capsNine = ReadStrippedHdrp10Capabilities(reader, end, generation: 9);
                     return (true, new HdrpFrameSettings(capsNine, d1Nine, d2Nine));
                 }
+                case Hdrp7Or9StrippedLayout.Hdrp7Serialized:
+                {
+                    reader.Position = bodyStart;
+                    SkipBytes(reader, end, 4 + 3 * 172 + 3 * 12);
+                    ulong d1 = reader.ReadUInt64();
+                    ulong d2 = reader.ReadUInt64();
+                    SkipBytes(reader, end, 28 + 2 * 44);
+                    var caps = ReadStrippedHdrp7SerializedCapabilities(reader, end, generation: 7);
+                    return (true, new HdrpFrameSettings(caps, d1, d2));
+                }
                 case Hdrp7Or9StrippedLayout.Hdrp7WithObsolete:
                 {
                     reader.Position = bodyStart;
@@ -1210,6 +1289,7 @@ internal sealed partial class SceneCameraReader
                         int lens = reader.ReadInt32();
                         return (volPtr, lens is 0 or 1 ? lens : 0);
                     }
+                    case Hdrp7Or9StrippedLayout.Hdrp7Serialized:
                     case Hdrp7Or9StrippedLayout.Hdrp7WithObsolete:
                     {
                         reader.Position = bodyStart + 4 + 3 * 172 + 2 * 12;
@@ -1317,6 +1397,55 @@ internal sealed partial class SceneCameraReader
         }
 
         return (new PPtr<MonoBehaviour>(0, 0, pipeline.assetsFile), 0, dpPtrs);
+    }
+
+    private static Scene3DHdrpFrameSettings ReadStrippedHdrp7SerializedCapabilities(ObjectReader reader, long end, int generation = 7)
+    {
+        // Real Unity 2019.4 HDRP 7.7.1 RenderPipelineSettings:
+        // 7 aligned bools + supportLightLayers + 8 lightLayerName strings + 4 aligned bools + colorBufferFormat
+        // + supportCustomPass + customBufferFormat + supportedLitShaderMode + supportDecals
+        // + 6*4B + 20*4B GlobalLightLoopSettings + 9*4B HDShadowInitParameters + 3x IntScalableSetting + 6*4B + GlobalDecalSettings.
+        RequireBytes(reader, end, 8 * sizeof(int));
+        SkipBytes(reader, end, 7 * sizeof(int));
+        bool layers = ReadAlignedBool(reader, end);
+        for (int i = 0; i < 8; i++)
+            SkipBinaryString(reader, end);
+        RequireBytes(reader, end, 9 * sizeof(int));
+        SkipBytes(reader, end, 8 * sizeof(int)); // 4 bools + colorBufferFormat + supportCustomPass + customBufferFormat + litShaderMode
+        bool decals = ReadAlignedBool(reader, end);
+
+        int decalBufferCount = decals ? 3 : 0;
+        float decalDrawDistance = 1000f;
+        var dirRes = (R0: 256, R1: 512, R2: 1024, R3: 2048);
+        var punctualRes = (R0: 256, R1: 512, R2: 1024, R3: 2048);
+        if (end - reader.Position >= 35 * sizeof(int) + 4)
+        {
+            SkipBytes(reader, end, 35 * sizeof(int)); // 6*4 + 20*4 GlobalLightLoopSettings + 9*4 HDShadowInitParameters
+            dirRes = ReadBinaryScalableIntSetting(reader, end);
+            punctualRes = ReadBinaryScalableIntSetting(reader, end);
+            SkipBinaryScalableSetting(reader, end); // shadowResolutionArea
+            SkipBytes(reader, end, 6 * sizeof(int)); // shadow limits
+            if (end - reader.Position >= 4 * sizeof(int))
+            {
+                int rawDrawDist = reader.ReadInt32();
+                if (rawDrawDist > 0) decalDrawDistance = rawDrawDist;
+                SkipBytes(reader, end, 2 * sizeof(int)); // atlasWidth, atlasHeight
+                bool perChannelMask = ReadAlignedBool(reader, end);
+                decalBufferCount = decals ? (perChannelMask ? 4 : 3) : 0;
+            }
+        }
+
+        return new(
+            layers,
+            decals,
+            decalBufferCount,
+            DecalSurfaceGradient: false,
+            HighPrecisionDecalNormal: false,
+            DecalLayers: false,
+            DecalDrawDistance: decalDrawDistance,
+            dirRes.R0, dirRes.R1, dirRes.R2, dirRes.R3,
+            punctualRes.R0, punctualRes.R1, punctualRes.R2, punctualRes.R3,
+            HdrpGeneration: generation);
     }
 
     private static Scene3DHdrpFrameSettings ReadStrippedHdrp8Capabilities(ObjectReader reader, long end, int generation = 8)
@@ -1495,6 +1624,19 @@ internal sealed partial class SceneCameraReader
         return (new PPtr<MonoBehaviour>(0, 0, pipeline.assetsFile), 0, dpPtrs);
     }
 
+    private static (ulong Data1, ulong Data2) ReadGlobalCameraFrameBitsFromFields(IDictionary globalFields)
+    {
+        if (HdrpFrameSettings.FindManagedReferenceData(globalFields, "RenderingPathFrameSettings") is { } refData
+            && refData.Contains("m_Camera") && refData["m_Camera"] is IDictionary cam
+            && cam.Contains("bitDatas") && cam["bitDatas"] is IDictionary bits)
+        {
+            ulong d1 = bits.Contains("data1") && bits["data1"] is ulong v1 ? v1 : 0UL;
+            ulong d2 = bits.Contains("data2") && bits["data2"] is ulong v2 ? v2 : 0UL;
+            return (d1, d2);
+        }
+        throw new InvalidDataException("Invalid HDRP global camera frame settings.");
+    }
+
     private static Scene3DHdrpFrameSettings ReadPipelineCapabilitiesFromFields(IDictionary settings, int generation)
     {
         bool layers = ReadOptionalFlag(settings, "supportLightLayers", false);
@@ -1670,8 +1812,7 @@ internal sealed partial class SceneCameraReader
             HdrpGeneration: generation);
     }
 
-    private static Scene3DHdrpFrameSettings ReadStrippedHdrp17Point3Or5Capabilities(ObjectReader reader, long end, bool is17Point5,
-        out HdrpSubsurfaceLevels? levels)
+    private static Scene3DHdrpFrameSettings ReadStrippedHdrp17Point3Or5Capabilities(ObjectReader reader, long end, bool is17Point5)
     {
         // HDRP 17.3/17.5 migration fields precede HDRenderPipelineAsset.cs fields:
         // m_Version (4), 3x ObsoleteFrameSettings (3*172), 2x PPtr (24), 3x FrameSettings (3*64),
@@ -1692,7 +1833,8 @@ internal sealed partial class SceneCameraReader
         // 6000.3 added subsurfaceScatteringAttenuation (+1 int before sssSampleBudget),
         // supportWaterHorizontalDeformation + depthBufferFormat + supportVariableRateShading (+3 ints in water..litShaderMode).
         // 6000.5 added waterCausticsMeshResolution (+1 int in water..litShaderMode).
-        levels = HdrpFrameSettings.ReadSubsurfaceLevels(reader, hasAttenuation: true);
+        SkipBytes(reader, end, 7 * sizeof(int)); // supportShadowMask..supportSubsurfaceScattering + subsurfaceScatteringAttenuation
+        SkipBinaryScalableSetting(reader, end);  // sssSampleBudget
         SkipBinaryScalableSetting(reader, end);  // sssDownsampleSteps
         SkipBytes(reader, end, 2 * sizeof(int)); // supportVolumetrics, supportVolumetricClouds
         bool layers = ReadAlignedBool(reader, end);
@@ -3384,15 +3526,48 @@ internal sealed partial class SceneCameraReader
             return true;
         }
 
-        bool is10 = HasLayout(component, DecalProjectorHash10) || IsHdrp10Asset(component) || IsLegacyHdrp7To9VolumeAsset(component);
+        bool is7 = HasLayout(component, DecalProjectorHash7);
+        bool is10 = !is7 && (HasLayout(component, DecalProjectorHash10) || IsHdrp10Asset(component) || IsLegacyHdrp7To9VolumeAsset(component));
         bool is17 = HasLayout(component, DecalProjectorHash17) || IsHdrp17Point3OrNewer(component);
-        if (!is10 && !is17 && !HasLayout(component, DecalProjectorHash14) && !HasLayout(component, DecalProjectorHash13) && !HasLayout(component, DecalProjectorHash12))
+        if (!is7 && !is10 && !is17 && !HasLayout(component, DecalProjectorHash14) && !HasLayout(component, DecalProjectorHash13) && !HasLayout(component, DecalProjectorHash12))
             return false;
 
         bool known10Hash = HasLayout(component, DecalProjectorHash10);
         parsed = ReadBinaryBody(component, (reader, end) =>
         {
             long remaining = end - reader.Position;
+            // Real Unity 2019.4 HDRP 7.7.1 DecalProjector (72B, hash 996BAE7400CE00EE0F2D6A28614C9BC1):
+            // m_Version(4), m_Material(12), m_DrawDistance(4), m_FadeScale(4), m_UVScale(8), m_UVBias(8),
+            // m_AffectsTransparency(4), m_Offset(12), m_Size(12), m_FadeFactor(4) — omits start/endAngleFade, decalLayerMask, scaleMode.
+            if (is7 || (is10 && !known10Hash && remaining == 72))
+            {
+                RequireBytes(reader, end, 72);
+                _ = reader.ReadInt32(); // m_Version
+                var matPtr7 = new PPtr<Material>(reader);
+                float drawDistance7 = reader.ReadSingle();
+                float fadeScale7 = reader.ReadSingle();
+                var uvScale7 = new Vec2(reader.ReadSingle(), reader.ReadSingle());
+                var uvBias7 = new Vec2(reader.ReadSingle(), reader.ReadSingle());
+                bool affectsTransparency7 = ReadAlignedBool(reader, end);
+                var offset7 = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+                var size7 = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+                float fadeFactor7 = reader.ReadSingle();
+                return new ParsedDecalProjectorData(
+                    matPtr7,
+                    drawDistance7,
+                    fadeScale7,
+                    StartAngleFade: 180f,
+                    EndAngleFade: 180f,
+                    uvScale7,
+                    uvBias7,
+                    affectsTransparency7,
+                    DecalLayerMask: 1u,
+                    ScaleMode: 0,
+                    offset7,
+                    size7,
+                    fadeFactor7);
+            }
+
             bool hasLeadingVersion10 = is10 && (known10Hash || remaining >= 84);
             RequireBytes(reader, end, is17 ? 100 : (hasLeadingVersion10 ? 84 : (is10 ? 80 : 88)));
             if (is17 || hasLeadingVersion10) _ = reader.ReadInt32(); // m_Version
@@ -3611,9 +3786,7 @@ internal sealed partial class SceneCameraReader
                             SkipBytes(reader, end, preFrameTailBytes);
                             ulong customD1 = reader.ReadUInt64();
                             ulong customD2 = reader.ReadUInt64();
-                            HdrpSubsurfaceSelection? quality = isCam17
-                                ? HdrpFrameSettings.ReadSubsurfaceSelection(reader) : null;
-                            SkipBytes(reader, end, frameSettingsBytes - (isCam17 ? 52 : 16));
+                            SkipBytes(reader, end, frameSettingsBytes - 16);
                             ulong mask1 = reader.ReadUInt64();
                             ulong mask2 = reader.ReadUInt64();
                             int defaultFs = reader.ReadInt32();
@@ -3640,13 +3813,6 @@ internal sealed partial class SceneCameraReader
                                         }
                                     }
                                 };
-                                if (quality is { } sss)
-                                {
-                                    var custom = (IDictionary)camOverrideDict["m_RenderingPathCustomFrameSettings"]!;
-                                    custom["sssQualityMode"] = sss.Mode;
-                                    custom["sssQualityLevel"] = sss.Level;
-                                    custom["sssCustomSampleBudget"] = sss.CustomSamples;
-                                }
                             }
                         }
                     }

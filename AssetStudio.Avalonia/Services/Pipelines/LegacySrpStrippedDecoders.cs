@@ -161,6 +161,17 @@ internal readonly record struct LegacyHdrpFrameSettingsData(
 internal static class LegacySrpStrippedDecoders
 {
     internal const string LwrpPipelineAssetTypeHash = "1B78A74E82D9BB702AAF61FEDD85544E";
+    internal const string Lwrp4PipelineAssetTypeHash = "3E345838D555E3F0F0A651F8C577CD84";
+    internal const string Urp7PipelineAssetTypeHash = "FB93800B272EE6696831D5369FB47136";
+    internal const string Urp7ForwardRendererDataTypeHash = "EB229C6D50B852C329BEE0DF4153EF20";
+    internal const string Urp12PipelineAssetTypeHash = "EEB534477C9209613DF8DA546E26A589";
+    internal const string Urp12UniversalRendererDataTypeHash = "2206289EAE319146878EA3BF89F1912F";
+    internal const string Urp12DecalRendererFeatureTypeHash = "8F9A278C3710899BD5D8C5A557B2A926";
+    internal const string Urp12SsaoFeatureTypeHash = "5633B0BF7433CACD0DFFCDA42B1D4A3F";
+    internal const string Urp17PipelineAssetTypeHash = "F9A8895200533849355F694993C06657";
+    internal const string Urp17UniversalRendererDataTypeHash = "11BFD8E114B0CEE733BD68200B989B01";
+    internal const string Urp17_7PipelineAssetTypeHash = "F849990D85DA377173FF608C40887018";
+    internal const string Urp17_7UniversalLightDataTypeHash = "4A026ECAE3ABE6CF1BED72E39F38B01D";
 
     // HDRP FrameSettingsField bit indices (consistent across HDRP 7-17 for core fields).
     private const int BitShadowMaps = 0;
@@ -206,9 +217,7 @@ internal static class LegacySrpStrippedDecoders
         return (5, 0);
     }
 
-    // -------------------------------------------------------------------------
     // LWRP (2018.4 - 2019.2)
-    // -------------------------------------------------------------------------
 
     internal static bool TryDecodeLwrpPipelineAsset(
         ReadOnlySpan<byte> body,
@@ -221,7 +230,8 @@ internal static class LegacySrpStrippedDecoders
             return false;
         }
 
-        bool isLayoutAHash = string.Equals(typeHashHex, LwrpPipelineAssetTypeHash, StringComparison.OrdinalIgnoreCase);
+        bool isLayoutAHash = string.Equals(typeHashHex, LwrpPipelineAssetTypeHash, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeHashHex, Lwrp4PipelineAssetTypeHash, StringComparison.OrdinalIgnoreCase);
 
         if (!isLayoutAHash && TryDecodeLwrpLayoutB(body, out result))
         {
@@ -244,10 +254,58 @@ internal static class LegacySrpStrippedDecoders
         if (!r.TryReadAlignedBool(out bool reqDepth)) return false;
         if (!r.TryReadAlignedBool(out bool reqOpaque)) return false;
         if (!r.TryReadInt32(out int downsampling) || downsampling is < 0 or > 4) return false;
-        if (!r.TryReadAlignedBool(out bool terrainHoles)) return false;
-        if (!r.TryReadAlignedBool(out bool supportsHdr)) return false;
-        if (!r.TryReadFloat(out float renderScale) || !IsValidRenderScale(renderScale)) return false;
-        if (!r.TryReadInt32(out int msaa) || !IsValidMsaa(msaa)) return false;
+
+        int afterDownsampling = r.Position;
+        bool terrainHoles = true;
+        bool supportsHdr = false;
+        int msaa = 1;
+        float renderScale = 1f;
+        bool matchedCore = false;
+
+        // Variant A1 (LWRP 5.x with m_SupportsTerrainHoles): terrainHoles, supportsHdr, renderScale, msaa.
+        if (r.TryReadAlignedBool(out bool th1)
+            && r.TryReadAlignedBool(out bool hdr1)
+            && r.TryReadFloat(out float rs1) && IsValidRenderScale(rs1)
+            && r.TryReadInt32(out int msaa1) && IsValidMsaa(msaa1))
+        {
+            terrainHoles = th1;
+            supportsHdr = hdr1;
+            renderScale = rs1;
+            msaa = msaa1;
+            matchedCore = true;
+        }
+
+        // Variant A2 (real LWRP 4.x / Unity 2018.4, hash 3E345838D555E3F0F0A651F8C577CD84): supportsHdr, msaa, renderScale.
+        if (!matchedCore)
+        {
+            r.Position = afterDownsampling;
+            if (r.TryReadAlignedBool(out bool hdr2)
+                && r.TryReadInt32(out int msaa2) && IsValidMsaa(msaa2)
+                && r.TryReadFloat(out float rs2) && IsValidRenderScale(rs2))
+            {
+                supportsHdr = hdr2;
+                msaa = msaa2;
+                renderScale = rs2;
+                matchedCore = true;
+            }
+        }
+
+        // Variant A3 (LWRP 4.x/5.x without m_SupportsTerrainHoles): supportsHdr, renderScale, msaa.
+        if (!matchedCore)
+        {
+            r.Position = afterDownsampling;
+            if (r.TryReadAlignedBool(out bool hdr3)
+                && r.TryReadFloat(out float rs3) && IsValidRenderScale(rs3)
+                && r.TryReadInt32(out int msaa3) && IsValidMsaa(msaa3))
+            {
+                supportsHdr = hdr3;
+                renderScale = rs3;
+                msaa = msaa3;
+                matchedCore = true;
+            }
+        }
+
+        if (!matchedCore) return false;
 
         ReadOptionalShadowAndLightFields(ref r, out int mainLightMode, out bool mainLightShadows, out int addLightMode,
             out int addLightLimit, out float shadowDist, out int cascadeCount, out float c2, out var c4, out bool softShadows);
@@ -332,9 +390,7 @@ internal static class LegacySrpStrippedDecoders
         return true;
     }
 
-    // -------------------------------------------------------------------------
     // URP 7 / 8 / 9 (2019.3 - 2019.4)
-    // -------------------------------------------------------------------------
 
     internal static bool TryDecodeLegacyUrpPipelineAsset(ReadOnlySpan<byte> body, out LegacyUrpPipelineAssetData result)
     {
@@ -348,10 +404,25 @@ internal static class LegacySrpStrippedDecoders
 
     private static bool TryDecodeUrpPipelineAssetWithMigrationHeader(ReadOnlySpan<byte> body, out LegacyUrpPipelineAssetData result)
     {
+        if (TryDecodeUrpPipelineAssetWithMigrationHeaderCore(body, hasShadowMigrationPendingFlag: false, out result))
+        {
+            return true;
+        }
+
+        // Real Unity 7000.0 URP 17.7 inserts aligned bool m_ShadowSettingsMigrationPending between k_AssetPreviousVersion and m_RendererType.
+        return TryDecodeUrpPipelineAssetWithMigrationHeaderCore(body, hasShadowMigrationPendingFlag: true, out result);
+    }
+
+    private static bool TryDecodeUrpPipelineAssetWithMigrationHeaderCore(
+        ReadOnlySpan<byte> body,
+        bool hasShadowMigrationPendingFlag,
+        out LegacyUrpPipelineAssetData result)
+    {
         result = default;
         var r = new SpanReader(body);
-        if (!r.TryReadInt32(out int version) || version is < 4 or > 16) return false;
-        if (!r.TryReadInt32(out int prevVersion) || prevVersion is < 0 or > 16) return false;
+        if (!r.TryReadInt32(out int version) || version is < 4 or > 20) return false;
+        if (!r.TryReadInt32(out int prevVersion) || prevVersion is < 0 or > 20) return false;
+        if (hasShadowMigrationPendingFlag && !r.TryReadAlignedBool(out _)) return false;
         if (!r.TryReadInt32(out int rendererType) || rendererType is < 0 or > 4) return false;
         if (!r.TryReadPPtr(out var obsoleteRenderer) || obsoleteRenderer.FileId < 0) return false;
         if (!r.TryReadInt32(out int rendererCount) || rendererCount < 0) return false;
@@ -403,11 +474,7 @@ internal static class LegacySrpStrippedDecoders
         ReadOptionalShadowAndLightFields(ref r, out int mainLightMode, out bool mainLightShadows, out int addLightMode,
             out int addLightLimit, out float shadowDist, out int cascadeCount, out float c2, out var c4, out bool softShadows);
 
-        int colorGradingMode = 0;
-        if (r.Remaining >= 4 && r.TryReadInt32(out int cg) && cg is >= 0 and <= 1)
-        {
-            colorGradingMode = cg;
-        }
+        int colorGradingMode = ReadOptionalUrpColorGradingMode(ref r);
 
         result = new LegacyUrpPipelineAssetData(
             version, renderers, defaultIdx, reqDepth, reqOpaque, downsampling, terrainHoles,
@@ -485,11 +552,7 @@ internal static class LegacySrpStrippedDecoders
         ReadOptionalShadowAndLightFields(ref r, out int mainLightMode, out bool mainLightShadows, out int addLightMode,
             out int addLightLimit, out float shadowDist, out int cascadeCount, out float c2, out var c4, out bool softShadows);
 
-        int colorGradingMode = 0;
-        if (r.Remaining >= 4 && r.TryReadInt32(out int cg) && cg is >= 0 and <= 1)
-        {
-            colorGradingMode = cg;
-        }
+        int colorGradingMode = ReadOptionalUrpColorGradingMode(ref r);
 
         result = new LegacyUrpPipelineAssetData(
             version, renderers, defaultIdx, reqDepth, reqOpaque, downsampling, terrainHoles,
@@ -543,10 +606,27 @@ internal static class LegacySrpStrippedDecoders
     internal static bool TryDecodeLegacyForwardRendererData(ReadOnlySpan<byte> body, out LegacyForwardRendererData result)
     {
         result = default;
+
+        // 1. Real URP 12-17 UniversalRendererData:
+        //    - URP 12 (12B: debugShaders 1 PPtr)
+        //    - URP 14 (24B: debugShaders 2 PPtrs)
+        //    - URP 17.0+ (108B: debugShaders 2 PPtrs + probeVolumeResources 7 PPtrs, or 96B/120B variants)
+        foreach (int prefixBytes in new[] { 108, 12, 24, 96, 120 })
+        {
+            if (TryDecodeSerializedUniversalRendererData(body, prefixBytes, out result))
+            {
+                return true;
+            }
+        }
+
+        // 2. Real URP 7-10 ForwardRendererData (m_RendererFeatures + m_RendererFeatureMap + postProcessData + ShaderResources + masks + StencilStateData + shadowTransparentReceive).
+        if (TryDecodeSerializedForwardRendererData(body, out result))
+        {
+            return true;
+        }
+
+        // 3. Compact ForwardRendererData / ScriptableRendererData layout.
         var r = new SpanReader(body);
-        // ScriptableRendererData starts with m_RendererFeatures (PPtr array).
-        // Some URP 7.2+ versions follow with m_RendererFeatureMap (long array), m_OpaqueLayerMask, m_TransparentLayerMask,
-        // m_PostProcessData (PPtr), m_DefaultStencilState (overrideStencil bool, stencilReference int, ...), m_RenderingMode.
         if (!r.TryReadInt32(out int featureCount) || featureCount < 0) return false;
         if ((long)featureCount * 12 > r.Remaining) return false;
 
@@ -619,6 +699,310 @@ internal static class LegacySrpStrippedDecoders
         return true;
     }
 
+    private static bool TryDecodeSerializedForwardRendererData(ReadOnlySpan<byte> body, out LegacyForwardRendererData result)
+    {
+        result = default;
+        var r = new SpanReader(body);
+        if (!r.TryReadInt32(out int featureCount) || featureCount is < 0 or > 256) return false;
+        if ((long)featureCount * 12 + 4 > r.Remaining) return false;
+
+        var features = new List<SerializedPPtrRef>(featureCount);
+        for (int i = 0; i < featureCount; i++)
+        {
+            if (!r.TryReadPPtr(out var ptr) || ptr.FileId < 0) return false;
+            features.Add(ptr);
+        }
+
+        if (!r.TryReadInt32(out int mapCount) || mapCount != featureCount || (long)mapCount * 8 > r.Remaining) return false;
+        r.Position += mapCount * 8;
+
+        // Real URP 7.x ForwardRendererData after m_RendererFeatureMap:
+        // postProcessData(12B) + ShaderResources (5..11 PPtrs = 60..132B) + optional m_AssetVersion(4B)
+        // + m_OpaqueLayerMask(4B) + m_TransparentLayerMask(4B) + m_DefaultStencilState(24B) + m_ShadowTransparentReceive(4B).
+        if (r.Remaining < 12 + 5 * 12 + 36) return false;
+        if (!r.TryReadPPtr(out var postProcessData) || postProcessData.FileId < 0) return false;
+
+        int tailLen = r.Remaining;
+        int shaderPtrBlock = tailLen - 36;
+        if (shaderPtrBlock < 5 * 12 || shaderPtrBlock % 12 != 0)
+        {
+            return false;
+        }
+
+        int shaderCount = shaderPtrBlock / 12;
+        for (int i = 0; i < shaderCount; i++)
+        {
+            if (!r.TryReadPPtr(out var sp) || sp.FileId < 0) return false;
+        }
+
+        if (!r.TryReadUInt32(out uint opaqueMask)) return false;
+        if (!r.TryReadUInt32(out uint transparentMask)) return false;
+        if (!TryReadValidatedStencilStateData(ref r, out bool stencilOverride, out int stencilRef)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // m_ShadowTransparentReceive
+        if (r.Remaining != 0) return false;
+
+        result = new LegacyForwardRendererData(opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, RenderingMode: 0);
+        return true;
+    }
+
+    private static bool TryDecodeSerializedUniversalRendererData(
+        ReadOnlySpan<byte> body,
+        int prefixBytes,
+        out LegacyForwardRendererData result)
+    {
+        result = default;
+        if (body.Length < prefixBytes + 64) return false;
+
+        var r = new SpanReader(body);
+        for (int i = 0; i < prefixBytes / 12; i++)
+        {
+            if (!r.TryReadPPtr(out var hdrPtr) || hdrPtr.FileId < 0) return false;
+        }
+
+        if (!r.TryReadInt32(out int featureCount) || featureCount is < 0 or > 256) return false;
+        if ((long)featureCount * 12 + 4 > r.Remaining) return false;
+
+        var features = new List<SerializedPPtrRef>(featureCount);
+        for (int i = 0; i < featureCount; i++)
+        {
+            if (!r.TryReadPPtr(out var ptr) || ptr.FileId < 0) return false;
+            features.Add(ptr);
+        }
+
+        if (!r.TryReadInt32(out int mapCount) || mapCount != featureCount || (long)mapCount * 8 > r.Remaining) return false;
+        r.Position += mapCount * 8;
+
+        if (!r.TryReadAlignedBool(out _)) return false; // m_UseNativeRenderPass
+        // URP 12-14: postProcessData(12), xrSystemData(12), ShaderResources...
+        // URP 17.0+: xrSystemData(12), postProcessData(12), m_AssetVersion...
+        if (!r.TryReadPPtr(out var ptrA) || ptrA.FileId < 0) return false;
+        SerializedPPtrRef postProcessData = ptrA;
+        if (prefixBytes >= 96 && r.Remaining >= 12 && r.TryReadPPtr(out var ptrB) && ptrB.FileId >= 0)
+        {
+            postProcessData = ptrB;
+        }
+
+        // Tail sizes after m_ShadowTransparentReceive:
+        // - URP 12 (28B): m_RenderingMode, m_DepthPrimingMode, m_CopyDepthMode, m_AccurateGbufferNormals, m_ClusteredRendering, m_TileSize, m_IntermediateTextureMode
+        // - URP 14 (20B): m_RenderingMode, m_DepthPrimingMode, m_CopyDepthMode, m_AccurateGbufferNormals, m_IntermediateTextureMode
+        // - URP 17 (28B): m_RenderingMode, m_DepthPrimingMode, m_CopyDepthMode, m_DepthAttachmentFormat, m_DepthTextureFormat, m_AccurateGbufferNormals, m_IntermediateTextureMode
+        // - URP 17.7 (36B + 4B m_PrepassLayerMask): adds m_PrepassLayerMask before m_OpaqueLayerMask, m_ShadowmapStencil before m_AccurateGbufferNormals, m_TileOnlyMode at end.
+        int afterPostProcess = r.Position;
+        foreach (int prepassExtra in new[] { 0, 4 })
+        {
+            foreach (int modeTailBytes in new[] { 28, 36, 20, 32, 24, 40 })
+            {
+                int assetVerPos = body.Length - (modeTailBytes + 40 + prepassExtra);
+                if (assetVerPos < afterPostProcess) continue;
+                if ((assetVerPos - afterPostProcess) % 4 != 0) continue;
+
+                r.Position = assetVerPos;
+                if (!r.TryReadInt32(out int assetVer) || assetVer is < 1 or > 20) continue;
+                if (prepassExtra == 4 && !r.TryReadUInt32(out _)) continue; // m_PrepassLayerMask
+                if (!r.TryReadUInt32(out uint opaqueMask)) continue;
+                if (!r.TryReadUInt32(out uint transparentMask)) continue;
+                if (!TryReadValidatedStencilStateData(ref r, out bool stencilOverride, out int stencilRef)) continue;
+                if (!r.TryReadAlignedBool(out _)) continue; // m_ShadowTransparentReceive
+                if (!r.TryReadInt32(out int renderingMode) || renderingMode is < 0 or > 3) continue;
+                if (!r.TryReadInt32(out int depthPriming) || depthPriming is < 0 or > 2) continue;
+                if (!r.TryReadInt32(out int copyDepth) || copyDepth is < 0 or > 2) continue;
+                // URP 12/14: m_AccurateGbufferNormals immediately; URP 17.0: +8B depth formats; URP 17.7: +8B depth formats +4B m_ShadowmapStencil.
+                int afterCopyDepth = r.Position;
+                bool validTail = r.TryReadAlignedBool(out _);
+                if (!validTail)
+                {
+                    r.Position = afterCopyDepth;
+                    validTail = r.TrySkip(8) && r.TryReadAlignedBool(out _);
+                }
+                if (!validTail)
+                {
+                    r.Position = afterCopyDepth;
+                    validTail = r.TrySkip(8) && r.TryReadAlignedBool(out _) && r.TryReadAlignedBool(out _);
+                }
+                if (!validTail) continue;
+
+                result = new LegacyForwardRendererData(opaqueMask, transparentMask, postProcessData, features, stencilOverride, stencilRef, renderingMode);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryReadValidatedStencilStateData(ref SpanReader r, out bool overrideStencil, out int stencilRef)
+    {
+        overrideStencil = false;
+        stencilRef = 0;
+        if (!r.TryReadAlignedBool(out overrideStencil)) return false;
+        if (!r.TryReadInt32(out stencilRef) || stencilRef is < 0 or > 255) return false;
+        if (!r.TryReadInt32(out int comp) || comp is < 0 or > 8) return false;
+        if (!r.TryReadInt32(out int passOp) || passOp is < 0 or > 7) return false;
+        if (!r.TryReadInt32(out int failOp) || failOp is < 0 or > 7) return false;
+        if (!r.TryReadInt32(out int zFailOp) || zFailOp is < 0 or > 7) return false;
+        return true;
+    }
+
+    internal static bool TryDecodeUrpDecalRendererFeature(
+        ReadOnlySpan<byte> body,
+        out bool active,
+        out int technique,
+        out float maxDrawDistance,
+        out bool decalLayers,
+        out int dBufferSurfaceData,
+        out int screenSpaceNormalBlend)
+    {
+        active = false;
+        technique = 0;
+        maxDrawDistance = 1000f;
+        decalLayers = false;
+        dBufferSurfaceData = 0;
+        screenSpaceNormalBlend = 0;
+        if (body.Length is < 24 or > 128) return false;
+
+        var r = new SpanReader(body);
+        if (!r.TryReadAlignedBool(out active)) return false;
+        if (!r.TryReadInt32(out technique) || technique is < 0 or > 2) return false;
+        if (!r.TryReadFloat(out maxDrawDistance) || !float.IsFinite(maxDrawDistance) || maxDrawDistance < 0f) return false;
+
+        int afterDist = r.Position;
+        // Real URP 12.x (48B, hash 8F9A278C3710899BD5D8C5A557B2A926): NO decalLayers bool ->
+        // dBuffer.surfaceData(4), screenSpace.normalBlend(4), screenSpace.useGBuffer(4), m_CopyDepthPS(12), m_DBufferClear(12).
+        if (body.Length == 48)
+        {
+            if (r.TryReadInt32(out int sd12) && sd12 is >= 0 and <= 2
+                && r.TryReadInt32(out int nb12) && nb12 is >= 0 and <= 2
+                && r.TryReadAlignedBool(out _) // useGBuffer
+                && r.TryReadPPtr(out var copyDepthPtr) && copyDepthPtr.FileId >= 0
+                && r.TryReadPPtr(out var clearPtr) && clearPtr.FileId >= 0
+                && r.Remaining == 0)
+            {
+                dBufferSurfaceData = sd12;
+                screenSpaceNormalBlend = nb12;
+                decalLayers = false;
+                return true;
+            }
+            r.Position = afterDist;
+        }
+
+        // URP 14-17 (24B..48B): decalLayers(4B aligned bool), dBuffer.surfaceData(4), screenSpace.normalBlend(4).
+        if (r.TryReadAlignedBool(out decalLayers)
+            && r.TryReadInt32(out dBufferSurfaceData) && dBufferSurfaceData is >= 0 and <= 2
+            && r.TryReadInt32(out screenSpaceNormalBlend) && screenSpaceNormalBlend is >= 0 and <= 2)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool TryDecodeUrpSsaoFeature(
+        ReadOnlySpan<byte> body,
+        out bool active,
+        out float intensity,
+        out float radius,
+        out float directLightingStrength)
+    {
+        active = false;
+        intensity = 0f;
+        radius = 0.35f;
+        directLightingStrength = 0.25f;
+        if (body.Length is < 32 or > 128) return false;
+
+        var r = new SpanReader(body);
+        if (!r.TryReadAlignedBool(out active)) return false;
+
+        int afterActive = r.Position;
+        // Real URP 12.x (48B, hash 5633B0BF7433CACD0DFFCDA42B1D4A3F): m_Shader PPtr(12B) precedes m_Settings!
+        // m_Settings: Downsample(4), AfterOpaque(4), Source(4), NormalSamples(4), Intensity(4F), DirectLightingStrength(4F), Radius(4F), SampleCount(4I).
+        if (body.Length == 48)
+        {
+            if (r.TryReadPPtr(out var shaderPtr) && shaderPtr.FileId >= 0
+                && r.TryReadAlignedBool(out _) // Downsample
+                && r.TryReadAlignedBool(out _) // AfterOpaque
+                && r.TryReadInt32(out int src12) && src12 is 0 or 1
+                && r.TryReadInt32(out int ns12) && ns12 is >= 0 and <= 2
+                && r.TryReadFloat(out float int12) && float.IsFinite(int12) && int12 is >= 0f and <= 10f
+                && r.TryReadFloat(out float dir12) && float.IsFinite(dir12) && dir12 is >= 0f and <= 1f
+                && r.TryReadFloat(out float rad12) && float.IsFinite(rad12) && rad12 is >= 0f and <= 10f
+                && r.TryReadInt32(out int sc12) && sc12 is >= 1 and <= 64
+                && r.Remaining == 0)
+            {
+                intensity = int12;
+                directLightingStrength = dir12;
+                radius = rad12;
+                return true;
+            }
+            r.Position = afterActive;
+        }
+
+        // URP 14-17 (AOMethod + Downsample + AfterOpaque + Source + NormalSamples + Intensity + DirectLightingStrength + Radius).
+        if (body.Length >= 44
+            && r.TryReadInt32(out int aoMethod) && aoMethod is 0 or 1
+            && r.TryReadAlignedBool(out _)
+            && r.TryReadAlignedBool(out _)
+            && r.TryReadInt32(out int src14) && src14 is 0 or 1
+            && r.TryReadInt32(out int ns14) && ns14 is >= 0 and <= 2
+            && r.TryReadFloat(out float int14) && float.IsFinite(int14) && int14 is >= 0f and <= 10f
+            && r.TryReadFloat(out float dir14) && float.IsFinite(dir14) && dir14 is >= 0f and <= 1f
+            && r.TryReadFloat(out float rad14) && float.IsFinite(rad14) && rad14 is >= 0f and <= 10f)
+        {
+            intensity = int14;
+            directLightingStrength = dir14;
+            radius = rad14;
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool TryDecodeUrpAdditionalLightData(
+        ReadOnlySpan<byte> body,
+        out bool usePipelineSettings,
+        out int shadowResolutionTier,
+        out bool customShadowLayers,
+        out int softShadowQuality,
+        out uint renderingLayerMask)
+    {
+        usePipelineSettings = true;
+        shadowResolutionTier = 2;
+        customShadowLayers = false;
+        softShadowQuality = 0;
+        renderingLayerMask = 1u;
+        if (body.Length is < 24 or > 160) return false;
+
+        var r = new SpanReader(body);
+        if (!r.TryReadAlignedBool(out usePipelineSettings)) return false;
+        if (!r.TryReadInt32(out shadowResolutionTier) || shadowResolutionTier is < 0 or > 4) return false;
+        if (!r.TryReadAlignedBool(out customShadowLayers)) return false;
+        if (!r.TryReadFloat(out float cookieW) || !r.TryReadFloat(out float cookieH)
+            || !float.IsFinite(cookieW) || !float.IsFinite(cookieH)) return false;
+        if (!r.TryReadFloat(out float cookieOffX) || !r.TryReadFloat(out float cookieOffY)
+            || !float.IsFinite(cookieOffX) || !float.IsFinite(cookieOffY)) return false;
+
+        if (r.Remaining >= 4 && r.TryReadInt32(out int sq) && sq is >= 0 and <= 4)
+        {
+            softShadowQuality = sq;
+        }
+
+        // Real Unity 7000.0 URP 17.7 (108B, hash 4A026ECAE3ABE6CF1BED72E39F38B01D) appends 12 PCSS soft-shadow
+        // float/int fields (48B) between m_SoftShadowQuality and m_RenderingLayersMask (28B tail: 2 masks + version + 4 legacy masks).
+        if (r.Remaining == 48 + 28)
+        {
+            if (!r.TrySkip(48)) return false;
+            if (!r.TryReadUInt32(out renderingLayerMask)) return false;
+            return true;
+        }
+
+        // URP 14-17.5 (60B): m_RenderingLayersMask(4) + m_ShadowRenderingLayersMask(4) + m_Version(4) + 4 legacy masks(16) = 28B remaining.
+        if (r.Remaining is 28 or 24 or 20 or 16)
+        {
+            if (r.TryReadUInt32(out uint rlm)) renderingLayerMask = rlm;
+            return true;
+        }
+
+        return r.Remaining <= 16;
+    }
+
     internal static bool TryDecodeLegacyForwardRendererData(IDictionary fields, out LegacyForwardRendererData result)
     {
         ArgumentNullException.ThrowIfNull(fields);
@@ -686,9 +1070,7 @@ internal static class LegacySrpStrippedDecoders
         return true;
     }
 
-    // -------------------------------------------------------------------------
     // HDRP 7 / 8 / 9 / 10 / 17.3 / 17.5 Stripped & TypeTree Decoders
-    // -------------------------------------------------------------------------
 
     internal static LegacyHdrpFrameSettingsData DecodeFrameSettingsBits(ulong data1, ulong data2, int generation, int bitWidth = 128, int litShaderMode = 0)
     {
@@ -767,13 +1149,19 @@ internal static class LegacySrpStrippedDecoders
             return true;
         }
 
+        if (majorGen <= 8 && TryDecodeHdrp7Or8Body(body, majorGen == 8 ? 8 : 7, out settings, out var fs7Early))
+        {
+            cameraFrameSettings = fs7Early;
+            return true;
+        }
+
         if (TryDecodeHdrp9Body(body, out settings, out var fs9))
         {
             cameraFrameSettings = fs9;
             return true;
         }
 
-        if (TryDecodeHdrp7Or8Body(body, majorGen == 8 ? 8 : 7, out settings, out var fs7))
+        if (majorGen > 8 && TryDecodeHdrp7Or8Body(body, 7, out settings, out var fs7))
         {
             cameraFrameSettings = fs7;
             return true;
@@ -808,10 +1196,34 @@ internal static class LegacySrpStrippedDecoders
         settings = default;
         frameSettings = default;
         var r = new SpanReader(body);
-        if (!r.TryReadInt32(out int version) || version is < 4 or > 7) return false;
-        if (!r.TrySkip(3 * 172)) return false; // 3x obsolete frame settings
-        if (!r.TryReadPPtr(out var resPtr) || resPtr.FileId < 0) return false; // resources
-        if (!r.TryReadPPtr(out var rtPtr) || rtPtr.FileId < 0) return false; // rayTracingResources
+        if (!r.TryReadInt32(out int version) || version is < 4 or > 16) return false;
+        // 1. Real Unity 2019.4 HDRP 7.7.1 (hash 151730E5936BA73E158096308F47B232, m_Version=14):
+        // m_Version (4B) + 3x172B ObsoleteFrameSettings (516B) + 3 PPtrs (36B) + 3x44B FrameSettings (BitArray128 = 132B)
+        // followed by RenderPipelineSettings at offset 688 (also probe 3x168B = offset 676).
+        foreach (int obsoleteFrameBytes in new[] { 172, 168 })
+        {
+            r.Position = 4;
+            if (r.TrySkip(3 * obsoleteFrameBytes)
+                && r.TryReadPPtr(out var rRes) && rRes.FileId >= 0
+                && r.TryReadPPtr(out var rRt) && rRt.FileId >= 0
+                && r.TryReadPPtr(out var rVol) && rVol.FileId >= 0
+                && r.TryReadUInt64(out ulong d1Full)
+                && r.TryReadUInt64(out ulong d2Full)
+                && r.TrySkip(28 + 2 * 44)
+                && TryReadHdrp7SerializedSettings(ref r, generation, out settings))
+            {
+                settings = settings with { DefaultVolumeProfile = rVol };
+                frameSettings = DecodeFrameSettingsBits(d1Full, d2Full, generation, bitWidth: 128, litShaderMode: settings.SupportedLitShaderMode);
+                return true;
+            }
+        }
+
+        // 2. Compact 96-bit FrameSettings HDRP 7/8 layout (m_Version 4..7, 3x172B obsolete frames).
+        r.Position = 4;
+        if (version > 7) return false;
+        if (!r.TrySkip(3 * 172)) return false;
+        if (!r.TryReadPPtr(out var resPtr) || resPtr.FileId < 0) return false;
+        if (!r.TryReadPPtr(out var rtPtr) || rtPtr.FileId < 0) return false;
         if (!r.TryReadPPtr(out var defaultVol) || defaultVol.FileId < 0) return false;
         if (!r.TryReadUInt64(out ulong data1)) return false;
         if (!r.TryReadUInt32(out uint data2Low)) return false;
@@ -833,6 +1245,87 @@ internal static class LegacySrpStrippedDecoders
 
         settings = settings with { DefaultVolumeProfile = defaultVol };
         frameSettings = DecodeFrameSettingsBits(data1, data2Low, generation, bitWidth: 96, litShaderMode: settings.SupportedLitShaderMode);
+        return true;
+    }
+
+    private static bool TryReadHdrp7SerializedSettings(
+        ref SpanReader r,
+        int generation,
+        out LegacyHdrpRenderPipelineSettings settings)
+    {
+        settings = default;
+        if (!r.TryReadAlignedBool(out bool supportShadowMask)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsr)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsao)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSss)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // increaseSssSampleCount
+        if (!r.TryReadAlignedBool(out bool supportVolumetrics)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // increaseResolutionOfVolumetrics
+        if (!r.TryReadAlignedBool(out bool supportLightLayers)) return false;
+        for (int i = 0; i < 8; i++)
+        {
+            if (!r.TrySkipAlignedString()) return false; // lightLayerName0..7
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            if (!r.TryReadAlignedBool(out _)) return false; // supportDistortion..supportTransparentDepthPostpass
+        }
+        if (!r.TryReadInt32(out int colorBufferFormat) || colorBufferFormat is <= 0 or > 1000) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportCustomPass
+        if (!r.TryReadInt32(out int customBufferFormat) || customBufferFormat is <= 0 or > 1000) return false;
+        if (!r.TryReadInt32(out int litShaderMode) || litShaderMode is < 0 or > 2) return false;
+        if (!r.TryReadAlignedBool(out bool decals)) return false;
+
+        // 6*4B (msaaSampleCount..supportRayTracing) + 14*4B GlobalLightLoopSettings prefix (cookieAtlasSize..supportFabricConvolution)
+        if (!r.TrySkip((6 + 14) * 4)) return false;
+        if (!r.TryReadInt32(out int maxDir) || maxDir < 0) return false;
+        if (!r.TryReadInt32(out int maxPunctual) || maxPunctual < 0) return false;
+        if (!r.TryReadInt32(out int maxArea) || maxArea < 0) return false;
+        if (!r.TrySkip(3 * 4)) return false; // maxEnv, maxDecals, maxPlanarReflection
+        if (!r.TrySkip(9 * 4)) return false; // HDShadowInitParameters header before shadowResolutionDirectional
+        if (!r.TryReadScalableIntSettingStrict(out var dirRes)) return false;
+        if (!r.TryReadScalableIntSettingStrict(out var punctualRes)) return false;
+        if (!r.TrySkipScalableSetting()) return false; // shadowResolutionArea
+        if (!r.TrySkip(6 * 4)) return false; // max*ShadowMapResolution + screenSpaceShadow*
+
+        bool perChannelMask = false;
+        float drawDist = 1000f;
+        if (r.Remaining >= 4 * 4)
+        {
+            if (!r.TryReadInt32(out int rawDist) || rawDist < 0) return false;
+            if (rawDist > 0) drawDist = rawDist;
+            if (!r.TrySkip(2 * 4)) return false; // atlasWidth, atlasHeight
+            if (!r.TryReadAlignedBool(out perChannelMask)) return false;
+        }
+
+        settings = new LegacyHdrpRenderPipelineSettings(
+            Generation: generation,
+            MinorGeneration: 0,
+            SupportShadowMask: supportShadowMask,
+            SupportSubsurfaceScattering: supportSss,
+            SupportVolumetrics: supportVolumetrics,
+            SupportLightLayers: supportLightLayers,
+            SupportSsao: supportSsao,
+            SupportSsr: supportSsr,
+            SupportDecals: decals,
+            SupportDecalLayers: false,
+            SupportSurfaceGradient: false,
+            DecalNormalBufferHighPrecision: false,
+            DecalPerChannelMask: perChannelMask,
+            DecalDrawDistance: drawDist,
+            ColorBufferFormat: colorBufferFormat,
+            SupportedLitShaderMode: litShaderMode,
+            MaxDirectionalLights: maxDir,
+            MaxPunctualLights: maxPunctual,
+            MaxAreaLights: maxArea,
+            DirectionalShadowRes0: dirRes.R0,
+            DirectionalShadowRes1: dirRes.R1,
+            DirectionalShadowRes2: dirRes.R2,
+            DirectionalShadowRes3: dirRes.R3,
+            PunctualShadowRes0: punctualRes.R0,
+            PunctualShadowRes1: punctualRes.R1,
+            PunctualShadowRes2: punctualRes.R2,
+            PunctualShadowRes3: punctualRes.R3);
         return true;
     }
 
@@ -938,9 +1431,9 @@ internal static class LegacySrpStrippedDecoders
         {
             if (!r.TryReadAlignedBool(out _)) return false; // supportDistortion..supportTransparentDepthPostpass
         }
-        if (!r.TryReadInt32(out int colorBufferFormat) || colorBufferFormat is < 0 or > 200) return false;
+        if (!r.TryReadInt32(out int colorBufferFormat) || colorBufferFormat is < 0 or > 1000) return false;
         if (!r.TryReadAlignedBool(out _)) return false; // supportCustomPass
-        if (!r.TryReadInt32(out int customBufferFormat) || customBufferFormat is < 0 or > 200) return false;
+        if (!r.TryReadInt32(out int customBufferFormat) || customBufferFormat is < 0 or > 1000) return false;
         if (!r.TryReadInt32(out int litShaderMode) || litShaderMode is < 0 or > 2) return false;
         if (!r.TrySkipScalableSetting()) return false; // planarReflectionResolution
         if (!r.TryReadAlignedBool(out bool decals)) return false;
@@ -1538,9 +2031,7 @@ internal static class LegacySrpStrippedDecoders
         return new LegacySrpVolumeComponentData(componentType, active, displayName, floats, ints, bools, vectors, ptrs);
     }
 
-    // -------------------------------------------------------------------------
     // Helpers
-    // -------------------------------------------------------------------------
 
     private static void ReadOptionalShadowAndLightFields(
         ref SpanReader r,
@@ -1565,6 +2056,96 @@ internal static class LegacySrpStrippedDecoders
         softShadows = false;
 
         int saved = r.Position;
+
+        // 1. Real URP 12-17.7 layout (variable upscaling/LOD/APV prefix up to 200B + shadowmap resolutions [+ optional DepthBits in 17.7]
+        // + 3 shadow resolution tiers + reflection probe flags [+ optional m_ReflectionProbeAtlas] + cascade3Split/border + biases).
+        int totalRem = r.Remaining;
+        for (int prefixSkip = 0; prefixSkip <= 200 && prefixSkip + 88 <= totalRem; prefixSkip += 4)
+        {
+            foreach (int depthBitsExtra in new[] { 0, 4 })
+            {
+                r.Position = saved + prefixSkip;
+                if (r.TryReadInt32(out int ml12) && ml12 is 0 or 1 or 2
+                    && r.TryReadAlignedBool(out bool mls12)
+                    && r.TryReadInt32(out int mlRes12) && IsShadowResolutionPow2(mlRes12)
+                    && (depthBitsExtra == 0 || (r.TryReadInt32(out int mlDb) && mlDb is 0 or 16 or 24 or 32))
+                    && r.TryReadInt32(out int al12) && al12 is 0 or 1 or 2
+                    && r.TryReadInt32(out int lim12) && lim12 is >= 0 and <= 256
+                    && r.TryReadAlignedBool(out _) // m_AdditionalLightShadowsSupported
+                    && r.TryReadInt32(out int alRes12) && IsShadowResolutionPow2(alRes12)
+                    && (depthBitsExtra == 0 || (r.TryReadInt32(out int alDb) && alDb is 0 or 16 or 24 or 32))
+                    && r.TryReadInt32(out int tLow) && IsShadowResolutionPow2(tLow)
+                    && r.TryReadInt32(out int tMed) && IsShadowResolutionPow2(tMed)
+                    && r.TryReadInt32(out int tHigh) && IsShadowResolutionPow2(tHigh)
+                    && r.TryReadAlignedBool(out _) // m_ReflectionProbeBlending
+                    && r.TryReadAlignedBool(out _)) // m_ReflectionProbeBoxProjection
+                {
+                    int afterProbes = r.Position;
+                    // URP 17.2+ may add m_ReflectionProbeAtlas (4B bool) right before m_ShadowDistance.
+                    foreach (int probeExtra in new[] { 0, 4 })
+                    {
+                        r.Position = afterProbes;
+                        if (probeExtra == 4 && !r.TryReadAlignedBool(out _)) continue;
+                        if (r.TryReadFloat(out float sd12) && float.IsFinite(sd12) && sd12 is >= 0f and <= 100000f
+                            && r.TryReadInt32(out int cc12) && cc12 is >= 1 and <= 4
+                            && r.TryReadFloat(out float split212) && float.IsFinite(split212) && split212 is >= 0f and <= 1f
+                            && r.TryReadFloat(out float c3x) && r.TryReadFloat(out float c3y) && float.IsFinite(c3x) && float.IsFinite(c3y)
+                            && r.TryReadFloat(out float s4x12) && r.TryReadFloat(out float s4y12) && r.TryReadFloat(out float s4z12)
+                            && float.IsFinite(s4x12) && float.IsFinite(s4y12) && float.IsFinite(s4z12)
+                            && r.TryReadFloat(out float border12) && float.IsFinite(border12)
+                            && r.TryReadFloat(out float db12) && float.IsFinite(db12)
+                            && r.TryReadFloat(out float nb12) && float.IsFinite(nb12)
+                            && r.TryReadAlignedBool(out bool ss12))
+                        {
+                            mainLightMode = ml12;
+                            mainLightShadows = mls12;
+                            addLightMode = al12;
+                            addLightLimit = lim12;
+                            shadowDist = sd12;
+                            cascadeCount = cc12;
+                            c2 = split212;
+                            c4 = new NumericsVector3(s4x12, s4y12, s4z12);
+                            softShadows = ss12;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Real LWRP 4.x & URP 7-9 layout (includes mainLightShadowmapResolution, additionalLightShadowsSupported, additionalLightsShadowmapResolution, depthBias, normalBias).
+        r.Position = saved;
+        if (r.Remaining >= 64
+            && r.TryReadInt32(out int ml7) && ml7 is 0 or 1 or 2
+            && r.TryReadAlignedBool(out bool mls7)
+            && r.TryReadInt32(out int mlRes7) && IsShadowResolutionPow2(mlRes7)
+            && r.TryReadInt32(out int al7) && al7 is 0 or 1 or 2
+            && r.TryReadInt32(out int lim7) && lim7 is >= 0 and <= 256
+            && r.TryReadAlignedBool(out _) // m_AdditionalLightShadowsSupported
+            && r.TryReadInt32(out int alRes7) && IsShadowResolutionPow2(alRes7)
+            && r.TryReadFloat(out float sd7) && float.IsFinite(sd7) && sd7 is >= 0f and <= 100000f
+            && r.TryReadInt32(out int cc7) && cc7 is 0 or 1 or 2 or 4
+            && r.TryReadFloat(out float split27) && float.IsFinite(split27) && split27 is >= 0f and <= 1f
+            && r.TryReadFloat(out float s4x7) && r.TryReadFloat(out float s4y7) && r.TryReadFloat(out float s4z7)
+            && float.IsFinite(s4x7) && float.IsFinite(s4y7) && float.IsFinite(s4z7)
+            && r.TryReadFloat(out float db7) && float.IsFinite(db7)
+            && r.TryReadFloat(out float nb7) && float.IsFinite(nb7)
+            && r.TryReadAlignedBool(out bool ss7))
+        {
+            mainLightMode = ml7;
+            mainLightShadows = mls7;
+            addLightMode = al7;
+            addLightLimit = lim7;
+            shadowDist = sd7;
+            cascadeCount = cc7 switch { 0 => 1, 1 => 2, 2 => 4, _ => cc7 };
+            c2 = split27;
+            c4 = new NumericsVector3(s4x7, s4y7, s4z7);
+            softShadows = ss7;
+            return;
+        }
+
+        // 3. Compact legacy layout (without shadowmap resolutions or biases).
+        r.Position = saved;
         if (r.Remaining >= 40
             && r.TryReadInt32(out int ml) && ml is 0 or 1 or 2
             && r.TryReadAlignedBool(out bool mls)
@@ -1588,12 +2169,37 @@ internal static class LegacySrpStrippedDecoders
             {
                 softShadows = ss;
             }
+            return;
         }
-        else
-        {
-            r.Position = saved;
-        }
+
+        r.Position = saved;
     }
+
+    private static int ReadOptionalUrpColorGradingMode(ref SpanReader r)
+    {
+        int saved = r.Position;
+        int end = saved + r.Remaining;
+        // Real URP 7-17 serializes m_ColorGradingMode (0=LDR, 1=HDR) immediately followed by m_ColorGradingLutSize (16/32/65).
+        for (int pos = saved; pos + 8 <= end; pos += 4)
+        {
+            r.Position = pos;
+            if (r.TryReadInt32(out int mode) && mode is 0 or 1
+                && r.TryReadInt32(out int lutSize) && lutSize is 16 or 32 or 65)
+            {
+                return mode;
+            }
+        }
+
+        r.Position = saved;
+        if (r.Remaining >= 4 && r.TryReadInt32(out int cg) && cg is >= 0 and <= 1)
+        {
+            return cg;
+        }
+        r.Position = saved;
+        return 0;
+    }
+
+    private static bool IsShadowResolutionPow2(int v) => v is >= 128 and <= 8192 && (v & (v - 1)) == 0;
 
     private static bool TryReadDepthOfFieldParams(
         ref SpanReader r,
@@ -1603,9 +2209,11 @@ internal static class LegacySrpStrippedDecoders
         Dictionary<string, bool> bools)
     {
         int start = r.Position;
-        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + quality(8) + focusMode(8) + 5x MinFloat(12) + 4x ClampedInt/Float(16) + 3x 8B = 168B.
-        if (!hasDisplayName && r.Remaining == 168)
+        // HDRP 7.x (Unity 2019.4, 160B after active) & HDRP 10 (Unity 2020.3, 168B after active):
+        // m_AdvancedMode(4) + quality(8) + focusMode(8) + 5x MinFloat(12) + 4x ClampedInt/Float(16) + hqFiltering(8) + resolution(8) [+ m_PhysicallyBased(8)].
+        if (!hasDisplayName && (r.Remaining == 168 || r.Remaining == 160))
         {
+            bool hasPhysicallyBased = r.Remaining == 168;
             if (r.TryReadAlignedBool(out _) // m_AdvancedMode
                 && ReadIntParam(ref r, ints, "quality")
                 && ReadIntParam(ref r, ints, "focusMode")
@@ -1620,7 +2228,57 @@ internal static class LegacySrpStrippedDecoders
                 && ReadClampedFloatParam8(ref r, floats, "m_FarMaxBlur")
                 && ReadBoolParam(ref r, bools, "m_HighQualityFiltering")
                 && ReadIntParam(ref r, ints, "m_Resolution")
-                && ReadBoolParam(ref r, bools, "m_PhysicallyBased"))
+                && (!hasPhysicallyBased || ReadBoolParam(ref r, bools, "m_PhysicallyBased")))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            bools.Clear();
+        }
+
+        // URP 7-9 (Unity 2019.4, 152B after active):
+        // m_AdvancedMode(4) + mode(8) + gaussianStart/End(2x12) + gaussianMaxRadius(16) + hqSampling(8) + focusDistance(12)
+        // + aperture(16) + focalLength(16) + bladeCount(16) + bladeCurvature(16) + bladeRotation(16) = 152B.
+        if (!hasDisplayName && r.Remaining == 152)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadIntParam(ref r, ints, "mode")
+                && ReadMinFloatParam8(ref r, floats, "gaussianStart")
+                && ReadMinFloatParam8(ref r, floats, "gaussianEnd")
+                && ReadClampedFloatParam8(ref r, floats, "gaussianMaxRadius")
+                && ReadBoolParam(ref r, bools, "highQualitySampling")
+                && ReadMinFloatParam8(ref r, floats, "focusDistance")
+                && ReadClampedFloatParam8(ref r, floats, "aperture")
+                && ReadClampedFloatParam8(ref r, floats, "focalLength")
+                && ReadClampedIntParam8(ref r, ints, "bladeCount")
+                && ReadClampedFloatParam8(ref r, floats, "bladeCurvature")
+                && ReadClampedFloatParam8(ref r, floats, "bladeRotation"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            bools.Clear();
+        }
+
+        // URP 12-17 (88B after active): 11x 8B params (mode, gaussianStart, gaussianEnd, gaussianMaxRadius, highQualitySampling,
+        // focusDistance, aperture, focalLength, bladeCount, bladeCurvature, bladeRotation).
+        if (r.Remaining == 11 * 8)
+        {
+            if (ReadIntParam(ref r, ints, "mode")
+                && ReadFloatParam(ref r, floats, "gaussianStart")
+                && ReadFloatParam(ref r, floats, "gaussianEnd")
+                && ReadFloatParam(ref r, floats, "gaussianMaxRadius")
+                && ReadBoolParam(ref r, bools, "highQualitySampling")
+                && ReadFloatParam(ref r, floats, "focusDistance")
+                && ReadFloatParam(ref r, floats, "aperture")
+                && ReadFloatParam(ref r, floats, "focalLength")
+                && ReadIntParam(ref r, ints, "bladeCount")
+                && ReadFloatParam(ref r, floats, "bladeCurvature")
+                && ReadFloatParam(ref r, floats, "bladeRotation"))
             {
                 return true;
             }
@@ -1667,6 +2325,28 @@ internal static class LegacySrpStrippedDecoders
         Dictionary<string, bool> bools)
     {
         int start = r.Position;
+        // HDRP 7.x (Unity 2019.4, 108B after active):
+        // m_AdvancedMode(4) + quality(8) + intensity(MinFloat 12) + 4x ClampedFloat(16) + cameraMotionBlur(8) + m_SampleCount(MinInt 12) = 108B.
+        if (!hasDisplayName && r.Remaining == 108)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadIntParam(ref r, ints, "quality")
+                && ReadMinFloatParam8(ref r, floats, "intensity")
+                && ReadClampedFloatParam8(ref r, floats, "maximumVelocity")
+                && ReadClampedFloatParam8(ref r, floats, "minimumVelocity")
+                && ReadClampedFloatParam8(ref r, floats, "cameraRotationVelocityClamp")
+                && ReadClampedFloatParam8(ref r, floats, "depthComparisonExtent")
+                && ReadBoolParam(ref r, bools, "cameraMotionBlur")
+                && ReadMinIntParam8(ref r, ints, "m_SampleCount"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            bools.Clear();
+        }
+
         // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + quality(8) + intensity(MinFloat 12) + 2x ClampedFloat(16) + bool(8) + enum(8) + 4x ClampedFloat(16) + MinInt(12) = 148B.
         if (!hasDisplayName && r.Remaining == 148)
         {
@@ -1689,6 +2369,32 @@ internal static class LegacySrpStrippedDecoders
             floats.Clear();
             ints.Clear();
             bools.Clear();
+        }
+
+        // URP 7-9 (Unity 2019.4, 52B after active): m_AdvancedMode(4) + mode(8) + quality(8) + intensity(16) + clamp(16) = 52B.
+        if (!hasDisplayName && r.Remaining == 52)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadIntParam(ref r, ints, "mode")
+                && ReadIntParam(ref r, ints, "quality")
+                && ReadClampedFloatParam8(ref r, floats, "intensity")
+                && ReadClampedFloatParam8(ref r, floats, "clamp"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            bools.Clear();
+        }
+
+        // URP 12-17 (32B after active): mode(8) + quality(8) + intensity(8) + clamp(8) = 32B.
+        if (r.Remaining == 4 * 8)
+        {
+            return ReadIntParam(ref r, ints, "mode")
+                && ReadIntParam(ref r, ints, "quality")
+                && ReadFloatParam(ref r, floats, "intensity")
+                && ReadFloatParam(ref r, floats, "clamp");
         }
 
         // HDRP 12-17: 11x 8B params = 88B.
@@ -1717,6 +2423,24 @@ internal static class LegacySrpStrippedDecoders
         Dictionary<string, SerializedPPtrRef> ptrs)
     {
         int start = r.Position;
+        // URP 7-9 (Unity 2019.4, 20B after active): m_AdvancedMode(4) + intensity(ClampedFloat 16) = 20B.
+        if (!hasDisplayName && r.Remaining == 20)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadClampedFloatParam8(ref r, floats, "intensity"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+        }
+
+        // URP 12-17 (8B after active): intensity(8).
+        if (r.Remaining == 8)
+        {
+            return ReadFloatParam(ref r, floats, "intensity");
+        }
+
         // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + quality(8) + spectralLut(16) + intensity(ClampedFloat 16) + m_MaxSamples(ClampedInt 16) = 60B.
         if (!hasDisplayName && r.Remaining == 60)
         {

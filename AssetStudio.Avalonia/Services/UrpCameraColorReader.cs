@@ -97,11 +97,21 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         PlayerRenderPipelineSettings.StrippedUniversalPipelineData? strippedPipelineData = null;
         PlayerRenderPipelineSettings.StrippedLightweightPipelineData? strippedLwrpData = null;
         var rendererNames = new Dictionary<int, string>();
-        if (settings != null && PlayerRenderPipelineSettings.ReadActivePipeline(settings, typeTrees) is { } pipeline)
+        var activePipelinePtr = settings != null
+            ? PlayerRenderPipelineSettings.ReadActivePipeline(settings, typeTrees)
+            : null;
+        if (settings != null && activePipelinePtr == null && settings.version is [>= 7000, ..])
+        {
+            pipelineAsset = TryFindPipelineAssetFallback(files, settings, out pipelineScript);
+        }
+        if (settings != null && activePipelinePtr is { } pipeline)
         {
             if (pipeline.IsNull) return new(cameras, null, [], [], ActiveRenderPipeline: "Built-in");
             pipelineAsset = Resolve(settings, pipeline);
             pipelineScript = Script(pipelineAsset);
+        }
+        if (settings != null && pipelineAsset != null && pipelineScript != null)
+        {
             if (PlayerRenderPipelineSettings.PipelineName(pipelineScript) == PlayerRenderPipelineSettings.HighDefinition)
                 return ReadHdrpScene(files, sources, cameras, sceneLights, reflectionProbes, settings, pipelineAsset, pipelineScript);
             isLightweightPipeline = pipelineScript is { m_ClassName: "LightweightRenderPipelineAsset" }
@@ -142,7 +152,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                     defaultIndex = decodedLwrp.DefaultRendererIndex;
                 }
                 else if (!isLightweightPipeline
-                    && PlayerRenderPipelineSettings.TryReadStrippedUniversalPipeline(pipelineAsset, pipelineScript, out var decoded))
+                    && TryReadStrippedUniversalPipelineSafe(pipelineAsset, pipelineScript, out var decoded))
                 {
                     strippedUniversalPipeline = true;
                     strippedPipelineData = decoded;
@@ -1203,12 +1213,37 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
                         }
                     }
                 }
-                else if (PlayerRenderPipelineSettings.TryReadStrippedUniversalRendererData(rendererObj, rendererScript, out var strippedRenderer))
+                else
                 {
-                    renderingMode = strippedRenderer.RenderingMode;
-                    foreach (var ptr in strippedRenderer.RendererFeatures)
+                    bool decodedAny = false;
+                    if (PlayerRenderPipelineSettings.TryReadStrippedUniversalRendererData(rendererObj, rendererScript, out var strippedRenderer))
                     {
-                        if (!ptr.IsNull) featurePtrs.Add(ptr);
+                        renderingMode = strippedRenderer.RenderingMode;
+                        foreach (var ptr in strippedRenderer.RendererFeatures)
+                        {
+                            if (!ptr.IsNull) featurePtrs.Add(ptr);
+                        }
+                        decodedAny = true;
+                    }
+
+                    // URP 17.0+ UniversalRendererData adds a 108B debugShaders + probeVolumeResources header ahead of m_RendererFeatures;
+                    // fall back to LegacySrpStrippedDecoders whenever feature discovery came back empty or failed.
+                    if (!decodedAny || featurePtrs.Count == 0)
+                    {
+                        byte[] rendererBody = ReadBinaryBody(rendererObj, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
+                        if (LegacySrpStrippedDecoders.TryDecodeLegacyForwardRendererData(rendererBody, out var decodedRenderer))
+                        {
+                            if (!decodedAny || (renderingMode == 0 && decodedRenderer.RenderingMode != 0))
+                                renderingMode = decodedRenderer.RenderingMode;
+                            if (featurePtrs.Count == 0 && decodedRenderer.RendererFeatures.Count > 0)
+                            {
+                                foreach (var fref in decodedRenderer.RendererFeatures)
+                                {
+                                    if (!fref.IsNull)
+                                        featurePtrs.Add(new PPtr<MonoBehaviour>(fref.FileId, fref.PathId, rendererObj.assetsFile));
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1315,6 +1350,19 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             decalLayers = stripped.DecalLayers;
             dBufferSurfaceData = stripped.DBufferSurfaceData;
             decalNormalBlend = stripped.ScreenSpaceNormalBlend;
+            return;
+        }
+
+        byte[] decalBody = ReadBinaryBody(feature, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
+        if (LegacySrpStrippedDecoders.TryDecodeUrpDecalRendererFeature(
+                decalBody, out bool lActive, out int lTech, out float lDist, out bool lLayers, out int lSurf, out int lNorm)
+            && lActive)
+        {
+            decalTechnique = lTech == 2 ? 2 : 1;
+            decalMaxDrawDistance = lDist > 0f ? lDist : 1000f;
+            decalLayers = lLayers;
+            dBufferSurfaceData = lSurf;
+            decalNormalBlend = lNorm;
         }
     }
 
@@ -1348,7 +1396,98 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             ssaoIntensity = Math.Clamp(stripped.Intensity, 0f, 4f);
             ssaoRadius = Math.Clamp(stripped.Radius, 0.01f, 5f);
             ssaoDirectLightingStrength = Math.Clamp(stripped.DirectLightingStrength, 0f, 1f);
+            return;
         }
+
+        byte[] ssaoBody = ReadBinaryBody(feature, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
+        if (LegacySrpStrippedDecoders.TryDecodeUrpSsaoFeature(
+                ssaoBody, out bool lActive, out float lIntensity, out float lRadius, out float lDirect)
+            && lActive)
+        {
+            ssaoEnabled = true;
+            ssaoIntensity = Math.Clamp(lIntensity, 0f, 4f);
+            ssaoRadius = Math.Clamp(lRadius, 0.01f, 5f);
+            ssaoDirectLightingStrength = Math.Clamp(lDirect, 0f, 1f);
+        }
+    }
+
+    private bool TryReadStrippedUniversalPipelineSafe(
+        MonoBehaviour asset,
+        MonoScript script,
+        out PlayerRenderPipelineSettings.StrippedUniversalPipelineData data)
+    {
+        try
+        {
+            if (PlayerRenderPipelineSettings.TryReadStrippedUniversalPipeline(asset, script, out data))
+            {
+                return true;
+            }
+        }
+        catch (InvalidDataException)
+        {
+        }
+
+        byte[] body = ReadBinaryBody(asset, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
+        if (LegacySrpStrippedDecoders.TryDecodeLegacyUrpPipelineAsset(body, out var legacy))
+        {
+            var renderers = new PPtr<MonoBehaviour>[legacy.Renderers.Count];
+            for (int i = 0; i < legacy.Renderers.Count; i++)
+            {
+                renderers[i] = new PPtr<MonoBehaviour>(legacy.Renderers[i].FileId, legacy.Renderers[i].PathId, asset.assetsFile);
+            }
+            data = new PlayerRenderPipelineSettings.StrippedUniversalPipelineData(
+                renderers,
+                legacy.DefaultRendererIndex,
+                legacy.RequireDepthTexture,
+                legacy.RequireOpaqueTexture,
+                legacy.SupportsHdr,
+                legacy.ColorGradingMode);
+            return true;
+        }
+
+        data = default;
+        return false;
+    }
+
+    private MonoBehaviour? TryFindPipelineAssetFallback(SerializedFile[] files, SerializedFile playerSettings, out MonoScript? script)
+    {
+        script = null;
+        var seen = new HashSet<SerializedFile>();
+        var candidates = new List<SerializedFile>();
+        void AddFile(SerializedFile? sf)
+        {
+            if (sf != null && seen.Add(sf)) candidates.Add(sf);
+        }
+        AddFile(playerSettings);
+        if (playerSettings.assetsManager?.assetsFileList is { } loaded)
+        {
+            foreach (var sf in loaded) AddFile(sf);
+        }
+        foreach (var sf in files) AddFile(sf);
+
+        foreach (var sf in candidates)
+        {
+            var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
+            foreach (var info in sf.m_Objects)
+            {
+                if (info.classID != (int)ClassIDType.MonoBehaviour) continue;
+                token.ThrowIfCancellationRequested();
+                var candidateScript = ComponentScript(sf, info, scriptsByType, out var loadedObj);
+                if (candidateScript == null) continue;
+                bool isKnownPipeline =
+                    (candidateScript is { m_Namespace: Universal, m_ClassName: "UniversalRenderPipelineAsset" })
+                    || (candidateScript is { m_ClassName: "HDRenderPipelineAsset" }
+                        && candidateScript.m_Namespace is "UnityEngine.Rendering.HighDefinition" or "UnityEngine.Experimental.Rendering.HDPipeline")
+                    || (candidateScript is { m_ClassName: "LightweightRenderPipelineAsset" }
+                        && PlayerRenderPipelineSettings.IsLwrpNamespace(candidateScript.m_Namespace));
+                if (isKnownPipeline)
+                {
+                    script = candidateScript;
+                    return loadedObj ?? ObjectAt<MonoBehaviour>(sf, info.m_PathID);
+                }
+            }
+        }
+        return null;
     }
 
     private Scene3DColorVolume? ReadUrpDefaultVolumeProfile(
@@ -1626,14 +1765,14 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         if (script is not { m_Namespace: Universal, m_ClassName: "DecalProjector" })
             return false;
 
-        // Stripped IL2CPP URP DecalProjector: 80B (URP 14) / 88B (URP 17).
+        // Stripped IL2CPP URP DecalProjector: 76B (URP 12, no m_RenderingLayerMask) / 80B (URP 14) / 88B (URP 17).
         // m_Material(12), drawDistance(4), fadeScale(4), startAngleFade(4), endAngleFade(4),
-        // uvScale(8), uvBias(8), renderingLayerMask/decalLayerMask(4U), scaleMode(4), offset(12), size(12), fadeFactor(4)
+        // uvScale(8), uvBias(8), [renderingLayerMask/decalLayerMask(4U) in URP 14+], scaleMode(4), offset(12), size(12), fadeFactor(4)
         // (+ URP 17 tail: version(4), decalLayerMask(4U)).
         var decoded = ReadBinaryBody(component, static (reader, end) =>
         {
             long bodySize = end - reader.Position;
-            if (bodySize is not (80 or 88))
+            if (bodySize is not (76 or 80 or 88))
                 return (ParsedDecalProjectorData?)null;
             var matPtr = new PPtr<Material>(reader);
             float drawDistance = reader.ReadSingle();
@@ -1642,7 +1781,7 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
             float endAngleFade = reader.ReadSingle();
             var uvScale = new Vec2(reader.ReadSingle(), reader.ReadSingle());
             var uvBias = new Vec2(reader.ReadSingle(), reader.ReadSingle());
-            uint layerMask = reader.ReadUInt32();
+            uint layerMask = bodySize == 76 ? 1u : reader.ReadUInt32();
             int scaleMode = reader.ReadInt32();
             var offset = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
             var size = new Vec3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
