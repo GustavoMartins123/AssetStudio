@@ -852,7 +852,8 @@ public sealed class WorkspaceProductivityTaskCenterAndI18nTests
         var requiredLandmarks = new[]
         {
             "x:Name=\"MainApplicationMenu\"",
-            "x:Name=\"WorkspaceActivityBar\"",
+            "x:Name=\"workspaceMenu\"",
+            "x:Name=\"workspaceInspectionMenuItem\"",
             "x:Name=\"SessionRecoveryBanner\"",
             "x:Name=\"LeftNavigationPane\"",
             "x:Name=\"RightWorkspacePane\"",
@@ -863,7 +864,6 @@ public sealed class WorkspaceProductivityTaskCenterAndI18nTests
             "x:Name=\"languageEnglishMenuItem\"",
             "x:Name=\"languagePortugueseBrazilMenuItem\"",
             "AutomationProperties.Name=\"{Binding Localization.A11yMainMenu}\"",
-            "AutomationProperties.Name=\"{Binding Localization.A11yWorkspaceBar}\"",
             "AutomationProperties.Name=\"{Binding Localization.A11yRecoveryBanner}\"",
             "AutomationProperties.Name=\"{Binding Localization.A11yLeftNavigationPane}\"",
             "AutomationProperties.Name=\"{Binding Localization.A11yRightWorkspacePane}\"",
@@ -877,6 +877,8 @@ public sealed class WorkspaceProductivityTaskCenterAndI18nTests
         {
             Assert.Contains(marker, axaml, StringComparison.Ordinal);
         }
+
+        Assert.DoesNotContain("x:Name=\"WorkspaceActivityBar\"", axaml, StringComparison.Ordinal);
 
         // Long-string resilience checks: banners & workspace descriptions use Wrap or CharacterEllipsis
         Assert.Contains("TextTrimming=\"CharacterEllipsis\"", axaml, StringComparison.Ordinal);
