@@ -641,6 +641,92 @@ public sealed class WorkspaceProductivityStore
         }
     }
 
+    public ProjectWorkspaceTabsState GetProjectWorkspaceTabsState(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var existing = FindProjectTabsUnsafe(normalizedProject);
+            if (existing != null)
+            {
+                return existing.Clone();
+            }
+
+            return new ProjectWorkspaceTabsState
+            {
+                ProjectKey = normalizedProject,
+                UpdatedUtc = DateTime.UtcNow
+            };
+        }
+    }
+
+    public ProjectWorkspaceTabsState SaveProjectWorkspaceTabsState(
+        string projectKey,
+        IEnumerable<WorkspaceTabContext> tabs,
+        string? activeTabId)
+    {
+        if (tabs == null)
+        {
+            throw new ArgumentNullException(nameof(tabs));
+        }
+
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var state = new ProjectWorkspaceTabsState
+        {
+            ProjectKey = normalizedProject,
+            ActiveTabId = (activeTabId ?? string.Empty).Trim(),
+            Tabs = tabs.Where(static t => t != null).Select(static t => t.Clone()).ToList(),
+            UpdatedUtc = DateTime.UtcNow
+        };
+
+        return SaveProjectWorkspaceTabsState(state);
+    }
+
+    public ProjectWorkspaceTabsState SaveProjectWorkspaceTabsState(ProjectWorkspaceTabsState state)
+    {
+        if (state == null)
+        {
+            throw new ArgumentNullException(nameof(state));
+        }
+
+        var normalized = state.Normalize();
+        normalized.UpdatedUtc = DateTime.UtcNow;
+
+        lock (_syncRoot)
+        {
+            var existingIndex = FindProjectTabsIndexUnsafe(normalized.ProjectKey);
+            if (existingIndex >= 0)
+            {
+                _document.ProjectTabs[existingIndex] = normalized;
+            }
+            else
+            {
+                _document.ProjectTabs.Add(normalized);
+            }
+
+            SaveUnsafe();
+            return normalized.Clone();
+        }
+    }
+
+    public bool ClearProjectWorkspaceTabs(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var removed = _document.ProjectTabs.RemoveAll(t => ProjectKeysEqual(t.ProjectKey, normalizedProject));
+            if (removed > 0)
+            {
+                SaveUnsafe();
+                return true;
+            }
+
+            return false;
+        }
+    }
+
     internal static string NormalizeProjectKey(string? projectKey)
     {
         if (string.IsNullOrWhiteSpace(projectKey))
@@ -732,6 +818,25 @@ public sealed class WorkspaceProductivityStore
         }
 
         return null;
+    }
+
+    private int FindProjectTabsIndexUnsafe(string normalizedProject)
+    {
+        for (var i = 0; i < _document.ProjectTabs.Count; i++)
+        {
+            if (ProjectKeysEqual(_document.ProjectTabs[i].ProjectKey, normalizedProject))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private ProjectWorkspaceTabsState? FindProjectTabsUnsafe(string normalizedProject)
+    {
+        var index = FindProjectTabsIndexUnsafe(normalizedProject);
+        return index >= 0 ? _document.ProjectTabs[index] : null;
     }
 
     private ProjectWorkspaceLayoutState GetOrCreateProjectLayoutUnsafe(string normalizedProject)
@@ -1002,6 +1107,26 @@ public sealed class WorkspaceProductivityStore
             }
         }
 
+        if (raw.ProjectTabs != null)
+        {
+            var seenTabProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var projectTabs in raw.ProjectTabs)
+            {
+                if (projectTabs == null)
+                {
+                    continue;
+                }
+
+                var cleanTabs = projectTabs.Normalize();
+                if (!seenTabProjects.Add(cleanTabs.ProjectKey))
+                {
+                    continue;
+                }
+
+                sanitized.ProjectTabs.Add(cleanTabs);
+            }
+        }
+
         return sanitized;
     }
 
@@ -1051,10 +1176,11 @@ public sealed class WorkspaceProductivityStore
 
     private sealed class WorkspaceProductivityDocument
     {
-        public int SchemaVersion { get; set; } = 2;
+        public int SchemaVersion { get; set; } = 3;
         public List<AssetBookmarkEntry> Bookmarks { get; set; } = new();
         public List<RecentAssetEntry> RecentAssets { get; set; } = new();
         public List<SavedFilterQueryEntry> SavedFilterQueries { get; set; } = new();
         public List<ProjectWorkspaceLayoutState> ProjectLayouts { get; set; } = new();
+        public List<ProjectWorkspaceTabsState> ProjectTabs { get; set; } = new();
     }
 }

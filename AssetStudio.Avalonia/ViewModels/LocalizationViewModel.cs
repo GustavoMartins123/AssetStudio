@@ -132,6 +132,29 @@ public sealed class LocalizationViewModel : ViewModelBase, IDisposable
     public string WorkspaceReconstructionLabel => _service.GetString("Workspace.Reconstruction");
     public string WorkspaceResetCurrentLabel => _service.GetString("Workspace.ResetCurrent");
 
+    // Workspace tabs
+    public string WorkspaceTabsNewTabLabel => _service.GetString("WorkspaceTabs.NewTab");
+    public string WorkspaceTabsDuplicateTabLabel => _service.GetString("WorkspaceTabs.DuplicateTab");
+    public string WorkspaceTabsOpenInNewTabLabel => _service.GetString("WorkspaceTabs.OpenInNewTab");
+    public string WorkspaceTabsCloseTabLabel => _service.GetString("WorkspaceTabs.CloseTab");
+    public string WorkspaceTabsCloseOtherTabsLabel => _service.GetString("WorkspaceTabs.CloseOtherTabs");
+    public string WorkspaceTabsCloseTabsToRightLabel => _service.GetString("WorkspaceTabs.CloseTabsToRight");
+    public string WorkspaceTabsPinTabLabel => _service.GetString("WorkspaceTabs.PinTab");
+    public string WorkspaceTabsUnpinTabLabel => _service.GetString("WorkspaceTabs.UnpinTab");
+    public string WorkspaceTabsTogglePinTabLabel => _service.GetString("WorkspaceTabs.TogglePinTab");
+    public string WorkspaceTabsNextTabLabel => _service.GetString("WorkspaceTabs.NextTab");
+    public string WorkspaceTabsPreviousTabLabel => _service.GetString("WorkspaceTabs.PreviousTab");
+    public string WorkspaceTabsReopenClosedTabLabel => _service.GetString("WorkspaceTabs.ReopenClosedTab");
+    public string WorkspaceTabsNewTabTooltip => _service.FormatString(
+        "WorkspaceTabs.NewTabTooltip",
+        _shortcuts?.GetGesture(KeyboardShortcutActions.NewWorkspaceTab) ?? "Ctrl+T");
+    public string WorkspaceTabsCloseTabTooltip => _service.FormatString(
+        "WorkspaceTabs.CloseTabTooltip",
+        _shortcuts?.GetGesture(KeyboardShortcutActions.CloseActiveWorkspaceTab) ?? "Ctrl+W");
+    public string WorkspaceTabsReopenClosedTabTooltip => _service.FormatString(
+        "WorkspaceTabs.ReopenClosedTabTooltip",
+        _shortcuts?.GetGesture(KeyboardShortcutActions.ReopenClosedWorkspaceTab) ?? "Ctrl+Alt+T");
+
     // Task Center
     public string TaskCenterTitle => _service.GetString("TaskCenter.Title");
     public string TaskCenterCancelAllLabel => _service.GetString("Action.CancelAll");
@@ -166,6 +189,9 @@ public sealed class LocalizationViewModel : ViewModelBase, IDisposable
     public string A11yTaskCenterPanel => _service.GetString("A11y.TaskCenterPanel");
     public string A11yTaskCenterToggle => _service.GetString("A11y.TaskCenterToggle");
     public string A11yStatusBar => _service.GetString("A11y.StatusBar");
+    public string A11yWorkspaceTabStrip => _service.GetString("A11y.WorkspaceTabStrip");
+    public string A11yNewWorkspaceTabButton => _service.GetString("A11y.NewWorkspaceTabButton");
+    public string A11yCloseWorkspaceTabButton => _service.GetString("A11y.CloseWorkspaceTabButton");
 
     public string GetString(string key) => _service.GetString(key);
 
@@ -212,5 +238,8 @@ public sealed class LocalizationViewModel : ViewModelBase, IDisposable
     {
         OnPropertyChanged(nameof(ProjectsButtonTooltip));
         OnPropertyChanged(nameof(TaskCenterToggleTooltip));
+        OnPropertyChanged(nameof(WorkspaceTabsNewTabTooltip));
+        OnPropertyChanged(nameof(WorkspaceTabsCloseTabTooltip));
+        OnPropertyChanged(nameof(WorkspaceTabsReopenClosedTabTooltip));
     }
 }

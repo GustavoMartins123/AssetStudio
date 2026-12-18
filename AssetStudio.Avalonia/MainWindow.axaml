@@ -216,6 +216,34 @@
                           ToggleType="CheckBox"
                           IsChecked="{Binding TaskCenter.IsPanelOpen, Mode=TwoWay}" />
                 <Separator />
+                <MenuItem x:Name="workspaceOpenSelectedInNewTabMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsOpenInNewTabLabel}"
+                          Command="{Binding OpenSelectedAssetInNewTabCommand}" />
+                <MenuItem x:Name="workspaceNewTabMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsNewTabLabel}"
+                          InputGesture="Ctrl+T"
+                          Command="{Binding OpenNewWorkspaceTabCommand}" />
+                <MenuItem x:Name="workspaceDuplicateTabMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsDuplicateTabLabel}"
+                          Command="{Binding DuplicateActiveWorkspaceTabCommand}" />
+                <MenuItem x:Name="workspaceTogglePinTabMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsTogglePinTabLabel}"
+                          Command="{Binding TogglePinActiveWorkspaceTabCommand}" />
+                <MenuItem x:Name="workspaceCloseTabMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsCloseTabLabel}"
+                          InputGesture="Ctrl+W"
+                          Command="{Binding CloseActiveWorkspaceTabCommand}" />
+                <MenuItem x:Name="workspaceCloseOtherTabsMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsCloseOtherTabsLabel}"
+                          Command="{Binding CloseOtherWorkspaceTabsCommand}" />
+                <MenuItem x:Name="workspaceCloseTabsToRightMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsCloseTabsToRightLabel}"
+                          Command="{Binding CloseWorkspaceTabsToRightCommand}" />
+                <MenuItem x:Name="workspaceReopenClosedTabMenuItem"
+                          Header="{Binding Localization.WorkspaceTabsReopenClosedTabLabel}"
+                          InputGesture="Ctrl+Alt+T"
+                          Command="{Binding ReopenLastClosedWorkspaceTabCommand}" />
+                <Separator />
                 <MenuItem x:Name="workspaceResetLayoutMenuItem"
                           Header="{Binding Localization.WorkspaceResetCurrentLabel}"
                           Command="{Binding ResetWorkspaceLayoutCommand}" />
@@ -1226,6 +1254,9 @@
                             <DataGrid.ContextMenu>
                                 <ContextMenu x:DataType="vm:MainWindowViewModel" Opened="AssetListContextMenu_Opened">
                                     <MenuItem Header="Copy text" Command="{Binding CopyAssetCellTextCommand}" />
+                                    <MenuItem x:Name="openInNewTabContextMenuItem"
+                                              Header="{Binding Localization.WorkspaceTabsOpenInNewTabLabel}"
+                                              Command="{Binding OpenSelectedAssetInNewTabCommand}" />
                                     <MenuItem Header="Export selected assets" Command="{Binding ExportSelectedAssetsCommand}" />
                                     <MenuItem x:Name="exportModelGroupFbxMenuItem" Header="Export Model Group..." Command="{Binding ExportModelGroupFbxCommand}" />
                                     <MenuItem x:Name="exportAnimatorWithSelectedAnimationClipMenuItem" Header="Export Model / Animator + selected AnimationClips" Command="{Binding ExportAnimatorWithSelectedAnimationClipCommand}" />
@@ -1386,11 +1417,122 @@
 
             <Grid x:Name="RightWorkspacePane"
                   Grid.Column="2"
-                  RowDefinitions="Auto,*"
+                  RowDefinitions="Auto,Auto,*"
                   Margin="2"
                   AutomationProperties.Name="{Binding Localization.A11yRightWorkspacePane}"
                   KeyboardNavigation.TabNavigation="Continue">
-                <Grid Grid.Row="0" ColumnDefinitions="Auto,*" ColumnSpacing="4">
+                <Border x:Name="WorkspaceTabsStripBorder"
+                        Grid.Row="0"
+                        IsVisible="{Binding WorkspaceTabs.IsTabStripVisible}"
+                        Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
+                        BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="2,2,2,2"
+                        Margin="0,0,0,2"
+                        AutomationProperties.Name="{Binding Localization.A11yWorkspaceTabStrip}"
+                        KeyboardNavigation.TabNavigation="Continue">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="2">
+                        <ListBox x:Name="WorkspaceTabsListBox"
+                                 Grid.Column="0"
+                                 ItemsSource="{Binding WorkspaceTabs.Tabs}"
+                                 SelectedItem="{Binding WorkspaceTabs.ActiveTab, Mode=TwoWay}"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 Padding="0"
+                                 MinHeight="26"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                 ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                                 AutomationProperties.Name="{Binding Localization.A11yWorkspaceTabStrip}">
+                            <ListBox.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <VirtualizingStackPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ListBox.ItemsPanel>
+                            <ListBox.Styles>
+                                <Style Selector="ListBoxItem">
+                                    <Setter Property="Padding" Value="0" />
+                                    <Setter Property="Margin" Value="0,0,2,0" />
+                                    <Setter Property="Background" Value="Transparent" />
+                                    <Setter Property="VerticalContentAlignment" Value="Center" />
+                                </Style>
+                                <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
+                                <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
+                            </ListBox.Styles>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="vm:WorkspaceTabItemViewModel" x:CompileBindings="True">
+                                    <Border Background="{DynamicResource AppCardBackgroundBrush}"
+                                            BorderBrush="{Binding IsActive, Converter={StaticResource BoolToSelectionBorderBrushConverter}}"
+                                            BorderThickness="{Binding IsActive, Converter={StaticResource BoolToSelectionBorderThicknessConverter}}"
+                                            CornerRadius="4"
+                                            Padding="7,2,4,2"
+                                            Height="24"
+                                            ToolTip.Tip="{Binding TooltipText}"
+                                            AutomationProperties.Name="{Binding AutomationName}">
+                                        <Border.ContextMenu>
+                                            <ContextMenu x:DataType="vm:WorkspaceTabItemViewModel" x:CompileBindings="True">
+                                                <MenuItem Header="{Binding PinActionLabel}" Command="{Binding TogglePinCommand}" />
+                                                <MenuItem Header="{Binding DuplicateActionLabel}" Command="{Binding DuplicateCommand}" />
+                                                <Separator />
+                                                <MenuItem Header="{Binding CloseActionLabel}" Command="{Binding CloseCommand}" />
+                                                <MenuItem Header="{Binding CloseOthersActionLabel}" Command="{Binding CloseOthersCommand}" />
+                                                <MenuItem Header="{Binding CloseToRightActionLabel}" Command="{Binding CloseToRightCommand}" />
+                                            </ContextMenu>
+                                        </Border.ContextMenu>
+                                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                            <PathIcon Data="M16,12V4H17V2H7V4H8V12L6,14V16H11.2V22H12.8V16H18V14L16,12Z"
+                                                      Width="10"
+                                                      Height="10"
+                                                      Foreground="{DynamicResource AppLinkAccentBrush}"
+                                                      IsVisible="{Binding IsPinned}"
+                                                      VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding DisplayTitle}"
+                                                       MaxWidth="150"
+                                                       FontSize="11"
+                                                       FontWeight="SemiBold"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       VerticalAlignment="Center" />
+                                            <Button Content="×"
+                                                    Width="16"
+                                                    Height="16"
+                                                    MinWidth="16"
+                                                    MinHeight="16"
+                                                    Padding="0"
+                                                    FontSize="11"
+                                                    Background="Transparent"
+                                                    BorderThickness="0"
+                                                    HorizontalContentAlignment="Center"
+                                                    VerticalContentAlignment="Center"
+                                                    IsVisible="{Binding CanClose}"
+                                                    Command="{Binding CloseCommand}"
+                                                    AutomationProperties.Name="{Binding CloseButtonAutomationName}"
+                                                    ToolTip.Tip="{Binding CloseActionLabel}" />
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <Button x:Name="WorkspaceTabsNewTabButton"
+                                Grid.Column="1"
+                                Content="+"
+                                Width="24"
+                                Height="24"
+                                MinWidth="24"
+                                Padding="0"
+                                FontSize="13"
+                                FontWeight="SemiBold"
+                                HorizontalContentAlignment="Center"
+                                VerticalContentAlignment="Center"
+                                VerticalAlignment="Center"
+                                Command="{Binding OpenNewWorkspaceTabCommand}"
+                                AutomationProperties.Name="{Binding Localization.A11yNewWorkspaceTabButton}"
+                                ToolTip.Tip="{Binding Localization.WorkspaceTabsNewTabTooltip}" />
+                    </Grid>
+                </Border>
+                <Grid Grid.Row="1" ColumnDefinitions="Auto,*" ColumnSpacing="4">
                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" Margin="0,0,4,0">
                         <Button x:Name="NavigateBackButton"
                                 Content="←"
@@ -1429,7 +1571,7 @@
                     </TabStrip>
                 </Grid>
 
-                <Panel Grid.Row="1">
+                <Panel Grid.Row="2">
                     <!-- Persistent Preview container: stays attached to the visual tree across Preview/Dump tab switches so OpenGlControlBase surfaces never tear down. -->
                     <Grid x:Name="PreviewTabContent" RowDefinitions="Auto,*" Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}" IsVisible="{Binding PreviewSession.IsPreviewTabActive}">
                         <Border x:Name="IndexingProgressPanel" Grid.Row="0" Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}" BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}" BorderThickness="0,0,0,1" Padding="10,7" IsVisible="{Binding IndexingProgress.IsPanelVisible}">

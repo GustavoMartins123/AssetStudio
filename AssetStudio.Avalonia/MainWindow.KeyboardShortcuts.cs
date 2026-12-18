@@ -244,6 +244,51 @@ public partial class MainWindow
                 }
                 return false;
 
+            case KeyboardShortcutActions.NewWorkspaceTab:
+                if (ViewModel.OpenNewWorkspaceTabCommand.CanExecute())
+                {
+                    ViewModel.OpenNewWorkspaceTabCommand.Execute();
+                    return true;
+                }
+                return false;
+
+            case KeyboardShortcutActions.CloseActiveWorkspaceTab:
+                if (ViewModel.CloseActiveWorkspaceTabCommand.CanExecute())
+                {
+                    ViewModel.CloseActiveWorkspaceTabCommand.Execute();
+                    return true;
+                }
+                if (ViewModel.WorkspaceTabs.TabCount > 1 && ViewModel.WorkspaceTabs.ActiveTab?.IsPinned == true)
+                {
+                    StatusStripUpdate(ViewModel.Localization.GetString("WorkspaceTabs.TabPinnedCannotClose"));
+                    return true;
+                }
+                return false;
+
+            case KeyboardShortcutActions.NextWorkspaceTab:
+                if (ViewModel.ActivateNextWorkspaceTabCommand.CanExecute())
+                {
+                    ViewModel.ActivateNextWorkspaceTabCommand.Execute();
+                    return true;
+                }
+                return false;
+
+            case KeyboardShortcutActions.PreviousWorkspaceTab:
+                if (ViewModel.ActivatePreviousWorkspaceTabCommand.CanExecute())
+                {
+                    ViewModel.ActivatePreviousWorkspaceTabCommand.Execute();
+                    return true;
+                }
+                return false;
+
+            case KeyboardShortcutActions.ReopenClosedWorkspaceTab:
+                if (ViewModel.ReopenLastClosedWorkspaceTabCommand.CanExecute())
+                {
+                    ViewModel.ReopenLastClosedWorkspaceTabCommand.Execute();
+                    return true;
+                }
+                return false;
+
             default:
                 return false;
         }

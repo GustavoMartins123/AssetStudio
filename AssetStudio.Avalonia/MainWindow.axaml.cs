@@ -428,6 +428,7 @@ public partial class MainWindow : Window
         MeshPreview.PropertyChanged += OnMeshPreviewViewModelPropertyChanged;
         ApplyAvatarPreviewControlSettings();
         InitializeWorkspaceUx();
+        InitializeWorkspaceTabs();
     }
 
     private void WireViewModelCommandsAndOptions()
@@ -491,6 +492,7 @@ public partial class MainWindow : Window
         handlers.OpenCommandPaletteAsync = () => OpenEnhancedCommandPaletteAsync();
         handlers.ToggleSelectedAssetBookmark = ToggleSelectedAssetBookmarkCommandHandler;
         handlers.SaveCurrentAssetFilter = () => _ = SaveCurrentAssetListFilterQuery();
+        handlers.OpenSelectedAssetInNewTab = OpenSelectedAssetInNewTabCommandHandler;
         handlers.OpenStructuredInspectorAsync = OpenStructuredInspectorCommandHandlerAsync;
         handlers.OpenStructuredEditWorkbenchAsync = OpenStructuredEditWorkbenchCommandHandlerAsync;
         handlers.ExportSanitizedDiagnosticReportAsync = ExportSanitizedDiagnosticReportCommandHandlerAsync;
@@ -546,8 +548,8 @@ public partial class MainWindow : Window
         handlers.CopyMonoBehaviourJsonAsync = CopyMonoBehaviourJsonCommandHandlerAsync;
         handlers.NavigateToPPtrAsync = NavigateToReferencedAssetCommandHandlerAsync;
         handlers.NavigateToInspectorTargetAsync = NavigateToReferencedAssetCommandHandlerAsync;
-        handlers.NavigateBackAsync = NavigateBackCommandHandlerAsync;
-        handlers.NavigateForwardAsync = NavigateForwardCommandHandlerAsync;
+        handlers.NavigateBackAsync = NavigateBackForActiveWorkspaceTabAsync;
+        handlers.NavigateForwardAsync = NavigateForwardForActiveWorkspaceTabAsync;
 
         handlers.ViewSelectedScriptAsync = ViewSelectedScriptCommandHandlerAsync;
         handlers.CopyScriptCodeAsync = CopyScriptCodeCommandHandlerAsync;
@@ -622,6 +624,7 @@ public partial class MainWindow : Window
         {
             PreviewSession.ClearGameObjectInspector();
             RecordCurrentAssetInNavigationHistory(assetItem);
+            OnWorkspaceTabsAssetSelected(assetItem);
         }
         else
         {
@@ -2667,6 +2670,7 @@ public partial class MainWindow : Window
             avatarPreviewSettingsSaveTimer = null;
         }
 
+        TeardownWorkspaceTabs();
         TeardownWorkspaceUx();
         UnwireViewModelOptions();
         ViewModel.CommandHandlers.Clear();

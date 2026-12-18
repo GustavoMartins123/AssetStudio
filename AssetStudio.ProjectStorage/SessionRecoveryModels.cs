@@ -79,6 +79,8 @@ public sealed class SessionRecoveryState
     public DateTime StartedUtc { get; set; } = DateTime.UtcNow;
     public DateTime LastCheckpointUtc { get; set; } = DateTime.UtcNow;
     public bool IsCleanShutdown { get; set; }
+    public List<WorkspaceTabContext> OpenTabs { get; set; } = new();
+    public string ActiveTabId { get; set; } = string.Empty;
     public UncommittedEditsSummary UncommittedEdits { get; set; } = new();
 
     public bool HasMeaningfulSessionData()
@@ -87,6 +89,7 @@ public sealed class SessionRecoveryState
             || !string.IsNullOrWhiteSpace(ProjectId)
             || !string.IsNullOrWhiteSpace(ProjectName)
             || (OpenLoadPaths != null && OpenLoadPaths.Count > 0)
+            || (OpenTabs != null && OpenTabs.Count > 0)
             || !string.IsNullOrWhiteSpace(SelectedAssetUniqueId)
             || !string.IsNullOrWhiteSpace(ActiveSearchQuery)
             || (UncommittedEdits != null && (UncommittedEdits.HasUncommittedEdits || UncommittedEdits.DraftCount > 0));
@@ -94,6 +97,18 @@ public sealed class SessionRecoveryState
 
     public SessionRecoveryState Clone()
     {
+        var clonedTabs = new List<WorkspaceTabContext>(OpenTabs?.Count ?? 0);
+        if (OpenTabs != null)
+        {
+            for (var i = 0; i < OpenTabs.Count; i++)
+            {
+                if (OpenTabs[i] != null)
+                {
+                    clonedTabs.Add(OpenTabs[i].Clone());
+                }
+            }
+        }
+
         return new SessionRecoveryState
         {
             SchemaVersion = SchemaVersion,
@@ -115,6 +130,8 @@ public sealed class SessionRecoveryState
             StartedUtc = StartedUtc,
             LastCheckpointUtc = LastCheckpointUtc,
             IsCleanShutdown = IsCleanShutdown,
+            OpenTabs = clonedTabs,
+            ActiveTabId = ActiveTabId ?? string.Empty,
             UncommittedEdits = UncommittedEdits?.Clone() ?? new UncommittedEditsSummary()
         };
     }

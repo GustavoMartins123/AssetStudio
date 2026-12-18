@@ -31,6 +31,11 @@ public static class KeyboardShortcutActions
     public const string OpenProjectManager = "file.project-manager";
     public const string NavigateBack = "navigation.back";
     public const string NavigateForward = "navigation.forward";
+    public const string NewWorkspaceTab = "workspace.tabs.new";
+    public const string CloseActiveWorkspaceTab = "workspace.tabs.close";
+    public const string NextWorkspaceTab = "workspace.tabs.next";
+    public const string PreviousWorkspaceTab = "workspace.tabs.previous";
+    public const string ReopenClosedWorkspaceTab = "workspace.tabs.reopen";
 }
 
 public readonly record struct NormalizedKeyGesture(
@@ -703,6 +708,51 @@ public sealed class KeyboardShortcutRegistry
             DefaultTitle = "Navigate Forward",
             DefaultGesture = "Alt+Right",
             CommandPaletteId = "navigation.forward"
+        });
+        AddDefinition(new KeyboardShortcutDefinition
+        {
+            ActionId = KeyboardShortcutActions.NewWorkspaceTab,
+            Category = "Workspace",
+            DisplayNameKey = "WorkspaceTabs.NewTab",
+            DefaultTitle = "New Workspace Tab",
+            DefaultGesture = "Ctrl+T",
+            CommandPaletteId = "workspace.tabs.new"
+        });
+        AddDefinition(new KeyboardShortcutDefinition
+        {
+            ActionId = KeyboardShortcutActions.CloseActiveWorkspaceTab,
+            Category = "Workspace",
+            DisplayNameKey = "WorkspaceTabs.CloseTab",
+            DefaultTitle = "Close Active Workspace Tab",
+            DefaultGesture = "Ctrl+W",
+            CommandPaletteId = "workspace.tabs.close"
+        });
+        AddDefinition(new KeyboardShortcutDefinition
+        {
+            ActionId = KeyboardShortcutActions.NextWorkspaceTab,
+            Category = "Workspace",
+            DisplayNameKey = "WorkspaceTabs.NextTab",
+            DefaultTitle = "Next Workspace Tab",
+            DefaultGesture = "Ctrl+Tab",
+            CommandPaletteId = "workspace.tabs.next"
+        });
+        AddDefinition(new KeyboardShortcutDefinition
+        {
+            ActionId = KeyboardShortcutActions.PreviousWorkspaceTab,
+            Category = "Workspace",
+            DisplayNameKey = "WorkspaceTabs.PreviousTab",
+            DefaultTitle = "Previous Workspace Tab",
+            DefaultGesture = "Ctrl+Shift+Tab",
+            CommandPaletteId = "workspace.tabs.previous"
+        });
+        AddDefinition(new KeyboardShortcutDefinition
+        {
+            ActionId = KeyboardShortcutActions.ReopenClosedWorkspaceTab,
+            Category = "Workspace",
+            DisplayNameKey = "WorkspaceTabs.ReopenClosedTab",
+            DefaultTitle = "Reopen Closed Workspace Tab",
+            DefaultGesture = "Ctrl+Alt+T",
+            CommandPaletteId = "workspace.tabs.reopen"
         });
     }
 

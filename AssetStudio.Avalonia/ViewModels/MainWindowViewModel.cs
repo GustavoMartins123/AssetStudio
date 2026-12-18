@@ -69,6 +69,9 @@ namespace AssetStudio.Avalonia.ViewModels
         public Func<Task>? OpenCommandPaletteAsync { get; set; }
         public Action? ToggleSelectedAssetBookmark { get; set; }
         public Action? SaveCurrentAssetFilter { get; set; }
+        public Action? OpenSelectedAssetInNewTab { get; set; }
+        public Action? OpenNewWorkspaceTab { get; set; }
+        public Action? DuplicateActiveWorkspaceTab { get; set; }
         public Func<Task>? OpenStructuredInspectorAsync { get; set; }
         public Func<Task>? OpenStructuredEditWorkbenchAsync { get; set; }
         public Func<Task>? ExportSanitizedDiagnosticReportAsync { get; set; }
@@ -210,6 +213,9 @@ namespace AssetStudio.Avalonia.ViewModels
             OpenCommandPaletteAsync = null;
             ToggleSelectedAssetBookmark = null;
             SaveCurrentAssetFilter = null;
+            OpenSelectedAssetInNewTab = null;
+            OpenNewWorkspaceTab = null;
+            DuplicateActiveWorkspaceTab = null;
             OpenStructuredInspectorAsync = null;
             OpenStructuredEditWorkbenchAsync = null;
             ExportSanitizedDiagnosticReportAsync = null;
@@ -304,6 +310,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private string? _lastIndexingTaskId;
         private string? _lastExportTaskId;
         private bool _isApplyingWorkspaceLayout;
+        private bool _isSyncingWorkspaceTab;
         private bool _isSyncingCulture;
         private bool _disposed;
         private string _statusText = "Ready";
@@ -338,7 +345,8 @@ namespace AssetStudio.Avalonia.ViewModels
             WorkspaceProductivityStore? productivityStore = null,
             TaskCenterService? taskCenterService = null,
             SessionRecoveryService? sessionRecoveryService = null,
-            KeyboardShortcutRegistry? keyboardShortcuts = null)
+            KeyboardShortcutRegistry? keyboardShortcuts = null,
+            WorkspaceTabsViewModel? workspaceTabs = null)
         {
             var effectiveDispatch = dispatchToUi ?? (static action => action());
             _loadingService = loadingService ?? new AssetLoadingService();
@@ -364,10 +372,12 @@ namespace AssetStudio.Avalonia.ViewModels
             UnreadableFiles = new UnreadableFilesViewModel();
             CommandHandlers = new MainWindowCommandHandlers();
 
+            var effectiveProductivityStore = productivityStore ?? WorkspaceProductivityStore.Shared;
             LocalizationService = localizationService ?? new LocalizationService(Options.PreferredCulture);
             KeyboardShortcuts = keyboardShortcuts ?? new KeyboardShortcutRegistry();
             Localization = new LocalizationViewModel(LocalizationService, KeyboardShortcuts);
-            WorkspaceLayout = new WorkspaceLayoutViewModel(productivityStore ?? WorkspaceProductivityStore.Shared, LocalizationService);
+            WorkspaceLayout = new WorkspaceLayoutViewModel(effectiveProductivityStore, LocalizationService);
+            WorkspaceTabs = workspaceTabs ?? new WorkspaceTabsViewModel(effectiveProductivityStore, LocalizationService);
             TaskCenterService = taskCenterService ?? new TaskCenterService();
             TaskCenter = new TaskCenterViewModel(TaskCenterService, LocalizationService, effectiveDispatch);
             TaskCenter.CopyToClipboardAsync = text => _dialogService.CopyTextToClipboardAsync(text);
@@ -387,6 +397,9 @@ namespace AssetStudio.Avalonia.ViewModels
             Options.PreferredCultureChanged += OnOptionsPreferredCultureChanged;
             Localization.CulturePreferenceChanged += OnLocalizationCulturePreferenceChanged;
             WorkspaceLayout.LayoutApplied += OnWorkspaceLayoutApplied;
+            WorkspaceTabs.BeforeActiveTabDeactivating += OnBeforeWorkspaceTabDeactivating;
+            WorkspaceTabs.ActiveTabChanged += OnWorkspaceTabsActiveTabChanged;
+            WorkspaceTabs.PropertyChanged += OnWorkspaceTabsPropertyChanged;
             TaskCenter.PanelOpenChanged += OnTaskCenterPanelOpenChanged;
 
             LoadFileCommand = new AsyncRelayCommand(ExecuteLoadFileAsync, onException: HandleCommandException);
@@ -614,6 +627,17 @@ namespace AssetStudio.Avalonia.ViewModels
             ResetWorkspaceLayoutCommand = new RelayCommand(ExecuteResetWorkspaceLayout, () => !_disposed);
             CancelActiveTaskCommand = new RelayCommand(() => TaskCenter.CancelAllActiveCommand.Execute(), () => !_disposed && TaskCenter.CancelAllActiveCommand.CanExecute());
             ResetKeyboardShortcutsCommand = new RelayCommand(ExecuteResetKeyboardShortcuts, () => !_disposed);
+
+            OpenNewWorkspaceTabCommand = new RelayCommand(ExecuteOpenNewWorkspaceTab, () => !_disposed);
+            DuplicateActiveWorkspaceTabCommand = new RelayCommand(ExecuteDuplicateActiveWorkspaceTab, () => !_disposed && WorkspaceTabs.DuplicateActiveTabCommand.CanExecute());
+            OpenSelectedAssetInNewTabCommand = new RelayCommand(ExecuteOpenSelectedAssetInNewTab, () => !_disposed);
+            CloseActiveWorkspaceTabCommand = new RelayCommand(ExecuteCloseActiveWorkspaceTab, () => !_disposed && WorkspaceTabs.CanCloseActiveTab);
+            CloseOtherWorkspaceTabsCommand = new RelayCommand(ExecuteCloseOtherWorkspaceTabs, () => !_disposed && WorkspaceTabs.CanCloseOtherTabs);
+            CloseWorkspaceTabsToRightCommand = new RelayCommand(ExecuteCloseWorkspaceTabsToRight, () => !_disposed && WorkspaceTabs.CanCloseTabsToRight);
+            TogglePinActiveWorkspaceTabCommand = new RelayCommand(ExecuteTogglePinActiveWorkspaceTab, () => !_disposed && WorkspaceTabs.ActiveTab != null);
+            ActivateNextWorkspaceTabCommand = new RelayCommand(ExecuteActivateNextWorkspaceTab, () => !_disposed && WorkspaceTabs.CanCycleTabs);
+            ActivatePreviousWorkspaceTabCommand = new RelayCommand(ExecuteActivatePreviousWorkspaceTab, () => !_disposed && WorkspaceTabs.CanCycleTabs);
+            ReopenLastClosedWorkspaceTabCommand = new RelayCommand(ExecuteReopenLastClosedWorkspaceTab, () => !_disposed && WorkspaceTabs.CanReopenClosedTab);
         }
 
         public AssetLoadingService LoadingService => _loadingService;
@@ -661,6 +685,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public LocalizationViewModel Localization { get; }
 
         public WorkspaceLayoutViewModel WorkspaceLayout { get; }
+
+        public WorkspaceTabsViewModel WorkspaceTabs { get; }
 
         public TaskCenterService TaskCenterService { get; }
 
@@ -834,6 +860,17 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand CancelActiveTaskCommand { get; }
         public RelayCommand ResetKeyboardShortcutsCommand { get; }
 
+        public RelayCommand OpenNewWorkspaceTabCommand { get; }
+        public RelayCommand DuplicateActiveWorkspaceTabCommand { get; }
+        public RelayCommand OpenSelectedAssetInNewTabCommand { get; }
+        public RelayCommand CloseActiveWorkspaceTabCommand { get; }
+        public RelayCommand CloseOtherWorkspaceTabsCommand { get; }
+        public RelayCommand CloseWorkspaceTabsToRightCommand { get; }
+        public RelayCommand TogglePinActiveWorkspaceTabCommand { get; }
+        public RelayCommand ActivateNextWorkspaceTabCommand { get; }
+        public RelayCommand ActivatePreviousWorkspaceTabCommand { get; }
+        public RelayCommand ReopenLastClosedWorkspaceTabCommand { get; }
+
         public string StatusText
         {
             get => _statusText;
@@ -923,10 +960,10 @@ namespace AssetStudio.Avalonia.ViewModels
             !_disposed && PreviewSession.SelectedReferenceItem?.IsNavigable == true;
 
         public bool CanNavigateBack =>
-            !_disposed && PreviewSession.CanNavigateBack;
+            !_disposed && (PreviewSession.CanNavigateBack || WorkspaceTabs.ActiveTab?.CanNavigateBack == true);
 
         public bool CanNavigateForward =>
-            !_disposed && PreviewSession.CanNavigateForward;
+            !_disposed && (PreviewSession.CanNavigateForward || WorkspaceTabs.ActiveTab?.CanNavigateForward == true);
 
         public bool CanCopyOrSaveScript =>
             !_disposed && PreviewSession.CanSaveOrCopyScript;
@@ -1320,6 +1357,377 @@ namespace AssetStudio.Avalonia.ViewModels
 
             KeyboardShortcuts.ResetToDefaults();
             StatusText = Localization.GetString("Shortcuts.ResetStatus");
+        }
+
+        public void SyncWorkspaceTabsToSessionRecovery()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var tabsSnapshot = WorkspaceTabs.ExportTabContexts();
+            var activeTabId = WorkspaceTabs.ActiveTabId;
+            SessionRecoveryService.UpdateCheckpoint(state =>
+            {
+                state.OpenTabs = tabsSnapshot;
+                state.ActiveTabId = activeTabId;
+            });
+        }
+
+        public bool RestoreWorkspaceTabsFromRecoveryState(SessionRecoveryState? state, bool persist = true)
+        {
+            if (_disposed || state?.OpenTabs == null || state.OpenTabs.Count == 0)
+            {
+                return false;
+            }
+
+            return WorkspaceTabs.RestoreFromContexts(
+                state.OpenTabs,
+                state.ActiveTabId,
+                persist: persist,
+                raiseActivatedEvent: true);
+        }
+
+        public void SyncPreviewSessionNavigationFromActiveTab()
+        {
+            SyncPreviewSessionNavigationFromTab(WorkspaceTabs.ActiveTab);
+        }
+
+        private void ExecuteOpenNewWorkspaceTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.OpenNewWorkspaceTab != null)
+            {
+                CommandHandlers.OpenNewWorkspaceTab();
+                return;
+            }
+
+            var tab = WorkspaceTabs.OpenNewTab();
+            StatusText = Localization.FormatString("WorkspaceTabs.OpenedStatus", tab.DisplayTitle);
+        }
+
+        private void ExecuteDuplicateActiveWorkspaceTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.DuplicateActiveWorkspaceTab != null)
+            {
+                CommandHandlers.DuplicateActiveWorkspaceTab();
+                return;
+            }
+
+            var duplicated = WorkspaceTabs.DuplicateActiveTab();
+            if (duplicated != null)
+            {
+                StatusText = Localization.FormatString("WorkspaceTabs.OpenedStatus", duplicated.DisplayTitle);
+            }
+        }
+
+        private void ExecuteOpenSelectedAssetInNewTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (CommandHandlers.OpenSelectedAssetInNewTab != null)
+            {
+                CommandHandlers.OpenSelectedAssetInNewTab();
+                return;
+            }
+
+            var selected = AssetList.PrimarySelectedItem;
+            if (selected == null)
+            {
+                ExecuteOpenNewWorkspaceTab();
+                return;
+            }
+
+            var uniqueId = selected.Handle != null && !string.IsNullOrWhiteSpace(selected.Handle.UniqueID)
+                ? selected.Handle.UniqueID
+                : (selected.UniqueID ?? string.Empty);
+            var serializedFile = selected.SourceFile?.fileName ?? selected.Handle?.SerializedFileName ?? string.Empty;
+            var typeName = !string.IsNullOrWhiteSpace(selected.DisplayType)
+                ? selected.DisplayType
+                : AssetItem.GetCachedTypeString(selected.Type);
+
+            var context = new WorkspaceTabContext
+            {
+                Title = selected.Name ?? string.Empty,
+                Subtitle = WorkspaceTabItemViewModel.BuildSubtitle(typeName, serializedFile),
+                AssetUniqueId = uniqueId,
+                PathId = selected.PathID,
+                AssetType = typeName,
+                AssetTypeId = (int)selected.Type,
+                SerializedFileName = serializedFile,
+                ActiveRightTab = ToWorkspaceRightTab(PreviewSession.ActiveRightTab),
+                ActiveLeftTab = WorkspaceLayout.SelectedLeftTab,
+                SearchQuery = AssetList.SearchText ?? string.Empty
+            };
+
+            var tab = WorkspaceTabs.OpenNewTab(context);
+            StatusText = Localization.FormatString("WorkspaceTabs.OpenedStatus", tab.DisplayTitle);
+        }
+
+        private void ExecuteCloseActiveWorkspaceTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var active = WorkspaceTabs.ActiveTab;
+            if (active == null)
+            {
+                return;
+            }
+
+            if (active.IsPinned)
+            {
+                StatusText = Localization.GetString("WorkspaceTabs.TabPinnedCannotClose");
+                return;
+            }
+
+            var closedTitle = active.DisplayTitle;
+            if (WorkspaceTabs.CloseActiveTab())
+            {
+                StatusText = Localization.FormatString("WorkspaceTabs.ClosedStatus", closedTitle);
+            }
+        }
+
+        private void ExecuteCloseOtherWorkspaceTabs()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            WorkspaceTabs.CloseOtherTabs();
+        }
+
+        private void ExecuteCloseWorkspaceTabsToRight()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            WorkspaceTabs.CloseTabsToRight();
+        }
+
+        private void ExecuteTogglePinActiveWorkspaceTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            WorkspaceTabs.TogglePinActiveTab();
+        }
+
+        private void ExecuteActivateNextWorkspaceTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            WorkspaceTabs.ActivateNextTab();
+        }
+
+        private void ExecuteActivatePreviousWorkspaceTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            WorkspaceTabs.ActivatePreviousTab();
+        }
+
+        private void ExecuteReopenLastClosedWorkspaceTab()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var reopened = WorkspaceTabs.ReopenLastClosedTab();
+            if (reopened != null)
+            {
+                StatusText = Localization.FormatString("WorkspaceTabs.ReopenedStatus", reopened.DisplayTitle);
+            }
+        }
+
+        private void OnBeforeWorkspaceTabDeactivating(WorkspaceTabItemViewModel outgoing)
+        {
+            if (_disposed || _isSyncingWorkspaceTab)
+            {
+                return;
+            }
+
+            // Snapshot only lightweight context values; never retain decoded bitmaps, meshes, or GPU handles.
+            outgoing.ActiveRightTab = ToWorkspaceRightTab(PreviewSession.ActiveRightTab);
+            outgoing.ActiveLeftTab = WorkspaceLayout.SelectedLeftTab;
+            outgoing.SearchQuery = AssetList.SearchText ?? string.Empty;
+        }
+
+        private void OnWorkspaceTabsActiveTabChanged(WorkspaceTabSwitchEventArgs e)
+        {
+            if (_disposed || e.CurrentTab == null)
+            {
+                return;
+            }
+
+            _isSyncingWorkspaceTab = true;
+            try
+            {
+                PreviewSession.ActiveRightTab = ToRightPanelTab(e.CurrentTab.ActiveRightTab);
+                AssetList.SearchText = e.CurrentTab.SearchQuery;
+                WorkspaceLayout.SyncFromExternalViewState(
+                    leftTab: e.CurrentTab.ActiveLeftTab,
+                    rightTab: e.CurrentTab.ActiveRightTab,
+                    persist: false);
+                SyncPreviewSessionNavigationFromTab(e.CurrentTab);
+            }
+            finally
+            {
+                _isSyncingWorkspaceTab = false;
+            }
+
+            NotifyWorkspaceTabCommandStates();
+        }
+
+        private void OnWorkspaceTabsPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            NotifyWorkspaceTabCommandStates();
+        }
+
+        private void NotifyWorkspaceTabCommandStates()
+        {
+            OnPropertyChanged(nameof(CanNavigateBack));
+            OnPropertyChanged(nameof(CanNavigateForward));
+            NavigateBackCommand.NotifyCanExecuteChanged();
+            NavigateForwardCommand.NotifyCanExecuteChanged();
+            OpenNewWorkspaceTabCommand.NotifyCanExecuteChanged();
+            DuplicateActiveWorkspaceTabCommand.NotifyCanExecuteChanged();
+            OpenSelectedAssetInNewTabCommand.NotifyCanExecuteChanged();
+            CloseActiveWorkspaceTabCommand.NotifyCanExecuteChanged();
+            CloseOtherWorkspaceTabsCommand.NotifyCanExecuteChanged();
+            CloseWorkspaceTabsToRightCommand.NotifyCanExecuteChanged();
+            TogglePinActiveWorkspaceTabCommand.NotifyCanExecuteChanged();
+            ActivateNextWorkspaceTabCommand.NotifyCanExecuteChanged();
+            ActivatePreviousWorkspaceTabCommand.NotifyCanExecuteChanged();
+            ReopenLastClosedWorkspaceTabCommand.NotifyCanExecuteChanged();
+        }
+
+        private void SyncPreviewSessionNavigationFromTab(WorkspaceTabItemViewModel? tab)
+        {
+            PreviewSession.ClearNavigationHistory();
+            if (tab == null)
+            {
+                return;
+            }
+
+            var current = tab.CreateCurrentHistoryEntry();
+            var back = tab.BackHistory;
+            var forward = tab.ForwardHistory;
+            if (current == null && back.Count == 0 && forward.Count == 0)
+            {
+                return;
+            }
+
+            var capacity = Math.Max(1, PreviewSession.NavigationHistory.Capacity);
+            var forwardBudget = Math.Min(forward.Count, Math.Max(0, (capacity - 1) / 2));
+            var backBudget = Math.Min(back.Count, Math.Max(0, capacity - 1 - forwardBudget));
+            var backStart = back.Count - backBudget;
+
+            for (var i = backStart; i < back.Count; i++)
+            {
+                PreviewSession.RecordNavigation(ToAssetNavigationEntry(back[i]));
+            }
+
+            if (current != null)
+            {
+                PreviewSession.RecordNavigation(ToAssetNavigationEntry(current));
+            }
+
+            var pushedForward = 0;
+            for (var i = 0; i < forwardBudget; i++)
+            {
+                var forwardEntry = forward[forward.Count - 1 - i];
+                if (PreviewSession.RecordNavigation(ToAssetNavigationEntry(forwardEntry)))
+                {
+                    pushedForward++;
+                }
+            }
+
+            for (var i = 0; i < pushedForward; i++)
+            {
+                PreviewSession.TryNavigateBack(out _);
+            }
+        }
+
+        internal static AssetNavigationEntry? ToAssetNavigationEntry(WorkspaceTabHistoryEntry? entry)
+        {
+            if (entry == null || !entry.HasIdentity)
+            {
+                return null;
+            }
+
+            var assetType = Enum.IsDefined(typeof(ClassIDType), entry.AssetTypeId)
+                ? (ClassIDType)entry.AssetTypeId
+                : ClassIDType.UnknownType;
+            var typeName = !string.IsNullOrWhiteSpace(entry.TypeName)
+                ? entry.TypeName
+                : AssetItem.GetCachedTypeString(assetType);
+
+            var nav = new AssetNavigationEntry
+            {
+                AssetUniqueId = entry.AssetUniqueId,
+                Name = entry.Name,
+                AssetType = assetType,
+                TypeName = typeName,
+                PathId = entry.PathId,
+                SerializedFileName = entry.SerializedFileName
+            };
+
+            return nav.IsValid ? nav : null;
+        }
+
+        internal static WorkspaceRightTab ToWorkspaceRightTab(RightPanelTab tab)
+        {
+            return tab switch
+            {
+                RightPanelTab.Dump => WorkspaceRightTab.Dump,
+                RightPanelTab.References => WorkspaceRightTab.References,
+                RightPanelTab.Script => WorkspaceRightTab.Script,
+                _ => WorkspaceRightTab.Preview
+            };
+        }
+
+        internal static RightPanelTab ToRightPanelTab(WorkspaceRightTab tab)
+        {
+            return tab switch
+            {
+                WorkspaceRightTab.Dump => RightPanelTab.Dump,
+                WorkspaceRightTab.References => RightPanelTab.References,
+                WorkspaceRightTab.Script => RightPanelTab.Script,
+                _ => RightPanelTab.Preview
+            };
         }
 
         private void OnOptionsEnablePreviewChanged(bool enabled)
@@ -2589,6 +2997,14 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            if (WorkspaceTabs.TryNavigateBackOnActiveTab(out var tabEntry) && tabEntry != null)
+            {
+                SyncPreviewSessionNavigationFromActiveTab();
+                NotifyWorkspaceTabCommandStates();
+                StatusText = $"Navigated back to {tabEntry.TypeName}: {tabEntry.Name}";
+                return;
+            }
+
             if (PreviewSession.TryNavigateBack(out var entry) && entry != null)
             {
                 StatusText = $"Navigated back to {entry.TypeName}: {entry.Name}";
@@ -2605,6 +3021,14 @@ namespace AssetStudio.Avalonia.ViewModels
             if (CommandHandlers.NavigateForwardAsync != null)
             {
                 await CommandHandlers.NavigateForwardAsync();
+                return;
+            }
+
+            if (WorkspaceTabs.TryNavigateForwardOnActiveTab(out var tabEntry) && tabEntry != null)
+            {
+                SyncPreviewSessionNavigationFromActiveTab();
+                NotifyWorkspaceTabCommandStates();
+                StatusText = $"Navigated forward to {tabEntry.TypeName}: {tabEntry.Name}";
                 return;
             }
 
@@ -2963,6 +3387,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SceneHierarchy.Reset();
             ProjectSession.ResetSession(keepSavedProjects);
             MediaPlayback.Reset();
+            WorkspaceTabs.ResetToSingleDefaultTab(persist: false, clearClosedHistory: true);
             StatusText = "Ready";
             LoadingProgress = 0;
             IsIndexingActive = false;
@@ -2990,6 +3415,9 @@ namespace AssetStudio.Avalonia.ViewModels
             Options.PreferredCultureChanged -= OnOptionsPreferredCultureChanged;
             Localization.CulturePreferenceChanged -= OnLocalizationCulturePreferenceChanged;
             WorkspaceLayout.LayoutApplied -= OnWorkspaceLayoutApplied;
+            WorkspaceTabs.BeforeActiveTabDeactivating -= OnBeforeWorkspaceTabDeactivating;
+            WorkspaceTabs.ActiveTabChanged -= OnWorkspaceTabsActiveTabChanged;
+            WorkspaceTabs.PropertyChanged -= OnWorkspaceTabsPropertyChanged;
             TaskCenter.PanelOpenChanged -= OnTaskCenterPanelOpenChanged;
             _activeIndexingTaskHandle = null;
             _activeExportTaskHandle = null;
@@ -2998,6 +3426,7 @@ namespace AssetStudio.Avalonia.ViewModels
             PreviewSession.Dispose();
             Export.Dispose();
             SessionRecovery.Dispose();
+            WorkspaceTabs.Dispose();
             WorkspaceLayout.Dispose();
             TaskCenter.Dispose();
             Localization.Dispose();
@@ -3074,6 +3503,16 @@ namespace AssetStudio.Avalonia.ViewModels
             ResetWorkspaceLayoutCommand.NotifyCanExecuteChanged();
             CancelActiveTaskCommand.NotifyCanExecuteChanged();
             ResetKeyboardShortcutsCommand.NotifyCanExecuteChanged();
+            OpenNewWorkspaceTabCommand.NotifyCanExecuteChanged();
+            DuplicateActiveWorkspaceTabCommand.NotifyCanExecuteChanged();
+            OpenSelectedAssetInNewTabCommand.NotifyCanExecuteChanged();
+            CloseActiveWorkspaceTabCommand.NotifyCanExecuteChanged();
+            CloseOtherWorkspaceTabsCommand.NotifyCanExecuteChanged();
+            CloseWorkspaceTabsToRightCommand.NotifyCanExecuteChanged();
+            TogglePinActiveWorkspaceTabCommand.NotifyCanExecuteChanged();
+            ActivateNextWorkspaceTabCommand.NotifyCanExecuteChanged();
+            ActivatePreviousWorkspaceTabCommand.NotifyCanExecuteChanged();
+            ReopenLastClosedWorkspaceTabCommand.NotifyCanExecuteChanged();
         }
 
         private async Task ExecuteCheckForUpdatesAsync()

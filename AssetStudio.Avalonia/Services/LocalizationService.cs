@@ -477,6 +477,28 @@ public sealed class LocalizationService
             ["Workspace.ResetStatus"] = "Reset '{0}' workspace layout to defaults.",
             ["Workspace.SwitchedStatus"] = "Switched workspace layout to {0}.",
 
+            // Workspace tabs
+            ["WorkspaceTabs.NewTab"] = "New Tab",
+            ["WorkspaceTabs.DuplicateTab"] = "Duplicate Active Tab",
+            ["WorkspaceTabs.OpenInNewTab"] = "Open in New Tab",
+            ["WorkspaceTabs.CloseTab"] = "Close Tab",
+            ["WorkspaceTabs.CloseOtherTabs"] = "Close Other Tabs",
+            ["WorkspaceTabs.CloseTabsToRight"] = "Close Tabs to the Right",
+            ["WorkspaceTabs.PinTab"] = "Pin Tab",
+            ["WorkspaceTabs.UnpinTab"] = "Unpin Tab",
+            ["WorkspaceTabs.TogglePinTab"] = "Pin / Unpin Active Tab",
+            ["WorkspaceTabs.NextTab"] = "Next Tab",
+            ["WorkspaceTabs.PreviousTab"] = "Previous Tab",
+            ["WorkspaceTabs.ReopenClosedTab"] = "Reopen Closed Tab",
+            ["WorkspaceTabs.PinnedBadge"] = "Pinned",
+            ["WorkspaceTabs.NewTabTooltip"] = "Open a new workspace tab ({0})",
+            ["WorkspaceTabs.CloseTabTooltip"] = "Close tab ({0})",
+            ["WorkspaceTabs.ReopenClosedTabTooltip"] = "Reopen last closed tab ({0})",
+            ["WorkspaceTabs.TabPinnedCannotClose"] = "Pinned tabs cannot be closed until unpinned.",
+            ["WorkspaceTabs.OpenedStatus"] = "Opened workspace tab: {0}.",
+            ["WorkspaceTabs.ClosedStatus"] = "Closed workspace tab: {0}.",
+            ["WorkspaceTabs.ReopenedStatus"] = "Reopened workspace tab: {0}.",
+
             // Task Center
             ["TaskCenter.Title"] = "Task Center",
             ["TaskCenter.StatusBadge.Idle"] = "Tasks",
@@ -553,7 +575,10 @@ public sealed class LocalizationService
             ["A11y.PreviewHost"] = "Asset preview viewport",
             ["A11y.TaskCenterPanel"] = "Background task center panel",
             ["A11y.TaskCenterToggle"] = "Toggle background task center",
-            ["A11y.StatusBar"] = "Application status bar"
+            ["A11y.StatusBar"] = "Application status bar",
+            ["A11y.WorkspaceTabStrip"] = "Workspace document tabs",
+            ["A11y.NewWorkspaceTabButton"] = "Open new workspace tab",
+            ["A11y.CloseWorkspaceTabButton"] = "Close workspace tab"
         };
     }
 
@@ -622,6 +647,28 @@ public sealed class LocalizationService
             ["Workspace.ResetCurrent"] = "Redefinir Layout da Atividade Atual",
             ["Workspace.ResetStatus"] = "Layout da atividade '{0}' redefinido para o padrão.",
             ["Workspace.SwitchedStatus"] = "Layout da área de trabalho alterado para {0}.",
+
+            // Workspace tabs
+            ["WorkspaceTabs.NewTab"] = "Nova Aba",
+            ["WorkspaceTabs.DuplicateTab"] = "Duplicar Aba Atual",
+            ["WorkspaceTabs.OpenInNewTab"] = "Abrir em Nova Aba",
+            ["WorkspaceTabs.CloseTab"] = "Fechar Aba",
+            ["WorkspaceTabs.CloseOtherTabs"] = "Fechar Outras Abas",
+            ["WorkspaceTabs.CloseTabsToRight"] = "Fechar Abas à Direita",
+            ["WorkspaceTabs.PinTab"] = "Fixar Aba",
+            ["WorkspaceTabs.UnpinTab"] = "Desafixar Aba",
+            ["WorkspaceTabs.TogglePinTab"] = "Fixar / Desafixar Aba Atual",
+            ["WorkspaceTabs.NextTab"] = "Próxima Aba",
+            ["WorkspaceTabs.PreviousTab"] = "Aba Anterior",
+            ["WorkspaceTabs.ReopenClosedTab"] = "Reabrir Aba Fechada",
+            ["WorkspaceTabs.PinnedBadge"] = "Fixada",
+            ["WorkspaceTabs.NewTabTooltip"] = "Abrir uma nova aba na área de trabalho ({0})",
+            ["WorkspaceTabs.CloseTabTooltip"] = "Fechar aba ({0})",
+            ["WorkspaceTabs.ReopenClosedTabTooltip"] = "Reabrir última aba fechada ({0})",
+            ["WorkspaceTabs.TabPinnedCannotClose"] = "Abas fixadas não podem ser fechadas até serem desafixadas.",
+            ["WorkspaceTabs.OpenedStatus"] = "Aba da área de trabalho aberta: {0}.",
+            ["WorkspaceTabs.ClosedStatus"] = "Aba da área de trabalho fechada: {0}.",
+            ["WorkspaceTabs.ReopenedStatus"] = "Aba da área de trabalho reaberta: {0}.",
 
             // Task Center
             ["TaskCenter.Title"] = "Central de Tarefas",
@@ -699,7 +746,10 @@ public sealed class LocalizationService
             ["A11y.PreviewHost"] = "Área de visualização de assets",
             ["A11y.TaskCenterPanel"] = "Painel da central de tarefas em segundo plano",
             ["A11y.TaskCenterToggle"] = "Alternar central de tarefas em segundo plano",
-            ["A11y.StatusBar"] = "Barra de status do aplicativo"
+            ["A11y.StatusBar"] = "Barra de status do aplicativo",
+            ["A11y.WorkspaceTabStrip"] = "Abas de documentos da área de trabalho",
+            ["A11y.NewWorkspaceTabButton"] = "Abrir nova aba na área de trabalho",
+            ["A11y.CloseWorkspaceTabButton"] = "Fechar aba da área de trabalho"
         };
     }
 
