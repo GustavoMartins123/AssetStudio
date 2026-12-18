@@ -195,7 +195,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             ? pv2[1]
             : (globals.assetsFile.version is { Length: > 1 } gv2 ? gv2[1] : 0);
         if (major >= 6000) return 17;
-        if (major >= 2022) return 14;
+        if (major >= 2022) return major == 2022 && minor < 2 ? 13 : 14;
         if (major == 2021) return 12;
         if (major == 2020) return minor < 2 ? 8 : 10;
         if (major > 0 && major < 2020) return 7;

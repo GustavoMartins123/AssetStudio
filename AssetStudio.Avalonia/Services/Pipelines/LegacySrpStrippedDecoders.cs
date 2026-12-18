@@ -194,7 +194,7 @@ internal static class LegacySrpStrippedDecoders
             return (17, 0);
         }
         if (major >= 2023) return (15, 0);
-        if (major >= 2022) return (14, 0);
+        if (major == 2022) return minor < 2 ? (13, 0) : (14, 0);
         if (major == 2021) return minor >= 3 ? (12, 1) : (12, 0);
         if (major == 2020) return minor >= 2 ? (10, 0) : (8, 0);
         if (major == 2019)
@@ -337,6 +337,125 @@ internal static class LegacySrpStrippedDecoders
     // -------------------------------------------------------------------------
 
     internal static bool TryDecodeLegacyUrpPipelineAsset(ReadOnlySpan<byte> body, out LegacyUrpPipelineAssetData result)
+    {
+        if (TryDecodeUrpPipelineAssetWithMigrationHeader(body, out result))
+        {
+            return true;
+        }
+
+        return TryDecodeUrpPipelineAssetCompact(body, out result);
+    }
+
+    private static bool TryDecodeUrpPipelineAssetWithMigrationHeader(ReadOnlySpan<byte> body, out LegacyUrpPipelineAssetData result)
+    {
+        result = default;
+        var r = new SpanReader(body);
+        if (!r.TryReadInt32(out int version) || version is < 4 or > 16) return false;
+        if (!r.TryReadInt32(out int prevVersion) || prevVersion is < 0 or > 16) return false;
+        if (!r.TryReadInt32(out int rendererType) || rendererType is < 0 or > 4) return false;
+        if (!r.TryReadPPtr(out var obsoleteRenderer) || obsoleteRenderer.FileId < 0) return false;
+        if (!r.TryReadInt32(out int rendererCount) || rendererCount < 0) return false;
+        if ((long)rendererCount * 12 > r.Remaining) return false;
+
+        var renderers = new List<SerializedPPtrRef>(rendererCount);
+        for (int i = 0; i < rendererCount; i++)
+        {
+            if (!r.TryReadPPtr(out var ptr) || ptr.FileId < 0) return false;
+            renderers.Add(ptr);
+        }
+
+        if (!r.TryReadInt32(out int defaultIdx) || (rendererCount > 0 && (defaultIdx < 0 || defaultIdx >= rendererCount)))
+        {
+            return false;
+        }
+        if (!r.TryReadAlignedBool(out bool reqDepth)) return false;
+        if (!r.TryReadAlignedBool(out bool reqOpaque)) return false;
+        if (!r.TryReadInt32(out int downsampling) || downsampling is < 0 or > 4) return false;
+        if (!r.TryReadAlignedBool(out bool terrainHoles)) return false;
+
+        int afterHoles = r.Position;
+        bool supportsHdr = false;
+        int msaa = 1;
+        float renderScale = 1f;
+        bool matchedCore = false;
+
+        // Version-ordered probing for the HDR/MSAA/RenderScale block:
+        // - URP 10/12 (version <= 9): storeActionsOptimization (int 0..3), supportsHdr (bool), msaa, renderScale
+        // - URP 14/17 (version >= 10): supportsHdr (bool), hdrColorBufferPrecision (int 0..2), msaa, renderScale
+        // - URP 17 variant with leading storeActionsOptimization: storeActionsOpt, supportsHdr, hdrPrecision, msaa, renderScale
+        // - URP 7-9 with migration header: supportsHdr, msaa, renderScale
+        int[] modes = version <= 9 ? [1, 2, 0, 3] : [2, 3, 1, 0];
+        for (int m = 0; m < modes.Length; m++)
+        {
+            r.Position = afterHoles;
+            if (TryReadUrpCoreQualityBlock(ref r, modes[m], out supportsHdr, out msaa, out renderScale))
+            {
+                matchedCore = true;
+                break;
+            }
+        }
+
+        if (!matchedCore)
+        {
+            return false;
+        }
+
+        ReadOptionalShadowAndLightFields(ref r, out int mainLightMode, out bool mainLightShadows, out int addLightMode,
+            out int addLightLimit, out float shadowDist, out int cascadeCount, out float c2, out var c4, out bool softShadows);
+
+        int colorGradingMode = 0;
+        if (r.Remaining >= 4 && r.TryReadInt32(out int cg) && cg is >= 0 and <= 1)
+        {
+            colorGradingMode = cg;
+        }
+
+        result = new LegacyUrpPipelineAssetData(
+            version, renderers, defaultIdx, reqDepth, reqOpaque, downsampling, terrainHoles,
+            supportsHdr, msaa, renderScale,
+            mainLightMode, mainLightShadows, addLightMode, addLightLimit,
+            shadowDist, cascadeCount, c2, c4, softShadows, colorGradingMode);
+        return true;
+    }
+
+    private static bool TryReadUrpCoreQualityBlock(
+        ref SpanReader r,
+        int mode,
+        out bool supportsHdr,
+        out int msaa,
+        out float renderScale)
+    {
+        supportsHdr = false;
+        msaa = 1;
+        renderScale = 1f;
+
+        switch (mode)
+        {
+            case 0: // Direct: supportsHdr, msaa, renderScale
+                return r.TryReadAlignedBool(out supportsHdr)
+                    && r.TryReadInt32(out msaa) && IsValidMsaa(msaa)
+                    && r.TryReadFloat(out renderScale) && IsValidRenderScale(renderScale);
+            case 1: // URP 10/12: storeActionsOpt, supportsHdr, msaa, renderScale
+                return r.TryReadInt32(out int storeOpt1) && storeOpt1 is >= 0 and <= 3
+                    && r.TryReadAlignedBool(out supportsHdr)
+                    && r.TryReadInt32(out msaa) && IsValidMsaa(msaa)
+                    && r.TryReadFloat(out renderScale) && IsValidRenderScale(renderScale);
+            case 2: // URP 14/17: supportsHdr, hdrColorBufferPrecision, msaa, renderScale
+                return r.TryReadAlignedBool(out supportsHdr)
+                    && r.TryReadInt32(out int hdrPrec2) && hdrPrec2 is >= 0 and <= 2
+                    && r.TryReadInt32(out msaa) && IsValidMsaa(msaa)
+                    && r.TryReadFloat(out renderScale) && IsValidRenderScale(renderScale);
+            case 3: // URP 17 variant: storeActionsOpt, supportsHdr, hdrColorBufferPrecision, msaa, renderScale
+                return r.TryReadInt32(out int storeOpt3) && storeOpt3 is >= 0 and <= 3
+                    && r.TryReadAlignedBool(out supportsHdr)
+                    && r.TryReadInt32(out int hdrPrec3) && hdrPrec3 is >= 0 and <= 2
+                    && r.TryReadInt32(out msaa) && IsValidMsaa(msaa)
+                    && r.TryReadFloat(out renderScale) && IsValidRenderScale(renderScale);
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryDecodeUrpPipelineAssetCompact(ReadOnlySpan<byte> body, out LegacyUrpPipelineAssetData result)
     {
         result = default;
         var r = new SpanReader(body);
@@ -609,15 +728,37 @@ internal static class LegacySrpStrippedDecoders
         var (majorGen, minorGen) = DetectDetailedHdrpGeneration(unityVersion);
         if (majorGen >= 17)
         {
-            if (minorGen >= 5 && TryDecodeHdrp17Body(body, is17Point5: true, out settings))
+            int[] minorCandidates = minorGen >= 5
+                ? [5, 3, 0]
+                : minorGen >= 3
+                    ? [3, 5, 0]
+                    : [0, 3, 5];
+            for (int i = 0; i < minorCandidates.Length; i++)
             {
-                return true;
+                if (TryDecodeHdrp17Body(body, minorCandidates[i], out settings))
+                {
+                    return true;
+                }
             }
-            if (TryDecodeHdrp17Body(body, is17Point5: false, out settings))
+            return false;
+        }
+
+        if (majorGen is >= 12 and <= 15)
+        {
+            int[] genCandidates = majorGen switch
             {
-                return true;
+                12 => [12, 13, 14],
+                13 => [13, 12, 14],
+                _ => [14, 13, 12]
+            };
+            for (int i = 0; i < genCandidates.Length; i++)
+            {
+                if (TryDecodeHdrp12To14Body(body, genCandidates[i], out settings))
+                {
+                    return true;
+                }
             }
-            return TryDecodeHdrp17Body(body, is17Point5: true, out settings);
+            return false;
         }
 
         if (majorGen == 10 && TryDecodeHdrp10Body(body, out settings, out var fs10))
@@ -644,6 +785,17 @@ internal static class LegacySrpStrippedDecoders
             return true;
         }
 
+        if (majorGen is < 12 or > 15)
+        {
+            foreach (int gen in new[] { 14, 13, 12 })
+            {
+                if (TryDecodeHdrp12To14Body(body, gen, out settings))
+                {
+                    return true;
+                }
+            }
+        }
+
         return false;
     }
 
@@ -658,9 +810,9 @@ internal static class LegacySrpStrippedDecoders
         var r = new SpanReader(body);
         if (!r.TryReadInt32(out int version) || version is < 4 or > 7) return false;
         if (!r.TrySkip(3 * 172)) return false; // 3x obsolete frame settings
-        if (!r.TryReadPPtr(out _)) return false; // resources
-        if (!r.TryReadPPtr(out _)) return false; // rayTracingResources
-        if (!r.TryReadPPtr(out var defaultVol)) return false;
+        if (!r.TryReadPPtr(out var resPtr) || resPtr.FileId < 0) return false; // resources
+        if (!r.TryReadPPtr(out var rtPtr) || rtPtr.FileId < 0) return false; // rayTracingResources
+        if (!r.TryReadPPtr(out var defaultVol) || defaultVol.FileId < 0) return false;
         if (!r.TryReadUInt64(out ulong data1)) return false;
         if (!r.TryReadUInt32(out uint data2Low)) return false;
         if (!r.TrySkip(32 + 2 * 44 + 8 * 4)) return false;
@@ -669,9 +821,14 @@ internal static class LegacySrpStrippedDecoders
             if (!r.TrySkipAlignedString()) return false;
         }
 
-        if (!TryReadHdrpRenderPipelineSettingsCore(ref r, generation, minorGen: 0, hasSssScalable: false, out settings))
+        int settingsPos = r.Position;
+        if (!TryReadHdrp7Or8FullSettings(ref r, generation, out settings))
         {
-            return false;
+            r.Position = settingsPos;
+            if (!TryReadHdrpRenderPipelineSettingsCore(ref r, generation, minorGen: 0, hasSssScalable: false, out settings))
+            {
+                return false;
+            }
         }
 
         settings = settings with { DefaultVolumeProfile = defaultVol };
@@ -689,18 +846,23 @@ internal static class LegacySrpStrippedDecoders
         var r = new SpanReader(body);
         if (!r.TryReadInt32(out int version) || version != 8) return false;
         if (!r.TrySkip(3 * 172)) return false;
-        if (!r.TryReadPPtr(out _)) return false;
-        if (!r.TryReadPPtr(out _)) return false;
-        if (!r.TryReadPPtr(out var defaultVol)) return false;
+        if (!r.TryReadPPtr(out var resPtr) || resPtr.FileId < 0) return false;
+        if (!r.TryReadPPtr(out var rtPtr) || rtPtr.FileId < 0) return false;
+        if (!r.TryReadPPtr(out var defaultVol) || defaultVol.FileId < 0) return false;
         if (!r.TryReadInt32(out int lensAtten) || lensAtten is < 0 or > 1) return false;
-        if (!r.TryReadPPtr(out _)) return false; // defaultLookDevProfile
+        if (!r.TryReadPPtr(out var lookDevPtr) || lookDevPtr.FileId < 0) return false; // defaultLookDevProfile
         if (!r.TryReadUInt64(out ulong data1)) return false;
         if (!r.TryReadUInt64(out ulong data2)) return false;
         if (!r.TrySkip(44 + 2 * 60)) return false;
 
-        if (!TryReadHdrpRenderPipelineSettingsCore(ref r, generation: 9, minorGen: 0, hasSssScalable: true, out settings))
+        int settingsPos = r.Position;
+        if (!TryReadHdrp10FullSettings(ref r, generation: 9, out settings))
         {
-            return false;
+            r.Position = settingsPos;
+            if (!TryReadHdrpRenderPipelineSettingsCore(ref r, generation: 9, minorGen: 0, hasSssScalable: true, out settings))
+            {
+                return false;
+            }
         }
 
         settings = settings with { LensAttenuationMode = lensAtten, DefaultVolumeProfile = defaultVol };
@@ -716,17 +878,249 @@ internal static class LegacySrpStrippedDecoders
         settings = default;
         frameSettings = default;
         var r = new SpanReader(body);
-        if (!r.TrySkip(56)) return false;
+        if (!r.TryReadPPtr(out var resPtr) || resPtr.FileId < 0) return false; // m_RenderPipelineResources
+        if (!r.TryReadPPtr(out var rtPtr) || rtPtr.FileId < 0) return false; // m_RenderPipelineRayTracingResources
+        if (!r.TryReadPPtr(out var defaultVol) || defaultVol.FileId < 0) return false; // m_DefaultVolumeProfile
+        if (!r.TryReadInt32(out int lensAtten) || lensAtten is < 0 or > 1) return false; // m_LensAttenuation
+        if (!r.TryReadAlignedBool(out _)) return false; // m_UseRenderGraph
+        if (!r.TryReadPPtr(out var lookDevPtr) || lookDevPtr.FileId < 0) return false; // m_DefaultLookDevProfile
         if (!r.TryReadUInt64(out ulong data1)) return false;
         if (!r.TryReadUInt64(out ulong data2)) return false;
         if (!r.TrySkip(44 + 60 + 60)) return false;
 
-        if (!TryReadHdrpRenderPipelineSettingsCore(ref r, generation: 10, minorGen: 0, hasSssScalable: true, out settings))
+        int settingsPos = r.Position;
+        if (!TryReadHdrp10FullSettings(ref r, generation: 10, out settings))
         {
-            return false;
+            r.Position = settingsPos;
+            if (!TryReadHdrpRenderPipelineSettingsCore(ref r, generation: 10, minorGen: 0, hasSssScalable: true, out settings))
+            {
+                return false;
+            }
         }
 
+        settings = settings with
+        {
+            LensAttenuationMode = lensAtten,
+            DefaultVolumeProfile = defaultVol
+        };
         frameSettings = DecodeFrameSettingsBits(data1, data2, generation: 10, bitWidth: 128, litShaderMode: settings.SupportedLitShaderMode);
+        return true;
+    }
+
+    private static bool TryReadHdrp7Or8FullSettings(
+        ref SpanReader r,
+        int generation,
+        out LegacyHdrpRenderPipelineSettings settings)
+    {
+        settings = default;
+        if (r.Remaining < (10 + 3 + 31) * 4) return false;
+        if (!r.TrySkip(10 * 4)) return false;
+        if (!r.TryReadAlignedBool(out bool layers)) return false;
+        if (!r.TryReadAlignedBool(out bool decals)) return false;
+        if (!r.TryReadAlignedBool(out bool rawDecalLayers)) return false;
+
+        bool perChannelMask = false;
+        float drawDist = 1000f;
+        if (!r.TrySkip(31 * 4)) return false;
+        if (!r.TryReadScalableIntSetting(out var dirRes)) return false;
+        if (!r.TryReadScalableIntSetting(out var punctualRes)) return false;
+        if (!r.TrySkipScalableSetting()) return false;
+        if (!r.TrySkip(6 * 4)) return false;
+        if (r.Remaining >= 4 * 4)
+        {
+            if (!r.TryReadInt32(out int rawDist) || rawDist < 0) return false;
+            if (rawDist > 0) drawDist = rawDist;
+            if (!r.TrySkip(2 * 4)) return false;
+            if (!r.TryReadAlignedBool(out perChannelMask)) return false;
+        }
+
+        settings = new LegacyHdrpRenderPipelineSettings(
+            Generation: generation,
+            MinorGeneration: 0,
+            SupportShadowMask: true,
+            SupportSubsurfaceScattering: true,
+            SupportVolumetrics: true,
+            SupportLightLayers: layers,
+            SupportSsao: true,
+            SupportSsr: true,
+            SupportDecals: decals,
+            SupportDecalLayers: decals && rawDecalLayers,
+            SupportSurfaceGradient: false,
+            DecalNormalBufferHighPrecision: false,
+            DecalPerChannelMask: perChannelMask,
+            DecalDrawDistance: drawDist,
+            ColorBufferFormat: 90,
+            SupportedLitShaderMode: 2,
+            MaxDirectionalLights: 4,
+            MaxPunctualLights: 512,
+            MaxAreaLights: 64,
+            DirectionalShadowRes0: dirRes.R0,
+            DirectionalShadowRes1: dirRes.R1,
+            DirectionalShadowRes2: dirRes.R2,
+            DirectionalShadowRes3: dirRes.R3,
+            PunctualShadowRes0: punctualRes.R0,
+            PunctualShadowRes1: punctualRes.R1,
+            PunctualShadowRes2: punctualRes.R2,
+            PunctualShadowRes3: punctualRes.R3);
+        return true;
+    }
+
+    private static bool TryReadHdrp10FullSettings(
+        ref SpanReader r,
+        int generation,
+        out LegacyHdrpRenderPipelineSettings settings)
+    {
+        settings = default;
+        if (!r.TryReadAlignedBool(out bool supportShadowMask)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsr)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsao)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSss)) return false;
+        if (!r.TrySkipScalableSetting()) return false; // sssSampleBudget
+        if (!r.TryReadAlignedBool(out bool supportVolumetrics)) return false;
+        if (!r.TryReadAlignedBool(out bool supportLightLayers)) return false;
+        for (int i = 0; i < 4; i++)
+        {
+            if (!r.TryReadAlignedBool(out _)) return false; // supportDistortion..supportTransparentDepthPostpass
+        }
+        if (!r.TryReadInt32(out int colorBufferFormat) || colorBufferFormat is < 0 or > 200) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportCustomPass
+        if (!r.TryReadInt32(out int litShaderMode) || litShaderMode is < 0 or > 2) return false;
+        if (!r.TryReadAlignedBool(out bool decals)) return false;
+
+        if (r.Remaining < 4 + (8 + 20 + 11) * 4) return false;
+        if (!r.TryReadAlignedBool(out bool rawDecalLayers)) return false;
+
+        bool perChannelMask = false;
+        float drawDist = 1000f;
+        if (!r.TrySkip((8 + 20 + 11) * 4)) return false;
+        if (!r.TryReadScalableIntSetting(out var dirRes)) return false;
+        if (!r.TryReadScalableIntSetting(out var punctualRes)) return false;
+        if (!r.TrySkipScalableSetting()) return false; // areaRes
+        if (!r.TrySkip(6 * 4)) return false;
+        if (r.Remaining >= 4 * 4)
+        {
+            if (!r.TryReadInt32(out int rawDist) || rawDist < 0) return false;
+            if (rawDist > 0) drawDist = rawDist;
+            if (!r.TrySkip(2 * 4)) return false; // atlasWidth, atlasHeight
+            if (!r.TryReadAlignedBool(out perChannelMask)) return false;
+        }
+
+        settings = new LegacyHdrpRenderPipelineSettings(
+            Generation: generation,
+            MinorGeneration: 0,
+            SupportShadowMask: supportShadowMask,
+            SupportSubsurfaceScattering: supportSss,
+            SupportVolumetrics: supportVolumetrics,
+            SupportLightLayers: supportLightLayers,
+            SupportSsao: supportSsao,
+            SupportSsr: supportSsr,
+            SupportDecals: decals,
+            SupportDecalLayers: decals && rawDecalLayers,
+            SupportSurfaceGradient: false,
+            DecalNormalBufferHighPrecision: false,
+            DecalPerChannelMask: perChannelMask,
+            DecalDrawDistance: drawDist,
+            ColorBufferFormat: colorBufferFormat,
+            SupportedLitShaderMode: litShaderMode,
+            MaxDirectionalLights: 4,
+            MaxPunctualLights: 512,
+            MaxAreaLights: 64,
+            DirectionalShadowRes0: dirRes.R0,
+            DirectionalShadowRes1: dirRes.R1,
+            DirectionalShadowRes2: dirRes.R2,
+            DirectionalShadowRes3: dirRes.R3,
+            PunctualShadowRes0: punctualRes.R0,
+            PunctualShadowRes1: punctualRes.R1,
+            PunctualShadowRes2: punctualRes.R2,
+            PunctualShadowRes3: punctualRes.R3);
+        return true;
+    }
+
+    private static bool TryDecodeHdrp12To14Body(
+        ReadOnlySpan<byte> body,
+        int generation,
+        out LegacyHdrpRenderPipelineSettings settings)
+    {
+        settings = default;
+        var r = new SpanReader(body);
+        if (!r.TryReadAlignedBool(out bool supportShadowMask)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsr)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsao)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSss)) return false;
+        if (!r.TrySkipScalableSetting()) return false; // sssSampleBudget
+        if (!r.TryReadAlignedBool(out bool supportVolumetrics)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportVolumetricClouds
+        if (!r.TryReadAlignedBool(out bool layers)) return false;
+
+        int preReflectionInts = generation >= 14 ? 11 : 8;
+        if (!r.TrySkip((preReflectionInts - 1) * 4)) return false;
+        if (!r.TryReadInt32(out int litShaderMode) || litShaderMode is < 0 or > 2) return false;
+        const int colorBufferFormat = 90;
+
+        if (!r.TrySkipScalableSetting()) return false; // planarReflectionResolution
+        if (generation >= 14 && !r.TrySkipScalableSetting()) return false; // cubeReflectionResolution
+
+        if (!r.TryReadAlignedBool(out bool decals)) return false;
+        bool rawDecalLayers = false;
+        bool rawGradient = false;
+        bool rawHp = false;
+        bool perChannelMask = false;
+        float drawDist = 1000f;
+        var dirRes = (R0: 256, R1: 512, R2: 1024, R3: 2048);
+        var punctualRes = (R0: 256, R1: 512, R2: 1024, R3: 2048);
+
+        if (r.Remaining > 0)
+        {
+            if (!r.TryReadAlignedBool(out rawDecalLayers)) return false;
+            if (!r.TryReadAlignedBool(out rawGradient)) return false;
+            if (!r.TryReadAlignedBool(out rawHp)) return false;
+
+            int postDecalInts = generation >= 14 ? 13 : 10;
+            int lightLoopInts = generation >= 14 ? 26 : 21;
+            int shadowInitInts = generation == 12 ? 11 : 13;
+            if (!r.TrySkip((postDecalInts + lightLoopInts + shadowInitInts) * 4)) return false;
+            if (!r.TryReadScalableIntSetting(out dirRes)) return false;
+            if (!r.TryReadScalableIntSetting(out punctualRes)) return false;
+            if (!r.TrySkipScalableSetting()) return false; // areaRes
+            if (!r.TrySkip(6 * 4)) return false; // shadow limits
+            if (!r.TryReadInt32(out int rawDrawDist) || rawDrawDist < 0) return false;
+            if (rawDrawDist > 0) drawDist = rawDrawDist;
+            if (!r.TrySkip(2 * 4)) return false; // atlasWidth, atlasHeight
+            if (!r.TryReadAlignedBool(out perChannelMask)) return false;
+        }
+
+        settings = new LegacyHdrpRenderPipelineSettings(
+            Generation: generation,
+            MinorGeneration: 0,
+            SupportShadowMask: supportShadowMask,
+            SupportSubsurfaceScattering: supportSss,
+            SupportVolumetrics: supportVolumetrics,
+            SupportLightLayers: layers,
+            SupportSsao: supportSsao,
+            SupportSsr: supportSsr,
+            SupportDecals: decals,
+            SupportDecalLayers: decals && rawDecalLayers,
+            SupportSurfaceGradient: decals && rawGradient,
+            DecalNormalBufferHighPrecision: decals && rawGradient && rawHp,
+            DecalPerChannelMask: perChannelMask,
+            DecalDrawDistance: drawDist,
+            ColorBufferFormat: colorBufferFormat,
+            SupportedLitShaderMode: litShaderMode,
+            MaxDirectionalLights: 4,
+            MaxPunctualLights: 512,
+            MaxAreaLights: 64,
+            DirectionalShadowRes0: dirRes.R0,
+            DirectionalShadowRes1: dirRes.R1,
+            DirectionalShadowRes2: dirRes.R2,
+            DirectionalShadowRes3: dirRes.R3,
+            PunctualShadowRes0: punctualRes.R0,
+            PunctualShadowRes1: punctualRes.R1,
+            PunctualShadowRes2: punctualRes.R2,
+            PunctualShadowRes3: punctualRes.R3);
         return true;
     }
 
@@ -788,7 +1182,7 @@ internal static class LegacySrpStrippedDecoders
         return true;
     }
 
-    private static bool TryDecodeHdrp17Body(ReadOnlySpan<byte> body, bool is17Point5, out LegacyHdrpRenderPipelineSettings settings)
+    private static bool TryDecodeHdrp17Body(ReadOnlySpan<byte> body, int minorGen, out LegacyHdrpRenderPipelineSettings settings)
     {
         settings = default;
         var r = new SpanReader(body);
@@ -802,17 +1196,19 @@ internal static class LegacySrpStrippedDecoders
         }
         if (!r.TrySkip(2 * 4)) return false;
         if (!r.TrySkipPPtrList()) return false;
-        if (!r.TrySkip(4)) return false; // m_ShouldUseConservativeEnclosingSphere
-        if (is17Point5 && !r.TrySkip(4)) return false; // m_NumIterationsEnclosingSphere
+        if (minorGen >= 3 && !r.TrySkip(4)) return false; // m_ShouldUseConservativeEnclosingSphere (6000.3+)
+        if (minorGen >= 5 && !r.TrySkip(4)) return false; // m_NumIterationsEnclosingSphere (6000.5+)
 
-        if (!r.TrySkip(7 * 4)) return false;
+        int prefixInts = minorGen >= 3 ? 7 : 6;
+        if (!r.TrySkip(prefixInts * 4)) return false;
         if (!r.TrySkipScalableSetting()) return false; // sssSampleBudget
         if (!r.TrySkipScalableSetting()) return false; // sssDownsampleSteps
         if (!r.TryReadAlignedBool(out bool volumetrics)) return false;
         if (!r.TrySkip(4)) return false; // volumetricClouds
         if (!r.TryReadAlignedBool(out bool layers)) return false;
         if (!r.TrySkip(4)) return false; // renderingLayerMaskBuffer
-        if (!r.TrySkip((is17Point5 ? 23 : 22) * 4)) return false;
+        int waterToLitInts = minorGen >= 5 ? 23 : minorGen >= 3 ? 22 : 19;
+        if (!r.TrySkip(waterToLitInts * 4)) return false;
         if (!r.TrySkipScalableSetting()) return false; // planarReflectionResolution
         if (!r.TrySkipScalableSetting()) return false; // cubeReflectionResolution
         if (!r.TryReadAlignedBool(out bool decals)) return false;
@@ -833,7 +1229,7 @@ internal static class LegacySrpStrippedDecoders
 
         settings = new LegacyHdrpRenderPipelineSettings(
             Generation: 17,
-            MinorGeneration: is17Point5 ? 5 : 3,
+            MinorGeneration: minorGen,
             SupportShadowMask: true,
             SupportSubsurfaceScattering: true,
             SupportVolumetrics: volumetrics,

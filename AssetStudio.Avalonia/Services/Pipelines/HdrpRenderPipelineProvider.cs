@@ -125,7 +125,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         int major = unityVersion[0];
         int minor = unityVersion.Length > 1 ? unityVersion[1] : 0;
         if (major >= 6000) return 17;
-        if (major >= 2022) return 14;
+        if (major >= 2022) return major == 2022 && minor < 2 ? 13 : 14;
         if (major == 2021) return 12;
         if (major == 2020) return minor < 2 ? 8 : 10;
         return 7;

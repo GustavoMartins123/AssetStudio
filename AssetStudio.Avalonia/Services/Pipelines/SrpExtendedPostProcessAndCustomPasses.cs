@@ -1,8 +1,10 @@
 #nullable enable
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
+using System.Text;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector2 = System.Numerics.Vector2;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -1017,12 +1019,27 @@ internal static class SrpCustomPassReader
             return Array.Empty<SrpCustomPassDescriptor>();
         }
 
+        Dictionary<long, (string ClassName, IDictionary Data)>? managedRefs = BuildManagedRefLookup(volumeFields);
+
         var result = new List<SrpCustomPassDescriptor>(passes.Count);
         for (int i = 0; i < passes.Count; i++)
         {
-            if (passes[i] is not IDictionary pass) continue;
-            string className = ReadString(pass, "typeName", "CustomPass");
-            string name = ReadString(pass, "name", className);
+            if (passes[i] is not IDictionary rawPass) continue;
+
+            IDictionary pass = rawPass;
+            string defaultClassName = "CustomPass";
+            if (rawPass.Contains("rid") && TryReadLong(rawPass["rid"], out long rid))
+            {
+                if (rid < 0) continue; // Null ManagedReference sentinel (-2)
+                if (managedRefs != null && managedRefs.TryGetValue(rid, out var resolved))
+                {
+                    defaultClassName = resolved.ClassName;
+                    pass = resolved.Data;
+                }
+            }
+
+            string className = ReadString(pass, "typeName", defaultClassName);
+            string name = ReadString(pass, "name", ReadString(pass, "m_Name", className));
             bool enabled = volumeEnabled && ReadBool(pass, "enabled", true);
 
             int targetColor = ReadInt(pass, "targetColorBuffer", 0);
@@ -1060,6 +1077,219 @@ internal static class SrpCustomPassReader
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Decodes a stripped binary HDRP <c>CustomPassVolume</c> MonoBehaviour payload including its
+    /// <c>ManagedReferencesRegistry</c> v2 custom pass entries.
+    /// </summary>
+    internal static bool TryReadHdrpCustomPassVolume(
+        ReadOnlySpan<byte> body,
+        int baseRegistrationIndex,
+        out IReadOnlyList<SrpCustomPassDescriptor> passes,
+        IReadOnlySet<string>? availableSerializedInputs = null,
+        bool volumeEnabled = true)
+    {
+        passes = Array.Empty<SrpCustomPassDescriptor>();
+        if (body.Length < 44) return false;
+
+        int pos = 0;
+        byte isGlobalByte = body[pos];
+        if (isGlobalByte > 1) return false;
+        pos += 4; // isGlobal aligned bool
+
+        float fadeRadius = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4)));
+        pos += 4;
+        float priority = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4)));
+        pos += 4;
+        if (!float.IsFinite(fadeRadius) || !float.IsFinite(priority)) return false;
+
+        int passCount = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4));
+        pos += 4;
+        if (passCount < 0 || (long)passCount * 8 > body.Length - pos - 28) return false;
+
+        var rids = new long[passCount];
+        for (int i = 0; i < passCount; i++)
+        {
+            rids[i] = BinaryPrimitives.ReadInt64LittleEndian(body.Slice(pos, 8));
+            pos += 8;
+        }
+
+        int rawInjection = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4));
+        pos += 4;
+        if (rawInjection is < 0 or > 16) return false;
+        string injectionName = Enum.IsDefined(typeof(HdrpCustomPassInjectionPoint), rawInjection)
+            ? ((HdrpCustomPassInjectionPoint)rawInjection).ToString()
+            : $"Custom({rawInjection})";
+
+        pos += 16; // targetCamera PPtr (12B) + useTargetCamera/reserved (4B)
+        if (pos + 8 > body.Length) return false;
+
+        int registryVersion = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4));
+        pos += 4;
+        if (registryVersion is not (1 or 2)) return false;
+
+        int refCount = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4));
+        pos += 4;
+        if (refCount < 0) return false;
+
+        if (passCount == 0)
+        {
+            return true;
+        }
+
+        ReadOnlySpan<byte> registryTail = body.Slice(pos);
+        var result = new List<SrpCustomPassDescriptor>(passCount);
+        Span<byte> ridNeedle = stackalloc byte[8];
+
+        for (int i = 0; i < passCount; i++)
+        {
+            long rid = rids[i];
+            if (rid < 0) continue; // -2 null reference sentinel
+
+            BinaryPrimitives.WriteInt64LittleEndian(ridNeedle, rid);
+            int searchFrom = 0;
+            while (searchFrom < registryTail.Length)
+            {
+                int found = registryTail.Slice(searchFrom).IndexOf(ridNeedle);
+                if (found < 0) break;
+                int entryPos = searchFrom + found + 8;
+                if (TryParseManagedRefCustomPassEntry(registryTail, entryPos, out string className, out string passName,
+                    out bool passEnabled, out int targetColor, out int targetDepth, out int clearFlagsRaw))
+                {
+                    string colorName = targetColor switch { 1 => "Custom", 2 => "None", _ => "Camera" };
+                    string depthName = targetDepth switch { 1 => "Custom", 2 => "None", _ => "Camera" };
+                    var diagnostics = DetectMissingRuntimeInputs(passName, Array.Empty<string>(), availableSerializedInputs);
+                    result.Add(new SrpCustomPassDescriptor(
+                        RenderPipelineKind.Hdrp,
+                        passName,
+                        className,
+                        volumeEnabled && passEnabled,
+                        rawInjection,
+                        injectionName,
+                        baseRegistrationIndex + i,
+                        new SrpCustomPassTargetBinding(colorName, depthName, UsesStencil: false),
+                        LayerMask: uint.MaxValue,
+                        RenderingLayerMask: uint.MaxValue,
+                        ClearFlags: (SrpCustomPassClearFlags)clearFlagsRaw,
+                        OverrideMaterial: default,
+                        OverrideShader: default,
+                        ReferencedInputs: Array.Empty<string>(),
+                        MissingInputDiagnostics: diagnostics));
+                    break;
+                }
+                searchFrom += found + 4;
+            }
+        }
+
+        passes = result;
+        return true;
+    }
+
+    private static bool TryParseManagedRefCustomPassEntry(
+        ReadOnlySpan<byte> span,
+        int pos,
+        out string className,
+        out string passName,
+        out bool enabled,
+        out int targetColor,
+        out int targetDepth,
+        out int clearFlags)
+    {
+        className = string.Empty;
+        passName = string.Empty;
+        enabled = true;
+        targetColor = 0;
+        targetDepth = 0;
+        clearFlags = 0;
+
+        if (!TryReadBinaryAlignedString(span, ref pos, 1, 128, out className)) return false;
+        if (!TryReadBinaryAlignedString(span, ref pos, 0, 128, out _)) return false; // namespace
+        if (!TryReadBinaryAlignedString(span, ref pos, 1, 128, out _)) return false; // assembly
+        if (!IsPlausibleTypeIdentifier(className)) return false;
+
+        // CustomPass base class serialized prefix: m_Name (string), enabled (bool), targetColorBuffer (int), targetDepthBuffer (int), clearFlags (int).
+        if (!TryReadBinaryAlignedString(span, ref pos, 0, 256, out passName))
+        {
+            passName = className;
+            return true;
+        }
+        if (string.IsNullOrEmpty(passName)) passName = className;
+
+        if (pos + 4 <= span.Length && span[pos] <= 1)
+        {
+            enabled = span[pos] != 0;
+            pos += 4;
+            if (pos + 12 <= span.Length)
+            {
+                int tc = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
+                int td = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos + 4, 4));
+                int cf = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos + 8, 4));
+                if (tc is >= 0 and <= 2 && td is >= 0 and <= 2 && cf is >= 0 and <= 7)
+                {
+                    targetColor = tc;
+                    targetDepth = td;
+                    clearFlags = cf;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool TryReadBinaryAlignedString(ReadOnlySpan<byte> span, ref int pos, int minLen, int maxLen, out string value)
+    {
+        value = string.Empty;
+        if (pos + 4 > span.Length) return false;
+        int len = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
+        if (len < minLen || len > maxLen) return false;
+        int aligned = (len + 3) & ~3;
+        if (pos + 4 + aligned > span.Length) return false;
+        value = len == 0 ? string.Empty : Encoding.UTF8.GetString(span.Slice(pos + 4, len));
+        pos += 4 + aligned;
+        return true;
+    }
+
+    private static bool IsPlausibleTypeIdentifier(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (!(char.IsLetterOrDigit(c) || c is '_' or '.' or '+' or '`' or '/')) return false;
+        }
+        return char.IsLetter(s[0]) || s[0] == '_';
+    }
+
+    private static Dictionary<long, (string ClassName, IDictionary Data)>? BuildManagedRefLookup(IDictionary volumeFields)
+    {
+        if (!volumeFields.Contains("references") || volumeFields["references"] is not IDictionary refs) return null;
+        if (!refs.Contains("RefIds") || refs["RefIds"] is not IList refIds || refIds.Count == 0) return null;
+
+        var map = new Dictionary<long, (string ClassName, IDictionary Data)>(refIds.Count);
+        for (int i = 0; i < refIds.Count; i++)
+        {
+            if (refIds[i] is not IDictionary entry) continue;
+            if (!entry.Contains("rid") || !TryReadLong(entry["rid"], out long rid)) continue;
+            if (!entry.Contains("data") || entry["data"] is not IDictionary data) continue;
+            string cls = "CustomPass";
+            if (entry.Contains("type") && entry["type"] is IDictionary typeDict)
+            {
+                cls = ReadString(typeDict, "class", cls);
+            }
+            map[rid] = (cls, data);
+        }
+        return map;
+    }
+
+    private static bool TryReadLong(object? raw, out long value)
+    {
+        switch (raw)
+        {
+            case long l: value = l; return true;
+            case int i: value = i; return true;
+            case ulong ul: value = unchecked((long)ul); return true;
+            default: value = 0; return false;
+        }
     }
 
     internal static IReadOnlyList<SrpCustomPassDescriptor> SortDeterministic(IReadOnlyList<SrpCustomPassDescriptor> passes)
