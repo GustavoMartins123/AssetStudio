@@ -777,7 +777,8 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
         Assert.Contains(batcher.ActiveBatches, static b => b.Kind == Scene3DVegetationKind.Tree && b.LodLevel == 1);
         Assert.Contains(batcher.ActiveBatches, static b => b.Kind == Scene3DVegetationKind.Grass);
 
-        // Steady-state pooled batch execution: ZERO heap allocations!
+        // Warm up steady-state clear/reuse path once, then prove ZERO heap allocations!
+        batcher.BuildVisibleBatches(prototypes, instances, frustum, eye, holeMask, holeCells, holeCells);
         long allocBefore = GC.GetAllocatedBytesForCurrentThread();
         batcher.BuildVisibleBatches(prototypes, instances, frustum, eye, holeMask, holeCells, holeCells);
         long allocAfter = GC.GetAllocatedBytesForCurrentThread();
@@ -1022,15 +1023,15 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
     [Fact]
     public void SerializedComputeShaderPreview_ParsesUnity56To6000AcrossDxbcDxilSpirvSmolvGlslMetalAndDiagnosesUnsupported()
     {
-        // A. Unity 5.6 (DX11 DXBC with dcl_thread_group in SHEX, no threadGroupSize array, no resourcesResolved bool)
+        // A. Unity 5.6 (DX11 DXBC with dcl_thread_group in SHEX; authentic 5.6 has builtinSamplers, threadGroupSize, and resourcesResolved)
         byte[] dxbc56 = BuildSyntheticDxbcCompute(16, 8, 1, includeUavCounterSlot0: true);
         byte[] payload56 = SerializeComputeVariantsLegacy(
             hasBuiltinSamplers: true,
-            hasThreadGroupArray: false,
-            hasResourcesResolved: false,
+            hasThreadGroupArray: true,
+            hasResourcesResolved: true,
             variants:
             [
-                (ComputeShaderRenderer.Direct3D11, 50, "CSMain", dxbc56, Array.Empty<uint>(), true)
+                (ComputeShaderRenderer.Direct3D11, 50, "CSMain", dxbc56, [0u, 0u, 0u], true)
             ]);
 
         var cs56 = SerializedComputeShaderPreview.ReadFromPayload("Legacy56Compute", [5, 6, 4, 1], payload56);
@@ -1072,8 +1073,9 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
         byte[] metalMsl = BuildMetalComputeBlob("// numthreads(8, 8, 1)\nkernel void CSSkin(uint tid [[thread_position_in_grid]]) {}\n");
 
         byte[] payload22 = SerializeComputeVariants2020Plus(
-            is2020_2OrUp: true,
-            is2021_2OrUp: true,
+            is2021_1OrUp: true,
+            is2022_1OrUp: true,
+            is6000_3OrUp: false,
             variants:
             [
                 (ComputeShaderRenderer.Direct3D12, 60, "CSSkin", dxil22, [64u, 1u, 1u], ["SKIN_8WEIGHTS"]),
@@ -1102,8 +1104,9 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
         // D. Unity 6000.3 (Vulkan SPIR-V + DX12 DXIL + Metal AIR)
         byte[] metalAir = [0x4D, 0x54, 0x4C, 0x42, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]; // 'MTLB'
         byte[] payload6000 = SerializeComputeVariants2020Plus(
-            is2020_2OrUp: true,
-            is2021_2OrUp: true,
+            is2021_1OrUp: true,
+            is2022_1OrUp: true,
+            is6000_3OrUp: true,
             variants:
             [
                 (ComputeShaderRenderer.Vulkan, 50, "CSVoxelFog", rawSpirv, [8u, 8u, 1u], ["VOLUMETRIC_LOCAL_LIGHTS"]),
@@ -1118,8 +1121,9 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
 
         // E. Explicit diagnostic on unsupported console-only platform variant
         byte[] payloadUnsupported = SerializeComputeVariants2020Plus(
-            is2020_2OrUp: true,
-            is2021_2OrUp: true,
+            is2021_1OrUp: true,
+            is2022_1OrUp: true,
+            is6000_3OrUp: false,
             variants:
             [
                 (ComputeShaderRenderer.Switch, 50, "CSConsoleOnly", rawSpirv, [8u, 8u, 1u], [])
@@ -1689,8 +1693,9 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
     }
 
     private static byte[] SerializeComputeVariants2020Plus(
-        bool is2020_2OrUp,
-        bool is2021_2OrUp,
+        bool is2021_1OrUp,
+        bool is2022_1OrUp,
+        bool is6000_3OrUp,
         (ComputeShaderRenderer Renderer, int Level, string KernelName, byte[] Code, uint[] Threads, string[] Keywords)[] variants)
     {
         using var ms = new MemoryStream();
@@ -1704,20 +1709,29 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
             WriteAlignedString(bw, v.KernelName);
             bw.Write(1); // 1 unique variant
 
+            if (!is2022_1OrUp)
+            {
+                WriteAlignedString(bw, string.Join(" ", v.Keywords)); // cacheKey
+            }
+
+            // cbVariantIndices (1 -> constantBuffers[0])
+            bw.Write(1);
+            bw.Write(0u);
+
             // cbs (1)
             bw.Write(1);
-            WriteResource(bw, "$Globals", "$Globals", 0, -1, -1);
+            WriteResource(bw, "$Globals", "$Globals", 0, -1, -1, is6000_3OrUp);
             // textures (0)
             bw.Write(0);
             // builtinSamplers (0)
             bw.Write(0);
             // inBuffers (1)
             bw.Write(1);
-            WriteResource(bw, "_BonePoses", "_BonePoses", 0, -1, -1);
+            WriteResource(bw, "_BonePoses", "_BonePoses", 0, -1, -1, is6000_3OrUp);
             // outBuffers (2: RWStructuredBuffer + IndirectArgs)
             bw.Write(2);
-            WriteResource(bw, "_OutputVertices", "_OutputVertices", 0, -1, -1);
-            WriteResource(bw, "_DrawIndirectArgs", "_DrawIndirectArgs", 1, -1, -1);
+            WriteResource(bw, "_OutputVertices", "_OutputVertices", 0, -1, -1, is6000_3OrUp);
+            WriteResource(bw, "_DrawIndirectArgs", "_DrawIndirectArgs", 1, -1, -1, is6000_3OrUp);
 
             // code
             bw.Write(v.Code.Length);
@@ -1728,23 +1742,35 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
             bw.Write(v.Threads.Length);
             foreach (uint t in v.Threads) bw.Write(t);
 
-            if (is2021_2OrUp)
+            if (is2021_1OrUp)
             {
                 bw.Write(0L); // requirements
             }
 
-            // validKeywords
-            bw.Write(v.Keywords.Length);
-            foreach (string kw in v.Keywords) WriteAlignedString(bw, kw);
-            // invalidKeywords
-            bw.Write(0);
-            // variantMap (1 entry mapping keywords -> variant 0)
-            bw.Write(1);
-            bw.Write(v.Keywords.Length);
-            foreach (string kw in v.Keywords) WriteAlignedString(bw, kw);
-            bw.Write(0u);
+            if (is2022_1OrUp)
+            {
+                // variantIndices (pair<string, uint32>[])
+                bw.Write(1);
+                WriteAlignedString(bw, string.Join(" ", v.Keywords));
+                bw.Write(0u);
+                // globalKeywords
+                bw.Write(v.Keywords.Length);
+                foreach (string kw in v.Keywords) WriteAlignedString(bw, kw);
+                // localKeywords
+                bw.Write(0);
+                // dynamicKeywords
+                bw.Write(0);
+            }
+            else
+            {
+                // validKeywords
+                bw.Write(v.Keywords.Length);
+                foreach (string kw in v.Keywords) WriteAlignedString(bw, kw);
+                // invalidKeywords
+                bw.Write(0);
+            }
 
-            // constantBuffers (1)
+            // constantBuffers (1) - never contains structs in any Unity version
             bw.Write(1);
             WriteAlignedString(bw, "$Globals");
             bw.Write(64);
@@ -1755,10 +1781,6 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
             bw.Write(0);
             bw.Write(1);
             bw.Write(1);
-            if (is2020_2OrUp)
-            {
-                bw.Write(0); // structs
-            }
 
             // resourcesResolved
             bw.Write(true);
@@ -1767,13 +1789,17 @@ public sealed class Scene3DTemporalEffectsAndVulkanTests
         return ms.ToArray();
     }
 
-    private static void WriteResource(BinaryWriter bw, string name, string genName, int slot, int secondary, int dim)
+    private static void WriteResource(BinaryWriter bw, string name, string genName, int slot, int secondary, int dim, bool includeResType = false)
     {
         WriteAlignedString(bw, name);
         WriteAlignedString(bw, genName);
         bw.Write(slot);
         bw.Write(secondary);
         bw.Write(dim);
+        if (includeResType)
+        {
+            bw.Write(0);
+        }
     }
 
     private static void WriteAlignedString(BinaryWriter bw, string text)

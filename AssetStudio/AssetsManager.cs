@@ -5003,6 +5003,8 @@ namespace AssetStudio
                     return new BuildSettings(objectReader);
                 case ClassIDType.Camera:
                     return new Camera(objectReader);
+                case ClassIDType.ComputeShader:
+                    return new ComputeShader(objectReader);
                 case ClassIDType.Font:
                     return new Font(objectReader);
                 case ClassIDType.GameObject:
@@ -5088,6 +5090,7 @@ namespace AssetStudio
             ClassIDType.Avatar => typeof(Avatar),
             ClassIDType.BuildSettings => typeof(BuildSettings),
             ClassIDType.Camera => typeof(Camera),
+            ClassIDType.ComputeShader => typeof(ComputeShader),
             ClassIDType.Font => typeof(Font),
             ClassIDType.GameObject => typeof(GameObject),
             ClassIDType.Light => typeof(Light),
