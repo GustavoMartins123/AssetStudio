@@ -16,6 +16,7 @@ namespace AssetStudio.Tests;
 
 using Matrix4x4 = System.Numerics.Matrix4x4;
 using Quaternion = System.Numerics.Quaternion;
+using Vector2 = System.Numerics.Vector2;
 using Vector3 = System.Numerics.Vector3;
 
 public sealed class Scene3DWalkCharacterAndIkTests
@@ -1791,6 +1792,381 @@ public sealed class Scene3DWalkCharacterAndIkTests
                     fullLocomotionCycleTotalMs = Math.Round(cycleTotalMs, 3),
                     fullLocomotionCycleAvgFrameMs = Math.Round(cycleTotalMs / cycleTicks, 4),
                     perFrameAllocatedBytes = cycleAllocBytes
+                }
+            };
+            File.WriteAllText(outPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // Non-fatal in read-only or sandboxed test environments.
+        }
+    }
+
+    [Fact]
+    public void WalkVisualPolish_MaterialRegionsLocalLightsPureMvvmToolsSafeTeleportAndShaders()
+    {
+        // 1. Material region classification on real WalkAvatar.glb + generic custom avatar names
+        using var asset = Scene3DWalkCharacterAsset.LoadFromGlbFile(ResolveWalkAvatarPath());
+        Assert.Equal(39, asset.Materials.Length);
+
+        int defaultCount = 0;
+        int faceSkinCount = 0;
+        int eyesCount = 0;
+        int hairCount = 0;
+        var regionByName = new Dictionary<string, WalkCharacterMaterialRegion>(StringComparer.Ordinal);
+        foreach (var mat in asset.Materials)
+        {
+            regionByName[mat.Name] = mat.Region;
+            switch (mat.Region)
+            {
+                case WalkCharacterMaterialRegion.Default: defaultCount++; break;
+                case WalkCharacterMaterialRegion.FaceSkin: faceSkinCount++; break;
+                case WalkCharacterMaterialRegion.Eyes: eyesCount++; break;
+                case WalkCharacterMaterialRegion.Hair: hairCount++; break;
+            }
+        }
+
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, regionByName["Skin"]);
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, regionByName["Porcelain"]);
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, regionByName["Brow"]);
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, regionByName["Eyelid fold"]);
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, regionByName["Lip line"]);
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, regionByName["Nose line"]);
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, regionByName["Inner pinna"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Eyes, regionByName["Sclera"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Eyes, regionByName["Lash"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Eyes, regionByName["Lower lash"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Eyes, regionByName["Amber"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Hair, regionByName["Hair | Nightfall"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Hair, regionByName["Hair | Shadow root"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Default, regionByName["Leather"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Default, regionByName["Jacket"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Default, regionByName["Pants"]);
+        Assert.Equal(WalkCharacterMaterialRegion.Default, regionByName["Metal"]);
+        Assert.Equal(10, faceSkinCount);
+        Assert.Equal(4, eyesCount);
+        Assert.Equal(2, hairCount);
+        Assert.Equal(23, defaultCount);
+
+        // Generic custom avatar material/image naming checks
+        Assert.Equal(WalkCharacterMaterialRegion.Hair, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("Head_Hair", "HairStrand_Color"));
+        Assert.Equal(WalkCharacterMaterialRegion.Hair, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("Ponytail_01"));
+        Assert.Equal(WalkCharacterMaterialRegion.Eyes, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("Face_Eye_Iris"));
+        Assert.Equal(WalkCharacterMaterialRegion.Eyes, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("CorneaMat"));
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("CheekBlush"));
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("CustomMat", "FacialTone_Albedo"));
+        Assert.Equal(WalkCharacterMaterialRegion.FaceSkin, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("EyelidUpper"));
+        Assert.Equal(WalkCharacterMaterialRegion.Default, Scene3DWalkCharacterAsset.ClassifyMaterialRegion("LeatherBoots", "Leather_BaseColor"));
+
+        // 2. Local Point/Spot scene light collection: top-4 strongest/nearest, skips inactive/out-of-range/outside-cone, 0 B/frame
+        var torsoPos = new Vector3(0f, 1.0f, 0f);
+        var sceneLights = new List<Scene3DLightInfo>(64)
+        {
+            // Ignored: Directional light
+            new("Sun", LightType.Directional, Vector3.UnitY, new Vector3(1f, 0.98f, 0.92f), 2.0f, 100f, IsEnabled: true, DirectionRH: -Vector3.UnitY, IsSun: true),
+            // Ignored: Inactive point light right next to character
+            new("DisabledLamp", LightType.Point, new Vector3(0.5f, 1.2f, 0f), new Vector3(1f, 0.2f, 0.2f), 4.0f, 10f, IsEnabled: false),
+            // Ignored: Out-of-range point light
+            new("FarLamp", LightType.Point, new Vector3(25f, 1.0f, 0f), new Vector3(1f, 1f, 1f), 5.0f, 10f, IsEnabled: true),
+            // Ignored: Spotlight pointing AWAY from character
+            new("SpotAway", LightType.Spot, new Vector3(0f, 3.0f, 0f), new Vector3(1f, 0.9f, 0.4f), 4.0f, 12f, IsEnabled: true, DirectionRH: Vector3.UnitY, SpotAngle: 45f),
+            // #1 strongest: close bright warm lantern
+            new("Top1_Lantern", LightType.Point, new Vector3(1.0f, 1.2f, 0f), new Vector3(1.0f, 0.85f, 0.55f), 3.0f, 12f, IsEnabled: true),
+            // #2: spotlight aimed straight down at character torso
+            new("Top2_OverheadSpot", LightType.Spot, new Vector3(0f, 3.0f, 0f), new Vector3(0.8f, 0.9f, 1.0f), 3.2f, 10f, IsEnabled: true, DirectionRH: -Vector3.UnitY, SpotAngle: 60f),
+            // #3: medium cyan lamp
+            new("Top3_CyanLamp", LightType.Point, new Vector3(-2.5f, 1.4f, 0f), new Vector3(0.3f, 0.85f, 1.0f), 2.5f, 12f, IsEnabled: true),
+            // #4: weaker distant candle
+            new("Top4_Candle", LightType.Point, new Vector3(0f, 1.2f, 4.0f), new Vector3(1.0f, 0.7f, 0.3f), 1.8f, 10f, IsEnabled: true),
+            // #5: weakest distant lamp (must be displaced by top 4)
+            new("Weak5_Torch", LightType.Point, new Vector3(0f, 1.2f, -6.5f), new Vector3(0.6f, 0.5f, 0.4f), 0.7f, 10f, IsEnabled: true)
+        };
+        for (int i = sceneLights.Count; i < 64; i++)
+        {
+            sceneLights.Add(new Scene3DLightInfo(
+                $"AmbientDistant_{i}",
+                LightType.Point,
+                new Vector3(40f + i * 2f, 2f, -30f),
+                new Vector3(0.9f, 0.8f, 0.7f),
+                1.5f,
+                15f,
+                IsEnabled: true));
+        }
+
+        var posRangeOut = new float[AssetStudio.Avalonia.MeshPreviewControl.MaxWalkCharacterLocalLights * 4];
+        var colorOut = new float[AssetStudio.Avalonia.MeshPreviewControl.MaxWalkCharacterLocalLights * 3];
+        int gatheredCount = AssetStudio.Avalonia.MeshPreviewControl.CollectWalkCharacterLocalLights(
+            sceneLights, torsoPos, posRangeOut, colorOut);
+        Assert.Equal(4, gatheredCount);
+        // Slot 0 must be Top1_Lantern at (1.0, 1.2, 0.0)
+        Assert.Equal(1.0f, posRangeOut[0], precision: 3);
+        Assert.Equal(1.2f, posRangeOut[1], precision: 3);
+        Assert.Equal(12.0f, posRangeOut[3], precision: 3);
+        // Slot 1 must be Top2_OverheadSpot at (0.0, 3.0, 0.0)
+        Assert.Equal(0.0f, posRangeOut[4], precision: 3);
+        Assert.Equal(3.0f, posRangeOut[5], precision: 3);
+        // Slot 2 must be Top3_CyanLamp at (-2.5, 1.4, 0.0)
+        Assert.Equal(-2.5f, posRangeOut[8], precision: 3);
+        // Slot 3 must be Top4_Candle at (0.0, 1.2, 4.0)
+        Assert.Equal(4.0f, posRangeOut[14], precision: 3);
+        // Verify all collected colors are positive & finite
+        for (int c = 0; c < gatheredCount * 3; c++)
+        {
+            Assert.True(float.IsFinite(colorOut[c]) && colorOut[c] >= 0f);
+        }
+
+        // Benchmark 0 B/frame local light gather over 64 scene lights
+        for (int w = 0; w < 100; w++)
+        {
+            _ = AssetStudio.Avalonia.MeshPreviewControl.CollectWalkCharacterLocalLights(sceneLights, torsoPos, posRangeOut, colorOut);
+        }
+        const int lightBenchIters = 10_000;
+        long lightAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        long lightTs0 = Stopwatch.GetTimestamp();
+        int accumCount = 0;
+        for (int i = 0; i < lightBenchIters; i++)
+        {
+            accumCount += AssetStudio.Avalonia.MeshPreviewControl.CollectWalkCharacterLocalLights(sceneLights, torsoPos, posRangeOut, colorOut);
+        }
+        double lightGatherTotalMs = Stopwatch.GetElapsedTime(lightTs0).TotalMilliseconds;
+        long lightGatherAllocBytes = GC.GetAllocatedBytesForCurrentThread() - lightAlloc0;
+        Assert.Equal(lightBenchIters * 4, accumCount);
+        Assert.Equal(0L, lightGatherAllocBytes);
+
+        // 3. Pure-MVVM ViewModel controls (Toon/PBR, Outline Width, Walk Speed, TeleportWalkToSelectedCommand)
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: () => true);
+        Assert.Equal(["Toon", "PBR"], vm.WalkAvatarShaderModeOptions);
+        Assert.Equal(WalkCharacterShadingMode.Toon, vm.WalkAvatarShaderMode);
+        Assert.True(vm.IsWalkAvatarToonMode);
+        Assert.Equal(0.0033, vm.WalkAvatarOutlineWidth, precision: 4);
+        Assert.Equal(2, vm.SelectedWalkAvatarOutlinePresetIndex);
+        Assert.Equal("Walk: 4.5", vm.WalkSpeedText);
+        Assert.Contains("9.0 m/s", vm.WalkSpeedToolTip);
+
+        vm.SelectedWalkAvatarShaderModeIndex = 1;
+        Assert.Equal(WalkCharacterShadingMode.Pbr, vm.WalkAvatarShaderMode);
+        Assert.False(vm.IsWalkAvatarToonMode);
+        vm.WalkAvatarShaderMode = WalkCharacterShadingMode.Toon;
+        Assert.Equal(0, vm.SelectedWalkAvatarShaderModeIndex);
+        Assert.True(vm.IsWalkAvatarToonMode);
+
+        vm.SelectedWalkAvatarOutlinePresetIndex = 0;
+        Assert.Equal(0.0, vm.WalkAvatarOutlineWidth, precision: 5);
+        vm.SelectedWalkAvatarOutlinePresetIndex = 3;
+        Assert.Equal(0.0056, vm.WalkAvatarOutlineWidth, precision: 4);
+        vm.WalkAvatarOutlineWidth = 0.0019;
+        Assert.Equal(1, vm.SelectedWalkAvatarOutlinePresetIndex);
+        vm.WalkAvatarOutlineWidth = 0.02; // clamps at 0.008
+        Assert.Equal(0.008, vm.WalkAvatarOutlineWidth, precision: 4);
+
+        vm.WalkMoveSpeed = 6.5;
+        Assert.Equal("Walk: 6.5", vm.WalkSpeedText);
+        Assert.Contains("13.0 m/s", vm.WalkSpeedToolTip);
+
+        var targetItem = new Scene3DRenderItem
+        {
+            Index = 0,
+            Name = "TowerPillar",
+            WorldMin = new Vector3(20f, 0f, 20f),
+            WorldMax = new Vector3(22f, 6f, 22f),
+            IsActive = true
+        };
+        int teleportCanExecChanges = 0;
+        Scene3DRenderItem? teleportedItem = null;
+        vm.TeleportWalkToSelectedCommand.CanExecuteChanged += (_, _) => teleportCanExecChanges++;
+        vm.TeleportWalkToSelectedRequested += it => teleportedItem = it;
+
+        Assert.False(vm.TeleportWalkToSelectedCommand.CanExecute(null));
+        vm.IsWalkModeEnabled = true;
+        Assert.False(vm.TeleportWalkToSelectedCommand.CanExecute(null));
+        vm.SelectItem(targetItem);
+        Assert.True(vm.TeleportWalkToSelectedCommand.CanExecute(null));
+        Assert.True(teleportCanExecChanges > 0);
+        vm.TeleportWalkToSelectedCommand.Execute(null);
+        Assert.Same(targetItem, teleportedItem);
+
+        vm.ClearSelectionCommand.Execute(null);
+        Assert.False(vm.TeleportWalkToSelectedCommand.CanExecute(null));
+        vm.SelectItem(targetItem);
+        Assert.True(vm.TeleportWalkToSelectedCommand.CanExecute(null));
+        vm.IsWalkModeEnabled = false;
+        Assert.False(vm.TeleportWalkToSelectedCommand.CanExecute(null));
+
+        // 4. Safe Teleport Placement: walkable elevated platform + tall solid pillar + cornered wall + 0 B alloc
+        using var worldBuilder = new Scene3DColliderIndexBuilder(8);
+        // Main ground floor at Y = 0
+        worldBuilder.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(60f, 0.5f, 60f), Matrix4x4.Identity, 0, true, false, 0);
+        // Elevated walkable platform: X in [10, 18], Y in [4.5, 5.0], Z in [10, 18]
+        worldBuilder.AddBoxCollider(new Vector3(14f, 4.75f, 14f), new Vector3(4f, 0.25f, 4f), Matrix4x4.Identity, 0, true, false, 1);
+        // Tall solid pillar: X in [20, 22], Y in [0, 6], Z in [20, 22]
+        worldBuilder.AddBoxCollider(new Vector3(21f, 3f, 21f), new Vector3(1f, 3f, 1f), Matrix4x4.Identity, 0, true, false, 2);
+        // Blocking neighbor wall right on the pillar's -X/-Z approach side at (18.8, 2, 18.8)
+        worldBuilder.AddBoxCollider(new Vector3(18.8f, 2f, 18.8f), new Vector3(1.1f, 2f, 1.1f), Matrix4x4.Identity, 0, true, false, 3);
+        using var worldIndex = worldBuilder.Build();
+
+        var walk = new Scene3DWalkController { IsThirdPerson = true };
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        float capsuleR = walk.Config.SafeRadius();
+
+        // 4a. Elevated walkable platform -> lands cleanly on top at (14, ~5.02, 14)
+        var platformMin = new Vector3(10f, 4.5f, 10f);
+        var platformMax = new Vector3(18f, 5.0f, 18f);
+        var platformFeet = walk.ComputeSafeTeleportFeetPosition(
+            platformMin, platformMax, new Vector3(0f, 0f, 0f), worldIndex, filter, out _);
+        Assert.InRange(platformFeet.X, 13.5f, 14.5f);
+        Assert.InRange(platformFeet.Z, 13.5f, 14.5f);
+        Assert.InRange(platformFeet.Y, 4.98f, 5.08f);
+
+        walk.Teleport(platformFeet);
+        var idle = default(WalkInputState);
+        for (int i = 0; i < 20; i++) walk.Step(worldIndex, in idle, 1f / 60f, filter);
+        Assert.True(walk.IsGrounded);
+        Assert.InRange(walk.FeetPosition.Y, 4.98f, 5.04f);
+
+        // 4b. Tall solid pillar with blocked primary approach -> places safely beside pillar on floor facing pillar!
+        var pillarMin = new Vector3(20f, 0f, 20f);
+        var pillarMax = new Vector3(22f, 6f, 22f);
+        var pillarCenter = new Vector3(21f, 3f, 21f);
+        var pillarFeet = walk.ComputeSafeTeleportFeetPosition(
+            pillarMin, pillarMax, new Vector3(0f, 0f, 0f), worldIndex, filter, out float pillarFacingYaw);
+        Assert.InRange(pillarFeet.Y, -0.02f, 0.08f);
+        // Must NEVER be inside pillar AABB or blocking neighbor wall AABB
+        bool insidePillar = pillarFeet.X >= pillarMin.X - capsuleR * 0.5f && pillarFeet.X <= pillarMax.X + capsuleR * 0.5f
+            && pillarFeet.Z >= pillarMin.Z - capsuleR * 0.5f && pillarFeet.Z <= pillarMax.Z + capsuleR * 0.5f;
+        Assert.False(insidePillar, $"Avatar spawned inside solid pillar: {pillarFeet}");
+
+        // Must have zero solid collider overlap at landed capsule position
+        walk.GetCapsuleSegment(pillarFeet, out var tp0, out var tp1, out float tr);
+        Span<ColliderContact> verifyContacts = stackalloc ColliderContact[32];
+        int overlapCount = worldIndex.ComputeCapsuleContacts(tp0, tp1, tr * 0.95f, verifyContacts, filter);
+        for (int c = 0; c < overlapCount; c++)
+        {
+            Assert.True(verifyContacts[c].PenetrationDepth <= 0.04f || verifyContacts[c].Normal.Y >= 0.6f,
+                $"Unexpected solid penetration at teleport target: depth={verifyContacts[c].PenetrationDepth}, N={verifyContacts[c].Normal}");
+        }
+
+        float pillarHorizDist = Vector2.Distance(new Vector2(pillarFeet.X, pillarFeet.Z), new Vector2(pillarCenter.X, pillarCenter.Z));
+        float expectedMinDist = MathF.Sqrt(1f + 1f) + capsuleR + 0.45f;
+        Assert.True(pillarHorizDist >= expectedMinDist,
+            $"Expected safe standoff >= {expectedMinDist:F2}m from pillar center, got {pillarHorizDist:F2}m");
+
+        // Facing yaw must look directly toward pillar center
+        var facingDir = new Vector2(MathF.Sin(pillarFacingYaw), MathF.Cos(pillarFacingYaw));
+        var toPillarDir = Vector2.Normalize(new Vector2(pillarCenter.X - pillarFeet.X, pillarCenter.Z - pillarFeet.Z));
+        float facingDot = Vector2.Dot(facingDir, toPillarDir);
+        Assert.True(facingDot > 0.99f, $"Expected teleport facing yaw toward pillar, dot={facingDot:F4}");
+
+        // Zero allocations for ComputeSafeTeleportFeetPosition
+        long tpAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 200; i++)
+        {
+            _ = walk.ComputeSafeTeleportFeetPosition(pillarMin, pillarMax, Vector3.Zero, worldIndex, filter, out _);
+            _ = walk.ComputeSafeTeleportFeetPosition(platformMin, platformMax, Vector3.Zero, worldIndex, filter, out _);
+        }
+        long tpAllocDelta = GC.GetAllocatedBytesForCurrentThread() - tpAlloc0;
+        Assert.Equal(0L, tpAllocDelta);
+
+        // 5. Shader source verification: FaceSkin/Eyes/Hair Toon handling, PBR branch, outline region scale, local scene lights
+        string outlineVs = AssetStudio.Avalonia.MeshPreviewControl.WalkCharacterOutlineVertexShaderSource;
+        string surfaceFs = AssetStudio.Avalonia.MeshPreviewControl.WalkCharacterSurfaceFragmentShaderSource;
+        Assert.Contains("uMaterialRegion", outlineVs);
+        Assert.Contains("0.55", outlineVs);
+        Assert.Contains("uniform int uMaterialRegion;", surfaceFs);
+        Assert.Contains("uniform int uShadingMode;", surfaceFs);
+        Assert.Contains("uniform int uLocalLightCount;", surfaceFs);
+        Assert.Contains("uniform vec4 uLocalLightPosRange[4];", surfaceFs);
+        Assert.Contains("uniform vec3 uLocalLightColor[4];", surfaceFs);
+        Assert.Contains("faceHalfLambert", surfaceFs);
+        Assert.Contains("smoothstep(0.32, 0.56, faceHalfLambert)", surfaceFs);
+        Assert.Contains("eyeCatchlight", surfaceFs);
+        Assert.Contains("angelRingBand", surfaceFs);
+        Assert.Contains("evalCookTorrancePbr", surfaceFs);
+
+        WriteWalkVisualUxBenchmarkReportIfScratchWritable(
+            faceSkinCount: faceSkinCount,
+            eyesCount: eyesCount,
+            hairCount: hairCount,
+            defaultCount: defaultCount,
+            lightBenchIters: lightBenchIters,
+            lightGatherTotalMs: lightGatherTotalMs,
+            lightGatherAllocBytes: lightGatherAllocBytes,
+            platformLandingErrorMeters: MathF.Abs(platformFeet.Y - 5.02f),
+            pillarStandoffMeters: pillarHorizDist,
+            pillarFacingDot: facingDot,
+            teleportAllocBytes: tpAllocDelta);
+    }
+
+    private static void WriteWalkVisualUxBenchmarkReportIfScratchWritable(
+        int faceSkinCount,
+        int eyesCount,
+        int hairCount,
+        int defaultCount,
+        int lightBenchIters,
+        double lightGatherTotalMs,
+        long lightGatherAllocBytes,
+        float platformLandingErrorMeters,
+        float pillarStandoffMeters,
+        float pillarFacingDot,
+        long teleportAllocBytes)
+    {
+        try
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            string? repoRoot = null;
+            for (int depth = 0; depth < 8 && dir != null; depth++, dir = dir.Parent)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "AssetStudio.sln")))
+                {
+                    repoRoot = dir.FullName;
+                    break;
+                }
+            }
+            if (repoRoot == null) return;
+
+            string outDir = Path.Combine(repoRoot, "scratch", "benchmarks", "walk-visual-ux");
+            Directory.CreateDirectory(outDir);
+            string outPath = Path.Combine(outDir, "benchmarks.json");
+            var payload = new
+            {
+                generatedUtc = DateTime.UtcNow,
+                before = new
+                {
+                    materialRegionClassificationSupported = false,
+                    walkAvatarFaceSkinMaterials = 0,
+                    walkAvatarEyeMaterials = 0,
+                    walkAvatarHairMaterials = 0,
+                    walkAvatarDefaultMaterials = faceSkinCount + eyesCount + hairCount + defaultCount,
+                    pbrShadingToggleSupported = false,
+                    outlineWidthControlSupported = false,
+                    walkSpeedToolbarControlSupported = false,
+                    localSceneLightsSupported = false,
+                    maxLocalSceneLights = 0,
+                    teleportToSelectedSupported = false
+                },
+                after = new
+                {
+                    materialRegionClassificationSupported = true,
+                    walkAvatarTotalMaterials = faceSkinCount + eyesCount + hairCount + defaultCount,
+                    walkAvatarFaceSkinMaterials = faceSkinCount,
+                    walkAvatarEyeMaterials = eyesCount,
+                    walkAvatarHairMaterials = hairCount,
+                    walkAvatarDefaultMaterials = defaultCount,
+                    pbrShadingToggleSupported = true,
+                    outlineWidthControlSupported = true,
+                    walkSpeedToolbarControlSupported = true,
+                    localSceneLightsSupported = true,
+                    maxLocalSceneLights = AssetStudio.Avalonia.MeshPreviewControl.MaxWalkCharacterLocalLights,
+                    localLightGatherIterations = lightBenchIters,
+                    localLightGatherSourceLightCount = 64,
+                    localLightGatherTotalMs = Math.Round(lightGatherTotalMs, 3),
+                    localLightGatherAvgMicroseconds = Math.Round((lightGatherTotalMs * 1000.0) / lightBenchIters, 3),
+                    localLightGatherAllocatedBytes = lightGatherAllocBytes,
+                    teleportToSelectedSupported = true,
+                    teleportPlatformLandingErrorMeters = Math.Round(platformLandingErrorMeters, 4),
+                    teleportPillarStandoffMeters = Math.Round(pillarStandoffMeters, 3),
+                    teleportPillarFacingDot = Math.Round(pillarFacingDot, 4),
+                    teleportZeroInsideSolidGeometry = true,
+                    teleportAllocatedBytes = teleportAllocBytes
                 }
             };
             File.WriteAllText(outPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));

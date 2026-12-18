@@ -800,6 +800,231 @@ public sealed class Scene3DWalkController
     }
 
     /// <summary>
+    /// Computes a safe, collision-free avatar feet position for teleporting to a scene object's world AABB:
+    /// lands cleanly on top of walkable floors/platforms/bridges, or stands safely beside tall solid obstacles
+    /// at <c>targetRadius + capsuleRadius + 0.5m</c> facing the target (zero heap allocations).
+    /// </summary>
+    public Vector3 ComputeSafeTeleportFeetPosition(
+        Vector3 targetMin,
+        Vector3 targetMax,
+        Vector3 currentFeet,
+        Scene3DColliderIndex? index,
+        ColliderQueryFilter filter)
+        => ComputeSafeTeleportFeetPosition(targetMin, targetMax, currentFeet, index, filter, out _);
+
+    public Vector3 ComputeSafeTeleportFeetPosition(
+        Vector3 targetMin,
+        Vector3 targetMax,
+        Vector3 currentFeet,
+        Scene3DColliderIndex? index,
+        ColliderQueryFilter filter,
+        out float suggestedFacingYawRadians)
+    {
+        suggestedFacingYawRadians = YawRadians;
+
+        if (!float.IsFinite(targetMin.X) || !float.IsFinite(targetMin.Y) || !float.IsFinite(targetMin.Z)
+            || !float.IsFinite(targetMax.X) || !float.IsFinite(targetMax.Y) || !float.IsFinite(targetMax.Z))
+        {
+            return currentFeet;
+        }
+
+        var min = Vector3.Min(targetMin, targetMax);
+        var max = Vector3.Max(targetMin, targetMax);
+        var center = (min + max) * 0.5f;
+        var extents = (max - min) * 0.5f;
+        float sizeY = max.Y - min.Y;
+        float horizSpanMin = MathF.Min(max.X - min.X, max.Z - min.Z);
+        float horizRadius = MathF.Sqrt(extents.X * extents.X + extents.Z * extents.Z);
+
+        float capsuleR = _config.SafeRadius();
+        float capsuleH = _config.SafeHeight();
+        float cosSlopeLimit = _config.SafeCosSlopeLimit();
+
+        // Approach direction from target center back toward the avatar's current XZ position.
+        var toCurrentXZ = new Vector3(currentFeet.X - center.X, 0f, currentFeet.Z - center.Z);
+        float toCurrLenSq = toCurrentXZ.LengthSquared();
+        Vector3 approachDirXZ;
+        if (toCurrLenSq > 1e-4f)
+        {
+            approachDirXZ = toCurrentXZ / MathF.Sqrt(toCurrLenSq);
+        }
+        else
+        {
+            var back = -HorizontalForward;
+            approachDirXZ = back.LengthSquared() > 1e-4f ? Vector3.Normalize(back) : -Vector3.UnitZ;
+        }
+
+        bool hasColliders = index != null && index.HasAnyColliders;
+        bool preferTopLanding = horizSpanMin >= capsuleR * 2.2f
+            && (sizeY <= 1.6f || sizeY <= horizSpanMin * 0.75f);
+
+        // 1. Walkable floor / platform / bridge: probe downward above targetMax.Y to land cleanly on top.
+        if (preferTopLanding)
+        {
+            float probeHead = MathF.Max(capsuleH, 1.5f);
+            float probeTopY = max.Y + probeHead;
+            float probeDist = sizeY + probeHead + 6.0f;
+
+            if (!hasColliders)
+            {
+                return new Vector3(center.X, max.Y + 0.02f, center.Z);
+            }
+
+            float stepX = MathF.Min(extents.X * 0.5f, 2.0f);
+            float stepZ = MathF.Min(extents.Z * 0.5f, 2.0f);
+            for (int p = 0; p < 5; p++)
+            {
+                float ox = p switch { 1 => stepX, 2 => -stepX, _ => 0f };
+                float oz = p switch { 3 => stepZ, 4 => -stepZ, _ => 0f };
+                float px = center.X + ox;
+                float pz = center.Z + oz;
+
+                if (index!.Raycast(new Vector3(px, probeTopY, pz), -Vector3.UnitY, probeDist, out var hit, filter)
+                    && hit.Normal.Y >= cosSlopeLimit
+                    && hit.Point.Y >= min.Y - 0.5f
+                    && hit.Point.Y <= max.Y + 0.75f)
+                {
+                    var cand = new Vector3(px, hit.Point.Y + 0.02f, pz);
+                    if (IsTeleportCapsuleClear(cand, index, cosSlopeLimit, filter))
+                    {
+                        return cand;
+                    }
+                }
+            }
+        }
+
+        // 2. Tall solid prop / wall / pillar / tree (or obstructed top): find clear exterior footing facing target.
+        bool isElongatedWall = MathF.Max(extents.X, extents.Z) > MathF.Max(0.25f, MathF.Min(extents.X, extents.Z) * 3.0f);
+        ReadOnlySpan<float> angleOffsetsRad =
+        [
+            0f,
+            0.7853982f,
+            -0.7853982f,
+            1.5707964f,
+            -1.5707964f,
+            2.3561945f,
+            -2.3561945f,
+            3.1415927f
+        ];
+
+        float lowProbeStartY = min.Y + MathF.Max(capsuleH, 1.5f) + 0.5f;
+        float lowProbeDist = MathF.Max(capsuleH, 1.5f) + 8.5f;
+        float highProbeStartY = max.Y + MathF.Max(capsuleH, 1.5f);
+        float highProbeDist = sizeY + MathF.Max(capsuleH, 1.5f) + 8.5f;
+        int probePassCount = (hasColliders && highProbeStartY > lowProbeStartY + 0.25f) ? 2 : 1;
+
+        // Sweep base-level footing across all 8 angles first so adjacent tall walls/props are sidestepped
+        // onto open floor rather than climbing on top of a neighboring obstacle.
+        for (int ring = 0; ring < 2; ring++)
+        {
+            float extraRingPad = ring == 0 ? 0f : (capsuleR * 2.5f + 0.75f);
+            for (int probePass = 0; probePass < probePassCount; probePass++)
+            {
+                float probeStartY = probePass == 0 ? lowProbeStartY : highProbeStartY;
+                float probeDist = probePass == 0 ? lowProbeDist : highProbeDist;
+
+                for (int a = 0; a < angleOffsetsRad.Length; a++)
+                {
+                    float angle = angleOffsetsRad[a];
+                    float c = MathF.Cos(angle);
+                    float s = MathF.Sin(angle);
+                    var dir = new Vector3(
+                        approachDirXZ.X * c - approachDirXZ.Z * s,
+                        0f,
+                        approachDirXZ.X * s + approachDirXZ.Z * c);
+
+                    float targetRadius = isElongatedWall
+                        ? (MathF.Abs(dir.X) * extents.X + MathF.Abs(dir.Z) * extents.Z)
+                        : horizRadius;
+                    float standoff = targetRadius + capsuleR + 0.5f + extraRingPad;
+                    float cx = center.X + dir.X * standoff;
+                    float cz = center.Z + dir.Z * standoff;
+
+                    if (!hasColliders)
+                    {
+                        suggestedFacingYawRadians = MathF.Atan2(center.X - cx, center.Z - cz);
+                        return new Vector3(cx, min.Y + 0.02f, cz);
+                    }
+
+                    if (TryFindClearTeleportFootingAtXZ(cx, cz, probeStartY, probeDist, index!, cosSlopeLimit, filter, out var cand))
+                    {
+                        suggestedFacingYawRadians = MathF.Atan2(center.X - cand.X, center.Z - cand.Z);
+                        return cand;
+                    }
+                }
+            }
+        }
+
+        // 3. Last-resort fallback (e.g., floating prop in void): exterior approach point beside target bounds.
+        float fallbackRadius = isElongatedWall
+            ? (MathF.Abs(approachDirXZ.X) * extents.X + MathF.Abs(approachDirXZ.Z) * extents.Z)
+            : horizRadius;
+        float fallbackStandoff = fallbackRadius + capsuleR + 0.5f;
+        var fallbackFeet = new Vector3(
+            center.X + approachDirXZ.X * fallbackStandoff,
+            min.Y + 0.02f,
+            center.Z + approachDirXZ.Z * fallbackStandoff);
+        suggestedFacingYawRadians = MathF.Atan2(center.X - fallbackFeet.X, center.Z - fallbackFeet.Z);
+        return fallbackFeet;
+    }
+
+    private bool TryFindClearTeleportFootingAtXZ(
+        float x,
+        float z,
+        float probeStartY,
+        float probeDist,
+        Scene3DColliderIndex index,
+        float cosSlopeLimit,
+        ColliderQueryFilter filter,
+        out Vector3 clearFeet)
+    {
+        clearFeet = default;
+        if (!index.Raycast(new Vector3(x, probeStartY, z), -Vector3.UnitY, probeDist, out var hit, filter)
+            || hit.Distance <= 0.01f
+            || hit.Normal.Y < cosSlopeLimit)
+        {
+            return false;
+        }
+
+        var cand = new Vector3(x, hit.Point.Y + 0.02f, z);
+        if (!IsTeleportCapsuleClear(cand, index, cosSlopeLimit, filter))
+        {
+            return false;
+        }
+
+        clearFeet = cand;
+        return true;
+    }
+
+    private bool IsTeleportCapsuleClear(
+        Vector3 candidateFeet,
+        Scene3DColliderIndex index,
+        float cosSlopeLimit,
+        ColliderQueryFilter filter)
+    {
+        GetCapsuleSegment(candidateFeet, out var p0, out var p1, out float capR);
+        float capsuleH = _config.SafeHeight();
+        Span<ColliderContact> contacts = stackalloc ColliderContact[ContactBufferCapacity];
+        int count = index.ComputeCapsuleContacts(p0, p1, capR * 0.96f, contacts, filter);
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly var ct = ref contacts[i];
+            if (ct.PenetrationDepth <= 0.03f || IsEngulfingInteriorContact(in ct, capR, capsuleH))
+            {
+                continue;
+            }
+
+            if (ct.Normal.Y >= cosSlopeLimit && ct.PenetrationDepth <= 0.05f)
+            {
+                continue;
+            }
+
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>
     /// Enters Walk Mode cleanly from <see cref="FreeFlyCameraState"/> without jolting the camera:
     /// - 1st-person: places avatar feet so eye matches <paramref name="freeCamera"/>.Position identically.
     /// - 3rd-person: places avatar in front of <paramref name="freeCamera"/> along its look ray (clamped by geometry)

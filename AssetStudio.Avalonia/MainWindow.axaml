@@ -2450,9 +2450,35 @@
                                               ToolTip.Tip="{Binding Scene3DPreview.WalkAvatarToolTip}" />
                                     <Button Content="..."
                                             IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
-                                            Height="22" MinWidth="24" Padding="6,1" FontSize="11" Margin="0,0,8,0"
+                                            Height="22" MinWidth="24" Padding="6,1" FontSize="11" Margin="0,0,6,0"
                                             Command="{Binding Scene3DPreview.BrowseCustomWalkAvatarCommand}"
                                             ToolTip.Tip="Browse for a custom .glb 3rd-person walk avatar" />
+                                    <ComboBox Width="66" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0"
+                                              IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
+                                              ItemsSource="{Binding Scene3DPreview.WalkAvatarShaderModeOptions}"
+                                              SelectedIndex="{Binding Scene3DPreview.SelectedWalkAvatarShaderModeIndex, Mode=TwoWay}"
+                                              ToolTip.Tip="Walk avatar shading mode: stylized Cel-Toon or Cook-Torrance PBR" />
+                                    <ComboBox Width="96" Height="22" MinHeight="22" Padding="6,1" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"
+                                              IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
+                                              IsEnabled="{Binding Scene3DPreview.IsWalkAvatarToonMode}"
+                                              ItemsSource="{Binding Scene3DPreview.WalkAvatarOutlinePresetOptions}"
+                                              SelectedIndex="{Binding Scene3DPreview.SelectedWalkAvatarOutlinePresetIndex, Mode=TwoWay}"
+                                              ToolTip.Tip="Cel-Toon inverted-hull outline thickness (disabled in PBR mode)" />
+                                    <TextBlock Text="{Binding Scene3DPreview.WalkSpeedText}"
+                                               IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
+                                               FontSize="11" Foreground="{DynamicResource AppOverlayMutedTextBrush}"
+                                               VerticalAlignment="Center" Margin="0,0,4,0"
+                                               ToolTip.Tip="{Binding Scene3DPreview.WalkSpeedToolTip}" />
+                                    <Slider Width="64" Minimum="1" Maximum="16"
+                                            IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
+                                            Value="{Binding Scene3DPreview.WalkMoveSpeed, Mode=TwoWay}"
+                                            VerticalAlignment="Center" Margin="0,0,6,0"
+                                            ToolTip.Tip="{Binding Scene3DPreview.WalkSpeedToolTip}" />
+                                    <Button Content="Go to Sel"
+                                            IsVisible="{Binding Scene3DPreview.IsWalkModeEnabled}"
+                                            Height="22" Padding="6,1" FontSize="11" Margin="0,0,8,0"
+                                            Command="{Binding Scene3DPreview.TeleportWalkToSelectedCommand}"
+                                            ToolTip.Tip="Teleport Walk avatar safely onto or in front of the selected scene object" />
                                     <CheckBox Content="Frustum Cull" IsChecked="{Binding Scene3DPreview.EnableFrustumCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" />
                                     <CheckBox Content="Occlusion Cull" IsChecked="{Binding Scene3DPreview.EnableOcclusionCulling, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="GPU Hi-Z occlusion culling in Shader View, or software Hi-Z occlusion culling in inspection mode" />
                                     <CheckBox Content="LOD" IsChecked="{Binding Scene3DPreview.EnableLodGroups, Mode=TwoWay}" Foreground="{DynamicResource AppOverlayTextBrush}" FontSize="11" Margin="0,0,8,0" ToolTip.Tip="Switch Unity LODGroup tiers by camera distance (uncheck for highest detail without overlapping LODs)" />

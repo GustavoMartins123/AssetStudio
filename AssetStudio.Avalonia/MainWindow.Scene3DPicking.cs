@@ -43,6 +43,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectReferencesRequested += OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared += OnScene3DSelectionCleared;
         ViewModel.Scene3DPreview.BrowseCustomWalkAvatarRequested += OnScene3DBrowseCustomWalkAvatarRequested;
+        ViewModel.Scene3DPreview.TeleportWalkToSelectedRequested += OnScene3DTeleportWalkToSelectedRequested;
     }
 
     private void UnwireScene3DPickingHooks()
@@ -70,6 +71,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectReferencesRequested -= OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared -= OnScene3DSelectionCleared;
         ViewModel.Scene3DPreview.BrowseCustomWalkAvatarRequested -= OnScene3DBrowseCustomWalkAvatarRequested;
+        ViewModel.Scene3DPreview.TeleportWalkToSelectedRequested -= OnScene3DTeleportWalkToSelectedRequested;
     }
 
     private sealed class Scene3DScopedLazyResolveSession : IDisposable
@@ -383,6 +385,19 @@ public partial class MainWindow
         }
 
         _ = BrowseCustomWalkAvatarAsync();
+    }
+
+    private void OnScene3DTeleportWalkToSelectedRequested(Scene3DRenderItem item)
+    {
+        if (IsWindowClosingOrClosed || item == null)
+        {
+            return;
+        }
+
+        if (GLPreviewControl != null && GLPreviewControl.TeleportWalkAvatarToItem(item))
+        {
+            StatusStripUpdate($"Teleported Walk avatar to '{item.Name}'.");
+        }
     }
 
     private async Task BrowseCustomWalkAvatarAsync()

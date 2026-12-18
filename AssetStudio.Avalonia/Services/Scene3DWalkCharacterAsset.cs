@@ -22,6 +22,20 @@ public enum Scene3DWalkAvatarMode
     CustomGlb = 2
 }
 
+public enum WalkCharacterShadingMode
+{
+    Toon = 0,
+    Pbr = 1
+}
+
+public enum WalkCharacterMaterialRegion
+{
+    Default = 0,
+    FaceSkin = 1,
+    Eyes = 2,
+    Hair = 3
+}
+
 public readonly record struct WalkCharacterDrawBatch(
     int IndexOffset,
     int IndexCount,
@@ -35,7 +49,8 @@ public readonly record struct WalkCharacterMaterial(
     int BaseColorImageIndex,
     int MetallicRoughnessImageIndex,
     int NormalImageIndex,
-    bool DoubleSided);
+    bool DoubleSided,
+    WalkCharacterMaterialRegion Region = WalkCharacterMaterialRegion.Default);
 
 public sealed class WalkCharacterImageData
 {
@@ -441,7 +456,7 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         var nodes = ParseNodes(root);
         var textures = ParseTextures(root);
         var images = ParseImages(root, bufferViews, binChunk);
-        var materials = ParseMaterials(root, textures);
+        var materials = ParseMaterials(root, textures, images);
 
         // Parse primary skin & joint hierarchy if present; otherwise synthesize a 1-joint rigid identity skeleton
         bool isSkinned = false;
@@ -578,6 +593,11 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
         var bMin = new Vector3(float.PositiveInfinity);
         var bMax = new Vector3(float.NegativeInfinity);
+        var matMin = new Vector3[materials.Length];
+        var matMax = new Vector3[materials.Length];
+        var matHasVerts = new bool[materials.Length];
+        Array.Fill(matMin, new Vector3(float.PositiveInfinity));
+        Array.Fill(matMax, new Vector3(float.NegativeInfinity));
 
         int vCursor = 0;
         int iCursor = 0;
@@ -623,6 +643,9 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
                     var jntAcc = jntAccIdx >= 0 ? accessors[jntAccIdx] : default;
                     var wgtAcc = wgtAccIdx >= 0 ? accessors[wgtAccIdx] : default;
 
+                    var primMin = new Vector3(float.PositiveInfinity);
+                    var primMax = new Vector3(float.NegativeInfinity);
+
                     for (int v = 0; v < vc; v++)
                     {
                         var p = ReadVec3(posAcc, bufferViews, binChunk, v);
@@ -652,6 +675,8 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
                         bMin = Vector3.Min(bMin, p);
                         bMax = Vector3.Max(bMax, p);
+                        primMin = Vector3.Min(primMin, p);
+                        primMax = Vector3.Max(primMax, p);
 
                         int dst = (baseVertex + v) * VertexFloatStride;
                         interleaved[dst + 0] = p.X;
@@ -701,6 +726,13 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
                         matIdx = 0;
                     }
 
+                    if (vc > 0)
+                    {
+                        matMin[matIdx] = Vector3.Min(matMin[matIdx], primMin);
+                        matMax[matIdx] = Vector3.Max(matMax[matIdx], primMax);
+                        matHasVerts[matIdx] = true;
+                    }
+
                     batches[bCursor++] = new WalkCharacterDrawBatch(idxOffset, ic, matIdx);
                     vCursor += vc;
                 }
@@ -708,6 +740,9 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
             meshIndex++;
         }
+
+        // Promote color-named iris batches nested inside the eyeball bounds to the Eyes region.
+        RefineSpatialEyeMaterialRegions(materials, matHasVerts, matMin, matMax, bMin, bMax);
 
         // Compute welded smooth normals across coincident vertices so the inverted-hull Toon outline
         // extrudes continuously without cracks across UV seams or hard low-poly edges.
@@ -1125,11 +1160,225 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         return list;
     }
 
-    private static WalkCharacterMaterial[] ParseMaterials(JsonElement root, int[] textureToImage)
+    /// <summary>
+    /// Deterministically classifies a glTF material into a character shading region
+    /// using tokenized material and referenced image names (generic across custom avatars).
+    /// </summary>
+    public static WalkCharacterMaterialRegion ClassifyMaterialRegion(
+        string? materialName,
+        string? baseColorImageName = null,
+        string? normalImageName = null)
+    {
+        bool hasHair = false;
+        bool hasEyes = false;
+        bool hasFaceSkin = false;
+
+        ScanMaterialRegionTokens(materialName, ref hasHair, ref hasEyes, ref hasFaceSkin);
+        ScanMaterialRegionTokens(baseColorImageName, ref hasHair, ref hasEyes, ref hasFaceSkin);
+        ScanMaterialRegionTokens(normalImageName, ref hasHair, ref hasEyes, ref hasFaceSkin);
+
+        if (hasHair) return WalkCharacterMaterialRegion.Hair;
+        if (hasEyes) return WalkCharacterMaterialRegion.Eyes;
+        if (hasFaceSkin) return WalkCharacterMaterialRegion.FaceSkin;
+        return WalkCharacterMaterialRegion.Default;
+    }
+
+    private static void ScanMaterialRegionTokens(
+        string? text,
+        ref bool hasHair,
+        ref bool hasEyes,
+        ref bool hasFaceSkin)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        ReadOnlySpan<char> span = text.AsSpan();
+        int len = span.Length;
+        int i = 0;
+        while (i < len)
+        {
+            while (i < len && !char.IsLetterOrDigit(span[i]))
+            {
+                i++;
+            }
+            if (i >= len)
+            {
+                break;
+            }
+
+            int start = i;
+            i++;
+            while (i < len && char.IsLetterOrDigit(span[i]))
+            {
+                // Split CamelCase boundaries (e.g. FacialTone -> Facial + Tone, EyeIris -> Eye + Iris)
+                if (char.IsUpper(span[i]) && char.IsLower(span[i - 1]))
+                {
+                    break;
+                }
+                i++;
+            }
+
+            ReadOnlySpan<char> token = span.Slice(start, i - start);
+            ClassifyRegionToken(token, ref hasHair, ref hasEyes, ref hasFaceSkin);
+        }
+    }
+
+    private static void ClassifyRegionToken(
+        ReadOnlySpan<char> token,
+        ref bool hasHair,
+        ref bool hasEyes,
+        ref bool hasFaceSkin)
+    {
+        if (token.Length < 3)
+        {
+            return;
+        }
+
+        if (token.Equals("hair", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("bang", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("bangs", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("ponytail", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("strand", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("strands", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("hairstrand", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("hairstrands", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("haircap", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("braid", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("braids", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("ahoge", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("twintail", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("twintails", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("scalp", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("fringe", StringComparison.OrdinalIgnoreCase))
+        {
+            hasHair = true;
+            return;
+        }
+
+        if (token.Equals("eye", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyes", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("iris", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("sclera", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("cornea", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("pupil", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("pupils", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("lash", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("lashes", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyelash", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyelashes", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyeball", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyeballs", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyewhite", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("ocular", StringComparison.OrdinalIgnoreCase))
+        {
+            hasEyes = true;
+            return;
+        }
+
+        if (token.Equals("face", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("facial", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("faceskin", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("head", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("headskin", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("skin", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("brow", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("brows", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyebrow", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyebrows", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyelid", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("eyelids", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("lip", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("lips", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("mouth", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("cheek", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("cheeks", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("nose", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("chin", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("ear", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("ears", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("pinna", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("palate", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("tongue", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("teeth", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("tooth", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("enamel", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("gum", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("gums", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("freckle", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("freckles", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("blush", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("porcelain", StringComparison.OrdinalIgnoreCase))
+        {
+            hasFaceSkin = true;
+        }
+    }
+
+    private static void RefineSpatialEyeMaterialRegions(
+        WalkCharacterMaterial[] materials,
+        bool[] matHasVerts,
+        Vector3[] matMin,
+        Vector3[] matMax,
+        Vector3 totalMin,
+        Vector3 totalMax)
+    {
+        float charHeight = (float.IsFinite(totalMax.Y) && float.IsFinite(totalMin.Y) && totalMax.Y > totalMin.Y)
+            ? (totalMax.Y - totalMin.Y)
+            : 1.70f;
+
+        var eyesMin = new Vector3(float.PositiveInfinity);
+        var eyesMax = new Vector3(float.NegativeInfinity);
+        bool hasEyeBounds = false;
+
+        for (int i = 0; i < materials.Length; i++)
+        {
+            if (materials[i].Region == WalkCharacterMaterialRegion.Eyes && matHasVerts[i])
+            {
+                eyesMin = Vector3.Min(eyesMin, matMin[i]);
+                eyesMax = Vector3.Max(eyesMax, matMax[i]);
+                hasEyeBounds = true;
+            }
+        }
+
+        if (!hasEyeBounds)
+        {
+            return;
+        }
+
+        float eyeHeight = eyesMax.Y - eyesMin.Y;
+        if (eyeHeight <= 0f || eyeHeight > charHeight * 0.25f)
+        {
+            return;
+        }
+
+        float pad = MathF.Max(0.006f, charHeight * 0.008f);
+        var paddedMin = eyesMin - new Vector3(pad);
+        var paddedMax = eyesMax + new Vector3(pad);
+
+        for (int i = 0; i < materials.Length; i++)
+        {
+            if (materials[i].Region != WalkCharacterMaterialRegion.Default || !matHasVerts[i])
+            {
+                continue;
+            }
+
+            var mn = matMin[i];
+            var mx = matMax[i];
+            if (mn.X >= paddedMin.X && mx.X <= paddedMax.X
+                && mn.Y >= paddedMin.Y && mx.Y <= paddedMax.Y
+                && mn.Z >= paddedMin.Z && mx.Z <= paddedMax.Z)
+            {
+                materials[i] = materials[i] with { Region = WalkCharacterMaterialRegion.Eyes };
+            }
+        }
+    }
+
+    private static WalkCharacterMaterial[] ParseMaterials(JsonElement root, int[] textureToImage, WalkCharacterImageData[] images)
     {
         if (!root.TryGetProperty("materials", out var arr) || arr.GetArrayLength() == 0)
         {
-            return [new WalkCharacterMaterial("Default", Vector4.One, 0f, 0.75f, -1, -1, -1, true)];
+            return [new WalkCharacterMaterial("Default", Vector4.One, 0f, 0.75f, -1, -1, -1, true, WalkCharacterMaterialRegion.Default)];
         }
 
         int ResolveTexImg(JsonElement parent, string propName)
@@ -1177,8 +1426,11 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
             int normImg = ResolveTexImg(el, "normalTexture");
             bool ds = el.TryGetProperty("doubleSided", out var dsProp) && dsProp.GetBoolean();
+            string? bcImgName = (uint)bcImg < (uint)images.Length ? images[bcImg].Name : null;
+            string? normImgName = (uint)normImg < (uint)images.Length ? images[normImg].Name : null;
+            var region = ClassifyMaterialRegion(name, bcImgName, normImgName);
 
-            list[idx++] = new WalkCharacterMaterial(name, bcf, metallic, roughness, bcImg, mrImg, normImg, ds);
+            list[idx++] = new WalkCharacterMaterial(name, bcf, metallic, roughness, bcImg, mrImg, normImg, ds, region);
         }
         return list;
     }

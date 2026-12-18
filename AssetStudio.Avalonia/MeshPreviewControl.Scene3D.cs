@@ -787,6 +787,7 @@ void main()
         private bool sceneColliderIndexUsedVisualFallback;
         private bool sceneColliderIndexSkippedNativeColliders;
         private bool walkModeWasActive;
+        private int lastWalkColliderSettingsHash;
         private bool walkStatusInitialized;
         private bool walkStatusLastThirdPerson;
         private bool walkStatusLastGrounded;
@@ -1533,6 +1534,40 @@ void main()
             MarkSceneShaderDirty();
             RequestNextFrameRendering();
             SceneShaderLiveUpdateRequested?.Invoke();
+        }
+
+        public bool TeleportWalkAvatarToItem(Scene3DRenderItem item)
+        {
+            var vm = activeSceneViewModel;
+            if (item == null || !IsWalkModeActive || vm == null)
+            {
+                return false;
+            }
+
+            EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+            var filter = GetActiveWalkColliderFilter();
+            var targetFeet = sceneWalkController.ComputeSafeTeleportFeetPosition(
+                item.WorldMin,
+                item.WorldMax,
+                sceneWalkController.FeetPosition,
+                sceneColliderIndex,
+                filter,
+                out float facingYawRadians);
+
+            sceneWalkController.Teleport(targetFeet, yawRadians: facingYawRadians, pitchRadians: -0.18f);
+            UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, centerOverride: targetFeet, allowAsync: true);
+            sceneWalkController.InvalidateGroundSupport();
+            UpdateWalkCharacterAnimationAndFootIk(0f);
+            sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
+            vm.UpdateCameraReadout(eye);
+            UpdateWalkStatusReadout(vm);
+            EnsureSceneFlyTimerRunning();
+            InvalidateSceneOcclusionCuller();
+            RefreshScene3DShaderCameraNow();
+            MarkSceneShaderDirty();
+            RequestNextFrameRendering();
+            SceneShaderLiveUpdateRequested?.Invoke();
+            return true;
         }
 
         private void EnsureScene3DPickingHandlersAttached()
@@ -5411,9 +5446,20 @@ void main()
             sceneWalkController.IsThirdPerson = vm.IsThirdPersonWalkCamera;
             SyncWalkAvatarModeFromViewModel(vm);
 
+            int colliderSettingsHash = HashCode.Combine(
+                vm.ShowInactiveObjects,
+                vm.ShowTriggers,
+                vm.VisibleLayerMask,
+                vm.HasAllLayersHidden,
+                vm.UseVisualMeshColliders,
+                vm.WalkUseVisualMeshFallback,
+                vm.WalkCapsuleHeight,
+                HashCode.Combine(vm.WalkCapsuleRadius, vm.WalkStepOffset));
+
             if (walkNow && !walkModeWasActive)
             {
                 walkModeWasActive = true;
+                lastWalkColliderSettingsHash = colliderSettingsHash;
                 walkStatusInitialized = false;
                 walkStatusLastVisualBubbleCount = -1;
                 ReleaseWalkMouseLookLock(pauseHover: false);
@@ -5445,6 +5491,7 @@ void main()
             else if (!walkNow && walkModeWasActive)
             {
                 walkModeWasActive = false;
+                lastWalkColliderSettingsHash = 0;
                 walkStatusInitialized = false;
                 walkStatusLastColliderCount = -1;
                 walkStatusLastVisualBubbleCount = -1;
@@ -5483,12 +5530,17 @@ void main()
             }
             else if (walkNow)
             {
-                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
-                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: false);
-                UpdateWalkCharacterAnimationAndFootIk(0f);
-                // Re-verify gravity & ground support whenever layers, triggers, inactive, or visual-mesh settings change.
-                sceneWalkController.InvalidateGroundSupport();
-                EnsureSceneFlyTimerRunning();
+                bool colliderSettingsChanged = lastWalkColliderSettingsHash != colliderSettingsHash;
+                lastWalkColliderSettingsHash = colliderSettingsHash;
+                if (colliderSettingsChanged)
+                {
+                    EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                    UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: false);
+                    UpdateWalkCharacterAnimationAndFootIk(0f);
+                    // Re-verify gravity & ground support whenever layers, triggers, inactive, or visual-mesh settings change.
+                    sceneWalkController.InvalidateGroundSupport();
+                    EnsureSceneFlyTimerRunning();
+                }
                 UpdateWalkStatusReadout(vm);
             }
         }

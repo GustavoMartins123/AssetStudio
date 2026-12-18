@@ -119,6 +119,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private int _selectedMeshDebugModeIndex;
     private string _walkStatusText = string.Empty;
     private int _selectedWalkAvatarModeIndex;
+    private int _selectedWalkAvatarShaderModeIndex;
+    private int _selectedWalkAvatarOutlinePresetIndex = 2;
+    private double _walkAvatarOutlineWidth = 0.0033;
     private string? _customWalkAvatarPath;
     private string _customWalkAvatarError = string.Empty;
     private bool _suppressBrowseOnCustomModeSelect;
@@ -295,6 +298,15 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         BrowseCustomWalkAvatarCommand = new RelayCommand(
             () => BrowseCustomWalkAvatarRequested?.Invoke(),
             () => IsWalkModeEnabled);
+        TeleportWalkToSelectedCommand = new RelayCommand(
+            () =>
+            {
+                if (_isWalkModeEnabled && _selectedItem != null)
+                {
+                    TeleportWalkToSelectedRequested?.Invoke(_selectedItem);
+                }
+            },
+            () => _isWalkModeEnabled && HasSelectedItem);
     }
 
     public event Action? FiltersChanged;
@@ -325,6 +337,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action? WalkSettingsChanged;
     public event Action? WalkAvatarChanged;
     public event Action? BrowseCustomWalkAvatarRequested;
+    public event Action<Scene3DRenderItem>? TeleportWalkToSelectedRequested;
     public event Action? SpatialOverlaysChanged;
     public event Action<Scene3DMeshDebugMode>? MeshDebugModeChanged;
 
@@ -739,9 +752,26 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         "Custom .glb"
     };
 
+    public IReadOnlyList<string> WalkAvatarShaderModeOptions { get; } = new[]
+    {
+        "Toon",
+        "PBR"
+    };
+
+    private static readonly double[] WalkAvatarOutlinePresetWidths = { 0.0, 0.0018, 0.0033, 0.0056 };
+
+    public IReadOnlyList<string> WalkAvatarOutlinePresetOptions { get; } = new[]
+    {
+        "Outline: Off",
+        "Outline: Thin",
+        "Outline: Med",
+        "Outline: Bold"
+    };
+
     public RelayCommand ToggleWalkModeCommand { get; }
     public RelayCommand ToggleWalkPerspectiveCommand { get; }
     public RelayCommand BrowseCustomWalkAvatarCommand { get; }
+    public RelayCommand TeleportWalkToSelectedCommand { get; }
 
     public ICommand ResetCameraCommand { get; }
     public ICommand SelectAllLayersCommand { get; }
@@ -901,6 +931,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 OnPropertyChanged(nameof(WalkPerspectiveLabel));
                 ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
                 BrowseCustomWalkAvatarCommand.NotifyCanExecuteChanged();
+                TeleportWalkToSelectedCommand.NotifyCanExecuteChanged();
                 FiltersChanged?.Invoke();
                 WalkModeChanged?.Invoke(effective);
             }
@@ -960,10 +991,100 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             double clamped = Math.Clamp(double.IsFinite(value) ? value : 4.5, 0.5, 40.0);
             if (SetProperty(ref _walkMoveSpeed, clamped))
             {
+                OnPropertyChanged(nameof(WalkSpeedText));
+                OnPropertyChanged(nameof(WalkSpeedToolTip));
                 WalkSettingsChanged?.Invoke();
                 FiltersChanged?.Invoke();
             }
         }
+    }
+
+    public string WalkSpeedText => string.Create(CultureInfo.InvariantCulture, $"Walk: {_walkMoveSpeed:F1}");
+
+    public string WalkSpeedToolTip => string.Create(
+        CultureInfo.InvariantCulture,
+        $"Walk speed: {_walkMoveSpeed:F1} m/s · Run (Shift): {_walkMoveSpeed * 2.0:F1} m/s");
+
+    public int SelectedWalkAvatarShaderModeIndex
+    {
+        get => _selectedWalkAvatarShaderModeIndex;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, WalkAvatarShaderModeOptions.Count - 1);
+            if (SetProperty(ref _selectedWalkAvatarShaderModeIndex, clamped))
+            {
+                OnPropertyChanged(nameof(WalkAvatarShaderMode));
+                OnPropertyChanged(nameof(IsWalkAvatarToonMode));
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public WalkCharacterShadingMode WalkAvatarShaderMode
+    {
+        get => (WalkCharacterShadingMode)_selectedWalkAvatarShaderModeIndex;
+        set => SelectedWalkAvatarShaderModeIndex = (int)value;
+    }
+
+    public bool IsWalkAvatarToonMode => WalkAvatarShaderMode == WalkCharacterShadingMode.Toon;
+
+    public int SelectedWalkAvatarOutlinePresetIndex
+    {
+        get => _selectedWalkAvatarOutlinePresetIndex;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, WalkAvatarOutlinePresetWidths.Length - 1);
+            double presetWidth = WalkAvatarOutlinePresetWidths[clamped];
+            bool idxChanged = SetProperty(ref _selectedWalkAvatarOutlinePresetIndex, clamped);
+            bool widthChanged = Math.Abs(_walkAvatarOutlineWidth - presetWidth) > 1e-6;
+            if (widthChanged)
+            {
+                _walkAvatarOutlineWidth = presetWidth;
+                OnPropertyChanged(nameof(WalkAvatarOutlineWidth));
+            }
+            if (idxChanged || widthChanged)
+            {
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    public double WalkAvatarOutlineWidth
+    {
+        get => _walkAvatarOutlineWidth;
+        set
+        {
+            double clamped = Math.Clamp(double.IsFinite(value) ? value : 0.0033, 0.0, 0.008);
+            if (SetProperty(ref _walkAvatarOutlineWidth, clamped))
+            {
+                int nearestPreset = FindNearestWalkOutlinePresetIndex(clamped);
+                if (nearestPreset != _selectedWalkAvatarOutlinePresetIndex)
+                {
+                    _selectedWalkAvatarOutlinePresetIndex = nearestPreset;
+                    OnPropertyChanged(nameof(SelectedWalkAvatarOutlinePresetIndex));
+                }
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+            }
+        }
+    }
+
+    private static int FindNearestWalkOutlinePresetIndex(double width)
+    {
+        int bestIndex = 0;
+        double bestDelta = double.MaxValue;
+        for (int i = 0; i < WalkAvatarOutlinePresetWidths.Length; i++)
+        {
+            double delta = Math.Abs(WalkAvatarOutlinePresetWidths[i] - width);
+            if (delta < bestDelta)
+            {
+                bestDelta = delta;
+                bestIndex = i;
+            }
+        }
+        return bestIndex;
     }
 
     public double WalkStepOffset
@@ -1262,6 +1383,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             OnPropertyChanged(nameof(HasWalkStatusText));
             ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
             BrowseCustomWalkAvatarCommand.NotifyCanExecuteChanged();
+            TeleportWalkToSelectedCommand.NotifyCanExecuteChanged();
             WalkModeChanged?.Invoke(false);
         }
         if (_useVisualMeshColliders)
@@ -1325,6 +1447,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             OnPropertyChanged(nameof(HasWalkStatusText));
             ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
             BrowseCustomWalkAvatarCommand.NotifyCanExecuteChanged();
+            TeleportWalkToSelectedCommand.NotifyCanExecuteChanged();
             WalkModeChanged?.Invoke(false);
         }
         OnPropertyChanged(nameof(CanUseFreeCamera));
@@ -1606,6 +1729,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 InspectSelectedDumpCommand.NotifyCanExecuteChanged();
                 InspectSelectedReferencesCommand.NotifyCanExecuteChanged();
                 ClearSelectionCommand.NotifyCanExecuteChanged();
+                TeleportWalkToSelectedCommand.NotifyCanExecuteChanged();
             }
         }
     }
