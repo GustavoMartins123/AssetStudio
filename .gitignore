@@ -380,6 +380,8 @@ Plugins/
 **/Plugins/
 !decryption_profiles.example.json
 
+.tmp-appdata/*
+
 #character
 /character/*
 !/character/exports/

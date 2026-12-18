@@ -112,10 +112,10 @@
                           Content="Check for updates automatically when AssetStudio starts"
                           IsChecked="{Binding CheckForUpdatesOnStartup, Mode=TwoWay}" />
                 <CheckBox x:Name="AutoDownloadCheckBox"
-                          Content="Automatically download updates in the background (always prompts to restart before applying)"
+                          Content="Automatically download updates in the background"
                           IsChecked="{Binding AutoDownloadUpdates, Mode=TwoWay}" />
                 <CheckBox x:Name="IncludePrereleaseCheckBox"
-                          Content="Include pre-release builds (beta / release candidates)"
+                          Content="Include pre-release builds"
                           IsChecked="{Binding IncludePrereleaseUpdates, Mode=TwoWay}" />
             </StackPanel>
         </Border>
