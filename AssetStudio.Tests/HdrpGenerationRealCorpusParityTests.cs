@@ -212,6 +212,84 @@ public sealed class HdrpGenerationRealCorpusParityTests
         Assert.False(HdrpRenderPipelineProvider.TryDecodeStrippedCapabilities(malformed, [2020, 3, 48, 1], out _, out _));
     }
 
+    [Fact]
+    public void StrippedHdrp10SerializedUnity2020_3MigrationHeaderLayout_DecodesStrings19IntLightLoopAndFrameSettings()
+    {
+        // Matches real Unity 2020.3.48f1 (HDRP 10.10.1) serialized layout:
+        // m_Version=18, 3x172B ObsoleteFrameSettings, 3x PPtr, m_LensAttenuation, m_UseRenderGraph,
+        // 3x56B FrameSettings, 8 lightLayerName strings, planarReflectionResolution, 8 decalLayerName strings,
+        // 9+2+19+11 ints (pointCookieSize compiled out on Unity 2020.1+), scalable shadow res, 6 ints, GlobalDecalSettings.
+        ulong d1 = 72198262773251917UL;
+        ulong d2 = 13763000468760363032UL;
+
+        byte[] body = BuildBytes(w =>
+        {
+            w.Write(18); // m_Version = VirtualTexturing
+            w.Write(new byte[3 * 172]); // 3x ObsoleteFrameSettings
+            WritePPtr(w, 0, 10); // m_RenderPipelineResources
+            WritePPtr(w, 0, 11); // m_RenderPipelineRayTracingResources
+            WritePPtr(w, 0, 2020); // m_DefaultVolumeProfile
+            w.Write(1); // m_LensAttenuation
+            w.Write(0); // m_UseRenderGraph
+            w.Write(d1);
+            w.Write(d2);
+            w.Write(new byte[40 + 56 + 56]); // remainder of 56B camera FrameSettings + 2x 56B reflection FrameSettings
+
+            // m_RenderPipelineSettings
+            w.Write(1); // supportShadowMask
+            w.Write(1); // supportSSR
+            w.Write(0); // supportSSRTransparent
+            w.Write(1); // supportSSAO
+            w.Write(0); // supportSSGI
+            w.Write(1); // supportSubsurfaceScattering
+            WriteScalableIntSetting(w, 20, 40, 80, 120); // sssSampleBudget
+            w.Write(1); // supportVolumetrics
+            w.Write(1); // supportLightLayers
+            for (int i = 0; i < 8; i++) WriteAlignedString(w, $"Light Layer {i}");
+            w.Write(1); w.Write(0); w.Write(0); w.Write(0); // distortion..transparentDepthPostpass
+            w.Write(90); // colorBufferFormat
+            w.Write(1);  // supportCustomPass
+            w.Write(90); // customBufferFormat
+            w.Write(2);  // supportedLitShaderMode = Both
+            WriteScalableIntSetting(w, 256, 512, 1024, 2048); // planarReflectionResolution
+            w.Write(1); // supportDecals
+            w.Write(1); // supportDecalLayers
+            for (int i = 0; i < 8; i++) WriteAlignedString(w, $"Decal Layer {i}");
+            w.Write(new byte[(9 + 2 + 12) * 4]); // msaa..supportedRayTracingMode + probeVolume(2) + lightLoop pre-max(12)
+            w.Write(16);  // maxDirectionalLightsOnScreen
+            w.Write(512); // maxPunctualLightsOnScreen
+            w.Write(64);  // maxAreaLightsOnScreen
+            w.Write(new byte[4 * 4]); // remaining 4 GlobalLightLoopSettings ints (total 19 ints)
+            w.Write(new byte[11 * 4]); // hdShadowInitParams before shadowResolutionDirectional
+            WriteScalableIntSetting(w, 512, 1024, 2048, 4096);
+            WriteScalableIntSetting(w, 128, 256, 512, 1024);
+            WriteEmptyScalable(w); // shadowResolutionArea
+            w.Write(new byte[6 * 4]); // shadow limits
+            w.Write(750); // decalSettings.drawDistance
+            w.Write(2048); w.Write(2048);
+            w.Write(1); // decalSettings.perChannelMask
+        });
+
+        Assert.True(HdrpRenderPipelineProvider.TryDecodeStrippedCapabilities(body, [2020, 3, 48, 1], out var settings, out var fs));
+        Assert.Equal(10, settings.Generation);
+        Assert.Equal(2020L, settings.DefaultVolumeProfile.PathId);
+        Assert.Equal(1, settings.LensAttenuationMode);
+        Assert.True(settings.SupportShadowMask && settings.SupportSsr && settings.SupportSsao && settings.SupportSubsurfaceScattering);
+        Assert.True(settings.SupportVolumetrics && settings.SupportLightLayers && settings.SupportDecals && settings.SupportDecalLayers);
+        Assert.True(settings.DecalPerChannelMask);
+        Assert.Equal(750f, settings.DecalDrawDistance);
+        Assert.Equal(16, settings.MaxDirectionalLights);
+        Assert.Equal(512, settings.MaxPunctualLights);
+        Assert.Equal(64, settings.MaxAreaLights);
+        Assert.Equal(512, settings.DirectionalShadowRes0);
+        Assert.Equal(4096, settings.DirectionalShadowRes3);
+        Assert.Equal(128, settings.PunctualShadowRes0);
+        Assert.Equal(1024, settings.PunctualShadowRes3);
+        Assert.NotNull(fs);
+        Assert.Equal(d1, fs!.Value.Data1);
+        Assert.Equal(d2, fs.Value.Data2);
+    }
+
     [Theory]
     [InlineData(2021, 3, 45, 12, false, false, 780)]
     [InlineData(2022, 1, 23, 13, true,  true,  1000)]
@@ -527,6 +605,287 @@ public sealed class HdrpGenerationRealCorpusParityTests
         Assert.Equal("CharacterMaskPass", combined[2].Name);
     }
 
+    [Fact]
+    public void CustomPassVolume_UnitySerializedInjectionEnumValuesAndManagedRefV1_DecodeAccurately()
+    {
+        // Verify real Unity HDRP CustomPassInjectionPoint serialized integer values
+        Assert.Equal(0, (int)HdrpCustomPassInjectionPoint.BeforeRendering);
+        Assert.Equal(1, (int)HdrpCustomPassInjectionPoint.BeforeTransparent);
+        Assert.Equal(2, (int)HdrpCustomPassInjectionPoint.BeforePostProcess);
+        Assert.Equal(3, (int)HdrpCustomPassInjectionPoint.AfterPostProcess);
+        Assert.Equal(4, (int)HdrpCustomPassInjectionPoint.BeforePreRefraction);
+        Assert.Equal(5, (int)HdrpCustomPassInjectionPoint.AfterOpaqueDepthAndNormal);
+        Assert.Equal(6, (int)HdrpCustomPassInjectionPoint.AfterOpaqueAndSky);
+        Assert.Equal(7, (int)HdrpCustomPassInjectionPoint.AfterOpaqueColor);
+
+        // A. ManagedReferencesRegistry v1 TypeTree layout (Unity 2020.3 / HDRP 10: "id" + "00000000" keyed entries)
+        var v1TypeTree = new Dictionary<string, object>
+        {
+            ["m_Enabled"] = true,
+            ["injectionPoint"] = 2, // BeforePostProcess
+            ["customPasses"] = new List<object>
+            {
+                new Dictionary<string, object> { ["id"] = 0 },
+                new Dictionary<string, object> { ["id"] = 1 }
+            },
+            ["references"] = new Dictionary<string, object>
+            {
+                ["version"] = 1,
+                ["00000000"] = new Dictionary<string, object>
+                {
+                    ["type"] = new Dictionary<string, object> { ["class"] = "FullScreenCustomPass" },
+                    ["data"] = new Dictionary<string, object>
+                    {
+                        ["m_Name"] = "ValidationFullscreenPass",
+                        ["enabled"] = true,
+                        ["targetColorBuffer"] = 0,
+                        ["targetDepthBuffer"] = 0,
+                        ["clearFlags"] = (int)SrpCustomPassClearFlags.Color
+                    }
+                },
+                ["00000001"] = new Dictionary<string, object>
+                {
+                    ["type"] = new Dictionary<string, object> { ["class"] = "DrawRenderersCustomPass" },
+                    ["data"] = new Dictionary<string, object>
+                    {
+                        ["m_Name"] = "ValidationDrawRenderersPass",
+                        ["enabled"] = false,
+                        ["targetColorBuffer"] = 1,
+                        ["targetDepthBuffer"] = 2,
+                        ["clearFlags"] = (int)SrpCustomPassClearFlags.None
+                    }
+                }
+            }
+        };
+
+        var v1TtPasses = SrpCustomPassReader.ReadHdrpCustomPassVolume(v1TypeTree, 0);
+        Assert.Equal(2, v1TtPasses.Count);
+        Assert.Equal("BeforePostProcess", v1TtPasses[0].InjectionPointName);
+        Assert.Equal("ValidationFullscreenPass", v1TtPasses[0].Name);
+        Assert.Equal("FullScreenCustomPass", v1TtPasses[0].ScriptClassName);
+        Assert.True(v1TtPasses[0].Enabled);
+        Assert.Equal(SrpCustomPassClearFlags.Color, v1TtPasses[0].ClearFlags);
+        Assert.Equal("ValidationDrawRenderersPass", v1TtPasses[1].Name);
+        Assert.Equal("DrawRenderersCustomPass", v1TtPasses[1].ScriptClassName);
+        Assert.False(v1TtPasses[1].Enabled);
+        Assert.Equal("Custom", v1TtPasses[1].TargetBinding.ColorTarget);
+        Assert.Equal("None", v1TtPasses[1].TargetBinding.DepthTarget);
+
+        // B. ManagedReferencesRegistry v1 stripped binary layout (Unity 2020.3 / HDRP 10)
+        byte[] v1Binary = BuildBytes(w =>
+        {
+            w.Write(1); // isGlobal
+            w.Write(0f); // fadeRadius
+            w.Write(0f); // priority
+            w.Write(2); // customPasses.Count
+            w.Write(0); // id 0 (4B int32 in v1)
+            w.Write(1); // id 1 (4B int32 in v1)
+            w.Write(2); // injectionPoint = BeforePostProcess (no targetCamera/useTargetCamera in HDRP 10)
+            w.Write(1); // ManagedReferencesRegistry version = 1
+            // Entry 0
+            WriteAlignedString(w, "FullScreenCustomPass");
+            WriteAlignedString(w, "UnityEngine.Rendering.HighDefinition");
+            WriteAlignedString(w, "Unity.RenderPipelines.HighDefinition.Runtime");
+            WriteAlignedString(w, "ValidationFullscreenPass");
+            w.Write(1); // enabled
+            w.Write(0); // targetColorBuffer = Camera
+            w.Write(0); // targetDepthBuffer = Camera
+            w.Write((int)SrpCustomPassClearFlags.Color);
+            // Entry 1
+            WriteAlignedString(w, "DrawRenderersCustomPass");
+            WriteAlignedString(w, "UnityEngine.Rendering.HighDefinition");
+            WriteAlignedString(w, "Unity.RenderPipelines.HighDefinition.Runtime");
+            WriteAlignedString(w, "ValidationDrawRenderersPass");
+            w.Write(0); // enabled
+            w.Write(1); // targetColorBuffer = Custom
+            w.Write(2); // targetDepthBuffer = None
+            w.Write((int)SrpCustomPassClearFlags.None);
+            // Terminus sentinel
+            WriteAlignedString(w, "Terminus");
+            WriteAlignedString(w, "UnityEngine.DMAT");
+            WriteAlignedString(w, "FAKE_ASM");
+        });
+
+        Assert.True(SrpCustomPassReader.TryReadHdrpCustomPassVolume(v1Binary, 0, out var v1BinPasses));
+        Assert.Equal(2, v1BinPasses.Count);
+        Assert.Equal("BeforePostProcess", v1BinPasses[0].InjectionPointName);
+        Assert.Equal("ValidationFullscreenPass", v1BinPasses[0].Name);
+        Assert.Equal("FullScreenCustomPass", v1BinPasses[0].ScriptClassName);
+        Assert.True(v1BinPasses[0].Enabled);
+        Assert.Equal("ValidationDrawRenderersPass", v1BinPasses[1].Name);
+        Assert.False(v1BinPasses[1].Enabled);
+        Assert.Equal("Custom", v1BinPasses[1].TargetBinding.ColorTarget);
+        Assert.Equal("None", v1BinPasses[1].TargetBinding.DepthTarget);
+
+        // C. Verify real HDRP frame execution sort order across all injection points
+        var target = new SrpCustomPassTargetBinding("Camera", "Camera", false);
+        SrpCustomPassDescriptor MakePass(string name, HdrpCustomPassInjectionPoint pt, int idx) =>
+            new(RenderPipelineKind.Hdrp, name, "FullScreenCustomPass", true, (int)pt, pt.ToString(), idx,
+                target, uint.MaxValue, uint.MaxValue, SrpCustomPassClearFlags.None, default, default, [], []);
+
+        var unordered = new[]
+        {
+            MakePass("AfterPP", HdrpCustomPassInjectionPoint.AfterPostProcess, 0),
+            MakePass("BeforeTrans", HdrpCustomPassInjectionPoint.BeforeTransparent, 1),
+            MakePass("AfterOpaqueDN", HdrpCustomPassInjectionPoint.AfterOpaqueDepthAndNormal, 2),
+            MakePass("BeforePP", HdrpCustomPassInjectionPoint.BeforePostProcess, 3),
+            MakePass("BeforePreRefract", HdrpCustomPassInjectionPoint.BeforePreRefraction, 4)
+        };
+        var ordered = SrpCustomPassReader.SortDeterministic(unordered);
+        Assert.Equal(["AfterOpaqueDN", "BeforePreRefract", "BeforeTrans", "BeforePP", "AfterPP"], ordered.Select(p => p.Name).ToArray());
+    }
+
+    [Fact]
+    public void StrippedExtendedVolumeComponents_DecodeBothHdrp10MetadataAndHdrp17CompactLayouts()
+    {
+        // 1. DepthOfField: HDRP 17 compact (148B) & HDRP 10 metadata-bearing (172B)
+        byte[] dof17 = BuildBytes(w =>
+        {
+            w.Write(1); // active
+            w.Write(0); w.Write(1); // quality
+            w.Write(1); w.Write(2); // focusMode = ManualRanges
+            w.Write(1); w.Write(12.5f); // focusDistance
+            w.Write(0); w.Write(0); // focusDistanceMode
+            w.Write(1); w.Write(1.5f); // nearFocusStart
+            w.Write(1); w.Write(4.0f); // nearFocusEnd
+            w.Write(1); w.Write(10.0f); // farFocusStart
+            w.Write(1); w.Write(45.0f); // farFocusEnd
+            for (int i = 0; i < 10; i++) { w.Write(0); w.Write(0); } // remaining 10 8B params
+        });
+        Assert.Equal(148, dof17.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("DepthOfField", dof17, hasDisplayName: false, out var d17));
+        Assert.Equal(2, d17.IntParams["focusMode"]);
+        Assert.Equal(12.5f, d17.FloatParams["focusDistance"]);
+        Assert.Equal(1.5f, d17.FloatParams["nearFocusStart"]);
+        Assert.Equal(45.0f, d17.FloatParams["farFocusEnd"]);
+
+        byte[] dof10 = BuildBytes(w =>
+        {
+            w.Write(1); // active
+            w.Write(0); // m_AdvancedMode
+            w.Write(0); w.Write(1); // quality
+            w.Write(1); w.Write(2); // focusMode
+            w.Write(1); w.Write(12.5f); w.Write(0.1f); // focusDistance (MinFloat)
+            w.Write(1); w.Write(1.5f); w.Write(0f);    // nearFocusStart
+            w.Write(1); w.Write(4.0f); w.Write(0f);    // nearFocusEnd
+            w.Write(1); w.Write(10.0f); w.Write(0f);   // farFocusStart
+            w.Write(1); w.Write(45.0f); w.Write(0f);   // farFocusEnd
+            for (int i = 0; i < 4; i++) { w.Write(0); w.Write(0); w.Write(0); w.Write(0); } // 4x ClampedInt/Float
+            for (int i = 0; i < 3; i++) { w.Write(0); w.Write(0); } // hqFilter, res, pbr
+        });
+        Assert.Equal(172, dof10.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("DepthOfField", dof10, hasDisplayName: false, out var d10));
+        Assert.Equal(2, d10.IntParams["focusMode"]);
+        Assert.Equal(12.5f, d10.FloatParams["focusDistance"]);
+        Assert.Equal(45.0f, d10.FloatParams["farFocusEnd"]);
+
+        // 2. MotionBlur (HDRP 17 92B & HDRP 10 152B)
+        byte[] mb17 = BuildBytes(w =>
+        {
+            w.Write(1); // active
+            w.Write(0); w.Write(1); // quality
+            w.Write(1); w.Write(0.4f); // intensity
+            w.Write(1); w.Write(150f); // maximumVelocity
+            w.Write(1); w.Write(3f);   // minimumVelocity
+            for (int i = 0; i < 7; i++) { w.Write(0); w.Write(0); }
+        });
+        Assert.Equal(92, mb17.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("MotionBlur", mb17, hasDisplayName: false, out var m17));
+        Assert.Equal(0.4f, m17.FloatParams["intensity"]);
+        Assert.Equal(150f, m17.FloatParams["maximumVelocity"]);
+        Assert.Equal(3f, m17.FloatParams["minimumVelocity"]);
+
+        // 3. ChromaticAberration (44B / 64B), FilmGrain (44B / 64B), LensDistortion (48B / 84B), SplitToning (52B / 88B)
+        byte[] ca17 = BuildBytes(w =>
+        {
+            w.Write(1); // active
+            w.Write(0); w.Write(1); // quality
+            w.Write(0); WritePPtr(w, 0, 0); // spectralLut
+            w.Write(1); w.Write(0.25f); // intensity
+            w.Write(0); w.Write(8); // m_MaxSamples
+        });
+        Assert.Equal(44, ca17.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("ChromaticAberration", ca17, hasDisplayName: false, out var caDec));
+        Assert.Equal(0.25f, caDec.FloatParams["intensity"]);
+
+        byte[] fg17 = BuildBytes(w =>
+        {
+            w.Write(1); // active
+            w.Write(1); w.Write(3); // type = Medium1
+            w.Write(1); w.Write(0.3f); // intensity
+            w.Write(1); w.Write(0.75f); // response
+            w.Write(0); WritePPtr(w, 0, 0); // texture
+        });
+        Assert.Equal(44, fg17.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("FilmGrain", fg17, hasDisplayName: false, out var fgDec));
+        Assert.Equal(3, fgDec.IntParams["type"]);
+        Assert.Equal(0.3f, fgDec.FloatParams["intensity"]);
+        Assert.Equal(0.75f, fgDec.FloatParams["response"]);
+
+        byte[] ld17 = BuildBytes(w =>
+        {
+            w.Write(1); // active
+            w.Write(1); w.Write(-0.2f); // intensity
+            w.Write(1); w.Write(0.9f);  // xMultiplier
+            w.Write(0); w.Write(1f);    // yMultiplier
+            w.Write(0); w.Write(0.5f); w.Write(0.5f); // center
+            w.Write(1); w.Write(0.95f); // scale
+        });
+        Assert.Equal(48, ld17.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("LensDistortion", ld17, hasDisplayName: false, out var ldDec));
+        Assert.Equal(-0.2f, ldDec.FloatParams["intensity"]);
+        Assert.Equal(0.9f, ldDec.FloatParams["xMultiplier"]);
+        Assert.Equal(0.95f, ldDec.FloatParams["scale"]);
+
+        byte[] st10 = BuildBytes(w =>
+        {
+            w.Write(1); // active
+            w.Write(0); // m_AdvancedMode
+            w.Write(1); w.Write(0.2f); w.Write(0.3f); w.Write(0.6f); w.Write(1f); w.Write(0); w.Write(1); w.Write(1); // shadows Color8
+            w.Write(1); w.Write(0.9f); w.Write(0.8f); w.Write(0.5f); w.Write(1f); w.Write(0); w.Write(1); w.Write(1); // highlights Color8
+            w.Write(1); w.Write(15f); w.Write(-100f); w.Write(100f); // balance ClampedFloat
+        });
+        Assert.Equal(88, st10.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("SplitToning", st10, hasDisplayName: false, out var stDec));
+        Assert.Equal(15f, stDec.FloatParams["balance"]);
+        Assert.Equal(0.6f, stDec.VectorParams["shadows"].Z, precision: 3);
+
+        // 4. ShadowsMidtonesHighlights HDRP 10 (116B) & LiftGammaGain HDRP 10 (68B) + fail-closed corrupted bool
+        byte[] smh10 = BuildBytes(w =>
+        {
+            w.Write(1); w.Write(0); // active, m_AdvancedMode
+            w.Write(1); w.Write(0.9f); w.Write(0.9f); w.Write(1f); w.Write(0f); // shadows
+            w.Write(0); w.Write(1f); w.Write(1f); w.Write(1f); w.Write(0f);     // midtones
+            w.Write(0); w.Write(1f); w.Write(1f); w.Write(1f); w.Write(0f);     // highlights
+            w.Write(0); w.Write(0f); w.Write(0f);      // shadowsStart
+            w.Write(1); w.Write(0.35f); w.Write(0f);   // shadowsEnd
+            w.Write(1); w.Write(0.60f); w.Write(0f);   // highlightsStart
+            w.Write(0); w.Write(1f); w.Write(0f);      // highlightsEnd
+        });
+        Assert.Equal(116, smh10.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("ShadowsMidtonesHighlights", smh10, hasDisplayName: false, out var smhDec));
+        Assert.Equal(0.35f, smhDec.FloatParams["shadowsEnd"]);
+        Assert.Equal(0.60f, smhDec.FloatParams["highlightsStart"]);
+        Assert.Equal(0.9f, smhDec.VectorParams["shadows"].X, precision: 3);
+
+        byte[] lgg10 = BuildBytes(w =>
+        {
+            w.Write(1); w.Write(0); // active, m_AdvancedMode
+            w.Write(1); w.Write(0.95f); w.Write(1f); w.Write(1.02f); w.Write(0f);
+            w.Write(0); w.Write(1f); w.Write(1f); w.Write(1f); w.Write(0f);
+            w.Write(1); w.Write(1.08f); w.Write(1f); w.Write(0.96f); w.Write(0f);
+        });
+        Assert.Equal(68, lgg10.Length);
+        Assert.True(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("LiftGammaGain", lgg10, hasDisplayName: false, out var lggDec));
+        Assert.Equal(0.95f, lggDec.VectorParams["lift"].X, precision: 3);
+        Assert.Equal(1.08f, lggDec.VectorParams["gain"].X, precision: 3);
+
+        // Malformed override flag byte must fail closed
+        byte[] badSt = (byte[])st10.Clone();
+        badSt[8] = 5;
+        Assert.False(LegacySrpStrippedDecoders.TryDecodeVolumeComponent("SplitToning", badSt, hasDisplayName: false, out _));
+    }
+
     // =========================================================================
     // 6. Stripped URP Migration-Header Parity (2020.3 / 2021.3 / 2022.3 / 6000.0 / 6000.3)
     // =========================================================================
@@ -774,7 +1133,7 @@ public sealed class HdrpGenerationRealCorpusParityTests
         WriteScalableIntSetting(w, 512, 1024, 2048, 4096);
         WriteScalableIntSetting(w, 256, 512, 1024, 2048);
         WriteEmptyScalable(w); // area
-        w.Write(new byte[6 * 4]);
+        w.Write(new byte[(minorGen >= 5 ? 7 : 6) * 4]); // HDRP 17.5 (6000.5) adds HDShadowInitParameters.supportContactShadows
         w.Write(drawDistance);
         w.Write(4096); w.Write(4096);
         WriteEmptyScalable(w); // transparentTextureResolution

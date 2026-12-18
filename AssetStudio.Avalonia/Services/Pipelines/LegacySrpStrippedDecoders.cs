@@ -875,6 +875,139 @@ internal static class LegacySrpStrippedDecoders
         out LegacyHdrpRenderPipelineSettings settings,
         out LegacyHdrpFrameSettingsData frameSettings)
     {
+        if (TryDecodeHdrp10BodyWithMigrationHeader(body, out settings, out frameSettings))
+        {
+            return true;
+        }
+
+        return TryDecodeHdrp10BodyCompact(body, out settings, out frameSettings);
+    }
+
+    private static bool TryDecodeHdrp10BodyWithMigrationHeader(
+        ReadOnlySpan<byte> body,
+        out LegacyHdrpRenderPipelineSettings settings,
+        out LegacyHdrpFrameSettingsData frameSettings)
+    {
+        settings = default;
+        frameSettings = default;
+        var r = new SpanReader(body);
+        if (!r.TryReadInt32(out int version) || version is < 8 or > 32) return false;
+        if (!r.TrySkip(3 * 172)) return false; // 3x ObsoleteFrameSettings
+        if (!r.TryReadPPtr(out var resPtr) || resPtr.FileId < 0) return false; // m_RenderPipelineResources
+        if (!r.TryReadPPtr(out var rtPtr) || rtPtr.FileId < 0) return false; // m_RenderPipelineRayTracingResources
+        if (!r.TryReadPPtr(out var defaultVol) || defaultVol.FileId < 0) return false; // m_DefaultVolumeProfile
+        if (!r.TryReadInt32(out int lensAtten) || lensAtten is < 0 or > 1) return false; // m_LensAttenuation
+        if (!r.TryReadAlignedBool(out _)) return false; // m_UseRenderGraph
+        if (!r.TryReadUInt64(out ulong data1)) return false;
+        if (!r.TryReadUInt64(out ulong data2)) return false;
+        if (!r.TrySkip(40 + 56 + 56)) return false; // remainder of 56B camera FrameSettings + 2x 56B reflection FrameSettings
+
+        if (!TryReadHdrp10SerializedSettings(ref r, out settings))
+        {
+            return false;
+        }
+
+        settings = settings with
+        {
+            LensAttenuationMode = lensAtten,
+            DefaultVolumeProfile = defaultVol
+        };
+        frameSettings = DecodeFrameSettingsBits(data1, data2, generation: 10, bitWidth: 128, litShaderMode: settings.SupportedLitShaderMode);
+        return true;
+    }
+
+    private static bool TryReadHdrp10SerializedSettings(
+        ref SpanReader r,
+        out LegacyHdrpRenderPipelineSettings settings)
+    {
+        settings = default;
+        if (!r.TryReadAlignedBool(out bool supportShadowMask)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsr)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportSSRTransparent
+        if (!r.TryReadAlignedBool(out bool supportSsao)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportSSGI
+        if (!r.TryReadAlignedBool(out bool supportSss)) return false;
+        if (!r.TrySkipScalableSetting()) return false; // sssSampleBudget
+        if (!r.TryReadAlignedBool(out bool supportVolumetrics)) return false;
+        if (!r.TryReadAlignedBool(out bool supportLightLayers)) return false;
+        for (int i = 0; i < 8; i++)
+        {
+            if (!r.TrySkipAlignedString()) return false; // lightLayerName0..7
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            if (!r.TryReadAlignedBool(out _)) return false; // supportDistortion..supportTransparentDepthPostpass
+        }
+        if (!r.TryReadInt32(out int colorBufferFormat) || colorBufferFormat is < 0 or > 200) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportCustomPass
+        if (!r.TryReadInt32(out int customBufferFormat) || customBufferFormat is < 0 or > 200) return false;
+        if (!r.TryReadInt32(out int litShaderMode) || litShaderMode is < 0 or > 2) return false;
+        if (!r.TrySkipScalableSetting()) return false; // planarReflectionResolution
+        if (!r.TryReadAlignedBool(out bool decals)) return false;
+        if (!r.TryReadAlignedBool(out bool rawDecalLayers)) return false;
+        for (int i = 0; i < 8; i++)
+        {
+            if (!r.TrySkipAlignedString()) return false; // decalLayerName0..7
+        }
+
+        // 9 ints (msaaSampleCount..supportedRayTracingMode) + 2 ints (probeVolumeSettings) + 19 ints (GlobalLightLoopSettings on Unity 2020.1+)
+        if (!r.TrySkip((9 + 2 + 12) * 4)) return false;
+        if (!r.TryReadInt32(out int maxDir) || maxDir < 0) return false;
+        if (!r.TryReadInt32(out int maxPunctual) || maxPunctual < 0) return false;
+        if (!r.TryReadInt32(out int maxArea) || maxArea < 0) return false;
+        if (!r.TrySkip(4 * 4)) return false; // maxEnv, maxDecals, maxPlanarReflection, maxLightsPerClusterCell
+        if (!r.TrySkip(11 * 4)) return false; // hdShadowInitParams before shadowResolutionDirectional
+        if (!r.TryReadScalableIntSetting(out var dirRes)) return false;
+        if (!r.TryReadScalableIntSetting(out var punctualRes)) return false;
+        if (!r.TrySkipScalableSetting()) return false; // shadowResolutionArea
+        if (!r.TrySkip(6 * 4)) return false; // max*ShadowMapResolution + screenSpaceShadow*
+
+        bool perChannelMask = false;
+        float drawDist = 1000f;
+        if (r.Remaining >= 4 * 4)
+        {
+            if (!r.TryReadInt32(out int rawDist) || rawDist < 0) return false;
+            if (rawDist > 0) drawDist = rawDist;
+            if (!r.TrySkip(2 * 4)) return false; // atlasWidth, atlasHeight
+            if (!r.TryReadAlignedBool(out perChannelMask)) return false;
+        }
+
+        settings = new LegacyHdrpRenderPipelineSettings(
+            Generation: 10,
+            MinorGeneration: 0,
+            SupportShadowMask: supportShadowMask,
+            SupportSubsurfaceScattering: supportSss,
+            SupportVolumetrics: supportVolumetrics,
+            SupportLightLayers: supportLightLayers,
+            SupportSsao: supportSsao,
+            SupportSsr: supportSsr,
+            SupportDecals: decals,
+            SupportDecalLayers: decals && rawDecalLayers,
+            SupportSurfaceGradient: false,
+            DecalNormalBufferHighPrecision: false,
+            DecalPerChannelMask: perChannelMask,
+            DecalDrawDistance: drawDist,
+            ColorBufferFormat: colorBufferFormat,
+            SupportedLitShaderMode: litShaderMode,
+            MaxDirectionalLights: maxDir,
+            MaxPunctualLights: maxPunctual,
+            MaxAreaLights: maxArea,
+            DirectionalShadowRes0: dirRes.R0,
+            DirectionalShadowRes1: dirRes.R1,
+            DirectionalShadowRes2: dirRes.R2,
+            DirectionalShadowRes3: dirRes.R3,
+            PunctualShadowRes0: punctualRes.R0,
+            PunctualShadowRes1: punctualRes.R1,
+            PunctualShadowRes2: punctualRes.R2,
+            PunctualShadowRes3: punctualRes.R3);
+        return true;
+    }
+
+    private static bool TryDecodeHdrp10BodyCompact(
+        ReadOnlySpan<byte> body,
+        out LegacyHdrpRenderPipelineSettings settings,
+        out LegacyHdrpFrameSettingsData frameSettings)
+    {
         settings = default;
         frameSettings = default;
         var r = new SpanReader(body);
@@ -1199,8 +1332,13 @@ internal static class LegacySrpStrippedDecoders
         if (minorGen >= 3 && !r.TrySkip(4)) return false; // m_ShouldUseConservativeEnclosingSphere (6000.3+)
         if (minorGen >= 5 && !r.TrySkip(4)) return false; // m_NumIterationsEnclosingSphere (6000.5+)
 
-        int prefixInts = minorGen >= 3 ? 7 : 6;
-        if (!r.TrySkip(prefixInts * 4)) return false;
+        if (!r.TryReadAlignedBool(out bool supportShadowMask)) return false;
+        if (!r.TryReadAlignedBool(out bool supportSsr)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportSSRTransparent
+        if (!r.TryReadAlignedBool(out bool supportSsao)) return false;
+        if (!r.TryReadAlignedBool(out _)) return false; // supportSSGI
+        if (!r.TryReadAlignedBool(out bool supportSss)) return false;
+        if (minorGen >= 3 && !r.TrySkip(4)) return false; // subsurfaceScatteringAttenuation (6000.3+)
         if (!r.TrySkipScalableSetting()) return false; // sssSampleBudget
         if (!r.TrySkipScalableSetting()) return false; // sssDownsampleSteps
         if (!r.TryReadAlignedBool(out bool volumetrics)) return false;
@@ -1208,7 +1346,8 @@ internal static class LegacySrpStrippedDecoders
         if (!r.TryReadAlignedBool(out bool layers)) return false;
         if (!r.TrySkip(4)) return false; // renderingLayerMaskBuffer
         int waterToLitInts = minorGen >= 5 ? 23 : minorGen >= 3 ? 22 : 19;
-        if (!r.TrySkip(waterToLitInts * 4)) return false;
+        if (!r.TrySkip((waterToLitInts - 1) * 4)) return false;
+        if (!r.TryReadInt32(out int litShaderMode) || litShaderMode is < 0 or > 2) return false;
         if (!r.TrySkipScalableSetting()) return false; // planarReflectionResolution
         if (!r.TrySkipScalableSetting()) return false; // cubeReflectionResolution
         if (!r.TryReadAlignedBool(out bool decals)) return false;
@@ -1216,26 +1355,39 @@ internal static class LegacySrpStrippedDecoders
         if (!r.TryReadAlignedBool(out bool rawGradient)) return false;
         if (!r.TryReadAlignedBool(out bool rawHp)) return false;
         if (!r.TrySkip(21 * 4)) return false;
-        if (!r.TrySkip(26 * 4)) return false;
-        if (!r.TrySkip(14 * 4)) return false;
-        if (!r.TryReadScalableIntSetting(out var dirRes)) return false;
-        if (!r.TryReadScalableIntSetting(out var punctualRes)) return false;
-        if (!r.TrySkipScalableSetting()) return false; // areaRes
-        if (!r.TrySkip(6 * 4)) return false;
-        if (!r.TryReadInt32(out int drawDist) || drawDist < 0) return false;
-        if (!r.TrySkip(2 * 4)) return false;
-        if (!r.TrySkipScalableSetting()) return false; // transparentTextureResolution
-        if (!r.TryReadAlignedBool(out bool perChannelMask)) return false;
+
+        // HDRP 17.5 (Unity 6000.5) added HDShadowInitParameters.supportContactShadows (7 vs 6 ints after shadowResolutionArea).
+        int postLinesPos = r.Position;
+        (int LightLoopInts, int ShadowLimitInts)[] tailCandidates = minorGen >= 5
+            ? [(26, 7), (26, 6)]
+            : [(26, 6)];
+        bool matchedTail = false;
+        (int R0, int R1, int R2, int R3) dirRes = default;
+        (int R0, int R1, int R2, int R3) punctualRes = default;
+        int drawDist = 0;
+        bool perChannelMask = false;
+
+        for (int i = 0; i < tailCandidates.Length; i++)
+        {
+            r.Position = postLinesPos;
+            if (TryReadHdrp17LightLoopAndDecalTail(ref r, tailCandidates[i].LightLoopInts, tailCandidates[i].ShadowLimitInts, out dirRes, out punctualRes, out drawDist, out perChannelMask))
+            {
+                matchedTail = true;
+                break;
+            }
+        }
+
+        if (!matchedTail) return false;
 
         settings = new LegacyHdrpRenderPipelineSettings(
             Generation: 17,
             MinorGeneration: minorGen,
-            SupportShadowMask: true,
-            SupportSubsurfaceScattering: true,
+            SupportShadowMask: supportShadowMask,
+            SupportSubsurfaceScattering: supportSss,
             SupportVolumetrics: volumetrics,
             SupportLightLayers: layers,
-            SupportSsao: true,
-            SupportSsr: true,
+            SupportSsao: supportSsao,
+            SupportSsr: supportSsr,
             SupportDecals: decals,
             SupportDecalLayers: decals && rawDecalLayers,
             SupportSurfaceGradient: decals && rawGradient,
@@ -1243,7 +1395,7 @@ internal static class LegacySrpStrippedDecoders
             DecalPerChannelMask: perChannelMask,
             DecalDrawDistance: drawDist > 0 ? drawDist : 1000f,
             ColorBufferFormat: 90,
-            SupportedLitShaderMode: 2,
+            SupportedLitShaderMode: litShaderMode,
             MaxDirectionalLights: 4,
             MaxPunctualLights: 512,
             MaxAreaLights: 64,
@@ -1255,6 +1407,33 @@ internal static class LegacySrpStrippedDecoders
             PunctualShadowRes1: punctualRes.R1,
             PunctualShadowRes2: punctualRes.R2,
             PunctualShadowRes3: punctualRes.R3);
+        return true;
+    }
+
+    private static bool TryReadHdrp17LightLoopAndDecalTail(
+        ref SpanReader r,
+        int lightLoopInts,
+        int shadowLimitInts,
+        out (int R0, int R1, int R2, int R3) dirRes,
+        out (int R0, int R1, int R2, int R3) punctualRes,
+        out int drawDist,
+        out bool perChannelMask)
+    {
+        dirRes = default;
+        punctualRes = default;
+        drawDist = 0;
+        perChannelMask = false;
+
+        if (!r.TrySkip((lightLoopInts + 14) * 4)) return false;
+        if (!r.TryReadScalableIntSettingStrict(out dirRes)) return false;
+        if (!r.TryReadScalableIntSettingStrict(out punctualRes)) return false;
+        if (!r.TrySkipScalableSetting()) return false; // areaRes
+        if (!r.TrySkip(shadowLimitInts * 4)) return false;
+        if (!r.TryReadInt32(out drawDist) || drawDist < 0 || drawDist > 1_000_000) return false;
+        if (!r.TryReadInt32(out int atlasW) || atlasW <= 0 || atlasW > 65536) return false;
+        if (!r.TryReadInt32(out int atlasH) || atlasH <= 0 || atlasH > 65536) return false;
+        if (!r.TrySkipScalableSetting()) return false; // transparentTextureResolution
+        if (!r.TryReadAlignedBool(out perChannelMask)) return false;
         return true;
     }
 
@@ -1309,8 +1488,14 @@ internal static class LegacySrpStrippedDecoders
             "Vignette" => ReadColorParam(ref r, vectors, "color") && ReadFloatParam(ref r, floats, "intensity") && ReadFloatParam(ref r, floats, "smoothness") && ReadFloatParam(ref r, floats, "roundness") && ReadBoolParam(ref r, bools, "rounded"),
             "ColorAdjustments" => ReadFloatParam(ref r, floats, "postExposure") && ReadFloatParam(ref r, floats, "contrast") && ReadColorParam(ref r, vectors, "colorFilter") && ReadFloatParam(ref r, floats, "hueShift") && ReadFloatParam(ref r, floats, "saturation"),
             "WhiteBalance" => ReadFloatParam(ref r, floats, "temperature") && ReadFloatParam(ref r, floats, "tint"),
-            "LiftGammaGain" => ReadColorParam(ref r, vectors, "lift") && ReadColorParam(ref r, vectors, "gamma") && ReadColorParam(ref r, vectors, "gain"),
-            "ShadowsMidtonesHighlights" => ReadColorParam(ref r, vectors, "shadows") && ReadColorParam(ref r, vectors, "midtones") && ReadColorParam(ref r, vectors, "highlights") && ReadFloatParam(ref r, floats, "shadowsStart") && ReadFloatParam(ref r, floats, "shadowsEnd") && ReadFloatParam(ref r, floats, "highlightsStart") && ReadFloatParam(ref r, floats, "highlightsEnd"),
+            "DepthOfField" => TryReadDepthOfFieldParams(ref r, hasDisplayName, floats, ints, bools),
+            "MotionBlur" => TryReadMotionBlurParams(ref r, hasDisplayName, floats, ints, bools),
+            "ChromaticAberration" => TryReadChromaticAberrationParams(ref r, hasDisplayName, floats, ints, ptrs),
+            "FilmGrain" => TryReadFilmGrainParams(ref r, hasDisplayName, floats, ints, ptrs),
+            "LensDistortion" => TryReadLensDistortionParams(ref r, hasDisplayName, floats, vectors),
+            "SplitToning" => TryReadSplitToningParams(ref r, hasDisplayName, floats, vectors),
+            "LiftGammaGain" => TryReadLiftGammaGainParams(ref r, hasDisplayName, vectors),
+            "ShadowsMidtonesHighlights" => TryReadShadowsMidtonesHighlightsParams(ref r, hasDisplayName, floats, vectors),
             _ => false
         };
 
@@ -1410,9 +1595,339 @@ internal static class LegacySrpStrippedDecoders
         }
     }
 
+    private static bool TryReadDepthOfFieldParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, float> floats,
+        Dictionary<string, int> ints,
+        Dictionary<string, bool> bools)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + quality(8) + focusMode(8) + 5x MinFloat(12) + 4x ClampedInt/Float(16) + 3x 8B = 168B.
+        if (!hasDisplayName && r.Remaining == 168)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadIntParam(ref r, ints, "quality")
+                && ReadIntParam(ref r, ints, "focusMode")
+                && ReadMinFloatParam8(ref r, floats, "focusDistance")
+                && ReadMinFloatParam8(ref r, floats, "nearFocusStart")
+                && ReadMinFloatParam8(ref r, floats, "nearFocusEnd")
+                && ReadMinFloatParam8(ref r, floats, "farFocusStart")
+                && ReadMinFloatParam8(ref r, floats, "farFocusEnd")
+                && ReadClampedIntParam8(ref r, ints, "m_NearSampleCount")
+                && ReadClampedFloatParam8(ref r, floats, "m_NearMaxBlur")
+                && ReadClampedIntParam8(ref r, ints, "m_FarSampleCount")
+                && ReadClampedFloatParam8(ref r, floats, "m_FarMaxBlur")
+                && ReadBoolParam(ref r, bools, "m_HighQualityFiltering")
+                && ReadIntParam(ref r, ints, "m_Resolution")
+                && ReadBoolParam(ref r, bools, "m_PhysicallyBased"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            bools.Clear();
+        }
+
+        // HDRP 12-17: quality(8) + focusMode(8) + focusDistance(8) + focusDistanceMode(8) + 4x focus ranges(8)
+        // + near/far samples & blur(4*8) + resolution(8) + hqFiltering(8) + physicallyBased(8) + optional adaptive/limit/coC(3*8).
+        if (r.Remaining >= 15 * 8)
+        {
+            if (ReadIntParam(ref r, ints, "quality")
+                && ReadIntParam(ref r, ints, "focusMode")
+                && ReadFloatParam(ref r, floats, "focusDistance")
+                && ReadIntParam(ref r, ints, "focusDistanceMode")
+                && ReadFloatParam(ref r, floats, "nearFocusStart")
+                && ReadFloatParam(ref r, floats, "nearFocusEnd")
+                && ReadFloatParam(ref r, floats, "farFocusStart")
+                && ReadFloatParam(ref r, floats, "farFocusEnd")
+                && ReadIntParam(ref r, ints, "m_NearSampleCount")
+                && ReadFloatParam(ref r, floats, "m_NearMaxBlur")
+                && ReadIntParam(ref r, ints, "m_FarSampleCount")
+                && ReadFloatParam(ref r, floats, "m_FarMaxBlur")
+                && ReadIntParam(ref r, ints, "m_Resolution")
+                && ReadBoolParam(ref r, bools, "m_HighQualityFiltering")
+                && ReadBoolParam(ref r, bools, "m_PhysicallyBased"))
+            {
+                if (r.Remaining >= 8 && !ReadFloatParam(ref r, floats, "m_AdaptiveSamplingWeight")) return false;
+                if (r.Remaining >= 8 && !ReadBoolParam(ref r, bools, "m_LimitManualRangeNearBlur")) return false;
+                if (r.Remaining >= 8 && !ReadBoolParam(ref r, bools, "coCStabilization")) return false;
+                return r.Remaining == 0;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryReadMotionBlurParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, float> floats,
+        Dictionary<string, int> ints,
+        Dictionary<string, bool> bools)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + quality(8) + intensity(MinFloat 12) + 2x ClampedFloat(16) + bool(8) + enum(8) + 4x ClampedFloat(16) + MinInt(12) = 148B.
+        if (!hasDisplayName && r.Remaining == 148)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadIntParam(ref r, ints, "quality")
+                && ReadMinFloatParam8(ref r, floats, "intensity")
+                && ReadClampedFloatParam8(ref r, floats, "maximumVelocity")
+                && ReadClampedFloatParam8(ref r, floats, "minimumVelocity")
+                && ReadBoolParam(ref r, bools, "cameraMotionBlur")
+                && ReadIntParam(ref r, ints, "specialCameraClampMode")
+                && ReadClampedFloatParam8(ref r, floats, "cameraVelocityClamp")
+                && ReadClampedFloatParam8(ref r, floats, "cameraTranslationVelocityClamp")
+                && ReadClampedFloatParam8(ref r, floats, "cameraRotationVelocityClamp")
+                && ReadClampedFloatParam8(ref r, floats, "depthComparisonExtent")
+                && ReadMinIntParam8(ref r, ints, "m_SampleCount"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            bools.Clear();
+        }
+
+        // HDRP 12-17: 11x 8B params = 88B.
+        if (r.Remaining == 11 * 8)
+        {
+            return ReadIntParam(ref r, ints, "quality")
+                && ReadFloatParam(ref r, floats, "intensity")
+                && ReadFloatParam(ref r, floats, "maximumVelocity")
+                && ReadFloatParam(ref r, floats, "minimumVelocity")
+                && ReadBoolParam(ref r, bools, "cameraMotionBlur")
+                && ReadIntParam(ref r, ints, "specialCameraClampMode")
+                && ReadFloatParam(ref r, floats, "cameraVelocityClamp")
+                && ReadFloatParam(ref r, floats, "cameraTranslationVelocityClamp")
+                && ReadFloatParam(ref r, floats, "cameraRotationVelocityClamp")
+                && ReadFloatParam(ref r, floats, "depthComparisonExtent")
+                && ReadIntParam(ref r, ints, "m_SampleCount");
+        }
+        return false;
+    }
+
+    private static bool TryReadChromaticAberrationParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, float> floats,
+        Dictionary<string, int> ints,
+        Dictionary<string, SerializedPPtrRef> ptrs)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + quality(8) + spectralLut(16) + intensity(ClampedFloat 16) + m_MaxSamples(ClampedInt 16) = 60B.
+        if (!hasDisplayName && r.Remaining == 60)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadIntParam(ref r, ints, "quality")
+                && ReadPPtrParam(ref r, ptrs, "spectralLut")
+                && ReadClampedFloatParam8(ref r, floats, "intensity")
+                && ReadClampedIntParam8(ref r, ints, "m_MaxSamples"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            ptrs.Clear();
+        }
+
+        // HDRP 12-17: quality(8) + spectralLut(16) + intensity(8) + m_MaxSamples(8) = 40B.
+        if (r.Remaining == 40)
+        {
+            return ReadIntParam(ref r, ints, "quality")
+                && ReadPPtrParam(ref r, ptrs, "spectralLut")
+                && ReadFloatParam(ref r, floats, "intensity")
+                && ReadIntParam(ref r, ints, "m_MaxSamples");
+        }
+        return false;
+    }
+
+    private static bool TryReadFilmGrainParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, float> floats,
+        Dictionary<string, int> ints,
+        Dictionary<string, SerializedPPtrRef> ptrs)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + type(8) + intensity(ClampedFloat 16) + response(ClampedFloat 16) + texture(16) = 60B.
+        if (!hasDisplayName && r.Remaining == 60)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadIntParam(ref r, ints, "type")
+                && ReadClampedFloatParam8(ref r, floats, "intensity")
+                && ReadClampedFloatParam8(ref r, floats, "response")
+                && ReadPPtrParam(ref r, ptrs, "texture"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            ints.Clear();
+            ptrs.Clear();
+        }
+
+        // HDRP 12-17: type(8) + intensity(8) + response(8) + texture(16) = 40B.
+        if (r.Remaining == 40)
+        {
+            return ReadIntParam(ref r, ints, "type")
+                && ReadFloatParam(ref r, floats, "intensity")
+                && ReadFloatParam(ref r, floats, "response")
+                && ReadPPtrParam(ref r, ptrs, "texture");
+        }
+        return false;
+    }
+
+    private static bool TryReadLensDistortionParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, float> floats,
+        Dictionary<string, NumericsVector4> vectors)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + 3x ClampedFloat(16) + center(Vec2 12) + scale(ClampedFloat 16) = 80B.
+        if (!hasDisplayName && r.Remaining == 80)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadClampedFloatParam8(ref r, floats, "intensity")
+                && ReadClampedFloatParam8(ref r, floats, "xMultiplier")
+                && ReadClampedFloatParam8(ref r, floats, "yMultiplier")
+                && ReadVector2Param(ref r, vectors, "center")
+                && ReadClampedFloatParam8(ref r, floats, "scale"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            vectors.Clear();
+        }
+
+        // HDRP 12-17: 3x 8B + Vec2(12) + 8B = 44B.
+        if (r.Remaining == 44)
+        {
+            return ReadFloatParam(ref r, floats, "intensity")
+                && ReadFloatParam(ref r, floats, "xMultiplier")
+                && ReadFloatParam(ref r, floats, "yMultiplier")
+                && ReadVector2Param(ref r, vectors, "center")
+                && ReadFloatParam(ref r, floats, "scale");
+        }
+        return false;
+    }
+
+    private static bool TryReadSplitToningParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, float> floats,
+        Dictionary<string, NumericsVector4> vectors)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + shadows(Color8 32) + highlights(Color8 32) + balance(ClampedFloat 16) = 84B.
+        if (!hasDisplayName && r.Remaining == 84)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadColorParam8(ref r, vectors, "shadows")
+                && ReadColorParam8(ref r, vectors, "highlights")
+                && ReadClampedFloatParam8(ref r, floats, "balance"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            vectors.Clear();
+        }
+
+        // HDRP 12-17: shadows(20) + highlights(20) + balance(8) = 48B.
+        if (r.Remaining == 48)
+        {
+            return ReadColorParam(ref r, vectors, "shadows")
+                && ReadColorParam(ref r, vectors, "highlights")
+                && ReadFloatParam(ref r, floats, "balance");
+        }
+        return false;
+    }
+
+    private static bool TryReadLiftGammaGainParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, NumericsVector4> vectors)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + 3x Vector4Parameter(20) = 64B.
+        if (!hasDisplayName && r.Remaining == 64)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadColorParam(ref r, vectors, "lift")
+                && ReadColorParam(ref r, vectors, "gamma")
+                && ReadColorParam(ref r, vectors, "gain"))
+            {
+                return true;
+            }
+            r.Position = start;
+            vectors.Clear();
+        }
+
+        return ReadColorParam(ref r, vectors, "lift")
+            && ReadColorParam(ref r, vectors, "gamma")
+            && ReadColorParam(ref r, vectors, "gain");
+    }
+
+    private static bool TryReadShadowsMidtonesHighlightsParams(
+        ref SpanReader r,
+        bool hasDisplayName,
+        Dictionary<string, float> floats,
+        Dictionary<string, NumericsVector4> vectors)
+    {
+        int start = r.Position;
+        // HDRP 10 (Unity 2020.3): m_AdvancedMode(4) + 3x Vector4Parameter(20) + 4x MinFloat(12) = 112B.
+        if (!hasDisplayName && r.Remaining == 112)
+        {
+            if (r.TryReadAlignedBool(out _) // m_AdvancedMode
+                && ReadColorParam(ref r, vectors, "shadows")
+                && ReadColorParam(ref r, vectors, "midtones")
+                && ReadColorParam(ref r, vectors, "highlights")
+                && ReadMinFloatParam8(ref r, floats, "shadowsStart")
+                && ReadMinFloatParam8(ref r, floats, "shadowsEnd")
+                && ReadMinFloatParam8(ref r, floats, "highlightsStart")
+                && ReadMinFloatParam8(ref r, floats, "highlightsEnd"))
+            {
+                return true;
+            }
+            r.Position = start;
+            floats.Clear();
+            vectors.Clear();
+        }
+
+        return ReadColorParam(ref r, vectors, "shadows")
+            && ReadColorParam(ref r, vectors, "midtones")
+            && ReadColorParam(ref r, vectors, "highlights")
+            && ReadFloatParam(ref r, floats, "shadowsStart")
+            && ReadFloatParam(ref r, floats, "shadowsEnd")
+            && ReadFloatParam(ref r, floats, "highlightsStart")
+            && ReadFloatParam(ref r, floats, "highlightsEnd");
+    }
+
     private static bool ReadFloatParam(ref SpanReader r, Dictionary<string, float> dst, string name)
     {
         if (!r.TryReadAlignedBool(out bool ov) || !r.TryReadFloat(out float val) || !float.IsFinite(val)) return false;
+        if (ov) dst[name] = val;
+        return true;
+    }
+
+    private static bool ReadMinFloatParam8(ref SpanReader r, Dictionary<string, float> dst, string name)
+    {
+        if (!r.TryReadAlignedBool(out bool ov) || !r.TryReadFloat(out float val) || !float.IsFinite(val)) return false;
+        if (!r.TryReadFloat(out float minVal) || !float.IsFinite(minVal)) return false;
+        if (ov) dst[name] = val;
+        return true;
+    }
+
+    private static bool ReadClampedFloatParam8(ref SpanReader r, Dictionary<string, float> dst, string name)
+    {
+        if (!r.TryReadAlignedBool(out bool ov) || !r.TryReadFloat(out float val) || !float.IsFinite(val)) return false;
+        if (!r.TryReadFloat(out float minVal) || !r.TryReadFloat(out float maxVal) || !float.IsFinite(minVal) || !float.IsFinite(maxVal)) return false;
         if (ov) dst[name] = val;
         return true;
     }
@@ -1424,10 +1939,32 @@ internal static class LegacySrpStrippedDecoders
         return true;
     }
 
+    private static bool ReadMinIntParam8(ref SpanReader r, Dictionary<string, int> dst, string name)
+    {
+        if (!r.TryReadAlignedBool(out bool ov) || !r.TryReadInt32(out int val) || !r.TryReadInt32(out _)) return false;
+        if (ov) dst[name] = val;
+        return true;
+    }
+
+    private static bool ReadClampedIntParam8(ref SpanReader r, Dictionary<string, int> dst, string name)
+    {
+        if (!r.TryReadAlignedBool(out bool ov) || !r.TryReadInt32(out int val) || !r.TryReadInt32(out _) || !r.TryReadInt32(out _)) return false;
+        if (ov) dst[name] = val;
+        return true;
+    }
+
     private static bool ReadBoolParam(ref SpanReader r, Dictionary<string, bool> dst, string name)
     {
         if (!r.TryReadAlignedBool(out bool ov) || !r.TryReadAlignedBool(out bool val)) return false;
         if (ov) dst[name] = val;
+        return true;
+    }
+
+    private static bool ReadVector2Param(ref SpanReader r, Dictionary<string, NumericsVector4> dst, string name)
+    {
+        if (!r.TryReadAlignedBool(out bool ov) || !r.TryReadFloat(out float x) || !r.TryReadFloat(out float y)) return false;
+        if (!float.IsFinite(x) || !float.IsFinite(y)) return false;
+        if (ov) dst[name] = new NumericsVector4(x, y, 0f, 0f);
         return true;
     }
 
@@ -1436,6 +1973,16 @@ internal static class LegacySrpStrippedDecoders
         if (!r.TryReadAlignedBool(out bool ov)) return false;
         if (!r.TryReadFloat(out float x) || !r.TryReadFloat(out float y) || !r.TryReadFloat(out float z) || !r.TryReadFloat(out float w)) return false;
         if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) || !float.IsFinite(w)) return false;
+        if (ov) dst[name] = new NumericsVector4(x, y, z, w);
+        return true;
+    }
+
+    private static bool ReadColorParam8(ref SpanReader r, Dictionary<string, NumericsVector4> dst, string name)
+    {
+        if (!r.TryReadAlignedBool(out bool ov)) return false;
+        if (!r.TryReadFloat(out float x) || !r.TryReadFloat(out float y) || !r.TryReadFloat(out float z) || !r.TryReadFloat(out float w)) return false;
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) || !float.IsFinite(w)) return false;
+        if (!r.TryReadAlignedBool(out _) || !r.TryReadAlignedBool(out _) || !r.TryReadAlignedBool(out _)) return false; // hdr, showAlpha, showEyeDropper
         if (ov) dst[name] = new NumericsVector4(x, y, z, w);
         return true;
     }
@@ -1622,6 +2169,32 @@ internal static class LegacySrpStrippedDecoders
             if (!TryReadInt32(out int count) || count < 0 || (long)count * 4 > Remaining) return false;
             Position += count * 4;
             return TrySkipAlignedString();
+        }
+
+        public bool TryReadScalableIntSettingStrict(out (int R0, int R1, int R2, int R3) res)
+        {
+            res = (256, 512, 1024, 2048);
+            if (!TryReadInt32(out int count) || count is <= 0 or > 16 || (long)count * 4 > Remaining) return false;
+            int r0 = 256, r1 = 512, r2 = 1024, r3 = 2048;
+            for (int i = 0; i < count; i++)
+            {
+                int v = BinaryPrimitives.ReadInt32LittleEndian(_data.Slice(Position, 4));
+                Position += 4;
+                if (v is <= 0 or > 65536) return false;
+                switch (i)
+                {
+                    case 0: r0 = v; break;
+                    case 1: r1 = v; break;
+                    case 2: r2 = v; break;
+                    case 3: r3 = v; break;
+                }
+            }
+            if (!TryReadInt32(out int idLen) || idLen is < 0 or > 256) return false;
+            int aligned = Align4(idLen);
+            if (aligned > Remaining) return false;
+            Position += aligned;
+            res = (r0, r1, r2, r3);
+            return true;
         }
 
         public bool TryReadScalableIntSetting(out (int R0, int R1, int R2, int R3) res)
