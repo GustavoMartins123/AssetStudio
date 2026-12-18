@@ -43,6 +43,7 @@ namespace AssetStudio.Modding
                 or ClassIDType.VideoClip
                 or ClassIDType.VideoPlayer
                 or ClassIDType.Shader
+                or ClassIDType.ComputeShader
                 or ClassIDType.Mesh
                 or ClassIDType.Material
                 or ClassIDType.TextAsset
@@ -152,7 +153,7 @@ namespace AssetStudio.Modding
         private static bool HasIndexedAssetName(ClassIDType type) =>
             type is ClassIDType.GameObject or ClassIDType.MonoBehaviour or ClassIDType.MonoScript
                 or ClassIDType.AnimationClip or ClassIDType.AnimatorController or ClassIDType.AnimatorOverrideController
-                or ClassIDType.AssetBundle or ClassIDType.AudioClip or ClassIDType.Avatar or ClassIDType.Cubemap
+                or ClassIDType.AssetBundle or ClassIDType.AudioClip or ClassIDType.Avatar or ClassIDType.ComputeShader or ClassIDType.Cubemap
                 or ClassIDType.Font or ClassIDType.LightProbes or ClassIDType.Material or ClassIDType.Mesh
                 or ClassIDType.MovieTexture or ClassIDType.Sprite or ClassIDType.SpriteAtlas or ClassIDType.TerrainData
                 or ClassIDType.TerrainLayer or ClassIDType.TextAsset or ClassIDType.Texture2D
@@ -521,6 +522,7 @@ namespace AssetStudio.Modding
                     assetItem.Name = AssetExportHelper.GetShaderName(m_Shader);
                     exportable = true;
                     break;
+                case ComputeShader _:
                 case Mesh _:
                 case Material _:
                 case TextAsset _:

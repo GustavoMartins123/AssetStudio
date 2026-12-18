@@ -81,6 +81,8 @@ public sealed class UnityProjectExportOptions
     public bool ExportMeshes { get; init; } = true;
     public bool ExportTextures { get; init; } = true;
     public bool ExportMaterials { get; init; } = true;
+    public bool ExportComputeShaders { get; init; } = true;
+    public bool IncludeComputeShaderDisassembly { get; init; } = false;
     public UnityProjectRenderPipelineMode TargetRenderPipeline { get; init; } = UnityProjectRenderPipelineMode.BuiltIn;
     public bool ExportMonoBehaviours { get; init; } = true;
     public bool ExportTerrains { get; init; } = true;
@@ -108,6 +110,7 @@ public sealed class UnityProjectExportOptions
     public bool RelativeManifestPaths { get; init; }
     public IReadOnlyList<Material> SelectedMaterials { get; init; } = [];
     public IReadOnlyList<Texture2D> SelectedTextures { get; init; } = [];
+    public IReadOnlyList<ComputeShader> SelectedComputeShaders { get; init; } = [];
 
     public int MaxTerrainGridResolution { get; init; } = TerrainMeshConverter.DefaultMaxGridResolution;
     public int MaxTerrainBakedTextureSize { get; init; } = TerrainMeshConverter.DefaultMaxBakedTextureSize;
@@ -279,6 +282,7 @@ public sealed class UnityProjectExportStatistics
     public int UniqueTextures { get; init; }
     public int UniqueSprites { get; init; }
     public int UniqueFonts { get; init; }
+    public int UniqueComputeShaders { get; init; }
     public int ColliderMeshesExported { get; init; }
     public int LodGroupsFiltered { get; init; }
     public int RenderersSkippedByLodFilter { get; init; }
@@ -310,6 +314,7 @@ public sealed class UnityProjectExportManifest
     public string EffectiveRenderPipeline { get; init; } = "BuiltIn";
     public UnityProjectMaterialPipelineSummary MaterialPipelineSummary { get; init; } = new();
     public List<UnityProjectShaderReference> ShadersReferenced { get; init; } = new();
+    public List<UnityProjectComputeShaderEntry> ComputeShaders { get; init; } = new();
     public List<UnityProjectScriptReference> ScriptsReferenced { get; init; } = new();
     public List<string> ResolvedDependencies { get; init; } = new();
     public List<string> MissingDependencies { get; init; } = new();
@@ -634,8 +639,9 @@ public sealed partial class UnityProjectExporterService
             CollectSceneGraph(rootGameObjects, state, cancellationToken);
             DiscoverSceneLevelExtendedAssets(rootGameObjects, state, cancellationToken);
             if ((!options.ExportMaterials && options.SelectedMaterials.Count > 0)
-                || (!options.ExportTextures && options.SelectedTextures.Count > 0))
-                throw new InvalidDataException("Selected materials or textures cannot be included with their export disabled.");
+                || (!options.ExportTextures && options.SelectedTextures.Count > 0)
+                || (!options.ExportComputeShaders && options.SelectedComputeShaders.Count > 0))
+                throw new InvalidDataException("Selected materials, textures, or compute shaders cannot be included with their export disabled.");
             foreach (var material in options.SelectedMaterials)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -646,6 +652,12 @@ public sealed partial class UnityProjectExporterService
                 cancellationToken.ThrowIfCancellationRequested();
                 RegisterTextureAsset(texture, false, state);
             }
+            foreach (var computeShader in options.SelectedComputeShaders)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RegisterComputeShaderAsset(computeShader, state);
+            }
+            DiscoverSceneLevelComputeShaders(rootGameObjects, state, cancellationToken);
             if (!isPrefabExport && options.ScriptSpawnAttachments is { Count: > 0 })
             {
                 AttachScriptSpawnedSubtrees(options.ScriptSpawnAttachments, state, cancellationToken);
@@ -733,6 +745,16 @@ public sealed partial class UnityProjectExporterService
 
             // Pass 2e1: Export extended assets (nested base Prefabs, NavMeshData, VFX Graph .vfx, UI Toolkit .asset/.uxml/.uss).
             ExportExtendedUnityAssets(state, assetsDir, texturesDir, meshesDir, materialsDir, cancellationToken);
+
+            // Pass 2e1b: Export ComputeShaders (.compute + .compute.meta + optional .disasm.txt).
+            if (options.ExportComputeShaders && state.ComputeShadersToExport.Count > 0)
+            {
+                progressCallback?.Invoke(73, 100, $"Exporting {state.ComputeShadersToExport.Count:N0} compute shader(s)...");
+                ExportComputeShaders(state, assetsDir, cancellationToken);
+                foreach (var computeShader in options.SelectedComputeShaders)
+                    if (!state.ComputeShadersByRef[computeShader].Exported)
+                        throw new InvalidDataException($"Cannot write selected compute shader '{computeShader.m_Name}' ({computeShader.m_PathID}).");
+            }
 
             // Pass 2e2: Optional Collider Auxiliary Meshes (Assets/Colliders/*.obj + .obj.meta).
             if (options.ExportColliders && options.ExportColliderAuxiliaryMeshes && state.ColliderAuxiliaryTargets.Count > 0)
@@ -916,7 +938,7 @@ public sealed partial class UnityProjectExporterService
                 InputPath = options.ScenePath ?? string.Empty,
                 OutputDirectory = rootDirFull,
                 Options = BuildExportOptionsDictionary(options),
-                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.Terrains + stats.ColliderMeshesExported + 1,
+                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.UniqueComputeShaders + stats.Terrains + stats.ColliderMeshesExported + 1,
                 SkippedCount = skippedCount,
                 PartialCount = partialCount,
                 FailedCount = failedCount,
@@ -1062,7 +1084,7 @@ public sealed partial class UnityProjectExporterService
         var stats = state != null ? BuildStatistics(state) : new UnityProjectExportStatistics();
         var (skippedCount, partialCount, failedCount) = ComputeDiagnosticOutcomeCounts(state, stats, diagnostics);
         var identity = ExportBuildIdentity.Resolve(typeof(UnityProjectExporterService).Assembly);
-        var exportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.Terrains + stats.ColliderMeshesExported;
+        var exportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.UniqueComputeShaders + stats.Terrains + stats.ColliderMeshesExported;
         var report = new ExportReport
         {
             Operation = isPrefabExport ? "UnityPrefabExport" : "UnityProjectExport",
@@ -1357,6 +1379,10 @@ public sealed partial class UnityProjectExporterService
         public Dictionary<AssetStudio.Object, ExportedUiToolkitAsset> UiToolkitAssetsByRef { get; } = new(ReferenceEqualityComparer.Instance);
         public List<ExportedUiToolkitAsset> UiToolkitAssetsToExport { get; } = new();
 
+        public Dictionary<(string FileName, long PathId), ExportedComputeShaderAsset> ComputeShadersByKey { get; } = new();
+        public Dictionary<AssetStudio.Object, ExportedComputeShaderAsset> ComputeShadersByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedComputeShaderAsset> ComputeShadersToExport { get; } = new();
+
         public List<UnityAdditiveSceneManifestEntry> AdditiveSceneEntries { get; } = new();
         public SortedDictionary<string, List<string>> SharedCrossSceneDependencies { get; } = new(StringComparer.Ordinal);
         public int? TotalAdditiveGameObjectsOverride { get; set; }
@@ -1374,6 +1400,7 @@ public sealed partial class UnityProjectExporterService
         public HashSet<string> UsedNavMeshFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedVfxFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedUiToolkitFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedComputeShaderFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public SortedSet<int> UsedLayers { get; } = new();
         public SortedSet<string> UsedCustomTags { get; } = new(StringComparer.Ordinal);
@@ -4189,6 +4216,7 @@ public sealed partial class UnityProjectExporterService
                 + state.TerrainHolesMasksExported,
             UniqueSprites = state.SpritesToExport.Count(static s => s.Exported),
             UniqueFonts = state.FontsToExport.Count(static f => f.Exported),
+            UniqueComputeShaders = state.ComputeShadersToExport.Count(static c => c.Exported),
             ColliderMeshesExported = state.ColliderMeshesExported,
             LodGroupsFiltered = state.LodGroupsFiltered,
             RenderersSkippedByLodFilter = state.RenderersSkippedByLodFilter
@@ -4323,6 +4351,7 @@ public sealed partial class UnityProjectExporterService
             EffectiveRenderPipeline = FormatRenderPipelineLabel(state.EffectiveRenderPipeline),
             MaterialPipelineSummary = BuildMaterialPipelineSummary(state),
             ShadersReferenced = shadersReferenced,
+            ComputeShaders = BuildComputeShaderManifestEntries(state),
             ScriptsReferenced = scriptsReferenced,
             ResolvedDependencies = options.ResolvedDependencies != null
                 ? options.ResolvedDependencies.Where(static d => !string.IsNullOrWhiteSpace(d)).OrderBy(static d => d, StringComparer.Ordinal).ToList()
@@ -4657,6 +4686,8 @@ public sealed partial class UnityProjectExporterService
             ["targetLodLevel"] = options.TargetLodLevel?.ToString(CultureInfo.InvariantCulture) ?? "all",
             ["exportMeshes"] = options.ExportMeshes.ToString(CultureInfo.InvariantCulture),
             ["exportMaterials"] = options.ExportMaterials.ToString(CultureInfo.InvariantCulture),
+            ["exportComputeShaders"] = options.ExportComputeShaders.ToString(CultureInfo.InvariantCulture),
+            ["includeComputeShaderDisassembly"] = options.IncludeComputeShaderDisassembly.ToString(CultureInfo.InvariantCulture),
             ["targetRenderPipeline"] = options.TargetRenderPipeline.ToString(),
             ["exportTextures"] = options.ExportTextures.ToString(CultureInfo.InvariantCulture),
             ["exportMonoBehaviours"] = options.ExportMonoBehaviours.ToString(CultureInfo.InvariantCulture),

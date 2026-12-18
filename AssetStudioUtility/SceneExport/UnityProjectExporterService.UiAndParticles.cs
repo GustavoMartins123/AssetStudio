@@ -457,6 +457,12 @@ public sealed partial class UnityProjectExporterService
             case Mesh mesh when state.Options.ExportMeshes:
                 RegisterMeshAsset(mesh, state);
                 break;
+            case ComputeShader computeShader when state.Options.ExportComputeShaders:
+                RegisterComputeShaderAsset(computeShader, state);
+                break;
+            case AssetStudio.Object rawObj when rawObj.type == ClassIDType.ComputeShader && state.Options.ExportComputeShaders:
+                RegisterComputeShaderAsset(rawObj, state);
+                break;
             case MonoBehaviour mb when state.Options.ExportUiComponents && (mb.m_GameObject == null || mb.m_GameObject.IsNull):
                 TryRegisterReferencedTmpScriptableAsset(mb, state);
                 break;

@@ -2279,6 +2279,16 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
+        if (state.ComputeShadersByKey.TryGetValue(key, out var computeAsset) && computeAsset.Exported)
+        {
+            sw.Write("{fileID: ");
+            WriteInvariant(sw, ComputeShaderMainObjectFileId);
+            sw.Write(", guid: ");
+            sw.Write(computeAsset.Guid);
+            sw.Write(", type: 3}");
+            return;
+        }
+
         string? resolvedTypeName = null;
         if (ownerFile != null)
         {
@@ -2353,6 +2363,15 @@ public sealed partial class UnityProjectExporterService
                     sw.Write(", guid: ");
                     sw.Write(uiByRef.Guid);
                     sw.Write(uiByRef.Kind == UiToolkitAssetKind.PanelSettings ? ", type: 2}" : ", type: 3}");
+                    return;
+                }
+                if (state.ComputeShadersByRef.TryGetValue(resolved, out var computeByRef) && computeByRef.Exported)
+                {
+                    sw.Write("{fileID: ");
+                    WriteInvariant(sw, ComputeShaderMainObjectFileId);
+                    sw.Write(", guid: ");
+                    sw.Write(computeByRef.Guid);
+                    sw.Write(", type: 3}");
                     return;
                 }
             }

@@ -1466,6 +1466,13 @@ public sealed partial class UnityProjectExporterService
             assetType = uiAsset.Kind == UiToolkitAssetKind.PanelSettings ? 2 : 3;
             return true;
         }
+        if (state.ComputeShadersByKey.TryGetValue(key, out var computeAsset))
+        {
+            unityFileId = ComputeShaderMainObjectFileId;
+            guid = computeAsset.Guid;
+            assetType = 3;
+            return true;
+        }
 
         return false;
     }
@@ -1520,6 +1527,8 @@ public sealed partial class UnityProjectExporterService
                     ExportMeshes = state.Options.ExportMeshes,
                     ExportMaterials = state.Options.ExportMaterials,
                     ExportTextures = state.Options.ExportTextures,
+                    ExportComputeShaders = state.Options.ExportComputeShaders,
+                    IncludeComputeShaderDisassembly = state.Options.IncludeComputeShaderDisassembly,
                     ExportMonoBehaviours = state.Options.ExportMonoBehaviours,
                     ExportColliders = state.Options.ExportColliders,
                     ExportUiComponents = state.Options.ExportUiComponents,
@@ -1548,6 +1557,7 @@ public sealed partial class UnityProjectExporterService
                 foreach (var n in state.UsedFontFileNames) subState.UsedFontFileNames.Add(n);
                 foreach (var n in state.UsedMeshFileNames) subState.UsedMeshFileNames.Add(n);
                 foreach (var n in state.UsedMaterialFileNames) subState.UsedMaterialFileNames.Add(n);
+                foreach (var n in state.UsedComputeShaderFileNames) subState.UsedComputeShaderFileNames.Add(n);
                 foreach (var kv in state.TexturesByRef) subState.TexturesByRef[kv.Key] = kv.Value;
                 foreach (var kv in state.TexturesByKey) subState.TexturesByKey[kv.Key] = kv.Value;
                 foreach (var kv in state.SpritesByRef) subState.SpritesByRef[kv.Key] = kv.Value;
@@ -1568,6 +1578,8 @@ public sealed partial class UnityProjectExporterService
                 foreach (var kv in state.VfxAssetsByRef) subState.VfxAssetsByRef[kv.Key] = kv.Value;
                 foreach (var kv in state.UiToolkitAssetsByKey) subState.UiToolkitAssetsByKey[kv.Key] = kv.Value;
                 foreach (var kv in state.UiToolkitAssetsByRef) subState.UiToolkitAssetsByRef[kv.Key] = kv.Value;
+                foreach (var kv in state.ComputeShadersByKey) subState.ComputeShadersByKey[kv.Key] = kv.Value;
+                foreach (var kv in state.ComputeShadersByRef) subState.ComputeShadersByRef[kv.Key] = kv.Value;
 
                 CollectSceneGraph(new[] { baseRoot }, subState, cancellationToken);
 
@@ -1625,6 +1637,17 @@ public sealed partial class UnityProjectExporterService
                         state.MaterialsByRef[mat.Material] = mat;
                         if (mat.Material.m_PathID != 0) state.MaterialsByKey[(mat.Material.assetsFile?.fileName ?? string.Empty, mat.Material.m_PathID)] = mat;
                         state.MaterialsToExport.Add(mat);
+                    }
+                }
+                if (subState.Options.ExportComputeShaders && subState.ComputeShadersToExport.Count > 0)
+                {
+                    ExportComputeShaders(subState, assetsDir, cancellationToken);
+                    foreach (var cs in subState.ComputeShadersToExport)
+                    {
+                        state.UsedComputeShaderFileNames.Add(cs.SafeName);
+                        state.ComputeShadersByRef[cs.SourceObject] = cs;
+                        if (cs.SourceObject.m_PathID != 0) state.ComputeShadersByKey[(cs.SourceObject.assetsFile?.fileName ?? string.Empty, cs.SourceObject.m_PathID)] = cs;
+                        state.ComputeShadersToExport.Add(cs);
                     }
                 }
 
@@ -4171,6 +4194,7 @@ public sealed partial class UnityProjectExporterService
                 state.ResetForNextAdditiveScene();
                 CollectSceneGraph(desc.RootGameObjects, state, cancellationToken);
                 DiscoverSceneLevelExtendedAssets(desc.RootGameObjects, state, cancellationToken);
+                DiscoverSceneLevelComputeShaders(desc.RootGameObjects, state, cancellationToken);
                 if (desc.PrefabInstances is { Count: > 0 })
                 {
                     for (int p = 0; p < desc.PrefabInstances.Count; p++)
@@ -4246,6 +4270,18 @@ public sealed partial class UnityProjectExporterService
                 ExportMaterials(state, materialsDir, cancellationToken);
             }
             ExportExtendedUnityAssets(state, assetsDir, texturesDir, meshesDir, materialsDir, cancellationToken);
+            if (options.ExportComputeShaders)
+            {
+                foreach (var computeShader in options.SelectedComputeShaders)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    RegisterComputeShaderAsset(computeShader, state);
+                }
+                if (state.ComputeShadersToExport.Count > 0)
+                {
+                    ExportComputeShaders(state, assetsDir, cancellationToken);
+                }
+            }
             if (options.ExportColliders && options.ExportColliderAuxiliaryMeshes && state.ColliderAuxiliaryTargets.Count > 0)
             {
                 ExportColliderAuxiliaryMeshes(state, assetsDir, cancellationToken);
@@ -4405,7 +4441,7 @@ public sealed partial class UnityProjectExporterService
                 InputPath = options.ScenePath ?? string.Empty,
                 OutputDirectory = rootDirFull,
                 Options = BuildExportOptionsDictionary(options),
-                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + sceneSnapshots.Count,
+                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueComputeShaders + sceneSnapshots.Count,
                 SkippedCount = skippedCount,
                 PartialCount = partialCount,
                 FailedCount = failedCount,

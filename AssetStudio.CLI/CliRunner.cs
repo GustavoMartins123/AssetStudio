@@ -122,7 +122,8 @@ namespace AssetStudio.CLI
                     || CliProfileCommands.TryPrintCommandHelp(command, stdout)
                     || CliRecipeRunner.TryPrintCommandHelp(command, stdout)
                     || CliTransactionalEditCommands.TryPrintCommandHelp(command, stdout)
-                    || CliDiagnosticReportCommands.TryPrintCommandHelp(command, stdout))
+                    || CliDiagnosticReportCommands.TryPrintCommandHelp(command, stdout)
+                    || CliComputeShaderCommands.TryPrintCommandHelp(command, subArgs, stdout))
                 {
                     return ExitSuccess;
                 }
@@ -241,6 +242,11 @@ namespace AssetStudio.CLI
             AmbientTypeTreeSchemaPaths.Value = typeTreeSchemaPaths;
             try
             {
+                if (CliComputeShaderCommands.TryDispatch(command, subArgs, stdout, stderr, useDecompressionCache, cancellationToken, out int computeExitCode))
+                {
+                    return computeExitCode;
+                }
+
                 return command.ToLowerInvariant() switch
                 {
                     "scan" => RunScan(subArgs, stdout, stderr, cancellationToken),
@@ -1598,6 +1604,7 @@ namespace AssetStudio.CLI
             CliRecipeRunner.WriteUsageSummary(writer);
             CliTransactionalEditCommands.WriteUsageSummary(writer);
             CliDiagnosticReportCommands.WriteUsageSummary(writer);
+            CliComputeShaderCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI --help | -h | --version");
             writer.WriteLine($"  AssetStudio.CLI {CliUpdateCommand.Usage}");
             writer.WriteLine($"  AssetStudio.CLI {CliSceneExport.Usage}");

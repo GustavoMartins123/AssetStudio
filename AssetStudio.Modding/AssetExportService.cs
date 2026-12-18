@@ -1303,6 +1303,7 @@ namespace AssetStudio.Modding
                 Texture2D => ".tex",
                 TextAsset => GetTextAssetExtension(asset, options),
                 Shader => ".shader",
+                ComputeShader => ".compute",
                 Font font => AssetExportHelper.GetFontExtension(font),
                 MovieTexture => ".ogv",
                 VideoClip m_VideoClip when !string.IsNullOrEmpty(m_VideoClip.m_OriginalPath) => SanitizeExtension(Path.GetExtension(m_VideoClip.m_OriginalPath), ".mp4"),
@@ -2058,6 +2059,7 @@ namespace AssetStudio.Modding
                 or ClassIDType.AnimationClip
                 or ClassIDType.TextAsset
                 or ClassIDType.Shader
+                or ClassIDType.ComputeShader
                 or ClassIDType.Font
                 or ClassIDType.MonoScript
                 or ClassIDType.MonoBehaviour
@@ -2294,6 +2296,10 @@ namespace AssetStudio.Modding
                         return true;
                     });
 
+                case ComputeShader m_ComputeShader:
+                    return ExportFile(fileName, ".compute", path =>
+                        ExportComputeShaderToFile(m_ComputeShader, path, cancellationToken: cancellationToken));
+
                 case Font m_Font:
                 {
                     if (m_Font.m_FontData == null || m_Font.m_FontData.Length == 0) return false;
@@ -2381,6 +2387,64 @@ namespace AssetStudio.Modding
         }
 
         public static bool ExportMeshToObj(Mesh mesh, string objPath) => AssetExportHelper.ExportMeshToObj(mesh, objPath);
+
+        public static bool ExportComputeShaderToFile(
+            AssetStudio.Object computeShader,
+            string path,
+            ComputeShaderExportOptions? exportOptions = null,
+            bool writeDisassemblyCompanion = false,
+            ComputeShaderRenderer? filterRenderer = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(computeShader);
+            cancellationToken.ThrowIfCancellationRequested();
+            SafePathValidator.ValidateWritableOutputFilePath(path);
+
+            var parentDir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            var report = ComputeShaderInspector.TryInspect(computeShader);
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            var effectiveOptions = exportOptions ?? (filterRenderer.HasValue
+                ? ComputeShaderExportOptions.Default with { PreferredRenderer = filterRenderer }
+                : ComputeShaderExportOptions.Default);
+
+            try
+            {
+                using (var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024))
+                using (var writer = new StreamWriter(file, utf8NoBom, 64 * 1024) { NewLine = "\n" })
+                {
+                    ComputeShaderExporter.WriteReconstructedComputeShader(writer, report, effectiveOptions, cancellationToken);
+                }
+
+                if (writeDisassemblyCompanion)
+                {
+                    string disasmPath = Path.ChangeExtension(path, ".disasm.txt");
+                    SafePathValidator.ValidateWritableOutputFilePath(disasmPath);
+                    try
+                    {
+                        using var disasmFile = new FileStream(disasmPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
+                        using var disasmWriter = new StreamWriter(disasmFile, utf8NoBom, 64 * 1024) { NewLine = "\n" };
+                        ComputeShaderExporter.WriteDisassembly(disasmWriter, report, filterRenderer, cancellationToken);
+                    }
+                    catch
+                    {
+                        TryDeletePartialExport(disasmPath);
+                        throw;
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                TryDeletePartialExport(path);
+                throw;
+            }
+        }
 
         public static string GetModelFileExtension(ExportOptionsState? exportOptions)
             => ModelExporter.GetModelFileExtension(exportOptions?.ModelFormat ?? ModelExportFormat.Glb);

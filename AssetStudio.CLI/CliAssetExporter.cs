@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Threading;
 
 namespace AssetStudio.CLI
 {
@@ -54,6 +56,56 @@ namespace AssetStudio.CLI
                 default:
                     format = default;
                     return false;
+            }
+        }
+
+        public static bool ExportComputeShader(
+            ComputeShader computeShader,
+            string outputPath,
+            ComputeShaderExportOptions? options = null,
+            bool writeDisassemblyCompanion = false,
+            ComputeShaderRenderer? filterRenderer = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(computeShader);
+            cancellationToken.ThrowIfCancellationRequested();
+            SafePathValidator.ValidateWritableOutputFilePath(outputPath);
+
+            var parentDir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            var report = ComputeShaderInspector.TryInspect(computeShader);
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            var effectiveOptions = options ?? (filterRenderer.HasValue
+                ? ComputeShaderExportOptions.Default with { PreferredRenderer = filterRenderer }
+                : ComputeShaderExportOptions.Default);
+
+            try
+            {
+                using (var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024))
+                using (var sw = new StreamWriter(fs, utf8NoBom, 64 * 1024) { NewLine = "\n" })
+                {
+                    ComputeShaderExporter.WriteReconstructedComputeShader(sw, report, effectiveOptions, cancellationToken);
+                }
+
+                if (writeDisassemblyCompanion)
+                {
+                    string disasmPath = Path.ChangeExtension(outputPath, ".disasm.txt");
+                    SafePathValidator.ValidateWritableOutputFilePath(disasmPath);
+                    using var disasmFs = new FileStream(disasmPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
+                    using var disasmSw = new StreamWriter(disasmFs, utf8NoBom, 64 * 1024) { NewLine = "\n" };
+                    ComputeShaderExporter.WriteDisassembly(disasmSw, report, filterRenderer, cancellationToken);
+                }
+
+                return true;
+            }
+            catch
+            {
+                AssetExportService.TryDeletePartialExport(outputPath);
+                throw;
             }
         }
 
@@ -116,6 +168,9 @@ namespace AssetStudio.CLI
                     break;
                 case VideoClip clip:
                     AddStreamError(clip.m_ExternalResources?.m_Source, "VideoClip has no embedded or streamed media data.", "MissingStreamedResource");
+                    break;
+                case ComputeShader:
+                    Add("ComputeShaderExportSkipped", $"ComputeShader '{item.Name}' produced no exported output.");
                     break;
                 case MonoBehaviour behaviour:
                 {
