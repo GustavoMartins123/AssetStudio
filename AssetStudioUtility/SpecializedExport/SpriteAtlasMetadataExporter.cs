@@ -1,6 +1,9 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 
@@ -43,6 +46,14 @@ namespace AssetStudio.SpecializedExport
         Vec3Data Position,
         Vec4Data Rotation);
 
+    public sealed record SpriteAtlasPageDescriptor(
+        int PageIndex,
+        int? Width,
+        int? Height,
+        string? Format,
+        SpriteTextureReference Texture,
+        int SpriteCount);
+
     public sealed class SpriteStructuredDescriptor
     {
         public string Name { get; set; } = string.Empty;
@@ -68,6 +79,9 @@ namespace AssetStudio.SpecializedExport
         public IReadOnlyList<SpriteBoneDescriptor> Bones { get; set; } = Array.Empty<SpriteBoneDescriptor>();
         public IReadOnlyList<string> AtlasTags { get; set; } = Array.Empty<string>();
         public string? AtlasName { get; set; }
+        public int? AtlasPageIndex { get; set; }
+        public string? ExportedImageFile { get; set; }
+        public string? ExportedImageSha256 { get; set; }
     }
 
     public sealed class SpriteAtlasStructuredDocument
@@ -79,12 +93,16 @@ namespace AssetStudio.SpecializedExport
         public bool IsVariant { get; set; }
         public int PackedSpriteCount { get; set; }
         public int RenderDataCount { get; set; }
+        public IReadOnlyList<float> ScaleVariants { get; set; } = Array.Empty<float>();
         public IReadOnlyList<SpriteTextureReference> AtlasTextures { get; set; } = Array.Empty<SpriteTextureReference>();
+        public IReadOnlyList<SpriteAtlasPageDescriptor> AtlasPages { get; set; } = Array.Empty<SpriteAtlasPageDescriptor>();
         public IReadOnlyList<SpriteStructuredDescriptor> Sprites { get; set; } = Array.Empty<SpriteStructuredDescriptor>();
     }
 
     public static class SpriteAtlasStructuredExporter
     {
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
         public static SpriteStructuredDescriptor ExtractSprite(Sprite sprite, SpriteAtlas? fallbackAtlas = null)
         {
             ArgumentNullException.ThrowIfNull(sprite);
@@ -166,7 +184,7 @@ namespace AssetStudio.SpecializedExport
                     var ring = new Vec2Data[shape.Length];
                     for (int j = 0; j < shape.Length; j++)
                     {
-                        ring[j] = new Vec2Data(shape[j].X, shape[j].Y);
+                        ring[j] = new Vec2Data(SafeFloat(shape[j].X), SafeFloat(shape[j].Y));
                     }
                     physicsShapes.Add(ring);
                 }
@@ -189,7 +207,7 @@ namespace AssetStudio.SpecializedExport
                         var poly = new Vec2Data[tri.Length];
                         for (int j = 0; j < tri.Length; j++)
                         {
-                            poly[j] = new Vec2Data(tri[j].X, tri[j].Y);
+                            poly[j] = new Vec2Data(SafeFloat(tri[j].X), SafeFloat(tri[j].Y));
                         }
                         meshPolygons.Add(poly);
                     }
@@ -210,9 +228,9 @@ namespace AssetStudio.SpecializedExport
                     bones.Add(new SpriteBoneDescriptor(
                         b.name ?? string.Empty,
                         b.parentId,
-                        b.length,
-                        new Vec3Data(b.position.X, b.position.Y, b.position.Z),
-                        new Vec4Data(b.rotation.X, b.rotation.Y, b.rotation.Z, b.rotation.W)));
+                        SafeFloat(b.length),
+                        new Vec3Data(SafeFloat(b.position.X), SafeFloat(b.position.Y), SafeFloat(b.position.Z)),
+                        new Vec4Data(SafeFloat(b.rotation.X), SafeFloat(b.rotation.Y), SafeFloat(b.rotation.Z), SafeFloat(b.rotation.W))));
                 }
             }
 
@@ -235,25 +253,25 @@ namespace AssetStudio.SpecializedExport
                 PathId = sprite.m_PathID,
                 SourceFile = sprite.assetsFile?.fileName ?? string.Empty,
                 Rect = sprite.m_Rect != null
-                    ? new Rect2DData(sprite.m_Rect.x, sprite.m_Rect.y, sprite.m_Rect.width, sprite.m_Rect.height)
+                    ? new Rect2DData(SafeFloat(sprite.m_Rect.x), SafeFloat(sprite.m_Rect.y), SafeFloat(sprite.m_Rect.width), SafeFloat(sprite.m_Rect.height))
                     : new Rect2DData(0f, 0f, 0f, 0f),
                 TextureRect = texRect != null
-                    ? new Rect2DData(texRect.x, texRect.y, texRect.width, texRect.height)
+                    ? new Rect2DData(SafeFloat(texRect.x), SafeFloat(texRect.y), SafeFloat(texRect.width), SafeFloat(texRect.height))
                     : new Rect2DData(0f, 0f, 0f, 0f),
-                TextureRectOffset = new Vec2Data(texRectOffset.X, texRectOffset.Y),
-                AtlasRectOffset = new Vec2Data(atlasRectOffset.X, atlasRectOffset.Y),
-                Pivot = new Vec2Data(sprite.m_Pivot.X, sprite.m_Pivot.Y),
-                Border = new SpriteBorderData(sprite.m_Border.X, sprite.m_Border.Y, sprite.m_Border.Z, sprite.m_Border.W),
-                PixelsPerUnit = sprite.m_PixelsToUnits,
+                TextureRectOffset = new Vec2Data(SafeFloat(texRectOffset.X), SafeFloat(texRectOffset.Y)),
+                AtlasRectOffset = new Vec2Data(SafeFloat(atlasRectOffset.X), SafeFloat(atlasRectOffset.Y)),
+                Pivot = new Vec2Data(SafeFloat(sprite.m_Pivot.X, 0.5f), SafeFloat(sprite.m_Pivot.Y, 0.5f)),
+                Border = new SpriteBorderData(SafeFloat(sprite.m_Border.X), SafeFloat(sprite.m_Border.Y), SafeFloat(sprite.m_Border.Z), SafeFloat(sprite.m_Border.W)),
+                PixelsPerUnit = SafeFloat(sprite.m_PixelsToUnits),
                 Extrude = sprite.m_Extrude,
                 IsPolygon = sprite.m_IsPolygon,
-                DownscaleMultiplier = downscale,
-                UvTransform = new Vec4Data(uvTransform.X, uvTransform.Y, uvTransform.Z, uvTransform.W),
+                DownscaleMultiplier = SafeFloat(downscale, 1f),
+                UvTransform = new Vec4Data(SafeFloat(uvTransform.X), SafeFloat(uvTransform.Y), SafeFloat(uvTransform.Z), SafeFloat(uvTransform.W)),
                 Packing = new SpritePackingData(
-                    Packed: settings != null && settings.packed == 1,
-                    PackingMode: settings != null ? settings.packingMode.ToString() : string.Empty,
-                    PackingRotation: settings != null ? settings.packingRotation.ToString() : string.Empty,
-                    MeshType: settings != null ? settings.meshType.ToString() : string.Empty),
+                    Packed: settings != null && settings.packed != 0,
+                    PackingMode: settings != null ? settings.packingMode.ToString() : SpritePackingMode.Rectangle.ToString(),
+                    PackingRotation: settings != null ? settings.packingRotation.ToString() : SpritePackingRotation.None.ToString(),
+                    MeshType: settings != null ? settings.meshType.ToString() : SpriteMeshType.FullRect.ToString()),
                 TextureReference = textureRef,
                 AlphaTextureReference = alphaRef,
                 SecondaryTextures = secondaryList,
@@ -265,18 +283,29 @@ namespace AssetStudio.SpecializedExport
             };
         }
 
-        public static SpriteAtlasStructuredDocument ExtractAtlas(SpriteAtlas atlas)
+        public static SpriteAtlasStructuredDocument ExtractAtlas(SpriteAtlas atlas, IReadOnlyList<Sprite>? resolvedSprites = null)
         {
             ArgumentNullException.ThrowIfNull(atlas);
 
             var sprites = new List<SpriteStructuredDescriptor>();
             var textureByKey = new Dictionary<(int FileId, long PathId), SpriteTextureReference>();
+            var scaleSet = new SortedSet<float>();
 
             if (atlas.m_RenderDataMap != null)
             {
                 foreach (var entry in atlas.m_RenderDataMap.Values)
                 {
-                    if (entry?.texture != null)
+                    if (entry == null)
+                    {
+                        continue;
+                    }
+
+                    if (float.IsFinite(entry.downscaleMultiplier) && entry.downscaleMultiplier > 0f)
+                    {
+                        scaleSet.Add(entry.downscaleMultiplier);
+                    }
+
+                    if (entry.texture != null)
                     {
                         var texRef = BuildTextureReference(entry.texture);
                         if (texRef != null && (texRef.FileId != 0 || texRef.PathId != 0))
@@ -287,19 +316,26 @@ namespace AssetStudio.SpecializedExport
                 }
             }
 
-            if (atlas.m_PackedSprites != null)
+            var seen = new HashSet<Sprite>(ReferenceEqualityComparer.Instance);
+            if (resolvedSprites != null)
+            {
+                for (int i = 0; i < resolvedSprites.Count; i++)
+                {
+                    var sprite = resolvedSprites[i];
+                    if (sprite != null && seen.Add(sprite))
+                    {
+                        AddSpriteToCollection(sprite, atlas, sprites, textureByKey, scaleSet);
+                    }
+                }
+            }
+            else if (atlas.m_PackedSprites != null)
             {
                 for (int i = 0; i < atlas.m_PackedSprites.Length; i++)
                 {
                     var pptr = atlas.m_PackedSprites[i];
-                    if (pptr != null && pptr.TryGet(out var sprite) && sprite != null)
+                    if (pptr != null && pptr.TryGet(out var sprite) && sprite != null && seen.Add(sprite))
                     {
-                        var descriptor = ExtractSprite(sprite, atlas);
-                        sprites.Add(descriptor);
-                        if (descriptor.TextureReference != null && (descriptor.TextureReference.FileId != 0 || descriptor.TextureReference.PathId != 0))
-                        {
-                            textureByKey[(descriptor.TextureReference.FileId, descriptor.TextureReference.PathId)] = descriptor.TextureReference;
-                        }
+                        AddSpriteToCollection(sprite, atlas, sprites, textureByKey, scaleSet);
                     }
                 }
             }
@@ -317,6 +353,41 @@ namespace AssetStudio.SpecializedExport
                 return cmp != 0 ? cmp : a.PathId.CompareTo(b.PathId);
             });
 
+            var pageIndexByKey = new Dictionary<(int FileId, long PathId), int>(atlasTextures.Count);
+            var pageSpriteCounts = new int[atlasTextures.Count];
+            for (int i = 0; i < atlasTextures.Count; i++)
+            {
+                pageIndexByKey[(atlasTextures[i].FileId, atlasTextures[i].PathId)] = i;
+            }
+
+            for (int i = 0; i < sprites.Count; i++)
+            {
+                var tex = sprites[i].TextureReference;
+                if (tex != null && pageIndexByKey.TryGetValue((tex.FileId, tex.PathId), out int pageIdx))
+                {
+                    sprites[i].AtlasPageIndex = pageIdx;
+                    pageSpriteCounts[pageIdx]++;
+                }
+            }
+
+            var atlasPages = new List<SpriteAtlasPageDescriptor>(atlasTextures.Count);
+            for (int i = 0; i < atlasTextures.Count; i++)
+            {
+                var tex = atlasTextures[i];
+                atlasPages.Add(new SpriteAtlasPageDescriptor(
+                    PageIndex: i,
+                    Width: tex.Width,
+                    Height: tex.Height,
+                    Format: tex.Format,
+                    Texture: tex,
+                    SpriteCount: pageSpriteCounts[i]));
+            }
+
+            if (scaleSet.Count == 0)
+            {
+                scaleSet.Add(1f);
+            }
+
             return new SpriteAtlasStructuredDocument
             {
                 SchemaVersion = 1,
@@ -324,11 +395,32 @@ namespace AssetStudio.SpecializedExport
                 PathId = atlas.m_PathID,
                 SourceFile = atlas.assetsFile?.fileName ?? string.Empty,
                 IsVariant = atlas.m_IsVariant,
-                PackedSpriteCount = atlas.m_PackedSprites?.Length ?? 0,
+                PackedSpriteCount = atlas.m_PackedSprites?.Length ?? sprites.Count,
                 RenderDataCount = atlas.m_RenderDataMap?.Count ?? 0,
+                ScaleVariants = scaleSet.ToArray(),
                 AtlasTextures = atlasTextures,
+                AtlasPages = atlasPages,
                 Sprites = sprites
             };
+        }
+
+        private static void AddSpriteToCollection(
+            Sprite sprite,
+            SpriteAtlas atlas,
+            List<SpriteStructuredDescriptor> sprites,
+            Dictionary<(int FileId, long PathId), SpriteTextureReference> textureByKey,
+            SortedSet<float> scaleSet)
+        {
+            var descriptor = ExtractSprite(sprite, atlas);
+            sprites.Add(descriptor);
+            if (float.IsFinite(descriptor.DownscaleMultiplier) && descriptor.DownscaleMultiplier > 0f)
+            {
+                scaleSet.Add(descriptor.DownscaleMultiplier);
+            }
+            if (descriptor.TextureReference != null && (descriptor.TextureReference.FileId != 0 || descriptor.TextureReference.PathId != 0))
+            {
+                textureByKey[(descriptor.TextureReference.FileId, descriptor.TextureReference.PathId)] = descriptor.TextureReference;
+            }
         }
 
         public static string SerializeToJson(SpriteAtlasStructuredDocument document, bool indented = true)
@@ -345,25 +437,261 @@ namespace AssetStudio.SpecializedExport
                 JsonSerializer.Serialize(descriptor, indented ? SpecializedExportJson.Indented : SpecializedExportJson.Compact));
         }
 
+        public static void WriteAtlasJson(Stream stream, SpriteAtlasStructuredDocument document, bool indented = true)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            ArgumentNullException.ThrowIfNull(document);
+            JsonSerializer.Serialize(stream, document, indented ? SpecializedExportJson.Indented : SpecializedExportJson.Compact);
+        }
+
+        public static void WriteSpriteJson(Stream stream, SpriteStructuredDescriptor descriptor, bool indented = true)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            ArgumentNullException.ThrowIfNull(descriptor);
+            JsonSerializer.Serialize(stream, descriptor, indented ? SpecializedExportJson.Indented : SpecializedExportJson.Compact);
+        }
+
+        public static void WriteAtlasCsv(TextWriter writer, SpriteAtlasStructuredDocument document)
+        {
+            ArgumentNullException.ThrowIfNull(writer);
+            ArgumentNullException.ThrowIfNull(document);
+            WriteSpritesCsv(writer, document.Sprites);
+        }
+
+        public static void WriteSpritesCsv(TextWriter writer, IReadOnlyList<SpriteStructuredDescriptor> sprites)
+        {
+            ArgumentNullException.ThrowIfNull(writer);
+            ArgumentNullException.ThrowIfNull(sprites);
+
+            writer.Write("name,pathId,sourceFile,atlasName,pageIndex,rectX,rectY,rectW,rectH,texRectX,texRectY,texRectW,texRectH,pivotX,pivotY,borderL,borderB,borderR,borderT,pixelsPerUnit,extrude,isPolygon,downscaleMultiplier,packed,packingMode,packingRotation,meshType,textureName,textureWidth,textureHeight,textureFormat,hasAlphaTexture,secondaryTextureCount,physicsShapeCount,meshPolygonCount,boneCount,exportedImageFile,exportedImageSha256\n");
+
+            for (int i = 0; i < sprites.Count; i++)
+            {
+                var s = sprites[i];
+                WriteCsvCell(writer, s.Name); writer.Write(',');
+                writer.Write(s.PathId.ToString(CultureInfo.InvariantCulture)); writer.Write(',');
+                WriteCsvCell(writer, s.SourceFile); writer.Write(',');
+                WriteCsvCell(writer, s.AtlasName ?? string.Empty); writer.Write(',');
+                writer.Write(s.AtlasPageIndex.HasValue ? s.AtlasPageIndex.Value.ToString(CultureInfo.InvariantCulture) : string.Empty); writer.Write(',');
+                WriteFloat(writer, s.Rect.X); writer.Write(',');
+                WriteFloat(writer, s.Rect.Y); writer.Write(',');
+                WriteFloat(writer, s.Rect.Width); writer.Write(',');
+                WriteFloat(writer, s.Rect.Height); writer.Write(',');
+                WriteFloat(writer, s.TextureRect.X); writer.Write(',');
+                WriteFloat(writer, s.TextureRect.Y); writer.Write(',');
+                WriteFloat(writer, s.TextureRect.Width); writer.Write(',');
+                WriteFloat(writer, s.TextureRect.Height); writer.Write(',');
+                WriteFloat(writer, s.Pivot.X); writer.Write(',');
+                WriteFloat(writer, s.Pivot.Y); writer.Write(',');
+                WriteFloat(writer, s.Border.Left); writer.Write(',');
+                WriteFloat(writer, s.Border.Bottom); writer.Write(',');
+                WriteFloat(writer, s.Border.Right); writer.Write(',');
+                WriteFloat(writer, s.Border.Top); writer.Write(',');
+                WriteFloat(writer, s.PixelsPerUnit); writer.Write(',');
+                writer.Write(s.Extrude.ToString(CultureInfo.InvariantCulture)); writer.Write(',');
+                writer.Write(s.IsPolygon ? "true" : "false"); writer.Write(',');
+                WriteFloat(writer, s.DownscaleMultiplier); writer.Write(',');
+                writer.Write(s.Packing.Packed ? "true" : "false"); writer.Write(',');
+                WriteCsvCell(writer, s.Packing.PackingMode); writer.Write(',');
+                WriteCsvCell(writer, s.Packing.PackingRotation); writer.Write(',');
+                WriteCsvCell(writer, s.Packing.MeshType); writer.Write(',');
+                WriteCsvCell(writer, s.TextureReference?.Name ?? string.Empty); writer.Write(',');
+                writer.Write(s.TextureReference?.Width?.ToString(CultureInfo.InvariantCulture) ?? string.Empty); writer.Write(',');
+                writer.Write(s.TextureReference?.Height?.ToString(CultureInfo.InvariantCulture) ?? string.Empty); writer.Write(',');
+                WriteCsvCell(writer, s.TextureReference?.Format ?? string.Empty); writer.Write(',');
+                writer.Write(s.AlphaTextureReference != null ? "true" : "false"); writer.Write(',');
+                writer.Write(s.SecondaryTextures.Count.ToString(CultureInfo.InvariantCulture)); writer.Write(',');
+                writer.Write(s.PhysicsShapes.Count.ToString(CultureInfo.InvariantCulture)); writer.Write(',');
+                writer.Write(s.MeshPolygons.Count.ToString(CultureInfo.InvariantCulture)); writer.Write(',');
+                writer.Write(s.Bones.Count.ToString(CultureInfo.InvariantCulture)); writer.Write(',');
+                WriteCsvCell(writer, s.ExportedImageFile ?? string.Empty); writer.Write(',');
+                WriteCsvCell(writer, s.ExportedImageSha256 ?? string.Empty);
+                writer.Write('\n');
+            }
+        }
+
+        /// <summary>
+        /// Streams a TexturePacker-compatible JSON Hash atlas descriptor directly to <paramref name="stream"/>.
+        /// </summary>
+        public static void WriteTexturePackerJsonHash(
+            Stream stream,
+            SpriteAtlasStructuredDocument document,
+            bool indented = true)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            ArgumentNullException.ThrowIfNull(document);
+
+            using var json = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = indented });
+            json.WriteStartObject();
+            json.WritePropertyName("frames");
+            json.WriteStartObject();
+
+            var usedKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < document.Sprites.Count; i++)
+            {
+                var sp = document.Sprites[i];
+                string baseKey = !string.IsNullOrWhiteSpace(sp.ExportedImageFile)
+                    ? sp.ExportedImageFile!
+                    : (!string.IsNullOrWhiteSpace(sp.Name) ? sp.Name : $"sprite_{sp.PathId}");
+                string frameKey = baseKey;
+                if (!usedKeys.Add(frameKey))
+                {
+                    frameKey = $"{baseKey}#{sp.PathId}";
+                    int dup = 2;
+                    while (!usedKeys.Add(frameKey))
+                    {
+                        frameKey = $"{baseKey}#{sp.PathId}_{dup}";
+                        dup++;
+                    }
+                }
+
+                bool rotated = !string.IsNullOrEmpty(sp.Packing.PackingRotation)
+                    && !string.Equals(sp.Packing.PackingRotation, SpritePackingRotation.None.ToString(), StringComparison.OrdinalIgnoreCase);
+                bool trimmed = MathF.Abs(sp.Rect.Width - sp.TextureRect.Width) > 0.01f
+                    || MathF.Abs(sp.Rect.Height - sp.TextureRect.Height) > 0.01f
+                    || MathF.Abs(sp.TextureRectOffset.X) > 0.01f
+                    || MathF.Abs(sp.TextureRectOffset.Y) > 0.01f;
+
+                json.WritePropertyName(frameKey);
+                json.WriteStartObject();
+
+                json.WritePropertyName("frame");
+                json.WriteStartObject();
+                json.WriteNumber("x", SafeFloat(sp.TextureRect.X));
+                json.WriteNumber("y", SafeFloat(sp.TextureRect.Y));
+                json.WriteNumber("w", SafeFloat(sp.TextureRect.Width));
+                json.WriteNumber("h", SafeFloat(sp.TextureRect.Height));
+                json.WriteEndObject();
+
+                json.WriteBoolean("rotated", rotated);
+                json.WriteBoolean("trimmed", trimmed);
+
+                json.WritePropertyName("spriteSourceSize");
+                json.WriteStartObject();
+                json.WriteNumber("x", SafeFloat(sp.TextureRectOffset.X));
+                json.WriteNumber("y", SafeFloat(sp.TextureRectOffset.Y));
+                json.WriteNumber("w", SafeFloat(sp.TextureRect.Width));
+                json.WriteNumber("h", SafeFloat(sp.TextureRect.Height));
+                json.WriteEndObject();
+
+                json.WritePropertyName("sourceSize");
+                json.WriteStartObject();
+                json.WriteNumber("w", SafeFloat(sp.Rect.Width));
+                json.WriteNumber("h", SafeFloat(sp.Rect.Height));
+                json.WriteEndObject();
+
+                json.WritePropertyName("pivot");
+                json.WriteStartObject();
+                json.WriteNumber("x", SafeFloat(sp.Pivot.X, 0.5f));
+                json.WriteNumber("y", SafeFloat(sp.Pivot.Y, 0.5f));
+                json.WriteEndObject();
+
+                json.WritePropertyName("borders");
+                json.WriteStartObject();
+                json.WriteNumber("left", SafeFloat(sp.Border.Left));
+                json.WriteNumber("bottom", SafeFloat(sp.Border.Bottom));
+                json.WriteNumber("right", SafeFloat(sp.Border.Right));
+                json.WriteNumber("top", SafeFloat(sp.Border.Top));
+                json.WriteEndObject();
+
+                if (sp.AtlasPageIndex.HasValue)
+                {
+                    json.WriteNumber("pageIndex", sp.AtlasPageIndex.Value);
+                }
+
+                json.WriteEndObject();
+            }
+
+            json.WriteEndObject(); // frames
+
+            var primaryTex = document.AtlasTextures.Count > 0 ? document.AtlasTextures[0] : null;
+            float primaryScale = document.ScaleVariants.Count > 0 ? document.ScaleVariants[0] : 1f;
+
+            json.WritePropertyName("meta");
+            json.WriteStartObject();
+            json.WriteString("app", "AssetStudio");
+            json.WriteString("version", ExportBuildIdentity.Resolve(typeof(SpriteAtlasStructuredExporter).Assembly).DisplayVersion);
+            json.WriteString("atlasName", document.AtlasName);
+            json.WriteString("image", primaryTex?.Name ?? document.AtlasName);
+            json.WriteString("format", primaryTex?.Format ?? "RGBA32");
+            json.WritePropertyName("size");
+            json.WriteStartObject();
+            json.WriteNumber("w", primaryTex?.Width ?? 0);
+            json.WriteNumber("h", primaryTex?.Height ?? 0);
+            json.WriteEndObject();
+            json.WriteString("scale", primaryScale.ToString("0.####", CultureInfo.InvariantCulture));
+            json.WriteBoolean("isVariant", document.IsVariant);
+            json.WriteNumber("pageCount", document.AtlasPages.Count);
+            json.WriteEndObject(); // meta
+
+            json.WriteEndObject();
+            json.Flush();
+        }
+
         public static string ExportAtlasJson(SpriteAtlas atlas, string outputPath, bool indented = true)
         {
             ArgumentNullException.ThrowIfNull(atlas);
-            string fullPath = Path.GetFullPath(outputPath);
-            string? dir = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
             var doc = ExtractAtlas(atlas);
-            string json = SerializeToJson(doc, indented);
-            File.WriteAllText(fullPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            return fullPath;
+            return ExportAtlasJson(doc, outputPath, indented);
+        }
+
+        public static string ExportAtlasJson(SpriteAtlasStructuredDocument document, string outputPath, bool indented = true)
+        {
+            ArgumentNullException.ThrowIfNull(document);
+            return WriteAtomicFile(outputPath, stream => WriteAtlasJson(stream, document, indented));
         }
 
         public static string ExportSpriteJson(Sprite sprite, string outputPath, bool indented = true)
         {
             ArgumentNullException.ThrowIfNull(sprite);
+            var descriptor = ExtractSprite(sprite);
+            return ExportSpriteJson(descriptor, outputPath, indented);
+        }
+
+        public static string ExportSpriteJson(SpriteStructuredDescriptor descriptor, string outputPath, bool indented = true)
+        {
+            ArgumentNullException.ThrowIfNull(descriptor);
+            return WriteAtomicFile(outputPath, stream => WriteSpriteJson(stream, descriptor, indented));
+        }
+
+        public static string ExportAtlasCsv(SpriteAtlas atlas, string outputPath)
+        {
+            ArgumentNullException.ThrowIfNull(atlas);
+            var doc = ExtractAtlas(atlas);
+            return ExportAtlasCsv(doc, outputPath);
+        }
+
+        public static string ExportAtlasCsv(SpriteAtlasStructuredDocument document, string outputPath)
+        {
+            ArgumentNullException.ThrowIfNull(document);
+            return WriteAtomicFile(outputPath, stream =>
+            {
+                using var sw = new StreamWriter(stream, Utf8NoBom, 64 * 1024, leaveOpen: true) { NewLine = "\n" };
+                WriteAtlasCsv(sw, document);
+                sw.Flush();
+            });
+        }
+
+        public static string ExportTexturePackerJsonHash(SpriteAtlas atlas, string outputPath, bool indented = true)
+        {
+            ArgumentNullException.ThrowIfNull(atlas);
+            var doc = ExtractAtlas(atlas);
+            return ExportTexturePackerJsonHash(doc, outputPath, indented);
+        }
+
+        public static string ExportTexturePackerJsonHash(SpriteAtlasStructuredDocument document, string outputPath, bool indented = true)
+        {
+            ArgumentNullException.ThrowIfNull(document);
+            return WriteAtomicFile(outputPath, stream => WriteTexturePackerJsonHash(stream, document, indented));
+        }
+
+        private static string WriteAtomicFile(string outputPath, Action<Stream> writeAction)
+        {
+            if (string.IsNullOrWhiteSpace(outputPath))
+            {
+                throw new ArgumentException("Output path cannot be empty.", nameof(outputPath));
+            }
+
             string fullPath = Path.GetFullPath(outputPath);
             string? dir = Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrEmpty(dir))
@@ -371,11 +699,71 @@ namespace AssetStudio.SpecializedExport
                 Directory.CreateDirectory(dir);
             }
 
-            var descriptor = ExtractSprite(sprite);
-            string json = SerializeToJson(descriptor, indented);
-            File.WriteAllText(fullPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            return fullPath;
+            string tmpPath = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+                {
+                    writeAction(fs);
+                    fs.Flush();
+                }
+
+                File.Move(tmpPath, fullPath, overwrite: true);
+                return fullPath;
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch
+                {
+                }
+                throw;
+            }
         }
+
+        private static void WriteFloat(TextWriter writer, float value)
+        {
+            writer.Write(SafeFloat(value).ToString("0.######", CultureInfo.InvariantCulture));
+        }
+
+        private static void WriteCsvCell(TextWriter writer, string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return;
+            }
+
+            bool needsQuotes = value.IndexOfAny([',', '"', '\r', '\n']) >= 0;
+            if (!needsQuotes)
+            {
+                writer.Write(value);
+                return;
+            }
+
+            writer.Write('"');
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c == '"')
+                {
+                    writer.Write("\"\"");
+                }
+                else
+                {
+                    writer.Write(c);
+                }
+            }
+            writer.Write('"');
+        }
+
+        private static float SafeFloat(float value, float fallback = 0f) =>
+            float.IsFinite(value) ? value : fallback;
 
         private static SpriteTextureReference? BuildTextureReference(PPtr<Texture2D>? pptr)
         {

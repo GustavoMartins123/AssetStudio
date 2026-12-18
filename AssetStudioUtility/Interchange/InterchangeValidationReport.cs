@@ -104,10 +104,13 @@ namespace AssetStudio.Interchange
         public GltfExportStatistics? GltfStats { get; init; }
         public GltfValidationResult? GltfValidation { get; init; }
         public FbxValidationResult? FbxValidation { get; init; }
+        public UsdValidationResult? UsdValidation { get; init; }
+        public UsdCapabilityAssessment? UsdAssessment { get; init; }
 
         public bool IsValid =>
             (GltfValidation == null || GltfValidation.IsValid)
-            && (FbxValidation == null || FbxValidation.IsValid);
+            && (FbxValidation == null || FbxValidation.IsValid)
+            && (UsdValidation == null || UsdValidation.IsValid);
 
         public bool HasFormatLosses
         {

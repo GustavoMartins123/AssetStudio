@@ -139,16 +139,46 @@ namespace AssetStudio.Interchange
             var sourceSummary = Summarize(imported);
             var losses = new List<InterchangeLossEntry>();
 
-            var adapted = BuildAdaptedView(
-                imported,
-                profile,
-                effectiveConvention,
-                selectedFramePaths,
-                selectedClipIndices,
-                losses);
+            bool isUsd = profile.Format == ModelExportFormat.Usda || profile.Format == ModelExportFormat.Usdz;
+            UsdCapabilityAssessment? usdAssessment = null;
+            IImported exportSource;
+            InterchangeAssetSummary exportedSummary;
 
-            var exportedSummary = Summarize(adapted);
-            CollectPreExportLosses(imported, profile, effectiveConvention, losses);
+            if (isUsd && (selectedFramePaths == null || selectedFramePaths.Count == 0) && selectedClipIndices == null)
+            {
+                // Avoid materializing or cloning flat mesh buffers when exporting full scene directly to USDA/USDZ.
+                exportSource = imported;
+                exportedSummary = sourceSummary;
+                usdAssessment = UsdCapabilityEvaluator.Evaluate(imported, profile.Format == ModelExportFormat.Usdz ? "USDZ" : "USDA");
+                losses.AddRange(usdAssessment.ExpectedLosses);
+            }
+            else
+            {
+                var adapted = BuildAdaptedView(
+                    imported,
+                    profile,
+                    effectiveConvention,
+                    selectedFramePaths,
+                    selectedClipIndices,
+                    losses);
+
+                exportedSummary = Summarize(adapted);
+                if (isUsd)
+                {
+                    usdAssessment = UsdCapabilityEvaluator.Evaluate(adapted, profile.Format == ModelExportFormat.Usdz ? "USDZ" : "USDA");
+                    losses.AddRange(usdAssessment.ExpectedLosses);
+                }
+                else
+                {
+                    CollectPreExportLosses(imported, profile, effectiveConvention, losses);
+                }
+
+                exportSource = adapted;
+                if (profile.CombineMeshes && adapted.MeshList.Count > 1)
+                {
+                    exportSource = ModelConverter.CreateCombinedView(adapted) ?? adapted;
+                }
+            }
 
             var dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrEmpty(dir))
@@ -159,12 +189,7 @@ namespace AssetStudio.Interchange
             GltfExportStatistics? gltfStats = null;
             GltfValidationResult? gltfValidation = null;
             FbxValidationResult? fbxValidation = null;
-
-            IImported exportSource = adapted;
-            if (profile.CombineMeshes && adapted.MeshList.Count > 1)
-            {
-                exportSource = ModelConverter.CreateCombinedView(adapted) ?? adapted;
-            }
+            UsdValidationResult? usdValidation = null;
 
             if (profile.Format == ModelExportFormat.Glb || profile.Format == ModelExportFormat.Gltf)
             {
@@ -187,6 +212,30 @@ namespace AssetStudio.Interchange
                     gltfValidation = binary
                         ? Gltf2StructuralValidator.ValidateGlbFile(outputPath)
                         : Gltf2StructuralValidator.ValidateGltfFile(outputPath);
+                }
+            }
+            else if (isUsd)
+            {
+                var usdOpts = profile.UsdOptions?.Clone() ?? new UsdExportOptions();
+                usdOpts.UpAxis = effectiveConvention.UpAxis;
+                usdOpts.ScaleFactor = effectiveConvention.EffectivePositionScale;
+                usdOpts.IncludeVertexColors = profile.IncludeVertexColors && usdOpts.IncludeVertexColors;
+                usdOpts.MaxUvChannels = Math.Clamp(profile.MaxUvChannels, 0, 8);
+
+                if (profile.Format == ModelExportFormat.Usdz)
+                {
+                    UsdzPackageWriter.ExportFile(exportSource, outputPath, usdOpts);
+                }
+                else
+                {
+                    UsdaWriter.ExportFile(exportSource, outputPath, usdOpts);
+                }
+
+                if (profile.ValidateOutput)
+                {
+                    usdValidation = profile.Format == ModelExportFormat.Usdz
+                        ? UsdFormatValidator.ValidateUsdzFile(outputPath)
+                        : UsdFormatValidator.ValidateUsdaFile(outputPath);
                 }
             }
             else
@@ -216,15 +265,25 @@ namespace AssetStudio.Interchange
                 }
             }
 
-            byte[] outputBytes = File.Exists(outputPath) ? File.ReadAllBytes(outputPath) : Array.Empty<byte>();
-            string sha256Hex = Convert.ToHexString(SHA256.HashData(outputBytes));
+            long outputBytes = 0;
+            string sha256Hex = string.Empty;
+            if (File.Exists(outputPath))
+            {
+                outputBytes = new FileInfo(outputPath).Length;
+                using var hashStream = new FileStream(outputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
+                sha256Hex = Convert.ToHexString(SHA256.HashData(hashStream));
+            }
+            else
+            {
+                sha256Hex = Convert.ToHexString(SHA256.HashData(ReadOnlySpan<byte>.Empty));
+            }
 
             return new InterchangeExportReport
             {
                 ProfileName = profile.Name,
                 Format = profile.Format,
                 OutputPath = outputPath,
-                OutputBytes = outputBytes.LongLength,
+                OutputBytes = outputBytes,
                 Sha256Hex = sha256Hex,
                 CoordinateConvention = effectiveConvention,
                 SourceSummary = sourceSummary,
@@ -232,7 +291,9 @@ namespace AssetStudio.Interchange
                 Losses = losses,
                 GltfStats = gltfStats,
                 GltfValidation = gltfValidation,
-                FbxValidation = fbxValidation
+                FbxValidation = fbxValidation,
+                UsdValidation = usdValidation,
+                UsdAssessment = usdAssessment
             };
         }
 
@@ -259,7 +320,7 @@ namespace AssetStudio.Interchange
                     var mesh = imported.MeshList[i];
                     if (mesh == null) continue;
 
-                    vertexCount += mesh.VertexList?.Count ?? 0;
+                    vertexCount += mesh.EffectiveVertexCount;
                     if (mesh.hasNormal) hasNormals = true;
                     if (mesh.hasTangent) hasTangents = true;
                     if (mesh.hasColor) hasVertexColors = true;
@@ -274,7 +335,16 @@ namespace AssetStudio.Interchange
                         if (uvCount > maxUvChannels) maxUvChannels = uvCount;
                     }
 
-                    if (mesh.SubmeshList != null)
+                    var flatSubs = mesh.GetFlatSubmeshes();
+                    if (flatSubs != null)
+                    {
+                        submeshCount += flatSubs.Length;
+                        for (int s = 0; s < flatSubs.Length; s++)
+                        {
+                            triangleCount += (flatSubs[s]?.IndexCount ?? 0) / 3;
+                        }
+                    }
+                    else if (mesh.SubmeshList != null)
                     {
                         submeshCount += mesh.SubmeshList.Count;
                         for (int s = 0; s < mesh.SubmeshList.Count; s++)
@@ -933,7 +1003,7 @@ namespace AssetStudio.Interchange
             List<InterchangeLossEntry> losses)
         {
             bool isFbx = profile.Format == ModelExportFormat.Fbx;
-            bool isGltf = !isFbx;
+            bool isGltf = profile.Format == ModelExportFormat.Glb || profile.Format == ModelExportFormat.Gltf;
 
             if (source.MeshList != null)
             {

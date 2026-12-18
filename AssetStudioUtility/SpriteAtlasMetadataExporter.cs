@@ -1,10 +1,14 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using AssetStudio.SpecializedExport;
 
 namespace AssetStudio
 {
@@ -29,28 +33,40 @@ namespace AssetStudio
         public Vector2Metadata Pivot { get; set; } = new(0.5f, 0.5f);
         public float PixelsPerUnit { get; set; }
         public uint Extrude { get; set; }
+        public bool IsPolygon { get; set; }
         public bool Packed { get; set; }
         public string PackingMode { get; set; } = string.Empty;
         public string PackingRotation { get; set; } = string.Empty;
         public string MeshType { get; set; } = string.Empty;
         public float DownscaleMultiplier { get; set; }
+        public Vec4Data UvTransform { get; set; } = new(0f, 0f, 0f, 0f);
+        public SpriteTextureReference? TextureReference { get; set; }
+        public SpriteTextureReference? AlphaTextureReference { get; set; }
         public bool HasAlphaTexture { get; set; }
         public IReadOnlyList<SecondaryTextureMetadata> SecondaryTextures { get; set; } = Array.Empty<SecondaryTextureMetadata>();
+        public IReadOnlyList<IReadOnlyList<Vec2Data>> PhysicsShapes { get; set; } = Array.Empty<IReadOnlyList<Vec2Data>>();
+        public IReadOnlyList<IReadOnlyList<Vec2Data>> MeshPolygons { get; set; } = Array.Empty<IReadOnlyList<Vec2Data>>();
+        public IReadOnlyList<SpriteBoneDescriptor> Bones { get; set; } = Array.Empty<SpriteBoneDescriptor>();
         public string? AtlasName { get; set; }
+        public int? AtlasPageIndex { get; set; }
         public IReadOnlyList<string> AtlasTags { get; set; } = Array.Empty<string>();
         public int PhysicsShapeCount { get; set; }
         public int BoneCount { get; set; }
         public string? ExportedImageFile { get; set; }
+        public string? ExportedImageSha256 { get; set; }
     }
 
     public sealed class SpriteAtlasManifest
     {
+        public int SchemaVersion { get; set; } = 1;
         public string AtlasName { get; set; } = string.Empty;
         public long PathId { get; set; }
         public string SourceFile { get; set; } = string.Empty;
         public bool IsVariant { get; set; }
         public int PackedSpriteCount { get; set; }
         public int RenderDataCount { get; set; }
+        public IReadOnlyList<float> ScaleVariants { get; set; } = Array.Empty<float>();
+        public IReadOnlyList<SpriteAtlasPageDescriptor> AtlasPages { get; set; } = Array.Empty<SpriteAtlasPageDescriptor>();
         public List<SpriteMetadataRecord> Sprites { get; set; } = new();
     }
 
@@ -62,6 +78,9 @@ namespace AssetStudio
         public bool DrawBoundsAndNineSliceOverlay { get; set; }
         public bool ExportImages { get; set; } = true;
         public bool ExportManifestJson { get; set; } = true;
+        public bool ExportCsv { get; set; }
+        public bool ExportTexturePackerJson { get; set; }
+        public bool ComputeImageChecksums { get; set; } = true;
         public int WebpQuality { get; set; } = 90;
         public bool WebpLossless { get; set; }
     }
@@ -71,6 +90,8 @@ namespace AssetStudio
         public string AtlasName { get; init; } = string.Empty;
         public string OutputDirectory { get; init; } = string.Empty;
         public string? ManifestPath { get; init; }
+        public string? CsvPath { get; init; }
+        public string? TexturePackerJsonPath { get; init; }
         public int TotalSprites { get; init; }
         public int ExportedImages { get; init; }
         public int FailedImages { get; init; }
@@ -81,6 +102,8 @@ namespace AssetStudio
 
     public static class SpriteAtlasMetadataExporter
     {
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
         private static readonly JsonSerializerOptions IndentedJsonOptions = new()
         {
             WriteIndented = true,
@@ -105,95 +128,85 @@ namespace AssetStudio
 
         private static SpriteMetadataRecord ExtractSpriteMetadataCore(Sprite sprite, SpriteAtlas? fallbackAtlas)
         {
-            SpriteAtlas? atlas = null;
-            if (sprite.m_SpriteAtlas != null)
+            var structured = SpriteAtlasStructuredExporter.ExtractSprite(sprite, fallbackAtlas);
+            return FromStructuredDescriptor(structured, sprite, fallbackAtlas);
+        }
+
+        private static SpriteMetadataRecord FromStructuredDescriptor(
+            SpriteStructuredDescriptor structured,
+            Sprite? sprite = null,
+            SpriteAtlas? fallbackAtlas = null)
+        {
+            bool hasAlphaTexture = structured.AlphaTextureReference != null;
+            if (!hasAlphaTexture && sprite != null)
             {
-                sprite.m_SpriteAtlas.TryGet(out atlas);
-            }
-            atlas ??= fallbackAtlas;
-
-            SpriteAtlasData? atlasData = null;
-            if (atlas?.m_RenderDataMap != null)
-            {
-                atlas.m_RenderDataMap.TryGetValue(sprite.m_RenderDataKey, out atlasData);
-            }
-
-            Rectf? texRect = atlasData?.textureRect ?? sprite.m_RD?.textureRect;
-            Vector2 texRectOffset = atlasData != null ? atlasData.textureRectOffset : (sprite.m_RD?.textureRectOffset ?? Vector2.Zero);
-            Vector2 atlasRectOffset = atlasData != null ? atlasData.atlasRectOffset : (sprite.m_RD?.atlasRectOffset ?? Vector2.Zero);
-            float downscaleMultiplier = atlasData != null ? atlasData.downscaleMultiplier : (sprite.m_RD?.downscaleMultiplier ?? 1f);
-            SpriteSettings? settings = atlasData?.settingsRaw ?? sprite.m_RD?.settingsRaw;
-
-            PPtr<Texture2D>? directAlphaPtr = atlasData?.alphaTexture ?? sprite.m_RD?.alphaTexture;
-            SecondarySpriteTexture[]? primarySecondary = atlasData?.secondaryTextures;
-            SecondarySpriteTexture[]? rdSecondary = sprite.m_RD?.secondaryTextures;
-            SecondarySpriteTexture[]? effectiveSecondary = (primarySecondary != null && primarySecondary.Length > 0)
-                ? primarySecondary
-                : rdSecondary;
-
-            bool hasAlphaTexture = HasAlphaMaskReference(directAlphaPtr, primarySecondary, rdSecondary);
-
-            var secondaryList = new List<SecondaryTextureMetadata>();
-            if (effectiveSecondary != null)
-            {
-                for (int i = 0; i < effectiveSecondary.Length; i++)
+                SpriteAtlas? atlas = null;
+                sprite.m_SpriteAtlas?.TryGet(out atlas);
+                atlas ??= fallbackAtlas;
+                SpriteAtlasData? atlasData = null;
+                if (atlas?.m_RenderDataMap != null)
                 {
-                    var sec = effectiveSecondary[i];
-                    if (sec == null)
+                    atlas.m_RenderDataMap.TryGetValue(sprite.m_RenderDataKey, out atlasData);
+                }
+                hasAlphaTexture = HasAlphaMaskReference(
+                    atlasData?.alphaTexture ?? sprite.m_RD?.alphaTexture,
+                    atlasData?.secondaryTextures,
+                    sprite.m_RD?.secondaryTextures);
+            }
+            else if (!hasAlphaTexture && structured.SecondaryTextures.Count > 0)
+            {
+                for (int i = 0; i < structured.SecondaryTextures.Count; i++)
+                {
+                    var sec = structured.SecondaryTextures[i];
+                    if (SpriteHelper.IsSecondaryAlphaTextureName(sec.Name) && (sec.FileId != 0 || sec.PathId != 0))
                     {
-                        continue;
+                        hasAlphaTexture = true;
+                        break;
                     }
-
-                    string? secTexName = null;
-                    long secPathId = 0;
-                    if (sec.texture != null)
-                    {
-                        secPathId = sec.texture.m_PathID;
-                        if (sec.texture.TryGet(out var secTex) && secTex != null)
-                        {
-                            secTexName = secTex.m_Name;
-                        }
-                    }
-
-                    secondaryList.Add(new SecondaryTextureMetadata(
-                        Name: sec.name ?? string.Empty,
-                        TextureName: secTexName,
-                        TexturePathId: secPathId));
                 }
             }
 
-            string[] atlasTags = sprite.m_AtlasTags != null && sprite.m_AtlasTags.Length > 0
-                ? (string[])sprite.m_AtlasTags.Clone()
-                : Array.Empty<string>();
+            var secondaryList = new SecondaryTextureMetadata[structured.SecondaryTextures.Count];
+            for (int i = 0; i < structured.SecondaryTextures.Count; i++)
+            {
+                var s = structured.SecondaryTextures[i];
+                secondaryList[i] = new SecondaryTextureMetadata(s.Name, s.TextureName, s.PathId);
+            }
 
             return new SpriteMetadataRecord
             {
-                Name = sprite.m_Name ?? string.Empty,
-                PathId = sprite.m_PathID,
-                SourceFile = sprite.assetsFile?.fileName ?? string.Empty,
-                Rect = ToRectMetadata(sprite.m_Rect),
-                TextureRect = ToRectMetadata(texRect),
-                TextureRectOffset = ToVector2Metadata(texRectOffset),
-                AtlasRectOffset = ToVector2Metadata(atlasRectOffset),
-                Border = new SpriteBorderMetadata(
-                    Left: SafeFloat(sprite.m_Border.X),
-                    Bottom: SafeFloat(sprite.m_Border.Y),
-                    Right: SafeFloat(sprite.m_Border.Z),
-                    Top: SafeFloat(sprite.m_Border.W)),
-                Pivot = ToVector2Metadata(sprite.m_Pivot),
-                PixelsPerUnit = SafeFloat(sprite.m_PixelsToUnits),
-                Extrude = sprite.m_Extrude,
-                Packed = settings != null && settings.packed != 0,
-                PackingMode = settings != null ? settings.packingMode.ToString() : SpritePackingMode.Rectangle.ToString(),
-                PackingRotation = settings != null ? settings.packingRotation.ToString() : SpritePackingRotation.None.ToString(),
-                MeshType = settings != null ? settings.meshType.ToString() : SpriteMeshType.FullRect.ToString(),
-                DownscaleMultiplier = SafeFloat(downscaleMultiplier),
+                Name = structured.Name,
+                PathId = structured.PathId,
+                SourceFile = structured.SourceFile,
+                Rect = new RectMetadata(structured.Rect.X, structured.Rect.Y, structured.Rect.Width, structured.Rect.Height),
+                TextureRect = new RectMetadata(structured.TextureRect.X, structured.TextureRect.Y, structured.TextureRect.Width, structured.TextureRect.Height),
+                TextureRectOffset = new Vector2Metadata(structured.TextureRectOffset.X, structured.TextureRectOffset.Y),
+                AtlasRectOffset = new Vector2Metadata(structured.AtlasRectOffset.X, structured.AtlasRectOffset.Y),
+                Border = new SpriteBorderMetadata(structured.Border.Left, structured.Border.Bottom, structured.Border.Right, structured.Border.Top),
+                Pivot = new Vector2Metadata(structured.Pivot.X, structured.Pivot.Y),
+                PixelsPerUnit = structured.PixelsPerUnit,
+                Extrude = structured.Extrude,
+                IsPolygon = structured.IsPolygon,
+                Packed = structured.Packing.Packed,
+                PackingMode = structured.Packing.PackingMode,
+                PackingRotation = structured.Packing.PackingRotation,
+                MeshType = structured.Packing.MeshType,
+                DownscaleMultiplier = structured.DownscaleMultiplier,
+                UvTransform = structured.UvTransform,
+                TextureReference = structured.TextureReference,
+                AlphaTextureReference = structured.AlphaTextureReference,
                 HasAlphaTexture = hasAlphaTexture,
                 SecondaryTextures = secondaryList,
-                AtlasName = atlas?.m_Name,
-                AtlasTags = atlasTags,
-                PhysicsShapeCount = sprite.m_PhysicsShape?.Length ?? 0,
-                BoneCount = sprite.m_Bones?.Length ?? 0
+                PhysicsShapes = structured.PhysicsShapes,
+                MeshPolygons = structured.MeshPolygons,
+                Bones = structured.Bones,
+                AtlasName = structured.AtlasName,
+                AtlasPageIndex = structured.AtlasPageIndex,
+                AtlasTags = structured.AtlasTags,
+                PhysicsShapeCount = structured.PhysicsShapes.Count,
+                BoneCount = structured.Bones.Count,
+                ExportedImageFile = structured.ExportedImageFile,
+                ExportedImageSha256 = structured.ExportedImageSha256
             };
         }
 
@@ -203,21 +216,33 @@ namespace AssetStudio
         {
             ArgumentNullException.ThrowIfNull(atlas);
 
+            var structuredDoc = SpriteAtlasStructuredExporter.ExtractAtlas(atlas, resolvedSprites);
             var sprites = CollectSprites(atlas, resolvedSprites);
-            var records = new List<SpriteMetadataRecord>(sprites.Count);
+            var spriteByPathId = new Dictionary<long, Sprite>(sprites.Count);
             for (int i = 0; i < sprites.Count; i++)
             {
-                records.Add(ExtractSpriteMetadataCore(sprites[i], atlas));
+                spriteByPathId.TryAdd(sprites[i].m_PathID, sprites[i]);
+            }
+
+            var records = new List<SpriteMetadataRecord>(structuredDoc.Sprites.Count);
+            for (int i = 0; i < structuredDoc.Sprites.Count; i++)
+            {
+                var sd = structuredDoc.Sprites[i];
+                spriteByPathId.TryGetValue(sd.PathId, out var spriteObj);
+                records.Add(FromStructuredDescriptor(sd, spriteObj, atlas));
             }
 
             return new SpriteAtlasManifest
             {
-                AtlasName = atlas.m_Name ?? string.Empty,
-                PathId = atlas.m_PathID,
-                SourceFile = atlas.assetsFile?.fileName ?? string.Empty,
-                IsVariant = atlas.m_IsVariant,
-                PackedSpriteCount = atlas.m_PackedSprites?.Length ?? sprites.Count,
-                RenderDataCount = atlas.m_RenderDataMap?.Count ?? 0,
+                SchemaVersion = structuredDoc.SchemaVersion,
+                AtlasName = structuredDoc.AtlasName,
+                PathId = structuredDoc.PathId,
+                SourceFile = structuredDoc.SourceFile,
+                IsVariant = structuredDoc.IsVariant,
+                PackedSpriteCount = structuredDoc.PackedSpriteCount,
+                RenderDataCount = structuredDoc.RenderDataCount,
+                ScaleVariants = structuredDoc.ScaleVariants,
+                AtlasPages = structuredDoc.AtlasPages,
                 Sprites = records
             };
         }
@@ -251,14 +276,24 @@ namespace AssetStudio
             string safeAtlasName = TextureMipmapService.SanitizeFileNameStrict(rawAtlasName, $"SpriteAtlas_{atlas.m_PathID}");
 
             var sprites = CollectSprites(atlas, resolvedSprites);
+            var structuredDoc = SpriteAtlasStructuredExporter.ExtractAtlas(atlas, sprites);
+            var structuredByPathId = new Dictionary<long, SpriteStructuredDescriptor>(structuredDoc.Sprites.Count);
+            for (int i = 0; i < structuredDoc.Sprites.Count; i++)
+            {
+                structuredByPathId.TryAdd(structuredDoc.Sprites[i].PathId, structuredDoc.Sprites[i]);
+            }
+
             var manifest = new SpriteAtlasManifest
             {
+                SchemaVersion = structuredDoc.SchemaVersion,
                 AtlasName = atlas.m_Name ?? string.Empty,
                 PathId = atlas.m_PathID,
                 SourceFile = atlas.assetsFile?.fileName ?? string.Empty,
                 IsVariant = atlas.m_IsVariant,
                 PackedSpriteCount = atlas.m_PackedSprites?.Length ?? sprites.Count,
                 RenderDataCount = atlas.m_RenderDataMap?.Count ?? 0,
+                ScaleVariants = structuredDoc.ScaleVariants,
+                AtlasPages = structuredDoc.AtlasPages,
                 Sprites = new List<SpriteMetadataRecord>(sprites.Count)
             };
 
@@ -280,7 +315,12 @@ namespace AssetStudio
             {
                 ct.ThrowIfCancellationRequested();
                 var sprite = sprites[i];
-                var record = ExtractSpriteMetadataCore(sprite, atlas);
+                if (!structuredByPathId.TryGetValue(sprite.m_PathID, out var structuredDesc))
+                {
+                    structuredDesc = SpriteAtlasStructuredExporter.ExtractSprite(sprite, atlas);
+                }
+
+                var record = FromStructuredDescriptor(structuredDesc, sprite, atlas);
 
                 if (options.ExportImages)
                 {
@@ -295,12 +335,34 @@ namespace AssetStudio
                             string fileName = AllocateUniqueFileName(baseName, imageExt, sprite.m_PathID, usedFileNames);
                             string targetPath = TextureMipmapService.CombineConfinedPath(fullOutputDir, fileName);
 
-                            using (var fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                            string tmpPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                            string? imageSha256 = null;
+                            try
                             {
-                                bitmap.WriteToStream(fs, options.ImageFormat, options.WebpQuality, options.WebpLossless);
+                                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+                                {
+                                    bitmap.WriteToStream(fs, options.ImageFormat, options.WebpQuality, options.WebpLossless);
+                                    fs.Flush();
+                                }
+
+                                if (options.ComputeImageChecksums)
+                                {
+                                    imageSha256 = ComputeFileSha256(tmpPath);
+                                }
+
+                                File.Move(tmpPath, targetPath, overwrite: true);
+                            }
+                            catch
+                            {
+                                TryDeleteFile(tmpPath);
+                                throw;
                             }
 
-                            record.ExportedImageFile = Path.GetFileName(targetPath);
+                            string exportedFileName = Path.GetFileName(targetPath);
+                            record.ExportedImageFile = exportedFileName;
+                            record.ExportedImageSha256 = imageSha256;
+                            structuredDesc.ExportedImageFile = exportedFileName;
+                            structuredDesc.ExportedImageSha256 = imageSha256;
                             exportedFilePaths.Add(targetPath);
                             exportedImages++;
                         }
@@ -331,8 +393,27 @@ namespace AssetStudio
                     $"{safeAtlasName}_manifest.json",
                     "sprite_atlas_manifest.json");
                 manifestPath = TextureMipmapService.CombineConfinedPath(fullOutputDir, manifestFileName);
-                string json = SerializeManifestJson(manifest, indented: true);
-                File.WriteAllText(manifestPath, json, Encoding.UTF8);
+                WriteAtomicStream(manifestPath, fs => JsonSerializer.Serialize(fs, manifest, IndentedJsonOptions));
+            }
+
+            string? csvPath = null;
+            if (options.ExportCsv)
+            {
+                string csvFileName = TextureMipmapService.SanitizeFileNameStrict(
+                    $"{safeAtlasName}_sprites.csv",
+                    "sprite_atlas_sprites.csv");
+                csvPath = TextureMipmapService.CombineConfinedPath(fullOutputDir, csvFileName);
+                SpriteAtlasStructuredExporter.ExportAtlasCsv(structuredDoc, csvPath);
+            }
+
+            string? tpJsonPath = null;
+            if (options.ExportTexturePackerJson)
+            {
+                string tpFileName = TextureMipmapService.SanitizeFileNameStrict(
+                    $"{safeAtlasName}.tp.json",
+                    "sprite_atlas.tp.json");
+                tpJsonPath = TextureMipmapService.CombineConfinedPath(fullOutputDir, tpFileName);
+                SpriteAtlasStructuredExporter.ExportTexturePackerJsonHash(structuredDoc, tpJsonPath, indented: true);
             }
 
             return new SpriteAtlasExportResult
@@ -340,6 +421,8 @@ namespace AssetStudio
                 AtlasName = rawAtlasName,
                 OutputDirectory = fullOutputDir,
                 ManifestPath = manifestPath,
+                CsvPath = csvPath,
+                TexturePackerJsonPath = tpJsonPath,
                 TotalSprites = sprites.Count,
                 ExportedImages = exportedImages,
                 FailedImages = failedImages,
@@ -347,6 +430,46 @@ namespace AssetStudio
                 Warnings = warnings,
                 Manifest = manifest
             };
+        }
+
+        private static void WriteAtomicStream(string fullPath, Action<Stream> writeAction)
+        {
+            string tmpPath = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+                {
+                    writeAction(fs);
+                    fs.Flush();
+                }
+
+                File.Move(tmpPath, fullPath, overwrite: true);
+            }
+            catch
+            {
+                TryDeleteFile(tmpPath);
+                throw;
+            }
+        }
+
+        private static string ComputeFileSha256(string filePath)
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
+            return Convert.ToHexStringLower(SHA256.HashData(fs));
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+            }
         }
 
         private static List<Sprite> CollectSprites(SpriteAtlas atlas, IReadOnlyList<Sprite>? resolvedSprites)
@@ -445,30 +568,6 @@ namespace AssetStudio
             }
 
             return false;
-        }
-
-        private static RectMetadata ToRectMetadata(Rectf? rect)
-        {
-            if (rect == null)
-            {
-                return new RectMetadata(0f, 0f, 0f, 0f);
-            }
-
-            return new RectMetadata(
-                SafeFloat(rect.x),
-                SafeFloat(rect.y),
-                SafeFloat(rect.width),
-                SafeFloat(rect.height));
-        }
-
-        private static Vector2Metadata ToVector2Metadata(Vector2 value)
-        {
-            return new Vector2Metadata(SafeFloat(value.X), SafeFloat(value.Y));
-        }
-
-        private static float SafeFloat(float value)
-        {
-            return float.IsFinite(value) ? value : 0f;
         }
     }
 }

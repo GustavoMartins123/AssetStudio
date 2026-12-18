@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -7,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AssetStudio.Interchange;
 
 namespace AssetStudio.BatchExport
 {
@@ -39,6 +41,51 @@ namespace AssetStudio.BatchExport
         FailOnExisting
     }
 
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public enum SpriteMetadataFormat
+    {
+        Json = 0,
+        Csv = 1,
+        TexturePackerJson = 2
+    }
+
+    public sealed class UsdExportPresetOptions
+    {
+        public bool UpAxisZ { get; set; }
+        public float MetersPerUnit { get; set; } = 1.0f;
+        public bool EmbedTextures { get; set; } = true;
+        public bool IncludeNormals { get; set; } = true;
+        public bool IncludeUvs { get; set; } = true;
+        public bool IncludeVertexColors { get; set; } = true;
+        public bool IncludeMaterials { get; set; } = true;
+        public bool ValidateOutput { get; set; } = true;
+
+        public UsdExportPresetOptions Clone() => new()
+        {
+            UpAxisZ = UpAxisZ,
+            MetersPerUnit = MetersPerUnit,
+            EmbedTextures = EmbedTextures,
+            IncludeNormals = IncludeNormals,
+            IncludeUvs = IncludeUvs,
+            IncludeVertexColors = IncludeVertexColors,
+            IncludeMaterials = IncludeMaterials,
+            ValidateOutput = ValidateOutput
+        };
+
+        public UsdExportOptions ToUsdExportOptions(float scaleFactor = 1.0f) => new()
+        {
+            UpAxis = UpAxisZ ? UpAxisKind.ZUp : UpAxisKind.YUp,
+            MetersPerUnit = float.IsFinite(MetersPerUnit) && MetersPerUnit > 0f ? MetersPerUnit : 1.0f,
+            ScaleFactor = scaleFactor,
+            IncludeNormals = IncludeNormals,
+            IncludeUvs = IncludeUvs,
+            IncludeVertexColors = IncludeVertexColors,
+            IncludeMaterials = IncludeMaterials,
+            EmbedTexturesInUsdz = EmbedTextures,
+            WriteExternalTexturesForUsda = EmbedTextures
+        };
+    }
+
     public sealed class ExportFormatOptions
     {
         public ImageFormat ImageFormat { get; set; } = ImageFormat.Png;
@@ -49,6 +96,12 @@ namespace AssetStudio.BatchExport
         public bool RestoreTextAssetExtension { get; set; } = true;
         public bool UnpackNormalMaps { get; set; } = true;
         public string? AssembliesDirectory { get; set; }
+        public bool ValidateModels { get; set; } = true;
+        public string? ModelProfileName { get; set; }
+        public bool ExportSpriteAtlasMetadata { get; set; }
+        public List<SpriteMetadataFormat> SpriteMetadataFormats { get; set; } = new() { SpriteMetadataFormat.Json };
+        public bool ExportSpriteAtlasImages { get; set; } = true;
+        public UsdExportPresetOptions? UsdOptions { get; set; }
 
         public ExportFormatOptions Clone() => new()
         {
@@ -59,7 +112,15 @@ namespace AssetStudio.BatchExport
             AudioExportMode = AudioExportMode,
             RestoreTextAssetExtension = RestoreTextAssetExtension,
             UnpackNormalMaps = UnpackNormalMaps,
-            AssembliesDirectory = AssembliesDirectory
+            AssembliesDirectory = AssembliesDirectory,
+            ValidateModels = ValidateModels,
+            ModelProfileName = ModelProfileName,
+            ExportSpriteAtlasMetadata = ExportSpriteAtlasMetadata,
+            SpriteMetadataFormats = SpriteMetadataFormats != null
+                ? new List<SpriteMetadataFormat>(SpriteMetadataFormats)
+                : new List<SpriteMetadataFormat> { SpriteMetadataFormat.Json },
+            ExportSpriteAtlasImages = ExportSpriteAtlasImages,
+            UsdOptions = UsdOptions?.Clone()
         };
     }
 
@@ -91,6 +152,9 @@ namespace AssetStudio.BatchExport
         public string ManifestFileName { get; set; } = "batch-export-manifest.json";
         public bool DryRun { get; set; }
         public bool ContinueOnError { get; set; } = true;
+        public int ManifestCheckpointInterval { get; set; } = 64;
+        public bool ComputeSourceChecksums { get; set; } = true;
+        public bool FailOnModelValidationError { get; set; }
 
         public ExportExecutionPolicy Clone() => new()
         {
@@ -99,16 +163,20 @@ namespace AssetStudio.BatchExport
             VerifyChecksumsOnResume = VerifyChecksumsOnResume,
             ManifestFileName = ManifestFileName,
             DryRun = DryRun,
-            ContinueOnError = ContinueOnError
+            ContinueOnError = ContinueOnError,
+            ManifestCheckpointInterval = ManifestCheckpointInterval,
+            ComputeSourceChecksums = ComputeSourceChecksums,
+            FailOnModelValidationError = FailOnModelValidationError
         };
     }
 
     /// <summary>
-    /// Versioned, JSON-serializable batch export preset shared across core libraries, CLI, and GUI.
+    /// Versioned, JSON-serializable batch export preset shared across core libraries, UseCases, CLI, and GUI.
+    /// Supports deterministic migration from schemaVersion 1 to <see cref="CurrentSchemaVersion"/>.
     /// </summary>
     public sealed class ExportPreset
     {
-        public const int CurrentSchemaVersion = 1;
+        public const int CurrentSchemaVersion = 2;
 
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -129,11 +197,14 @@ namespace AssetStudio.BatchExport
         public ExportFilterSpec Filter { get; set; } = new();
         public ExportExecutionPolicy Execution { get; set; } = new();
 
+        [JsonIgnore]
+        public int? MigratedFromSchemaVersion { get; private set; }
+
         public static ExportPreset CreateDefault() => new()
         {
             SchemaVersion = CurrentSchemaVersion,
             Name = "default",
-            Description = "Deterministic type-grouped batch export with resumable manifest."
+            Description = "Deterministic type-grouped batch export with resumable checksum manifest."
         };
 
         public static ExportPreset CreateByContainer() => new()
@@ -160,6 +231,111 @@ namespace AssetStudio.BatchExport
             }
         };
 
+        public static ExportPreset CreateInterchangeGlbValidated() => new()
+        {
+            SchemaVersion = CurrentSchemaVersion,
+            Name = "interchange-glb-validated",
+            Description = "Validated glTF 2.0 binary (GLB) interchange export with automatic structural validation.",
+            Format = new ExportFormatOptions
+            {
+                ModelFormat = ModelExportFormat.Glb,
+                ModelProfileName = ModelExportProfile.GameEngineGodot.Name,
+                ValidateModels = true
+            },
+            Filter = new ExportFilterSpec
+            {
+                IncludeTypes = new List<ClassIDType>
+                {
+                    ClassIDType.Animator,
+                    ClassIDType.Mesh,
+                    ClassIDType.Material,
+                    ClassIDType.Texture2D
+                }
+            }
+        };
+
+        public static ExportPreset CreateInterchangeFbxValidated() => new()
+        {
+            SchemaVersion = CurrentSchemaVersion,
+            Name = "interchange-fbx-validated",
+            Description = "Validated binary FBX 7400 interchange export (Blender Z-up meters) with structural validation.",
+            Format = new ExportFormatOptions
+            {
+                ModelFormat = ModelExportFormat.Fbx,
+                ModelProfileName = ModelExportProfile.ModelingBlender.Name,
+                ValidateModels = true
+            },
+            Filter = new ExportFilterSpec
+            {
+                IncludeTypes = new List<ClassIDType>
+                {
+                    ClassIDType.Animator,
+                    ClassIDType.Mesh,
+                    ClassIDType.Material,
+                    ClassIDType.Texture2D
+                }
+            }
+        };
+
+        public static ExportPreset CreateSpriteAtlasStructured() => new()
+        {
+            SchemaVersion = CurrentSchemaVersion,
+            Name = "sprite-atlas-structured",
+            Description = "Structured Sprite and SpriteAtlas export with JSON, CSV, and TexturePacker JSON metadata.",
+            Format = new ExportFormatOptions
+            {
+                ImageFormat = ImageFormat.Png,
+                ExportSpriteAtlasMetadata = true,
+                ExportSpriteAtlasImages = true,
+                SpriteMetadataFormats = new List<SpriteMetadataFormat>
+                {
+                    SpriteMetadataFormat.Json,
+                    SpriteMetadataFormat.Csv,
+                    SpriteMetadataFormat.TexturePackerJson
+                }
+            },
+            Filter = new ExportFilterSpec
+            {
+                IncludeTypes = new List<ClassIDType>
+                {
+                    ClassIDType.SpriteAtlas,
+                    ClassIDType.Sprite
+                }
+            }
+        };
+
+        public static ExportPreset CreateInterchangeUsdzEvaluation() => new()
+        {
+            SchemaVersion = CurrentSchemaVersion,
+            Name = "interchange-usdz-evaluation",
+            Description = "Uncompressed 64-byte aligned USDZ export with honest capability assessment and structural validation.",
+            Format = new ExportFormatOptions
+            {
+                ModelFormat = ModelExportFormat.Usdz,
+                ModelProfileName = ModelExportProfile.VisualizationUsdz.Name,
+                ValidateModels = true,
+                UsdOptions = new UsdExportPresetOptions
+                {
+                    UpAxisZ = false,
+                    MetersPerUnit = 1.0f,
+                    EmbedTextures = true,
+                    IncludeNormals = true,
+                    IncludeUvs = true,
+                    IncludeVertexColors = true,
+                    IncludeMaterials = true,
+                    ValidateOutput = true
+                }
+            },
+            Filter = new ExportFilterSpec
+            {
+                IncludeTypes = new List<ClassIDType>
+                {
+                    ClassIDType.Animator,
+                    ClassIDType.Mesh
+                }
+            }
+        };
+
         public ExportPreset Clone() => new()
         {
             SchemaVersion = SchemaVersion,
@@ -168,7 +344,8 @@ namespace AssetStudio.BatchExport
             Format = Format?.Clone() ?? new ExportFormatOptions(),
             PathLayout = PathLayout?.Clone() ?? new ExportPathLayoutOptions(),
             Filter = Filter?.Clone() ?? new ExportFilterSpec(),
-            Execution = Execution?.Clone() ?? new ExportExecutionPolicy()
+            Execution = Execution?.Clone() ?? new ExportExecutionPolicy(),
+            MigratedFromSchemaVersion = MigratedFromSchemaVersion
         };
 
         public IReadOnlyList<string> Validate()
@@ -188,9 +365,24 @@ namespace AssetStudio.BatchExport
             {
                 errors.Add("Preset format options are required.");
             }
-            else if (Format.WebpQuality < 1 || Format.WebpQuality > 100)
+            else
             {
-                errors.Add($"WebP quality '{Format.WebpQuality}' must be between 1 and 100.");
+                if (Format.WebpQuality < 1 || Format.WebpQuality > 100)
+                {
+                    errors.Add($"WebP quality '{Format.WebpQuality}' must be between 1 and 100.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(Format.ModelProfileName)
+                    && !ModelExportProfile.TryGetByName(Format.ModelProfileName, out _))
+                {
+                    errors.Add($"Unknown ModelProfileName '{Format.ModelProfileName}'.");
+                }
+
+                if (Format.UsdOptions != null
+                    && (!float.IsFinite(Format.UsdOptions.MetersPerUnit) || Format.UsdOptions.MetersPerUnit <= 0f))
+                {
+                    errors.Add($"UsdOptions.MetersPerUnit '{Format.UsdOptions.MetersPerUnit}' must be finite and positive.");
+                }
             }
 
             if (PathLayout == null)
@@ -214,9 +406,17 @@ namespace AssetStudio.BatchExport
             {
                 errors.Add("Preset execution policy is required.");
             }
-            else if (string.IsNullOrWhiteSpace(Execution.ManifestFileName))
+            else
             {
-                errors.Add("Execution.ManifestFileName must not be empty.");
+                if (string.IsNullOrWhiteSpace(Execution.ManifestFileName))
+                {
+                    errors.Add("Execution.ManifestFileName must not be empty.");
+                }
+
+                if (Execution.ManifestCheckpointInterval < 0)
+                {
+                    errors.Add($"Execution.ManifestCheckpointInterval '{Execution.ManifestCheckpointInterval}' cannot be negative.");
+                }
             }
 
             if (Filter != null)
@@ -237,6 +437,47 @@ namespace AssetStudio.BatchExport
         }
 
         /// <summary>
+        /// Deterministically migrates a loaded preset from an older supported schema version to <see cref="CurrentSchemaVersion"/>.
+        /// </summary>
+        public static ExportPreset MigrateToCurrentSchema(ExportPreset preset, out int originalSchemaVersion)
+        {
+            ArgumentNullException.ThrowIfNull(preset);
+            originalSchemaVersion = preset.SchemaVersion;
+            if (originalSchemaVersion < 1 || originalSchemaVersion > CurrentSchemaVersion)
+            {
+                throw new InvalidDataException($"Unsupported preset schemaVersion '{originalSchemaVersion}'. Supported range: 1..{CurrentSchemaVersion}.");
+            }
+
+            preset.Format ??= new ExportFormatOptions();
+            preset.PathLayout ??= new ExportPathLayoutOptions();
+            preset.Filter ??= new ExportFilterSpec();
+            preset.Execution ??= new ExportExecutionPolicy();
+
+            if (originalSchemaVersion == 1)
+            {
+                preset.MigratedFromSchemaVersion = 1;
+                preset.SchemaVersion = CurrentSchemaVersion;
+                if (preset.Format.SpriteMetadataFormats == null || preset.Format.SpriteMetadataFormats.Count == 0)
+                {
+                    preset.Format.SpriteMetadataFormats = new List<SpriteMetadataFormat> { SpriteMetadataFormat.Json };
+                }
+                if (preset.Execution.ManifestCheckpointInterval < 0)
+                {
+                    preset.Execution.ManifestCheckpointInterval = 64;
+                }
+            }
+            else
+            {
+                if (preset.Format.SpriteMetadataFormats == null || preset.Format.SpriteMetadataFormats.Count == 0)
+                {
+                    preset.Format.SpriteMetadataFormats = new List<SpriteMetadataFormat> { SpriteMetadataFormat.Json };
+                }
+            }
+
+            return preset;
+        }
+
+        /// <summary>
         /// Computes a deterministic SHA-256 fingerprint of the format and layout options that affect exported output bytes or paths.
         /// Used during resumable runs to detect when a previously exported output is no longer valid for the current options.
         /// </summary>
@@ -244,6 +485,18 @@ namespace AssetStudio.BatchExport
         {
             var fmt = Format ?? new ExportFormatOptions();
             var layout = PathLayout ?? new ExportPathLayoutOptions();
+
+            string spriteFormatsToken = fmt.SpriteMetadataFormats == null || fmt.SpriteMetadataFormats.Count == 0
+                ? "Json"
+                : string.Join(",", fmt.SpriteMetadataFormats.Distinct().OrderBy(static x => (int)x).Select(static x => x.ToString()));
+
+            var usd = fmt.UsdOptions;
+            string usdToken = usd == null
+                ? "default"
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"z={usd.UpAxisZ},mpu={usd.MetersPerUnit:0.######},emb={usd.EmbedTextures},n={usd.IncludeNormals},uv={usd.IncludeUvs},vc={usd.IncludeVertexColors},m={usd.IncludeMaterials},val={usd.ValidateOutput}");
+
             var canonical = string.Join(
                 "|",
                 $"schema={SchemaVersion.ToString(CultureInfo.InvariantCulture)}",
@@ -252,9 +505,15 @@ namespace AssetStudio.BatchExport
                 $"webpQ={fmt.WebpQuality.ToString(CultureInfo.InvariantCulture)}",
                 $"webpLossless={fmt.WebpLossless}",
                 $"model={fmt.ModelFormat}",
+                $"modelProfile={fmt.ModelProfileName ?? string.Empty}",
+                $"validateModels={fmt.ValidateModels}",
                 $"audio={fmt.AudioExportMode}",
                 $"restoreExt={fmt.RestoreTextAssetExtension}",
                 $"unpackNormal={fmt.UnpackNormalMaps}",
+                $"spriteMeta={fmt.ExportSpriteAtlasMetadata}",
+                $"spriteMetaFormats={spriteFormatsToken}",
+                $"spriteAtlasImages={fmt.ExportSpriteAtlasImages}",
+                $"usd={usdToken}",
                 $"layout={layout.Layout}",
                 $"template={layout.Template ?? string.Empty}",
                 $"includePathId={layout.IncludePathIdInName}",
@@ -293,10 +552,7 @@ namespace AssetStudio.BatchExport
                 throw new InvalidDataException("Preset JSON deserialized to null.");
             }
 
-            preset.Format ??= new ExportFormatOptions();
-            preset.PathLayout ??= new ExportPathLayoutOptions();
-            preset.Filter ??= new ExportFilterSpec();
-            preset.Execution ??= new ExportExecutionPolicy();
+            MigrateToCurrentSchema(preset, out _);
             preset.EnsureValid();
             return preset;
         }

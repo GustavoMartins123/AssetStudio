@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -27,6 +28,31 @@ namespace AssetStudio.BatchExport
         public ExportDiagnosticSeverity Severity { get; init; } = ExportDiagnosticSeverity.Warning;
     }
 
+    public sealed class BatchCompanionArtifact
+    {
+        public string RelativePath { get; init; } = string.Empty;
+        public string Kind { get; init; } = string.Empty;
+        public string Sha256 { get; init; } = string.Empty;
+        public long ByteSize { get; init; }
+    }
+
+    public sealed class BatchModelValidationInfo
+    {
+        public string Format { get; init; } = string.Empty;
+        public bool IsValid { get; init; }
+        public int ErrorCount { get; init; }
+        public int WarningCount { get; init; }
+        public int MeshCount { get; init; }
+        public int TriangleCount { get; init; }
+        public int MaterialCount { get; init; }
+        public int TextureCount { get; init; }
+        public int MaxUvChannels { get; init; }
+        public int SkinCount { get; init; }
+        public int AnimationCount { get; init; }
+        public List<string> Errors { get; init; } = new();
+        public List<string> Warnings { get; init; } = new();
+    }
+
     public sealed class BatchExportManifestEntry
     {
         public string SourceKey { get; init; } = string.Empty;
@@ -39,12 +65,17 @@ namespace AssetStudio.BatchExport
         public string Container { get; init; } = string.Empty;
         public string UnityVersion { get; init; } = string.Empty;
         public long SourceByteSize { get; init; }
+        public string SourceSha256 { get; init; } = string.Empty;
         public string OutputRelativePath { get; init; } = string.Empty;
         public BatchEntryStatus Status { get; init; }
         public string Sha256 { get; init; } = string.Empty;
+        [JsonIgnore]
+        public string OutputSha256 => Sha256;
         public long OutputByteSize { get; init; }
         public List<string> AppliedConversions { get; init; } = new();
         public List<BatchFormatLoss> FormatLosses { get; init; } = new();
+        public BatchModelValidationInfo? ModelValidation { get; init; }
+        public List<BatchCompanionArtifact>? CompanionArtifacts { get; init; }
         public string? CollisionResolvedFrom { get; init; }
         public string? FailureCode { get; init; }
         public string? FailureMessage { get; init; }
@@ -60,12 +91,18 @@ namespace AssetStudio.BatchExport
         public int PlannedCount { get; init; }
         public int CollisionCount { get; init; }
         public int FormatLossCount { get; init; }
+        public int ModelsValidatedCount { get; init; }
+        public int ModelsValidCount { get; init; }
+        public int ModelsInvalidCount { get; init; }
+        public int CompanionArtifactCount { get; init; }
+        public int CheckpointCount { get; init; }
     }
 
     /// <summary>
     /// Deterministic JSON manifest recording every asset processed in a batch export run,
-    /// including source identity, output path, applied conversions, explicit format-limitation
-    /// losses, failures, and SHA-256 checksums for safe resumability.
+    /// including source identity, source and output SHA-256 checksums, output path, applied conversions,
+    /// post-export model validation results, companion artifacts, explicit format-limitation losses,
+    /// and failures for safe resumability without duplication.
     /// </summary>
     public sealed class BatchExportManifest
     {
@@ -145,7 +182,13 @@ namespace AssetStudio.BatchExport
 
             try
             {
-                return FromJson(File.ReadAllText(fullPath, Encoding.UTF8));
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
+                var manifest = JsonSerializer.Deserialize<BatchExportManifest>(fs, JsonOptions);
+                if (manifest == null || manifest.SchemaVersion < 1 || manifest.SchemaVersion > CurrentSchemaVersion)
+                {
+                    return null;
+                }
+                return manifest;
             }
             catch
             {
@@ -170,7 +213,12 @@ namespace AssetStudio.BatchExport
             string tmpPath = fullPath + ".tmp." + Guid.NewGuid().ToString("N");
             try
             {
-                File.WriteAllText(tmpPath, ToJson(), Utf8NoBom);
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+                {
+                    JsonSerializer.Serialize(fs, this, JsonOptions);
+                    fs.Flush();
+                }
+
                 File.Move(tmpPath, fullPath, overwrite: true);
             }
             catch
@@ -198,6 +246,45 @@ namespace AssetStudio.BatchExport
                 ? SHA256.HashDataAsync(stream, cancellationToken).AsTask().GetAwaiter().GetResult()
                 : SHA256.HashData(stream);
             return Convert.ToHexStringLower(hash);
+        }
+
+        internal static string ComputeStreamSliceSha256(
+            Stream stream,
+            long offset,
+            long length,
+            byte[] reusableBuffer,
+            CancellationToken cancellationToken)
+        {
+            if (length <= 0)
+            {
+                return Convert.ToHexStringLower(SHA256.HashData(ReadOnlySpan<byte>.Empty));
+            }
+
+            long savedPos = stream.Position;
+            try
+            {
+                stream.Position = offset;
+                using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                long remaining = length;
+                while (remaining > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int toRead = (int)Math.Min(reusableBuffer.Length, remaining);
+                    int read = stream.Read(reusableBuffer, 0, toRead);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+                    hasher.AppendData(reusableBuffer, 0, read);
+                    remaining -= read;
+                }
+
+                return Convert.ToHexStringLower(hasher.GetHashAndReset());
+            }
+            finally
+            {
+                stream.Position = savedPos;
+            }
         }
     }
 }

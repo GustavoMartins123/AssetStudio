@@ -6,7 +6,9 @@ namespace AssetStudio
     {
         Fbx = 0,
         Glb = 1,
-        Gltf = 2
+        Gltf = 2,
+        Usda = 3,
+        Usdz = 4
     }
 
     public static class ModelExporter
@@ -17,6 +19,8 @@ namespace AssetStudio
             {
                 ModelExportFormat.Glb => ".glb",
                 ModelExportFormat.Gltf => ".gltf",
+                ModelExportFormat.Usda => ".usda",
+                ModelExportFormat.Usdz => ".usdz",
                 _ => ".fbx"
             };
         }
@@ -83,6 +87,18 @@ namespace AssetStudio
                     var stats = ExportGltfWithStats(path, imported, binary: format == ModelExportFormat.Glb,
                         skins, animation, blendShape, scaleFactor, combineMeshes, stageOutputPath: stageOutputPath);
                     gltfStats?.Invoke(stats);
+                    break;
+                case ModelExportFormat.Usda:
+                    AssetStudio.Interchange.UsdaWriter.ExportFile(imported, path, new AssetStudio.Interchange.UsdExportOptions
+                    {
+                        ScaleFactor = scaleFactor
+                    });
+                    break;
+                case ModelExportFormat.Usdz:
+                    AssetStudio.Interchange.UsdzPackageWriter.ExportFile(imported, path, new AssetStudio.Interchange.UsdExportOptions
+                    {
+                        ScaleFactor = scaleFactor
+                    });
                     break;
                 default:
                     ExportFbx(path, imported, skins, animation, blendShape, castToBone, boneSize, scaleFactor,

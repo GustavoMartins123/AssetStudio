@@ -51,6 +51,7 @@ namespace AssetStudio.Interchange
         public ModelDependencyScope DependencyScope { get; init; } = ModelDependencyScope.SelectedWithDependencies;
         public bool WriteCompanionReport { get; init; }
         public bool ValidateOutput { get; init; } = true;
+        public UsdExportOptions? UsdOptions { get; init; }
 
         /// <summary>
         /// Blender modeling workflow: binary FBX 7400, right-handed Z-up, meters, full UV0..UV7, colors, tangents, skins, blend shapes, animations.
@@ -236,6 +237,72 @@ namespace AssetStudio.Interchange
             ValidateOutput = true
         };
 
+        /// <summary>
+        /// Visualization USDZ package workflow: uncompressed 64-byte aligned USDZ archive with UsdPreviewSurface PBR and embedded textures.
+        /// </summary>
+        public static ModelExportProfile VisualizationUsdz { get; } = new()
+        {
+            Name = "Visualization-USDZ",
+            Workflow = ModelWorkflowKind.Visualization,
+            Format = ModelExportFormat.Usdz,
+            CoordinateConvention = ExportCoordinateConvention.GltfRightHandedYUpMeters,
+            ScaleFactor = 1f,
+            IncludeSkins = false,
+            IncludeAnimations = false,
+            IncludeBlendShapes = false,
+            IncludeVertexColors = true,
+            IncludeTangents = false,
+            MaxUvChannels = 8,
+            CombineMeshes = false,
+            EnableInstancing = false,
+            DependencyScope = ModelDependencyScope.FullScene,
+            WriteCompanionReport = false,
+            ValidateOutput = true,
+            UsdOptions = new UsdExportOptions
+            {
+                UpAxis = UpAxisKind.YUp,
+                MetersPerUnit = 1f,
+                EmbedTexturesInUsdz = true,
+                IncludeMaterials = true,
+                IncludeNormals = true,
+                IncludeUvs = true,
+                IncludeVertexColors = true
+            }
+        };
+
+        /// <summary>
+        /// Visualization ASCII USDA workflow: human-readable OpenUSD layer with UsdPreviewSurface PBR and sibling textures.
+        /// </summary>
+        public static ModelExportProfile VisualizationUsda { get; } = new()
+        {
+            Name = "Visualization-USDA",
+            Workflow = ModelWorkflowKind.Visualization,
+            Format = ModelExportFormat.Usda,
+            CoordinateConvention = ExportCoordinateConvention.GltfRightHandedYUpMeters,
+            ScaleFactor = 1f,
+            IncludeSkins = false,
+            IncludeAnimations = false,
+            IncludeBlendShapes = false,
+            IncludeVertexColors = true,
+            IncludeTangents = false,
+            MaxUvChannels = 8,
+            CombineMeshes = false,
+            EnableInstancing = false,
+            DependencyScope = ModelDependencyScope.FullScene,
+            WriteCompanionReport = false,
+            ValidateOutput = true,
+            UsdOptions = new UsdExportOptions
+            {
+                UpAxis = UpAxisKind.YUp,
+                MetersPerUnit = 1f,
+                WriteExternalTexturesForUsda = true,
+                IncludeMaterials = true,
+                IncludeNormals = true,
+                IncludeUvs = true,
+                IncludeVertexColors = true
+            }
+        };
+
         private static readonly ModelExportProfile[] BuiltInProfiles =
         {
             ModelingBlender,
@@ -244,7 +311,9 @@ namespace AssetStudio.Interchange
             GameEngineGodot,
             GameEngineUnity,
             VisualizationWebGlb,
-            VisualizationWebGltf
+            VisualizationWebGltf,
+            VisualizationUsdz,
+            VisualizationUsda
         };
 
         public static IReadOnlyList<ModelExportProfile> GetBuiltInProfiles() => BuiltInProfiles;

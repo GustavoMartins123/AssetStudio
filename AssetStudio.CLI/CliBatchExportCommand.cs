@@ -7,6 +7,8 @@ using System.Text.Json;
 using System.Threading;
 using AssetStudio.Analysis;
 using AssetStudio.BatchExport;
+using AssetStudio.Interchange;
+using AssetStudio.UseCases;
 
 namespace AssetStudio.CLI
 {
@@ -104,7 +106,7 @@ namespace AssetStudio.CLI
     internal static class CliBatchExportCommand
     {
         public const string Usage =
-            "batch-export <path> --output <dir> [--preset <json>] [--save-preset <json>] [--layout flat|by-type|by-container|by-source-file|template] [--template <pattern>] [--collision suffix|path-id-suffix|skip|overwrite|fail] [--type <types>|all] [--exclude-type <types>] [--name <substr>] [--name-glob <glob>] [--name-regex <regex>] [--container <substr>] [--container-glob <glob>] [--prop <path><op><value>] [--deps forward|reverse|both] [--deps-direct] [--deps-depth <n>] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx] [--audio-mode decode|preserve|wav] [--assemblies <dir>] [--resume|--no-resume] [--overwrite skip-valid|overwrite-all|skip-existing|fail-on-existing] [--manifest <json>] [--report <json>] [--dry-run] [--format text|json] [--json]";
+            "batch-export <path> --output <dir> [--preset <file-or-name>] [--save-preset <file-or-name>] [--list-presets] [--preset-dir <dir>] [--layout flat|by-type|by-container|by-source-file|template] [--template <pattern>] [--collision suffix|path-id-suffix|skip|overwrite|fail] [--type <types>|all] [--exclude-type <types>] [--name <substr>] [--name-glob <glob>] [--name-regex <regex>] [--container <substr>] [--container-glob <glob>] [--prop <path><op><value>] [--deps forward|reverse|both] [--deps-direct] [--deps-depth <n>] [--image-format png|webp|tga|jpeg|bmp] [--model-format glb|gltf|fbx|usda|usdz] [--model-profile <name>] [--validate-models|--no-validate-models] [--fail-on-validation-error] [--sprite-metadata] [--sprite-metadata-formats json,csv,tp-json] [--no-sprite-atlas-images] [--assess-usd] [--audio-mode decode|preserve|wav] [--assemblies <dir>] [--resume|--no-resume] [--checkpoint-interval <n>] [--overwrite skip-valid|overwrite-all|skip-existing|fail-on-existing] [--manifest <json>] [--report <json>] [--dry-run] [--format text|json] [--json]";
 
         public static void PrintHelp(TextWriter stdout)
         {
@@ -113,33 +115,43 @@ namespace AssetStudio.CLI
             stdout.WriteLine($"  AssetStudio.CLI {Usage}");
             stdout.WriteLine();
             stdout.WriteLine("Options:");
-            stdout.WriteLine("  --output, -o <dir>            Output directory (required)");
-            stdout.WriteLine("  --preset <file.json>          Load a versioned ExportPreset JSON file");
-            stdout.WriteLine("  --save-preset <file.json>     Save the effective resolved preset to a JSON file");
-            stdout.WriteLine("  --layout <mode>               flat | by-type | by-container | by-source-file | template");
-            stdout.WriteLine("  --template <pattern>          Path template when --layout template (tokens: {type},{name},{container},{containerDir},{sourceFile},{pathId},{unityVersion})");
-            stdout.WriteLine("  --collision <policy>          suffix | path-id-suffix | skip | overwrite | fail");
-            stdout.WriteLine("  --type <type>[,<type>...]|all Include asset types");
-            stdout.WriteLine("  --exclude-type <types>        Exclude asset types");
-            stdout.WriteLine("  --name <substring>            Match asset name by substring (repeatable)");
-            stdout.WriteLine("  --name-glob <glob>            Match asset name by glob pattern (repeatable)");
-            stdout.WriteLine("  --name-regex <regex>          Match asset name by regex (repeatable)");
-            stdout.WriteLine("  --container <substring>       Match container path by substring (repeatable)");
-            stdout.WriteLine("  --container-glob <glob>       Match container path by glob pattern (repeatable)");
-            stdout.WriteLine("  --prop <expr>                 Serialized property predicate (e.g. m_Width>=64, m_Name~=hero, m_MipCount==1)");
-            stdout.WriteLine("  --deps <dir>                  Expand selection via dependency graph: forward | reverse | both");
-            stdout.WriteLine("  --deps-direct                 Only direct dependencies/consumers (non-transitive)");
-            stdout.WriteLine("  --deps-depth <n>              Maximum dependency traversal depth (default: 64)");
-            stdout.WriteLine("  --image-format <fmt>          png | webp | tga | jpeg | bmp");
-            stdout.WriteLine("  --model-format <fmt>          glb | gltf | fbx");
-            stdout.WriteLine("  --audio-mode <mode>           decode | preserve | wav");
-            stdout.WriteLine("  --assemblies <dir>            Managed assemblies directory for MonoBehaviour recovery");
-            stdout.WriteLine("  --resume / --no-resume        Enable or disable manifest-backed checksum resume (default: enabled)");
-            stdout.WriteLine("  --overwrite <policy>          skip-valid | overwrite-all | skip-existing | fail-on-existing");
-            stdout.WriteLine("  --manifest <file.json>        Custom manifest file path (default: <output>/batch-export-manifest.json)");
-            stdout.WriteLine("  --report <file.json>          Write standardized ExportReport JSON file");
-            stdout.WriteLine("  --dry-run                     Plan deterministic outputs without writing files");
-            stdout.WriteLine("  --format text|json | --json   Output pure structured JSON to stdout (logs routed to stderr)");
+            stdout.WriteLine("  --output, -o <dir>                   Output directory (required unless --list-presets or --assess-usd)");
+            stdout.WriteLine("  --preset <file-or-name>              Load a versioned ExportPreset JSON file or shared library preset name");
+            stdout.WriteLine("  --save-preset <file-or-name>         Save the resolved preset to a JSON file or shared preset library");
+            stdout.WriteLine("  --list-presets                       List built-in and user presets from the shared preset library");
+            stdout.WriteLine("  --preset-dir <dir>                   Override the shared preset library directory");
+            stdout.WriteLine("  --layout <mode>                      flat | by-type | by-container | by-source-file | template");
+            stdout.WriteLine("  --template <pattern>                 Path template when --layout template (tokens: {type},{name},{container},{containerDir},{sourceFile},{pathId},{unityVersion})");
+            stdout.WriteLine("  --collision <policy>                 suffix | path-id-suffix | skip | overwrite | fail");
+            stdout.WriteLine("  --type <type>[,<type>...]|all        Include asset types");
+            stdout.WriteLine("  --exclude-type <types>               Exclude asset types");
+            stdout.WriteLine("  --name <substring>                   Match asset name by substring (repeatable)");
+            stdout.WriteLine("  --name-glob <glob>                   Match asset name by glob pattern (repeatable)");
+            stdout.WriteLine("  --name-regex <regex>                 Match asset name by regex (repeatable)");
+            stdout.WriteLine("  --container <substring>              Match container path by substring (repeatable)");
+            stdout.WriteLine("  --container-glob <glob>              Match container path by glob pattern (repeatable)");
+            stdout.WriteLine("  --prop <expr>                        Serialized property predicate (e.g. m_Width>=64, m_Name~=hero, m_MipCount==1)");
+            stdout.WriteLine("  --deps <dir>                         Expand selection via dependency graph: forward | reverse | both");
+            stdout.WriteLine("  --deps-direct                        Only direct dependencies/consumers (non-transitive)");
+            stdout.WriteLine("  --deps-depth <n>                     Maximum dependency traversal depth (default: 64)");
+            stdout.WriteLine("  --image-format <fmt>                 png | webp | tga | jpeg | bmp");
+            stdout.WriteLine("  --model-format <fmt>                 glb | gltf | fbx | usda | usdz");
+            stdout.WriteLine("  --model-profile <name>               Built-in interchange model profile name (e.g. GameEngine-Godot, Modeling-Blender, Visualization-USDZ)");
+            stdout.WriteLine("  --validate-models / --no-validate-models  Enable or disable automatic post-export GLB/glTF/FBX/USD validation (default: enabled)");
+            stdout.WriteLine("  --fail-on-validation-error           Mark entries as failed if post-export model validation reports errors");
+            stdout.WriteLine("  --sprite-metadata                    Emit structured Sprite/SpriteAtlas metadata alongside sprite exports");
+            stdout.WriteLine("  --sprite-metadata-formats <list>     Comma-separated metadata formats: json, csv, tp-json");
+            stdout.WriteLine("  --no-sprite-atlas-images             Export SpriteAtlas metadata only without writing individual sprite images");
+            stdout.WriteLine("  --assess-usd                         Print an honest USD/USDZ capability assessment for the input path (or baseline matrix)");
+            stdout.WriteLine("  --audio-mode <mode>                  decode | preserve | wav");
+            stdout.WriteLine("  --assemblies <dir>                   Managed assemblies directory for MonoBehaviour recovery");
+            stdout.WriteLine("  --resume / --no-resume               Enable or disable manifest-backed checksum resume (default: enabled)");
+            stdout.WriteLine("  --checkpoint-interval <n>            Incremental atomic manifest checkpoint interval (default: 64, 0=final only)");
+            stdout.WriteLine("  --overwrite <policy>                 skip-valid | overwrite-all | skip-existing | fail-on-existing");
+            stdout.WriteLine("  --manifest <file.json>               Custom manifest file path (default: <output>/batch-export-manifest.json)");
+            stdout.WriteLine("  --report <file.json>                 Write standardized ExportReport JSON file");
+            stdout.WriteLine("  --dry-run                            Plan deterministic outputs without writing files");
+            stdout.WriteLine("  --format text|json | --json          Output pure structured JSON to stdout (logs routed to stderr)");
             stdout.WriteLine("Exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 3=partial failure, 130=cancelled.");
         }
 
@@ -152,34 +164,53 @@ namespace AssetStudio.CLI
         {
             string? targetPath = null;
             string? outputDir = null;
-            string? presetPath = null;
-            string? savePresetPath = null;
+            string? presetSpec = null;
+            string? presetDir = null;
+            string? savePresetSpec = null;
             string? manifestPath = null;
             string? reportPath = null;
             bool outputJson = false;
+            bool listPresets = false;
+            bool assessUsd = false;
 
-            // First pass: check if --preset was provided so CLI flags override preset values cleanly.
+            // First pass: capture --preset-dir, --preset, --list-presets, --assess-usd, --json/--format so library resolution works before overrides.
             for (int i = 0; i < args.Length; i++)
             {
-                if (string.Equals(args[i], "--preset", StringComparison.Ordinal))
+                string arg = args[i];
+                if (string.Equals(arg, "--preset-dir", StringComparison.Ordinal))
                 {
-                    if (!CliRunner.TryReadOptionValue(args, ref i, "--preset", stderr, out presetPath))
+                    if (!CliRunner.TryReadOptionValue(args, ref i, "--preset-dir", stderr, out presetDir))
                     {
                         return CliRunner.ExitInvalidArguments;
                     }
                 }
+                else if (string.Equals(arg, "--preset", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, "--preset", stderr, out presetSpec))
+                    {
+                        return CliRunner.ExitInvalidArguments;
+                    }
+                }
+                else if (string.Equals(arg, "--list-presets", StringComparison.Ordinal))
+                {
+                    listPresets = true;
+                }
+                else if (string.Equals(arg, "--assess-usd", StringComparison.Ordinal))
+                {
+                    assessUsd = true;
+                }
             }
 
             ExportPreset preset;
-            if (!string.IsNullOrWhiteSpace(presetPath))
+            if (!string.IsNullOrWhiteSpace(presetSpec))
             {
                 try
                 {
-                    preset = ExportPreset.LoadFromFile(presetPath);
+                    preset = BatchExportUseCases.LoadPreset(presetSpec, presetDir);
                 }
                 catch (Exception ex)
                 {
-                    stderr.WriteLine($"Error loading preset '{presetPath}': {ex.Message}");
+                    stderr.WriteLine($"Error loading preset '{presetSpec}': {ex.Message}");
                     return CliRunner.ExitInvalidArguments;
                 }
             }
@@ -193,9 +224,15 @@ namespace AssetStudio.CLI
             for (int i = 0; i < args.Length; i++)
             {
                 string arg = args[i];
-                if (string.Equals(arg, "--preset", StringComparison.Ordinal))
+                if (string.Equals(arg, "--preset", StringComparison.Ordinal)
+                    || string.Equals(arg, "--preset-dir", StringComparison.Ordinal))
                 {
                     i++;
+                    continue;
+                }
+                else if (string.Equals(arg, "--list-presets", StringComparison.Ordinal)
+                    || string.Equals(arg, "--assess-usd", StringComparison.Ordinal))
+                {
                     continue;
                 }
                 else if (string.Equals(arg, "--output", StringComparison.Ordinal) || string.Equals(arg, "-o", StringComparison.Ordinal))
@@ -207,7 +244,7 @@ namespace AssetStudio.CLI
                 }
                 else if (string.Equals(arg, "--save-preset", StringComparison.Ordinal))
                 {
-                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out savePresetPath))
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out savePresetSpec))
                     {
                         return CliRunner.ExitInvalidArguments;
                     }
@@ -376,11 +413,62 @@ namespace AssetStudio.CLI
                 else if (string.Equals(arg, "--model-format", StringComparison.Ordinal))
                 {
                     if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? val)
-                        || !CliAssetExporter.TryParseModelFormat(val!, out var modelFmt))
+                        || !TryParseBatchModelFormat(val!, out var modelFmt))
                     {
-                        return CliRunner.InvalidArg(stderr, $"Unsupported --model-format '{val}'. Supported: glb, gltf, fbx.");
+                        return CliRunner.InvalidArg(stderr, $"Unsupported --model-format '{val}'. Supported: glb, gltf, fbx, usda, usdz.");
                     }
                     preset.Format.ModelFormat = modelFmt;
+                }
+                else if (string.Equals(arg, "--model-profile", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? val)
+                        || !ModelExportProfile.TryGetByName(val, out var profile) || profile == null)
+                    {
+                        string known = string.Join(", ", BatchExportUseCases.GetBuiltInModelProfiles().Select(static p => p.Name));
+                        return CliRunner.InvalidArg(stderr, $"Unknown --model-profile '{val}'. Built-in profiles: {known}.");
+                    }
+                    preset.Format.ModelProfileName = profile.Name;
+                    preset.Format.ModelFormat = profile.Format;
+                }
+                else if (string.Equals(arg, "--validate-models", StringComparison.Ordinal))
+                {
+                    preset.Format.ValidateModels = true;
+                }
+                else if (string.Equals(arg, "--no-validate-models", StringComparison.Ordinal))
+                {
+                    preset.Format.ValidateModels = false;
+                }
+                else if (string.Equals(arg, "--fail-on-validation-error", StringComparison.Ordinal))
+                {
+                    preset.Execution.FailOnModelValidationError = true;
+                }
+                else if (string.Equals(arg, "--sprite-metadata", StringComparison.Ordinal))
+                {
+                    preset.Format.ExportSpriteAtlasMetadata = true;
+                }
+                else if (string.Equals(arg, "--sprite-metadata-formats", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? val)
+                        || !TryParseSpriteMetadataFormats(val!, out var formats))
+                    {
+                        return CliRunner.InvalidArg(stderr, $"Invalid --sprite-metadata-formats '{val}'. Supported: json, csv, tp-json.");
+                    }
+                    preset.Format.ExportSpriteAtlasMetadata = true;
+                    preset.Format.SpriteMetadataFormats = formats;
+                }
+                else if (string.Equals(arg, "--no-sprite-atlas-images", StringComparison.Ordinal))
+                {
+                    preset.Format.ExportSpriteAtlasImages = false;
+                }
+                else if (string.Equals(arg, "--checkpoint-interval", StringComparison.Ordinal))
+                {
+                    if (!CliRunner.TryReadOptionValue(args, ref i, arg, stderr, out string? val)
+                        || !int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out int interval)
+                        || interval < 0)
+                    {
+                        return CliRunner.InvalidArg(stderr, $"Invalid --checkpoint-interval '{val}'. Must be a non-negative integer.");
+                    }
+                    preset.Execution.ManifestCheckpointInterval = interval;
                 }
                 else if (string.Equals(arg, "--audio-mode", StringComparison.Ordinal))
                 {
@@ -464,6 +552,16 @@ namespace AssetStudio.CLI
                 }
             }
 
+            if (listPresets)
+            {
+                return RunListPresets(presetDir, outputJson, stdout);
+            }
+
+            if (assessUsd)
+            {
+                return RunAssessUsd(targetPath, preset.Format.ModelFormat, useDecompressionCache, outputJson, stdout, stderr, cancellationToken);
+            }
+
             if (string.IsNullOrWhiteSpace(targetPath))
             {
                 return CliRunner.InvalidArg(stderr, "Missing required <path> argument for 'batch-export'.");
@@ -474,22 +572,22 @@ namespace AssetStudio.CLI
                 return CliRunner.InvalidArg(stderr, "Missing required --output <dir> option for 'batch-export'.");
             }
 
-            var validationErrors = preset.Validate();
+            var validationErrors = BatchExportUseCases.ValidatePreset(preset);
             if (validationErrors.Count > 0)
             {
                 stderr.WriteLine("Error: invalid batch-export configuration: " + string.Join("; ", validationErrors));
                 return CliRunner.ExitInvalidArguments;
             }
 
-            if (!string.IsNullOrWhiteSpace(savePresetPath))
+            if (!string.IsNullOrWhiteSpace(savePresetSpec))
             {
                 try
                 {
-                    preset.SaveToFile(savePresetPath);
+                    BatchExportUseCases.SavePresetToLibraryOrFile(preset, savePresetSpec, presetDir);
                 }
                 catch (Exception ex)
                 {
-                    stderr.WriteLine($"Error saving preset '{savePresetPath}': {ex.Message}");
+                    stderr.WriteLine($"Error saving preset '{savePresetSpec}': {ex.Message}");
                     return CliRunner.ExitRuntimeError;
                 }
             }
@@ -551,8 +649,7 @@ namespace AssetStudio.CLI
                     depResolver = new AssetDependencyGraphBatchResolver(graph);
                 }
 
-                var engine = new BatchExportEngine(assetsManager, preset);
-                var result = engine.Execute(new BatchExportRequest
+                var result = BatchExportUseCases.ExecuteBatchExport(assetsManager, preset, new BatchExportRequest
                 {
                     InputPath = targetPath,
                     OutputDirectory = outputDir,
@@ -793,6 +890,170 @@ namespace AssetStudio.CLI
             },
             entries = Array.Empty<BatchExportManifestEntry>()
         };
+
+        private static int RunListPresets(string? presetDir, bool outputJson, TextWriter stdout)
+        {
+            var library = BatchExportUseCases.CreatePresetLibrary(presetDir);
+            var presets = library.ListPresets();
+            if (outputJson)
+            {
+                var payload = new
+                {
+                    schemaVersion = ExportPreset.CurrentSchemaVersion,
+                    libraryDirectory = library.LibraryDirectory,
+                    count = presets.Count,
+                    presets = presets.Select(static p => new
+                    {
+                        name = p.Name,
+                        description = p.Description,
+                        isBuiltIn = p.IsBuiltIn,
+                        schemaVersion = p.SchemaVersion,
+                        optionsFingerprint = p.OptionsFingerprint,
+                        filePath = p.FilePath
+                    }).ToArray()
+                };
+                stdout.WriteLine(JsonSerializer.Serialize(payload, BatchExportManifest.JsonOptions));
+            }
+            else
+            {
+                stdout.WriteLine($"Preset library ({library.LibraryDirectory}): {presets.Count} preset(s)");
+                foreach (var p in presets)
+                {
+                    string tag = p.IsBuiltIn ? "built-in" : "user";
+                    stdout.WriteLine($"  {p.Name,-30} [{tag,-8}] v{p.SchemaVersion}  {p.Description}");
+                }
+            }
+            return CliRunner.ExitSuccess;
+        }
+
+        private static int RunAssessUsd(
+            string? targetPath,
+            ModelExportFormat requestedFormat,
+            bool useDecompressionCache,
+            bool outputJson,
+            TextWriter stdout,
+            TextWriter stderr,
+            CancellationToken cancellationToken)
+        {
+            string formatLabel = requestedFormat == ModelExportFormat.Usda ? "USDA" : "USDZ";
+            UsdCapabilityAssessment assessment;
+
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                assessment = BatchExportUseCases.GetUsdBaselineCapabilities(formatLabel);
+            }
+            else
+            {
+                if (!Directory.Exists(targetPath) && !File.Exists(targetPath))
+                {
+                    stderr.WriteLine($"Error: path does not exist: {targetPath}");
+                    return CliRunner.ExitRuntimeError;
+                }
+
+                try
+                {
+                    using var assetsManager = CliRunner.CreateHeadlessAssetsManager(
+                        useDecompressionCache,
+                        targetPath,
+                        stderr,
+                        lazyLoading: true);
+                    CliRunner.LoadPath(assetsManager, targetPath, cancellationToken);
+                    assessment = BatchExportUseCases.AssessUsdCapabilities(assetsManager, formatLabel);
+                }
+                catch (OperationCanceledException)
+                {
+                    stderr.WriteLine("USD capability assessment cancelled.");
+                    return CliRunner.ExitCancelled;
+                }
+                catch (Exception ex)
+                {
+                    stderr.WriteLine($"Error assessing USD capabilities for '{targetPath}': {ex.Message}");
+                    return CliRunner.ExitRuntimeError;
+                }
+            }
+
+            if (outputJson)
+            {
+                stdout.WriteLine(assessment.ToJson());
+            }
+            else
+            {
+                stdout.WriteLine($"USD Capability Assessment ({assessment.TargetFormat}):");
+                stdout.WriteLine($"  Summary: {assessment.Summary}");
+                stdout.WriteLine($"  Lossless: {assessment.CanExportWithoutDataLoss} | Recommended: {assessment.RecommendedForProduction}");
+                foreach (var f in assessment.Features)
+                {
+                    string marker = f.PresentInScene ? $"observed={f.ObservedCount}" : "not-present";
+                    stdout.WriteLine($"  [{f.SupportLevel,-11}] {f.FeatureName} ({marker}): {f.Rationale}");
+                }
+            }
+
+            return CliRunner.ExitSuccess;
+        }
+
+        private static bool TryParseBatchModelFormat(string raw, out ModelExportFormat format)
+        {
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "glb":
+                    format = ModelExportFormat.Glb;
+                    return true;
+                case "gltf":
+                    format = ModelExportFormat.Gltf;
+                    return true;
+                case "fbx":
+                    format = ModelExportFormat.Fbx;
+                    return true;
+                case "usda":
+                    format = ModelExportFormat.Usda;
+                    return true;
+                case "usdz":
+                    format = ModelExportFormat.Usdz;
+                    return true;
+                default:
+                    format = default;
+                    return false;
+            }
+        }
+
+        private static bool TryParseSpriteMetadataFormats(string raw, out List<SpriteMetadataFormat> formats)
+        {
+            formats = new List<SpriteMetadataFormat>();
+            var tokens = raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (tokens.Length == 0)
+            {
+                return false;
+            }
+
+            foreach (var token in tokens)
+            {
+                SpriteMetadataFormat parsed;
+                switch (token.ToLowerInvariant())
+                {
+                    case "json":
+                        parsed = SpriteMetadataFormat.Json;
+                        break;
+                    case "csv":
+                        parsed = SpriteMetadataFormat.Csv;
+                        break;
+                    case "tp-json":
+                    case "tpjson":
+                    case "texturepacker":
+                    case "texturepacker-json":
+                        parsed = SpriteMetadataFormat.TexturePackerJson;
+                        break;
+                    default:
+                        return false;
+                }
+
+                if (!formats.Contains(parsed))
+                {
+                    formats.Add(parsed);
+                }
+            }
+
+            return formats.Count > 0;
+        }
 
         private static bool TryParseLayout(string raw, out ExportDirectoryLayout layout)
         {

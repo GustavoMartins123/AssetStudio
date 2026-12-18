@@ -104,7 +104,7 @@ namespace AssetStudio.Tests
                 Assert.NotEqual(preset.ComputeOptionsFingerprint(), loaded.ComputeOptionsFingerprint());
 
                 // Unsupported schema version must fail validation
-                string badSchemaJson = preset.ToJson().Replace("\"schemaVersion\": 1", "\"schemaVersion\": 999", StringComparison.Ordinal);
+                string badSchemaJson = preset.ToJson().Replace($"\"schemaVersion\": {ExportPreset.CurrentSchemaVersion}", "\"schemaVersion\": 999", StringComparison.Ordinal);
                 Assert.Throws<InvalidDataException>(() => ExportPreset.FromJson(badSchemaJson));
 
                 // Invalid regex in filter must fail validation
