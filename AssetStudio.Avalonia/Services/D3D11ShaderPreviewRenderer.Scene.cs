@@ -1376,7 +1376,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _readbackHeight;
         private DrawSortEntry[] _sortEntriesA = Array.Empty<DrawSortEntry>();
         private DrawSortEntry[] _sortEntriesB = Array.Empty<DrawSortEntry>();
-        private Scene3DShaderDraw[] _sortDrawScratch = Array.Empty<Scene3DShaderDraw>();
 
         // D3D11.1 / GL / Vulkan dynamic 4 MB per-draw CB ring buffer + reusable chunk scratch arrays.
         private const int CbRingCapacityBytes = 4 * 1024 * 1024;
@@ -1387,6 +1386,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private GpuBufferHandle _cbRingBuffer;
         private int _cbRingCapacity;
+        private int _cbRingAllocatedBytes;
         private int _cbRingAlignment = 256;
         private int _cbRingOffset;
         internal double LastFrameCpuMilliseconds { get; private set; }
@@ -2481,7 +2481,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             continue;
                         }
 
-                        if (d.CastShadows != 0 && (!fbMat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
+                        if (options.EnableShadows && d.CastShadows != 0 && (!fbMat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                         {
                             _shadowCastersScratch.Add(d);
                         }
@@ -2493,7 +2493,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                         anyFallbackDraw = true;
                         anyLitDraw |= fbMat.IsLit;
-                        _visibleScratch.Add(d);
+                        if (options.EnableShadows && d.ReceiveShadows != 0)
+                            _visibleScratch.Add(d);
                         if (fbMat.Transparent)
                         {
                             _transparentScratch.Add(d);
@@ -2534,7 +2535,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 _hdrpShadowCastersScratch.Add(d);
                             }
                         }
-                        else if (d.CastShadows != 0 && (!mat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
+                        else if (options.EnableShadows && d.CastShadows != 0 && (!mat.Transparent || d.CastShadows == Renderer.ShadowCastingModeShadowsOnly))
                         {
                             _shadowCastersScratch.Add(d);
                         }
@@ -2565,7 +2566,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             continue;
                         }
 
-                        _visibleScratch.Add(d);
+                        if (options.EnableShadows && d.ReceiveShadows != 0)
+                            _visibleScratch.Add(d);
                         anyForwardPlusMaterial |= mat.UsesForwardPlusBuffers;
                         anyHdrpMaterial |= mat.Scene.PipelineKind == RenderPipelineKind.Hdrp;
                         anySrpMaterial |= mat.Scene.UniversalPipeline || mat.Scene.PipelineKind != RenderPipelineKind.BuiltIn;
@@ -3078,7 +3080,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (_device is D3D11PreviewDevice d3d11 && LastFrameInstancedInstanceCount > FallbackInstanceData.MaxInstances)
                         d3d11.Flush();
                     else if (_device is VulkanPreviewDevice vulkan)
-                        vulkan.FlushPendingCommands();
+                        vulkan.SubmitOffscreenFrame();
                 }
                 LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(finalCopyStart).TotalMilliseconds;
                 LastFrameGpuMetrics = profiler?.Complete();

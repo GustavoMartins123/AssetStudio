@@ -11,6 +11,32 @@ namespace AssetStudio.Tests;
 public sealed class VulkanAsyncReadbackTests(ITestOutputHelper output)
 {
     [Fact]
+    public void OffscreenSubmissionAllowsAnotherFrameBeforeHostReadback()
+    {
+        if (!VulkanPreviewDevice.IsAvailable(out string? reason))
+        {
+            output.WriteLine($"Vulkan unavailable: {reason}");
+            return;
+        }
+        using var device = new VulkanPreviewDevice();
+        using var scope = device.EnterContextScope();
+        var texture = device.CreateTexture(new PreviewTextureDesc(13, 7, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        device.ResetStats();
+        device.ClearColor(texture, new(1, 0, 0, 1));
+        device.SubmitOffscreenFrame();
+        device.SubmitOffscreenFrame();
+        Assert.Equal(1, device.Stats.Submissions);
+        Assert.Equal(0, device.Stats.GpuWaits);
+        device.ClearColor(texture, new(0, 1, 0, 1));
+        device.SubmitOffscreenFrame();
+        Assert.Equal(2, device.Stats.Submissions);
+        Assert.Equal(0, device.Stats.GpuWaits);
+        Assert.Equal(0, device.CaptureMemoryMetrics().StagingBytes);
+        AssertColor(device.ReadPixels(texture, 13, 7, PreviewTextureFormat.Rgba8Unorm), 0, 255, 0);
+    }
+
+    [Fact]
     public void TwoFramesCanBeReadInReverseOrderWithoutOverwritingAnOutstandingTicket()
     {
         if (!VulkanPreviewDevice.IsAvailable(out string? reason))

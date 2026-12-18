@@ -35,7 +35,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return bits ^ mask;
         }
 
-        internal static void RadixSortDrawKeys(Span<DrawSortEntry> keys, Span<DrawSortEntry> scratch)
+        internal static void RadixSortDrawKeys(Span<DrawSortEntry> keys, Span<DrawSortEntry> scratch, ulong varyingBits = ulong.MaxValue)
         {
             int n = keys.Length;
             if (n <= 1)
@@ -66,6 +66,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int pass = 0; pass < 8; pass++)
             {
                 int shift = pass << 3;
+                if (((varyingBits >> shift) & 0xFFUL) == 0)
+                    continue;
                 counts.Clear();
                 for (int i = 0; i < n; i++)
                 {
@@ -258,23 +260,47 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 int cap = Math.Max(64, (int)BitOperations.RoundUpToPowerOf2((uint)count));
                 _sortEntriesA = new DrawSortEntry[cap];
                 _sortEntriesB = new DrawSortEntry[cap];
-                _sortDrawScratch = new Scene3DShaderDraw[cap];
             }
 
             var span = CollectionsMarshal.AsSpan(list);
             var entries = _sortEntriesA.AsSpan(0, count);
-            for (int i = 0; i < count; i++)
+            ulong previous = BuildOpaqueSortKey(in span[0], isShadowPass, instanceByMaterial);
+            entries[0] = new DrawSortEntry(previous, 0);
+            ulong varyingBits = 0;
+            bool ordered = true;
+            for (int i = 1; i < count; i++)
             {
-                entries[i] = new DrawSortEntry(BuildOpaqueSortKey(in span[i], isShadowPass, instanceByMaterial), i);
+                ulong key = BuildOpaqueSortKey(in span[i], isShadowPass, instanceByMaterial);
+                ordered &= key >= previous;
+                varyingBits |= key ^ previous;
+                entries[i] = new DrawSortEntry(key, i);
+                previous = key;
             }
+            if (ordered) return;
+            RadixSortDrawKeys(entries, _sortEntriesB.AsSpan(0, count), varyingBits);
 
-            RadixSortDrawKeys(entries, _sortEntriesB.AsSpan(0, count));
+            ApplyDrawOrder(span, entries);
+        }
 
-            var copy = _sortDrawScratch.AsSpan(0, count);
-            span.CopyTo(copy);
-            for (int i = 0; i < count; i++)
+        internal static void ApplyDrawOrder(Span<Scene3DShaderDraw> draws, Span<DrawSortEntry> entries)
+        {
+            // Each entry points to the source for this destination. Close each cycle in place.
+            for (int i = 0; i < draws.Length; i++)
             {
-                span[i] = copy[entries[i].Index];
+                int source = entries[i].Index;
+                if (source == i) continue;
+
+                var first = draws[i];
+                int destination = i;
+                do
+                {
+                    draws[destination] = draws[source];
+                    entries[destination] = new DrawSortEntry(0, destination);
+                    destination = source;
+                    source = entries[destination].Index;
+                } while (source != i);
+                draws[destination] = first;
+                entries[destination] = new DrawSortEntry(0, destination);
             }
         }
 
@@ -284,7 +310,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return false;
             }
-            if (_cbRingBuffer.IsValid)
+            if (_cbRingCapacity != 0)
             {
                 return true;
             }
@@ -292,11 +318,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int align = Math.Max(256, _device.Capabilities.ConstantBufferOffsetAlignment);
             align = (int)BitOperations.RoundUpToPowerOf2((uint)align);
             int capacity = ((CbRingCapacityBytes + align - 1) / align) * align;
+            if (_device is D3D11PreviewDevice)
+            {
+                _cbRingAlignment = align;
+                _cbRingCapacity = capacity;
+                return true;
+            }
             var buffer = _device.CreateBuffer<byte>(new byte[capacity], PreviewBufferKind.Constant, mutable: true);
             if (!buffer.IsValid)
                 throw new InvalidOperationException("Could not allocate the scene constant buffer.");
             _cbRingAlignment = align;
             _cbRingCapacity = capacity;
+            _cbRingAllocatedBytes = capacity;
             _cbRingBuffer = buffer;
             _cbRingOffset = 0;
             return true;
@@ -607,8 +640,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private nint BeginCbRingChunkMap(int maxNeededBytes, out int startOffset)
         {
+            if (maxNeededBytes > _cbRingAllocatedBytes && _device is D3D11PreviewDevice dx)
+            {
+                // Leave room for a second write without discarding the first.
+                int chunk = checked((maxNeededBytes + CbRingMaxSliceBytes - 1) & -CbRingMaxSliceBytes);
+                int bytes = chunk <= _cbRingCapacity / 2 ? chunk * 2 : Math.Max(chunk, _cbRingCapacity);
+                var buffer = dx.CreateConstantBuffer(bytes, dynamicWrite: true);
+                ReleaseBuffer(_cbRingBuffer);
+                _cbRingBuffer = buffer;
+                _cbRingAllocatedBytes = bytes;
+                _cbRingOffset = 0;
+            }
             bool noOverwrite = _cbRingOffset > 0
-                && _cbRingOffset + maxNeededBytes <= _cbRingCapacity
+                && _cbRingOffset + maxNeededBytes <= _cbRingAllocatedBytes
                 && _device.Capabilities.SupportsMapNoOverwriteCb;
             if (!noOverwrite)
             {

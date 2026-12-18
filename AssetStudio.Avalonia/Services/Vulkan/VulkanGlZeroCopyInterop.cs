@@ -71,9 +71,11 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
     private const uint GL_LAYOUT_COLOR_ATTACHMENT_EXT = 0x958E;
     private const uint GL_LAYOUT_SHADER_READ_ONLY_EXT = 0x9591;
 
-    // GL sync fallback (GL 3.2+ / GLES 3.0+)
     private const uint GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
     private const uint GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001;
+    private const uint GL_ALREADY_SIGNALED = 0x911A;
+    private const uint GL_TIMEOUT_EXPIRED = 0x911B;
+    private const uint GL_CONDITION_SATISFIED = 0x911C;
 
     // EGL DMA-BUF import constants
     private const int EGL_NONE = 0x3038;
@@ -515,6 +517,7 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
             if (canImportSems)
             {
                 uint* sems = stackalloc uint[2];
+                sems[0] = sems[1] = 0;
                 _glGenSemaphoresEXT(2, sems);
                 readySem = sems[0];
                 completeSem = sems[1];
@@ -559,6 +562,9 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
                     }
                 }
             }
+
+            if (canImportSems && (readySem == 0 || completeSem == 0))
+                return false;
 
             // Ensure multithreaded OpenGL drivers (e.g. AMD WGL) have completed opening the Win32 NT handles
             // before our finally block deterministically closes them via CloseHandle().
@@ -774,21 +780,17 @@ internal sealed unsafe class VulkanGlZeroCopyInterop : IDisposable
 
         if (waitForGlCompletion)
         {
-            if (_glFenceSync != null && _glClientWaitSync != null && _glDeleteSync != null)
-            {
-                nint sync = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-                if (sync != 0)
-                {
-                    _ = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL);
-                    _glDeleteSync(sync);
-                    return false;
-                }
-            }
-            if (_glFinish != null)
-            {
-                _glFinish();
-                return false;
-            }
+            if (_glFenceSync == null || _glClientWaitSync == null || _glDeleteSync == null)
+                throw new NotSupportedException("The OpenGL viewport requires sync objects.");
+            nint sync = _glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (sync == 0) throw new InvalidOperationException("OpenGL could not fence the viewport draw.");
+            uint status = _glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2_000_000_000UL);
+            _glDeleteSync(sync);
+            if (status == GL_TIMEOUT_EXPIRED)
+                throw new TimeoutException("The OpenGL viewport did not finish drawing the shared texture.");
+            if (status is not (GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED))
+                throw new InvalidOperationException($"OpenGL viewport synchronization failed (0x{status:X}).");
+            return false;
         }
 
         _glFlush();

@@ -459,7 +459,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _shadowDescriptorGen = 0;
     }
 
-    internal void FlushPendingCommands()
+    internal void FlushPendingCommands() => SubmitPendingCommands(waitForCompletion: true);
+
+    internal void SubmitOffscreenFrame() => SubmitPendingCommands(waitForCompletion: false);
+
+    private void SubmitPendingCommands(bool waitForCompletion)
     {
         if (!_batchOpen)
         {
@@ -467,11 +471,24 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         EndActiveRenderPass();
-        _context.EndAndSubmitOneShot(_batchSeq);
-        _batchOpen = false;
-        _batchCmd = 0;
-        _batchDescriptorCache.Clear();
+        try
+        {
+            if (waitForCompletion)
+                _context.EndAndSubmitOneShot(_batchSeq);
+            else
+                _context.EndAndSubmitOneShotAsync(_batchSeq);
+        }
+        finally
+        {
+            _batchOpen = false;
+            _batchCmd = 0;
+            _batchDescriptorCache.Clear();
+        }
+        RetireBatch();
+    }
 
+    private void RetireBatch()
+    {
         if (_deferredDestroyTextures.Count > 0)
         {
             _context.WaitAllInFlightSubmits();
@@ -543,22 +560,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         var exp = tex.ExportedImage;
         if (!enabled)
         {
+            WaitForSharedTextureConsumer(handle);
             exp.DisableExternalSemaphoreSync();
         }
         else if (exp.HasExternalSemaphores && !exp.RenderFinishedSemaphorePendingWait)
         {
             exp.ExternalSemaphoreSyncActive = true;
         }
-    }
-
-    internal bool IsSharedTextureUsingExternalSemaphores(GpuTextureHandle handle)
-    {
-        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
-        {
-            return false;
-        }
-        var exp = tex.ExportedImage;
-        return exp.CanUseExternalSemaphoreSync && !exp.RenderFinishedSemaphorePendingWait;
     }
 
     public void FlushSharedTextureForFenceConsumer(GpuTextureHandle handle)
@@ -568,20 +576,47 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _context.WaitAllInFlightSubmits();
         if (!_disposed && handle.IsValid && _textures.TryGetValue(handle.Id, out var tex) && tex.ExportedImage != null)
         {
-            tex.ExportedImage.DisableExternalSemaphoreSync();
+            var exp = tex.ExportedImage;
+            if (exp.RenderFinishedSemaphorePendingWait)
+            {
+                _context.EnqueueSemaphoreWait(exp.RenderFinishedSemaphore);
+                exp.RenderFinishedSemaphorePendingWait = false;
+            }
+            exp.DisableExternalSemaphoreSync();
         }
     }
 
-    public void PrepareSharedTextureForPresent(GpuTextureHandle handle)
-    {
-        if (_disposed || !handle.IsValid || !_textures.TryGetValue(handle.Id, out var tex) || tex.ExportedImage == null)
-        {
-            Flush();
-            return;
-        }
+    public void PrepareSharedTextureForPresent(GpuTextureHandle handle) => SubmitSharedTextureForPresent(handle);
 
+    internal void WaitForSharedTextureConsumer(GpuTextureHandle handle)
+    {
+        var exp = GetTexture(handle).ExportedImage
+            ?? throw new InvalidOperationException("The Vulkan present texture is not exportable.");
+        if (!exp.AwaitPresentCompleteSemaphore) return;
+        _context.EnqueueSemaphoreWait(exp.PresentCompleteSemaphore);
+        exp.AwaitPresentCompleteSemaphore = false;
+    }
+
+    internal void DiscardSharedTexturePresentation(GpuTextureHandle handle)
+    {
+        var exp = GetTexture(handle).ExportedImage
+            ?? throw new InvalidOperationException("The Vulkan present texture is not exportable.");
+        if (exp.RenderFinishedSemaphorePendingWait)
+        {
+            _context.EnqueueSemaphoreWait(exp.RenderFinishedSemaphore);
+            exp.RenderFinishedSemaphorePendingWait = false;
+        }
+        exp.State = VulkanPresentSlotState.Idle;
+    }
+
+    internal bool SubmitSharedTextureForPresent(GpuTextureHandle handle)
+    {
+        var tex = GetTexture(handle);
+        var exp = tex.ExportedImage
+            ?? throw new InvalidOperationException("The Vulkan present texture is not exportable.");
+        if (exp.CanUseExternalSemaphoreSync && exp.RenderFinishedSemaphorePendingWait)
+            throw new InvalidOperationException("The previous Vulkan presentation is still pending.");
         WaitForCompute();
-        var exp = tex.ExportedImage;
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
 
@@ -595,20 +630,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             tex.ArrayLayers);
         tex.CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-        // Never re-signal a binary RenderFinishedSemaphore that a previous consumer did not wait on.
         bool useSemaphores = exp.CanUseExternalSemaphoreSync;
-        if (useSemaphores && exp.RenderFinishedSemaphorePendingWait)
-        {
-            exp.DisableExternalSemaphoreSync();
-            useSemaphores = false;
-        }
-
         ulong waitSem = useSemaphores && exp.AwaitPresentCompleteSemaphore ? exp.PresentCompleteSemaphore : 0UL;
         ulong signalSem = useSemaphores ? exp.RenderFinishedSemaphore : 0UL;
 
         _context.EndAndSubmitOneShotWithSync(
             waitSemaphore: waitSem,
-            waitStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            waitStageMask: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             signalSemaphore: signalSem,
             waitForFence: !useSemaphores,
             batchSeq: _batchSeq);
@@ -627,16 +655,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _batchCmd = 0;
         _batchDescriptorCache.Clear();
 
-        if (_deferredDestroyTextures.Count > 0)
-        {
-            _context.WaitAllInFlightSubmits();
-            for (int i = 0; i < _deferredDestroyTextures.Count; i++)
-            {
-                DestroyTextureResource(_deferredDestroyTextures[i]);
-            }
-            _deferredDestroyTextures.Clear();
-        }
-        _batchSeq++;
+        RetireBatch();
+        return useSemaphores;
     }
 
     public void CompleteSharedTexturePresent(GpuTextureHandle handle) =>
@@ -2481,7 +2501,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         var res = GetComputeBuffer(buffer);
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
-        if (res.LastUsedInBatchSeq == _batchSeq)
+        if (res.LastUsedInBatchSeq == _batchSeq || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq))
         {
             var preBarrier = new VkBufferMemoryBarrier
             {
@@ -2538,7 +2558,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             var append = GetAppendBuffer(pass.AppendTarget);
             nint cmd = EnsureBatchRecording();
             EndActiveRenderPass();
-            if (append.LastUsedInBatchSeq == _batchSeq)
+            if (append.LastUsedInBatchSeq == _batchSeq || _context.IsBatchSeqInFlight(append.LastUsedInBatchSeq))
             {
                 var preBarrier = new VkBufferMemoryBarrier
                 {
@@ -2990,6 +3010,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             FlushPendingCommands();
         }
 
+        _context.WaitForBatchSeqIfInFlight(append.LastUsedInBatchSeq);
         Span<byte> counterBytes = stackalloc byte[sizeof(uint)];
         _context.ReadHostMemory(append.CounterMemory, counterBytes);
         uint count = BinaryPrimitives.ReadUInt32LittleEndian(counterBytes);

@@ -256,11 +256,15 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             {
                 ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: false);
                 Assert.True(ring.IsZeroCopyActive);
+                Assert.False(ring.GetSlotTexture(0).IsValid);
+                Assert.False(ring.GetSlotTexture(1).IsValid);
 
                 // Render 6 distinct asymmetric pattern frames across the 2-slot ping-pong ring.
                 for (int frameIdx = 0; frameIdx < 6; frameIdx++)
                 {
                     GpuTextureHandle slotTex = ring.AcquireNextWriteSlot(out int slotIndex);
+                    Assert.Equal(slotTex, ring.GetSlotTexture(slotIndex));
+                    Assert.Equal(frameIdx > 0, ring.GetSlotTexture(1).IsValid);
                     byte[] expectedPattern = BuildAsymmetricTestPattern(width, height, frameIdx);
                     // Render/upload asymmetric pattern to GPU slot and signal ready semaphore ONCE.
                     vkDevice.UpdateTexture2D(slotTex, expectedPattern, rowPitch: width * 4);
@@ -270,6 +274,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                     Assert.Equal(0L, packet.GpuToCpuBytesCopiedThisFrame);
                     Assert.Null(packet.FallbackRgbaPixels);
                     Assert.NotEqual(0L, packet.GenerationId);
+                    Assert.Equal(ring.UsesExternalSemaphores, packet.UsesExternalSemaphores);
 
                     byte[] glPresentedTopDown;
                     bool signaledExtSem;
@@ -277,14 +282,14 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                     {
                         if (!glInterop.TryGetSurface(packet.GenerationId, out var surface) || surface == null)
                         {
-                            Assert.True(ring.TryExportSlot(slotIndex, out var exportInfo), "Expected TryExportSlot to succeed.");
+                            Assert.True(ring.TryExportSlot(packet, out var exportInfo), "Expected TryExportSlot to succeed.");
                             Assert.True(glInterop.TryImportSurface(ref exportInfo, out surface) && surface != null,
                                 $"TryImportSurface failed with glErr=0x{glInterop.LastGlError:X4}");
                         }
 
                         if (packet.UsesExternalSemaphores && !surface.HasExternalSemaphores)
                         {
-                            ring.FlushSlotForNonSemaphoreConsumer(slotIndex);
+                            ring.FlushSlotForNonSemaphoreConsumer(packet);
                         }
 
                         uint glTex = glInterop.BeginSample(surface);
@@ -292,7 +297,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                         signaledExtSem = glInterop.EndSample(surface, waitForGlCompletion: !surface.HasExternalSemaphores);
                     }
 
-                    ring.NotifyConsumerCompleted(slotIndex, signaledExtSem);
+                    ring.NotifyConsumerCompleted(packet, signaledExtSem);
 
                     // Ground truth directly from Vulkan image (ReadPixels) after GL consumer signaled — only for parity verification!
                     byte[] vkGroundTruth = vkDevice.ReadPixels(slotTex, width, height, PreviewTextureFormat.Rgba8Unorm);
@@ -335,12 +340,74 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
         Assert.Equal(handlesBefore.ActiveUnclosed, handlesAfter.ActiveUnclosed);
     }
 
-    // -------------------------------------------------------------------------
-    // 4. Scene3DShaderViewWorker Vulkan Zero-Copy & Reusable Fallback Ring
-    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task VulkanPresentationRejectsStaleFramesAfterResizeAndSlotReuse()
+    {
+        if (!VulkanPreviewDevice.IsAvailable(out string? reason))
+        {
+            _output.WriteLine($"Vulkan unavailable ({reason}).");
+            return;
+        }
+
+        using var worker = Scene3DShaderViewWorker.CreateForVulkan();
+        foreach (bool skipped in new[] { true, false })
+        {
+            var outcome = await worker.ScheduleVulkanSceneRenderAsync(128, 72, (renderer, _) =>
+            {
+                Assert.True(renderer.HasExternalPresentTarget);
+                return new MainWindow.Scene3DShaderRenderOutcome(skipped, null, false, 0, 0, 0);
+            });
+            Assert.Equal(skipped, outcome.Skipped);
+            Assert.Null(outcome.Frame);
+            Assert.Equal(0L, worker.CapturePresentationStats().ZeroCopyFrames);
+        }
+
+        Task<VulkanZeroCopyFramePacket> Render(int width) =>
+            worker.ScheduleVulkanPresentRenderAsync(width, 72,
+                static (device, target, _, _, _) => device.ClearColor(target, NumericsVector4.One));
+
+        var first = await Render(128);
+        var second = await Render(128);
+        Assert.Equal(0, first.SlotIndex);
+        Assert.NotEqual(first.SlotIndex, second.SlotIndex);
+        Assert.Equal(worker.CapturePresentationStats().UsesExternalSemaphores, first.UsesExternalSemaphores);
+        await Assert.ThrowsAsync<VulkanPresentBusyException>(() => Render(128));
+        await Assert.ThrowsAsync<VulkanPresentBusyException>(() => Render(192));
+        Assert.True(await worker.DiscardVulkanPresentFrameAsync(first));
+        var next = await Render(128);
+        Assert.Equal(first.GenerationId, next.GenerationId);
+        Assert.NotEqual(first.FrameSequence, next.FrameSequence);
+        Assert.False(await worker.DiscardVulkanPresentFrameAsync(first));
+        Assert.False(await worker.NotifyVulkanPresentConsumerCompletedAsync(first, false));
+        Assert.True(await worker.DiscardVulkanPresentFrameAsync(next));
+        Assert.True(await worker.DiscardVulkanPresentFrameAsync(second));
+
+        var resized = await Render(192);
+        Assert.Equal(first.SlotIndex, resized.SlotIndex);
+        Assert.NotEqual(first.GenerationId, resized.GenerationId);
+        var stale = resized with { GenerationId = first.GenerationId };
+        Assert.False((await worker.TryExportVulkanPresentSlotAsync(stale)).Success);
+        Assert.False(await worker.FlushVulkanPresentSlotForFenceConsumerAsync(stale));
+        Assert.False(await worker.NotifyVulkanPresentConsumerCompletedAsync(stale, false));
+        Assert.False(await worker.DiscardVulkanPresentFrameAsync(stale));
+        Assert.Equal(first.UsesExternalSemaphores, resized.UsesExternalSemaphores);
+        var (ok, info) = await worker.TryExportVulkanPresentSlotAsync(resized);
+        try
+        {
+            Assert.True(ok);
+            Assert.Equal(resized.GenerationId, info.GenerationId);
+            Assert.Equal(192, info.Width);
+        }
+        finally
+        {
+            VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref info);
+        }
+        Assert.True(await worker.DiscardVulkanPresentFrameAsync(resized));
+        Assert.Equal(0L, worker.CapturePresentationStats().GpuToCpuBytesCopied);
+    }
 
     [Fact]
-    public async Task Scene3DShaderViewWorker_VulkanZeroCopyAndRingBufferFallback_WorkDeterministically()
+    public async Task Scene3DShaderViewWorker_VulkanZeroCopyRequiresExportSupportAndExplicitReadbackReusesBuffers()
     {
         if (!VulkanPreviewDevice.IsAvailable(out string? reason))
         {
@@ -350,7 +417,6 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
         var handlesBefore = VulkanZeroCopyHandleTracker.CaptureSnapshot();
 
-        // 1. Worker with Vulkan zero-copy enabled.
         using (var worker = Scene3DShaderViewWorker.CreateForVulkan(enableZeroCopyPresent: true))
         {
             for (int i = 0; i < 4; i++)
@@ -361,14 +427,12 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 Assert.True(packet.IsZeroCopy);
                 Assert.Equal(0L, packet.GpuToCpuBytesCopiedThisFrame);
                 Assert.Null(packet.FallbackRgbaPixels);
+                var (ok, exportInfo) = await worker.TryExportVulkanPresentSlotAsync(packet);
+                Assert.True(ok);
+                Assert.Equal(packet.GenerationId, exportInfo.GenerationId);
+                VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref exportInfo);
+                Assert.True(await worker.DiscardVulkanPresentFrameAsync(packet));
             }
-
-            var (ok, exportInfo) = await worker.TryExportVulkanPresentSlotAsync(0);
-            Assert.True(ok);
-            Assert.True(exportInfo.IsValid);
-            VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref exportInfo);
-
-            await worker.NotifyVulkanPresentConsumerCompletedAsync(0, consumerSignaledExternalSemaphore: false);
 
             var stats = worker.CapturePresentationStats();
             Assert.Equal(Scene3DShaderPresentationPath.VulkanZeroCopy, stats.Path);
@@ -377,10 +441,16 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             Assert.Equal(0L, stats.GpuToCpuBytesCopied);
         }
 
-        // 2. Worker with zero-copy disabled -> deterministic reusable 2-slot readback ring buffer fallback.
+        using (var unsupported = Scene3DShaderViewWorker.CreateForVulkan(
+            new VulkanContextOptions(DisableZeroCopyPresentation: true)))
+        {
+            await Assert.ThrowsAsync<PlatformNotSupportedException>(() => unsupported.ScheduleVulkanPresentRenderAsync(
+                96, 64, static (_, _, _, _, _) => throw new InvalidOperationException("Unexpected render.")));
+        }
+
         using (var fallbackWorker = Scene3DShaderViewWorker.CreateForVulkan(
             new VulkanContextOptions(DisableZeroCopyPresentation: true),
-            enableZeroCopyPresent: true))
+            enableZeroCopyPresent: false))
         {
             byte[]? slot0Ref = null;
             byte[]? slot1Ref = null;
@@ -676,7 +746,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             glInterop.EvictStaleSurfaces(width, height, keepGenerationId: packet.GenerationId);
             if (!glInterop.TryGetSurface(packet.GenerationId, out var surf) || surf == null)
             {
-                if (!ring.TryExportSlot(slotIndex, out var exportInfo))
+                if (!ring.TryExportSlot(packet, out var exportInfo))
                 {
                     throw new InvalidOperationException("TryExportSlot failed during handle-leak stress cycle.");
                 }
@@ -688,7 +758,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
             if (packet.UsesExternalSemaphores && !surf.HasExternalSemaphores)
             {
-                ring.FlushSlotForNonSemaphoreConsumer(slotIndex);
+                ring.FlushSlotForNonSemaphoreConsumer(packet);
             }
 
             uint glTex = glInterop.BeginSample(surf);
@@ -696,7 +766,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             signaledExtSem = glInterop.EndSample(surf, waitForGlCompletion: !surf.HasExternalSemaphores);
         }
 
-        ring.NotifyConsumerCompleted(slotIndex, signaledExtSem);
+        ring.NotifyConsumerCompleted(packet, signaledExtSem);
     }
 
     private static ResolutionBenchEntry MeasureBeforeReadPixelsPath(
@@ -800,19 +870,19 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 glInterop.EvictStaleSurfaces(width, height, keepGenerationId: packet.GenerationId);
                 if (!glInterop.TryGetSurface(packet.GenerationId, out var surf) || surf == null)
                 {
-                    if (!ring.TryExportSlot(slotIndex, out var exp) || !glInterop.TryImportSurface(ref exp, out surf) || surf == null)
+                    if (!ring.TryExportSlot(packet, out var exp) || !glInterop.TryImportSurface(ref exp, out surf) || surf == null)
                     {
                         throw new InvalidOperationException($"Zero-copy import failed at {width}x{height} (glErr=0x{glInterop.LastGlError:X4}).");
                     }
                 }
                 if (packet.UsesExternalSemaphores && !surf.HasExternalSemaphores)
                 {
-                    ring.FlushSlotForNonSemaphoreConsumer(slotIndex);
+                    ring.FlushSlotForNonSemaphoreConsumer(packet);
                 }
                 uint glTex = glInterop.BeginSample(surf);
                 presenter.BlitOnly(glTex, width, height);
                 bool signaledExtSem = glInterop.EndSample(surf, waitForGlCompletion: !surf.HasExternalSemaphores);
-                ring.NotifyConsumerCompleted(slotIndex, signaledExtSem);
+                ring.NotifyConsumerCompleted(packet, signaledExtSem);
             }
 
             GC.Collect();
@@ -833,7 +903,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 uint glTex = glInterop.BeginSample(surf);
                 presenter.BlitOnly(glTex, width, height);
                 bool signaledExtSem = glInterop.EndSample(surf, waitForGlCompletion: !surf.HasExternalSemaphores);
-                ring.NotifyConsumerCompleted(slotIndex, signaledExtSem);
+                ring.NotifyConsumerCompleted(packet, signaledExtSem);
                 frameTimesMs[i] = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             }
 
@@ -854,12 +924,12 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 : throw new InvalidOperationException("Parity slot surface missing.");
             if (parityPacket.UsesExternalSemaphores && !paritySurf.HasExternalSemaphores)
             {
-                ring.FlushSlotForNonSemaphoreConsumer(paritySlot);
+                ring.FlushSlotForNonSemaphoreConsumer(parityPacket);
             }
             uint parityGlTex = glInterop.BeginSample(paritySurf);
             byte[] glOutput = presenter.BlitAndReadTopDown(parityGlTex, width, height);
             bool paritySignaledExtSem = glInterop.EndSample(paritySurf, waitForGlCompletion: true);
-            ring.NotifyConsumerCompleted(paritySlot, paritySignaledExtSem);
+            ring.NotifyConsumerCompleted(parityPacket, paritySignaledExtSem);
             byte[] vkTruth = vkDevice.ReadPixels(parityTex, width, height, PreviewTextureFormat.Rgba8Unorm);
 
             ComputePixelDiff(vkTruth, glOutput, out double mae, out int maxDiff, out string shaVk, out string shaGl);
@@ -955,14 +1025,14 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                         {
                             if (!glInterop.TryGetSurface(packet.GenerationId, out var surface) || surface == null)
                             {
-                                Assert.True(ring.TryExportSlot(slotIndex, out var exportInfo));
+                                Assert.True(ring.TryExportSlot(packet, out var exportInfo));
                                 Assert.True(glInterop.TryImportSurface(ref exportInfo, out surface) && surface != null);
                             }
 
                             Assert.False(surface.HasExternalSemaphores);
                             if (packet.UsesExternalSemaphores && !surface.HasExternalSemaphores)
                             {
-                                ring.FlushSlotForNonSemaphoreConsumer(slotIndex);
+                                ring.FlushSlotForNonSemaphoreConsumer(packet);
                             }
 
                             uint glTex = glInterop.BeginSample(surface);
@@ -971,7 +1041,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                         }
 
                         Assert.False(signaledExtSem);
-                        ring.NotifyConsumerCompleted(slotIndex, signaledExtSem);
+                        ring.NotifyConsumerCompleted(packet, signaledExtSem);
 
                         byte[] vkTruth = vkDevice.ReadPixels(slotTex, width, height, PreviewTextureFormat.Rgba8Unorm);
                         ComputePixelDiff(vkTruth, glPresentedTopDown, out double mae, out int maxDiff, out string shaVk, out string shaGl);
@@ -1011,9 +1081,9 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                     (dev, target, _, _, _) => dev.ClearColor(target, new NumericsVector4((i + 1) / 8f, 0.25f, 0.75f, 1.0f)));
                 if (packet.UsesExternalSemaphores)
                 {
-                    await worker.FlushVulkanPresentSlotForFenceConsumerAsync(packet.SlotIndex);
+                    await worker.FlushVulkanPresentSlotForFenceConsumerAsync(packet);
                 }
-                await worker.NotifyVulkanPresentConsumerCompletedAsync(packet.SlotIndex, consumerSignaledExternalSemaphore: false);
+                await worker.NotifyVulkanPresentConsumerCompletedAsync(packet, consumerSignaledExternalSemaphore: false);
             }
 
             var stats = worker.CapturePresentationStats();
@@ -1104,17 +1174,17 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                     bool warmSignaled;
                     using (glCtx.EnterScope())
                     {
-                        Assert.True(ring.TryExportSlot(warmSlot, out var exp));
+                        Assert.True(ring.TryExportSlot(warmPacket, out var exp));
                         Assert.True(glInterop.TryImportSurface(ref exp, out var surf) && surf != null);
                         if (warmPacket.UsesExternalSemaphores && !surf.HasExternalSemaphores)
                         {
-                            ring.FlushSlotForNonSemaphoreConsumer(warmSlot);
+                            ring.FlushSlotForNonSemaphoreConsumer(warmPacket);
                         }
                         uint glTex = glInterop.BeginSample(surf);
                         presenter.BlitOnly(glTex, width, height);
                         warmSignaled = glInterop.EndSample(surf, waitForGlCompletion: !surf.HasExternalSemaphores);
                     }
-                    ring.NotifyConsumerCompleted(warmSlot, warmSignaled);
+                    ring.NotifyConsumerCompleted(warmPacket, warmSignaled);
                 }
 
                 // Queue 2 back-to-back async frames at a time (slot 0 in flight while slot 1 overwrites the SAME UBO!),
@@ -1173,8 +1243,8 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                             sigB = glInterop.EndSample(surfB, waitForGlCompletion: !surfB.HasExternalSemaphores);
                         }
 
-                        ring.NotifyConsumerCompleted(slotA, sigA);
-                        ring.NotifyConsumerCompleted(slotB, sigB);
+                        ring.NotifyConsumerCompleted(packetA, sigA);
+                        ring.NotifyConsumerCompleted(packetB, sigB);
 
                         AssertCenterPixelNear(pixelsA, width, height, rA, gA, bA, tolerance: 2);
                         AssertCenterPixelNear(pixelsB, width, height, rB, gB, bB, tolerance: 2);

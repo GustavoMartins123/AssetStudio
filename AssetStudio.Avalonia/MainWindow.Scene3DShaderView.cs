@@ -1110,8 +1110,8 @@ public partial class MainWindow
 
         // Clear the GL control's pending frame synchronously BEFORE disposing the worker
         // so the GL render thread never dereferences a shared present handle from a torn-down device.
-        GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
         GLPreviewControl?.SetScene3DShaderFrame(null);
+        GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
         GLPreviewControl?.SetSceneShaderGpuHiZActive(false);
         if (ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.IsShaderViewEnabled)
         {
@@ -2072,6 +2072,7 @@ public partial class MainWindow
             return;
 
         bool zeroCopyUpgradedAfterGlInit = worker != null
+            && !_scene3DShaderWorkerUsesVulkanZeroCopy
             && GLPreviewControl.SupportsZeroCopyD3D11Interop
             && (!_scene3DShaderWorkerCreatedWithSharedPresent
                 || _scene3DShaderWorkerAdapterLuid != GLPreviewControl.PreferredD3D11AdapterLuid);
@@ -2242,7 +2243,7 @@ public partial class MainWindow
                         || IsWindowClosingOrClosed
                         || !ViewModel.Scene3DPreview.IsShaderViewEnabled)
                     {
-                        if (task.IsCompletedSuccessfully) task.Result.Frame?.OpenGlPresentPacket?.Release();
+                        if (task.IsCompletedSuccessfully) ReleaseUnpresentedFrame(worker, task.Result.Frame);
                         return;
                     }
 
@@ -2262,16 +2263,17 @@ public partial class MainWindow
 
                         if (renderSequence < _scene3DShaderLastAppliedRenderSequence)
                         {
-                            outcome.Frame?.OpenGlPresentPacket?.Release();
+                            ReleaseUnpresentedFrame(worker, outcome.Frame);
                             return;
                         }
 
                         if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode())
                             || ViewModel.Scene3DPreview.IsMeshDebugModeActive
                             || GLPreviewControl == null
-                            || !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport))
+                            || !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport)
+                            || (outcome.Frame?.VulkanPresentPacket is { } packet && !GLPreviewControl.IsRequestedVulkanSize(packet)))
                         {
-                            outcome.Frame?.OpenGlPresentPacket?.Release();
+                            ReleaseUnpresentedFrame(worker, outcome.Frame);
                             _scene3DShaderNeedsFrameRefresh = true;
                             return;
                         }
@@ -2295,7 +2297,7 @@ public partial class MainWindow
                             return;
                         }
 
-                        if (baseEx is OpenGlPreviewDevice.OpenGlPresentBusyException)
+                        if (baseEx is OpenGlPreviewDevice.OpenGlPresentBusyException or VulkanPresentBusyException)
                         {
                             _scene3DShaderNeedsFrameRefresh = true;
                             return;
@@ -2726,8 +2728,8 @@ public partial class MainWindow
 
         // Clear GL's pending frame synchronously BEFORE scheduling async worker disposal so
         // the GL render thread never attempts to wrap or bind a shared handle from a disposed device.
-        GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
         GLPreviewControl?.SetScene3DShaderFrame(null);
+        GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
 
         var oldWorker = _scene3DShaderWorker;
         _scene3DShaderWorker = null;
@@ -2848,9 +2850,10 @@ public partial class MainWindow
             _scene3DShaderWorkerAdapterLuid = preferredLuid;
             _scene3DShaderWorkerUsesVulkanZeroCopy = true;
             GLPreviewControl.ConfigureVulkanZeroCopyCallbacks(
-                slot => TryExportVulkanPresentSlotSafe(vulkanWorker, slot),
-                (slot, signaled) => NotifyVulkanPresentConsumerCompletedSafe(vulkanWorker, slot, signaled),
-                slot => FlushVulkanPresentSlotForFenceConsumerSafe(vulkanWorker, slot));
+                packet => TryExportVulkanPresentSlotSafe(vulkanWorker, packet),
+                (packet, signaled) => NotifyVulkanPresentConsumerCompletedSafe(vulkanWorker, packet, signaled),
+                packet => FlushVulkanPresentSlotForFenceConsumerSafe(vulkanWorker, packet),
+                packet => DiscardVulkanFrame(vulkanWorker, packet));
         }
         else if (ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
         {
@@ -2890,13 +2893,32 @@ public partial class MainWindow
         StartScene3DShaderEnvironmentLoadAsync(_scene3DShaderWorker, _scene3DShaderAssetSession, request, generation, prepToken);
     }
 
-    private static (bool Success, PreviewZeroCopyExportInfo ExportInfo) TryExportVulkanPresentSlotSafe(
-        Scene3DShaderViewWorker worker,
-        int slotIndex)
+    private static void ReleaseUnpresentedFrame(Scene3DShaderViewWorker worker, Scene3DShaderFrame? frame)
+    {
+        frame?.OpenGlPresentPacket?.Release();
+        if (frame?.VulkanPresentPacket is { } packet) DiscardVulkanFrame(worker, packet);
+    }
+
+    private static void DiscardVulkanFrame(Scene3DShaderViewWorker worker, VulkanZeroCopyFramePacket packet)
     {
         try
         {
-            Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)> exportTask = worker.TryExportVulkanPresentSlotAsync(slotIndex);
+            Task discard = worker.DiscardVulkanPresentFrameAsync(packet);
+            if (!discard.IsCompletedSuccessfully)
+                _ = discard.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static (bool Success, PreviewZeroCopyExportInfo ExportInfo) TryExportVulkanPresentSlotSafe(
+        Scene3DShaderViewWorker worker,
+        VulkanZeroCopyFramePacket packet)
+    {
+        try
+        {
+            Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)> exportTask = worker.TryExportVulkanPresentSlotAsync(packet);
             if (exportTask.Wait(TimeSpan.FromSeconds(2)))
             {
                 return exportTask.Result;
@@ -2932,12 +2954,12 @@ public partial class MainWindow
 
     private static void NotifyVulkanPresentConsumerCompletedSafe(
         Scene3DShaderViewWorker worker,
-        int slotIndex,
+        VulkanZeroCopyFramePacket packet,
         bool consumerSignaledExternalSemaphore)
     {
         try
         {
-            Task notifyTask = worker.NotifyVulkanPresentConsumerCompletedAsync(slotIndex, consumerSignaledExternalSemaphore);
+            Task notifyTask = worker.NotifyVulkanPresentConsumerCompletedAsync(packet, consumerSignaledExternalSemaphore);
             if (!notifyTask.IsCompletedSuccessfully)
             {
                 _ = notifyTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
@@ -2951,17 +2973,15 @@ public partial class MainWindow
         }
     }
 
-    private static void FlushVulkanPresentSlotForFenceConsumerSafe(
+    private static bool FlushVulkanPresentSlotForFenceConsumerSafe(
         Scene3DShaderViewWorker worker,
-        int slotIndex)
+        VulkanZeroCopyFramePacket packet)
     {
         try
         {
-            Task flushTask = worker.FlushVulkanPresentSlotForFenceConsumerAsync(slotIndex);
-            if (!flushTask.Wait(TimeSpan.FromSeconds(2)))
-            {
-                _ = flushTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            }
+            var flushTask = worker.FlushVulkanPresentSlotForFenceConsumerAsync(packet);
+            if (flushTask.Wait(TimeSpan.FromSeconds(2))) return flushTask.Result;
+            _ = flushTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
         }
         catch (AggregateException ex) when (ex.InnerExceptions.All(static inner => inner is OperationCanceledException or ObjectDisposedException))
         {
@@ -2972,6 +2992,7 @@ public partial class MainWindow
         catch (ObjectDisposedException)
         {
         }
+        return false;
     }
 
     private void OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot)

@@ -346,7 +346,7 @@ void main()
         private Scene3DShaderFrame? pendingScene3DShaderFrame;
         private System.Numerics.Matrix4x4? pendingScene3DShaderViewProj;
         private Scene3DShaderFrame? uploadedScene3DShaderFrame;
-        private bool pendingReleaseSceneShaderTextures;
+        private volatile bool pendingReleaseSceneShaderTextures;
         private int sceneShaderCompositeProgram;
         private int sceneShaderTransparentCompositeProgram;
         private int sceneShaderUnifiedPresentProgram;
@@ -464,6 +464,7 @@ void main()
 
         private void ClearPendingScene3DShaderFrameLocked()
         {
+            DiscardPendingVulkanFrame();
             pendingScene3DShaderFrame?.OpenGlPresentPacket?.Release();
             pendingScene3DShaderFrame = null;
             pendingScene3DShaderViewProj = null;
@@ -839,13 +840,41 @@ void main()
         {
             lock (scene3DUploadLock)
             {
+                if (pendingScene3DShaderFrame?.VulkanPresentPacket != frame?.VulkanPresentPacket)
+                    DiscardPendingVulkanFrame();
                 if (pendingScene3DShaderFrame?.OpenGlPresentPacket != frame?.OpenGlPresentPacket)
                     pendingScene3DShaderFrame?.OpenGlPresentPacket?.Release();
+                // A replacement can arrive before the GL thread has processed the previous scene's clear.
+                if (frame == null || (pendingScene3DShaderFrame is { } previous && !CanReuseSceneShaderTextures(previous, frame)))
+                    pendingReleaseSceneShaderTextures = true;
                 pendingScene3DShaderFrame = frame;
                 pendingScene3DShaderViewProj = frame != null ? renderedViewProj : null;
-                pendingReleaseSceneShaderTextures = frame == null;
             }
 
+            RequestNextFrameRendering();
+        }
+
+        private static bool CanReuseSceneShaderTextures(Scene3DShaderFrame previous, Scene3DShaderFrame next) =>
+            previous.Width == next.Width && previous.Height == next.Height
+            && previous.IsUnifiedSceneFrame == next.IsUnifiedSceneFrame
+            && (previous.SharedPresentHandle != 0) == (next.SharedPresentHandle != 0)
+            && previous.OpenGlPresentPacket.HasValue == next.OpenGlPresentPacket.HasValue
+            && (previous.VulkanPresentPacket is { IsZeroCopy: true }) == (next.VulkanPresentPacket is { IsZeroCopy: true });
+
+        internal void SetSceneShaderTargetSize(int width, int height)
+        {
+            if (width == Volatile.Read(ref _lastRequestedSceneShaderWidth) &&
+                height == Volatile.Read(ref _lastRequestedSceneShaderHeight))
+                return;
+
+            lock (scene3DUploadLock)
+            {
+                Volatile.Write(ref _lastRequestedSceneShaderWidth, width);
+                Volatile.Write(ref _lastRequestedSceneShaderHeight, height);
+                if (pendingScene3DShaderFrame?.VulkanPresentPacket is not { } packet || IsRequestedVulkanSize(packet))
+                    return;
+                ClearPendingScene3DShaderFrameLocked();
+            }
             RequestNextFrameRendering();
         }
 
@@ -865,9 +894,7 @@ void main()
 
             double scale = global::Avalonia.Controls.TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
             var (width, height) = ComputeSceneShaderTargetSize(Bounds.Width, Bounds.Height, scale, isInteractiveQuality: false);
-            Volatile.Write(ref _lastRequestedSceneShaderWidth, width);
-            Volatile.Write(ref _lastRequestedSceneShaderHeight, height);
-
+            SetSceneShaderTargetSize(width, height);
             Scene3DLiveTransformOverride[] overrides;
             int sessionVersion;
             int animationVersion;
@@ -1630,9 +1657,7 @@ void main()
             unifiedPresented = false;
             var frame = TrySelectScene3DShaderFrameForComposite(view, projection, eye, nearPlane, farPlane);
 
-            TryReleasePendingSceneShaderTextures();
-
-            if (frame == null || sceneShaderCompositeFailed || !EnsureSceneShaderCompositeProgram())
+            if (!TryReleasePendingSceneShaderTextures(frame) || frame == null || sceneShaderCompositeFailed || !EnsureSceneShaderCompositeProgram())
             {
                 return null;
             }
@@ -1742,20 +1767,18 @@ void main()
                 return openGlPacket.Draw(SharedOpenGlViewport, _drawSharedOpenGlTexture ??= DrawSharedOpenGlTexture);
             }
 
-        if (frame.VulkanPresentPacket is { IsZeroCopy: true } vulkanPacket)
-        {
-            if (TryPresentVulkanZeroCopyFrame(vulkanPacket))
+            if (frame.VulkanPresentPacket is { IsZeroCopy: true } vulkanPacket)
             {
-                return true;
-            }
+                lock (scene3DUploadLock)
+                {
+                    if (!ReferenceEquals(frame, pendingScene3DShaderFrame)) return false;
+                    if (TryPresentVulkanZeroCopyFrame(vulkanPacket)) return true;
+                }
+                if (VulkanZeroCopyUnavailableReason is { Length: > 0 } reason)
+                    GpuErrorOccurred?.Invoke($"Vulkan zero-copy scene presentation failed: {reason}");
 
-            if (VulkanZeroCopyUnavailableReason is { Length: > 0 } reason)
-            {
-                GpuErrorOccurred?.Invoke($"Vulkan zero-copy scene presentation failed: {reason}");
+                return false;
             }
-
-            return false;
-        }
 
             // 1. Zero-copy ANGLE/D3D11 shared texture presentation (per-draw acquire -> blit -> release)
             // so ANGLE NEVER holds a DXGI keyed mutex across frames and NEVER holds two slots at once.
@@ -2316,23 +2339,21 @@ void main()
             DeleteSceneShaderPboPair(ref sceneShaderTransparentDepthPbos);
         }
 
-        private void TryReleasePendingSceneShaderTextures()
+        private bool TryReleasePendingSceneShaderTextures(Scene3DShaderFrame? selectedFrame = null)
         {
-            bool shouldRelease;
+            if (!pendingReleaseSceneShaderTextures)
+                return true;
+
             lock (scene3DUploadLock)
             {
-                shouldRelease = pendingReleaseSceneShaderTextures && pendingScene3DShaderFrame == null;
-                if (shouldRelease)
-                {
-                    pendingReleaseSceneShaderTextures = false;
-                }
+                if (selectedFrame != null && !ReferenceEquals(selectedFrame, pendingScene3DShaderFrame))
+                    return false;
+                pendingReleaseSceneShaderTextures = false;
             }
 
-            if (shouldRelease)
-            {
-                ReleaseVulkanZeroCopySurfaces();
-                ReleaseSceneShaderCompositeTextures();
-            }
+            ReleaseVulkanZeroCopySurfaces();
+            ReleaseSceneShaderCompositeTextures();
+            return true;
         }
 
         private void ReleaseSceneShaderCompositeTextures()

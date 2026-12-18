@@ -387,24 +387,27 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         return new GpuBufferHandle(id);
     }
 
-    public GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize)
+    public GpuBufferHandle CreateGpuWritableConstantBuffer(int byteSize) =>
+        CreateConstantBuffer(byteSize, dynamicWrite: false);
+
+    internal GpuBufferHandle CreateConstantBuffer(int byteSize, bool dynamicWrite)
     {
         if (byteSize <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(byteSize), "Constant buffer byte size must be positive.");
         }
-        int aligned = Math.Max(256, (byteSize + 255) & ~255);
+        int aligned = checked((byteSize + 255) & ~255);
         var desc = new BufferDesc
         {
             ByteWidth = checked((uint)aligned),
-            Usage = 0u, // D3D11_USAGE_DEFAULT (GPU writable via CopyResource / CopySubresourceRegion)
+            Usage = dynamicWrite ? 2u : 0u,
             BindFlags = BindConstantBuffer,
-            CpuAccess = 0u,
+            CpuAccess = dynamicWrite ? 0x10000u : 0u,
             StructureStride = 0u,
             MiscFlags = 0u
         };
         nint buffer = CreateRawBuffer(desc);
-        int id = _buffers.Add(new BufferResource(buffer, 0, aligned, IsDynamic: false, PreviewBufferKind.Constant));
+        int id = _buffers.Add(new BufferResource(buffer, 0, aligned, dynamicWrite, PreviewBufferKind.Constant));
         TrackGpuMemory(aligned);
         return new GpuBufferHandle(id);
     }

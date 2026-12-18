@@ -1449,6 +1449,21 @@ internal sealed unsafe class VulkanContext : IDisposable
         return true;
     }
 
+    // Consume a binary semaphore without recording a new frame or waiting on the host.
+    internal void EnqueueSemaphoreWait(ulong semaphore)
+    {
+        uint stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        var submit = new VkSubmitInfo
+        {
+            SType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            WaitSemaphoreCount = 1,
+            PWaitSemaphores = &semaphore,
+            PWaitDstStageMask = &stage
+        };
+        CheckResult(_dev.QueueSubmit(_queue, 1, &submit, 0), "vkQueueSubmit(presentation wait)");
+        _submissionCount++;
+    }
+
     internal void EndAndSubmitOneShotWithSync(ulong waitSemaphore, uint waitStageMask, ulong signalSemaphore, bool waitForFence, ulong batchSeq = 0)
     {
         int slot = _activeCommandSlot;

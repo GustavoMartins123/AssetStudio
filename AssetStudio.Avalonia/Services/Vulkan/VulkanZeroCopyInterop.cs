@@ -17,6 +17,9 @@ internal enum VulkanPresentSlotState
     GlSignaled = 3
 }
 
+internal sealed class VulkanPresentBusyException()
+    : InvalidOperationException("Vulkan presentation is waiting for the viewport to release a frame.");
+
 internal sealed record VulkanZeroCopyCapabilities(
     bool IsSupported,
     PreviewZeroCopyHandleType PrimaryHandleType,
@@ -349,7 +352,7 @@ internal sealed unsafe class VulkanExportedImageResource
                 memHandle = fd;
                 VulkanZeroCopyHandleTracker.RecordExported();
 
-                if (HasExternalSemaphores && ctx.Api.GetSemaphoreFdKHR != null && VkSemaphoreHandleTypeBit != 0)
+                if (CanUseExternalSemaphoreSync && ctx.Api.GetSemaphoreFdKHR != null && VkSemaphoreHandleTypeBit != 0)
                 {
                     var readyInfo = new VkSemaphoreGetFdInfoKHR
                     {
@@ -408,7 +411,7 @@ internal sealed unsafe class VulkanExportedImageResource
                 memHandle = ntHandle;
                 VulkanZeroCopyHandleTracker.RecordExported();
 
-                if (HasExternalSemaphores && ctx.Api.GetSemaphoreWin32HandleKHR != null && VkSemaphoreHandleTypeBit != 0)
+                if (CanUseExternalSemaphoreSync && ctx.Api.GetSemaphoreWin32HandleKHR != null && VkSemaphoreHandleTypeBit != 0)
                 {
                     var readyInfo = new VkSemaphoreGetWin32HandleInfoKHR
                     {
@@ -449,6 +452,9 @@ internal sealed unsafe class VulkanExportedImageResource
             {
                 return false;
             }
+
+            if (CanUseExternalSemaphoreSync && (!hasReadySem || !hasCompleteSem))
+                throw new InvalidOperationException("Vulkan could not export the viewport semaphores.");
 
             exportInfo = new PreviewZeroCopyExportInfo(
                 HandleType: HandleType,
@@ -969,12 +975,6 @@ internal static unsafe class VulkanZeroCopyInterop
     }
 }
 
-/// <summary>
-/// Memory-less ping-pong presentation ring for <see cref="VulkanPreviewDevice"/>.
-/// Reuses 2 exportable GPU render targets across frames with zero per-frame allocations and zero
-/// <c>ReadPixels</c> copies when zero-copy interop is available, or deterministically falls back to
-/// 2 pre-allocated reusable CPU readback ring buffers when the host driver lacks external memory.
-/// </summary>
 internal sealed class VulkanZeroCopyPresentRing : IDisposable
 {
     private const int DefaultSlotCount = 2;
@@ -982,6 +982,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
     private readonly VulkanPreviewDevice _device;
     private readonly int _slotCount;
     private readonly GpuTextureHandle[] _slots;
+    private readonly long[] _pendingFrames;
     private readonly byte[]?[] _fallbackBuffers;
     private int _width;
     private int _height;
@@ -1008,6 +1009,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         _device = device;
         _slotCount = slotCount;
         _slots = new GpuTextureHandle[slotCount];
+        _pendingFrames = new long[slotCount];
         _fallbackBuffers = new byte[slotCount][];
     }
 
@@ -1052,83 +1054,71 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             throw new ArgumentOutOfRangeException(nameof(width), "Present ring dimensions must be positive.");
         }
 
-        bool wantZeroCopy = !forceFallbackReadback && _device.Capabilities.SupportsZeroCopyPresentation;
-        string? reason = wantZeroCopy
-            ? null
-            : forceFallbackReadback
-                ? "Zero-copy presentation explicitly disabled by caller (fallback ring-buffer readback requested)."
-                : _device.ZeroCopyCapabilities.UnavailableReason ?? "Host Vulkan driver does not support external memory export.";
+        bool wantZeroCopy = !forceFallbackReadback;
+        if (wantZeroCopy && !_device.Capabilities.SupportsZeroCopyPresentation)
+            throw new PlatformNotSupportedException(_device.ZeroCopyCapabilities.UnavailableReason);
 
-        if (_width == width && _height == height && _format == format && _isZeroCopyMode == wantZeroCopy && _slots[0].IsValid)
+        if (_width == width && _height == height && _format == format && _isZeroCopyMode == wantZeroCopy)
         {
             return;
         }
 
+        if (_pendingFrames.AsSpan().ContainsAnyExcept(0L))
+            throw new VulkanPresentBusyException();
         ReleaseSlotsInternal();
         _resizeCount++;
 
-        int requiredBytes = checked(width * height * 4);
-        for (int i = 0; i < _slotCount; i++)
-        {
-            _slots[i] = _device.CreateTexture(new PreviewTextureDesc(
-                Width: width,
-                Height: height,
-                Format: format,
-                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
-                SharedKeyedMutex: wantZeroCopy));
-
-            if (!wantZeroCopy)
-            {
-                if (_fallbackBuffers[i] == null || _fallbackBuffers[i]!.Length != requiredBytes)
-                {
-                    _fallbackBuffers[i] = new byte[requiredBytes];
-                    _ringBufferAllocations++;
-                }
-            }
-            else
-            {
-                _fallbackBuffers[i] = null;
-                if (!_consumerSupportsExternalSemaphores)
-                {
-                    _device.SetSharedTextureExternalSemaphoreSync(_slots[i], enabled: false);
-                }
-            }
-        }
-
+        Array.Clear(_fallbackBuffers);
         _width = width;
         _height = height;
         _format = format;
         _isZeroCopyMode = wantZeroCopy;
-        _fallbackReason = reason;
+        _fallbackReason = wantZeroCopy ? null : "CPU readback requested.";
         _nextSlotIndex = 0;
     }
 
     internal GpuTextureHandle AcquireNextWriteSlot(out int slotIndex)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_width <= 0 || _height <= 0 || !_slots[0].IsValid)
+        if (_width <= 0 || _height <= 0)
         {
             throw new InvalidOperationException("Call EnsureSize before acquiring a Vulkan present slot.");
         }
 
-        slotIndex = _nextSlotIndex;
-        _nextSlotIndex = (_nextSlotIndex + 1) % _slotCount;
-        var handle = _slots[slotIndex];
-        if (_isZeroCopyMode)
+        for (int i = 0; i < _slotCount; i++)
         {
-            _ = _device.AcquireSharedTexture(handle, timeoutMs: 100);
+            slotIndex = (_nextSlotIndex + i) % _slotCount;
+            if (_pendingFrames[slotIndex] != 0) continue;
+            ref var handle = ref _slots[slotIndex];
+            if (!handle.IsValid)
+            {
+                handle = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: _width,
+                    Height: _height,
+                    Format: _format,
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource |
+                           PreviewTextureUsage.CopySource | PreviewTextureUsage.CopyDestination,
+                    SharedKeyedMutex: _isZeroCopyMode));
+                if (_isZeroCopyMode && !_consumerSupportsExternalSemaphores)
+                    _device.SetSharedTextureExternalSemaphoreSync(handle, enabled: false);
+            }
+            if (!_isZeroCopyMode || _device.AcquireSharedTexture(handle, timeoutMs: 0))
+                return handle;
         }
-        return handle;
+        throw new VulkanPresentBusyException();
     }
 
-    internal bool TryExportSlot(int slotIndex, out PreviewZeroCopyExportInfo exportInfo)
+    private bool IsPending(in VulkanZeroCopyFramePacket packet) =>
+        !_disposed && _isZeroCopyMode && packet.IsZeroCopy &&
+        (uint)packet.SlotIndex < (uint)_slotCount && packet.FrameSequence != 0 &&
+        _pendingFrames[packet.SlotIndex] == packet.FrameSequence &&
+        _slots[packet.SlotIndex] == packet.VulkanTexture && packet.GenerationId != 0 &&
+        _device.GetZeroCopyGenerationId(packet.VulkanTexture) == packet.GenerationId;
+
+    internal bool TryExportSlot(in VulkanZeroCopyFramePacket packet, out PreviewZeroCopyExportInfo exportInfo)
     {
         exportInfo = default;
-        if (_disposed || !_isZeroCopyMode || (uint)slotIndex >= (uint)_slotCount || !_slots[slotIndex].IsValid)
-        {
-            return false;
-        }
-        return _device.TryExportTextureZeroCopy(_slots[slotIndex], out exportInfo);
+        return IsPending(packet) && _device.TryExportTextureZeroCopy(packet.VulkanTexture, out exportInfo);
     }
 
     internal VulkanZeroCopyFramePacket EndFrameAndBuildPacket(int slotIndex)
@@ -1142,14 +1132,16 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         GpuTextureHandle tex = _slots[slotIndex];
         if (_isZeroCopyMode)
         {
+            if (_pendingFrames[slotIndex] != 0) throw new VulkanPresentBusyException();
             if (!_consumerSupportsExternalSemaphores)
             {
                 _device.SetSharedTextureExternalSemaphoreSync(tex, enabled: false);
             }
-            bool usedExternalSemaphores = _device.IsSharedTextureUsingExternalSemaphores(tex);
-            _device.PrepareSharedTextureForPresent(tex);
-            usedExternalSemaphores = usedExternalSemaphores && _device.IsSharedTextureUsingExternalSemaphores(tex);
+            bool usedExternalSemaphores = _device.SubmitSharedTextureForPresent(tex);
             long genId = _device.GetZeroCopyGenerationId(tex);
+            long sequence = Interlocked.Increment(ref _frameSequence);
+            _pendingFrames[slotIndex] = sequence;
+            _nextSlotIndex = (slotIndex + 1) % _slotCount;
             Interlocked.Increment(ref _zeroCopyFrames);
             return new VulkanZeroCopyFramePacket(
                 GenerationId: genId,
@@ -1163,11 +1155,17 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
                 FallbackRgbaPixels: null,
                 FallbackReason: null,
                 GpuToCpuBytesCopiedThisFrame: 0L,
-                FrameSequence: Interlocked.Increment(ref _frameSequence));
+                FrameSequence: sequence);
         }
 
+        if (_fallbackBuffers[slotIndex] == null)
+        {
+            _fallbackBuffers[slotIndex] = new byte[checked(_width * _height * 4)];
+            _ringBufferAllocations++;
+        }
         byte[] buffer = _fallbackBuffers[slotIndex]!;
         _device.ReadPixelsInto(tex, _width, _height, _format, buffer);
+        _nextSlotIndex = (slotIndex + 1) % _slotCount;
         long bytesCopied = buffer.Length;
         Interlocked.Increment(ref _fallbackFrames);
         Interlocked.Add(ref _totalGpuToCpuBytes, bytesCopied);
@@ -1187,36 +1185,31 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             FrameSequence: Interlocked.Increment(ref _frameSequence));
     }
 
-    internal void FlushSlotForNonSemaphoreConsumer(int slotIndex)
+    internal bool FlushSlotForNonSemaphoreConsumer(in VulkanZeroCopyFramePacket packet)
     {
-        if (_disposed || !_isZeroCopyMode)
-        {
-            return;
-        }
+        if (!IsPending(packet)) return false;
+        _device.FlushSharedTextureForFenceConsumer(packet.VulkanTexture);
         _consumerSupportsExternalSemaphores = false;
         DisableExternalSemaphoresOnAllSlots();
-        if ((uint)slotIndex < (uint)_slotCount && _slots[slotIndex].IsValid)
-        {
-            _device.FlushSharedTextureForFenceConsumer(_slots[slotIndex]);
-        }
-        else
-        {
-            _device.Flush();
-        }
+        return true;
     }
 
-    internal void NotifyConsumerCompleted(int slotIndex, bool consumerSignaledExternalSemaphore)
+    internal bool NotifyConsumerCompleted(in VulkanZeroCopyFramePacket packet, bool consumerSignaledExternalSemaphore)
     {
-        if (_disposed || !_isZeroCopyMode || (uint)slotIndex >= (uint)_slotCount || !_slots[slotIndex].IsValid)
-        {
-            return;
-        }
-        if (!consumerSignaledExternalSemaphore)
-        {
-            _consumerSupportsExternalSemaphores = false;
-            DisableExternalSemaphoresOnAllSlots();
-        }
-        _device.CompleteSharedTexturePresent(_slots[slotIndex], consumerSignaledExternalSemaphore);
+        if (!IsPending(packet)) return false;
+        if (consumerSignaledExternalSemaphore != (packet.UsesExternalSemaphores && _consumerSupportsExternalSemaphores))
+            throw new InvalidOperationException("The viewport did not use the agreed Vulkan synchronization mode.");
+        _device.CompleteSharedTexturePresent(packet.VulkanTexture, consumerSignaledExternalSemaphore);
+        _pendingFrames[packet.SlotIndex] = 0;
+        return true;
+    }
+
+    internal bool DiscardFrame(in VulkanZeroCopyFramePacket packet)
+    {
+        if (!IsPending(packet)) return false;
+        _device.DiscardSharedTexturePresentation(packet.VulkanTexture);
+        _pendingFrames[packet.SlotIndex] = 0;
+        return true;
     }
 
     private void DisableExternalSemaphoresOnAllSlots()
@@ -1240,10 +1233,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             {
                 if (_isZeroCopyMode)
                 {
-                    // Complete any outstanding Vulkan↔OpenGL hand-off before destroying
-                    // an exportable image during resize or teardown.
-                    _device.PrepareSharedTextureForPresent(_slots[i]);
-                    _device.Flush();
+                    _device.WaitForSharedTextureConsumer(_slots[i]);
                 }
                 _device.DestroyTexture(_slots[i]);
                 _slots[i] = default;

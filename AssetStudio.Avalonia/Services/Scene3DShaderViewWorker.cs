@@ -105,14 +105,19 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         _rendererFactory = () =>
         {
             var vkDevice = new VulkanPreviewDevice(vulkanOptions);
+            if (enableZeroCopyPresent && !vkDevice.Capabilities.SupportsZeroCopyPresentation)
+            {
+                string? reason = vkDevice.ZeroCopyCapabilities.UnavailableReason;
+                vkDevice.Dispose();
+                throw new PlatformNotSupportedException(reason ?? "Vulkan cannot export the viewport texture.");
+            }
             Volatile.Write(ref _vulkanDevice, vkDevice);
             var ring = new VulkanZeroCopyPresentRing(vkDevice);
             Volatile.Write(ref _vulkanPresentRing, ring);
-            bool zeroCopyReady = enableZeroCopyPresent && vkDevice.Capabilities.SupportsZeroCopyPresentation;
-            _activePresentationPath = zeroCopyReady
+            _activePresentationPath = enableZeroCopyPresent
                 ? Scene3DShaderPresentationPath.VulkanZeroCopy
                 : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
-            return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: zeroCopyReady);
+            return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: enableZeroCopyPresent);
         };
         _uploadBudgetMs = uploadBudgetMs;
         _thread = new Thread(Run) { IsBackground = true, Name = "Scene 3D Vulkan shader view" };
@@ -210,11 +215,6 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot());
     }
 
-    /// <summary>
-    /// Executes a Vulkan render pass directly into the worker's ping-pong zero-copy present ring
-    /// (zero <c>ReadPixels</c> when external memory interop is supported, or reusable ring-buffer
-    /// readback when the host driver lacks external memory or fallback is explicitly requested).
-    /// </summary>
     internal Task<VulkanZeroCopyFramePacket> ScheduleVulkanPresentRenderAsync(
         int width,
         int height,
@@ -230,10 +230,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             var ring = Volatile.Read(ref _vulkanPresentRing)
                 ?? throw new InvalidOperationException("Vulkan zero-copy present ring is not initialized.");
 
-            bool useFallback = forceFallbackReadback || !_vulkanZeroCopyRequested || !vkDevice.Capabilities.SupportsZeroCopyPresentation;
+            bool readback = forceFallbackReadback || !_vulkanZeroCopyRequested;
             using (vkDevice.EnterContextScope())
             {
-                ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: useFallback);
+                ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm, forceFallbackReadback: readback);
                 _activePresentationPath = ring.IsZeroCopyActive
                     ? Scene3DShaderPresentationPath.VulkanZeroCopy
                     : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
@@ -261,8 +261,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
             using (vkDevice.EnterContextScope())
             {
-                bool useFallback = !_vulkanZeroCopyRequested || !vkDevice.Capabilities.SupportsZeroCopyPresentation;
-                if (useFallback)
+                if (!_vulkanZeroCopyRequested)
                 {
                     throw new PlatformNotSupportedException(
                         vkDevice.ZeroCopyCapabilities.UnavailableReason
@@ -275,14 +274,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 try
                 {
                     var outcome = render(renderer, token);
+                    if (outcome.Skipped || outcome.Frame is not { } frame)
+                        return outcome;
                     var packet = ring.EndFrameAndBuildPacket(slotIndex);
                     _activePresentationPath = Scene3DShaderPresentationPath.VulkanZeroCopy;
-                    return outcome with
-                    {
-                        Frame = outcome.Frame is { } frame
-                            ? frame with { VulkanPresentPacket = packet }
-                            : null
-                    };
+                    return outcome with { Frame = frame with { VulkanPresentPacket = packet } };
                 }
                 finally
                 {
@@ -297,7 +293,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     /// presentation thread can import the GPU texture &amp; semaphores without per-frame allocations.
     /// </summary>
     internal Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)> TryExportVulkanPresentSlotAsync(
-        int slotIndex,
+        VulkanZeroCopyFramePacket packet,
         CancellationToken cancellationToken = default) =>
         ScheduleInteractiveAsync(_ =>
         {
@@ -309,7 +305,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
             using (vkDevice.EnterContextScope())
             {
-                bool ok = ring.TryExportSlot(slotIndex, out var info);
+                bool ok = ring.TryExportSlot(packet, out var info);
                 return (ok, info);
             }
         }, cancellationToken);
@@ -331,8 +327,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             return true;
         }, cancellationToken);
 
-    internal Task FlushVulkanPresentSlotForFenceConsumerAsync(
-        int slotIndex,
+    internal Task<bool> FlushVulkanPresentSlotForFenceConsumerAsync(
+        VulkanZeroCopyFramePacket packet,
         CancellationToken cancellationToken = default) =>
         ScheduleInteractiveAsync(_ =>
         {
@@ -342,15 +338,15 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             {
                 using (vkDevice.EnterContextScope())
                 {
-                    ring.FlushSlotForNonSemaphoreConsumer(slotIndex);
+                    return ring.FlushSlotForNonSemaphoreConsumer(packet);
                 }
             }
-            return true;
+            return false;
         }, cancellationToken);
 
-    internal Task NotifyVulkanPresentConsumerCompletedAsync(
-        int slotIndex,
-        bool consumerSignaledExternalSemaphore = false,
+    internal Task<bool> NotifyVulkanPresentConsumerCompletedAsync(
+        VulkanZeroCopyFramePacket packet,
+        bool consumerSignaledExternalSemaphore,
         CancellationToken cancellationToken = default) =>
         ScheduleInteractiveAsync(_ =>
         {
@@ -360,10 +356,24 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             {
                 using (vkDevice.EnterContextScope())
                 {
-                    ring.NotifyConsumerCompleted(slotIndex, consumerSignaledExternalSemaphore);
+                    return ring.NotifyConsumerCompleted(packet, consumerSignaledExternalSemaphore);
                 }
             }
-            return true;
+            return false;
+        }, cancellationToken);
+
+    internal Task<bool> DiscardVulkanPresentFrameAsync(
+        VulkanZeroCopyFramePacket packet,
+        CancellationToken cancellationToken = default) =>
+        ScheduleInteractiveAsync(_ =>
+        {
+            var vkDevice = Volatile.Read(ref _vulkanDevice);
+            var ring = Volatile.Read(ref _vulkanPresentRing);
+            if (vkDevice == null || ring == null) return false;
+            using (vkDevice.EnterContextScope())
+            {
+                return ring.DiscardFrame(packet);
+            }
         }, cancellationToken);
 
     public ShaderPreviewTexture? TryGetUploadedTextureStub(

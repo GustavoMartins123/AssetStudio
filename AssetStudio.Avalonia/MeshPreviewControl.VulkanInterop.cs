@@ -4,7 +4,6 @@ using System.Threading;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Vulkan;
 using Avalonia.OpenGL;
-using OpenTK.Graphics.OpenGL;
 
 namespace AssetStudio.Avalonia
 {
@@ -12,8 +11,7 @@ namespace AssetStudio.Avalonia
     /// Vulkan → OpenGL zero-copy GPU presentation bridge for <see cref="MeshPreviewControl"/>.
     /// Imports Vulkan external memory &amp; semaphore handles ONCE per resize into Avalonia's active
     /// OpenGL viewport context via <see cref="VulkanGlZeroCopyInterop"/> and blits directly on GPU
-    /// with zero <c>ReadPixels</c> stalls, falling back deterministically to the reusable ring-buffer
-    /// PBO upload path only when the host driver lacks external memory interop.
+    /// without copying pixels back to the CPU.
     /// </summary>
     public partial class MeshPreviewControl
     {
@@ -26,25 +24,29 @@ namespace AssetStudio.Avalonia
         private int _vulkanZeroCopyLastFailedWidth;
         private int _vulkanZeroCopyLastFailedHeight;
         private long _vulkanZeroCopyPresentedFrames;
-        private long _vulkanFallbackReadbackFrames;
-        private long _vulkanFallbackGpuToCpuBytes;
-        private long _vulkanLastPresentedFrameSequence;
+        private VulkanZeroCopyFramePacket _displayedVulkanFrame;
+        private VulkanGlImportedSurface? _displayedVulkanSurface;
+        private Action<VulkanZeroCopyFramePacket, bool>? _completeDisplayedVulkanFrame;
         private string? _vulkanZeroCopyFallbackReason;
-        private Func<int, (bool Success, PreviewZeroCopyExportInfo ExportInfo)>? _vulkanExportSlotCallback;
-        private Action<int, bool>? _vulkanConsumerCompleteCallback;
-        private Action<int>? _vulkanFenceConsumerCallback;
+        private Func<VulkanZeroCopyFramePacket, (bool Success, PreviewZeroCopyExportInfo ExportInfo)>? _vulkanExportSlotCallback;
+        private Action<VulkanZeroCopyFramePacket, bool>? _vulkanConsumerCompleteCallback;
+        private Func<VulkanZeroCopyFramePacket, bool>? _vulkanFenceConsumerCallback;
+        private Action<VulkanZeroCopyFramePacket>? _vulkanDiscardCallback;
 
         internal void ConfigureVulkanZeroCopyCallbacks(
-            Func<int, (bool Success, PreviewZeroCopyExportInfo ExportInfo)> exportSlotCallback,
-            Action<int, bool> consumerCompleteCallback,
-            Action<int> fenceConsumerCallback)
+            Func<VulkanZeroCopyFramePacket, (bool Success, PreviewZeroCopyExportInfo ExportInfo)> exportSlotCallback,
+            Action<VulkanZeroCopyFramePacket, bool> consumerCompleteCallback,
+            Func<VulkanZeroCopyFramePacket, bool> fenceConsumerCallback,
+            Action<VulkanZeroCopyFramePacket> discardCallback)
         {
             ArgumentNullException.ThrowIfNull(exportSlotCallback);
             ArgumentNullException.ThrowIfNull(consumerCompleteCallback);
             ArgumentNullException.ThrowIfNull(fenceConsumerCallback);
+            ArgumentNullException.ThrowIfNull(discardCallback);
             _vulkanExportSlotCallback = exportSlotCallback;
             _vulkanConsumerCompleteCallback = consumerCompleteCallback;
             _vulkanFenceConsumerCallback = fenceConsumerCallback;
+            _vulkanDiscardCallback = discardCallback;
         }
 
         internal void ClearVulkanZeroCopyCallbacks()
@@ -52,6 +54,32 @@ namespace AssetStudio.Avalonia
             _vulkanExportSlotCallback = null;
             _vulkanConsumerCompleteCallback = null;
             _vulkanFenceConsumerCallback = null;
+            _vulkanDiscardCallback = null;
+        }
+
+        internal bool IsRequestedVulkanSize(in VulkanZeroCopyFramePacket packet) =>
+            packet.Width == Volatile.Read(ref _lastRequestedSceneShaderWidth) &&
+            packet.Height == Volatile.Read(ref _lastRequestedSceneShaderHeight);
+
+        private bool IsDisplayedVulkanFrame(in VulkanZeroCopyFramePacket packet) =>
+            _displayedVulkanSurface != null && packet.GenerationId == _displayedVulkanFrame.GenerationId &&
+            packet.FrameSequence == _displayedVulkanFrame.FrameSequence;
+
+        private void DiscardPendingVulkanFrame()
+        {
+            if (pendingScene3DShaderFrame?.VulkanPresentPacket is { } packet && !IsDisplayedVulkanFrame(packet))
+                _vulkanDiscardCallback?.Invoke(packet);
+        }
+
+        // Only the GL thread can signal completion after the last repaint.
+        private void ReleaseDisplayedVulkanFrame()
+        {
+            if (_displayedVulkanSurface is not { } surface) return;
+            bool signaled = _vulkanGlZeroCopyInterop!.EndSample(surface, waitForGlCompletion: !surface.HasExternalSemaphores);
+            _completeDisplayedVulkanFrame!(_displayedVulkanFrame, signaled);
+            _displayedVulkanFrame = default;
+            _displayedVulkanSurface = null;
+            _completeDisplayedVulkanFrame = null;
         }
 
         public bool SupportsZeroCopyVulkanInterop =>
@@ -75,8 +103,8 @@ namespace AssetStudio.Avalonia
             UsesExternalSemaphores: _vulkanGlZeroCopyInterop is { SupportsSemaphoreWin32: true } or { SupportsSemaphoreFd: true },
             FallbackReason: VulkanZeroCopyUnavailableReason,
             ZeroCopyFramesPresented: Volatile.Read(ref _vulkanZeroCopyPresentedFrames),
-            FallbackReadbackFramesPresented: Volatile.Read(ref _vulkanFallbackReadbackFrames),
-            TotalGpuToCpuBytesCopied: Volatile.Read(ref _vulkanFallbackGpuToCpuBytes),
+            FallbackReadbackFramesPresented: 0L,
+            TotalGpuToCpuBytesCopied: 0L,
             ResizeReallocations: 0L,
             RingBufferAllocations: 0L,
             Handles: VulkanZeroCopyHandleTracker.CaptureSnapshot());
@@ -117,6 +145,7 @@ namespace AssetStudio.Avalonia
 
         internal void DisposeVulkanZeroCopyInterop()
         {
+            ReleaseDisplayedVulkanFrame();
             ClearVulkanZeroCopyCallbacks();
             var interop = _vulkanGlZeroCopyInterop;
             _vulkanGlZeroCopyInterop = null;
@@ -125,7 +154,6 @@ namespace AssetStudio.Avalonia
             _vulkanZeroCopyLastFailedGeneration = 0L;
             _vulkanZeroCopyLastFailedWidth = 0;
             _vulkanZeroCopyLastFailedHeight = 0;
-            _vulkanLastPresentedFrameSequence = 0;
 
             if (interop != null)
             {
@@ -141,7 +169,7 @@ namespace AssetStudio.Avalonia
 
         internal void ReleaseVulkanZeroCopySurfaces()
         {
-            Volatile.Write(ref _vulkanLastPresentedFrameSequence, 0L);
+            ReleaseDisplayedVulkanFrame();
             try
             {
                 _vulkanGlZeroCopyInterop?.ReleaseAllSurfaces();
@@ -151,128 +179,60 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        /// <summary>
-        /// Presents a Vulkan-rendered <see cref="VulkanZeroCopyFramePacket"/> inside Avalonia's active
-        /// OpenGL viewport context. Uses GPU-to-GPU imported external memory textures with zero
-        /// <c>ReadPixels</c> when supported, or cleanly uploads the pre-allocated fallback ring buffer.
-        /// </summary>
-        internal bool TryPresentVulkanZeroCopyFrame(
-            in VulkanZeroCopyFramePacket packet,
-            Func<int, (bool Success, PreviewZeroCopyExportInfo ExportInfo)>? exportSlotCallback = null,
-            Action<int, bool>? onConsumerComplete = null,
-            Action<int>? waitSlotReadyForNonSemaphoreConsumer = null)
+        private bool TryPresentVulkanZeroCopyFrame(in VulkanZeroCopyFramePacket packet)
         {
-            if (sceneShaderCompositeFailed || !EnsureSceneShaderCompositeProgram())
-            {
+            if (!packet.IsZeroCopy || packet.GenerationId == 0 || !SupportsZeroCopyVulkanInterop ||
+                _vulkanGlZeroCopyInterop is not { } interop || _vulkanConsumerCompleteCallback is not { } complete ||
+                !IsRequestedVulkanSize(packet))
                 return false;
+
+            if (IsDisplayedVulkanFrame(packet))
+            {
+                DrawUnifiedFullscreenBlit((int)_displayedVulkanSurface!.GlTexture, alreadyBoundOnUnit0: false);
+                return true;
             }
 
-            if (sceneShaderUnifiedPresentProgram == 0 || sceneShaderCompositeVao == 0)
+            ReleaseDisplayedVulkanFrame();
+            if (!TryResolveVulkanImportedSurface(interop, in packet, _vulkanExportSlotCallback, out var surface) || surface == null)
             {
-                return false;
-            }
-
-            if (packet.IsZeroCopy && packet.GenerationId != 0 && SupportsZeroCopyVulkanInterop && _vulkanGlZeroCopyInterop != null)
-            {
-                exportSlotCallback ??= _vulkanExportSlotCallback;
-                onConsumerComplete ??= _vulkanConsumerCompleteCallback;
-                waitSlotReadyForNonSemaphoreConsumer ??= _vulkanFenceConsumerCallback;
-                var interop = _vulkanGlZeroCopyInterop;
-        if (packet.FrameSequence != 0
-            && packet.FrameSequence == Volatile.Read(ref _vulkanLastPresentedFrameSequence)
-            && interop.TryGetSurface(packet.GenerationId, out var currentSurface)
-            && currentSurface != null)
-        {
-            DrawUnifiedFullscreenBlit((int)currentSurface.GlTexture, alreadyBoundOnUnit0: false);
-            return true;
-        }
-                if (TryResolveVulkanImportedSurface(interop, in packet, exportSlotCallback, out var surface) && surface != null)
-                {
-                    _vulkanZeroCopyConsecutiveFailures = 0;
-                    _vulkanZeroCopyLastFailedGeneration = 0L;
-                    _vulkanZeroCopyFallbackReason = null;
-
-                    // If Vulkan submitted async expecting external semaphore sync (e.g. frame 0 before import)
-                    // but the GL consumer does not support external semaphores, flush the Vulkan fence before sampling.
-                    if (packet.UsesExternalSemaphores && !surface.HasExternalSemaphores)
-                    {
-                        waitSlotReadyForNonSemaphoreConsumer?.Invoke(packet.SlotIndex);
-                    }
-
-                    uint glTex = interop.BeginSample(surface);
-                    DrawUnifiedFullscreenBlit((int)glTex, alreadyBoundOnUnit0: false);
-                    bool signaledExternalSemaphore = interop.EndSample(surface, waitForGlCompletion: !surface.HasExternalSemaphores);
-                    onConsumerComplete?.Invoke(packet.SlotIndex, signaledExternalSemaphore);
-            Volatile.Write(ref _vulkanLastPresentedFrameSequence, packet.FrameSequence);
-                    Interlocked.Increment(ref _vulkanZeroCopyPresentedFrames);
-                    return true;
-                }
-
-                int expectedW = Volatile.Read(ref _lastRequestedSceneShaderWidth);
-                int expectedH = Volatile.Read(ref _lastRequestedSceneShaderHeight);
                 if (ShouldDisableVulkanZeroCopyAfterFailure(
-                    packet.Width,
-                    packet.Height,
-                    packet.GenerationId,
-                    expectedW,
-                    expectedH,
-                    ref _vulkanZeroCopyConsecutiveFailures,
-                    ref _vulkanZeroCopyLastFailedGeneration,
-                    ref _vulkanZeroCopyLastFailedWidth,
-                    ref _vulkanZeroCopyLastFailedHeight))
-                {
+                    packet.Width, packet.Height, packet.GenerationId,
+                    Volatile.Read(ref _lastRequestedSceneShaderWidth), Volatile.Read(ref _lastRequestedSceneShaderHeight),
+                    ref _vulkanZeroCopyConsecutiveFailures, ref _vulkanZeroCopyLastFailedGeneration,
+                    ref _vulkanZeroCopyLastFailedWidth, ref _vulkanZeroCopyLastFailedHeight))
                     _vulkanZeroCopyRuntimeDisabled = true;
-                    _vulkanZeroCopyFallbackReason = $"Vulkan OpenGL external memory import failed consecutively (glErr=0x{interop.LastGlError:X4}); fell back to reusable ring-buffer readback.";
-                }
-
-                if (packet.FallbackRgbaPixels == null)
-                {
-                _vulkanZeroCopyFallbackReason ??= $"Vulkan external image import failed (glErr=0x{interop.LastGlError:X4}).";
-                    MarkSceneShaderDirty();
-                    SceneShaderLiveUpdateRequested?.Invoke();
-                    return false;
-                }
-            }
-
-            // Explicit deterministic fallback: reusable ring-buffer PBO upload.
-            long requiredBytes = (long)packet.Width * packet.Height * 4;
-            if (packet.FallbackRgbaPixels == null || packet.FallbackRgbaPixels.Length < requiredBytes)
-            {
+                _vulkanZeroCopyFallbackReason = $"Vulkan external image import failed (glErr=0x{interop.LastGlError:X4}).";
                 return false;
             }
 
-            UploadSceneShaderTexture(
-                ref sceneShaderColorTexture,
-                ref sceneShaderColorTexWidth,
-                ref sceneShaderColorTexHeight,
-                ref sceneShaderColorPbos,
-                packet.Width,
-                packet.Height,
-                PixelInternalFormat.Rgba8,
-                PixelFormat.Rgba,
-                PixelType.UnsignedByte,
-                packet.FallbackRgbaPixels);
-
-            if (sceneShaderColorTexture == 0)
+            if (packet.UsesExternalSemaphores && !surface.HasExternalSemaphores &&
+                _vulkanFenceConsumerCallback?.Invoke(packet) != true)
             {
+                _vulkanZeroCopyFallbackReason = "Vulkan presentation did not complete before the viewport deadline.";
+                return false;
+            }
+            if (!packet.UsesExternalSemaphores && surface.HasExternalSemaphores)
+            {
+                _vulkanZeroCopyFallbackReason = "The Vulkan frame did not signal the imported OpenGL semaphore.";
                 return false;
             }
 
-            if (!string.IsNullOrEmpty(packet.FallbackReason))
-            {
-                _vulkanZeroCopyFallbackReason = packet.FallbackReason;
-            }
-
-            DrawUnifiedFullscreenBlit(sceneShaderColorTexture, alreadyBoundOnUnit0: false);
-            Interlocked.Increment(ref _vulkanFallbackReadbackFrames);
-            Interlocked.Add(ref _vulkanFallbackGpuToCpuBytes, Math.Max(0L, packet.GpuToCpuBytesCopiedThisFrame));
+            uint glTex = interop.BeginSample(surface);
+            _displayedVulkanFrame = packet;
+            _displayedVulkanSurface = surface;
+            _completeDisplayedVulkanFrame = complete;
+            DrawUnifiedFullscreenBlit((int)glTex, alreadyBoundOnUnit0: false);
+            _vulkanZeroCopyConsecutiveFailures = 0;
+            _vulkanZeroCopyLastFailedGeneration = 0L;
+            _vulkanZeroCopyFallbackReason = null;
+            Interlocked.Increment(ref _vulkanZeroCopyPresentedFrames);
             return true;
         }
 
         private static bool TryResolveVulkanImportedSurface(
             VulkanGlZeroCopyInterop interop,
             in VulkanZeroCopyFramePacket packet,
-            Func<int, (bool Success, PreviewZeroCopyExportInfo ExportInfo)>? exportSlotCallback,
+            Func<VulkanZeroCopyFramePacket, (bool Success, PreviewZeroCopyExportInfo ExportInfo)>? exportSlotCallback,
             out VulkanGlImportedSurface? surface)
         {
             if (interop.TryGetSurface(packet.GenerationId, out surface) && surface != null)
@@ -292,8 +252,9 @@ namespace AssetStudio.Avalonia
                 return false;
             }
 
-            var (ok, exportInfo) = exportSlotCallback(packet.SlotIndex);
-            if (!ok || !exportInfo.IsValid)
+            var (ok, exportInfo) = exportSlotCallback(packet);
+            if (!ok || !exportInfo.IsValid || exportInfo.GenerationId != packet.GenerationId ||
+                exportInfo.Width != packet.Width || exportInfo.Height != packet.Height || exportInfo.Format != packet.Format)
             {
                 VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref exportInfo);
                 return false;

@@ -2644,18 +2644,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (remaining == 0)
                 return;
 
-            foreach (ref readonly var draw in CollectionsMarshal.AsSpan(_visibleScratch))
-            {
-                if (!draw.IsFallbackPbr || !GetFallbackMaterialByKey(draw.MaterialKey).IsLit)
-                    continue;
+            PrepareDraws(_opaqueLinearScratch);
+            if (remaining != 0) PrepareDraws(_transparentScratch);
 
-                var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
-                    ? draw.WorldCenterUnity : draw.WorldUnity.Translation;
-                ResolveReflectionProbes(in draw, center, true, out var first, out var second, out _);
-                Prepare(first);
-                Prepare(second);
-                if (remaining == 0)
-                    break;
+            void PrepareDraws(List<Scene3DShaderDraw> draws)
+            {
+                foreach (ref readonly var draw in CollectionsMarshal.AsSpan(draws))
+                {
+                    if (!draw.IsFallbackPbr || !GetFallbackMaterialByKey(draw.MaterialKey).IsLit)
+                        continue;
+
+                    var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                        ? draw.WorldCenterUnity : draw.WorldUnity.Translation;
+                    ResolveReflectionProbes(in draw, center, true, out var first, out var second, out _);
+                    Prepare(first);
+                    Prepare(second);
+                    if (remaining == 0) break;
+                }
             }
 
             void Prepare(CompiledReflectionProbe? probe)

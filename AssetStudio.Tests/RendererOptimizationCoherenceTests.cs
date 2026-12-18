@@ -178,6 +178,14 @@ public sealed class RendererOptimizationCoherenceTests
             {
                 Assert.Equal(expected[i], keys[i]);
             }
+
+            var draws = new Scene3DShaderDraw[n];
+            for (int i = 0; i < n; i++)
+                draws[i] = new(i, i + 1, i + 2, Matrix4x4.CreateTranslation(i, 1, 2), i);
+            var original = draws.ToArray();
+            D3D11ShaderPreviewRenderer.SceneRenderer.ApplyDrawOrder(draws, keys);
+            for (int i = 0; i < n; i++)
+                Assert.Equal(original[expected[i].Index], draws[i]);
         }
     }
 

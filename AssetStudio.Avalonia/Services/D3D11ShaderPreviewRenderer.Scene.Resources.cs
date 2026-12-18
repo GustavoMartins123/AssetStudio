@@ -2823,6 +2823,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _cbRingBuffer = default;
                     _cbRingOffset = 0;
                     _cbRingCapacity = 0;
+                    _cbRingAllocatedBytes = 0;
                     for (int s = 0; s < _meshSlotHighWater; s++)
                     {
                         if (_denseMeshOccupied[s])
@@ -2911,7 +2912,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _instancedFallbackPackScratch = null;
                 _sortEntriesA = Array.Empty<DrawSortEntry>();
                 _sortEntriesB = Array.Empty<DrawSortEntry>();
-                _sortDrawScratch = Array.Empty<Scene3DShaderDraw>();
                 _passes.Clear();
                 _expandedInstancedStages.Clear();
                 _expandedInstancedPasses.Clear();

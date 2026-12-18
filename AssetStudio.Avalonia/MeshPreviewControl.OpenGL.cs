@@ -877,7 +877,7 @@ void main()
                     RequestNextFrameRendering();
                 }
 
-                if (SupportsZeroCopyD3D11Interop || SharedOpenGlViewport != null)
+                if (SupportsAnyZeroCopyGpuInterop)
                 {
                     MarkSceneShaderDirty();
                     SceneShaderLiveUpdateRequested?.Invoke();
@@ -907,6 +907,7 @@ void main()
             ReleaseSharedOpenGlViewport();
             try
             {
+                DisposeVulkanZeroCopyInterop();
                 DeleteMaterialShaderFrame();
                 CleanupBuffers();
                 DeleteProgramIfCreated(ref pgmID);
