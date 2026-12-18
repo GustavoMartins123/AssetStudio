@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -36,14 +37,16 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             "VORBIS"
         };
 
-        private readonly DefaultExternalResourcePreviewer _previewer;
+        private readonly FmodResourcePreviewer _previewer;
         private readonly FmodResourceExporter _exporter;
 
         public FmodAudioModule()
         {
-            _previewer = new DefaultExternalResourcePreviewer(this);
+            _previewer = new FmodResourcePreviewer(this);
             _exporter = new FmodResourceExporter(this);
         }
+
+        public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; set; }
 
         public string ModuleId => DefaultModuleId;
         public string DisplayName => "FMOD Studio Audio (.bank)";
@@ -144,8 +147,9 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             string? diskPath = !string.IsNullOrWhiteSpace(input.FilePath) && File.Exists(input.FilePath)
                 ? input.FilePath
                 : null;
+            string matchPath = diskPath ?? (!string.IsNullOrWhiteSpace(input.FilePath) ? input.FilePath : (!string.IsNullOrWhiteSpace(input.RelativePath) ? input.RelativePath : input.FileName));
 
-            var parsed = FmodBankParser.Parse(stream, limits, diskPath, explicitCompanions, cancellationToken);
+            var parsed = FmodBankParser.Parse(stream, limits, matchPath, explicitCompanions, KeyProfiles, cancellationToken);
             var diagnostics = new List<ExternalDiagnostic>(parsed.Diagnostics.Count);
             for (int i = 0; i < parsed.Diagnostics.Count; i++)
             {
@@ -192,6 +196,16 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 if (sub.VorbisSetupCrc.HasValue)
                 {
                     streamMeta["vorbisSetupCrc"] = sub.VorbisSetupCrc.Value.ToString(CultureInfo.InvariantCulture);
+                }
+
+                if (sub.WasDecryptedWithKey)
+                {
+                    streamMeta["fsbDecrypted"] = "true";
+                    streamMeta["fsbCipherMode"] = sub.DecryptedCipherMode.ToString();
+                    if (!string.IsNullOrEmpty(sub.DecryptedKeyProfileName))
+                    {
+                        streamMeta["fsbKeyProfile"] = sub.DecryptedKeyProfileName;
+                    }
                 }
 
                 streams.Add(new ExternalStreamDescriptor
@@ -294,6 +308,112 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             return !string.IsNullOrWhiteSpace(codec) && DecodableCodecs.Contains(codec.Trim());
         }
 
+        internal ExternalMiddlewareKeyProfileSet? ResolveEffectiveKeyProfiles(
+            string? explicitFsbKey,
+            ExternalMiddlewareKeyProfileSet? optionsProfiles)
+        {
+            ExternalMiddlewareKeyProfileSet? combined = null;
+            if (!string.IsNullOrEmpty(explicitFsbKey))
+            {
+                combined = ExternalMiddlewareKeyProfileSet.Empty.WithFmodFsbKey(new FmodFsbKeyProfile
+                {
+                    Name = "explicit",
+                    Pattern = "*",
+                    FsbKey = explicitFsbKey,
+                    CipherMode = FmodFsbCipherMode.Auto
+                });
+            }
+
+            if (optionsProfiles != null && optionsProfiles.HasAnyKeys)
+            {
+                combined = combined != null ? combined.Merge(optionsProfiles) : optionsProfiles;
+            }
+
+            if (KeyProfiles != null && KeyProfiles.HasAnyKeys)
+            {
+                combined = combined != null ? combined.Merge(KeyProfiles) : KeyProfiles;
+            }
+
+            return combined;
+        }
+
+        internal bool HasFmodKeySource(
+            ExternalDiscoveryInput input,
+            string? explicitFsbKey,
+            ExternalMiddlewareKeyProfileSet? optionsProfiles)
+        {
+            var effective = ResolveEffectiveKeyProfiles(explicitFsbKey, optionsProfiles);
+            if (effective == null)
+            {
+                return false;
+            }
+
+            string? matchPath = input.FilePath ?? input.RelativePath ?? input.FileName;
+            return effective.ResolveFmodFsbKeys(matchPath).Count > 0;
+        }
+
+        internal bool TryResolveDecryptionKeyForSubsound(
+            ExternalDiscoveryInput input,
+            Stream containerStream,
+            FmodSubsoundInfo subsound,
+            string? explicitFsbKey,
+            ExternalMiddlewareKeyProfileSet? optionsProfiles,
+            out byte[]? keyBytes,
+            out FmodFsbCipherMode cipherMode,
+            out string? error)
+        {
+            keyBytes = null;
+            cipherMode = subsound.DecryptedCipherMode;
+            error = null;
+
+            if (!subsound.WasDecryptedWithKey)
+            {
+                return true;
+            }
+
+            var effective = ResolveEffectiveKeyProfiles(explicitFsbKey, optionsProfiles);
+            string? matchPath = input.FilePath ?? input.RelativePath ?? input.FileName;
+            var candidates = effective?.ResolveFmodFsbKeys(matchPath);
+            if (candidates == null || candidates.Count == 0)
+            {
+                error = $"FMOD stream '{subsound.Name}' belongs to an encrypted FSB5 block; supply matching FMOD decryption key profile.";
+                return false;
+            }
+
+            long fsbOffset = subsound.FsbOffsetInContainerLong;
+            long fsbLength = subsound.FsbLengthLong;
+            if (fsbOffset < 0 || fsbLength < 60 || fsbOffset + fsbLength > containerStream.Length)
+            {
+                error = $"FMOD stream '{subsound.Name}' has invalid FSB5 bounds.";
+                return false;
+            }
+
+            Span<byte> prefix = stackalloc byte[64];
+            containerStream.Position = fsbOffset;
+            int got = 0;
+            int target = (int)Math.Min(64L, fsbLength);
+            while (got < target)
+            {
+                int n = containerStream.Read(prefix.Slice(got, target - got));
+                if (n <= 0)
+                {
+                    break;
+                }
+
+                got += n;
+            }
+
+            if (FmodFsb5Cipher.TryMatchKey(prefix.Slice(0, got), fsbLength, candidates, out _, out byte[]? matchedKey, out var resolvedMode, out string? matchErr))
+            {
+                keyBytes = matchedKey;
+                cipherMode = resolvedMode;
+                return true;
+            }
+
+            error = matchErr ?? "Supplied FMOD key profile did not match encrypted FSB5 block.";
+            return false;
+        }
+
         public ExternalDecodeResult DecodeStream(
             ExternalDiscoveryInput input,
             ExternalStreamDescriptor stream,
@@ -305,10 +425,12 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             cancellationToken.ThrowIfCancellationRequested();
 
             var limits = options?.Limits ?? ExternalResourceLimits.Default;
+            bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
+            bool hasKeySource = HasFmodKeySource(input, options?.FsbDecryptionKey, options?.KeyProfiles);
 
-            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
+            if (isProtected && !hasKeySource)
             {
-                string msg = $"FMOD stream '{stream.Name}' is encrypted; decryption/protection bypass is not performed.";
+                string msg = $"FMOD stream '{stream.Name}' is encrypted; supply a matching FMOD key profile to decrypt.";
                 return new ExternalDecodeResult
                 {
                     Success = false,
@@ -322,7 +444,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 };
             }
 
-            if (!CanDecodeCodec(stream.Codec))
+            if (!isProtected && !CanDecodeCodec(stream.Codec))
             {
                 string msg = $"FMOD codec '{stream.Codec}' is not decodable by the managed decoder.";
                 return new ExternalDecodeResult
@@ -348,10 +470,12 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 };
             }
 
-            FmodSubsoundInfo? subsound = TryBuildSubsoundFromMetadata(stream);
+            var effectiveProfiles = ResolveEffectiveKeyProfiles(options?.FsbDecryptionKey, options?.KeyProfiles);
+            FmodSubsoundInfo? subsound = isProtected ? null : TryBuildSubsoundFromMetadata(stream);
             if (subsound == null)
             {
-                var parsed = FmodBankParser.Parse(containerStream, limits, bankFilePath: null, explicitCompanionPaths: null, cancellationToken);
+                string? matchPath = input.FilePath ?? input.RelativePath ?? input.FileName;
+                var parsed = FmodBankParser.Parse(containerStream, limits, matchPath, explicitCompanionPaths: null, effectiveProfiles, cancellationToken);
                 for (int i = 0; i < parsed.Subsounds.Count; i++)
                 {
                     if (string.Equals(parsed.Subsounds[i].Id, stream.Id, StringComparison.Ordinal))
@@ -359,6 +483,11 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                         subsound = parsed.Subsounds[i];
                         break;
                     }
+                }
+
+                if (subsound == null && isProtected && parsed.Subsounds.Count > 0 && !parsed.Subsounds[0].IsEncrypted)
+                {
+                    subsound = parsed.Subsounds[0];
                 }
             }
 
@@ -368,7 +497,49 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 {
                     Success = false,
                     StreamId = stream.Id,
-                    ErrorMessage = $"FMOD stream '{stream.Id}' was not found in container."
+                    IsProtectedOrEncrypted = isProtected,
+                    ErrorMessage = isProtected
+                        ? $"FMOD FSB5 decryption failed for stream '{stream.Name}' with supplied key profile."
+                        : $"FMOD stream '{stream.Id}' was not found in container."
+                };
+            }
+
+            if (subsound.IsEncrypted)
+            {
+                string msg = subsound.Diagnostic ?? $"FMOD FSB5 decryption failed for stream '{stream.Name}' with supplied key profile.";
+                return new ExternalDecodeResult
+                {
+                    Success = false,
+                    StreamId = stream.Id,
+                    IsProtectedOrEncrypted = true,
+                    ErrorMessage = msg,
+                    Diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("FMOD_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream.Id)
+                    }
+                };
+            }
+
+            if (!TryResolveDecryptionKeyForSubsound(
+                input,
+                containerStream,
+                subsound,
+                options?.FsbDecryptionKey,
+                options?.KeyProfiles,
+                out byte[]? keyBytes,
+                out var cipherMode,
+                out string? keyErr))
+            {
+                return new ExternalDecodeResult
+                {
+                    Success = false,
+                    StreamId = stream.Id,
+                    IsProtectedOrEncrypted = true,
+                    ErrorMessage = keyErr ?? "FMOD FSB5 decryption key resolution failed.",
+                    Diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("FMOD_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, keyErr ?? "FMOD key mismatch.", stream.Id)
+                    }
                 };
             }
 
@@ -377,6 +548,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 containerStream,
                 subsound,
                 outMs,
+                fsbDecryptionKey: keyBytes,
+                cipherMode: cipherMode,
                 maxDurationSeconds: options?.MaxDurationSeconds,
                 injectSmplLoopChunk: true,
                 cancellationToken: cancellationToken);
@@ -478,6 +651,17 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 vorbisCrc = parsedCrc;
             }
 
+            bool wasDecrypted = stream.Metadata.TryGetValue("fsbDecrypted", out var decFlag)
+                && string.Equals(decFlag, "true", StringComparison.OrdinalIgnoreCase);
+            FmodFsbCipherMode cipherMode = FmodFsbCipherMode.Auto;
+            if (stream.Metadata.TryGetValue("fsbCipherMode", out var modeStr)
+                && Enum.TryParse<FmodFsbCipherMode>(modeStr, ignoreCase: true, out var parsedMode))
+            {
+                cipherMode = parsedMode;
+            }
+
+            stream.Metadata.TryGetValue("fsbKeyProfile", out var profileName);
+
             return new FmodSubsoundInfo
             {
                 Id = stream.Id,
@@ -500,6 +684,9 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 LoopEndSample = stream.LoopEnd.HasValue && stream.LoopEnd.Value >= 0 ? (uint)stream.LoopEnd.Value : null,
                 IsEncrypted = stream.IsEncrypted,
                 IsDecodable = stream.IsDecodable,
+                WasDecryptedWithKey = wasDecrypted,
+                DecryptedCipherMode = cipherMode,
+                DecryptedKeyProfileName = profileName,
                 PayloadSizeBytes = stream.SizeBytes,
                 VorbisSetupCrc = vorbisCrc
             };
@@ -550,6 +737,137 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 (list ??= new List<string>(2)).Add(gt);
             }
             return list;
+        }
+    }
+
+    internal sealed class FmodResourcePreviewer : IExternalResourcePreviewer
+    {
+        private readonly FmodAudioModule _module;
+
+        public FmodResourcePreviewer(FmodAudioModule module)
+        {
+            _module = module;
+        }
+
+        public ExternalPreviewResult CreatePreview(
+            ExternalDiscoveryInput input,
+            ExternalStreamDescriptor stream,
+            ExternalPreviewOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(input);
+            ArgumentNullException.ThrowIfNull(stream);
+
+            options ??= new ExternalPreviewOptions();
+            bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
+            bool hasKeySource = _module.HasFmodKeySource(input, options.FsbDecryptionKey, options.KeyProfiles);
+
+            if (isProtected && !hasKeySource)
+            {
+                string msg = $"Cannot preview protected FMOD stream '{stream.Name}' ({stream.ProtectionStatus}); supply matching FMOD key profile.";
+                return new ExternalPreviewResult
+                {
+                    Success = false,
+                    StreamId = stream.Id,
+                    OriginalDurationSeconds = stream.DurationSeconds,
+                    ErrorMessage = msg,
+                    Diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream.Id)
+                    }
+                };
+            }
+
+            if (!stream.IsDecodable && !hasKeySource)
+            {
+                string msg = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
+                    ? stream.UnsupportedReason
+                    : $"Stream '{stream.Name}' ({stream.Codec}) is not decodable.";
+                return new ExternalPreviewResult
+                {
+                    Success = false,
+                    StreamId = stream.Id,
+                    OriginalDurationSeconds = stream.DurationSeconds,
+                    ErrorMessage = msg,
+                    Diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("EXT_PREVIEW_UNSUPPORTED", ExternalDiagnosticSeverity.Loss, msg, stream.Id)
+                    }
+                };
+            }
+
+            double maxDur = options.MaxDurationSeconds > 0d
+                ? options.MaxDurationSeconds
+                : ExternalPreviewOptions.DefaultMaxPreviewDurationSeconds;
+
+            var decoded = _module.DecodeStream(
+                input,
+                stream,
+                new ExternalDecodeOptions
+                {
+                    Limits = options.Limits,
+                    MaxDurationSeconds = maxDur,
+                    FsbDecryptionKey = options.FsbDecryptionKey,
+                    KeyProfiles = options.KeyProfiles ?? _module.KeyProfiles
+                },
+                cancellationToken);
+
+            if (!decoded.Success || decoded.WavBytes == null || decoded.WavBytes.Length == 0)
+            {
+                return new ExternalPreviewResult
+                {
+                    Success = false,
+                    StreamId = stream.Id,
+                    OriginalDurationSeconds = stream.DurationSeconds,
+                    Diagnostics = decoded.Diagnostics,
+                    ErrorMessage = decoded.ErrorMessage ?? "Failed to decode FMOD stream for preview."
+                };
+            }
+
+            byte[] previewWav = decoded.WavBytes;
+            bool truncated = decoded.IsTruncated;
+            double previewDuration = decoded.DurationSeconds;
+            int maxBytes = options.MaxPreviewBytes > 44
+                ? options.MaxPreviewBytes
+                : ExternalPreviewOptions.DefaultMaxPreviewBytes;
+
+            if (previewWav.Length > maxBytes
+                && previewWav.Length >= 44
+                && previewWav[0] == (byte)'R'
+                && previewWav[1] == (byte)'I'
+                && previewWav[2] == (byte)'F'
+                && previewWav[3] == (byte)'F'
+                && decoded.Channels > 0
+                && decoded.BitsPerSample > 0
+                && decoded.SampleRate > 0)
+            {
+                int blockAlign = Math.Max(1, decoded.Channels * Math.Max(1, decoded.BitsPerSample / 8));
+                int maxPcmBytes = ((maxBytes - 44) / blockAlign) * blockAlign;
+                if (maxPcmBytes > 0 && previewWav.Length > 44 + maxPcmBytes)
+                {
+                    byte[] trimmed = new byte[44 + maxPcmBytes];
+                    Buffer.BlockCopy(previewWav, 0, trimmed, 0, 44 + maxPcmBytes);
+                    BinaryPrimitives.WriteUInt32LittleEndian(trimmed.AsSpan(4, 4), (uint)(36 + maxPcmBytes));
+                    BinaryPrimitives.WriteUInt32LittleEndian(trimmed.AsSpan(40, 4), (uint)maxPcmBytes);
+                    previewWav = trimmed;
+                    truncated = true;
+                    previewDuration = (double)(maxPcmBytes / blockAlign) / decoded.SampleRate;
+                }
+            }
+
+            return new ExternalPreviewResult
+            {
+                Success = true,
+                StreamId = stream.Id,
+                WavBytes = previewWav,
+                SampleRate = decoded.SampleRate,
+                Channels = decoded.Channels,
+                BitsPerSample = decoded.BitsPerSample,
+                PreviewDurationSeconds = Math.Round(previewDuration, 6),
+                OriginalDurationSeconds = stream.DurationSeconds > 0d ? stream.DurationSeconds : Math.Round(previewDuration, 6),
+                IsTruncated = truncated,
+                Diagnostics = decoded.Diagnostics
+            };
         }
     }
 
@@ -610,15 +928,95 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             }
 
             FmodBankParseResult? fallbackParsed = null;
+            var effectiveProfiles = _module.ResolveEffectiveKeyProfiles(options.FsbDecryptionKey, options.KeyProfiles);
+            bool hasKeySource = _module.HasFmodKeySource(input, options.FsbDecryptionKey, options.KeyProfiles);
 
-            for (int i = 0; i < descriptor.Streams.Count; i++)
+            // If descriptor contained only opaque encrypted placeholders but the user now provided a matching key profile,
+            // decrypt and expand all real subsounds seamlessly.
+            IReadOnlyList<ExternalStreamDescriptor> exportStreams = descriptor.Streams;
+            if (hasKeySource && descriptor.Streams.Count > 0)
+            {
+                bool hasOpaquePlaceholder = false;
+                for (int s = 0; s < descriptor.Streams.Count; s++)
+                {
+                    if (descriptor.Streams[s].IsEncrypted && descriptor.Streams[s].Codec.Equals("Encrypted/Opaque", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasOpaquePlaceholder = true;
+                        break;
+                    }
+                }
+
+                if (hasOpaquePlaceholder)
+                {
+                    string? matchPath = input.FilePath ?? input.RelativePath ?? input.FileName;
+                    fallbackParsed = FmodBankParser.Parse(containerStream, limits, matchPath, explicitCompanionPaths: null, effectiveProfiles, cancellationToken);
+                    if (fallbackParsed.IsValid && fallbackParsed.Subsounds.Count > 0 && !fallbackParsed.Subsounds[0].IsEncrypted)
+                    {
+                        var expanded = new List<ExternalStreamDescriptor>(fallbackParsed.Subsounds.Count);
+                        for (int s = 0; s < fallbackParsed.Subsounds.Count; s++)
+                        {
+                            var sub = fallbackParsed.Subsounds[s];
+                            var sm = new Dictionary<string, string>(StringComparer.Ordinal)
+                            {
+                                ["fsbIndex"] = sub.FsbIndex.ToString(CultureInfo.InvariantCulture),
+                                ["subsoundIndex"] = sub.SubsoundIndex.ToString(CultureInfo.InvariantCulture),
+                                ["fsbOffset"] = sub.FsbOffsetInContainerLong.ToString(CultureInfo.InvariantCulture),
+                                ["fsbLength"] = sub.FsbLengthLong.ToString(CultureInfo.InvariantCulture),
+                                ["sampleDataOffset"] = sub.SampleDataOffsetInContainer.ToString(CultureInfo.InvariantCulture),
+                                ["codecId"] = ((uint)sub.Codec).ToString(CultureInfo.InvariantCulture)
+                            };
+                            if (sub.WasDecryptedWithKey)
+                            {
+                                sm["fsbDecrypted"] = "true";
+                                sm["fsbCipherMode"] = sub.DecryptedCipherMode.ToString();
+                                if (!string.IsNullOrEmpty(sub.DecryptedKeyProfileName))
+                                {
+                                    sm["fsbKeyProfile"] = sub.DecryptedKeyProfileName;
+                                }
+                            }
+                            if (sub.VorbisSetupCrc.HasValue)
+                            {
+                                sm["vorbisSetupCrc"] = sub.VorbisSetupCrc.Value.ToString(CultureInfo.InvariantCulture);
+                            }
+
+                            expanded.Add(new ExternalStreamDescriptor
+                            {
+                                Id = sub.Id,
+                                Name = sub.Name,
+                                Codec = sub.CodecName,
+                                Channels = sub.Channels,
+                                SampleRate = sub.SampleRate,
+                                BitsPerSample = 16,
+                                DurationSeconds = sub.DurationSeconds,
+                                SampleCount = sub.SampleCount,
+                                LoopStart = sub.LoopStartSample,
+                                LoopEnd = sub.LoopEndSample,
+                                IsLooping = sub.HasLoop,
+                                IsEncrypted = sub.IsEncrypted,
+                                IsDecodable = sub.IsDecodable,
+                                ProtectionStatus = sub.IsEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
+                                SizeBytes = sub.PayloadSizeBytes,
+                                OffsetBytes = sub.SampleDataOffsetInContainer >= 0 ? sub.SampleDataOffsetInContainer : sub.FsbOffsetInContainerLong,
+                                UnsupportedReason = sub.Diagnostic,
+                                Metadata = sm
+                            });
+                        }
+
+                        exportStreams = expanded;
+                    }
+                }
+            }
+
+            for (int i = 0; i < exportStreams.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var stream = descriptor.Streams[i];
+                var stream = exportStreams[i];
 
                 if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
                 {
-                    string reason = $"Protected stream ({stream.ProtectionStatus}) was not decoded or exported.";
+                    string reason = hasKeySource
+                        ? (stream.UnsupportedReason ?? "FMOD FSB5 decryption failed with supplied key profile.")
+                        : $"Protected stream ({stream.ProtectionStatus}) was not decoded or exported.";
                     diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
                     exportedEntries.Add(new ExternalExportedStreamEntry
                     {
@@ -651,7 +1049,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 FmodSubsoundInfo? subsound = FmodAudioModule.TryBuildSubsoundFromMetadata(stream);
                 if (subsound == null)
                 {
-                    fallbackParsed ??= FmodBankParser.Parse(containerStream, limits, bankFilePath: null, explicitCompanionPaths: null, cancellationToken);
+                    string? matchPath = input.FilePath ?? input.RelativePath ?? input.FileName;
+                    fallbackParsed ??= FmodBankParser.Parse(containerStream, limits, matchPath, explicitCompanionPaths: null, effectiveProfiles, cancellationToken);
                     for (int s = 0; s < fallbackParsed.Subsounds.Count; s++)
                     {
                         if (string.Equals(fallbackParsed.Subsounds[s].Id, stream.Id, StringComparison.Ordinal))
@@ -665,6 +1064,29 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 if (subsound == null)
                 {
                     string reason = $"FMOD stream '{stream.Id}' was not found in container.";
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = stream.Id,
+                        StreamName = stream.Name,
+                        Codec = stream.Codec,
+                        Exported = false,
+                        SkippedReason = reason
+                    });
+                    continue;
+                }
+
+                if (!_module.TryResolveDecryptionKeyForSubsound(
+                    input,
+                    containerStream,
+                    subsound,
+                    options.FsbDecryptionKey,
+                    options.KeyProfiles,
+                    out byte[]? keyBytes,
+                    out var cipherMode,
+                    out string? keyErr))
+                {
+                    string reason = keyErr ?? $"FMOD FSB5 decryption key mismatch for '{stream.Name}'.";
+                    diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
                     exportedEntries.Add(new ExternalExportedStreamEntry
                     {
                         StreamId = stream.Id,
@@ -693,6 +1115,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                         containerStream,
                         subsound,
                         outFs,
+                        fsbDecryptionKey: keyBytes,
+                        cipherMode: cipherMode,
                         maxDurationSeconds: null,
                         injectSmplLoopChunk: options.InjectWavSmplLoopChunk,
                         cancellationToken: cancellationToken);

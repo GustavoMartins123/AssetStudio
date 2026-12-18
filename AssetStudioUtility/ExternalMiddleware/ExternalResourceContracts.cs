@@ -295,6 +295,9 @@ namespace AssetStudio.ExternalMiddleware
         public ExternalResourceLimits? Limits { get; init; }
         public double? MaxDurationSeconds { get; init; }
         public ulong? DecryptionKey { get; init; }
+        public ushort? DecryptionSubkey { get; init; }
+        public string? FsbDecryptionKey { get; init; }
+        public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; init; }
     }
 
     public sealed class ExternalDecodeResult
@@ -321,6 +324,9 @@ namespace AssetStudio.ExternalMiddleware
         public int MaxPreviewBytes { get; init; } = DefaultMaxPreviewBytes;
         public ExternalResourceLimits? Limits { get; init; }
         public ulong? DecryptionKey { get; init; }
+        public ushort? DecryptionSubkey { get; init; }
+        public string? FsbDecryptionKey { get; init; }
+        public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; init; }
     }
 
     public sealed class ExternalPreviewResult
@@ -345,6 +351,9 @@ namespace AssetStudio.ExternalMiddleware
         public bool OverwriteExisting { get; init; } = false;
         public bool DecodeVideoAudioToWav { get; init; } = false;
         public ulong? DecryptionKey { get; init; }
+        public ushort? DecryptionSubkey { get; init; }
+        public string? FsbDecryptionKey { get; init; }
+        public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; init; }
         public ExternalResourceLimits? Limits { get; init; }
     }
 

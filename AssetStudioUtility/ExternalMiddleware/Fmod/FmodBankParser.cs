@@ -48,6 +48,9 @@ namespace AssetStudio.ExternalMiddleware.Fmod
         public uint? LoopEndSample { get; init; }
         public bool IsEncrypted { get; init; }
         public bool IsDecodable { get; init; }
+        public bool WasDecryptedWithKey { get; init; }
+        public FmodFsbCipherMode DecryptedCipherMode { get; init; } = FmodFsbCipherMode.Auto;
+        public string? DecryptedKeyProfileName { get; init; }
         public long PayloadSizeBytes { get; init; }
         public uint? VorbisSetupCrc { get; init; }
         public byte[]? DspCoeffChunkData { get; init; }
@@ -170,13 +173,39 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             IReadOnlyList<string>? explicitCompanionPaths = null,
             CancellationToken cancellationToken = default)
         {
+            return ParseFile(filePath, limits, explicitCompanionPaths, keyProfiles: null, cancellationToken);
+        }
+
+        public static FmodBankParseResult ParseFile(
+            string filePath,
+            ExternalResourceLimits? limits,
+            IReadOnlyList<string>? explicitCompanionPaths,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            CancellationToken cancellationToken = default)
+        {
             if (string.IsNullOrWhiteSpace(filePath))
             {
                 throw new ArgumentException("File path cannot be null or empty.", nameof(filePath));
             }
 
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, StreamBufferSize);
-            return Parse(fs, limits, filePath, explicitCompanionPaths, cancellationToken);
+            return Parse(fs, limits, filePath, explicitCompanionPaths, keyProfiles, cancellationToken);
+        }
+
+        public static FmodBankParseResult Parse(
+            ReadOnlySpan<byte> data,
+            ExternalResourceLimits? limits,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            string? fileName = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (keyProfiles == null || !keyProfiles.HasAnyKeys)
+            {
+                return Parse(data, limits);
+            }
+
+            using var ms = new MemoryStream(data.ToArray(), writable: false);
+            return Parse(ms, limits, bankFilePath: fileName, explicitCompanionPaths: null, keyProfiles: keyProfiles, cancellationToken: cancellationToken);
         }
 
         public static FmodBankParseResult Parse(
@@ -290,6 +319,17 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             IReadOnlyList<string>? explicitCompanionPaths = null,
             CancellationToken cancellationToken = default)
         {
+            return Parse(stream, limits, bankFilePath, explicitCompanionPaths, keyProfiles: null, cancellationToken);
+        }
+
+        public static FmodBankParseResult Parse(
+            Stream stream,
+            ExternalResourceLimits? limits,
+            string? bankFilePath,
+            IReadOnlyList<string>? explicitCompanionPaths,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            CancellationToken cancellationToken = default)
+        {
             ArgumentNullException.ThrowIfNull(stream);
             if (!stream.CanRead || !stream.CanSeek)
             {
@@ -300,6 +340,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             long streamLength = stream.Length;
             limits.EnsureWithinSizeLimit(streamLength, "FMOD bank");
 
+            var candidateKeys = keyProfiles?.ResolveFmodFsbKeys(bankFilePath);
             var diagnostics = new List<string>();
             var chunkIds = new List<string>();
             var subsounds = new List<FmodSubsoundInfo>();
@@ -308,8 +349,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             var seenEventPaths = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
             stream.Position = 0;
-            Span<byte> header = stackalloc byte[12];
-            int headerRead = ReadExactOrEof(stream, header);
+            Span<byte> header = stackalloc byte[64];
+            int headerRead = ReadExactOrEof(stream, header.Slice(0, (int)Math.Min(64L, streamLength)));
             ReadOnlySpan<byte> headerSlice = header.Slice(0, headerRead);
 
             if (HasFsb5Signature(headerSlice))
@@ -319,10 +360,14 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     stream,
                     fsbOffset: 0L,
                     maxEndOffset: streamLength,
+                    containerFsbOffset: 0L,
                     ref fsbIndex,
                     subsounds,
                     diagnostics,
                     limits,
+                    wasDecryptedWithKey: false,
+                    decryptedCipherMode: FmodFsbCipherMode.Auto,
+                    decryptedKeyProfileName: null,
                     cancellationToken);
 
                 var companionPaths = new List<string>();
@@ -364,6 +409,81 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
             if (!HasRiffFevSignature(headerSlice))
             {
+                if (candidateKeys != null && candidateKeys.Count > 0 && headerRead >= 60)
+                {
+                    if (FmodFsb5Cipher.TryMatchKey(
+                        headerSlice,
+                        streamLength,
+                        candidateKeys,
+                        out var matchedProfile,
+                        out byte[]? matchedKeyBytes,
+                        out var resolvedMode,
+                        out _))
+                    {
+                        using var decStream = new FmodXorDecryptingStream(stream, 0L, streamLength, matchedKeyBytes!, resolvedMode);
+                        int fsbIndex = 0;
+                        ParseFsb5BlockFromStream(
+                            decStream,
+                            fsbOffset: 0L,
+                            maxEndOffset: streamLength,
+                            containerFsbOffset: 0L,
+                            ref fsbIndex,
+                            subsounds,
+                            diagnostics,
+                            limits,
+                            wasDecryptedWithKey: true,
+                            decryptedCipherMode: resolvedMode,
+                            decryptedKeyProfileName: matchedProfile?.Name,
+                            cancellationToken);
+
+                        if (subsounds.Count > 0)
+                        {
+                            var companionPaths = new List<string>();
+                            MergeCompanionMetadata(
+                                bankFilePath,
+                                explicitCompanionPaths,
+                                bankGuid: null,
+                                events,
+                                seenEventPaths,
+                                companionPaths,
+                                diagnostics,
+                                limits,
+                                cancellationToken);
+                            LinkEventsToSubsounds(events, subsounds);
+
+                            metadata["containerKind"] = "FSB5";
+                            metadata["subsoundCount"] = subsounds.Count.ToString(CultureInfo.InvariantCulture);
+                            metadata["fsbDecrypted"] = "true";
+                            metadata["fsbCipherMode"] = resolvedMode.ToString();
+                            if (!string.IsNullOrEmpty(matchedProfile?.Name))
+                            {
+                                metadata["fsbKeyProfile"] = matchedProfile.Name;
+                            }
+
+                            return new FmodBankParseResult
+                            {
+                                IsValid = true,
+                                IsRiffFev = false,
+                                ChunkIds = chunkIds,
+                                Subsounds = subsounds,
+                                Events = events,
+                                CompanionPaths = companionPaths,
+                                Diagnostics = diagnostics,
+                                Metadata = metadata
+                            };
+                        }
+                    }
+
+                    diagnostics.Add("FMOD FSB5 decryption failed: supplied key did not produce a valid FSB5 header.");
+                    return new FmodBankParseResult
+                    {
+                        IsValid = false,
+                        IsRiffFev = false,
+                        Diagnostics = diagnostics,
+                        Metadata = metadata
+                    };
+                }
+
                 diagnostics.Add("Input does not start with a RIFF/FEV or FSB5 header.");
                 return new FmodBankParseResult
                 {
@@ -402,6 +522,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 diagnostics,
                 metadata,
                 limits,
+                candidateKeys,
                 cancellationToken);
 
             var companions = new List<string>();
@@ -585,6 +706,27 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             bool injectSmplLoopChunk = true,
             CancellationToken cancellationToken = default)
         {
+            return DecodeSubsoundToStream(
+                containerStream,
+                subsound,
+                outputStream,
+                fsbDecryptionKey: null,
+                cipherMode: subsound?.DecryptedCipherMode ?? FmodFsbCipherMode.Auto,
+                maxDurationSeconds: maxDurationSeconds,
+                injectSmplLoopChunk: injectSmplLoopChunk,
+                cancellationToken: cancellationToken);
+        }
+
+        public static FmodStreamDecodeResult DecodeSubsoundToStream(
+            Stream containerStream,
+            FmodSubsoundInfo subsound,
+            Stream outputStream,
+            byte[]? fsbDecryptionKey,
+            FmodFsbCipherMode cipherMode = FmodFsbCipherMode.Auto,
+            double? maxDurationSeconds = null,
+            bool injectSmplLoopChunk = true,
+            CancellationToken cancellationToken = default)
+        {
             ArgumentNullException.ThrowIfNull(containerStream);
             ArgumentNullException.ThrowIfNull(subsound);
             ArgumentNullException.ThrowIfNull(outputStream);
@@ -621,6 +763,83 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     Success = false,
                     Diagnostic = $"FMOD subsound '{subsound.Name}' has invalid embedded FSB5 bounds."
                 };
+            }
+
+            if (subsound.WasDecryptedWithKey)
+            {
+                if (fsbDecryptionKey == null || fsbDecryptionKey.Length == 0)
+                {
+                    return new FmodStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = $"FMOD subsound '{subsound.Name}' belongs to an encrypted FSB5 block; supply matching FMOD decryption key."
+                    };
+                }
+
+                FmodFsbCipherMode activeMode = cipherMode != FmodFsbCipherMode.Auto
+                    ? cipherMode
+                    : (subsound.DecryptedCipherMode != FmodFsbCipherMode.Auto ? subsound.DecryptedCipherMode : FmodFsbCipherMode.BitReversedKeyXor);
+
+                using var decryptedFsbStream = new FmodXorDecryptingStream(
+                    containerStream,
+                    fsbOffset,
+                    fsbLength,
+                    fsbDecryptionKey,
+                    activeMode);
+
+                Span<byte> checkHdr = stackalloc byte[64];
+                int checkRead = ReadExactOrEof(decryptedFsbStream, checkHdr.Slice(0, (int)Math.Min(64L, fsbLength)));
+                if (!FmodFsb5Cipher.TryValidateDecryptedFsb5Header(checkHdr.Slice(0, checkRead), fsbLength, out string? hdrErr))
+                {
+                    return new FmodStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = $"FMOD FSB5 decryption failed: {hdrErr}"
+                    };
+                }
+
+                long relSampleOff = subsound.SampleDataOffsetInContainer >= fsbOffset
+                    ? subsound.SampleDataOffsetInContainer - fsbOffset
+                    : -1L;
+
+                var decryptedSubsound = new FmodSubsoundInfo
+                {
+                    Id = subsound.Id,
+                    Name = subsound.Name,
+                    FsbIndex = subsound.FsbIndex,
+                    SubsoundIndex = subsound.SubsoundIndex,
+                    FsbOffsetInContainer = 0,
+                    FsbLength = (int)Math.Min(fsbLength, int.MaxValue),
+                    FsbOffsetInContainerLong = 0L,
+                    FsbLengthLong = fsbLength,
+                    SampleDataOffsetInContainer = relSampleOff,
+                    Codec = subsound.Codec,
+                    CodecName = subsound.CodecName,
+                    Channels = subsound.Channels,
+                    SampleRate = subsound.SampleRate,
+                    SampleCount = subsound.SampleCount,
+                    DurationSeconds = subsound.DurationSeconds,
+                    HasLoop = subsound.HasLoop,
+                    LoopStartSample = subsound.LoopStartSample,
+                    LoopEndSample = subsound.LoopEndSample,
+                    IsEncrypted = false,
+                    IsDecodable = subsound.IsDecodable,
+                    WasDecryptedWithKey = false,
+                    PayloadSizeBytes = subsound.PayloadSizeBytes,
+                    VorbisSetupCrc = subsound.VorbisSetupCrc,
+                    DspCoeffChunkData = subsound.DspCoeffChunkData,
+                    Diagnostic = subsound.Diagnostic
+                };
+
+                return DecodeSubsoundToStream(
+                    decryptedFsbStream,
+                    decryptedSubsound,
+                    outputStream,
+                    fsbDecryptionKey: null,
+                    cipherMode: FmodFsbCipherMode.Auto,
+                    maxDurationSeconds: maxDurationSeconds,
+                    injectSmplLoopChunk: injectSmplLoopChunk,
+                    cancellationToken: cancellationToken);
             }
 
             long sampleDataOffset = subsound.SampleDataOffsetInContainer;
@@ -1575,6 +1794,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             List<string> diagnostics,
             Dictionary<string, string> metadata,
             ExternalResourceLimits limits,
+            IReadOnlyList<FmodFsbKeyProfile>? candidateKeys,
             CancellationToken cancellationToken)
         {
             limits.EnsureWithinNestingLimit(depth, "FMOD RIFF/LIST");
@@ -1632,6 +1852,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                                 diagnostics,
                                 metadata,
                                 limits,
+                                candidateKeys,
                                 cancellationToken);
                         }
                     }
@@ -1693,6 +1914,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                         subsounds,
                         diagnostics,
                         limits,
+                        candidateKeys,
                         cancellationToken);
                 }
 
@@ -1713,6 +1935,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             List<FmodSubsoundInfo> subsounds,
             List<string> diagnostics,
             ExternalResourceLimits limits,
+            IReadOnlyList<FmodFsbKeyProfile>? candidateKeys,
             CancellationToken cancellationToken)
         {
             if (chunkPayloadLen < 60)
@@ -1738,10 +1961,14 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     stream,
                     fsbPos,
                     chunkEnd,
+                    containerFsbOffset: fsbPos,
                     ref fsbCounter,
                     subsounds,
                     diagnostics,
                     limits,
+                    wasDecryptedWithKey: false,
+                    decryptedCipherMode: FmodFsbCipherMode.Auto,
+                    decryptedKeyProfileName: null,
                     cancellationToken);
 
                 if (consumed <= 0)
@@ -1752,10 +1979,28 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 searchPos = fsbPos + consumed;
             }
 
+            if (!foundAnyFsb && candidateKeys != null && candidateKeys.Count > 0)
+            {
+                foundAnyFsb = TryExtractEncryptedFsb5FromSoundChunkStream(
+                    stream,
+                    chunkPayloadStart,
+                    chunkEnd,
+                    candidateKeys,
+                    ref fsbCounter,
+                    subsounds,
+                    diagnostics,
+                    limits,
+                    cancellationToken);
+            }
+
             if (!foundAnyFsb)
             {
                 limits.EnsureWithinEntryLimit(subsounds.Count + 1, "FMOD subsounds");
                 int idx = fsbCounter++;
+                bool keysTried = candidateKeys != null && candidateKeys.Count > 0;
+                string diagMsg = keysTried
+                    ? "FMOD FSB5 decryption failed: supplied key profile did not produce a valid FSB5 header."
+                    : "SND chunk does not contain an unencrypted FSB5 header; supply a matching FMOD key profile to decrypt.";
                 subsounds.Add(new FmodSubsoundInfo
                 {
                     Id = $"fmod-snd-opaque-{idx}",
@@ -1772,9 +2017,154 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     IsEncrypted = true,
                     IsDecodable = false,
                     PayloadSizeBytes = chunkPayloadLen,
-                    Diagnostic = "SND chunk does not contain an unencrypted FSB5 header; encryption is not bypassed."
+                    Diagnostic = diagMsg
                 });
-                diagnostics.Add("Encountered SND chunk without plaintext FSB5 header (likely encrypted bank).");
+                diagnostics.Add(keysTried
+                    ? "Encountered encrypted SND chunk; supplied FMOD key profile failed FSB5 header validation."
+                    : "Encountered SND chunk without plaintext FSB5 header (likely encrypted bank).");
+            }
+        }
+
+        private static bool TryExtractEncryptedFsb5FromSoundChunkStream(
+            Stream stream,
+            long chunkPayloadStart,
+            long chunkEnd,
+            IReadOnlyList<FmodFsbKeyProfile> candidateKeys,
+            ref int fsbCounter,
+            List<FmodSubsoundInfo> subsounds,
+            List<string> diagnostics,
+            ExternalResourceLimits limits,
+            CancellationToken cancellationToken)
+        {
+            Span<byte> probeHdr = stackalloc byte[64];
+            Span<byte> encMagic = stackalloc byte[4];
+            bool foundAny = false;
+
+            for (int k = 0; k < candidateKeys.Count && !foundAny; k++)
+            {
+                var profile = candidateKeys[k];
+                if (!profile.TryResolveKeyBytes(out byte[] keyBytes, out _))
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<FmodFsbCipherMode> modesToTry = profile.CipherMode == FmodFsbCipherMode.Auto
+                    ? new[] { FmodFsbCipherMode.BitReversedKeyXor, FmodFsbCipherMode.BitReversedDataXor, FmodFsbCipherMode.PlainXor }
+                    : new[] { profile.CipherMode };
+
+                for (int m = 0; m < modesToTry.Length && !foundAny; m++)
+                {
+                    FmodFsbCipherMode mode = modesToTry[m];
+                    encMagic[0] = (byte)'F';
+                    encMagic[1] = (byte)'S';
+                    encMagic[2] = (byte)'B';
+                    encMagic[3] = (byte)'5';
+                    FmodFsb5Cipher.EncryptInPlace(encMagic, keyBytes, mode, baseOffset: 0);
+
+                    long searchPos = chunkPayloadStart;
+                    while (searchPos + 60 <= chunkEnd)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        long candidatePos = FindNext4BytePatternInStream(stream, searchPos, chunkEnd, encMagic, cancellationToken);
+                        if (candidatePos < 0 || candidatePos + 60 > chunkEnd)
+                        {
+                            break;
+                        }
+
+                        long available = chunkEnd - candidatePos;
+                        stream.Position = candidatePos;
+                        int got = ReadExactOrEof(stream, probeHdr.Slice(0, (int)Math.Min(64L, available)));
+                        if (got < 60)
+                        {
+                            break;
+                        }
+
+                        FmodFsb5Cipher.DecryptInPlace(probeHdr.Slice(0, got), keyBytes, mode, baseOffset: 0);
+                        if (!FmodFsb5Cipher.TryValidateDecryptedFsb5Header(probeHdr.Slice(0, got), available, out _))
+                        {
+                            searchPos = candidatePos + 1;
+                            continue;
+                        }
+
+                        using var decStream = new FmodXorDecryptingStream(stream, candidatePos, available, keyBytes, mode);
+                        int beforeCount = subsounds.Count;
+                        long consumed = ParseFsb5BlockFromStream(
+                            decStream,
+                            fsbOffset: 0L,
+                            maxEndOffset: available,
+                            containerFsbOffset: candidatePos,
+                            ref fsbCounter,
+                            subsounds,
+                            diagnostics,
+                            limits,
+                            wasDecryptedWithKey: true,
+                            decryptedCipherMode: mode,
+                            decryptedKeyProfileName: profile.Name,
+                            cancellationToken);
+
+                        if (consumed <= 0 || subsounds.Count == beforeCount)
+                        {
+                            searchPos = candidatePos + 1;
+                            continue;
+                        }
+
+                        foundAny = true;
+                        searchPos = candidatePos + consumed;
+                    }
+                }
+            }
+
+            return foundAny;
+        }
+
+        private static long FindNext4BytePatternInStream(
+            Stream stream,
+            long start,
+            long end,
+            ReadOnlySpan<byte> pattern,
+            CancellationToken cancellationToken)
+        {
+            byte p0 = pattern[0];
+            byte p1 = pattern[1];
+            byte p2 = pattern[2];
+            byte p3 = pattern[3];
+
+            byte[] buf = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+            try
+            {
+                long pos = start;
+                while (pos + 4 <= end)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    stream.Position = pos;
+                    int toRead = (int)Math.Min(buf.Length, end - pos);
+                    int got = ReadExactOrEof(stream, buf.AsSpan(0, toRead));
+                    if (got < 4)
+                    {
+                        return -1;
+                    }
+
+                    for (int i = 0; i + 4 <= got; i++)
+                    {
+                        if (buf[i] == p0 && buf[i + 1] == p1 && buf[i + 2] == p2 && buf[i + 3] == p3)
+                        {
+                            return pos + i;
+                        }
+                    }
+
+                    if (pos + got >= end)
+                    {
+                        return -1;
+                    }
+
+                    pos += got - 3;
+                }
+
+                return -1;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
             }
         }
 
@@ -1826,10 +2216,14 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             Stream stream,
             long fsbOffset,
             long maxEndOffset,
+            long containerFsbOffset,
             ref int fsbCounter,
             List<FmodSubsoundInfo> subsounds,
             List<string> diagnostics,
             ExternalResourceLimits limits,
+            bool wasDecryptedWithKey,
+            FmodFsbCipherMode decryptedCipherMode,
+            string? decryptedKeyProfileName,
             CancellationToken cancellationToken)
         {
             long available = maxEndOffset - fsbOffset;
@@ -1916,14 +2310,17 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 PopulateFsb5Subsounds(
                     sampleHeadersSpan,
                     nameTableSpan,
-                    fsbOffset,
+                    containerFsbOffset,
                     actualFsbLength,
                     audioDataStartRel,
                     dataSize,
                     currentFsbIndex,
                     numSamples,
                     codec,
-                    isEncrypted,
+                    isEncrypted && !wasDecryptedWithKey,
+                    wasDecryptedWithKey,
+                    decryptedCipherMode,
+                    decryptedKeyProfileName,
                     subsounds,
                     diagnostics,
                     limits);
@@ -2755,6 +3152,9 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 numSamples,
                 codec,
                 isEncrypted,
+                wasDecryptedWithKey: false,
+                decryptedCipherMode: FmodFsbCipherMode.Auto,
+                decryptedKeyProfileName: null,
                 subsounds,
                 diagnostics,
                 limits);
@@ -2773,6 +3173,9 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             uint numSamples,
             UnityAudioCodec codec,
             bool isEncrypted,
+            bool wasDecryptedWithKey,
+            FmodFsbCipherMode decryptedCipherMode,
+            string? decryptedKeyProfileName,
             List<FmodSubsoundInfo> subsounds,
             List<string> diagnostics,
             ExternalResourceLimits limits)
@@ -2941,6 +3344,9 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     LoopEndSample = entry.HasLoop ? entry.LoopEnd : null,
                     IsEncrypted = isEncrypted,
                     IsDecodable = decodable,
+                    WasDecryptedWithKey = wasDecryptedWithKey,
+                    DecryptedCipherMode = decryptedCipherMode,
+                    DecryptedKeyProfileName = decryptedKeyProfileName,
                     PayloadSizeBytes = payloadSize,
                     VorbisSetupCrc = entry.VorbisSetupCrc,
                     DspCoeffChunkData = entry.DspCoeffChunkData,
@@ -3081,5 +3487,388 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 _ => $"Unknown({(uint)codec})"
             };
         }
+    }
+
+    /// <summary>
+    /// Standard FMOD Studio / FSB5 XOR decryption helper supporting bit-reversed key XOR
+    /// (BitReverse8(key[i % keyLen])), bit-reversed data XOR, and plain XOR modes,
+    /// with strict FSB5 header validation.
+    /// </summary>
+    public static class FmodFsb5Cipher
+    {
+        private static readonly byte[] BitReverseTable = BuildBitReverseTable();
+
+        public static byte BitReverse8(byte value) => BitReverseTable[value];
+
+        public static void EncryptInPlace(
+            Span<byte> data,
+            ReadOnlySpan<byte> keyBytes,
+            FmodFsbCipherMode mode = FmodFsbCipherMode.BitReversedKeyXor,
+            long baseOffset = 0)
+        {
+            if (keyBytes.Length == 0)
+            {
+                throw new ArgumentException("FMOD FSB5 encryption key must not be empty.", nameof(keyBytes));
+            }
+
+            int keyLen = keyBytes.Length;
+            long pos = baseOffset % keyLen;
+            if (pos < 0)
+            {
+                pos += keyLen;
+            }
+
+            int keyIdx = (int)pos;
+            var rev = BitReverseTable;
+
+            if (mode == FmodFsbCipherMode.PlainXor)
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] ^= keyBytes[keyIdx];
+                    if (++keyIdx == keyLen)
+                    {
+                        keyIdx = 0;
+                    }
+                }
+            }
+            else if (mode == FmodFsbCipherMode.BitReversedDataXor)
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] = rev[(byte)(data[i] ^ keyBytes[keyIdx])];
+                    if (++keyIdx == keyLen)
+                    {
+                        keyIdx = 0;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] ^= rev[keyBytes[keyIdx]];
+                    if (++keyIdx == keyLen)
+                    {
+                        keyIdx = 0;
+                    }
+                }
+            }
+        }
+
+        public static void DecryptInPlace(
+            Span<byte> data,
+            ReadOnlySpan<byte> keyBytes,
+            FmodFsbCipherMode mode = FmodFsbCipherMode.BitReversedKeyXor,
+            long baseOffset = 0)
+        {
+            if (keyBytes.Length == 0)
+            {
+                throw new ArgumentException("FMOD FSB5 decryption key must not be empty.", nameof(keyBytes));
+            }
+
+            int keyLen = keyBytes.Length;
+            long pos = baseOffset % keyLen;
+            if (pos < 0)
+            {
+                pos += keyLen;
+            }
+
+            int keyIdx = (int)pos;
+            var rev = BitReverseTable;
+
+            if (mode == FmodFsbCipherMode.PlainXor)
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] ^= keyBytes[keyIdx];
+                    if (++keyIdx == keyLen)
+                    {
+                        keyIdx = 0;
+                    }
+                }
+            }
+            else if (mode == FmodFsbCipherMode.BitReversedDataXor)
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] = (byte)(rev[data[i]] ^ keyBytes[keyIdx]);
+                    if (++keyIdx == keyLen)
+                    {
+                        keyIdx = 0;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] ^= rev[keyBytes[keyIdx]];
+                    if (++keyIdx == keyLen)
+                    {
+                        keyIdx = 0;
+                    }
+                }
+            }
+        }
+
+        public static byte[] EncryptBytes(
+            ReadOnlySpan<byte> plainFsb5,
+            ReadOnlySpan<byte> keyBytes,
+            FmodFsbCipherMode mode = FmodFsbCipherMode.BitReversedKeyXor)
+        {
+            byte[] copy = plainFsb5.ToArray();
+            EncryptInPlace(copy, keyBytes, mode, baseOffset: 0);
+            return copy;
+        }
+
+        public static byte[] DecryptBytes(
+            ReadOnlySpan<byte> encryptedFsb5,
+            ReadOnlySpan<byte> keyBytes,
+            FmodFsbCipherMode mode = FmodFsbCipherMode.BitReversedKeyXor)
+        {
+            byte[] copy = encryptedFsb5.ToArray();
+            DecryptInPlace(copy, keyBytes, mode, baseOffset: 0);
+            return copy;
+        }
+
+        public static bool TryValidateDecryptedFsb5Header(
+            ReadOnlySpan<byte> decryptedHeader,
+            long availableBlockLength,
+            out string? error)
+        {
+            error = null;
+            if (decryptedHeader.Length < 60 || !FmodBankParser.HasFsb5Signature(decryptedHeader))
+            {
+                error = "Decrypted bytes do not begin with 'FSB5' magic.";
+                return false;
+            }
+
+            uint version = BinaryPrimitives.ReadUInt32LittleEndian(decryptedHeader.Slice(4, 4));
+            if (version > 1u)
+            {
+                error = $"Decrypted FSB5 version ({version}) is invalid.";
+                return false;
+            }
+
+            uint headerSize = version == 0u ? 64u : 60u;
+            if (availableBlockLength < headerSize)
+            {
+                error = "Available encrypted block is smaller than FSB5 header size.";
+                return false;
+            }
+
+            uint numSamples = BinaryPrimitives.ReadUInt32LittleEndian(decryptedHeader.Slice(8, 4));
+            uint sampleHeadersSize = BinaryPrimitives.ReadUInt32LittleEndian(decryptedHeader.Slice(12, 4));
+            uint nameTableSize = BinaryPrimitives.ReadUInt32LittleEndian(decryptedHeader.Slice(16, 4));
+            uint dataSize = BinaryPrimitives.ReadUInt32LittleEndian(decryptedHeader.Slice(20, 4));
+            uint mode = BinaryPrimitives.ReadUInt32LittleEndian(decryptedHeader.Slice(24, 4));
+
+            if (numSamples == 0u || numSamples > 1_000_000u)
+            {
+                error = $"Decrypted FSB5 sample count ({numSamples}) is out of valid range.";
+                return false;
+            }
+
+            if (sampleHeadersSize < (ulong)numSamples * 8UL)
+            {
+                error = $"Decrypted FSB5 sample headers size ({sampleHeadersSize}) is too small for {numSamples} samples.";
+                return false;
+            }
+
+            if (mode < 1u || mode > 17u)
+            {
+                error = $"Decrypted FSB5 codec mode ({mode}) is not a valid FSB5 audio format.";
+                return false;
+            }
+
+            long metadataEnd = (long)headerSize + sampleHeadersSize + nameTableSize;
+            if (metadataEnd > availableBlockLength)
+            {
+                error = $"Decrypted FSB5 table sizes ({metadataEnd} bytes) exceed available block length ({availableBlockLength} bytes).";
+                return false;
+            }
+
+            long totalDeclared = metadataEnd + dataSize;
+            if (totalDeclared > availableBlockLength)
+            {
+                error = $"Decrypted FSB5 total length ({totalDeclared} bytes) exceeds available block length ({availableBlockLength} bytes).";
+                return false;
+            }
+
+            return true;
+        }
+
+        public static bool TryMatchKey(
+            ReadOnlySpan<byte> encryptedPrefix,
+            long availableBlockLength,
+            IReadOnlyList<FmodFsbKeyProfile> profiles,
+            out FmodFsbKeyProfile? matchedProfile,
+            out byte[]? matchedKeyBytes,
+            out FmodFsbCipherMode resolvedMode,
+            out string? error)
+        {
+            matchedProfile = null;
+            matchedKeyBytes = null;
+            resolvedMode = FmodFsbCipherMode.Auto;
+            error = null;
+
+            if (encryptedPrefix.Length < 60)
+            {
+                error = "Encrypted FSB5 block is shorter than the 60-byte FSB5 header.";
+                return false;
+            }
+
+            Span<byte> trial = stackalloc byte[64];
+            int probeLen = Math.Min(64, encryptedPrefix.Length);
+            string? lastErr = null;
+
+            for (int i = 0; i < profiles.Count; i++)
+            {
+                var profile = profiles[i];
+                if (!profile.TryResolveKeyBytes(out byte[] keyBytes, out string? keyErr))
+                {
+                    lastErr = keyErr;
+                    continue;
+                }
+
+                ReadOnlySpan<FmodFsbCipherMode> modes = profile.CipherMode == FmodFsbCipherMode.Auto
+                    ? new[] { FmodFsbCipherMode.BitReversedKeyXor, FmodFsbCipherMode.BitReversedDataXor, FmodFsbCipherMode.PlainXor }
+                    : new[] { profile.CipherMode };
+
+                for (int m = 0; m < modes.Length; m++)
+                {
+                    encryptedPrefix.Slice(0, probeLen).CopyTo(trial);
+                    DecryptInPlace(trial.Slice(0, probeLen), keyBytes, modes[m], baseOffset: 0);
+                    if (TryValidateDecryptedFsb5Header(trial.Slice(0, probeLen), availableBlockLength, out string? valErr))
+                    {
+                        matchedProfile = profile;
+                        matchedKeyBytes = keyBytes;
+                        resolvedMode = modes[m];
+                        return true;
+                    }
+
+                    lastErr = valErr;
+                }
+            }
+
+            error = lastErr ?? "No FMOD key profile matched the encrypted FSB5 header.";
+            return false;
+        }
+
+        private static byte[] BuildBitReverseTable()
+        {
+            var table = new byte[256];
+            for (int i = 0; i < 256; i++)
+            {
+                int b = i;
+                int rev = 0;
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    rev = (rev << 1) | (b & 1);
+                    b >>= 1;
+                }
+
+                table[i] = (byte)rev;
+            }
+
+            return table;
+        }
+    }
+
+    internal sealed class FmodXorDecryptingStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly long _baseOffset;
+        private readonly long _length;
+        private readonly byte[] _keyBytes;
+        private readonly FmodFsbCipherMode _mode;
+        private long _position;
+
+        public FmodXorDecryptingStream(
+            Stream inner,
+            long baseOffset,
+            long length,
+            byte[] keyBytes,
+            FmodFsbCipherMode mode)
+        {
+            _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+            _baseOffset = baseOffset;
+            _length = length;
+            _keyBytes = keyBytes ?? throw new ArgumentNullException(nameof(keyBytes));
+            _mode = mode;
+            _position = 0;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => _length;
+
+        public override long Position
+        {
+            get => _position;
+            set
+            {
+                if (value < 0 || value > _length)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value));
+                }
+
+                _position = value;
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            return Read(buffer.AsSpan(offset, count));
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            long remaining = _length - _position;
+            if (remaining <= 0 || buffer.Length == 0)
+            {
+                return 0;
+            }
+
+            int toRead = (int)Math.Min(buffer.Length, remaining);
+            _inner.Position = _baseOffset + _position;
+            int read = _inner.Read(buffer.Slice(0, toRead));
+            if (read <= 0)
+            {
+                return 0;
+            }
+
+            FmodFsb5Cipher.DecryptInPlace(buffer.Slice(0, read), _keyBytes, _mode, baseOffset: _position);
+            _position += read;
+            return read;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            long next = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => _position + offset,
+                SeekOrigin.End => _length + offset,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin))
+            };
+
+            if (next < 0 || next > _length)
+            {
+                throw new IOException("Seek position is outside encrypted FSB5 stream bounds.");
+            }
+
+            _position = next;
+            return _position;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

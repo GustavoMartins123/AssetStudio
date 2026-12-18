@@ -7,6 +7,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 
@@ -35,187 +36,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public string? Diagnostic { get; init; }
     }
 
-    /// <summary>
-    /// Standard CRIWARE HCA byte-substitution cipher (Type 1 fixed table and Type 56 56-bit key
-    /// with optional 16-bit AFS2 subkey mixing). Only invoked when the caller explicitly supplies a key.
-    /// </summary>
-    public static class CriHcaCipher
-    {
-        public static byte[] BuildType1Table()
-        {
-            var table = new byte[256];
-            table[0] = 0x00;
-            table[0xFF] = 0xFF;
-
-            byte v = 0;
-            int pos = 1;
-            for (int i = 0; i < 256; i++)
-            {
-                v = (byte)((v * 13 + 11) & 0xFF);
-                if (v != 0 && v != 0xFF)
-                {
-                    table[pos++] = v;
-                }
-            }
-
-            return table;
-        }
-
-        public static byte[] BuildType56Table(ulong key, ushort awbSubkey = 0)
-        {
-            ulong effectiveKey = key;
-            if (awbSubkey != 0)
-            {
-                uint mulLow = (ushort)((~awbSubkey) + 2);
-                ulong subMix = ((ulong)awbSubkey << 16) | mulLow;
-                effectiveKey = unchecked(effectiveKey * subMix);
-            }
-
-            if (effectiveKey != 0)
-            {
-                effectiveKey--;
-            }
-
-            Span<byte> b = stackalloc byte[7];
-            b[0] = (byte)(effectiveKey & 0xFF);
-            b[1] = (byte)((effectiveKey >> 8) & 0xFF);
-            b[2] = (byte)((effectiveKey >> 16) & 0xFF);
-            b[3] = (byte)((effectiveKey >> 24) & 0xFF);
-            b[4] = (byte)((effectiveKey >> 32) & 0xFF);
-            b[5] = (byte)((effectiveKey >> 40) & 0xFF);
-            b[6] = (byte)((effectiveKey >> 48) & 0xFF);
-
-            Span<byte> rowTable = stackalloc byte[16];
-            BuildNibblePermutation(b[0], rowTable);
-
-            Span<byte> colSeeds = stackalloc byte[16];
-            colSeeds[0] = b[0];
-            colSeeds[1] = (byte)(b[0] ^ b[5]);
-            colSeeds[2] = (byte)(b[1] ^ b[2]);
-            colSeeds[3] = b[1];
-            colSeeds[4] = (byte)(b[1] ^ b[0]);
-            colSeeds[5] = (byte)(b[2] ^ b[3]);
-            colSeeds[6] = b[2];
-            colSeeds[7] = (byte)(b[2] ^ b[1]);
-            colSeeds[8] = (byte)(b[3] ^ b[4]);
-            colSeeds[9] = b[3];
-            colSeeds[10] = (byte)(b[3] ^ b[2]);
-            colSeeds[11] = (byte)(b[4] ^ b[5]);
-            colSeeds[12] = b[4];
-            colSeeds[13] = (byte)(b[4] ^ b[3]);
-            colSeeds[14] = (byte)(b[5] ^ b[6]);
-            colSeeds[15] = b[5];
-
-            Span<byte> colTables = stackalloc byte[256];
-            for (int r = 0; r < 16; r++)
-            {
-                BuildNibblePermutation(colSeeds[r], colTables.Slice(r * 16, 16));
-            }
-
-            var table = new byte[256];
-            table[0] = 0x00;
-            table[0xFF] = 0xFF;
-
-            int x = 0;
-            int pos = 1;
-            for (int i = 0; i < 256; i++)
-            {
-                x = (x + 17) & 0xFF;
-                int hi = x >> 4;
-                int lo = x & 0x0F;
-                byte mapped = (byte)((rowTable[hi] << 4) | colTables[hi * 16 + lo]);
-                if (mapped != 0 && mapped != 0xFF)
-                {
-                    table[pos++] = mapped;
-                }
-            }
-
-            return table;
-        }
-
-        public static byte[] InvertTable(ReadOnlySpan<byte> table)
-        {
-            if (table.Length != 256)
-            {
-                throw new ArgumentException("Cipher table must have length 256.", nameof(table));
-            }
-
-            var inverse = new byte[256];
-            for (int i = 0; i < 256; i++)
-            {
-                inverse[table[i]] = (byte)i;
-            }
-            return inverse;
-        }
-
-        public static void ApplyTable(Span<byte> data, ReadOnlySpan<byte> table)
-        {
-            for (int i = 0; i < data.Length; i++)
-            {
-                data[i] = table[data[i]];
-            }
-        }
-
-        internal static byte[]? BuildTableForHeader(CriHcaHeader header, ulong? userKey, ushort awbSubkey)
-        {
-            if (!header.IsEncrypted)
-            {
-                return null;
-            }
-
-            if (!userKey.HasValue)
-            {
-                return null;
-            }
-
-            if (header.CipherType == 1)
-            {
-                return BuildType1Table();
-            }
-
-            return BuildType56Table(userKey.Value, awbSubkey);
-        }
-
-        internal static bool TryDecryptFrameInPlace(Span<byte> frame, ReadOnlySpan<byte> decryptionTable, out string? error)
-        {
-            error = null;
-            if (frame.Length < 4 || frame[0] != 0xFF || frame[1] != 0xFF)
-            {
-                error = "CRI HCA frame does not start with 0xFFFF sync word.";
-                return false;
-            }
-
-            // Standard CRI HCA computes CRC16 over encrypted frame payload [0..^2].
-            if (CriHcaDecoder.ComputeCrc16(frame) == 0)
-            {
-                ApplyTable(frame.Slice(0, frame.Length - 2), decryptionTable);
-                return true;
-            }
-
-            // Alternate layout where CRC16 was computed prior to byte substitution.
-            ApplyTable(frame, decryptionTable);
-            if (CriHcaDecoder.ComputeCrc16(frame) == 0)
-            {
-                return true;
-            }
-
-            error = "CRI HCA frame CRC16 verification failed with supplied decryption key.";
-            return false;
-        }
-
-        private static void BuildNibblePermutation(byte seed, Span<byte> output)
-        {
-            int mul = ((seed & 1) << 3) | 5;
-            int add = (seed & 0x0E) | 1;
-            byte val = (byte)(seed >> 4);
-            for (int i = 0; i < 16; i++)
-            {
-                val = (byte)((val * mul + add) & 0x0F);
-                output[i] = val;
-            }
-        }
-    }
-
     public static class CriHcaDecoder
     {
         public const int SubframesPerFrame = 8;
@@ -227,7 +47,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
         private const int HcaVersionV200 = 0x0200;
         private const byte AmbisonicsFlag = 0x80;
 
-        private static readonly ushort[] Crc16Table = BuildCrc16Table(0x8005);
         private static readonly double[][] DctSinTables = BuildAllSinTables(MdctBits);
         private static readonly double[][] DctCosTables = BuildAllCosTables(MdctBits);
         private static readonly int[] DctShuffleTable = BuildShuffleTable(MdctBits);
@@ -268,15 +87,64 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
         }
 
-        public static ushort ComputeCrc16(ReadOnlySpan<byte> data)
+        public static ushort ComputeCrc16(ReadOnlySpan<byte> data) => CriHcaCipher.ComputeCrc16(data);
+
+        public static bool TryResolveMatchingKeyProfile(
+            CriHcaHeader header,
+            Stream hcaStream,
+            ushort containerSubkey,
+            IReadOnlyList<CriwareHcaKeyProfile>? candidates,
+            out CriwareHcaKeyProfile? matchedProfile,
+            out ulong matchedKey,
+            out ushort matchedSubkey,
+            out string? diagnostic)
         {
-            ushort crc = 0;
-            var table = Crc16Table;
-            for (int i = 0; i < data.Length; i++)
+            matchedProfile = null;
+            matchedKey = 0;
+            matchedSubkey = containerSubkey;
+            diagnostic = null;
+
+            if (candidates == null || candidates.Count == 0)
             {
-                crc = (ushort)((crc << 8) ^ table[(crc >> 8) ^ data[i]]);
+                diagnostic = $"Encrypted HCA requires matching 64-bit key profile (cipher={header.CipherType}, subkey=0x{containerSubkey:X4}).";
+                return false;
             }
-            return crc;
+
+            string? lastErr = null;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                var candidate = candidates[i];
+                if (candidate.CipherType.HasValue && header.CipherType != 0 && candidate.CipherType.Value != header.CipherType)
+                {
+                    continue;
+                }
+
+                ushort effectiveSubkey = containerSubkey != 0 ? containerSubkey : (candidate.SubKey ?? 0);
+                if (CanDecode(header, hcaStream, out string? err, candidate.KeyCode, effectiveSubkey))
+                {
+                    matchedProfile = candidate;
+                    matchedKey = candidate.KeyCode;
+                    matchedSubkey = effectiveSubkey;
+                    return true;
+                }
+
+                // Also try explicit profile subKey override when both container subkey and profile subkey are set and differ.
+                if (candidate.SubKey.HasValue && candidate.SubKey.Value != effectiveSubkey)
+                {
+                    if (CanDecode(header, hcaStream, out err, candidate.KeyCode, candidate.SubKey.Value))
+                    {
+                        matchedProfile = candidate;
+                        matchedKey = candidate.KeyCode;
+                        matchedSubkey = candidate.SubKey.Value;
+                        return true;
+                    }
+                }
+
+                lastErr = err;
+            }
+
+            diagnostic = lastErr ?? $"Encrypted HCA requires matching 64-bit key profile (cipher={header.CipherType}, subkey=0x{containerSubkey:X4}).";
+            return false;
         }
 
         public static bool CanDecode(CriHcaHeader header, ReadOnlySpan<byte> hcaData, out string? diagnostic)
@@ -353,7 +221,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
             if (header.IsEncrypted && !decryptionKey.HasValue)
             {
-                diagnostic = $"CRI HCA stream is encrypted (cipher={header.CipherType}, subkey={(header.HasAwbSubkey ? "present" : "none")}, masked={header.HasMaskedHeader}); decryption/protection bypass is not performed.";
+                diagnostic = $"Encrypted HCA requires matching 64-bit key profile (cipher={header.CipherType}, subkey={(header.HasAwbSubkey ? "present" : "none")}, masked={header.HasMaskedHeader}); decryption/protection bypass is not performed.";
                 return false;
             }
 
@@ -441,11 +309,53 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 try
                 {
                     firstFrame.CopyTo(copy.AsSpan(0, firstFrame.Length));
-                    if (!CriHcaCipher.TryDecryptFrameInPlace(copy.AsSpan(0, firstFrame.Length), cipherTable, out string? decErr))
+                    Span<byte> decryptedFrame = copy.AsSpan(0, firstFrame.Length);
+                    if (!CriHcaCipher.TryDecryptFrameInPlace(decryptedFrame, cipherTable, out string? decErr))
                     {
-                        diagnostic = decErr;
+                        diagnostic = $"Encrypted HCA requires matching 64-bit key profile: {decErr}";
                         return false;
                     }
+
+                    // Validate decrypted frame bitstream & zero-padding to fail closed on wrong keys
+                    // even when frame CRC16 was computed over encrypted bytes.
+                    int hcaVersion = (header.VersionMajor << 8) | header.VersionMinor;
+                    int trackCount = Math.Max(1, (int)header.TrackCount);
+                    int hfrBandCount = Math.Max(0, header.TotalBandCount - header.BaseBandCount - header.StereoBandCount);
+                    int hfrGroupCount = header.BandsPerHfrGroup > 0 && hfrBandCount > 0
+                        ? (hfrBandCount + header.BandsPerHfrGroup - 1) / header.BandsPerHfrGroup
+                        : 0;
+                    var channelTypes = BuildChannelTypes(header.Channels, trackCount, header.ChannelConfig, header.StereoBandCount);
+                    var channelStates = new ChannelState[header.Channels];
+                    for (int c = 0; c < header.Channels; c++)
+                    {
+                        channelStates[c] = new ChannelState
+                        {
+                            Type = channelTypes[c],
+                            CodedScaleFactorCount = channelTypes[c] == HcaChannelType.StereoSecondary
+                                ? header.BaseBandCount
+                                : header.BaseBandCount + header.StereoBandCount
+                        };
+                    }
+
+                    byte[] athCurve = header.UseAthCurve
+                        ? BuildScaledAthCurve(header.SampleRate)
+                        : new byte[SamplesPerSubframe];
+
+                    if (!UnpackFrame(
+                        decryptedFrame,
+                        channelStates,
+                        athCurve,
+                        hfrGroupCount,
+                        hcaVersion,
+                        header.MinResolution,
+                        header.MaxResolution,
+                        strictZeroPadding: true,
+                        out string? frameErr))
+                    {
+                        diagnostic = $"Encrypted HCA requires matching 64-bit key profile: frame 0 validation failed ({frameErr}).";
+                        return false;
+                    }
+
                     return true;
                 }
                 finally
@@ -538,7 +448,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     Success = false,
                     Header = header,
                     IsProtectedOrEncrypted = true,
-                    Diagnostic = $"CRI HCA stream is encrypted (cipher={header.CipherType}, subkey=0x{awbSubkey:X4}, masked={header.HasMaskedHeader}); decryption/protection bypass is not performed."
+                    Diagnostic = $"Encrypted HCA requires matching 64-bit key profile (cipher={header.CipherType}, subkey=0x{awbSubkey:X4}, masked={header.HasMaskedHeader}); decryption/protection bypass is not performed."
                 };
             }
 
@@ -548,7 +458,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 {
                     Success = false,
                     Header = header,
-                    IsProtectedOrEncrypted = header.IsEncrypted && !decryptionKey.HasValue,
+                    IsProtectedOrEncrypted = header.IsEncrypted,
                     Diagnostic = canDiag ?? "CRI HCA stream is not decodable."
                 };
             }
@@ -690,7 +600,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
                             {
                                 Success = false,
                                 Header = header,
-                                Diagnostic = $"CRI HCA frame {f}: {decErr}"
+                                IsProtectedOrEncrypted = true,
+                                Diagnostic = $"Encrypted HCA requires matching 64-bit key profile (frame {f}: {decErr})"
                             };
                         }
                     }
@@ -725,13 +636,17 @@ namespace AssetStudio.ExternalMiddleware.Criware
                         hcaVersion,
                         header.MinResolution,
                         header.MaxResolution,
+                        strictZeroPadding: cipherTable != null,
                         out string? frameErr))
                     {
                         return new CriHcaStreamDecodeResult
                         {
                             Success = false,
                             Header = header,
-                            Diagnostic = $"CRI HCA frame {f} decode error: {frameErr}"
+                            IsProtectedOrEncrypted = cipherTable != null,
+                            Diagnostic = cipherTable != null
+                                ? $"Encrypted HCA requires matching 64-bit key profile (frame {f} decode error: {frameErr})"
+                                : $"CRI HCA frame {f} decode error: {frameErr}"
                         };
                     }
 
@@ -872,6 +787,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
             int version,
             int minResolution,
             int maxResolution,
+            bool strictZeroPadding,
             out string? error)
         {
             error = null;
@@ -920,6 +836,45 @@ namespace AssetStudio.ExternalMiddleware.Criware
             {
                 error = $"bitstream overrun (read {reader.Position} bits of {reader.LengthBits}).";
                 return false;
+            }
+
+            if (strictZeroPadding && !HasZeroTrailingPaddingBits(frameSpan, reader.Position))
+            {
+                error = "non-zero trailing padding bits detected after unpacked bitstream (wrong key or corrupt frame).";
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool HasZeroTrailingPaddingBits(ReadOnlySpan<byte> frameSpan, int bitPosition)
+        {
+            int payloadEndBytes = frameSpan.Length - 2;
+            int payloadEndBits = payloadEndBytes * 8;
+            if (bitPosition >= payloadEndBits)
+            {
+                return true;
+            }
+
+            int byteIdx = bitPosition >> 3;
+            int bitOffset = bitPosition & 7;
+            if (bitOffset != 0)
+            {
+                byte mask = (byte)(0xFF >> bitOffset);
+                if ((frameSpan[byteIdx] & mask) != 0)
+                {
+                    return false;
+                }
+
+                byteIdx++;
+            }
+
+            for (int i = byteIdx; i < payloadEndBytes; i++)
+            {
+                if (frameSpan[i] != 0)
+                {
+                    return false;
+                }
             }
 
             return true;
@@ -1553,23 +1508,6 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
 
             return ath;
-        }
-
-        private static ushort[] BuildCrc16Table(ushort polynomial)
-        {
-            var table = new ushort[256];
-            for (int i = 0; i < 256; i++)
-            {
-                ushort cur = (ushort)(i << 8);
-                for (int bit = 0; bit < 8; bit++)
-                {
-                    bool xorFlag = (cur & 0x8000) != 0;
-                    cur <<= 1;
-                    if (xorFlag) cur ^= polynomial;
-                }
-                table[i] = cur;
-            }
-            return table;
         }
 
         private static double[][] BuildAllSinTables(int maxBits)

@@ -435,9 +435,18 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     xma2PacketCount = xmaInfo.TotalPackets;
                     xma2EncoderVersion = xmaInfo.EncoderVersion;
                 }
-                isDecodable = false;
-                diagnostic = xmaInfo.Diagnostic
-                    ?? $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) supports lossless RIFF-XMA2 extraction but not managed PCM decoding.";
+
+                if (xmaInfo.IsValid && WwiseXma2PcmDecoder.HasDecodableFrameBitstream(stream, xmaInfo, out string? xmaPcmDiag))
+                {
+                    isDecodable = true;
+                    diagnostic = null;
+                }
+                else
+                {
+                    isDecodable = false;
+                    diagnostic = xmaInfo.Diagnostic
+                        ?? $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) supports lossless RIFF-XMA2 extraction but not PCM decoding.";
+                }
             }
             else
             {
@@ -622,6 +631,126 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         }
 
         /// <summary>
+        /// Decodes a WEM stream directly to PCM16 WAV for preview/playback, including Wwise Opus
+        /// (0x3039/0x3040/0x3041) and Wwise XMA/XMA2 (0x0165/0x0166), using streaming I/O and fail-closed validation.
+        /// </summary>
+        public static WwiseStreamDecodeResult DecodeToPcmWavStream(
+            Stream wemStream,
+            Stream outputStream,
+            WwiseWemInfo? parsedInfo = null,
+            double maxDurationSeconds = 0.0,
+            long? maxOutputBytes = null,
+            bool injectSmplLoopChunk = true,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(wemStream);
+            ArgumentNullException.ThrowIfNull(outputStream);
+
+            if (!wemStream.CanRead || !wemStream.CanSeek)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WEM streaming PCM decode requires a readable and seekable input stream."
+                };
+            }
+
+            var info = parsedInfo ?? Parse(wemStream, ExternalResourceLimits.Default, cancellationToken);
+            if (!info.IsValid)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = info.Diagnostic ?? "Invalid WEM stream."
+                };
+            }
+
+            if (info.IsEncrypted)
+            {
+                return new WwiseStreamDecodeResult
+                {
+                    Success = false,
+                    Diagnostic = "WEM stream is encrypted; protection bypass is not performed."
+                };
+            }
+
+            if (WwiseOpusExtractor.IsOpusFormatTag(info.FormatTag))
+            {
+                double? maxDur = maxDurationSeconds > 0.0 ? maxDurationSeconds : null;
+                var opusPcm = WwiseOpusPcmDecoder.DecodeToWavStream(
+                    wemStream,
+                    outputStream,
+                    maxDurationSeconds: maxDur,
+                    maxOutputBytes: maxOutputBytes,
+                    embedSmplLoopChunk: injectSmplLoopChunk,
+                    cancellationToken: cancellationToken);
+                if (!opusPcm.Success)
+                {
+                    return new WwiseStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = opusPcm.Diagnostic ?? "Failed to decode Wwise Opus stream to PCM WAV."
+                    };
+                }
+
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = opusPcm.BytesWritten,
+                    DecodedSamplesPerChannel = opusPcm.DecodedSamplesPerChannel,
+                    SmplChunkWritten = opusPcm.SmplChunkWritten,
+                    IsTruncated = opusPcm.IsTruncated,
+                    DurationSeconds = opusPcm.DurationSeconds
+                };
+            }
+
+            if (WwiseXma2Extractor.IsXmaFormatTag(info.FormatTag) || info.HasXma2Chunk)
+            {
+                if (!info.IsDecodable)
+                {
+                    return new WwiseStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = info.Diagnostic ?? $"WEM codec '{info.CodecName}' does not contain a decodable XMA2 bitstream."
+                    };
+                }
+
+                double? maxDur = maxDurationSeconds > 0.0 ? maxDurationSeconds : null;
+                var xmaPcm = WwiseXma2PcmDecoder.DecodeToWavStream(
+                    wemStream,
+                    outputStream,
+                    maxDurationSeconds: maxDur,
+                    maxOutputBytes: maxOutputBytes,
+                    embedSmplLoopChunk: injectSmplLoopChunk,
+                    cancellationToken: cancellationToken);
+                if (!xmaPcm.Success)
+                {
+                    return new WwiseStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = xmaPcm.Diagnostic ?? "Failed to decode Wwise XMA/XMA2 stream to PCM WAV."
+                    };
+                }
+
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = xmaPcm.BytesWritten,
+                    DecodedSamplesPerChannel = xmaPcm.DecodedSamplesPerChannel,
+                    SmplChunkWritten = xmaPcm.SmplChunkWritten,
+                    IsTruncated = xmaPcm.IsTruncated,
+                    DurationSeconds = xmaPcm.DurationSeconds
+                };
+            }
+
+            return DecodeToStream(wemStream, outputStream, info, maxDurationSeconds, injectSmplLoopChunk, cancellationToken);
+        }
+
+        /// <summary>
         /// Decodes a WEM stream directly into <paramref name="outputStream"/> using pooled chunk buffers
         /// without loading the entire WEM or decoded WAV into RAM.
         /// </summary>
@@ -699,6 +828,38 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     SmplChunkWritten = false,
                     IsTruncated = false,
                     DurationSeconds = opusRes.DurationSeconds
+                };
+            }
+
+            if (WwiseXma2Extractor.IsXmaFormatTag(info.FormatTag) || info.HasXma2Chunk)
+            {
+                double? maxDur = maxDurationSeconds > 0.0 ? maxDurationSeconds : null;
+                var xmaPcm = WwiseXma2PcmDecoder.DecodeToWavStream(
+                    wemStream,
+                    outputStream,
+                    maxDurationSeconds: maxDur,
+                    maxOutputBytes: null,
+                    embedSmplLoopChunk: injectSmplLoopChunk,
+                    cancellationToken: cancellationToken);
+                if (!xmaPcm.Success)
+                {
+                    return new WwiseStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = xmaPcm.Diagnostic ?? "Failed to decode Wwise XMA/XMA2 stream to PCM WAV."
+                    };
+                }
+
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    BytesWritten = xmaPcm.BytesWritten,
+                    DecodedSamplesPerChannel = xmaPcm.DecodedSamplesPerChannel,
+                    SmplChunkWritten = xmaPcm.SmplChunkWritten,
+                    IsTruncated = xmaPcm.IsTruncated,
+                    DurationSeconds = xmaPcm.DurationSeconds
                 };
             }
 
@@ -839,6 +1000,36 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     SmplChunkWritten = false,
                     IsTruncated = false,
                     DurationSeconds = opusRes.DurationSeconds
+                };
+            }
+
+            if (WwiseXma2Extractor.IsXmaFormatTag(info.FormatTag) || info.HasXma2Chunk)
+            {
+                double? maxDur = maxDurationSeconds > 0.0 ? maxDurationSeconds : null;
+                var xmaPcm = WwiseXma2PcmDecoder.DecodeToWav(
+                    wemData,
+                    out byte[] xmaWavBytes,
+                    maxDurationSeconds: maxDur,
+                    maxOutputBytes: null,
+                    embedSmplLoopChunk: true);
+                if (!xmaPcm.Success)
+                {
+                    return new WwiseDecodeOutput
+                    {
+                        Success = false,
+                        Diagnostic = xmaPcm.Diagnostic ?? "Failed to decode Wwise XMA/XMA2 stream to PCM WAV."
+                    };
+                }
+
+                return new WwiseDecodeOutput
+                {
+                    Success = true,
+                    Data = xmaWavBytes,
+                    OutputExtension = ".wav",
+                    OutputFormat = "WAV",
+                    SmplChunkWritten = xmaPcm.SmplChunkWritten,
+                    IsTruncated = xmaPcm.IsTruncated,
+                    DurationSeconds = xmaPcm.DurationSeconds
                 };
             }
 

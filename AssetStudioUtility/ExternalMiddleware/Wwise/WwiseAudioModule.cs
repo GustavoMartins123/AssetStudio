@@ -34,7 +34,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             "WWISE_VORBIS",
             "WWISE_OPUS_WEM",
             "WWISE_OPUS_NX",
-            "WWISE_OPUS"
+            "WWISE_OPUS",
+            "XMA",
+            "XMA2"
         };
 
         private readonly DefaultExternalResourcePreviewer _previewer;
@@ -275,11 +277,12 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             double maxDuration = options?.MaxDurationSeconds ?? 0.0;
 
             using var outMs = new MemoryStream();
-            var decodeOut = WwiseWemParser.DecodeToStream(
+            var decodeOut = WwiseWemParser.DecodeToPcmWavStream(
                 wemSubStream,
                 outMs,
                 wemInfo,
                 maxDurationSeconds: maxDuration,
+                maxOutputBytes: limits.MaxDecompressedBytes > 0 && limits.MaxDecompressedBytes < long.MaxValue ? limits.MaxDecompressedBytes : null,
                 injectSmplLoopChunk: true,
                 cancellationToken: cancellationToken);
 
@@ -962,8 +965,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
                     using var wemSubStream = new SubStream(activeSourceStream, wemOffset, wemLength, leaveOpen: true);
                     var wemInfo = WwiseWemParser.Parse(wemSubStream, limits, cancellationToken);
-                    bool isXmaExport = WwiseXma2Extractor.IsXmaFormatTag(wemInfo.FormatTag) || wemInfo.HasXma2Chunk;
-                    string ext = isXmaExport
+                    bool isXmaCodec = WwiseXma2Extractor.IsXmaFormatTag(wemInfo.FormatTag) || wemInfo.HasXma2Chunk;
+                    bool isXmaContainerOnlyExport = isXmaCodec && !wemInfo.IsDecodable;
+                    string ext = isXmaContainerOnlyExport
                         ? ".xma"
                         : (WwiseOpusExtractor.IsOpusFormatTag(wemInfo.FormatTag)
                             ? ".opus"
@@ -979,8 +983,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     WwiseStreamDecodeResult decodeRes;
                     try
                     {
-                        using var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
-                        if (isXmaExport)
+                        using var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 64 * 1024);
+                        if (isXmaContainerOnlyExport)
                         {
                             var xmaOut = WwiseXma2Extractor.ExtractToRiffXma2Stream(wemSubStream, outFs, cancellationToken);
                             decodeRes = new WwiseStreamDecodeResult

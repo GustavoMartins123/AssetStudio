@@ -151,10 +151,12 @@ public sealed class ExternalMiddlewareUseCases
     private readonly ExternalMiddlewareRegistry _registry;
     private readonly ExternalProjectAssociationService _associationService;
     private readonly IReadOnlyList<ExternalDiagnostic> _startupDiagnostics;
+    private ExternalMiddlewareKeyProfileSet _keyProfiles = ExternalMiddlewareKeyProfileSet.Empty;
 
     public ExternalMiddlewareUseCases(
         ExternalMiddlewareRegistry? registry = null,
-        ExternalProjectAssociationService? associationService = null)
+        ExternalProjectAssociationService? associationService = null,
+        ExternalMiddlewareKeyProfileSet? keyProfiles = null)
     {
         if (registry != null)
         {
@@ -169,11 +171,64 @@ public sealed class ExternalMiddlewareUseCases
         }
 
         _associationService = associationService ?? new ExternalProjectAssociationService();
+        if (keyProfiles != null && keyProfiles.HasAnyKeys)
+        {
+            SetKeyProfiles(keyProfiles);
+        }
     }
 
     public ExternalMiddlewareRegistry Registry => _registry;
 
     public IReadOnlyList<ExternalDiagnostic> StartupDiagnostics => _startupDiagnostics;
+
+    public ExternalMiddlewareKeyProfileSet KeyProfiles => _keyProfiles;
+
+    public void SetKeyProfiles(ExternalMiddlewareKeyProfileSet? keyProfiles)
+    {
+        _keyProfiles = keyProfiles ?? ExternalMiddlewareKeyProfileSet.Empty;
+        ApplyKeyProfilesToRegisteredModules(_keyProfiles);
+    }
+
+    public void ClearKeyProfiles()
+    {
+        SetKeyProfiles(ExternalMiddlewareKeyProfileSet.Empty);
+    }
+
+    public bool TryLoadKeyProfilesFromJson(string json, out string? error)
+    {
+        if (!ExternalMiddlewareKeyProfileSet.TryLoadFromJson(json, out var profileSet, out error) || profileSet == null)
+        {
+            return false;
+        }
+
+        SetKeyProfiles(profileSet);
+        return true;
+    }
+
+    public bool TryLoadKeyProfilesFromFile(string filePath, out string? error)
+    {
+        if (!ExternalMiddlewareKeyProfileSet.TryLoadFromFile(filePath, out var profileSet, out error) || profileSet == null)
+        {
+            return false;
+        }
+
+        SetKeyProfiles(profileSet);
+        return true;
+    }
+
+    private void ApplyKeyProfilesToRegisteredModules(ExternalMiddlewareKeyProfileSet profiles)
+    {
+        var effective = profiles.HasAnyKeys ? profiles : null;
+        if (_registry.GetModule(CriwareAudioModule.DefaultModuleId) is CriwareAudioModule criModule)
+        {
+            criModule.KeyProfiles = effective;
+        }
+
+        if (_registry.GetModule(FmodAudioModule.DefaultModuleId) is FmodAudioModule fmodModule)
+        {
+            fmodModule.KeyProfiles = effective;
+        }
+    }
 
     public IReadOnlyList<ExternalModuleMatrixEntry> ListModules()
     {
@@ -507,12 +562,64 @@ public sealed class ExternalMiddlewareUseCases
         ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(stream);
 
+        ExternalPreviewOptions effectiveOptions = MergePreviewOptionsWithKeyProfiles(options);
+
         if (IsCriUsmContainer(descriptor) && ExternalVideoModule.SupportsUsmAudioPreview(descriptor, stream))
         {
-            return CriUsmParser.CreateAudioPreview(descriptor.FilePath, stream.Id, options, cancellationToken);
+            return CriUsmParser.CreateAudioPreview(descriptor.FilePath, stream.Id, effectiveOptions, cancellationToken);
         }
 
-        return _registry.CreatePreview(descriptor, stream, options, cancellationToken);
+        return _registry.CreatePreview(descriptor, stream, effectiveOptions, cancellationToken);
+    }
+
+    private ExternalPreviewOptions MergePreviewOptionsWithKeyProfiles(ExternalPreviewOptions? options)
+    {
+        options ??= new ExternalPreviewOptions();
+        if (!_keyProfiles.HasAnyKeys)
+        {
+            return options;
+        }
+
+        var merged = options.KeyProfiles != null && options.KeyProfiles.HasAnyKeys
+            ? options.KeyProfiles.Merge(_keyProfiles)
+            : _keyProfiles;
+
+        return new ExternalPreviewOptions
+        {
+            MaxDurationSeconds = options.MaxDurationSeconds,
+            MaxPreviewBytes = options.MaxPreviewBytes,
+            Limits = options.Limits,
+            DecryptionKey = options.DecryptionKey,
+            DecryptionSubkey = options.DecryptionSubkey,
+            FsbDecryptionKey = options.FsbDecryptionKey,
+            KeyProfiles = merged
+        };
+    }
+
+    private ExternalExportOptions MergeExportOptionsWithKeyProfiles(ExternalExportOptions? options)
+    {
+        options ??= new ExternalExportOptions();
+        if (!_keyProfiles.HasAnyKeys)
+        {
+            return options;
+        }
+
+        var merged = options.KeyProfiles != null && options.KeyProfiles.HasAnyKeys
+            ? options.KeyProfiles.Merge(_keyProfiles)
+            : _keyProfiles;
+
+        return new ExternalExportOptions
+        {
+            WriteMetadataSidecar = options.WriteMetadataSidecar,
+            InjectWavSmplLoopChunk = options.InjectWavSmplLoopChunk,
+            OverwriteExisting = options.OverwriteExisting,
+            DecodeVideoAudioToWav = options.DecodeVideoAudioToWav,
+            DecryptionKey = options.DecryptionKey,
+            DecryptionSubkey = options.DecryptionSubkey,
+            FsbDecryptionKey = options.FsbDecryptionKey,
+            KeyProfiles = merged,
+            Limits = options.Limits
+        };
     }
 
     public VideoStreamExtractionResult DemuxVideoResource(
@@ -683,7 +790,7 @@ public sealed class ExternalMiddlewareUseCases
             };
         }
 
-        options ??= new ExternalExportOptions();
+        options = MergeExportOptionsWithKeyProfiles(options);
         ExternalResourceDescriptor effectiveDescriptor = descriptor;
 
         if (!string.IsNullOrWhiteSpace(streamIdFilter))

@@ -464,6 +464,8 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly AsyncRelayCommand _videoPlayPauseCommand;
         private readonly RelayCommand _videoStopCommand;
         private readonly AsyncRelayCommand _videoPrepareCommand;
+        private readonly RelayCommand _applyKeyProfilesCommand;
+        private readonly RelayCommand _clearKeyProfilesCommand;
 
         private CancellationTokenSource? _activeScanCts;
         private ExternalDiscoveryReport? _lastReport;
@@ -477,6 +479,11 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _exportMetadataSidecar = true;
         private bool _decodeVideoAudioToWav;
         private string _userDecryptionKeyText = string.Empty;
+        private string _userDecryptionSubkeyText = string.Empty;
+        private string _fmodDecryptionKeyText = string.Empty;
+        private string _keyProfilesJsonText = string.Empty;
+        private ExternalMiddlewareKeyProfileSet _keyProfiles = ExternalMiddlewareKeyProfileSet.Empty;
+        private string _keyProfileStatusText = "No key profiles active.";
         private bool _isScanning;
         private bool _isExporting;
         private string _statusText = "Select a folder and click Scan to discover external middleware resources.";
@@ -528,6 +535,7 @@ namespace AssetStudio.Avalonia.ViewModels
             SelectedResourceEvents = new ObservableCollection<ExternalEventItemViewModel>();
             SelectedResourceAssociations = new ObservableCollection<ExternalKeyValueItemViewModel>();
             SelectedResourceCompanions = new ObservableCollection<string>();
+            ActiveKeyProfileEntries = new ObservableCollection<ExternalKeyValueItemViewModel>();
 
             ModuleFilterOptions = BuildModuleFilterOptions(_registry);
             RefreshModuleMatrix();
@@ -549,6 +557,8 @@ namespace AssetStudio.Avalonia.ViewModels
             _videoPlayPauseCommand = new AsyncRelayCommand(ExecuteVideoPlayPauseAsync, () => CanPreviewVideo && !IsVideoLoading);
             _videoStopCommand = new RelayCommand(ExecuteVideoStop, () => CanPreviewVideo && !IsVideoLoading);
             _videoPrepareCommand = new AsyncRelayCommand(ExecuteVideoPrepareAsync, () => CanPreviewVideo && !IsVideoLoading);
+            _applyKeyProfilesCommand = new RelayCommand(ExecuteApplyKeyProfilesCommand, CanApplyKeyProfiles);
+            _clearKeyProfilesCommand = new RelayCommand(ClearKeyProfiles, () => HasActiveKeyProfiles || !string.IsNullOrWhiteSpace(_keyProfilesJsonText) || !string.IsNullOrWhiteSpace(_userDecryptionKeyText) || !string.IsNullOrWhiteSpace(_userDecryptionSubkeyText) || !string.IsNullOrWhiteSpace(_fmodDecryptionKeyText));
         }
 
         public event Action? RequestClose;
@@ -582,6 +592,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public ObservableCollection<ExternalEventItemViewModel> SelectedResourceEvents { get; }
         public ObservableCollection<ExternalKeyValueItemViewModel> SelectedResourceAssociations { get; }
         public ObservableCollection<string> SelectedResourceCompanions { get; }
+        public ObservableCollection<ExternalKeyValueItemViewModel> ActiveKeyProfileEntries { get; }
 
         public AsyncRelayCommand BrowseRootFolderCommand => _browseRootFolderCommand;
         public AsyncRelayCommand ScanCommand => _scanCommand;
@@ -596,6 +607,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand VideoPlayPauseCommand => _videoPlayPauseCommand;
         public RelayCommand VideoStopCommand => _videoStopCommand;
         public AsyncRelayCommand VideoPrepareCommand => _videoPrepareCommand;
+        public RelayCommand ApplyKeyProfilesCommand => _applyKeyProfilesCommand;
+        public RelayCommand ClearKeyProfilesCommand => _clearKeyProfilesCommand;
 
         public string ScanRootDirectory
         {
@@ -690,31 +703,276 @@ namespace AssetStudio.Avalonia.ViewModels
                 string normalized = value ?? string.Empty;
                 if (SetProperty(ref _userDecryptionKeyText, normalized))
                 {
+                    SyncKeyProfilesToModules();
                     OnSelectedResourceChanged();
+                    NotifyKeyProfileCommands();
                 }
             }
         }
 
+        public string UserDecryptionSubkeyText
+        {
+            get => _userDecryptionSubkeyText;
+            set
+            {
+                string normalized = value ?? string.Empty;
+                if (SetProperty(ref _userDecryptionSubkeyText, normalized))
+                {
+                    SyncKeyProfilesToModules();
+                    OnSelectedResourceChanged();
+                    NotifyKeyProfileCommands();
+                }
+            }
+        }
+
+        public string FmodDecryptionKeyText
+        {
+            get => _fmodDecryptionKeyText;
+            set
+            {
+                string normalized = value ?? string.Empty;
+                if (SetProperty(ref _fmodDecryptionKeyText, normalized))
+                {
+                    SyncKeyProfilesToModules();
+                    OnSelectedResourceChanged();
+                    NotifyKeyProfileCommands();
+                }
+            }
+        }
+
+        public string KeyProfilesJsonText
+        {
+            get => _keyProfilesJsonText;
+            set
+            {
+                string normalized = value ?? string.Empty;
+                if (SetProperty(ref _keyProfilesJsonText, normalized))
+                {
+                    NotifyKeyProfileCommands();
+                }
+            }
+        }
+
+        public ExternalMiddlewareKeyProfileSet KeyProfiles => _keyProfiles;
+
+        public bool HasActiveKeyProfiles => BuildEffectiveKeyProfiles().HasAnyKeys;
+
+        public string KeyProfileStatusText
+        {
+            get => _keyProfileStatusText;
+            private set => SetProperty(ref _keyProfileStatusText, value);
+        }
+
         public ulong? TryGetUserDecryptionKey()
         {
-            string trimmed = _userDecryptionKeyText.Trim();
-            if (string.IsNullOrEmpty(trimmed))
+            return ExternalMiddlewareKeyProfileSet.TryParseUInt64Key(_userDecryptionKeyText, out ulong parsed)
+                ? parsed
+                : null;
+        }
+
+        public ushort? TryGetUserDecryptionSubkey()
+        {
+            return ExternalMiddlewareKeyProfileSet.TryParseUInt16Subkey(_userDecryptionSubkeyText, out ushort parsed)
+                ? parsed
+                : null;
+        }
+
+        public string? TryGetFmodDecryptionKey()
+        {
+            string trimmed = _fmodDecryptionKeyText.Trim();
+            return string.IsNullOrEmpty(trimmed) ? null : trimmed;
+        }
+
+        public ExternalMiddlewareKeyProfileSet BuildEffectiveKeyProfiles()
+        {
+            ExternalMiddlewareKeyProfileSet effective = _keyProfiles;
+            ulong? inlineHcaKey = TryGetUserDecryptionKey();
+            ushort? inlineHcaSubkey = TryGetUserDecryptionSubkey();
+            if (inlineHcaKey.HasValue)
             {
-                return null;
+                effective = effective.WithCriwareHcaKey(new CriwareHcaKeyProfile
+                {
+                    Name = "inline_hca_key",
+                    Pattern = "*",
+                    KeyCode = inlineHcaKey.Value,
+                    SubKey = inlineHcaSubkey
+                });
             }
 
-            if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                && ulong.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong hexKey))
+            string? inlineFmodKey = TryGetFmodDecryptionKey();
+            if (!string.IsNullOrEmpty(inlineFmodKey)
+                && ExternalMiddlewareKeyProfileSet.TryParseFmodKeyBytes(inlineFmodKey, out _, out _))
             {
-                return hexKey;
+                effective = effective.WithFmodFsbKey(new FmodFsbKeyProfile
+                {
+                    Name = "inline_fmod_key",
+                    Pattern = "*",
+                    FsbKey = inlineFmodKey,
+                    CipherMode = FmodFsbCipherMode.Auto
+                });
             }
 
-            if (ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong decKey))
+            return effective;
+        }
+
+        public bool ApplyKeyProfiles(ExternalMiddlewareKeyProfileSet? profileSet, out string? error)
+        {
+            error = null;
+            _keyProfiles = profileSet ?? ExternalMiddlewareKeyProfileSet.Empty;
+            SyncKeyProfilesToModules();
+            RefreshKeyProfileBindings();
+            OnSelectedResourceChanged();
+            NotifyKeyProfileCommands();
+            return true;
+        }
+
+        public bool ApplyKeyProfilesFromJson(string json, out string? error)
+        {
+            if (!ExternalMiddlewareKeyProfileSet.TryLoadFromJson(json, out var parsed, out error) || parsed == null)
             {
-                return decKey;
+                KeyProfileStatusText = $"Invalid key profiles JSON: {error}";
+                StatusText = KeyProfileStatusText;
+                return false;
             }
 
-            return null;
+            _keyProfilesJsonText = json;
+            OnPropertyChanged(nameof(KeyProfilesJsonText));
+            return ApplyKeyProfiles(parsed, out error);
+        }
+
+        public bool LoadKeyProfilesFromFile(string filePath, out string? error)
+        {
+            if (!ExternalMiddlewareKeyProfileSet.TryLoadFromFile(filePath, out var parsed, out error) || parsed == null)
+            {
+                KeyProfileStatusText = $"Failed to load key profiles: {error}";
+                StatusText = KeyProfileStatusText;
+                return false;
+            }
+
+            _keyProfilesJsonText = parsed.ToJson(indented: true);
+            OnPropertyChanged(nameof(KeyProfilesJsonText));
+            return ApplyKeyProfiles(parsed, out error);
+        }
+
+        public void ClearKeyProfiles()
+        {
+            _keyProfiles = ExternalMiddlewareKeyProfileSet.Empty;
+            _keyProfilesJsonText = string.Empty;
+            _userDecryptionKeyText = string.Empty;
+            _userDecryptionSubkeyText = string.Empty;
+            _fmodDecryptionKeyText = string.Empty;
+
+            OnPropertyChanged(nameof(KeyProfilesJsonText));
+            OnPropertyChanged(nameof(UserDecryptionKeyText));
+            OnPropertyChanged(nameof(UserDecryptionSubkeyText));
+            OnPropertyChanged(nameof(FmodDecryptionKeyText));
+
+            SyncKeyProfilesToModules();
+            RefreshKeyProfileBindings();
+            OnSelectedResourceChanged();
+            NotifyKeyProfileCommands();
+            StatusText = "Cleared active middleware decryption key profiles.";
+        }
+
+        private bool CanApplyKeyProfiles()
+        {
+            return !string.IsNullOrWhiteSpace(_keyProfilesJsonText)
+                || TryGetUserDecryptionKey().HasValue
+                || !string.IsNullOrWhiteSpace(_fmodDecryptionKeyText);
+        }
+
+        private void ExecuteApplyKeyProfilesCommand()
+        {
+            if (!string.IsNullOrWhiteSpace(_keyProfilesJsonText))
+            {
+                ApplyKeyProfilesFromJson(_keyProfilesJsonText, out _);
+                return;
+            }
+
+            SyncKeyProfilesToModules();
+            RefreshKeyProfileBindings();
+            OnSelectedResourceChanged();
+            NotifyKeyProfileCommands();
+        }
+
+        private void SyncKeyProfilesToModules()
+        {
+            var effective = BuildEffectiveKeyProfiles();
+            var moduleProfiles = effective.HasAnyKeys ? effective : null;
+            if (_registry.GetModule(CriwareAudioModule.DefaultModuleId) is CriwareAudioModule criModule)
+            {
+                criModule.KeyProfiles = moduleProfiles;
+            }
+
+            if (_registry.GetModule(FmodAudioModule.DefaultModuleId) is FmodAudioModule fmodModule)
+            {
+                fmodModule.KeyProfiles = moduleProfiles;
+            }
+        }
+
+        private void RefreshKeyProfileBindings()
+        {
+            var effective = BuildEffectiveKeyProfiles();
+            ActiveKeyProfileEntries.Clear();
+            for (int i = 0; i < effective.CriwareHcaKeys.Count; i++)
+            {
+                var p = effective.CriwareHcaKeys[i];
+                string sub = p.SubKey.HasValue ? $", subKey=0x{p.SubKey.Value:X4}" : string.Empty;
+                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
+                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
+                    $"CRIWARE HCA ({p.Name})",
+                    $"pattern={scope}, key=0x{p.KeyCode:X16}{sub}"));
+            }
+
+            for (int i = 0; i < effective.FmodFsbKeys.Count; i++)
+            {
+                var p = effective.FmodFsbKeys[i];
+                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
+                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
+                    $"FMOD FSB5 ({p.Name})",
+                    $"pattern={scope}, mode={p.CipherMode}"));
+            }
+
+            KeyProfileStatusText = effective.HasAnyKeys
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Active key profiles: {effective.CriwareHcaKeys.Count} CRIWARE HCA, {effective.FmodFsbKeys.Count} FMOD FSB5.")
+                : "No key profiles active.";
+
+            OnPropertyChanged(nameof(KeyProfiles));
+            OnPropertyChanged(nameof(HasActiveKeyProfiles));
+        }
+
+        private void NotifyKeyProfileCommands()
+        {
+            _applyKeyProfilesCommand.NotifyCanExecuteChanged();
+            _clearKeyProfilesCommand.NotifyCanExecuteChanged();
+            OnPropertyChanged(nameof(HasActiveKeyProfiles));
+        }
+
+        private bool HasMatchingKeyForResource(ExternalResourceDescriptor resource, ExternalStreamDescriptor stream)
+        {
+            var effective = BuildEffectiveKeyProfiles();
+            string? matchPath = resource.FilePath ?? resource.RelativePath ?? resource.DisplayName;
+
+            if (string.Equals(resource.ModuleId, CriwareAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                bool isHca = stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
+                    || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase);
+                return isHca && (TryGetUserDecryptionKey().HasValue || effective.ResolveCriwareHcaKeys(matchPath).Count > 0);
+            }
+
+            if (string.Equals(resource.ModuleId, FmodAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return !string.IsNullOrEmpty(TryGetFmodDecryptionKey()) || effective.ResolveFmodFsbKeys(matchPath).Count > 0;
+            }
+
+            if (IsCriUsmResource(resource))
+            {
+                return TryGetUserDecryptionKey().HasValue;
+            }
+
+            return TryGetUserDecryptionKey().HasValue;
         }
 
         public bool IsScanning
@@ -1163,8 +1421,12 @@ namespace AssetStudio.Avalonia.ViewModels
             var resource = resourceItem.Descriptor;
             var stream = streamItem.Descriptor;
             ulong? userKey = TryGetUserDecryptionKey();
+            ushort? userSubkey = TryGetUserDecryptionSubkey();
+            string? fmodKey = TryGetFmodDecryptionKey();
+            var effectiveProfiles = BuildEffectiveKeyProfiles();
+            bool hasMatchingKey = HasMatchingKeyForResource(resource, stream);
 
-            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !userKey.HasValue)
+            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !hasMatchingKey)
             {
                 string msg = $"Stream '{stream.Name}' is protected ({stream.ProtectionStatus}) and cannot be previewed.";
                 var diag = new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream.Id);
@@ -1185,7 +1447,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var previewOptions = new ExternalPreviewOptions
             {
-                DecryptionKey = userKey
+                DecryptionKey = userKey,
+                DecryptionSubkey = userSubkey,
+                FsbDecryptionKey = fmodKey,
+                KeyProfiles = effectiveProfiles.HasAnyKeys ? effectiveProfiles : null
             };
 
             ExternalPreviewResult previewResult = await Task.Run(
@@ -1851,6 +2116,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 Directory.CreateDirectory(targetDir);
 
                 ulong? userKey = TryGetUserDecryptionKey();
+                ushort? userSubkey = TryGetUserDecryptionSubkey();
+                string? fmodKey = TryGetFmodDecryptionKey();
+                var effectiveProfiles = BuildEffectiveKeyProfiles();
 
                 if (IsCriUsmResource(descriptor))
                 {
@@ -1909,7 +2177,10 @@ namespace AssetStudio.Avalonia.ViewModels
                             WriteMetadataSidecar = exportMetadata,
                             InjectWavSmplLoopChunk = true,
                             OverwriteExisting = false,
-                            DecryptionKey = userKey
+                            DecryptionKey = userKey,
+                            DecryptionSubkey = userSubkey,
+                            FsbDecryptionKey = fmodKey,
+                            KeyProfiles = effectiveProfiles.HasAnyKeys ? effectiveProfiles : null
                         },
                         cancellationToken);
 
@@ -1979,7 +2250,11 @@ namespace AssetStudio.Avalonia.ViewModels
             CancellationToken cancellationToken)
         {
             ulong? userKey = TryGetUserDecryptionKey();
-            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !userKey.HasValue)
+            ushort? userSubkey = TryGetUserDecryptionSubkey();
+            string? fmodKey = TryGetFmodDecryptionKey();
+            var effectiveProfiles = BuildEffectiveKeyProfiles();
+            bool hasMatchingKey = HasMatchingKeyForResource(resource, stream);
+            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !hasMatchingKey)
             {
                 string msg = $"Protected stream '{stream.Name}' ({stream.ProtectionStatus}) was not decoded or exported.";
                 return new ExternalSingleStreamExportResult
@@ -2084,7 +2359,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 };
             }
 
-            if ((!stream.IsDecodable && !userKey.HasValue) || !module.AudioDecoder.CanDecodeCodec(stream.Codec))
+            if ((!stream.IsDecodable && !hasMatchingKey)
+                || (!stream.IsEncrypted && !module.AudioDecoder.CanDecodeCodec(stream.Codec)))
             {
                 string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
                     ? stream.UnsupportedReason
@@ -2105,7 +2381,13 @@ namespace AssetStudio.Avalonia.ViewModels
             var decoded = module.AudioDecoder.DecodeStream(
                 input,
                 stream,
-                new ExternalDecodeOptions { DecryptionKey = userKey },
+                new ExternalDecodeOptions
+                {
+                    DecryptionKey = userKey,
+                    DecryptionSubkey = userSubkey,
+                    FsbDecryptionKey = fmodKey,
+                    KeyProfiles = effectiveProfiles.HasAnyKeys ? effectiveProfiles : null
+                },
                 cancellationToken);
             if (!decoded.Success || decoded.WavBytes == null || decoded.WavBytes.Length == 0)
             {
@@ -2285,16 +2567,19 @@ namespace AssetStudio.Avalonia.ViewModels
                 var stream = descriptor.Streams[i];
                 bool streamProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
                 bool isUsmAudio = IsCriUsmResource(descriptor) && ExternalVideoModule.SupportsUsmAudioPreview(descriptor, stream);
+                bool hasKeyForStream = HasMatchingKeyForResource(descriptor, stream);
+                bool isFmodEncryptedOpaque = string.Equals(descriptor.ModuleId, FmodAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase)
+                    && streamProtected
+                    && hasKeyForStream;
 
                 bool canAudio = ((!streamProtected
                         && stream.IsDecodable
                         && moduleCanPreviewAudio
                         && (module!.AudioDecoder == null || module.AudioDecoder.CanDecodeCodec(stream.Codec)))
-                    || (hasUserKey
+                    || (hasKeyForStream
                         && streamProtected
                         && moduleCanPreviewAudio
-                        && module!.AudioDecoder != null
-                        && module.AudioDecoder.CanDecodeCodec(stream.Codec))
+                        && (isFmodEncryptedOpaque || (module!.AudioDecoder != null && module.AudioDecoder.CanDecodeCodec(stream.Codec))))
                     || (isUsmAudio && (!streamProtected || hasUserKey)));
 
                 bool canVideo = (!streamProtected || (isUsm && hasUserKey))
@@ -2434,7 +2719,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 CanPlaySelectedStream = streamItem.CanAudioPreview;
                 AudioDurationSeconds = streamItem.DurationSeconds > 0d ? streamItem.DurationSeconds : 0d;
 
-                if (streamItem.IsEncrypted || streamItem.ProtectionStatus != ExternalProtectionStatus.None)
+                if ((streamItem.IsEncrypted || streamItem.ProtectionStatus != ExternalProtectionStatus.None) && !streamItem.CanAudioPreview)
                 {
                     AudioPreviewSummary = $"Protected stream ({streamItem.ProtectionStatus}): audio preview unavailable.";
                 }

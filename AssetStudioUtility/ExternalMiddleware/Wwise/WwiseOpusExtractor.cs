@@ -181,6 +181,17 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             return crc;
         }
 
+        internal static WwiseOpusHeaderInfo InspectWithSeekTable(Stream stream, out byte[]? seekBytes, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            if (!stream.CanRead || !stream.CanSeek)
+            {
+                throw new ArgumentException("Wwise Opus inspector requires a readable, seekable stream.", nameof(stream));
+            }
+
+            return ParseHeaderInternal(stream, out seekBytes, cancellationToken);
+        }
+
         public static WwiseOpusHeaderInfo Inspect(Stream stream, CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(stream);
@@ -1050,7 +1061,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             return GetOpusPacketSamples48k(buf.Slice(0, toRead)) > 0;
         }
 
-        private static byte[] BuildOpusHeadPacket(int channels, ushort preSkip, uint inputSampleRate)
+        internal static byte[] BuildOpusHeadPacket(int channels, ushort preSkip, uint inputSampleRate)
         {
             if (channels <= 2)
             {

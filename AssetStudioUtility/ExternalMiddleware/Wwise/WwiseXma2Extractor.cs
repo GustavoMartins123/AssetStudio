@@ -305,6 +305,23 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             return dst.ToArray();
         }
 
+        internal static byte[] BuildXma2ExtraData(WwiseXma2Info info)
+        {
+            var extra = new byte[34];
+            BinaryPrimitives.WriteUInt16LittleEndian(extra.AsSpan(0, 2), info.NumStreams > 0 ? info.NumStreams : (ushort)Math.Max(1, (info.Channels + 1) / 2));
+            BinaryPrimitives.WriteUInt32LittleEndian(extra.AsSpan(2, 4), info.ChannelMask);
+            BinaryPrimitives.WriteUInt32LittleEndian(extra.AsSpan(6, 4), info.SamplesEncoded);
+            BinaryPrimitives.WriteUInt32LittleEndian(extra.AsSpan(10, 4), info.BytesPerBlock > 0 ? info.BytesPerBlock : (uint)PacketSizeBytes);
+            BinaryPrimitives.WriteUInt32LittleEndian(extra.AsSpan(14, 4), info.PlayBegin);
+            BinaryPrimitives.WriteUInt32LittleEndian(extra.AsSpan(18, 4), info.PlayLength > 0 ? info.PlayLength : info.SamplesEncoded);
+            BinaryPrimitives.WriteUInt32LittleEndian(extra.AsSpan(22, 4), info.LoopBegin);
+            BinaryPrimitives.WriteUInt32LittleEndian(extra.AsSpan(26, 4), info.LoopLength);
+            extra[30] = info.LoopCount;
+            extra[31] = info.EncoderVersion > 0 ? info.EncoderVersion : (byte)4;
+            BinaryPrimitives.WriteUInt16LittleEndian(extra.AsSpan(32, 2), info.BlockCount);
+            return extra;
+        }
+
         private static WwiseXma2Info ParseHeaderInternal(
             Stream stream,
             List<WwiseXma2PacketInfo>? collectPackets,
