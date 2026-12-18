@@ -379,3 +379,9 @@ DecryptionProfiles/
 Plugins/
 **/Plugins/
 !decryption_profiles.example.json
+
+#character
+/character/*
+!/character/exports/
+!/character/models/
+!/character/textures/
