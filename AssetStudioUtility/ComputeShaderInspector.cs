@@ -111,6 +111,8 @@ namespace AssetStudio
         string? StorageFormat = null)
     {
         public int Slot => DecodedBindPoint.Slot;
+        public uint BindingEncodedData { get; init; }
+        public uint BindingExtraData { get; init; }
     }
 
     public sealed record ComputeShaderBuiltinSamplerReport(
@@ -126,6 +128,8 @@ namespace AssetStudio
     {
         public int Slot => DecodedBindPoint.Slot;
         public bool IsComparison => CompareMode != 0;
+        public uint BindingEncodedData { get; init; }
+        public uint BindingExtraData { get; init; }
     }
 
     public sealed record ComputeShaderGwcsFormatEntry(
@@ -230,6 +234,8 @@ namespace AssetStudio
         public bool IsIncludeOnly => Success && Variants.Count == 0;
         public int TotalKernelParentCount => Variants.Sum(static v => v.KernelParents.Count);
         public int TotalUniqueVariantCount => Variants.Sum(static v => v.KernelParents.Sum(static p => p.UniqueVariants.Count));
+        public string? AssetGuid { get; init; }
+        public long? AssetLocalIdentifierInFile { get; init; }
     }
 
     public sealed record ComputeShaderDisassemblyResult(
@@ -293,24 +299,28 @@ namespace AssetStudio
 
         private enum ResourceBinaryLayout
         {
-            NameAndBindPointOnly = 0,       // 5.0
-            SecondaryBindPoint = 1,         // 5.1 - 5.2
-            CounterStruct = 2,              // 5.3 - 2017.4
-            NameGeneratedBindPointOnly = 3, // 2018.1
-            SamplerAndDimension = 4,        // 2018.2 - 6000.2
-            SamplerDimensionAndResType = 5  // 6000.3+
+            NameAndBindPointOnly = 0,        // 5.0
+            SecondaryBindPoint = 1,          // 5.1 - 5.2
+            CounterStruct = 2,               // 5.3 - 2017.4
+            NameGeneratedBindPointOnly = 3,  // 2018.1
+            SamplerAndDimension = 4,         // 2018.2 - 6000.2
+            SamplerDimensionAndResType = 5,  // 6000.3 - 6000.5
+            Binding8DimensionAndResType = 6, // 6000.7 (format 26: 8-byte Binding)
+            Binding12AndDimension = 7        // 7000.0 (format 28: 12-byte Binding, no resType)
         }
 
         private readonly record struct VersionSchema(
             ResourceBinaryLayout ResourceLayout,
             bool HasBuiltinSamplers,
+            int BuiltinSamplerBindingBytes,
             bool HasThreadGroupSize,
             bool HasResourcesResolved,
             bool IsKernelParentModel,
             bool HasCacheKeyOnKernel,
             bool HasCbVariantIndices,
             bool HasRequirements,
-            bool HasVariantIndicesMap);
+            bool HasVariantIndicesMap,
+            bool HasAssetGuidTrailer);
 
         private sealed class HeaderNameReader : NamedObject
         {
@@ -408,7 +418,8 @@ namespace AssetStudio
                     streamOffset: 0L);
             }
 
-            var report = InspectMemoryCore(payload, rawVersion, effectiveVersion, assetName, endian);
+            SerializedFileFormatVersion? formatVersion = asset.assetsFile?.header?.m_Version;
+            var report = InspectMemoryCore(payload, rawVersion, effectiveVersion, assetName, endian, formatVersion);
             if (!report.Success || report.TrailingBytes > 4)
             {
                 if (asset.serializedType?.m_Type != null &&
@@ -841,10 +852,11 @@ namespace AssetStudio
             int[] rawVersion,
             int[] effectiveVersion,
             string assetName,
-            EndianType endian)
+            EndianType endian,
+            SerializedFileFormatVersion? formatVersion = null)
         {
             var diagnostics = new List<ComputeShaderDiagnostic>();
-            var schema = ResolveVersionSchema(effectiveVersion);
+            var schema = ResolveVersionSchema(effectiveVersion, formatVersion);
 
             if (payload.IsEmpty)
             {
@@ -895,6 +907,15 @@ namespace AssetStudio
                 for (int v = 0; v < variantCount; v++)
                 {
                     variants.Add(ReadVariant(reader, payload, streamEnd, schema, diagnostics));
+                }
+
+                string? assetGuid = null;
+                long? assetLocalId = null;
+                if (schema.HasAssetGuidTrailer && streamEnd - reader.Position >= 24)
+                {
+                    byte[] guidBytes = reader.ReadBytes(16);
+                    assetGuid = Convert.ToHexString(guidBytes).ToLowerInvariant();
+                    assetLocalId = reader.ReadInt64();
                 }
 
                 long consumed = reader.Position;
@@ -950,7 +971,11 @@ namespace AssetStudio
                     TotalPayloadBytes: streamEnd,
                     TrailingBytes: trailing,
                     Variants: variants,
-                    Diagnostics: diagnostics);
+                    Diagnostics: diagnostics)
+                {
+                    AssetGuid = assetGuid,
+                    AssetLocalIdentifierInFile = assetLocalId
+                };
             }
             catch (Exception ex) when (ex is ComputeShaderFormatException or InvalidDataException or EndOfStreamException or OverflowException)
             {
@@ -1066,9 +1091,15 @@ namespace AssetStudio
             int SecondaryBindPoint,
             int CounterOffset,
             int TextureDimension,
-            int ResourceType);
+            int ResourceType,
+            uint BindingEncodedData = 0u,
+            uint BindingExtraData = 0u);
 
-        private sealed record RawBuiltinSampler(uint RawSamplerState, int RawBindPoint);
+        private sealed record RawBuiltinSampler(
+            uint RawSamplerState,
+            int RawBindPoint,
+            uint BindingEncodedData = 0u,
+            uint BindingExtraData = 0u);
 
         private sealed record RawKernelVariant(
             string Name,
@@ -1112,7 +1143,7 @@ namespace AssetStudio
                 var cbs = ReadResourceArray(reader, streamEnd, schema.ResourceLayout);
                 var textures = ReadResourceArray(reader, streamEnd, schema.ResourceLayout);
                 var samplers = schema.HasBuiltinSamplers
-                    ? ReadArray(reader, streamEnd, 8, static r => new RawBuiltinSampler(r.ReadUInt32(), r.ReadInt32()))
+                    ? ReadBuiltinSamplers(reader, streamEnd, schema.BuiltinSamplerBindingBytes)
                     : Array.Empty<RawBuiltinSampler>();
                 var inBuffers = ReadResourceArray(reader, streamEnd, schema.ResourceLayout);
                 var outBuffers = ReadResourceArray(reader, streamEnd, schema.ResourceLayout);
@@ -1215,6 +1246,32 @@ namespace AssetStudio
                 0L);
         }
 
+        private static RawBuiltinSampler[] ReadBuiltinSamplers(
+            EndianBinaryReader reader,
+            long streamEnd,
+            int bindingBytes)
+        {
+            return bindingBytes switch
+            {
+                12 => ReadArray(reader, streamEnd, 16, static r =>
+                {
+                    uint sampler = r.ReadUInt32();
+                    uint enc = r.ReadUInt32();
+                    int slot = r.ReadInt32();
+                    uint extra = r.ReadUInt32();
+                    return new RawBuiltinSampler(sampler, slot, enc, extra);
+                }),
+                8 => ReadArray(reader, streamEnd, 12, static r =>
+                {
+                    uint sampler = r.ReadUInt32();
+                    uint enc = r.ReadUInt32();
+                    int slot = r.ReadInt32();
+                    return new RawBuiltinSampler(sampler, slot, enc, 0u);
+                }),
+                _ => ReadArray(reader, streamEnd, 8, static r => new RawBuiltinSampler(r.ReadUInt32(), r.ReadInt32()))
+            };
+        }
+
         private static RawResource[] ReadResourceArray(
             EndianBinaryReader reader,
             long streamEnd,
@@ -1228,6 +1285,8 @@ namespace AssetStudio
                 ResourceBinaryLayout.CounterStruct => 20,
                 ResourceBinaryLayout.SamplerAndDimension => 20,
                 ResourceBinaryLayout.SamplerDimensionAndResType => 24,
+                ResourceBinaryLayout.Binding8DimensionAndResType => 32,
+                ResourceBinaryLayout.Binding12AndDimension => 36,
                 _ => 8
             };
             int count = ReadCount(reader, streamEnd, minItemBytes);
@@ -1244,7 +1303,9 @@ namespace AssetStudio
                     ? string.Empty
                     : ReadAlignedStringChecked(reader, streamEnd);
 
-                int bindPoint = reader.ReadInt32();
+                int bindPoint;
+                uint bindingEncodedData = 0u;
+                uint bindingExtraData = 0u;
                 int secondary = -1;
                 int counterOffset = -1;
                 int texDim = -1;
@@ -1254,26 +1315,51 @@ namespace AssetStudio
                 {
                     case ResourceBinaryLayout.NameAndBindPointOnly:
                     case ResourceBinaryLayout.NameGeneratedBindPointOnly:
+                        bindPoint = reader.ReadInt32();
                         break;
                     case ResourceBinaryLayout.SecondaryBindPoint:
+                        bindPoint = reader.ReadInt32();
                         secondary = reader.ReadInt32();
                         break;
                     case ResourceBinaryLayout.CounterStruct:
+                        bindPoint = reader.ReadInt32();
                         secondary = reader.ReadInt32();      // ComputeBufferCounter.bindpoint
                         counterOffset = reader.ReadInt32();  // ComputeBufferCounter.offset
                         break;
                     case ResourceBinaryLayout.SamplerAndDimension:
+                        bindPoint = reader.ReadInt32();
                         secondary = reader.ReadInt32();      // samplerBindPoint
                         texDim = reader.ReadInt32();         // texDimension
                         break;
                     case ResourceBinaryLayout.SamplerDimensionAndResType:
+                        bindPoint = reader.ReadInt32();
                         secondary = reader.ReadInt32();      // samplerBindPoint
                         texDim = reader.ReadInt32();         // texDimension
-                        resType = reader.ReadInt32();        // resType (6000.3+)
+                        resType = reader.ReadInt32();        // resType (6000.3 - 6000.5)
+                        break;
+                    case ResourceBinaryLayout.Binding8DimensionAndResType:
+                        bindingEncodedData = reader.ReadUInt32(); // m_Binding.m_EncodedData (6000.7 format 26)
+                        bindPoint = reader.ReadInt32();           // m_Binding.m_Slot
+                        _ = reader.ReadUInt32();                  // m_SamplerBinding.m_EncodedData
+                        secondary = reader.ReadInt32();           // m_SamplerBinding.m_Slot
+                        texDim = reader.ReadInt32();              // texDimension
+                        resType = reader.ReadInt32();             // resType
+                        break;
+                    case ResourceBinaryLayout.Binding12AndDimension:
+                        bindingEncodedData = reader.ReadUInt32(); // m_Binding.m_EncodedData (7000.0 format 28)
+                        bindPoint = reader.ReadInt32();           // m_Binding.m_Slot
+                        bindingExtraData = reader.ReadUInt32();   // m_Binding.m_ExtraData
+                        _ = reader.ReadUInt32();                  // m_SamplerBinding.m_EncodedData
+                        secondary = reader.ReadInt32();           // m_SamplerBinding.m_Slot
+                        _ = reader.ReadUInt32();                  // m_SamplerBinding.m_ExtraData
+                        texDim = reader.ReadInt32();              // texDimension (resType removed in 7000.0)
+                        break;
+                    default:
+                        bindPoint = reader.ReadInt32();
                         break;
                 }
 
-                items[i] = new RawResource(name, genName, bindPoint, secondary, counterOffset, texDim, resType);
+                items[i] = new RawResource(name, genName, bindPoint, secondary, counterOffset, texDim, resType, bindingEncodedData, bindingExtraData);
             }
             return items;
         }
@@ -1408,6 +1494,10 @@ namespace AssetStudio
             {
                 var r = raw.Cbs[i];
                 var decoded = DecodeBindPoint(renderer, r.RawBindPoint);
+                if (r.BindingEncodedData != 0u && decoded.BindingFlags == 0u)
+                {
+                    decoded = decoded with { BindingFlags = r.BindingEncodedData };
+                }
                 int cbIndex = -1;
                 ComputeShaderConstantBufferReport? layout = null;
 
@@ -1433,7 +1523,11 @@ namespace AssetStudio
                     r.ResourceType,
                     ComputeShaderResourceKind.ConstantBuffer,
                     ConstantBufferVariantIndex: cbIndex,
-                    ConstantBufferLayout: layout);
+                    ConstantBufferLayout: layout)
+                {
+                    BindingEncodedData = r.BindingEncodedData,
+                    BindingExtraData = r.BindingExtraData
+                };
             }
 
             var textures = new ComputeShaderResourceReport[raw.Textures.Length];
@@ -1441,6 +1535,10 @@ namespace AssetStudio
             {
                 var r = raw.Textures[i];
                 var decoded = DecodeBindPoint(renderer, r.RawBindPoint);
+                if (r.BindingEncodedData != 0u && decoded.BindingFlags == 0u)
+                {
+                    decoded = decoded with { BindingFlags = r.BindingEncodedData };
+                }
                 int samplerSlot = r.SecondaryBindPoint >= 0 ? r.SecondaryBindPoint : decoded.SecondarySlot;
                 textures[i] = new ComputeShaderResourceReport(
                     r.Name,
@@ -1451,14 +1549,18 @@ namespace AssetStudio
                     r.CounterOffset,
                     r.TextureDimension,
                     r.ResourceType,
-                    ComputeShaderResourceKind.Texture);
+                    ComputeShaderResourceKind.Texture)
+                {
+                    BindingEncodedData = r.BindingEncodedData,
+                    BindingExtraData = r.BindingExtraData
+                };
             }
 
             var samplers = new ComputeShaderBuiltinSamplerReport[raw.BuiltinSamplers.Length];
             for (int i = 0; i < raw.BuiltinSamplers.Length; i++)
             {
                 var s = raw.BuiltinSamplers[i];
-                samplers[i] = DecodeBuiltinSampler(renderer, s.RawSamplerState, s.RawBindPoint);
+                samplers[i] = DecodeBuiltinSampler(renderer, s.RawSamplerState, s.RawBindPoint, s.BindingEncodedData, s.BindingExtraData);
             }
 
             var counters = new List<ComputeShaderResourceReport>();
@@ -1469,6 +1571,10 @@ namespace AssetStudio
             {
                 var r = raw.InBuffers[i];
                 var decoded = DecodeBindPoint(renderer, r.RawBindPoint);
+                if (r.BindingEncodedData != 0u && decoded.BindingFlags == 0u)
+                {
+                    decoded = decoded with { BindingFlags = r.BindingEncodedData };
+                }
                 var reflected = FindReflectedResource(reflection.Resources, r.Name, r.GeneratedName, decoded.Slot, isOutput: false);
 
                 ComputeShaderResourceKind kind;
@@ -1500,7 +1606,11 @@ namespace AssetStudio
                     r.CounterOffset,
                     r.TextureDimension,
                     r.ResourceType,
-                    kind);
+                    kind)
+                {
+                    BindingEncodedData = r.BindingEncodedData,
+                    BindingExtraData = r.BindingExtraData
+                };
                 inBuffers[i] = report;
 
                 if (isIndirect)
@@ -1514,6 +1624,10 @@ namespace AssetStudio
             {
                 var r = raw.OutBuffers[i];
                 var decoded = DecodeBindPoint(renderer, r.RawBindPoint);
+                if (r.BindingEncodedData != 0u && decoded.BindingFlags == 0u)
+                {
+                    decoded = decoded with { BindingFlags = r.BindingEncodedData };
+                }
                 var reflected = FindReflectedResource(reflection.Resources, r.Name, r.GeneratedName, decoded.Slot, isOutput: true);
                 string? storageFormat = reflected?.Format;
 
@@ -1595,7 +1709,11 @@ namespace AssetStudio
                     r.ResourceType,
                     kind,
                     CounterSlot: counterSlot,
-                    StorageFormat: storageFormat);
+                    StorageFormat: storageFormat)
+                {
+                    BindingEncodedData = r.BindingEncodedData,
+                    BindingExtraData = r.BindingExtraData
+                };
                 outBuffers[i] = report;
 
                 if (counterSlot >= 0)
@@ -2735,7 +2853,17 @@ namespace AssetStudio
             {
                 if (samplerList[i] is OrderedDictionary sDict)
                 {
-                    samplers[i] = new RawBuiltinSampler(GetUInt(sDict, "sampler"), GetInt(sDict, "bindPoint"));
+                    if (sDict.Contains("m_Binding") && sDict["m_Binding"] is OrderedDictionary bDict)
+                    {
+                        uint enc = GetUInt(bDict, "m_EncodedData");
+                        int slot = unchecked((int)GetUInt(bDict, "m_Slot", 0xFFFFFFFFu));
+                        uint extra = GetUInt(bDict, "m_ExtraData");
+                        samplers[i] = new RawBuiltinSampler(GetUInt(sDict, "sampler"), slot, enc, extra);
+                    }
+                    else
+                    {
+                        samplers[i] = new RawBuiltinSampler(GetUInt(sDict, "sampler"), GetInt(sDict, "bindPoint"));
+                    }
                 }
             }
 
@@ -2774,12 +2902,32 @@ namespace AssetStudio
                 }
                 string name = GetString(rDict, "name") ?? string.Empty;
                 string genName = GetString(rDict, "generatedName") ?? string.Empty;
-                int bindPoint = GetInt(rDict, "bindPoint", -1);
-                int secondary = rDict.Contains("samplerBindPoint")
-                    ? GetInt(rDict, "samplerBindPoint", -1)
-                    : rDict.Contains("secondaryBindPoint")
-                        ? GetInt(rDict, "secondaryBindPoint", -1)
-                        : -1;
+                int bindPoint;
+                uint bindingEncodedData = 0u;
+                uint bindingExtraData = 0u;
+                if (rDict.Contains("m_Binding") && rDict["m_Binding"] is OrderedDictionary bDict)
+                {
+                    bindingEncodedData = GetUInt(bDict, "m_EncodedData");
+                    bindPoint = unchecked((int)GetUInt(bDict, "m_Slot", 0xFFFFFFFFu));
+                    bindingExtraData = GetUInt(bDict, "m_ExtraData");
+                }
+                else
+                {
+                    bindPoint = GetInt(rDict, "bindPoint", -1);
+                }
+                int secondary;
+                if (rDict.Contains("m_SamplerBinding") && rDict["m_SamplerBinding"] is OrderedDictionary sbDict)
+                {
+                    secondary = unchecked((int)GetUInt(sbDict, "m_Slot", 0xFFFFFFFFu));
+                }
+                else
+                {
+                    secondary = rDict.Contains("samplerBindPoint")
+                        ? GetInt(rDict, "samplerBindPoint", -1)
+                        : rDict.Contains("secondaryBindPoint")
+                            ? GetInt(rDict, "secondaryBindPoint", -1)
+                            : -1;
+                }
                 int counterOffset = -1;
                 if (rDict.Contains("counter") && rDict["counter"] is OrderedDictionary cDict)
                 {
@@ -2788,7 +2936,7 @@ namespace AssetStudio
                 }
                 int texDim = rDict.Contains("texDimension") ? GetInt(rDict, "texDimension", -1) : -1;
                 int resType = rDict.Contains("resType") ? GetInt(rDict, "resType", 0) : 0;
-                result[i] = new RawResource(name, genName, bindPoint, secondary, counterOffset, texDim, resType);
+                result[i] = new RawResource(name, genName, bindPoint, secondary, counterOffset, texDim, resType, bindingEncodedData, bindingExtraData);
             }
             return result;
         }
@@ -2796,9 +2944,15 @@ namespace AssetStudio
         private static ComputeShaderBuiltinSamplerReport DecodeBuiltinSampler(
             ComputeShaderRenderer renderer,
             uint rawSampler,
-            int rawBindPoint)
+            int rawBindPoint,
+            uint bindingEncodedData = 0u,
+            uint bindingExtraData = 0u)
         {
             var decoded = DecodeBindPoint(renderer, rawBindPoint);
+            if (bindingEncodedData != 0u && decoded.BindingFlags == 0u)
+            {
+                decoded = decoded with { BindingFlags = bindingEncodedData };
+            }
             int filter = (int)(rawSampler & 0x3u);
             int wrapU = (int)((rawSampler >> 2) & 0x3u);
             int wrapV = (int)((rawSampler >> 4) & 0x3u);
@@ -2835,7 +2989,11 @@ namespace AssetStudio
                 wrapV,
                 wrapW,
                 compare,
-                prefix + filterName + wrapSuffix);
+                prefix + filterName + wrapSuffix)
+            {
+                BindingEncodedData = bindingEncodedData,
+                BindingExtraData = bindingExtraData
+            };
         }
 
         private static ComputeShaderReflectedResource? FindReflectedResource(
@@ -2881,7 +3039,7 @@ namespace AssetStudio
             return bySlot;
         }
 
-        private static VersionSchema ResolveVersionSchema(int[] version)
+        private static VersionSchema ResolveVersionSchema(int[] version, SerializedFileFormatVersion? formatVersion = null)
         {
             bool atLeast5_1 = IsVersionAtLeast(version, 5, 1);
             bool atLeast5_3 = IsVersionAtLeast(version, 5, 3);
@@ -2892,9 +3050,24 @@ namespace AssetStudio
             bool atLeast2021_1 = IsVersionAtLeast(version, 2021, 1);
             bool atLeast2022_1 = IsVersionAtLeast(version, 2022, 1);
             bool atLeast6000_3 = IsVersionAtLeast(version, 6000, 3);
+            bool isFormat28OrUnity7000 = formatVersion is >= SerializedFileFormatVersion.SharedTypeTrees
+                || IsVersionAtLeast(version, 7000, 0);
+            bool isFormat26OrUnity6000_7 = !isFormat28OrUnity7000
+                && (formatVersion == (SerializedFileFormatVersion)26 || IsVersionAtLeast(version, 6000, 7));
 
             ResourceBinaryLayout resLayout;
-            if (atLeast6000_3)
+            int samplerBindingBytes = 4;
+            if (isFormat28OrUnity7000)
+            {
+                resLayout = ResourceBinaryLayout.Binding12AndDimension;
+                samplerBindingBytes = 12;
+            }
+            else if (isFormat26OrUnity6000_7)
+            {
+                resLayout = ResourceBinaryLayout.Binding8DimensionAndResType;
+                samplerBindingBytes = 8;
+            }
+            else if (atLeast6000_3)
             {
                 resLayout = ResourceBinaryLayout.SamplerDimensionAndResType;
             }
@@ -2921,14 +3094,16 @@ namespace AssetStudio
 
             return new VersionSchema(
                 ResourceLayout: resLayout,
-                HasBuiltinSamplers: atLeast5_4,
-                HasThreadGroupSize: atLeast5_4,
-                HasResourcesResolved: atLeast5_3,
-                IsKernelParentModel: atLeast2020_1,
-                HasCacheKeyOnKernel: atLeast2020_1 && !atLeast2022_1,
-                HasCbVariantIndices: atLeast2020_1,
-                HasRequirements: atLeast2021_1,
-                HasVariantIndicesMap: atLeast2022_1);
+                HasBuiltinSamplers: atLeast5_4 || isFormat26OrUnity6000_7 || isFormat28OrUnity7000,
+                BuiltinSamplerBindingBytes: samplerBindingBytes,
+                HasThreadGroupSize: atLeast5_4 || isFormat26OrUnity6000_7 || isFormat28OrUnity7000,
+                HasResourcesResolved: atLeast5_3 || isFormat26OrUnity6000_7 || isFormat28OrUnity7000,
+                IsKernelParentModel: atLeast2020_1 || isFormat26OrUnity6000_7 || isFormat28OrUnity7000,
+                HasCacheKeyOnKernel: atLeast2020_1 && !atLeast2022_1 && !isFormat26OrUnity6000_7 && !isFormat28OrUnity7000,
+                HasCbVariantIndices: atLeast2020_1 || isFormat26OrUnity6000_7 || isFormat28OrUnity7000,
+                HasRequirements: atLeast2021_1 || isFormat26OrUnity6000_7 || isFormat28OrUnity7000,
+                HasVariantIndicesMap: atLeast2022_1 || isFormat26OrUnity6000_7 || isFormat28OrUnity7000,
+                HasAssetGuidTrailer: isFormat28OrUnity7000);
         }
 
         private static bool IsVersionAtLeast(int[] ver, int major, int minor) =>

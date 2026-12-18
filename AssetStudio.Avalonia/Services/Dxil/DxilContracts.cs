@@ -187,6 +187,10 @@ internal readonly record struct DxilDynamicHeapAccess(
     bool HasConstantIndex,
     int ConstantIndex);
 
+internal readonly record struct DxilSpirVTranslationOptions(
+    bool EnableDynamicDescriptorIndexing = false,
+    bool EnableTypedBuffers = false);
+
 internal sealed record DxilContainerMetadata(
     DxilProgramHeader Header,
     DxilPsvInfo? Psv,

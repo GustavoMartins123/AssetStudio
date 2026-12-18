@@ -24,11 +24,17 @@ internal sealed class DxilToSpirVTranslator
     // SPIR-V capabilities
     private const uint CapShader = 1;
     private const uint CapGeometry = 2;
+    private const uint CapUniformBufferArrayDynamicIndexing = 28;
+    private const uint CapSampledImageArrayDynamicIndexing = 29;
+    private const uint CapStorageBufferArrayDynamicIndexing = 30;
+    private const uint CapStorageImageArrayDynamicIndexing = 31;
     private const uint CapImageCubeArray = 34;
     private const uint CapSampleRateShading = 35;
     private const uint CapSampled1D = 43;
     private const uint CapImage1D = 44;
     private const uint CapSampledCubeArray = 45;
+    private const uint CapSampledBuffer = 46;
+    private const uint CapImageBuffer = 47;
     private const uint CapImageMSArray = 48;
     private const uint CapImageQuery = 50;
     private const uint CapDerivativeControl = 51;
@@ -39,9 +45,20 @@ internal sealed class DxilToSpirVTranslator
     private const uint CapGroupNonUniformArithmetic = 63;
     private const uint CapGroupNonUniformBallot = 64;
     private const uint CapGroupNonUniformShuffle = 65;
+    private const uint CapGroupNonUniformQuad = 68;
     private const uint CapShaderLayer = 69;
     private const uint CapShaderViewportIndex = 70;
     private const uint CapShaderViewportIndexLayerEXT = 5254;
+    private const uint CapShaderNonUniform = 5301;
+    private const uint CapRuntimeDescriptorArray = 5302;
+    private const uint CapUniformTexelBufferArrayDynamicIndexing = 5304;
+    private const uint CapStorageTexelBufferArrayDynamicIndexing = 5305;
+    private const uint CapUniformBufferArrayNonUniformIndexing = 5306;
+    private const uint CapSampledImageArrayNonUniformIndexing = 5307;
+    private const uint CapStorageBufferArrayNonUniformIndexing = 5308;
+    private const uint CapStorageImageArrayNonUniformIndexing = 5309;
+    private const uint CapUniformTexelBufferArrayNonUniformIndexing = 5311;
+    private const uint CapStorageTexelBufferArrayNonUniformIndexing = 5312;
 
     // Storage classes
     private const uint ScUniformConstant = 0;
@@ -83,6 +100,7 @@ internal sealed class DxilToSpirVTranslator
     private const uint DecBinding = 33;
     private const uint DecDescriptorSet = 34;
     private const uint DecOffset = 35;
+    private const uint DecNonUniform = 5300;
 
     // GLSL.std.450 opcodes
     private const uint GlslRoundEven = 2;
@@ -122,7 +140,20 @@ internal sealed class DxilToSpirVTranslator
         uint Version,
         uint Bound,
         int InstructionCount,
-        IReadOnlyList<uint> Capabilities);
+        IReadOnlyList<uint> Capabilities)
+    {
+        internal IReadOnlyList<string> Extensions { get; init; } = Array.Empty<string>();
+        internal IReadOnlyList<uint> ExecutionModels { get; init; } = Array.Empty<uint>();
+        internal IReadOnlyList<uint> ExecutionModes { get; init; } = Array.Empty<uint>();
+        internal int FunctionCount { get; init; }
+        internal int BasicBlockCount { get; init; }
+    }
+
+    internal static SpirVModuleSummary ValidateSpirVWords(byte[] spirvBytes)
+    {
+        ArgumentNullException.ThrowIfNull(spirvBytes);
+        return ValidateSpirVWords(spirvBytes.AsSpan());
+    }
 
     internal static SpirVModuleSummary ValidateSpirVWords(ReadOnlySpan<byte> spirvBytes)
     {
@@ -151,21 +182,42 @@ internal sealed class DxilToSpirVTranslator
         }
 
         uint version = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(4, 4));
+        uint versionMajor = (version >> 16) & 0xFFu;
+        uint versionMinor = (version >> 8) & 0xFFu;
+        if ((version & 0xFF0000FFu) != 0 || versionMajor != 1 || versionMinor > 6)
+        {
+            error = $"Unsupported or malformed SPIR-V version 0x{version:X8}.";
+            return false;
+        }
+
         uint bound = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(12, 4));
         uint schema = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(16, 4));
-        if (bound == 0 || schema != 0)
+        if (bound <= 1 || schema != 0)
         {
             error = $"Invalid SPIR-V header (bound={bound}, schema={schema}).";
             return false;
         }
 
         int wordCount = spirvBytes.Length / 4;
+        var words = MemoryMarshal.Cast<byte, uint>(spirvBytes);
         int cursor = 5;
         int instCount = 0;
         var capabilities = new List<uint>();
+        var extensions = new List<string>();
+        var execModels = new List<uint>();
+        var execModes = new List<uint>();
+        var definedIds = new HashSet<uint>();
+        bool hasMemoryModel = false;
+        bool inFunction = false;
+        bool inBlock = false;
+        bool blockTerminated = false;
+        int functionCount = 0;
+        int basicBlockCount = 0;
+        int blocksInCurrentFunction = 0;
+
         while (cursor < wordCount)
         {
-            uint headerWord = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(cursor * 4, 4));
+            uint headerWord = words[cursor];
             int len = (int)(headerWord >> 16);
             uint opcode = headerWord & 0xFFFFu;
             if (len <= 0 || cursor + len > wordCount)
@@ -173,20 +225,202 @@ internal sealed class DxilToSpirVTranslator
                 error = $"Invalid SPIR-V instruction word count {len} at word {cursor} (opcode {opcode}, total words {wordCount}).";
                 return false;
             }
-            if (opcode == 17 && len >= 2)
+
+            switch (opcode)
             {
-                uint cap = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice((cursor + 1) * 4, 4));
-                capabilities.Add(cap);
+                case 10u when len >= 2: // OpExtension
+                    extensions.Add(DecodeSpirVString(words, cursor + 1, cursor + len));
+                    break;
+                case 11u when len >= 3: // OpExtInstImport
+                    if (!ValidateDefinedResultId(words[cursor + 1], bound, definedIds, opcode, cursor, out error)) return false;
+                    break;
+                case 14u: // OpMemoryModel
+                    if (len != 3)
+                    {
+                        error = $"Malformed OpMemoryModel word count {len} at word {cursor}.";
+                        return false;
+                    }
+                    hasMemoryModel = true;
+                    break;
+                case 15u when len >= 4: // OpEntryPoint
+                    execModels.Add(words[cursor + 1]);
+                    if (words[cursor + 2] == 0 || words[cursor + 2] >= bound)
+                    {
+                        error = $"OpEntryPoint target ID {words[cursor + 2]} out of bound {bound} at word {cursor}.";
+                        return false;
+                    }
+                    break;
+                case 16u when len >= 3: // OpExecutionMode
+                    if (words[cursor + 1] == 0 || words[cursor + 1] >= bound)
+                    {
+                        error = $"OpExecutionMode target ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                        return false;
+                    }
+                    execModes.Add(words[cursor + 2]);
+                    break;
+                case 17u when len >= 2: // OpCapability
+                    capabilities.Add(words[cursor + 1]);
+                    break;
+                case 19u or 20u or 21u or 22u or 23u or 25u or 26u or 27u or 28u or 29u or 30u or 32u or 33u when len >= 2:
+                    // OpType* result ID is operand 1
+                    if (!ValidateDefinedResultId(words[cursor + 1], bound, definedIds, opcode, cursor, out error)) return false;
+                    break;
+                case 41u or 42u or 43u or 44u when len >= 3:
+                    // OpConstant* result ID is operand 2
+                    if (!ValidateDefinedResultId(words[cursor + 2], bound, definedIds, opcode, cursor, out error)) return false;
+                    break;
+                case 54u: // OpFunction
+                    if (inFunction || len < 5)
+                    {
+                        error = $"Invalid OpFunction at word {cursor} (nested={inFunction}, len={len}).";
+                        return false;
+                    }
+                    if (!ValidateDefinedResultId(words[cursor + 2], bound, definedIds, opcode, cursor, out error)) return false;
+                    inFunction = true;
+                    inBlock = false;
+                    blockTerminated = false;
+                    blocksInCurrentFunction = 0;
+                    functionCount++;
+                    break;
+                case 56u: // OpFunctionEnd
+                    if (!inFunction || (inBlock && !blockTerminated))
+                    {
+                        error = $"Invalid OpFunctionEnd at word {cursor} (inFunction={inFunction}, inBlock={inBlock}, blockTerminated={blockTerminated}).";
+                        return false;
+                    }
+                    inFunction = false;
+                    inBlock = false;
+                    blockTerminated = false;
+                    break;
+                case 248u: // OpLabel
+                    if (!inFunction || len != 2 || (inBlock && !blockTerminated))
+                    {
+                        error = $"Invalid OpLabel at word {cursor} (inFunction={inFunction}, prevBlockTerminated={blockTerminated}).";
+                        return false;
+                    }
+                    if (!ValidateDefinedResultId(words[cursor + 1], bound, definedIds, opcode, cursor, out error)) return false;
+                    inBlock = true;
+                    blockTerminated = false;
+                    blocksInCurrentFunction++;
+                    basicBlockCount++;
+                    break;
+                case 249u or 250u or 251u or 252u or 253u or 254u or 255u or 4416u: // Block terminators
+                    if (!inFunction || !inBlock || blockTerminated)
+                    {
+                        error = $"Invalid SPIR-V block terminator opcode {opcode} at word {cursor}.";
+                        return false;
+                    }
+                    blockTerminated = true;
+                    break;
+                case 59u when len >= 4: // OpVariable
+                    if (!ValidateDefinedResultId(words[cursor + 2], bound, definedIds, opcode, cursor, out error)) return false;
+                    if (words[cursor + 3] == ScFunction && (!inFunction || !inBlock || blocksInCurrentFunction != 1 || blockTerminated))
+                    {
+                        error = $"Function-scope OpVariable at word {cursor} must appear in the function entry block.";
+                        return false;
+                    }
+                    break;
+                case 71u when len >= 3: // OpDecorate
+                case 72u when len >= 4: // OpMemberDecorate
+                    if (words[cursor + 1] == 0 || words[cursor + 1] >= bound)
+                    {
+                        error = $"Decoration target ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                        return false;
+                    }
+                    break;
+                default:
+                    if (inFunction && (!inBlock || blockTerminated) && opcode != 55u /* OpFunctionParameter */)
+                    {
+                        error = $"Instruction opcode {opcode} at word {cursor} appeared outside an active SPIR-V basic block.";
+                        return false;
+                    }
+                    if (TryGetStandardResultIdWord(opcode, len, out int resWordIdx))
+                    {
+                        if (!ValidateDefinedResultId(words[cursor + resWordIdx], bound, definedIds, opcode, cursor, out error)) return false;
+                    }
+                    break;
             }
+
             cursor += len;
             instCount++;
         }
 
-        summary = new SpirVModuleSummary(version, bound, instCount, capabilities);
+        if (inFunction)
+        {
+            error = "Unterminated SPIR-V OpFunction (missing OpFunctionEnd).";
+            return false;
+        }
+        if (!hasMemoryModel)
+        {
+            error = "SPIR-V module is missing OpMemoryModel.";
+            return false;
+        }
+        if (execModels.Count == 0)
+        {
+            error = "SPIR-V module is missing OpEntryPoint.";
+            return false;
+        }
+
+        summary = new SpirVModuleSummary(version, bound, instCount, capabilities)
+        {
+            Extensions = extensions,
+            ExecutionModels = execModels,
+            ExecutionModes = execModes,
+            FunctionCount = functionCount,
+            BasicBlockCount = basicBlockCount
+        };
         return true;
     }
 
-    internal static byte[] Translate(DxilProgram program, VulkanShaderTargetProfile targetProfile)
+    private static bool ValidateDefinedResultId(uint id, uint bound, HashSet<uint> definedIds, uint opcode, int wordIndex, out string? error)
+    {
+        error = null;
+        if (id == 0 || id >= bound)
+        {
+            error = $"SPIR-V result ID {id} for opcode {opcode} at word {wordIndex} is outside valid range [1, {bound}).";
+            return false;
+        }
+        if (!definedIds.Add(id))
+        {
+            error = $"Duplicate SPIR-V result ID %{id} defined by opcode {opcode} at word {wordIndex}.";
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TryGetStandardResultIdWord(uint opcode, int len, out int wordIndex)
+    {
+        wordIndex = 2;
+        if (len < 3) return false;
+        // Standard SPIR-V instructions with [ResultType, ResultId, ...]
+        return opcode is 12u or 61u or 65u or 68u or 80u or 81u or 83u or 86u
+            or 87u or 88u or 89u or 90u or 95u or 96u or 97u or 98u
+            or 103u or 104u or 105u or 106u
+            or (>= 109u and <= 112u) or 124u
+            or (>= 128u and <= 140u) or 148u
+            or 156u or 157u
+            or (>= 164u and <= 191u) or (>= 194u and <= 205u)
+            or 210u or 211u or 213u or 214u
+            or 229u or 230u or (>= 234u and <= 242u)
+            or 333u or 335u or 336u or 337u or 338u or 339u or 345u
+            or (>= 349u and <= 361u) or 365u or 366u;
+    }
+
+    private static string DecodeSpirVString(ReadOnlySpan<uint> words, int startWord, int endWord)
+    {
+        if (startWord >= endWord) return string.Empty;
+        var bytes = MemoryMarshal.AsBytes(words.Slice(startWord, endWord - startWord));
+        int nul = bytes.IndexOf((byte)0);
+        return Encoding.UTF8.GetString(nul >= 0 ? bytes[..nul] : bytes);
+    }
+
+    internal static byte[] Translate(DxilProgram program, VulkanShaderTargetProfile targetProfile) =>
+        Translate(program, targetProfile, DefaultOptionsForProfile(targetProfile));
+
+    internal static byte[] Translate(ReadOnlySpan<byte> dxilContainerBytes, VulkanShaderTargetProfile targetProfile) =>
+        Translate(DxilProgramParser.Parse(dxilContainerBytes), targetProfile);
+
+    internal static byte[] Translate(DxilProgram program, VulkanShaderTargetProfile targetProfile, DxilSpirVTranslationOptions options)
     {
         ArgumentNullException.ThrowIfNull(program);
         if (program.Reflection.ShaderKind is not (DxilShaderKind.Vertex or DxilShaderKind.Pixel or DxilShaderKind.Compute))
@@ -194,15 +428,20 @@ internal sealed class DxilToSpirVTranslator
             throw new NotSupportedException(
                 $"Built-in DXIL-to-SPIR-V translator currently supports Vertex, Pixel, and Compute shaders (got {program.Reflection.ShaderKind} SM {program.Reflection.ShaderModelMajor}.{program.Reflection.ShaderModelMinor}).");
         }
-        var emitter = new Emitter(program, targetProfile);
+        var emitter = new Emitter(program, targetProfile, options);
         return emitter.Build();
     }
 
-    internal static byte[] Translate(ReadOnlySpan<byte> dxilContainerBytes, VulkanShaderTargetProfile targetProfile)
+    internal static byte[] Translate(ReadOnlySpan<byte> dxilContainerBytes, VulkanShaderTargetProfile targetProfile, DxilSpirVTranslationOptions options)
     {
         var program = DxilProgramParser.Parse(dxilContainerBytes);
-        return Translate(program, targetProfile);
+        return Translate(program, targetProfile, options);
     }
+
+    private static DxilSpirVTranslationOptions DefaultOptionsForProfile(VulkanShaderTargetProfile profile) =>
+        new(
+            EnableDynamicDescriptorIndexing: profile.SupportsBindlessTextures,
+            EnableTypedBuffers: profile.SupportsBindlessTextures || profile.MaxSpirVVersion >= SpirVVersion15);
 
     private sealed class Emitter
     {
@@ -211,6 +450,7 @@ internal sealed class DxilToSpirVTranslator
         private readonly LlvmFunction _entry;
         private readonly DxilReflectionInfo _refl;
         private readonly VulkanShaderTargetProfile _profile;
+        private readonly DxilSpirVTranslationOptions _options;
 
         private uint _nextId = 1;
         private uint _spirvVersion = SpirVVersion10;
@@ -259,6 +499,13 @@ internal sealed class DxilToSpirVTranslator
         private readonly Dictionary<uint, SamplerResource> _samplerByRangeId = new();
         private readonly Dictionary<(uint Space, uint Slot), SamplerResource> _samplerBySlot = new();
 
+        // Dynamic descriptor indexing / SM 6.6 heap runtime arrays
+        private readonly Dictionary<uint, uint> _runtimeArrTypes = new();
+        private readonly Dictionary<(uint Set, uint Binding, uint ImageTypeId, bool IsStorage), uint> _dynamicImageArrays = new();
+        private readonly Dictionary<(uint Set, uint Binding), uint> _dynamicSamplerArrays = new();
+        private readonly Dictionary<(uint Set, uint Binding, bool NonWritable), (uint VarId, uint StructTypeId)> _dynamicSsboArrays = new();
+        private readonly Dictionary<(uint Set, uint Binding), (uint VarId, uint StructTypeId)> _dynamicUboArrays = new();
+
         // Handle tracking: LLVM ValueId -> ResolvedHandle
         private readonly Dictionary<int, ResolvedHandle> _handles = new();
 
@@ -300,10 +547,24 @@ internal sealed class DxilToSpirVTranslator
         private uint _switchMergeLabel;
 
         private sealed record CbResource(DxilResourceDecl Decl, uint VarId, int Vec4Count);
-        private sealed record SrvResource(DxilResourceDecl Decl, bool IsBufferSsbo, uint VarId, uint ImageTypeId, uint SampledImageTypeId, uint SampledCompType);
-        private sealed record UavResource(DxilResourceDecl Decl, bool IsBufferSsbo, uint VarId, uint ImageTypeId, uint SampledCompType);
+        private sealed record SrvResource(DxilResourceDecl Decl, bool IsBufferSsbo, uint VarId, uint ImageTypeId, uint SampledImageTypeId, uint SampledCompType, bool IsTypedBuffer = false);
+        private sealed record UavResource(DxilResourceDecl Decl, bool IsBufferSsbo, uint VarId, uint ImageTypeId, uint SampledCompType, bool IsTypedBuffer = false);
         private sealed record SamplerResource(DxilResourceDecl Decl, uint VarId);
-        private sealed record ResolvedHandle(DxilResourceClass ResourceClass, uint Space, uint Slot, uint RangeId, DxilResourceKind KindHint, DxilComponentType CompHint);
+        private sealed record ResolvedHandle(
+            DxilResourceClass ResourceClass,
+            uint Space,
+            uint Slot,
+            uint RangeId,
+            DxilResourceKind KindHint,
+            DxilComponentType CompHint,
+            bool IsDynamicHeap = false,
+            bool IsDynamicBinding = false,
+            bool IsSamplerHeap = false,
+            bool IsNonUniform = false,
+            int IndexValueId = -1,
+            uint BaseLowerBound = 0,
+            uint StrideBytesHint = 0,
+            uint SizeBytesHint = 0);
 
         private sealed record InputSigInfo(DxilSignatureElement Elem, uint[] RowVarIds, uint CompSpvType, bool IsBuiltIn, uint BuiltInKind);
         private sealed record OutputSigInfo(DxilSignatureElement Elem, uint[] RowGlobalVarIds, uint[] RowShadowVarIds, uint CompSpvType, bool IsBuiltIn, uint BuiltInKind);
@@ -327,13 +588,14 @@ internal sealed class DxilToSpirVTranslator
             int BitWidth,
             SpvPromotedSlot[]? AggregateSlots = null);
 
-        public Emitter(DxilProgram program, VulkanShaderTargetProfile profile)
+        public Emitter(DxilProgram program, VulkanShaderTargetProfile profile, DxilSpirVTranslationOptions options)
         {
             _program = program;
             _mod = program.Module;
             _entry = program.EntryFunction;
             _refl = program.Reflection;
             _profile = profile;
+            _options = options;
         }
 
         public byte[] Build()
@@ -460,21 +722,45 @@ internal sealed class DxilToSpirVTranslator
                         {
                             var cls = (DxilResourceClass)GetConstantInt32(inst.OperandValueIds[1]);
                             uint rangeId = (uint)GetConstantInt32(inst.OperandValueIds[2]);
-                            if (!TryGetConstantInt32(inst.OperandValueIds[3], out int idxVal) || idxVal < 0)
-                            {
-                                throw new NotSupportedException("Dynamic or negative resource handle indexing in DXIL CreateHandle is not supported.");
-                            }
-                            uint index = (uint)idxVal;
                             var decl = FindResourceByRangeId(cls, rangeId);
                             if (decl.Space != 0)
                             {
                                 throw new NotSupportedException($"DXIL resource '{decl.Name}' uses register space {decl.Space}; only register space 0 is supported.");
                             }
+                            bool nonUniform = inst.OperandValueIds.Length >= 5
+                                && TryGetConstantInt32(inst.OperandValueIds[4], out int nu57) && nu57 != 0;
+                            if (!TryGetConstantInt32(inst.OperandValueIds[3], out int idxVal))
+                            {
+                                if (!_options.EnableDynamicDescriptorIndexing)
+                                {
+                                    throw new NotSupportedException("Dynamic or negative resource handle indexing in DXIL CreateHandle is not supported.");
+                                }
+                                EnsureDescriptorIndexingSupport(cls, decl.Kind, nonUniform: true);
+                                _handles[inst.Id] = new ResolvedHandle(
+                                    cls,
+                                    decl.Space,
+                                    decl.LowerBound,
+                                    rangeId,
+                                    decl.Kind,
+                                    decl.ElementType,
+                                    IsDynamicBinding: true,
+                                    IsNonUniform: nonUniform || true,
+                                    IndexValueId: inst.OperandValueIds[3],
+                                    BaseLowerBound: decl.LowerBound,
+                                    StrideBytesHint: decl.StrideBytes,
+                                    SizeBytesHint: decl.SizeBytes);
+                                break;
+                            }
+                            if (idxVal < 0)
+                            {
+                                throw new NotSupportedException("Dynamic or negative resource handle indexing in DXIL CreateHandle is not supported.");
+                            }
+                            uint index = (uint)idxVal;
                             if (decl.RangeSize != uint.MaxValue && (index < decl.LowerBound || index >= decl.LowerBound + decl.RangeSize))
                             {
                                 throw new NotSupportedException($"DXIL resource handle index {index} is outside declared range [{decl.LowerBound}..{decl.LowerBound + decl.RangeSize}) for '{decl.Name}'.");
                             }
-                            _handles[inst.Id] = new ResolvedHandle(cls, decl.Space, index, rangeId, decl.Kind, decl.ElementType);
+                            _handles[inst.Id] = new ResolvedHandle(cls, decl.Space, index, rangeId, decl.Kind, decl.ElementType, StrideBytesHint: decl.StrideBytes, SizeBytesHint: decl.SizeBytes);
                             break;
                         }
                         case 217: // CreateHandleFromBinding(217, ResBind{lower,upper,space,class}, index, nonUniform)
@@ -484,7 +770,32 @@ internal sealed class DxilToSpirVTranslator
                             {
                                 throw new NotSupportedException($"DXIL SM 6.6 resource binding uses register space {space}; only register space 0 is supported.");
                             }
-                            if (!TryGetConstantInt32(inst.OperandValueIds[2], out int idxVal) || idxVal < 0)
+                            bool nonUniform = inst.OperandValueIds.Length >= 4
+                                && TryGetConstantInt32(inst.OperandValueIds[3], out int nu217) && nu217 != 0;
+                            if (!TryGetConstantInt32(inst.OperandValueIds[2], out int idxVal))
+                            {
+                                if (!_options.EnableDynamicDescriptorIndexing)
+                                {
+                                    throw new NotSupportedException("Dynamic non-constant resource handle indexing in DXIL SM 6.6 CreateHandleFromBinding is not supported.");
+                                }
+                                var baseDecl = TryFindResourceBySlot(cls, space, lower);
+                                EnsureDescriptorIndexingSupport(cls, baseDecl?.Kind ?? DxilResourceKind.Invalid, nonUniform: true);
+                                _handles[inst.Id] = new ResolvedHandle(
+                                    cls,
+                                    space,
+                                    lower,
+                                    baseDecl?.RangeId ?? lower,
+                                    baseDecl?.Kind ?? DxilResourceKind.Invalid,
+                                    baseDecl?.ElementType ?? DxilComponentType.F32,
+                                    IsDynamicBinding: true,
+                                    IsNonUniform: nonUniform || true,
+                                    IndexValueId: inst.OperandValueIds[2],
+                                    BaseLowerBound: lower,
+                                    StrideBytesHint: baseDecl?.StrideBytes ?? 0u,
+                                    SizeBytesHint: baseDecl?.SizeBytes ?? 0u);
+                                break;
+                            }
+                            if (idxVal < 0)
                             {
                                 throw new NotSupportedException("Dynamic non-constant resource handle indexing in DXIL SM 6.6 CreateHandleFromBinding is not supported.");
                             }
@@ -500,16 +811,48 @@ internal sealed class DxilToSpirVTranslator
                                 index,
                                 decl?.RangeId ?? index,
                                 decl?.Kind ?? DxilResourceKind.Invalid,
-                                decl?.ElementType ?? DxilComponentType.F32);
+                                decl?.ElementType ?? DxilComponentType.F32,
+                                StrideBytesHint: decl?.StrideBytes ?? 0u,
+                                SizeBytesHint: decl?.SizeBytes ?? 0u);
                             break;
                         }
                         case 218: // CreateHandleFromHeap(218, index, samplerHeap, nonUniform)
                         {
                             bool isSampler = inst.OperandValueIds.Length >= 3
                                 && TryGetConstantInt32(inst.OperandValueIds[2], out int sv) && sv != 0;
+                            bool isNonUniform = inst.OperandValueIds.Length >= 4
+                                && TryGetConstantInt32(inst.OperandValueIds[3], out int nu) && nu != 0;
                             string heapKind = isSampler ? "SamplerDescriptorHeap" : "ResourceDescriptorHeap";
-                            throw new NotSupportedException(
-                                $"DXIL SM 6.6 CreateHandleFromHeap ({heapKind}) requires dynamic descriptor heap indexing (UsesDynamicDescriptorHeaps=true) and is not supported by the static SPIR-V emitter.");
+                            if (!_options.EnableDynamicDescriptorIndexing)
+                            {
+                                throw new NotSupportedException(
+                                    $"DXIL SM 6.6 CreateHandleFromHeap ({heapKind}) requires dynamic descriptor heap indexing (UsesDynamicDescriptorHeaps=true) and is not supported when descriptor indexing is disabled on the target Vulkan profile.");
+                            }
+
+                            int indexValId = inst.OperandValueIds[1];
+                            bool dynamicIdx = !TryGetConstantInt32(indexValId, out int constHeapIdx);
+                            bool nonUniformEffective = isNonUniform || dynamicIdx;
+                            var initialCls = isSampler ? DxilResourceClass.Sampler : DxilResourceClass.Srv;
+                            var initialKind = isSampler ? DxilResourceKind.Sampler : DxilResourceKind.Invalid;
+                            AddExtension("SPV_EXT_descriptor_indexing");
+                            AddCapability(CapRuntimeDescriptorArray);
+                            if (nonUniformEffective) AddCapability(CapShaderNonUniform);
+                            if (isSampler)
+                            {
+                                EnsureDescriptorIndexingSupport(DxilResourceClass.Sampler, DxilResourceKind.Sampler, nonUniformEffective);
+                            }
+                            _handles[inst.Id] = new ResolvedHandle(
+                                initialCls,
+                                Space: isSampler ? 2u : 1u,
+                                Slot: dynamicIdx ? 0u : (uint)Math.Max(0, constHeapIdx),
+                                RangeId: uint.MaxValue,
+                                KindHint: initialKind,
+                                CompHint: DxilComponentType.F32,
+                                IsDynamicHeap: true,
+                                IsSamplerHeap: isSampler,
+                                IsNonUniform: nonUniformEffective,
+                                IndexValueId: indexValId);
+                            break;
                         }
                         case 110: // WaveIsFirstLane
                         case 111: // WaveGetLaneIndex
@@ -520,8 +863,15 @@ internal sealed class DxilToSpirVTranslator
                         }
                         case 113: // WaveAnyTrue
                         case 114: // WaveAllTrue
+                        case 115: // WaveActiveAllEqual
                         {
                             EnsureSubgroupSupport(CapGroupNonUniformVote);
+                            break;
+                        }
+                        case 116: // WaveActiveBallot
+                        case 118: // WaveReadLaneFirst
+                        {
+                            EnsureSubgroupSupport(CapGroupNonUniformBallot);
                             break;
                         }
                         case 117: // WaveReadLaneAt
@@ -529,16 +879,17 @@ internal sealed class DxilToSpirVTranslator
                             EnsureSubgroupSupport(CapGroupNonUniformShuffle);
                             break;
                         }
-                        case 118: // WaveReadLaneFirst
-                        {
-                            EnsureSubgroupSupport(CapGroupNonUniformBallot);
-                            break;
-                        }
                         case 119: // WaveActiveOp
                         case 120: // WaveActiveBit
                         case 121: // WavePrefixOp
                         {
                             EnsureSubgroupSupport(CapGroupNonUniformArithmetic);
+                            break;
+                        }
+                        case 122: // QuadReadLaneAt
+                        case 123: // QuadOp
+                        {
+                            EnsureSubgroupSupport(CapGroupNonUniformQuad);
                             break;
                         }
                         case 216: // AnnotateHandle(216, handle, ResourceProperties{prop0, prop1})
@@ -550,11 +901,52 @@ internal sealed class DxilToSpirVTranslator
                             }
                             ParseResourcePropertiesConstant(inst.OperandValueIds[2], out uint prop0, out uint prop1);
                             var kindHint = (DxilResourceKind)(prop0 & 0xFFu);
-                            var compHint = (DxilComponentType)(prop1 & 0xFFu);
+                            bool isUavProp = (prop0 & 0x1000u) != 0;
+                            var resolvedKind = kindHint != DxilResourceKind.Invalid ? kindHint : srcHandle.KindHint;
+                            var resolvedClass = srcHandle.ResourceClass;
+                            if (srcHandle.IsDynamicHeap)
+                            {
+                                resolvedClass = resolvedKind switch
+                                {
+                                    DxilResourceKind.Sampler => DxilResourceClass.Sampler,
+                                    DxilResourceKind.CBuffer => DxilResourceClass.CBuffer,
+                                    _ => isUavProp ? DxilResourceClass.Uav : DxilResourceClass.Srv
+                                };
+                                if (resolvedClass == DxilResourceClass.Uav && _refl.Stage == DxbcShaderStage.Pixel && !_profile.SupportsFragmentStoresAndAtomics)
+                                {
+                                    throw new NotSupportedException("DXIL pixel shader UAV writes via ResourceDescriptorHeap require Vulkan fragmentStoresAndAtomics support.");
+                                }
+                            }
+
+                            var compHint = srcHandle.CompHint;
+                            uint strideHint = srcHandle.StrideBytesHint;
+                            uint sizeHint = srcHandle.SizeBytesHint;
+                            if (resolvedKind == DxilResourceKind.StructuredBuffer)
+                            {
+                                if (prop1 > 0) strideHint = prop1;
+                            }
+                            else if (resolvedKind == DxilResourceKind.CBuffer)
+                            {
+                                if (prop1 > 0) sizeHint = prop1;
+                            }
+                            else if (resolvedKind is not (DxilResourceKind.Sampler or DxilResourceKind.RawBuffer or DxilResourceKind.Invalid))
+                            {
+                                var parsedComp = (DxilComponentType)(prop1 & 0xFFu);
+                                if (parsedComp != DxilComponentType.Invalid) compHint = parsedComp;
+                            }
+
+                            if (srcHandle.IsDynamicHeap || srcHandle.IsDynamicBinding)
+                            {
+                                EnsureDescriptorIndexingSupport(resolvedClass, resolvedKind, srcHandle.IsNonUniform);
+                            }
+
                             _handles[inst.Id] = srcHandle with
                             {
-                                KindHint = kindHint != DxilResourceKind.Invalid ? kindHint : srcHandle.KindHint,
-                                CompHint = compHint != DxilComponentType.Invalid ? compHint : srcHandle.CompHint
+                                ResourceClass = resolvedClass,
+                                KindHint = resolvedKind,
+                                CompHint = compHint,
+                                StrideBytesHint = strideHint,
+                                SizeBytesHint = sizeHint
                             };
                             break;
                         }
@@ -578,6 +970,22 @@ internal sealed class DxilToSpirVTranslator
                         case 67: // TextureStore
                             AddCapability(CapStorageImageWriteWithoutFormat);
                             break;
+                        case 68: // BufferLoad
+                        {
+                            if (_handles.TryGetValue(inst.OperandValueIds[1], out var h) && h.ResourceClass == DxilResourceClass.Uav && h.KindHint == DxilResourceKind.TypedBuffer)
+                            {
+                                AddCapability(CapStorageImageReadWithoutFormat);
+                            }
+                            break;
+                        }
+                        case 69: // BufferStore
+                        {
+                            if (_handles.TryGetValue(inst.OperandValueIds[1], out var h) && h.ResourceClass == DxilResourceClass.Uav && h.KindHint == DxilResourceKind.TypedBuffer)
+                            {
+                                AddCapability(CapStorageImageWriteWithoutFormat);
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -588,6 +996,14 @@ internal sealed class DxilToSpirVTranslator
             // Constant buffers (bank 0)
             foreach (var cb in _refl.ConstantBuffers)
             {
+                if (IsDynamicallyIndexedBinding(DxilResourceClass.CBuffer, cb.Space, cb.LowerBound, cb.RangeSize))
+                {
+                    if (cb.Space != 0)
+                    {
+                        throw new NotSupportedException($"DXIL resource '{cb.Name}' in register space {cb.Space} is not supported (only space 0).");
+                    }
+                    continue;
+                }
                 ValidateResourceRange(cb);
                 int vec4Count = Math.Max(1, checked((int)((cb.SizeBytes + 15u) / 16u)));
                 for (uint i = 0; i < cb.RangeSize; i++)
@@ -613,8 +1029,17 @@ internal sealed class DxilToSpirVTranslator
             // SRVs (bank 1)
             foreach (var srv in _refl.ShaderResourceViews)
             {
+                if (IsDynamicallyIndexedBinding(DxilResourceClass.Srv, srv.Space, srv.LowerBound, srv.RangeSize))
+                {
+                    if (srv.Space != 0)
+                    {
+                        throw new NotSupportedException($"DXIL resource '{srv.Name}' in register space {srv.Space} is not supported (only space 0).");
+                    }
+                    continue;
+                }
                 ValidateResourceRange(srv);
-                if (srv.Kind == DxilResourceKind.TypedBuffer)
+                bool isTypedBuf = srv.Kind == DxilResourceKind.TypedBuffer;
+                if (isTypedBuf && !_options.EnableTypedBuffers)
                 {
                     throw new NotSupportedException($"DXIL typed buffer SRV '{srv.Name}' (Buffer<T>) is not supported; only StructuredBuffer, ByteAddressBuffer/RawBuffer, and textures are supported.");
                 }
@@ -628,6 +1053,19 @@ internal sealed class DxilToSpirVTranslator
                     {
                         uint varId = DeclareSsboVariable(binding, $"t{slot}", nonWritable: true);
                         res = new SrvResource(srv, IsBufferSsbo: true, varId, 0u, 0u, _tUint);
+                    }
+                    else if (isTypedBuf)
+                    {
+                        AddCapability(CapSampledBuffer);
+                        uint sampledType = MapComponentSpvType(srv.ElementType);
+                        uint imgType = GetImageType(sampledType, dim: 5u, depth: 0u, arrayed: 0u, ms: 0u, sampled: 1u, format: 0u);
+                        uint ptrImg = GetPointerType(ScUniformConstant, imgType);
+                        uint varId = AllocId();
+                        Emit(_types, 59, ptrImg, varId, ScUniformConstant);
+                        EmitName(varId, $"t{slot}");
+                        Decorate(varId, DecDescriptorSet, 0u);
+                        Decorate(varId, DecBinding, binding);
+                        res = new SrvResource(srv, IsBufferSsbo: false, varId, imgType, 0u, sampledType, IsTypedBuffer: true);
                     }
                     else
                     {
@@ -651,6 +1089,14 @@ internal sealed class DxilToSpirVTranslator
             // Samplers (bank 2)
             foreach (var samp in _refl.Samplers)
             {
+                if (IsDynamicallyIndexedBinding(DxilResourceClass.Sampler, samp.Space, samp.LowerBound, samp.RangeSize))
+                {
+                    if (samp.Space != 0)
+                    {
+                        throw new NotSupportedException($"DXIL resource '{samp.Name}' in register space {samp.Space} is not supported (only space 0).");
+                    }
+                    continue;
+                }
                 ValidateResourceRange(samp);
                 for (uint i = 0; i < samp.RangeSize; i++)
                 {
@@ -674,8 +1120,17 @@ internal sealed class DxilToSpirVTranslator
             }
             foreach (var uav in _refl.UnorderedAccessViews)
             {
+                if (IsDynamicallyIndexedBinding(DxilResourceClass.Uav, uav.Space, uav.LowerBound, uav.RangeSize))
+                {
+                    if (uav.Space != 0)
+                    {
+                        throw new NotSupportedException($"DXIL resource '{uav.Name}' in register space {uav.Space} is not supported (only space 0).");
+                    }
+                    continue;
+                }
                 ValidateResourceRange(uav);
-                if (uav.Kind == DxilResourceKind.TypedBuffer)
+                bool isTypedBuf = uav.Kind == DxilResourceKind.TypedBuffer;
+                if (isTypedBuf && !_options.EnableTypedBuffers)
                 {
                     throw new NotSupportedException($"DXIL typed buffer UAV '{uav.Name}' (RWBuffer<T>) is not supported; only RWStructuredBuffer, RWByteAddressBuffer/RawBuffer, and RWTextures are supported.");
                 }
@@ -689,6 +1144,19 @@ internal sealed class DxilToSpirVTranslator
                     {
                         uint varId = DeclareSsboVariable(binding, $"u{slot}", nonWritable: false);
                         res = new UavResource(uav, IsBufferSsbo: true, varId, 0u, _tUint);
+                    }
+                    else if (isTypedBuf)
+                    {
+                        AddCapability(CapImageBuffer);
+                        uint sampledType = MapComponentSpvType(uav.ElementType);
+                        uint imgType = GetImageType(sampledType, dim: 5u, depth: 0u, arrayed: 0u, ms: 0u, sampled: 2u, format: 0u);
+                        uint ptrImg = GetPointerType(ScUniformConstant, imgType);
+                        uint varId = AllocId();
+                        Emit(_types, 59, ptrImg, varId, ScUniformConstant);
+                        EmitName(varId, $"u{slot}");
+                        Decorate(varId, DecDescriptorSet, 0u);
+                        Decorate(varId, DecBinding, binding);
+                        res = new UavResource(uav, IsBufferSsbo: false, varId, imgType, sampledType, IsTypedBuffer: true);
                     }
                     else
                     {
@@ -707,6 +1175,20 @@ internal sealed class DxilToSpirVTranslator
                     _uavBySlot[(uav.Space, slot)] = res;
                 }
             }
+        }
+
+        private bool IsDynamicallyIndexedBinding(DxilResourceClass cls, uint space, uint lowerBound, uint rangeSize)
+        {
+            if (!_options.EnableDynamicDescriptorIndexing) return false;
+            foreach (var h in _handles.Values)
+            {
+                if (!h.IsDynamicBinding || h.ResourceClass != cls || h.Space != space) continue;
+                if (h.BaseLowerBound == lowerBound || (rangeSize == uint.MaxValue && h.BaseLowerBound >= lowerBound))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void ValidateResourceRange(DxilResourceDecl decl)
@@ -1950,6 +2432,15 @@ internal sealed class DxilToSpirVTranslator
                 }
             }
 
+            // Ensure dynamic descriptor handle index operands survive across basic blocks.
+            foreach (var h in _handles.Values)
+            {
+                if ((h.IsDynamicHeap || h.IsDynamicBinding) && h.IndexValueId >= 0 && defBlock.ContainsKey(h.IndexValueId))
+                {
+                    crossBlockUsed.Add(h.IndexValueId);
+                }
+            }
+
             foreach (int valId in crossBlockUsed)
             {
                 if (_handles.ContainsKey(valId) || _memVars.ContainsKey(valId)) continue;
@@ -2962,6 +3453,7 @@ internal sealed class DxilToSpirVTranslator
                 case 57:  // CreateHandle (tracked in PreScan)
                 case 216: // AnnotateHandle (tracked in PreScan)
                 case 217: // CreateHandleFromBinding (tracked in PreScan)
+                case 218: // CreateHandleFromHeap (tracked in PreScan)
                     return null;
 
                 // SM 6.0+ Subgroup intrinsics (SPIR-V 1.3 GroupNonUniform*)
@@ -2999,6 +3491,25 @@ internal sealed class DxilToSpirVTranslator
                     Emit(_funcBody, 335, _tBool, r, ConstU32(3u), pred);
                     return new SpvVal(r, SpvScalarKind.Bool, 1);
                 }
+                case 115: // WaveActiveAllEqual -> OpGroupNonUniformAllEqual (337)
+                {
+                    var val = EvalValue(inst.OperandValueIds[1]);
+                    uint r = AllocId();
+                    Emit(_funcBody, 337, _tBool, r, ConstU32(3u), val.Id);
+                    return new SpvVal(r, SpvScalarKind.Bool, 1);
+                }
+                case 116: // WaveActiveBallot -> OpGroupNonUniformBallot (338)
+                {
+                    uint pred = CoerceScalar(EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Bool);
+                    uint vec = AllocId();
+                    Emit(_funcBody, 338, _tUvec4, vec, ConstU32(3u), pred);
+                    var fields = new SpvVal[4];
+                    for (int c = 0; c < 4; c++)
+                    {
+                        fields[c] = new SpvVal(ExtractComp(_tUint, vec, (uint)c), SpvScalarKind.Uint, 32);
+                    }
+                    return new SpvVal(0u, SpvScalarKind.Uint, 32, IsAggregate: true, Fields: fields);
+                }
                 case 117: // WaveReadLaneAt -> OpGroupNonUniformShuffle (345)
                 {
                     var val = EvalValue(inst.OperandValueIds[1]);
@@ -3022,6 +3533,24 @@ internal sealed class DxilToSpirVTranslator
                     return EmitSubgroupBitOp(inst);
                 case 121: // WavePrefixOp(value, opKind, sop) -> ExclusiveScan (2)
                     return EmitSubgroupArithmeticOp(inst, groupOp: 2u);
+                case 122: // QuadReadLaneAt -> OpGroupNonUniformQuadBroadcast (365)
+                {
+                    var val = EvalValue(inst.OperandValueIds[1]);
+                    uint lane = CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
+                    uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _tFloat : val.ScalarKind == SpvScalarKind.Bool ? _tBool : _tUint;
+                    uint r = AllocId();
+                    Emit(_funcBody, 365, spvTy, r, ConstU32(3u), val.Id, lane);
+                    return new SpvVal(r, val.ScalarKind, val.BitWidth);
+                }
+                case 123: // QuadOp(value, op) -> OpGroupNonUniformQuadSwap (366)
+                {
+                    var val = EvalValue(inst.OperandValueIds[1]);
+                    uint dir = ConstU32((uint)Math.Clamp(GetConstantInt32(inst.OperandValueIds[2]), 0, 2));
+                    uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _tFloat : val.ScalarKind == SpvScalarKind.Bool ? _tBool : _tUint;
+                    uint r = AllocId();
+                    Emit(_funcBody, 366, spvTy, r, ConstU32(3u), val.Id, dir);
+                    return new SpvVal(r, val.ScalarKind, val.BitWidth);
+                }
 
                 case 4: // LoadInput(4, inputSigId, rowIndex, colIndex, gsVertexAxis)
                     return EmitLoadInput(inst, retTy);
@@ -3431,10 +3960,8 @@ internal sealed class DxilToSpirVTranslator
                 if (m == 0) isFloat = mIsFloat;
             }
 
-            var cb = ResolveCbHandle(inst.OperandValueIds[1]);
             uint regIndex = CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
-            uint vecPtr = AllocId();
-            Emit(_funcBody, 65, _tPtrUnifVec4, vecPtr, cb.VarId, _cInt0, regIndex);
+            uint vecPtr = EmitCbVec4Pointer(inst.OperandValueIds[1], regIndex);
             uint vec = AllocId();
             Emit(_funcBody, 61, _tVec4, vec, vecPtr);
 
@@ -3470,14 +3997,12 @@ internal sealed class DxilToSpirVTranslator
                 throw new NotSupportedException($"DXIL cbufferLoad unaligned byte offset {constByteOff} is not supported (requires 4-byte alignment).");
             }
 
-            var cb = ResolveCbHandle(inst.OperandValueIds[1]);
             uint byteOff = CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
             uint vecIdx = AllocId(); Emit(_funcBody, 194, _tUint, vecIdx, byteOff, ConstU32(4u));
             uint wordInVec = AllocId(); Emit(_funcBody, 194, _tUint, wordInVec, byteOff, ConstU32(2u));
             uint compIdx = AllocId(); Emit(_funcBody, 199, _tUint, compIdx, wordInVec, ConstU32(3u));
 
-            uint ptrF = AllocId();
-            Emit(_funcBody, 65, GetPointerType(ScUniform, _tFloat), ptrF, cb.VarId, _cInt0, vecIdx, compIdx);
+            uint ptrF = EmitCbFloatPointer(inst.OperandValueIds[1], vecIdx, compIdx);
             uint f = AllocId();
             Emit(_funcBody, 61, _tFloat, f, ptrF);
 
@@ -3491,26 +4016,27 @@ internal sealed class DxilToSpirVTranslator
 
         private SpvVal EmitTextureSample(LlvmInstruction inst, int dxOp, LlvmType retTy)
         {
-            var srv = ResolveSrvHandle(inst.OperandValueIds[1]);
-            var samp = ResolveSamplerHandle(inst.OperandValueIds[2]);
-            if (srv.IsBufferSsbo)
-            {
-                throw new InvalidDataException($"DXIL sample opcode {dxOp} cannot target buffer SRV '{srv.Decl.Name}'.");
-            }
             if (dxOp is 60 or 61 or 64 && _refl.Stage != DxbcShaderStage.Pixel)
             {
                 throw new NotSupportedException($"DXIL implicit-LOD texture sample (opcode {dxOp}) is only supported in Pixel shaders.");
             }
 
-            uint img = AllocId(); Emit(_funcBody, 61, srv.ImageTypeId, img, srv.VarId);
-            uint smp = AllocId(); Emit(_funcBody, 61, _tSampler, smp, samp.VarId);
-            uint combined = AllocId(); Emit(_funcBody, 86, srv.SampledImageTypeId, combined, img, smp);
+            LoadSampledTextureHandle(
+                inst.OperandValueIds[1],
+                out uint img,
+                out uint sampledImgTypeId,
+                out var texKind,
+                out uint sampledCompType,
+                out bool texNonUniform);
+            LoadSamplerHandle(inst.OperandValueIds[2], out uint smp, out bool smpNonUniform);
+            uint combined = AllocId(); Emit(_funcBody, 86, sampledImgTypeId, combined, img, smp);
+            if (texNonUniform || smpNonUniform) Decorate(combined, DecNonUniform);
 
-            uint coord = BuildSampleCoord(srv.Decl.Kind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5], inst.OperandValueIds[6]);
-            bool hasOffset = TryBuildConstTexOffset(srv.Decl.Kind, inst.OperandValueIds[7], inst.OperandValueIds[8], inst.OperandValueIds[9], out uint offsetId);
+            uint coord = BuildSampleCoord(texKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5], inst.OperandValueIds[6]);
+            bool hasOffset = TryBuildConstTexOffset(texKind, inst.OperandValueIds[7], inst.OperandValueIds[8], inst.OperandValueIds[9], out uint offsetId);
 
             bool isCmp = dxOp is 64 or 65;
-            uint resultVecType = isCmp ? _tFloat : Vec4ForComp(srv.SampledCompType);
+            uint resultVecType = isCmp ? _tFloat : Vec4ForComp(sampledCompType);
             uint sampledId = AllocId();
 
             var extraMask = 0u;
@@ -3536,8 +4062,8 @@ internal sealed class DxilToSpirVTranslator
                     break;
                 case 63: // SampleGrad
                 {
-                    uint ddx = BuildGradVector(srv.Decl.Kind, inst.OperandValueIds[10], inst.OperandValueIds[11], inst.OperandValueIds[12]);
-                    uint ddy = BuildGradVector(srv.Decl.Kind, inst.OperandValueIds[13], inst.OperandValueIds[14], inst.OperandValueIds[15]);
+                    uint ddx = BuildGradVector(texKind, inst.OperandValueIds[10], inst.OperandValueIds[11], inst.OperandValueIds[12]);
+                    uint ddy = BuildGradVector(texKind, inst.OperandValueIds[13], inst.OperandValueIds[14], inst.OperandValueIds[15]);
                     extraMask |= 0x04u;
                     extraOps.Add(ddx);
                     extraOps.Add(ddy);
@@ -3567,7 +4093,7 @@ internal sealed class DxilToSpirVTranslator
             {
                 return BuildResRetScalar(sampledId, retTy);
             }
-            return BuildResRetFromVec4(sampledId, srv.SampledCompType, retTy);
+            return BuildResRetFromVec4(sampledId, sampledCompType, retTy);
         }
 
         private void EmitSampleInstruction(uint spvOp, uint resType, uint resId, uint sampledImg, uint coord, uint drefId, uint imgMask, List<uint> imgOps)
@@ -3584,21 +4110,21 @@ internal sealed class DxilToSpirVTranslator
 
         private SpvVal EmitTextureGather(LlvmInstruction inst, bool isCmp, LlvmType retTy)
         {
-            var srv = ResolveSrvHandle(inst.OperandValueIds[1]);
-            var samp = ResolveSamplerHandle(inst.OperandValueIds[2]);
-            if (srv.IsBufferSsbo)
-            {
-                throw new InvalidDataException($"DXIL textureGather cannot target buffer SRV '{srv.Decl.Name}'.");
-            }
+            LoadSampledTextureHandle(
+                inst.OperandValueIds[1],
+                out uint img,
+                out uint sampledImgTypeId,
+                out var texKind,
+                out uint sampledCompType,
+                out bool texNonUniform);
+            LoadSamplerHandle(inst.OperandValueIds[2], out uint smp, out bool smpNonUniform);
+            uint combined = AllocId(); Emit(_funcBody, 86, sampledImgTypeId, combined, img, smp);
+            if (texNonUniform || smpNonUniform) Decorate(combined, DecNonUniform);
 
-            uint img = AllocId(); Emit(_funcBody, 61, srv.ImageTypeId, img, srv.VarId);
-            uint smp = AllocId(); Emit(_funcBody, 61, _tSampler, smp, samp.VarId);
-            uint combined = AllocId(); Emit(_funcBody, 86, srv.SampledImageTypeId, combined, img, smp);
+            uint coord = BuildSampleCoord(texKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5], inst.OperandValueIds[6]);
+            bool hasOffset = TryBuildConstTexOffset(texKind, inst.OperandValueIds[7], inst.OperandValueIds[8], -1, out uint offsetId);
 
-            uint coord = BuildSampleCoord(srv.Decl.Kind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5], inst.OperandValueIds[6]);
-            bool hasOffset = TryBuildConstTexOffset(srv.Decl.Kind, inst.OperandValueIds[7], inst.OperandValueIds[8], -1, out uint offsetId);
-
-            uint resultVecType = isCmp ? _tVec4 : Vec4ForComp(srv.SampledCompType);
+            uint resultVecType = isCmp ? _tVec4 : Vec4ForComp(sampledCompType);
             uint gatheredId = AllocId();
             var ops = new List<uint>(8) { resultVecType, gatheredId, combined, coord };
             if (isCmp)
@@ -3614,7 +4140,7 @@ internal sealed class DxilToSpirVTranslator
             ops.Add(compId);
             if (hasOffset) { ops.Add(0x08u); ops.Add(offsetId); }
             Emit(_funcBody, 96u, ops.ToArray()); // OpImageGather
-            return BuildResRetFromVec4(gatheredId, srv.SampledCompType, retTy);
+            return BuildResRetFromVec4(gatheredId, sampledCompType, retTy);
         }
 
         private SpvVal EmitTextureLoad(LlvmInstruction inst, LlvmType retTy)
@@ -3626,31 +4152,21 @@ internal sealed class DxilToSpirVTranslator
             }
             if (h.ResourceClass == DxilResourceClass.Uav)
             {
-                var uav = ResolveUavHandle(handleId);
-                if (uav.IsBufferSsbo)
-                {
-                    throw new InvalidDataException($"DXIL textureLoad cannot target buffer UAV '{uav.Decl.Name}'.");
-                }
-                uint img = AllocId(); Emit(_funcBody, 61, uav.ImageTypeId, img, uav.VarId);
-                uint coord = BuildIntCoord(uav.Decl.Kind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5]);
-                uint vecType = Vec4ForComp(uav.SampledCompType);
+                LoadStorageImageHandle(handleId, allowTypedBuffer: false, out uint img, out var uavKind, out uint uavCompType);
+                uint coord = BuildIntCoord(uavKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5]);
+                uint vecType = Vec4ForComp(uavCompType);
                 uint readVec = AllocId(); Emit(_funcBody, 98, vecType, readVec, img, coord); // OpImageRead
-                return BuildResRetFromVec4(readVec, uav.SampledCompType, retTy);
+                return BuildResRetFromVec4(readVec, uavCompType, retTy);
             }
 
-            var srv = ResolveSrvHandle(handleId);
-            if (srv.IsBufferSsbo)
-            {
-                throw new InvalidDataException($"DXIL textureLoad cannot target buffer SRV '{srv.Decl.Name}'.");
-            }
-            uint sImg = AllocId(); Emit(_funcBody, 61, srv.ImageTypeId, sImg, srv.VarId);
-            uint sCoord = BuildIntCoord(srv.Decl.Kind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5]);
-            uint sVecType = Vec4ForComp(srv.SampledCompType);
+            LoadSampledTextureHandle(handleId, out uint sImg, out _, out var srvKind, out uint srvCompType, out _);
+            uint sCoord = BuildIntCoord(srvKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5]);
+            uint sVecType = Vec4ForComp(srvCompType);
             uint fetched = AllocId();
 
-            bool isMs = srv.Decl.Kind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
+            bool isMs = srvKind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
             uint lodOrSample = BitcastToInt(CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
-            bool hasOffset = TryBuildConstTexOffset(srv.Decl.Kind, inst.OperandValueIds[6], inst.OperandValueIds[7], inst.OperandValueIds[8], out uint offsetId);
+            bool hasOffset = TryBuildConstTexOffset(srvKind, inst.OperandValueIds[6], inst.OperandValueIds[7], inst.OperandValueIds[8], out uint offsetId);
 
             uint mask = isMs ? 0x40u : 0x02u;
             var ops = new List<uint>(8) { sVecType, fetched, sImg, sCoord };
@@ -3660,36 +4176,60 @@ internal sealed class DxilToSpirVTranslator
             if (hasOffset) ops.Add(offsetId);
             if (isMs) ops.Add(lodOrSample);
             Emit(_funcBody, 95, ops.ToArray()); // OpImageFetch
-            return BuildResRetFromVec4(fetched, srv.SampledCompType, retTy);
+            return BuildResRetFromVec4(fetched, srvCompType, retTy);
         }
 
         private void EmitTextureStore(LlvmInstruction inst)
         {
-            var uav = ResolveUavHandle(inst.OperandValueIds[1]);
-            if (uav.IsBufferSsbo)
-            {
-                throw new InvalidDataException($"DXIL textureStore cannot target buffer UAV '{uav.Decl.Name}'.");
-            }
-            uint img = AllocId(); Emit(_funcBody, 61, uav.ImageTypeId, img, uav.VarId);
-            uint coord = BuildIntCoord(uav.Decl.Kind, inst.OperandValueIds[2], inst.OperandValueIds[3], inst.OperandValueIds[4]);
+            LoadStorageImageHandle(inst.OperandValueIds[1], allowTypedBuffer: false, out uint img, out var uavKind, out uint uavCompType);
+            uint coord = BuildIntCoord(uavKind, inst.OperandValueIds[2], inst.OperandValueIds[3], inst.OperandValueIds[4]);
 
             uint[] comps = new uint[4];
             for (int c = 0; c < 4; c++)
             {
                 var v = EvalValue(inst.OperandValueIds[5 + c]);
-                comps[c] = uav.SampledCompType == _tFloat
+                comps[c] = uavCompType == _tFloat
                     ? CoerceScalar(v, SpvScalarKind.Float)
-                    : (uav.SampledCompType == _tInt ? BitcastToInt(CoerceScalar(v, SpvScalarKind.Uint)) : CoerceScalar(v, SpvScalarKind.Uint));
+                    : (uavCompType == _tInt ? BitcastToInt(CoerceScalar(v, SpvScalarKind.Uint)) : CoerceScalar(v, SpvScalarKind.Uint));
             }
-            uint vecType = Vec4ForComp(uav.SampledCompType);
+            uint vecType = Vec4ForComp(uavCompType);
             uint texel = AllocId(); Emit(_funcBody, 80, vecType, texel, comps[0], comps[1], comps[2], comps[3]);
             Emit(_funcBody, 99, img, coord, texel); // OpImageWrite
         }
 
         private SpvVal EmitBufferLoad(LlvmInstruction inst, bool isRaw, LlvmType retTy)
         {
-            ResolveBufferHandle(inst.OperandValueIds[1], out uint ssboVarId, out DxilResourceDecl decl);
-            uint baseWordIdx = ComputeBufferWordIndex(decl, inst.OperandValueIds[2], inst.OperandValueIds[3]);
+            int handleId = inst.OperandValueIds[1];
+            if (!isRaw && TryLoadTypedBufferHandle(handleId, out uint tbImg, out uint tbCompType, out bool tbIsUav))
+            {
+                uint elemCoord = BitcastToInt(CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+                uint vecType = Vec4ForComp(tbCompType);
+                uint loadedVec = AllocId();
+                if (tbIsUav)
+                {
+                    AddCapability(CapStorageImageReadWithoutFormat);
+                    Emit(_funcBody, 98, vecType, loadedVec, tbImg, elemCoord); // OpImageRead
+                }
+                else
+                {
+                    Emit(_funcBody, 95, vecType, loadedVec, tbImg, elemCoord); // OpImageFetch (Dim=Buffer: no Lod)
+                }
+                return BuildResRetFromVec4(loadedVec, tbCompType, retTy);
+            }
+
+            ResolveSsboHandle(
+                handleId,
+                requireWritable: false,
+                defaultKind: isRaw ? DxilResourceKind.RawBuffer : DxilResourceKind.StructuredBuffer,
+                out uint ssboVarId,
+                out _,
+                out bool isDynArr,
+                out uint descIdx,
+                out bool isNonUniform,
+                out var bufKind,
+                out uint strideBytes);
+
+            uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[2], inst.OperandValueIds[3]);
             int mask = isRaw ? GetConstantInt32(inst.OperandValueIds[4]) : 0xF;
 
             bool isFloat = retTy.Kind == LlvmTypeKind.Struct && retTy.MemberTypeIds.Length > 0
@@ -3704,7 +4244,7 @@ internal sealed class DxilToSpirVTranslator
                     continue;
                 }
                 uint wordIdx = c == 0 ? baseWordIdx : AddUint(baseWordIdx, ConstU32((uint)c));
-                uint ptr = AllocId(); Emit(_funcBody, 65, _tPtrUnifUint, ptr, ssboVarId, _cInt0, wordIdx);
+                uint ptr = EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
                 uint word = AllocId(); Emit(_funcBody, 61, _tUint, word, ptr);
                 if (isFloat)
                 {
@@ -3722,13 +4262,50 @@ internal sealed class DxilToSpirVTranslator
 
         private void EmitBufferStore(LlvmInstruction inst, bool isRaw)
         {
-            var uav = ResolveUavHandle(inst.OperandValueIds[1]);
-            if (!uav.IsBufferSsbo)
-            {
-                throw new InvalidDataException($"DXIL bufferStore cannot target texture UAV '{uav.Decl.Name}'.");
-            }
-            uint baseWordIdx = ComputeBufferWordIndex(uav.Decl, inst.OperandValueIds[2], inst.OperandValueIds[3]);
+            int handleId = inst.OperandValueIds[1];
             int mask = GetConstantInt32(inst.OperandValueIds[8]);
+
+            if (!isRaw && TryLoadTypedBufferHandle(handleId, out uint tbImg, out uint tbCompType, out bool tbIsUav))
+            {
+                if (!tbIsUav)
+                {
+                    throw new InvalidDataException("DXIL bufferStore cannot target read-only typed buffer SRV.");
+                }
+                AddCapability(CapStorageImageWriteWithoutFormat);
+                uint elemCoord = BitcastToInt(CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+                uint zeroScalar = tbCompType == _tFloat ? _cFloat0 : (tbCompType == _tInt ? _cInt0 : _cUint0);
+                uint[] comps = new uint[4];
+                for (int c = 0; c < 4; c++)
+                {
+                    if ((mask & (1 << c)) == 0 || IsUndefValue(inst.OperandValueIds[4 + c]))
+                    {
+                        comps[c] = zeroScalar;
+                        continue;
+                    }
+                    var v = EvalValue(inst.OperandValueIds[4 + c]);
+                    comps[c] = tbCompType == _tFloat
+                        ? CoerceScalar(v, SpvScalarKind.Float)
+                        : (tbCompType == _tInt ? BitcastToInt(CoerceScalar(v, SpvScalarKind.Uint)) : CoerceScalar(v, SpvScalarKind.Uint));
+                }
+                uint vecType = Vec4ForComp(tbCompType);
+                uint texel = AllocId(); Emit(_funcBody, 80, vecType, texel, comps[0], comps[1], comps[2], comps[3]);
+                Emit(_funcBody, 99, tbImg, elemCoord, texel); // OpImageWrite
+                return;
+            }
+
+            ResolveSsboHandle(
+                handleId,
+                requireWritable: true,
+                defaultKind: isRaw ? DxilResourceKind.RawBuffer : DxilResourceKind.StructuredBuffer,
+                out uint ssboVarId,
+                out _,
+                out bool isDynArr,
+                out uint descIdx,
+                out bool isNonUniform,
+                out var bufKind,
+                out uint strideBytes);
+
+            uint baseWordIdx = ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[2], inst.OperandValueIds[3]);
 
             for (int c = 0; c < 4; c++)
             {
@@ -3736,56 +4313,134 @@ internal sealed class DxilToSpirVTranslator
                 var val = EvalValue(inst.OperandValueIds[4 + c]);
                 uint word = val.ScalarKind == SpvScalarKind.Float ? BitcastToUint(val.Id) : CoerceScalar(val, SpvScalarKind.Uint);
                 uint wordIdx = c == 0 ? baseWordIdx : AddUint(baseWordIdx, ConstU32((uint)c));
-                uint ptr = AllocId(); Emit(_funcBody, 65, _tPtrUnifUint, ptr, uav.VarId, _cInt0, wordIdx);
+                uint ptr = EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
                 Emit(_funcBody, 62, ptr, word);
             }
         }
 
         private SpvVal EmitGetDimensions(LlvmInstruction inst)
         {
-            var srv = ResolveSrvHandle(inst.OperandValueIds[1]);
-            if (srv.IsBufferSsbo)
+            int handleId = inst.OperandValueIds[1];
+            if (!_handles.TryGetValue(handleId, out var h))
             {
-                uint len = AllocId(); Emit(_funcBody, 68, _tUint, len, srv.VarId, 0u); // OpArrayLength
-                uint strideWords = Math.Max(1u, srv.Decl.StrideBytes / 4u);
-                uint elemCount = strideWords > 1 ? DivUint(len, ConstU32(strideWords)) : len;
+                throw new InvalidDataException($"DXIL getDimensions references unresolved handle %{handleId}.");
+            }
+
+            if (TryLoadTypedBufferHandle(handleId, out uint tbImg, out _, out _))
+            {
+                uint sizeVal = AllocId();
+                Emit(_funcBody, 104, _tUint, sizeVal, tbImg); // OpImageQuerySize
                 return new SpvVal(0u, SpvScalarKind.Uint, 32, IsAggregate: true, Fields:
                 [
-                    new SpvVal(elemCount, SpvScalarKind.Uint, 32),
+                    new SpvVal(sizeVal, SpvScalarKind.Uint, 32),
                     new SpvVal(_cUint0, SpvScalarKind.Uint, 32),
                     new SpvVal(_cUint0, SpvScalarKind.Uint, 32),
                     new SpvVal(_cUint0, SpvScalarKind.Uint, 32)
                 ]);
             }
-            uint img = AllocId(); Emit(_funcBody, 61, srv.ImageTypeId, img, srv.VarId);
-            bool isMs = srv.Decl.Kind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
-            int comps = srv.Decl.Kind switch
+
+            bool isBufferKind = h.KindHint is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer;
+            if (!isBufferKind && !h.IsDynamicHeap && !h.IsDynamicBinding)
+            {
+                if (h.ResourceClass == DxilResourceClass.Srv && ResolveSrvHandle(handleId).IsBufferSsbo) isBufferKind = true;
+                else if (h.ResourceClass == DxilResourceClass.Uav && ResolveUavHandle(handleId).IsBufferSsbo) isBufferKind = true;
+            }
+
+            if (isBufferKind)
+            {
+                ResolveSsboHandle(
+                    handleId,
+                    requireWritable: false,
+                    defaultKind: h.KindHint is DxilResourceKind.RawBuffer ? DxilResourceKind.RawBuffer : DxilResourceKind.StructuredBuffer,
+                    out uint ssboVarId,
+                    out uint structTypeId,
+                    out bool isDynArr,
+                    out uint descIdx,
+                    out bool isNonUniform,
+                    out var bufKind,
+                    out uint strideBytes);
+
+                uint structPtr = ssboVarId;
+                if (isDynArr)
+                {
+                    structPtr = AllocId();
+                    Emit(_funcBody, 65, GetPointerType(ScUniform, structTypeId), structPtr, ssboVarId, descIdx);
+                    if (isNonUniform) Decorate(structPtr, DecNonUniform);
+                }
+                uint len = AllocId(); Emit(_funcBody, 68, _tUint, len, structPtr, 0u); // OpArrayLength
+                uint elemCount;
+                uint secondField;
+                if (bufKind == DxilResourceKind.RawBuffer)
+                {
+                    elemCount = MulUint(len, ConstU32(4u));
+                    secondField = _cUint0;
+                }
+                else
+                {
+                    uint strideWords = Math.Max(1u, strideBytes / 4u);
+                    elemCount = strideWords > 1 ? DivUint(len, ConstU32(strideWords)) : len;
+                    secondField = ConstU32(Math.Max(4u, strideBytes));
+                }
+                return new SpvVal(0u, SpvScalarKind.Uint, 32, IsAggregate: true, Fields:
+                [
+                    new SpvVal(elemCount, SpvScalarKind.Uint, 32),
+                    new SpvVal(secondField, SpvScalarKind.Uint, 32),
+                    new SpvVal(_cUint0, SpvScalarKind.Uint, 32),
+                    new SpvVal(_cUint0, SpvScalarKind.Uint, 32)
+                ]);
+            }
+
+            uint img;
+            DxilResourceKind texKind;
+            bool isStorageUav = h.ResourceClass == DxilResourceClass.Uav;
+            if (isStorageUav)
+            {
+                LoadStorageImageHandle(handleId, allowTypedBuffer: false, out img, out texKind, out _);
+            }
+            else
+            {
+                LoadSampledTextureHandle(handleId, out img, out _, out texKind, out _, out _);
+            }
+
+            bool isMs = texKind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
+            int comps = texKind switch
             {
                 DxilResourceKind.Texture1D => 1,
                 DxilResourceKind.Texture1DArray or DxilResourceKind.Texture2D or DxilResourceKind.Texture2DMS or DxilResourceKind.TextureCube => 2,
                 _ => 3
             };
             uint sizeType = comps switch { 1 => _tUint, 2 => _tUvec2, _ => _tUvec3 };
-            uint sizeVal = AllocId();
-            if (isMs)
+            uint texSizeVal = AllocId();
+            if (isStorageUav || isMs)
             {
-                Emit(_funcBody, 104, sizeType, sizeVal, img); // OpImageQuerySize
+                Emit(_funcBody, 104, sizeType, texSizeVal, img); // OpImageQuerySize
             }
             else
             {
-                uint mip = BitcastToInt(CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
-                Emit(_funcBody, 103, sizeType, sizeVal, img, mip); // OpImageQuerySizeLod
+                uint mip = IsUndefValue(inst.OperandValueIds[2])
+                    ? _cInt0
+                    : BitcastToInt(CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+                Emit(_funcBody, 103, sizeType, texSizeVal, img, mip); // OpImageQuerySizeLod
             }
-            uint levels = AllocId();
-            Emit(_funcBody, isMs ? 106u : 105u, _tUint, levels, img); // OpImageQuerySamples / OpImageQueryLevels
 
-            uint w = comps == 1 ? sizeVal : ExtractComp(_tUint, sizeVal, 0u);
-            uint h = comps >= 2 ? ExtractComp(_tUint, sizeVal, 1u) : _cUint0;
-            uint d = comps >= 3 ? ExtractComp(_tUint, sizeVal, 2u) : _cUint0;
+            uint levels;
+            if (isStorageUav)
+            {
+                levels = _cUint1;
+            }
+            else
+            {
+                levels = AllocId();
+                Emit(_funcBody, isMs ? 106u : 105u, _tUint, levels, img); // OpImageQuerySamples / OpImageQueryLevels
+            }
+
+            uint w = comps == 1 ? texSizeVal : ExtractComp(_tUint, texSizeVal, 0u);
+            uint hDim = comps >= 2 ? ExtractComp(_tUint, texSizeVal, 1u) : _cUint0;
+            uint d = comps >= 3 ? ExtractComp(_tUint, texSizeVal, 2u) : _cUint0;
             return new SpvVal(0u, SpvScalarKind.Uint, 32, IsAggregate: true, Fields:
             [
                 new SpvVal(w, SpvScalarKind.Uint, 32),
-                new SpvVal(h, SpvScalarKind.Uint, 32),
+                new SpvVal(hDim, SpvScalarKind.Uint, 32),
                 new SpvVal(d, SpvScalarKind.Uint, 32),
                 new SpvVal(levels, SpvScalarKind.Uint, 32)
             ]);
@@ -3793,16 +4448,23 @@ internal sealed class DxilToSpirVTranslator
 
         private SpvVal EmitAtomicBinOp(LlvmInstruction inst)
         {
-            var uav = ResolveUavHandle(inst.OperandValueIds[1]);
-            if (!uav.IsBufferSsbo)
-            {
-                throw new NotSupportedException($"DXIL atomicBinOp on texture UAV '{uav.Decl.Name}' is not supported.");
-            }
+            ResolveSsboHandle(
+                inst.OperandValueIds[1],
+                requireWritable: true,
+                defaultKind: DxilResourceKind.StructuredBuffer,
+                out uint ssboVarId,
+                out _,
+                out bool isDynArr,
+                out uint descIdx,
+                out bool isNonUniform,
+                out var bufKind,
+                out uint strideBytes);
+
             int atomicOp = GetConstantInt32(inst.OperandValueIds[2]);
-            uint wordIdx = ComputeBufferWordIndex(uav.Decl, inst.OperandValueIds[3], inst.OperandValueIds[4]);
+            uint wordIdx = ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[3], inst.OperandValueIds[4]);
             uint val = CoerceScalar(EvalValue(inst.OperandValueIds[6]), SpvScalarKind.Uint);
 
-            uint ptr = AllocId(); Emit(_funcBody, 65, _tPtrUnifUint, ptr, uav.VarId, _cInt0, wordIdx);
+            uint ptr = EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
             uint spvOp = atomicOp switch
             {
                 0 => 234u, // Add -> OpAtomicIAdd
@@ -3823,15 +4485,22 @@ internal sealed class DxilToSpirVTranslator
 
         private SpvVal EmitAtomicCompareExchange(LlvmInstruction inst)
         {
-            var uav = ResolveUavHandle(inst.OperandValueIds[1]);
-            if (!uav.IsBufferSsbo)
-            {
-                throw new NotSupportedException($"DXIL atomicCompareExchange on texture UAV '{uav.Decl.Name}' is not supported.");
-            }
-            uint wordIdx = ComputeBufferWordIndex(uav.Decl, inst.OperandValueIds[2], inst.OperandValueIds[3]);
+            ResolveSsboHandle(
+                inst.OperandValueIds[1],
+                requireWritable: true,
+                defaultKind: DxilResourceKind.StructuredBuffer,
+                out uint ssboVarId,
+                out _,
+                out bool isDynArr,
+                out uint descIdx,
+                out bool isNonUniform,
+                out var bufKind,
+                out uint strideBytes);
+
+            uint wordIdx = ComputeBufferWordIndex(bufKind, strideBytes, inst.OperandValueIds[2], inst.OperandValueIds[3]);
             uint cmpVal = CoerceScalar(EvalValue(inst.OperandValueIds[5]), SpvScalarKind.Uint);
             uint newVal = CoerceScalar(EvalValue(inst.OperandValueIds[6]), SpvScalarKind.Uint);
-            uint ptr = AllocId(); Emit(_funcBody, 65, _tPtrUnifUint, ptr, uav.VarId, _cInt0, wordIdx);
+            uint ptr = EmitSsboWordPointer(ssboVarId, isDynArr, descIdx, isNonUniform, wordIdx);
             uint res = AllocId();
             Emit(_funcBody, 230, _tUint, res, ptr, ConstU32(1u), _cUint0, _cUint0, newVal, cmpVal);
             return new SpvVal(res, SpvScalarKind.Uint, 32);
@@ -3935,17 +4604,17 @@ internal sealed class DxilToSpirVTranslator
 
         // Resource, Coordinate, Type & SPIR-V Binary Helpers
 
-        private uint ComputeBufferWordIndex(DxilResourceDecl decl, int coord0ValId, int coord1ValId)
+        private uint ComputeBufferWordIndex(DxilResourceKind kind, uint strideBytes, int coord0ValId, int coord1ValId)
         {
             uint c0 = CoerceScalar(EvalValue(coord0ValId), SpvScalarKind.Uint);
-            if (decl.Kind == DxilResourceKind.RawBuffer)
+            if (kind == DxilResourceKind.RawBuffer)
             {
                 uint word = AllocId(); Emit(_funcBody, 194, _tUint, word, c0, ConstU32(2u));
                 return word;
             }
-            if (decl.Kind == DxilResourceKind.StructuredBuffer)
+            if (kind == DxilResourceKind.StructuredBuffer)
             {
-                uint strideWords = Math.Max(1u, decl.StrideBytes / 4u);
+                uint strideWords = Math.Max(1u, strideBytes / 4u);
                 uint elemBase = strideWords == 1 ? c0 : MulUint(c0, ConstU32(strideWords));
                 if (!IsUndefValue(coord1ValId))
                 {
@@ -3955,7 +4624,7 @@ internal sealed class DxilToSpirVTranslator
                 }
                 return elemBase;
             }
-            throw new NotSupportedException($"Unsupported DXIL buffer resource kind '{decl.Kind}' in buffer addressing.");
+            throw new NotSupportedException($"Unsupported DXIL buffer resource kind '{kind}' in buffer addressing.");
         }
 
         private uint BuildSampleCoord(DxilResourceKind kind, int c0Id, int c1Id, int c2Id, int c3Id)
@@ -4073,6 +4742,490 @@ internal sealed class DxilToSpirVTranslator
             return new SpvVal(0u, SpvScalarKind.Float, 32, IsAggregate: true, Fields: fields);
         }
 
+        private void EnsureDescriptorIndexingSupport(DxilResourceClass cls, DxilResourceKind kind, bool nonUniform)
+        {
+            AddExtension("SPV_EXT_descriptor_indexing");
+            AddCapability(CapRuntimeDescriptorArray);
+            if (nonUniform)
+            {
+                AddCapability(CapShaderNonUniform);
+            }
+
+            switch (cls)
+            {
+                case DxilResourceClass.CBuffer:
+                    AddCapability(CapUniformBufferArrayDynamicIndexing);
+                    if (nonUniform) AddCapability(CapUniformBufferArrayNonUniformIndexing);
+                    break;
+                case DxilResourceClass.Sampler:
+                    AddCapability(CapSampledImageArrayDynamicIndexing);
+                    if (nonUniform) AddCapability(CapSampledImageArrayNonUniformIndexing);
+                    break;
+                case DxilResourceClass.Srv:
+                    if (kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer)
+                    {
+                        AddCapability(CapStorageBufferArrayDynamicIndexing);
+                        if (nonUniform) AddCapability(CapStorageBufferArrayNonUniformIndexing);
+                    }
+                    else if (kind == DxilResourceKind.TypedBuffer)
+                    {
+                        AddCapability(CapSampledBuffer);
+                        AddCapability(CapUniformTexelBufferArrayDynamicIndexing);
+                        if (nonUniform) AddCapability(CapUniformTexelBufferArrayNonUniformIndexing);
+                    }
+                    else
+                    {
+                        AddCapability(CapSampledImageArrayDynamicIndexing);
+                        if (nonUniform) AddCapability(CapSampledImageArrayNonUniformIndexing);
+                    }
+                    break;
+                case DxilResourceClass.Uav:
+                    if (kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer)
+                    {
+                        AddCapability(CapStorageBufferArrayDynamicIndexing);
+                        if (nonUniform) AddCapability(CapStorageBufferArrayNonUniformIndexing);
+                    }
+                    else if (kind == DxilResourceKind.TypedBuffer)
+                    {
+                        AddCapability(CapImageBuffer);
+                        AddCapability(CapStorageTexelBufferArrayDynamicIndexing);
+                        if (nonUniform) AddCapability(CapStorageTexelBufferArrayNonUniformIndexing);
+                    }
+                    else
+                    {
+                        AddCapability(CapStorageImageArrayDynamicIndexing);
+                        if (nonUniform) AddCapability(CapStorageImageArrayNonUniformIndexing);
+                    }
+                    break;
+            }
+        }
+
+        private uint GetRuntimeArrayType(uint elemType)
+        {
+            if (_runtimeArrTypes.TryGetValue(elemType, out uint id)) return id;
+            id = AllocId();
+            Emit(_types, 29, id, elemType);
+            _runtimeArrTypes[elemType] = id;
+            return id;
+        }
+
+        private uint ComputeDynamicDescriptorIndex(ResolvedHandle h)
+        {
+            uint rawIdx = h.IndexValueId >= 0
+                ? CoerceScalar(EvalValue(h.IndexValueId), SpvScalarKind.Uint)
+                : ConstU32(h.Slot);
+            if (h.IsDynamicBinding && h.BaseLowerBound > 0)
+            {
+                uint sub = AllocId();
+                Emit(_funcBody, 130, _tUint, sub, rawIdx, ConstU32(h.BaseLowerBound));
+                rawIdx = sub;
+            }
+            if (h.IsNonUniform)
+            {
+                uint copy = AllocId();
+                Emit(_funcBody, 83, _tUint, copy, rawIdx); // OpCopyObject so NonUniform never decorates a shared constant
+                Decorate(copy, DecNonUniform);
+                return copy;
+            }
+            return rawIdx;
+        }
+
+        private (uint Set, uint Binding) ComputeDynamicDescriptorBinding(ResolvedHandle h, DxilResourceKind kind, uint sampledCompType, bool isStorage)
+        {
+            if (h.IsDynamicHeap)
+            {
+                if (h.IsSamplerHeap || h.ResourceClass == DxilResourceClass.Sampler)
+                {
+                    return (2u, 0u);
+                }
+                uint compSlot = sampledCompType == _tInt ? 1u : (sampledCompType == _tUint ? 2u : 0u);
+                if (h.ResourceClass == DxilResourceClass.CBuffer) return (1u, 0u);
+                if (kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer)
+                {
+                    return (1u, isStorage ? 2u : 1u);
+                }
+                uint baseOff = isStorage ? 128u : 16u;
+                return (1u, baseOff + (uint)kind * 4u + compSlot);
+            }
+
+            int bank = h.ResourceClass switch
+            {
+                DxilResourceClass.CBuffer => 0,
+                DxilResourceClass.Srv => 1,
+                DxilResourceClass.Sampler => 2,
+                DxilResourceClass.Uav => 3,
+                _ => 1
+            };
+            return (0u, (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, bank, checked((int)h.BaseLowerBound)));
+        }
+
+        private uint GetOrCreateDynamicImageArray(ResolvedHandle h, DxilResourceKind kind, uint sampledCompType, uint imgTypeId, bool isStorage)
+        {
+            var (set, binding) = ComputeDynamicDescriptorBinding(h, kind, sampledCompType, isStorage);
+            var key = (set, binding, imgTypeId, isStorage);
+            if (_dynamicImageArrays.TryGetValue(key, out uint varId)) return varId;
+
+            uint rtArr = GetRuntimeArrayType(imgTypeId);
+            uint ptrRtArr = GetPointerType(ScUniformConstant, rtArr);
+            varId = AllocId();
+            Emit(_types, 59, ptrRtArr, varId, ScUniformConstant);
+            EmitName(varId, h.IsDynamicHeap ? $"heap_{(isStorage ? "uav" : "srv")}_{kind}" : $"dyn_{(isStorage ? "u" : "t")}{h.BaseLowerBound}");
+            Decorate(varId, DecDescriptorSet, set);
+            Decorate(varId, DecBinding, binding);
+            _dynamicImageArrays[key] = varId;
+            return varId;
+        }
+
+        private uint GetOrCreateDynamicSamplerArray(ResolvedHandle h)
+        {
+            var (set, binding) = ComputeDynamicDescriptorBinding(h, DxilResourceKind.Sampler, 0u, isStorage: false);
+            var key = (set, binding);
+            if (_dynamicSamplerArrays.TryGetValue(key, out uint varId)) return varId;
+
+            uint rtArr = GetRuntimeArrayType(_tSampler);
+            uint ptrRtArr = GetPointerType(ScUniformConstant, rtArr);
+            varId = AllocId();
+            Emit(_types, 59, ptrRtArr, varId, ScUniformConstant);
+            EmitName(varId, h.IsDynamicHeap ? "heap_samplers" : $"dyn_s{h.BaseLowerBound}");
+            Decorate(varId, DecDescriptorSet, set);
+            Decorate(varId, DecBinding, binding);
+            _dynamicSamplerArrays[key] = varId;
+            return varId;
+        }
+
+        private (uint VarId, uint StructTypeId) GetOrCreateDynamicSsboArray(ResolvedHandle h, bool nonWritable)
+        {
+            var (set, binding) = ComputeDynamicDescriptorBinding(h, DxilResourceKind.StructuredBuffer, _tUint, isStorage: !nonWritable);
+            var key = (set, binding, nonWritable);
+            if (_dynamicSsboArrays.TryGetValue(key, out var cached)) return cached;
+
+            uint innerRtArr = AllocId();
+            Emit(_types, 29, innerRtArr, _tUint);
+            Decorate(innerRtArr, DecArrayStride, 4u);
+            uint ssboStruct = AllocId();
+            Emit(_types, 30, ssboStruct, innerRtArr);
+            Decorate(ssboStruct, DecBufferBlock);
+            MemberDecorate(ssboStruct, 0u, DecOffset, 0u);
+            if (nonWritable) MemberDecorate(ssboStruct, 0u, DecNonWritable);
+
+            uint outerRtArr = GetRuntimeArrayType(ssboStruct);
+            uint ptrOuter = GetPointerType(ScUniform, outerRtArr);
+            uint varId = AllocId();
+            Emit(_types, 59, ptrOuter, varId, ScUniform);
+            EmitName(varId, h.IsDynamicHeap ? (nonWritable ? "heap_srv_buf" : "heap_uav_buf") : $"dyn_{(nonWritable ? "t" : "u")}{h.BaseLowerBound}_buf");
+            Decorate(varId, DecDescriptorSet, set);
+            Decorate(varId, DecBinding, binding);
+            var created = (varId, ssboStruct);
+            _dynamicSsboArrays[key] = created;
+            return created;
+        }
+
+        private (uint VarId, uint StructTypeId) GetOrCreateDynamicUboArray(ResolvedHandle h)
+        {
+            var (set, binding) = ComputeDynamicDescriptorBinding(h, DxilResourceKind.CBuffer, 0u, isStorage: false);
+            var key = (set, binding);
+            if (_dynamicUboArrays.TryGetValue(key, out var cached)) return cached;
+
+            uint vec4Count = h.SizeBytesHint > 0 ? Math.Max(1u, (h.SizeBytesHint + 15u) / 16u) : 4096u;
+            uint arrType = GetArrayType(_tVec4, vec4Count, arrayStride: 16u);
+            uint uboStruct = AllocId();
+            Emit(_types, 30, uboStruct, arrType);
+            Decorate(uboStruct, DecBlock);
+            MemberDecorate(uboStruct, 0u, DecOffset, 0u);
+
+            uint outerRtArr = GetRuntimeArrayType(uboStruct);
+            uint ptrOuter = GetPointerType(ScUniform, outerRtArr);
+            uint varId = AllocId();
+            Emit(_types, 59, ptrOuter, varId, ScUniform);
+            EmitName(varId, h.IsDynamicHeap ? "heap_cbv" : $"dyn_cb{h.BaseLowerBound}");
+            Decorate(varId, DecDescriptorSet, set);
+            Decorate(varId, DecBinding, binding);
+            var created = (varId, uboStruct);
+            _dynamicUboArrays[key] = created;
+            return created;
+        }
+
+        private uint EmitCbVec4Pointer(int handleValId, uint regIndex)
+        {
+            if (!_handles.TryGetValue(handleValId, out var h) || h.ResourceClass != DxilResourceClass.CBuffer)
+                throw new InvalidDataException($"DXIL CBV operation references invalid handle %{handleValId}.");
+            if (h.IsDynamicHeap || h.IsDynamicBinding)
+            {
+                EnsureDescriptorIndexingSupport(DxilResourceClass.CBuffer, DxilResourceKind.CBuffer, h.IsNonUniform);
+                var (arrVarId, _) = GetOrCreateDynamicUboArray(h);
+                uint descIdx = ComputeDynamicDescriptorIndex(h);
+                uint ptr = AllocId();
+                Emit(_funcBody, 65, _tPtrUnifVec4, ptr, arrVarId, descIdx, _cInt0, regIndex);
+                if (h.IsNonUniform) Decorate(ptr, DecNonUniform);
+                return ptr;
+            }
+            var cb = ResolveCbHandle(handleValId);
+            uint staticPtr = AllocId();
+            Emit(_funcBody, 65, _tPtrUnifVec4, staticPtr, cb.VarId, _cInt0, regIndex);
+            return staticPtr;
+        }
+
+        private uint EmitCbFloatPointer(int handleValId, uint vecIdx, uint compIdx)
+        {
+            if (!_handles.TryGetValue(handleValId, out var h) || h.ResourceClass != DxilResourceClass.CBuffer)
+                throw new InvalidDataException($"DXIL CBV operation references invalid handle %{handleValId}.");
+            uint ptrFloatTy = GetPointerType(ScUniform, _tFloat);
+            if (h.IsDynamicHeap || h.IsDynamicBinding)
+            {
+                EnsureDescriptorIndexingSupport(DxilResourceClass.CBuffer, DxilResourceKind.CBuffer, h.IsNonUniform);
+                var (arrVarId, _) = GetOrCreateDynamicUboArray(h);
+                uint descIdx = ComputeDynamicDescriptorIndex(h);
+                uint ptr = AllocId();
+                Emit(_funcBody, 65, ptrFloatTy, ptr, arrVarId, descIdx, _cInt0, vecIdx, compIdx);
+                if (h.IsNonUniform) Decorate(ptr, DecNonUniform);
+                return ptr;
+            }
+            var cb = ResolveCbHandle(handleValId);
+            uint staticPtr = AllocId();
+            Emit(_funcBody, 65, ptrFloatTy, staticPtr, cb.VarId, _cInt0, vecIdx, compIdx);
+            return staticPtr;
+        }
+
+        private void LoadSampledTextureHandle(
+            int handleValId,
+            out uint imgId,
+            out uint sampledImgTypeId,
+            out DxilResourceKind kind,
+            out uint sampledCompType,
+            out bool isNonUniform)
+        {
+            if (!_handles.TryGetValue(handleValId, out var h) || h.ResourceClass != DxilResourceClass.Srv)
+                throw new InvalidDataException($"DXIL SRV texture operation references invalid handle %{handleValId}.");
+
+            if (h.IsDynamicHeap || h.IsDynamicBinding)
+            {
+                kind = h.KindHint != DxilResourceKind.Invalid ? h.KindHint : DxilResourceKind.Texture2D;
+                if (kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer or DxilResourceKind.TypedBuffer)
+                    throw new InvalidDataException($"DXIL texture operation cannot target dynamic buffer kind '{kind}'.");
+                EnsureDescriptorIndexingSupport(DxilResourceClass.Srv, kind, h.IsNonUniform);
+                var (dim, arrayed, ms) = MapImageDimension(kind, isStorage: false);
+                sampledCompType = MapComponentSpvType(h.CompHint);
+                uint imgType = GetImageType(sampledCompType, dim, depth: 0u, arrayed, ms, sampled: 1u, format: 0u);
+                sampledImgTypeId = GetSampledImageType(imgType);
+                uint arrVarId = GetOrCreateDynamicImageArray(h, kind, sampledCompType, imgType, isStorage: false);
+                uint descIdx = ComputeDynamicDescriptorIndex(h);
+                uint ptrImg = AllocId();
+                Emit(_funcBody, 65, GetPointerType(ScUniformConstant, imgType), ptrImg, arrVarId, descIdx);
+                if (h.IsNonUniform) Decorate(ptrImg, DecNonUniform);
+                imgId = AllocId();
+                Emit(_funcBody, 61, imgType, imgId, ptrImg);
+                if (h.IsNonUniform) Decorate(imgId, DecNonUniform);
+                isNonUniform = h.IsNonUniform;
+                return;
+            }
+
+            var srv = ResolveSrvHandle(handleValId);
+            if (srv.IsBufferSsbo || srv.IsTypedBuffer)
+                throw new InvalidDataException($"DXIL texture operation cannot target buffer SRV '{srv.Decl.Name}'.");
+            imgId = AllocId();
+            Emit(_funcBody, 61, srv.ImageTypeId, imgId, srv.VarId);
+            sampledImgTypeId = srv.SampledImageTypeId;
+            kind = srv.Decl.Kind;
+            sampledCompType = srv.SampledCompType;
+            isNonUniform = false;
+        }
+
+        private void LoadSamplerHandle(int handleValId, out uint smpId, out bool isNonUniform)
+        {
+            if (!_handles.TryGetValue(handleValId, out var h) || h.ResourceClass != DxilResourceClass.Sampler)
+                throw new InvalidDataException($"DXIL sampler operation references invalid handle %{handleValId}.");
+
+            if (h.IsDynamicHeap || h.IsDynamicBinding)
+            {
+                EnsureDescriptorIndexingSupport(DxilResourceClass.Sampler, DxilResourceKind.Sampler, h.IsNonUniform);
+                uint arrVarId = GetOrCreateDynamicSamplerArray(h);
+                uint descIdx = ComputeDynamicDescriptorIndex(h);
+                uint ptrSmp = AllocId();
+                Emit(_funcBody, 65, _tPtrUnifSampler, ptrSmp, arrVarId, descIdx);
+                if (h.IsNonUniform) Decorate(ptrSmp, DecNonUniform);
+                smpId = AllocId();
+                Emit(_funcBody, 61, _tSampler, smpId, ptrSmp);
+                if (h.IsNonUniform) Decorate(smpId, DecNonUniform);
+                isNonUniform = h.IsNonUniform;
+                return;
+            }
+
+            var samp = ResolveSamplerHandle(handleValId);
+            smpId = AllocId();
+            Emit(_funcBody, 61, _tSampler, smpId, samp.VarId);
+            isNonUniform = false;
+        }
+
+        private void LoadStorageImageHandle(
+            int handleValId,
+            bool allowTypedBuffer,
+            out uint imgId,
+            out DxilResourceKind kind,
+            out uint sampledCompType)
+        {
+            if (!_handles.TryGetValue(handleValId, out var h) || h.ResourceClass != DxilResourceClass.Uav)
+                throw new InvalidDataException($"DXIL UAV image operation references invalid handle %{handleValId}.");
+
+            if (h.IsDynamicHeap || h.IsDynamicBinding)
+            {
+                kind = h.KindHint != DxilResourceKind.Invalid ? h.KindHint : DxilResourceKind.Texture2D;
+                if (kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer || (!allowTypedBuffer && kind == DxilResourceKind.TypedBuffer))
+                    throw new InvalidDataException($"DXIL UAV texture operation cannot target dynamic buffer kind '{kind}'.");
+                EnsureDescriptorIndexingSupport(DxilResourceClass.Uav, kind, h.IsNonUniform);
+                sampledCompType = MapComponentSpvType(h.CompHint);
+                uint imgType;
+                if (kind == DxilResourceKind.TypedBuffer)
+                {
+                    AddCapability(CapImageBuffer);
+                    imgType = GetImageType(sampledCompType, dim: 5u, depth: 0u, arrayed: 0u, ms: 0u, sampled: 2u, format: 0u);
+                }
+                else
+                {
+                    var (dim, arrayed, ms) = MapImageDimension(kind, isStorage: true);
+                    imgType = GetImageType(sampledCompType, dim, depth: 0u, arrayed, ms, sampled: 2u, format: 0u);
+                }
+                uint arrVarId = GetOrCreateDynamicImageArray(h, kind, sampledCompType, imgType, isStorage: true);
+                uint descIdx = ComputeDynamicDescriptorIndex(h);
+                uint ptrImg = AllocId();
+                Emit(_funcBody, 65, GetPointerType(ScUniformConstant, imgType), ptrImg, arrVarId, descIdx);
+                if (h.IsNonUniform) Decorate(ptrImg, DecNonUniform);
+                imgId = AllocId();
+                Emit(_funcBody, 61, imgType, imgId, ptrImg);
+                if (h.IsNonUniform) Decorate(imgId, DecNonUniform);
+                return;
+            }
+
+            var uav = ResolveUavHandle(handleValId);
+            if (uav.IsBufferSsbo || (!allowTypedBuffer && uav.IsTypedBuffer))
+                throw new InvalidDataException($"DXIL UAV texture operation cannot target buffer UAV '{uav.Decl.Name}'.");
+            imgId = AllocId();
+            Emit(_funcBody, 61, uav.ImageTypeId, imgId, uav.VarId);
+            kind = uav.Decl.Kind;
+            sampledCompType = uav.SampledCompType;
+        }
+
+        private bool TryLoadTypedBufferHandle(int handleValId, out uint imgId, out uint sampledCompType, out bool isUav)
+        {
+            imgId = 0u;
+            sampledCompType = _tFloat;
+            isUav = false;
+            if (!_handles.TryGetValue(handleValId, out var h)) return false;
+
+            if (h.IsDynamicHeap || h.IsDynamicBinding)
+            {
+                if (h.KindHint != DxilResourceKind.TypedBuffer) return false;
+                if (!_options.EnableTypedBuffers)
+                {
+                    throw new NotSupportedException("DXIL typed buffer (Buffer<T> / RWBuffer<T>) requires typed buffer translation support.");
+                }
+                isUav = h.ResourceClass == DxilResourceClass.Uav;
+                EnsureDescriptorIndexingSupport(h.ResourceClass, DxilResourceKind.TypedBuffer, h.IsNonUniform);
+                AddCapability(isUav ? CapImageBuffer : CapSampledBuffer);
+                sampledCompType = MapComponentSpvType(h.CompHint);
+                uint imgType = GetImageType(sampledCompType, dim: 5u, depth: 0u, arrayed: 0u, ms: 0u, sampled: isUav ? 2u : 1u, format: 0u);
+                uint arrVarId = GetOrCreateDynamicImageArray(h, DxilResourceKind.TypedBuffer, sampledCompType, imgType, isStorage: isUav);
+                uint descIdx = ComputeDynamicDescriptorIndex(h);
+                uint ptrImg = AllocId();
+                Emit(_funcBody, 65, GetPointerType(ScUniformConstant, imgType), ptrImg, arrVarId, descIdx);
+                if (h.IsNonUniform) Decorate(ptrImg, DecNonUniform);
+                imgId = AllocId();
+                Emit(_funcBody, 61, imgType, imgId, ptrImg);
+                if (h.IsNonUniform) Decorate(imgId, DecNonUniform);
+                return true;
+            }
+
+            if (h.ResourceClass == DxilResourceClass.Uav)
+            {
+                var uav = ResolveUavHandle(handleValId);
+                if (!uav.IsTypedBuffer) return false;
+                imgId = AllocId();
+                Emit(_funcBody, 61, uav.ImageTypeId, imgId, uav.VarId);
+                sampledCompType = uav.SampledCompType;
+                isUav = true;
+                return true;
+            }
+            if (h.ResourceClass == DxilResourceClass.Srv)
+            {
+                var srv = ResolveSrvHandle(handleValId);
+                if (!srv.IsTypedBuffer) return false;
+                imgId = AllocId();
+                Emit(_funcBody, 61, srv.ImageTypeId, imgId, srv.VarId);
+                sampledCompType = srv.SampledCompType;
+                isUav = false;
+                return true;
+            }
+            return false;
+        }
+
+        private void ResolveSsboHandle(
+            int handleValId,
+            bool requireWritable,
+            DxilResourceKind defaultKind,
+            out uint ssboVarId,
+            out uint structTypeId,
+            out bool isDynamicArray,
+            out uint descIdx,
+            out bool isNonUniform,
+            out DxilResourceKind kind,
+            out uint strideBytes)
+        {
+            if (!_handles.TryGetValue(handleValId, out var h))
+                throw new InvalidDataException($"DXIL buffer operation references invalid handle %{handleValId}.");
+            if (requireWritable && h.ResourceClass != DxilResourceClass.Uav)
+                throw new InvalidDataException($"DXIL writable buffer operation requires a UAV handle (got {h.ResourceClass}).");
+
+            if (h.IsDynamicHeap || h.IsDynamicBinding)
+            {
+                kind = h.KindHint is DxilResourceKind.RawBuffer or DxilResourceKind.StructuredBuffer
+                    ? h.KindHint
+                    : defaultKind;
+                strideBytes = kind == DxilResourceKind.RawBuffer ? 4u : Math.Max(4u, h.StrideBytesHint);
+                bool nonWritable = !requireWritable && h.ResourceClass == DxilResourceClass.Srv;
+                EnsureDescriptorIndexingSupport(h.ResourceClass, kind, h.IsNonUniform);
+                (ssboVarId, structTypeId) = GetOrCreateDynamicSsboArray(h, nonWritable);
+                isDynamicArray = true;
+                descIdx = ComputeDynamicDescriptorIndex(h);
+                isNonUniform = h.IsNonUniform;
+                return;
+            }
+
+            isDynamicArray = false;
+            descIdx = 0u;
+            isNonUniform = false;
+            structTypeId = 0u;
+            if (h.ResourceClass == DxilResourceClass.Uav)
+            {
+                var u = ResolveUavHandle(handleValId);
+                if (!u.IsBufferSsbo)
+                    throw new NotSupportedException($"DXIL buffer/atomic op cannot target non-SSBO UAV '{u.Decl.Name}' ({u.Decl.Kind}).");
+                ssboVarId = u.VarId;
+                kind = u.Decl.Kind;
+                strideBytes = u.Decl.StrideBytes;
+                return;
+            }
+            var s = ResolveSrvHandle(handleValId);
+            if (!s.IsBufferSsbo)
+                throw new NotSupportedException($"DXIL buffer op cannot target non-SSBO SRV '{s.Decl.Name}' ({s.Decl.Kind}).");
+            ssboVarId = s.VarId;
+            kind = s.Decl.Kind;
+            strideBytes = s.Decl.StrideBytes;
+        }
+
+        private uint EmitSsboWordPointer(uint ssboVarId, bool isDynamicArray, uint descIdx, bool isNonUniform, uint wordIdx)
+        {
+            uint ptr = AllocId();
+            if (isDynamicArray)
+            {
+                Emit(_funcBody, 65, _tPtrUnifUint, ptr, ssboVarId, descIdx, _cInt0, wordIdx);
+                if (isNonUniform) Decorate(ptr, DecNonUniform);
+            }
+            else
+            {
+                Emit(_funcBody, 65, _tPtrUnifUint, ptr, ssboVarId, _cInt0, wordIdx);
+            }
+            return ptr;
+        }
+
         private CbResource ResolveCbHandle(int handleValId)
         {
             if (!_handles.TryGetValue(handleValId, out var h) || h.ResourceClass != DxilResourceClass.CBuffer)
@@ -4107,24 +5260,6 @@ internal sealed class DxilToSpirVTranslator
             if (_samplerBySlot.TryGetValue((h.Space, h.Slot), out var bySlot)) return bySlot;
             if (_samplerByRangeId.TryGetValue(h.RangeId, out var byRange)) return byRange;
             throw new InvalidDataException($"DXIL sampler slot s{h.Slot} (space {h.Space}) is not declared.");
-        }
-
-        private void ResolveBufferHandle(int handleValId, out uint ssboVarId, out DxilResourceDecl decl)
-        {
-            if (!_handles.TryGetValue(handleValId, out var h))
-                throw new InvalidDataException($"DXIL buffer operation references invalid handle %{handleValId}.");
-            if (h.ResourceClass == DxilResourceClass.Uav)
-            {
-                var u = ResolveUavHandle(handleValId);
-                if (!u.IsBufferSsbo) throw new InvalidDataException($"DXIL buffer op cannot target texture UAV '{u.Decl.Name}'.");
-                ssboVarId = u.VarId;
-                decl = u.Decl;
-                return;
-            }
-            var s = ResolveSrvHandle(handleValId);
-            if (!s.IsBufferSsbo) throw new InvalidDataException($"DXIL buffer op cannot target texture SRV '{s.Decl.Name}'.");
-            ssboVarId = s.VarId;
-            decl = s.Decl;
         }
 
         private DxilResourceDecl FindResourceByRangeId(DxilResourceClass cls, uint rangeId)
