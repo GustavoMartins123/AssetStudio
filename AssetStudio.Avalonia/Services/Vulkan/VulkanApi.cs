@@ -234,6 +234,7 @@ internal static unsafe class VulkanApi
     internal const uint VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x00000200;
     internal const uint VK_FORMAT_FEATURE_BLIT_SRC_BIT = 0x00000400;
     internal const uint VK_FORMAT_FEATURE_BLIT_DST_BIT = 0x00000800;
+    internal const uint VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT = 0x00001000;
     internal const uint VK_FORMAT_FEATURE_TRANSFER_SRC_BIT = 0x00004000;
     internal const uint VK_FORMAT_FEATURE_TRANSFER_DST_BIT = 0x00008000;
 

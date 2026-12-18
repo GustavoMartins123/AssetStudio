@@ -106,19 +106,22 @@ struct MaterialBSDF
     bool hasIrid;
     bool hasTransmission;
     bool hasCoat;
-#ifdef HDRP_ADVANCED
-    float3 diffusionWidth;
+#ifdef HDRP_SUBSURFACE
+    float subsurfaceMask;
 #endif
 };
 
-float3 DirectLightingBSDF(MaterialBSDF m, float3 V, float3 L, uint lobes, float minRoughness)
-{
-    float rawNl = dot(m.N, L);
-    if (rawNl <= 0.0 && !m.hasTransmission
-#ifdef HDRP_ADVANCED
-        && !any(m.diffusionWidth > -rawNl)
+float3 DirectLightingBSDF(MaterialBSDF m, float3 V, float3 L, uint lobes, float minRoughness
+#ifdef HDRP_SUBSURFACE
+    , out float3 diffuseLighting
 #endif
-        )
+)
+{
+#ifdef HDRP_SUBSURFACE
+    diffuseLighting = 0.0;
+#endif
+    float rawNl = dot(m.N, L);
+    if (rawNl <= 0.0 && !m.hasTransmission)
         return 0.0;
 
     float nl = saturate(rawNl);
@@ -171,22 +174,17 @@ float3 DirectLightingBSDF(MaterialBSDF m, float3 V, float3 L, uint lobes, float 
     if (lobes & 1u)
     {
         float3 diffAccum = m.diffuse * (diffTerm * nl);
-#ifdef HDRP_ADVANCED
-        if (any(m.diffusionWidth > 0.0))
-        {
-            // Integrate the clamped cosine over the local footprint of the diffusion profile.
-            float3 width = max(m.diffusionWidth, 1e-6);
-            float3 edge = max(0.0, width - abs(rawNl));
-            diffAccum += m.diffuse * diffTerm * (edge * edge / (4.0 * width));
-        }
-#endif
         if (m.hasTransmission)
         {
             float wrapW = TRANSMISSION_WRAP_LIGHT;
             float flippedNl = saturate((-rawNl + wrapW) / ((1.0 + wrapW) * (1.0 + wrapW)));
             diffAccum += m.diffuse * m.transmittance * (diffTerm * flippedNl);
         }
+#ifdef HDRP_SUBSURFACE
+        diffuseLighting = diffAccum;
+#else
         outLit += diffAccum;
+#endif
     }
     if (rawNl > 0.0 && (lobes & 2u))
     {

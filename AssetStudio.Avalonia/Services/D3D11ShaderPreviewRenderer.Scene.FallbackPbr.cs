@@ -48,6 +48,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool Transparent { get; } = transparent;
             public int RenderQueue { get; } = renderQueue;
             public int DenseSlot { get; set; }
+            public long LastOpaqueFrame { get; set; }
             public ulong ShadowRevision { get; set; }
             public HdrpLitResources? HdrpLit { get; init; }
         }
@@ -60,9 +61,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _fallbackSlotHighWater;
         private int _fallbackMaterialCount;
         private readonly Dictionary<(int TextureIndex, bool Srgb), ShaderPreviewRenderer.GpuTexture> _fallbackSceneTextures = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _fallbackPbrInstancedPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _fallbackPbrInstancedIndirectPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _fallbackPbrInstancedPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _fallbackPbrInstancedIndirectPipelines = new();
         private readonly Dictionary<(int WrapU, int WrapV), GpuSamplerHandle> _fallbackMaterialSamplers = new();
 
         private GpuBufferHandle _fallbackFrameCb;
@@ -446,7 +447,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (HasExternalPresentTarget)
             {
-                // The external texture can have a different size from the cached readback target.
+                if (_presentReadbackTarget.IsValid)
+                {
+                    ReleaseTexture(_presentReadbackTarget);
+                    _presentReadbackTarget = default;
+                }
                 return;
             }
 
@@ -544,9 +549,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool transparent,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
-            PbrPass pass)
+            PbrPass pass, bool ssr)
         {
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass, ssr);
             if (_fallbackPbrPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -579,6 +584,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrVs),
                 Fragment: GetPbrFragment(pass),
+                ColorTargetCount: PbrTargetFormats(pass, ssr).Length,
+                ColorTargetFormats: PbrTargetFormats(pass, ssr),
                 State: state,
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -594,9 +601,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool transparent,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
-            PbrPass pass)
+            PbrPass pass, bool ssr)
         {
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass, ssr);
             if (_fallbackPbrInstancedPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -629,6 +636,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrInstancedVs),
                 Fragment: GetPbrFragment(pass),
+                ColorTargetCount: PbrTargetFormats(pass, ssr).Length,
+                ColorTargetFormats: PbrTargetFormats(pass, ssr),
                 State: state,
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -644,9 +653,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool transparent,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
-            PbrPass pass)
+            PbrPass pass, bool ssr)
         {
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass, ssr);
             if (_fallbackPbrInstancedIndirectPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -679,6 +688,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrInstancedIndirectVs),
                 Fragment: GetPbrFragment(pass),
+                ColorTargetCount: PbrTargetFormats(pass, ssr).Length,
+                ColorTargetFormats: PbrTargetFormats(pass, ssr),
                 State: state,
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -799,7 +810,46 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private enum PbrPass : byte
         {
             Standard, HdrpLit, HdrpLitProbeBlend, HdrpLitScreen, HdrpLitApv, HdrpLitScreenApv,
-            HdrpLitAdvanced, HdrpLitAdvancedScreen, HdrpLitAdvancedApv, HdrpLitAdvancedScreenApv
+            HdrpLitAdvanced, HdrpLitAdvancedScreen, HdrpLitAdvancedApv, HdrpLitAdvancedScreenApv,
+            HdrpLitLayered, HdrpLitLayeredScreen, HdrpLitLayeredApv, HdrpLitLayeredScreenApv,
+            HdrpLitSubsurface, HdrpLitSubsurfaceScreen, HdrpLitSubsurfaceApv, HdrpLitSubsurfaceScreenApv
+        }
+
+        private static readonly PreviewTextureFormat[] LitColorFormat = [PreviewTextureFormat.Rgba16Float];
+        private static readonly PreviewTextureFormat[] LitSsrFormats =
+            [PreviewTextureFormat.Rgba16Float, PreviewTextureFormat.Rgba8Unorm, PreviewTextureFormat.R11G11B10Float, PreviewTextureFormat.R11G11B10Float];
+        private static readonly PreviewTextureFormat[] LitSubsurfaceSsrFormats =
+            [PreviewTextureFormat.Rgba16Float, PreviewTextureFormat.Rgba16Float, PreviewTextureFormat.Rgba8Unorm,
+             PreviewTextureFormat.Rgba8Unorm, PreviewTextureFormat.R11G11B10Float, PreviewTextureFormat.R11G11B10Float];
+
+        private static PreviewTextureFormat[] PbrTargetFormats(PbrPass pass, bool ssr) =>
+            UsesSubsurfaceTargets(pass)
+                ? (ssr ? LitSubsurfaceSsrFormats : HdrpSubsurfaceFormats)
+                : (ssr ? LitSsrFormats : LitColorFormat);
+
+        private PreviewRenderPassDesc CreatePbrRenderPass(SceneFrameContext frame, GpuTextureHandle colorTarget,
+            GpuGraphicsPipelineHandle pipeline, PbrPass pass, bool ssr)
+        {
+            bool scatter = UsesSubsurfaceTargets(pass);
+            if (scatter && !frame.HdrpSubsurfaceActive)
+                BeginHdrpSubsurface(frame);
+
+            var targets = scatter ? _subsurfaceTargets : null;
+            if (ssr)
+            {
+                if (scatter)
+                {
+                    _subsurfaceSsrTargets ??= new GpuTextureHandle[5];
+                    _subsurfaceTargets!.CopyTo(_subsurfaceSsrTargets, 0);
+                    _litSsrTargets!.CopyTo(_subsurfaceSsrTargets, 2);
+                    targets = _subsurfaceSsrTargets;
+                }
+                else
+                    targets = _litSsrTargets;
+            }
+
+            return new PreviewRenderPassDesc(colorTarget, _depthTexture, pipeline, 0, 0, frame.Width, frame.Height,
+                AdditionalColorTargets: targets);
         }
 
         private static bool NeedsProbeBlend(in DrawContext draw) =>
@@ -807,6 +857,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private static PbrPass SelectPbrPass(SceneFrameContext frame, FallbackSceneMaterial material, in DrawContext draw) =>
             !UsesHdrpLit(frame, material) ? PbrPass.Standard :
+            material.HdrpLit is { UsesLayeredPass: true } ? (frame.HdrpLitApv && draw.Lightmap is not { Color.Image.IsValid: true }
+                ? (frame.HdrpLitScreenActive ? PbrPass.HdrpLitLayeredScreenApv : PbrPass.HdrpLitLayeredApv)
+                : (frame.HdrpLitScreenActive ? PbrPass.HdrpLitLayeredScreen : PbrPass.HdrpLitLayered)) :
+            frame.HdrpSubsurfaceSamples > 0 && !material.Transparent && material.HdrpLit?.Material is
+                { Feature: HdrpLitFeature.Subsurface, SubsurfaceMask: > 0, DiffusionProfileHash: > 0 }
+                ? (frame.HdrpLitApv
+                    ? (frame.HdrpLitScreenActive ? PbrPass.HdrpLitSubsurfaceScreenApv : PbrPass.HdrpLitSubsurfaceApv)
+                    : (frame.HdrpLitScreenActive ? PbrPass.HdrpLitSubsurfaceScreen : PbrPass.HdrpLitSubsurface)) :
             material.HdrpLit != null ? (frame.HdrpLitApv
                 ? (frame.HdrpLitScreenActive ? PbrPass.HdrpLitAdvancedScreenApv : PbrPass.HdrpLitAdvancedApv)
                 : (frame.HdrpLitScreenActive ? PbrPass.HdrpLitAdvancedScreen : PbrPass.HdrpLitAdvanced)) :
@@ -826,6 +884,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             PbrPass.HdrpLitAdvancedScreen => HdrpDeferredLighting.LitAdvancedScreenFragment.Value,
             PbrPass.HdrpLitAdvancedApv => HdrpDeferredLighting.LitAdvancedApvFragment.Value,
             PbrPass.HdrpLitAdvancedScreenApv => HdrpDeferredLighting.LitAdvancedScreenApvFragment.Value,
+            PbrPass.HdrpLitLayered => HdrpDeferredLighting.LitLayeredFragment.Value,
+            PbrPass.HdrpLitLayeredScreen => HdrpDeferredLighting.LitLayeredScreenFragment.Value,
+            PbrPass.HdrpLitLayeredApv => HdrpDeferredLighting.LitLayeredApvFragment.Value,
+            PbrPass.HdrpLitLayeredScreenApv => HdrpDeferredLighting.LitLayeredScreenApvFragment.Value,
+            PbrPass.HdrpLitSubsurface => HdrpDeferredLighting.LitSubsurfaceFragment.Value,
+            PbrPass.HdrpLitSubsurfaceScreen => HdrpDeferredLighting.LitSubsurfaceScreenFragment.Value,
+            PbrPass.HdrpLitSubsurfaceApv => HdrpDeferredLighting.LitSubsurfaceApvFragment.Value,
+            PbrPass.HdrpLitSubsurfaceScreenApv => HdrpDeferredLighting.LitSubsurfaceScreenApvFragment.Value,
             _ => throw new ArgumentOutOfRangeException(nameof(pass))
         };
 
@@ -847,6 +913,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (frameCtx.HdrpLitScreenActive)
                 {
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 3, _hdrpLitScreenCb);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 37, frameCtx.PlanarReflectionReady ? _planarReflColor : EnsureHdrpBlack2D());
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 13, frameCtx.HdrpSsaoReady ? _hdrpAoTexture : EnsureHdrpBlack2DArray());
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 14, frameCtx.HdrpLitContactShadows ? _depthCopy.Image : EnsureHdrpBlack2D());
                     _device.SetTexture(ShaderPreviewProgramKind.Pixel, 15, _hdrpExposureTexture);
@@ -986,7 +1053,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var data = material.Data;
-            var uvSt = (data.UvScaleOffset.X == 0f && data.UvScaleOffset.Y == 0f)
+            var uvSt = material.HdrpLit is { UsesLayeredPass: true } || (data.UvScaleOffset.X == 0f && data.UvScaleOffset.Y == 0f)
                 ? new NumericsVector4(1f, 1f, 0f, 0f)
                 : data.UvScaleOffset;
 
@@ -1037,19 +1104,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool isMirrored = IsMirroredTransform(draw.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in drawCtx));
+            var pass = SelectPbrPass(frameCtx, material, in drawCtx);
+            bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
+            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(new PreviewRenderPassDesc(
-                    ColorTarget: colorTarget,
-                    DepthTarget: _depthTexture,
-                    Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height));
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;
@@ -1169,19 +1231,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ref readonly var first = ref items[startIndex];
             bool isMirrored = IsMirroredTransform(first.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrInstancedPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in firstDrawCtx));
+            var pass = SelectPbrPass(frameCtx, material, in firstDrawCtx);
+            bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
+            var pipeline = GetFallbackPbrInstancedPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(new PreviewRenderPassDesc(
-                    ColorTarget: colorTarget,
-                    DepthTarget: _depthTexture,
-                    Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height));
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;
@@ -1323,19 +1380,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool isMirrored = IsMirroredTransform(draw.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in drawCtx));
+            var pass = SelectPbrPass(frameCtx, material, in drawCtx);
+            bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
+            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(new PreviewRenderPassDesc(
-                    ColorTarget: colorTarget,
-                    DepthTarget: _depthTexture,
-                    Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height));
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;
@@ -1380,19 +1432,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool isMirrored = IsMirroredTransform(first.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in firstDrawCtx));
+            var pass = SelectPbrPass(frameCtx, material, in firstDrawCtx);
+            bool ssr = frameCtx.HdrpLitSsr && !material.Transparent && pass != PbrPass.Standard;
+            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(new PreviewRenderPassDesc(
-                    ColorTarget: colorTarget,
-                    DepthTarget: _depthTexture,
-                    Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height));
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;

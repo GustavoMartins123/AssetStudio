@@ -459,7 +459,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _shadowDescriptorGen = 0;
     }
 
-    private void FlushPendingCommands()
+    internal void FlushPendingCommands()
     {
         if (!_batchOpen)
         {
@@ -1009,7 +1009,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             && (desc.Width > 1 || desc.Height > 1)
             && !fmt.IsCompressed
             && !fmt.IsDepth
-            && effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm;
+            && (effectiveFormat is PreviewTextureFormat.Rgba8Unorm or PreviewTextureFormat.Bgra8Unorm
+                || (effectiveFormat == PreviewTextureFormat.Rgba16Float && initialData.IsEmpty &&
+                    (desc.Usage & PreviewTextureUsage.RenderTarget) != 0));
         int effectiveMipLevels = generateMips
             ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
             : desc.MipLevels;
@@ -1032,6 +1034,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
         _context.QueryFormatFeatures(fmt.VkFormat, out var formatProps);
         uint optFeatures = formatProps.OptimalTilingFeatures;
+        const uint linearBlit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if (generateMips && (desc.Usage & PreviewTextureUsage.RenderTarget) != 0 && (optFeatures & linearBlit) != linearBlit)
+            throw new NotSupportedException($"Vulkan cannot filter render target mipmaps for {effectiveFormat}.");
 
         uint usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if ((optFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0)
@@ -1404,6 +1410,43 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             _dev.DestroyBuffer(_context.Device, stagingBuf, null);
             _dev.FreeMemory(_context.Device, stagingMem, null);
         }
+    }
+
+    public void GenerateTextureMips(GpuTextureHandle texture)
+    {
+        var tex = GetTexture(texture);
+        if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 || tex.ArrayLayers != 1 ||
+            (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
+            throw new InvalidOperationException("The Vulkan render target has no mip chain.");
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        const uint aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        uint count = (uint)tex.Desc.MipLevels;
+        _context.TransitionImageLayout(cmd, tex.Image, aspect, tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, 1);
+        _context.TransitionImageLayout(cmd, tex.Image, aspect, tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count - 1, 1, baseMipLevel: 1);
+        int width = tex.Desc.Width, height = tex.Desc.Height;
+        for (uint level = 1; level < count; level++)
+        {
+            int w = Math.Max(1, width / 2), h = Math.Max(1, height / 2);
+            var blit = new VkImageBlit
+            {
+                SrcSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level - 1, LayerCount = 1 },
+                SrcOffsets1 = new VkOffset3D { X = width, Y = height, Z = 1 },
+                DstSubresource = new VkImageSubresourceLayers { AspectMask = aspect, MipLevel = level, LayerCount = 1 },
+                DstOffsets1 = new VkOffset3D { X = w, Y = h, Z = 1 }
+            };
+            _dev.CmdBlitImage(cmd, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+            _context.TransitionImageLayout(cmd, tex.Image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, 1, baseMipLevel: level);
+            width = w;
+            height = h;
+        }
+        tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        tex.LastUsedInBatchSeq = _batchSeq;
     }
 
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
@@ -3952,7 +3995,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         FlushPendingCommands();
     }
 
-    private void ReleaseReadback()
+    internal void ReleaseReadback()
     {
         UnmapMemoryPersistent(_readbackMemory, _readbackMappedPtr);
         _readbackMappedPtr = null;

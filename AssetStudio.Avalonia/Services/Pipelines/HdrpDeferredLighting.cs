@@ -87,7 +87,27 @@ internal static class HdrpDeferredLighting
         SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitAdvancedApv.dxbc")));
     internal static readonly Lazy<ShaderPreviewStage> LitAdvancedScreenApvFragment = new(() =>
         SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitAdvancedScreenApv.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitLayeredFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitLayered.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitLayeredScreenFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitLayeredScreen.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitLayeredApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitLayeredApv.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitLayeredScreenApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitLayeredScreenApv.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitSubsurfaceFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitSubsurface.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitSubsurfaceScreenFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitSubsurfaceScreen.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitSubsurfaceApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitSubsurfaceApv.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitSubsurfaceScreenApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitSubsurfaceScreenApv.dxbc")));
+    internal static readonly Lazy<byte[]> Subsurface = new(() => ReadBytecode("HdrpSubsurface.dxbc"));
     internal static readonly Lazy<byte[]> BloomFilter = new(() => ReadBytecode("HdrpBloomFilter.dxbc"));
+    internal static readonly Lazy<byte[]> LitSsr = new(() => ReadBytecode("HdrpLitSsr.dxbc"));
+    internal static readonly Lazy<byte[]> PlanarDepth = new(() => ReadBytecode("HdrpPlanarDepth.dxbc"));
+    internal static readonly Lazy<byte[]> SsrDepth = new(() => ReadBytecode("HdrpSsrDepth.dxbc"));
     internal static readonly Lazy<byte[]> Ssao = new(() => ReadBytecode("HdrpSsao.dxbc"));
     internal static readonly Lazy<byte[]> SsaoBlur = new(() => ReadBytecode("HdrpSsaoBlur.dxbc"));
     internal static readonly Lazy<ShaderPreviewComputeKernel> VolumetricFog = new(() =>

@@ -1462,6 +1462,18 @@ public sealed class RendererOptimizationCoherenceTests
 
         var resized = renderer.Render(draws, view, proj, eye, 127, 91, 0f, CancellationToken.None,
             reuseOpts, null, camera.NearPlane, camera.FarPlane);
+        var smaller = renderer.CaptureMemoryMetrics();
+        Assert.Equal(127L * 91 * 4, smaller.ManagedBufferBytes - managedBeforeReuse);
+        Assert.Equal(device is OpenGlPreviewDevice ? 0 : 127L * 91 * 4, smaller.StagingBytes);
+        var direct = renderer.Render(draws, view, proj, eye, 127, 91, 0f, CancellationToken.None,
+            reuseOpts with { RequireCpuReadback = false, UseSharedPresent = device is D3D11PreviewDevice },
+            null, camera.NearPlane, camera.FarPlane);
+        Assert.Empty(direct.RgbaPixels);
+        if (device is D3D11PreviewDevice)
+            Assert.NotEqual(0, direct.SharedPresentHandle);
+        var gpuOnly = renderer.CaptureMemoryMetrics();
+        Assert.Equal(managedBeforeReuse, gpuOnly.ManagedBufferBytes);
+        Assert.Equal(0, gpuOnly.StagingBytes);
         var resizedReference = renderer.Render(draws, view, proj, eye, 127, 91, 0f, CancellationToken.None,
             defaultOpts, null, camera.NearPlane, camera.FarPlane);
         Assert.Equal(127 * 91 * 4, resized.RgbaPixels.Length);

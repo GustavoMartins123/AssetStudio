@@ -340,7 +340,7 @@ public partial class MainWindow
                 materialPathId: m_Material.m_PathID)
             {
                 HdrpMaps = hdrpMaps,
-                DiffusionProfile = pbrSurface.HdrpLit is { Feature: HdrpLitFeature.Subsurface, DiffusionProfileHash: > 0 } sss
+                DiffusionProfile = pbrSurface.HdrpLit is { Feature: HdrpLitFeature.Subsurface or HdrpLitFeature.Translucent, DiffusionProfileHash: > 0 } sss
                     ? SceneCameraReader.ReadMaterialDiffusionProfile(
                         m_Material.assetsFile ?? throw new InvalidOperationException("HDRP material has no serialized source."),
                         sss.DiffusionProfileHash, cancellationToken)

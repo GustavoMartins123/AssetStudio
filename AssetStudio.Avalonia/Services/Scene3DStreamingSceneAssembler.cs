@@ -160,6 +160,7 @@ public static class Scene3DStreamingSceneAssembler
         public KeyValuePair<string, int>[] Ints = Array.Empty<KeyValuePair<string, int>>();
         public KeyValuePair<string, string>[] StringTags = Array.Empty<KeyValuePair<string, string>>();
         public List<(string SlotName, string TextureAssetId, System.Numerics.Vector4 UvScaleOffset, UnityTexEnv TexEnv)> TexEnvs = new();
+        public Dictionary<string, int>? LayerColorMips;
         public AssetRefKey ShaderRef;
         public AssetRefKey ParentRef;
         public bool HasCutoutKeyword;
@@ -2516,6 +2517,13 @@ public static class Scene3DStreamingSceneAssembler
                 if (env.m_Texture != null && !env.m_Texture.IsNull)
                 {
                     texAssetId = ResolveTextureUniqueId(mat.assetsFile, env.m_Texture.m_FileID, env.m_Texture.m_PathID, mainAssetsManager);
+                    if (slotName is ("_BaseColorMap0" or "_BaseColorMap1" or "_BaseColorMap2" or "_BaseColorMap3")
+                        && env.m_Texture.TryGetAssetsFile(out var file)
+                        && file.TryGetObject(env.m_Texture.m_PathID, out var loaded) && loaded is Texture2D texture)
+                    {
+                        raw.LayerColorMips ??= new(StringComparer.Ordinal);
+                        raw.LayerColorMips[texAssetId] = HdrpLitMaterial.LastColorMipLevel(texture);
+                    }
                 }
 
                 // Store a lightweight detached UnityTexEnv (no SerializedFile pointer!) so MaterialPbrApproximationResolver can read scale/offset.
@@ -2708,6 +2716,22 @@ public static class Scene3DStreamingSceneAssembler
             tags,
             renderQueue,
             mainTextureProperty);
+
+        if (pbr.HdrpLit is { MainLayerInfluence: true } layered)
+        {
+            for (int i = 0; i < layered.Layers.Length; i++)
+            {
+                if (!mergedSlotInfo.TryGetValue("_BaseColorMap" + i, out var slot)) continue;
+                foreach (var node in chain)
+                {
+                    if (node.LayerColorMips != null && node.LayerColorMips.TryGetValue(slot.TextureAssetId, out int level))
+                    {
+                        layered.Layers[i] = layered.Layers[i] with { ColorMipLevel = level };
+                        break;
+                    }
+                }
+            }
+        }
 
         var alphaMode = Scene3DSceneBuilder.InferSceneAlphaMode(
             pbr,

@@ -2424,7 +2424,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool colorSrgb = _linearTargets && !useHdrTarget;
 
             var colorUsage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource
-                | (unifiedMode ? PreviewTextureUsage.ShaderResource : PreviewTextureUsage.None);
+                | (unifiedMode ? PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination : PreviewTextureUsage.None);
 
             _target = TrackTexture(_device.CreateTexture(new PreviewTextureDesc(
                 Width: width,
@@ -2456,7 +2456,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Width: width,
                 Height: height,
                 Format: colorFormat,
-                Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
+                Usage: unifiedMode ? colorUsage : PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
                 Srgb: colorSrgb)));
             _opaqueCopy = new ShaderPreviewRenderer.GpuTexture(opaque, TrackSampler(_device.CreateSampler(new PreviewSamplerDesc(1, 1, 1, 0))));
 

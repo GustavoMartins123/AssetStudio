@@ -1454,6 +1454,9 @@ namespace AssetStudio
                 approximated,
                 unsupported);
 
+            if (subFamily == ShaderPreviewSubFamily.HdrpLayeredLit && hdrpLit == null)
+                unsupported.Add("Multi-layer data requires numbered HDRP layer properties.");
+
             bool hasAnyResolvedTex = baseColorSlot != null
                 || normalSlot != null
                 || maskSlot != null
@@ -1586,8 +1589,7 @@ namespace AssetStudio
                     approximated.Add("HDRP Unlit rendered in unlit mode (lighting bypassed).");
                     break;
                 case ShaderPreviewSubFamily.HdrpLayeredLit:
-                    approximated.Add("HDRP LayeredLit blends the base color, normal and mask maps of up to four layers.");
-                    unsupported.Add("Multi-layer height blending and main layer influence");
+                    approximated.Add("HDRP LayeredLit supports up to four layers, height blending, main layer color and normal influence, and planar or triplanar mapping.");
                     break;
                 case ShaderPreviewSubFamily.HdrpDecal:
                     approximated.Add("HDRP Decal primary albedo/normal/mask channels rendered on preview sphere.");

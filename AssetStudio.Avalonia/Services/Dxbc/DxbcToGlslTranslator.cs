@@ -1799,16 +1799,25 @@ internal static class DxbcToGlslTranslator
                     break;
                 case DxbcOpcode.SinCos:
                 {
-                    if (ops[0].Type != DxbcOperandType.Null)
+                    if (ops[0].Type == DxbcOperandType.Null)
                     {
-                        byte m = DestMask(ops[0]);
-                        WriteFloat(sb, ind, ops[0], $"sin({ReadFloat(ops[2], m)})", inst.Saturate);
+                        if (ops[1].Type != DxbcOperandType.Null)
+                            WriteFloat(sb, ind, ops[1], $"cos({ReadFloat(ops[2], DestMask(ops[1]))})", inst.Saturate);
+                        break;
                     }
+                    byte sinMask = DestMask(ops[0]);
+                    string angle = ReadFloat(ops[2], sinMask);
                     if (ops[1].Type != DxbcOperandType.Null)
                     {
-                        byte m = DestMask(ops[1]);
-                        WriteFloat(sb, ind, ops[1], $"cos({ReadFloat(ops[2], m)})", inst.Saturate);
+                        // Both results read the original angle, even when the sine overwrites its register.
+                        byte cosMask = DestMask(ops[1]);
+                        string saved = $"dxbc_angle_{sb.Length}";
+                        sb.AppendLine($"{ind}{FloatType(PopCount(cosMask))} {saved} = {ReadFloat(ops[2], cosMask)};");
+                        WriteFloat(sb, ind, ops[0], $"sin({(sinMask == cosMask ? saved : angle)})", inst.Saturate);
+                        WriteFloat(sb, ind, ops[1], $"cos({saved})", inst.Saturate);
                     }
+                    else
+                        WriteFloat(sb, ind, ops[0], $"sin({angle})", inst.Saturate);
                     break;
                 }
                 case DxbcOpcode.DerivRtx:

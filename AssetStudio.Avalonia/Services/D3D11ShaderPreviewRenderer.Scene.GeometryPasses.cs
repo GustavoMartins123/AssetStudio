@@ -46,8 +46,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         // Vulkan Bindless + Multi-Draw Indirect state (disposed via DisposeVulkanMdiResources)
         private byte[]? _vkFallbackMdiVsSpirV;
         private readonly Dictionary<(PbrPass Pass, bool Bindless), byte[]> _vkFallbackMdiPsSpirV = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _vkFallbackMdiBindlessPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _vkFallbackMdiNonBindlessPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _vkFallbackMdiBindlessPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass, bool Ssr), GpuGraphicsPipelineHandle> _vkFallbackMdiNonBindlessPipelines = new();
         private readonly Dictionary<GpuTextureHandle, uint> _vkBindlessSlotByHandle = new();
         private readonly List<GpuTextureHandle> _vkBindlessSlots = new();
         private GpuTextureHandle[] _vkBindlessBindScratch = Array.Empty<GpuTextureHandle>();
@@ -72,26 +72,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private long _vkMdiTelemetrySeq = -1;
         private int _lastFrameMdiCallCount;
         private int _lastFrameMdiDrawCount;
+        private int _lastFrameMdiCommandCount;
         private bool _lastFrameBindlessActive;
         private bool _lastFrameMdiCountActive;
 
         internal int LastFrameMdiCallCount => _vkMdiTelemetrySeq == _renderCallSeq ? _lastFrameMdiCallCount : 0;
         internal int LastFrameMdiDrawCount => _vkMdiTelemetrySeq == _renderCallSeq ? _lastFrameMdiDrawCount : 0;
+        internal int LastFrameMdiCommandCount => _vkMdiTelemetrySeq == _renderCallSeq ? _lastFrameMdiCommandCount : 0;
         internal bool LastFrameBindlessActive => _vkMdiTelemetrySeq == _renderCallSeq && _lastFrameBindlessActive;
         internal bool LastFrameMdiCountActive => _vkMdiTelemetrySeq == _renderCallSeq && _lastFrameMdiCountActive;
 
-        private void RecordVulkanMdiTelemetry(int submittedDrawCount, bool bindlessActive, bool indirectCountActive)
+        private void RecordVulkanMdiTelemetry(int submittedDrawCount, bool bindlessActive, bool indirectCountActive, int? commandCount = null)
         {
             if (_vkMdiTelemetrySeq != _renderCallSeq)
             {
                 _vkMdiTelemetrySeq = _renderCallSeq;
                 _lastFrameMdiCallCount = 0;
                 _lastFrameMdiDrawCount = 0;
+                _lastFrameMdiCommandCount = 0;
                 _lastFrameBindlessActive = false;
                 _lastFrameMdiCountActive = false;
             }
             _lastFrameMdiCallCount++;
             _lastFrameMdiDrawCount += submittedDrawCount;
+            _lastFrameMdiCommandCount += commandCount ?? submittedDrawCount;
             _lastFrameBindlessActive |= bindlessActive;
             _lastFrameMdiCountActive |= indirectCountActive;
         }
@@ -258,7 +262,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
             bool bindless,
-            PbrPass pass)
+            PbrPass pass, bool ssr)
         {
             var cache = bindless ? _vkFallbackMdiBindlessPipelines : _vkFallbackMdiNonBindlessPipelines;
             if (bindless && _vkBindlessPipelineCapacity < _vkBindlessSlots.Count)
@@ -266,7 +270,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 InvalidateVulkanBindlessPipelines(vkDevice);
             }
 
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass, ssr);
             if (cache.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -328,8 +332,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
                 DepthOnly: false,
-                ColorTargetCount: 1,
-                ColorTargetFormats: [PreviewTextureFormat.Rgba16Float],
+                ColorTargetCount: PbrTargetFormats(pass, ssr).Length,
+                ColorTargetFormats: PbrTargetFormats(pass, ssr),
                 FrontCounterClockwise: frontCounterClockwise,
                 VertexLayout: vertexLayout);
 
@@ -532,6 +536,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuIndirectBufferHandle indirectBuffer,
             int indirectCmdOffset,
             int drawCount,
+            int itemCount,
             GpuComputeBufferHandle countBuffer,
             int countWordOffset,
             ref PassBindState bindState,
@@ -540,20 +545,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureFallbackPbrResources();
 
             var layout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+            var pass = SelectPbrPass(frameCtx, firstMat, in firstDrawCtx);
+            bool ssr = frameCtx.HdrpLitSsr && !firstMat.Transparent && pass != PbrPass.Standard;
             var pipeline = GetVulkanFallbackMdiPipeline(vkDevice, firstMat.DoubleSided, firstMat.Transparent,
-                frontCounterClockwise: !isMirrored, layout, bindless, SelectPbrPass(frameCtx, firstMat, in firstDrawCtx));
+                frontCounterClockwise: !isMirrored, layout, bindless, pass, ssr);
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
             {
-                _device.SetRenderPass(new PreviewRenderPassDesc(
-                    ColorTarget: colorTarget,
-                    DepthTarget: _depthTexture,
-                    Pipeline: pipeline,
-                    ViewportX: 0,
-                    ViewportY: 0,
-                    ViewportWidth: frameCtx.Width,
-                    ViewportHeight: frameCtx.Height));
+                _device.SetRenderPass(CreatePbrRenderPass(frameCtx, colorTarget, pipeline, pass, ssr));
                 bindState.HasPipeline = true;
                 bindState.LastPipeline = pipeline;
                 bindState.LastStencilRef = 0;
@@ -645,12 +645,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     countBuffer,
                     checked(countWordOffset * sizeof(uint)),
                     drawCount);
-                RecordVulkanMdiTelemetry(drawCount, bindlessActive: bindless, indirectCountActive: true);
+                RecordVulkanMdiTelemetry(itemCount, bindlessActive: bindless, indirectCountActive: true, commandCount: drawCount);
             }
             else
             {
                 vkDevice.MultiDrawIndexedIndirect(indirectBuffer, checked(indirectCmdOffset * 20), drawCount);
-                RecordVulkanMdiTelemetry(drawCount, bindlessActive: bindless, indirectCountActive: false);
+                RecordVulkanMdiTelemetry(itemCount, bindlessActive: bindless, indirectCountActive: false, commandCount: drawCount);
             }
             LastFrameDrawCallCount++;
         }
@@ -1053,7 +1053,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool allowInstancing = UsesInstancedDrawing && !unifiedTransparentPass;
             var vkDevice = _device as VulkanPreviewDevice;
             bool useVulkanMdi = !unifiedTransparentPass && vkDevice != null && UsesVulkanMdi;
-            bool useVulkanBindless = useVulkanMdi && UsesVulkanBindlessMdi;
+            bool useVulkanBindless = useVulkanMdi && !frameCtx.InstanceByMaterial && UsesVulkanBindlessMdi;
             bool hasBuiltInAddLights = frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 };
             bool vkBindlessBound = false;
             if (useVulkanBindless)
@@ -1110,7 +1110,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (item.IsFallbackPbr)
                     {
                         var fbMat = GetFallbackMaterialByKey(item.MaterialKey);
-                        if (useVulkanMdi)
+                        if (useVulkanMdi && !frameCtx.InstanceByMaterial)
                         {
                             ref readonly var firstMesh = ref GetMeshByKey(item.MeshKey);
                             var firstLayout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
@@ -1150,16 +1150,26 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     }
                                     ref readonly var candMesh = ref GetMeshByKey(cand.MeshKey);
                                     EnsureArrayCapacity(ref _cpuFallbackMdiDraws, chunkMdiDrawCount + 1, 256);
-                                    EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + 1) * 5, 1280);
                                     _cpuFallbackMdiDraws[chunkMdiDrawCount] = candMdiData;
-                                    int cw = chunkMdiCmdCount * 5;
-                                    _cpuMdiCommands[cw] = checked((uint)candMesh.Count);
-                                    _cpuMdiCommands[cw + 1] = 1u;
-                                    _cpuMdiCommands[cw + 2] = checked((uint)candMesh.StartIndex);
-                                    _cpuMdiCommands[cw + 3] = 0u;
-                                    _cpuMdiCommands[cw + 4] = checked((uint)chunkMdiDrawCount);
+                                    // InstanceIndex includes firstInstance and addresses the per-object data.
+                                    int previous = (chunkMdiCmdCount - 1) * 5;
+                                    if (allowInstancing && _cpuMdiCommands[previous] == candMesh.Count &&
+                                        _cpuMdiCommands[previous + 2] == candMesh.StartIndex)
+                                    {
+                                        _cpuMdiCommands[previous + 1]++;
+                                    }
+                                    else
+                                    {
+                                        EnsureArrayCapacity(ref _cpuMdiCommands, (chunkMdiCmdCount + 1) * 5, 1280);
+                                        int cw = chunkMdiCmdCount * 5;
+                                        _cpuMdiCommands[cw] = checked((uint)candMesh.Count);
+                                        _cpuMdiCommands[cw + 1] = 1u;
+                                        _cpuMdiCommands[cw + 2] = checked((uint)candMesh.StartIndex);
+                                        _cpuMdiCommands[cw + 3] = 0u;
+                                        _cpuMdiCommands[cw + 4] = checked((uint)chunkMdiDrawCount);
+                                        chunkMdiCmdCount++;
+                                    }
                                     chunkMdiDrawCount++;
-                                    chunkMdiCmdCount++;
                                     batchCount++;
                                 }
 
@@ -1169,7 +1179,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                     isVulkanBindlessBatch = tryBindless;
                                     mdiDrawBaseLocal = savedMdiDraws;
                                     mdiCmdOffsetLocal = savedMdiCmds;
-                                    mdiCmdCountLocal = batchCount;
+                                    mdiCmdCountLocal = chunkMdiCmdCount - savedMdiCmds;
                                 }
                                 else
                                 {
@@ -1547,6 +1557,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 _vkMdiIndirectBuffer,
                                 chunkMdiCmdBase + _chunkMdiCmdOffsets[k],
                                 _chunkMdiCmdCounts[k],
+                                batchCount,
                                 countBuffer: default,
                                 countWordOffset: 0,
                                 ref bindState,
@@ -2239,6 +2250,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 width = Math.Clamp(width, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
+                UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: false);
                 long frameId = ++_frameId;
 

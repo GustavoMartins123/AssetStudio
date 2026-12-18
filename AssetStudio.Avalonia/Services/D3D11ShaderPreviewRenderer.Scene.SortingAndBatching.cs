@@ -154,7 +154,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return firstLayout != PreviewVertexLayoutKind.SplitExtended240 || first.Stream2 == candidate.Stream2;
         }
 
-        private ulong BuildOpaqueSortKey(in Scene3DShaderDraw draw, bool isShadowPass)
+        private ulong BuildOpaqueSortKey(in Scene3DShaderDraw draw, bool isShadowPass, bool instanceByMaterial)
         {
             ulong isFallback = draw.IsFallbackPbr ? 1UL : 0UL;
             ulong frontCcw = IsMirroredTransform(draw.WorldUnity) ? 1UL : 0UL;
@@ -169,7 +169,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ? (draw.CastShadows == Renderer.ShadowCastingModeTwoSided || fb.DoubleSided)
                     : fb.DoubleSided) ? 1UL : 0UL;
 
-                if (!isShadowPass && UsesVulkanBindlessMdi)
+                if (!isShadowPass && !instanceByMaterial && UsesVulkanBindlessMdi)
                 {
                     bool hasMesh = TryGetMesh(draw.MeshKey, out var sortMesh);
                     var layout = hasMesh
@@ -219,7 +219,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             ulong meshSlot;
-            if (!isShadowPass && draw.IsFallbackPbr && UsesVulkanMdi && TryGetMesh(draw.MeshKey, out var mdiSortMesh))
+            if (!isShadowPass && !instanceByMaterial && draw.IsFallbackPbr && UsesVulkanMdi && TryGetMesh(draw.MeshKey, out var mdiSortMesh))
             {
                 var layout = ResolveMeshVertexLayout(in mdiSortMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
                 uint primaryVbId = layout == PreviewVertexLayoutKind.Monolithic240
@@ -245,7 +245,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 | logDepth;
         }
 
-        private void SortOpaqueDrawsRadix(List<Scene3DShaderDraw> list, bool isShadowPass = false)
+        private void SortOpaqueDrawsRadix(List<Scene3DShaderDraw> list, bool isShadowPass = false, bool instanceByMaterial = false)
         {
             int count = list.Count;
             if (count <= 1)
@@ -265,7 +265,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var entries = _sortEntriesA.AsSpan(0, count);
             for (int i = 0; i < count; i++)
             {
-                entries[i] = new DrawSortEntry(BuildOpaqueSortKey(in span[i], isShadowPass), i);
+                entries[i] = new DrawSortEntry(BuildOpaqueSortKey(in span[i], isShadowPass, instanceByMaterial), i);
             }
 
             RadixSortDrawKeys(entries, _sortEntriesB.AsSpan(0, count));

@@ -125,7 +125,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 33;
+        internal const int Scene3DLayoutCacheFormatVersion = 34;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -1138,6 +1138,7 @@ namespace AssetStudio.Indexing
                         bw.Write(hdrp.PunctualShadowResolution2);
                         bw.Write(hdrp.PunctualShadowResolution3);
                         bw.Write(hdrp.HdrpGeneration);
+                        bw.Write(hdrp.SubsurfaceSampleBudget);
                     }
                     WriteCameras(bw, env.Cameras);
                     WriteGroupSelectors(bw, env.GroupSelectors);
@@ -1710,7 +1711,8 @@ namespace AssetStudio.Indexing
                         PunctualShadowResolution1: br.ReadInt32(),
                         PunctualShadowResolution2: br.ReadInt32(),
                         PunctualShadowResolution3: br.ReadInt32(),
-                        HdrpGeneration: br.ReadInt32()) : null;
+                        HdrpGeneration: br.ReadInt32(),
+                        SubsurfaceSampleBudget: ReadSubsurfaceSampleBudget(br)) : null;
                 if (hdrp is { DecalBufferCount: not (0 or 3 or 4) } or { Decals: true, DecalBufferCount: 0 })
                     throw new InvalidDataException("Invalid HDRP decal buffer layout.");
                 var cameras = ReadCameras(br);
@@ -2125,6 +2127,12 @@ namespace AssetStudio.Indexing
             return groups;
         }
 
+        private static int ReadSubsurfaceSampleBudget(BinaryReader reader)
+        {
+            int samples = reader.ReadInt32();
+            return samples >= 0 ? samples : throw new InvalidDataException("Invalid HDRP subsurface sample budget.");
+        }
+
         private static void WriteCameras(BinaryWriter bw, Scene3DCameraInfo[] cameras)
         {
             bw.Write(cameras.Length);
@@ -2167,6 +2175,7 @@ namespace AssetStudio.Indexing
                     bw.Write(hdCam.VolumeAnchorOverrideUnity.HasValue);
                     if (hdCam.VolumeAnchorOverrideUnity is { } anchor) WriteVec3(bw, anchor);
                     bw.Write(hdCam.ProbeLayerMask);
+                    bw.Write(hdCam.SubsurfaceSampleBudget);
                 }
             }
         }
@@ -2202,7 +2211,8 @@ namespace AssetStudio.Indexing
                     uint volMask = br.ReadUInt32();
                     System.Numerics.Vector3? anchor = br.ReadBoolean() ? ReadVec3(br) : null;
                     uint probeMask = br.ReadUInt32();
-                    hdCam = new Scene3DHdrpCameraData((Scene3DHdrpClearColorMode)clearByte, bgHdr, volMask, anchor, probeMask);
+                    hdCam = new Scene3DHdrpCameraData((Scene3DHdrpClearColorMode)clearByte, bgHdr, volMask, anchor, probeMask,
+                        ReadSubsurfaceSampleBudget(br));
                 }
                 cameras[i] = new(source, name, position, forward, up, near, far, fov, size, mask, active, main, overlay, lens, grading)
                 {
@@ -3140,6 +3150,14 @@ namespace AssetStudio.Indexing
             WriteVec4(writer, material.LayerMaskScaleOffset);
             writer.Write((byte)material.VertexColorMode);
             writer.Write((byte)material.Layers.Length);
+            if (material.Layers.Length > 0)
+            {
+                writer.Write((byte)material.LayerMaskMapping);
+                writer.Write(material.LayerMaskWorldScale);
+                writer.Write(material.HeightBlend);
+                writer.Write(material.HeightTransition);
+                writer.Write(material.MainLayerInfluence);
+            }
             foreach (var layer in material.Layers)
             {
                 WriteVec4(writer, layer.Color);
@@ -3150,6 +3168,13 @@ namespace AssetStudio.Indexing
                 WriteVec4(writer, layer.MetallicSmoothnessRemap);
                 writer.Write(layer.OcclusionMin);
                 writer.Write(layer.OcclusionMax);
+                writer.Write((byte)layer.Mapping);
+                writer.Write(layer.WorldScale);
+                writer.Write(layer.HeightAmplitude);
+                writer.Write(layer.HeightCenter);
+                writer.Write(layer.InheritColor);
+                writer.Write(layer.InheritNormal);
+                writer.Write((byte)layer.ColorMipLevel);
             }
             writer.Write((byte)material.Maps.Length);
             foreach (var map in material.Maps)
@@ -3183,16 +3208,30 @@ namespace AssetStudio.Indexing
             if (!Enum.IsDefined(material.Feature) || count > 4 || count == 1 || (count != 0) != (material.Feature == HdrpLitFeature.Layered))
                 throw new InvalidDataException("Invalid HDRP material or layer count.");
             var layers = new HdrpLitLayer[count];
+            if (count > 0)
+            {
+                material = material with
+                {
+                    LayerMaskMapping = reader.ReadByte(),
+                    LayerMaskWorldScale = reader.ReadSingle(),
+                    HeightBlend = reader.ReadBoolean(),
+                    HeightTransition = reader.ReadSingle(),
+                    MainLayerInfluence = reader.ReadBoolean()
+                };
+            }
             for (int i = 0; i < count; i++)
                 layers[i] = new(ReadVec4(reader), ReadVec4(reader), reader.ReadSingle(), reader.ReadSingle(),
-                    reader.ReadSingle(), ReadVec4(reader), reader.ReadSingle(), reader.ReadSingle());
+                    reader.ReadSingle(), ReadVec4(reader), reader.ReadSingle(), reader.ReadSingle(),
+                    reader.ReadByte(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(),
+                    reader.ReadSingle(), reader.ReadSingle(), reader.ReadByte());
             int mapCount = reader.ReadByte();
-            if (mapCount > 10) throw new InvalidDataException("Invalid HDRP map count.");
+            int mapLimit = count > 0 ? 15 : 4;
+            if (mapCount > mapLimit) throw new InvalidDataException("Invalid HDRP map count.");
             var maps = new HdrpLitMap[mapCount];
             for (int i = 0; i < mapCount; i++)
             {
                 maps[i] = new(reader.ReadString(), reader.ReadByte(), reader.ReadBoolean(), TextureIndex: reader.ReadInt32());
-                if (maps[i].Slot >= 10) throw new InvalidDataException("Invalid HDRP map slot.");
+                if (maps[i].Slot >= mapLimit) throw new InvalidDataException("Invalid HDRP map slot.");
             }
             return material with { Maps = maps, Layers = layers };
         }

@@ -277,6 +277,8 @@ public static class UnifiedSingleAssetSceneBuilder
             SceneTitle = materialName,
             Environment = diffusionProfile is { } profile ? new Scene3DEnvironmentInfo
             {
+                // The isolated material camera uses Unity's default low SSS quality.
+                HdrpSettings = new(false, false, 0, HdrpGeneration: 17, SubsurfaceSampleBudget: 20),
                 HdrpVolumes = new Scene3DHdrpVolumeStack(null, [], DiffusionProfiles: [profile])
             } : null,
             UniqueMeshes = [uniqueMesh],

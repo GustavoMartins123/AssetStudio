@@ -127,6 +127,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _planarReflColor;
         private GpuTextureHandle _planarReflDepth;
         private int _planarReflSize;
+        private bool _planarHasMips;
+        private GpuGraphicsPipelineHandle _planarDepthPipeline;
         private GpuGraphicsPipelineHandle _advPlanarCompositePipeline;
         private GpuBufferHandle _advPlanarCompositeCb;
         private bool _advPlanarInitialized;
@@ -440,7 +442,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void PrepareHdrpLitScreen(SceneFrameContext frame)
         {
-            Span<Vec4> cb = stackalloc Vec4[13];
+            Span<Vec4> cb = stackalloc Vec4[22];
             FillHdrpScreenLighting(cb[..8], frame, skyOnlyPass: false);
             cb[8] = new Vec4(frame.Width, frame.Height, 1f / frame.Width, 1f / frame.Height);
             cb[9] = HdrpDeferredLighting.ViewForward(frame.View, frame.RenderProjection);
@@ -453,6 +455,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     fog.FogColor.Z * frame.HdrpExposureMultiplier, fog.MaxFogDistance)
                 : default;
             cb[12] = new Vec4(frame.HdrpAutoExposureActive ? frame.HdrpInverseExposureMultiplier : 0f, 0f, 0f, 0f);
+            cb[13..].Clear();
+            if (frame.PlanarReflectionReady && frame.ActivePlanarProbe is { } probe)
+            {
+                MemoryMarshal.Write(MemoryMarshal.AsBytes(cb[13..17]), in frame.PlanarReflViewProj);
+                cb[17] = new Vec4(probe.PlaneOriginUnity, probe.PlaneThickness);
+                cb[18] = new Vec4(Vec3.Normalize(probe.PlaneNormalUnity), probe.Intensity);
+                cb[19] = new Vec4(Vec3.Normalize(probe.PlaneRightUnity), probe.HalfExtents.X);
+                cb[20] = new Vec4(Vec3.Normalize(probe.PlaneForwardUnity), probe.HalfExtents.Y);
+                var projection = frame.RenderProjection;
+                cb[12].Y = projection.M33;
+                cb[12].Z = projection.M43;
+                cb[12].W = projection.M34;
+                cb[21] = new Vec4(probe.BlendDistance, probe.Weight, _planarReflSize, 2f * MathF.Atan(1f / MathF.Abs(projection.M22)));
+            }
             if (!_hdrpLitScreenCb.IsValid)
                 _hdrpLitScreenCb = _device.CreateBuffer<Vec4>(cb, PreviewBufferKind.Constant, mutable: true);
             else
@@ -1128,6 +1144,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DisposeHdrpPostFxResources()
         {
+            DisposeHdrpSubsurface();
             ReleaseTexture(_hdrpDistortionTexture);
             ReleaseBuffer(_hdrpDistortionApplyCb);
             _hdrpDistortionTexture = default;
@@ -1221,30 +1238,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // --- 5A. Planar Reflection Probe Pass + Composite ---
 
-        private void EnsurePlanarReflectionResources(int resolution)
+        private void EnsurePlanarReflectionResources(int resolution, bool rough)
         {
-            EnsureFullscreenPostPipelines();
             int size = Math.Clamp(resolution, 64, 1024);
-            if (!_advPlanarInitialized)
-            {
-                _advPlanarCompositePipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedPlanarReflectionCompositePsBytecode);
-                _advPlanarCompositeCb = _device.CreateBuffer<AdvancedPlanarCompositeCb>([default], PreviewBufferKind.Constant, mutable: true);
-                _advPlanarInitialized = true;
-            }
-            if (!_planarReflColor.IsValid || _planarReflSize != size)
+            if (!_planarReflColor.IsValid || _planarReflSize != size || (rough && !_planarHasMips))
             {
                 ReleaseTexture(_planarReflColor);
-                ReleaseTexture(_planarReflDepth);
                 _planarReflColor = _device.CreateTexture(new PreviewTextureDesc(
                     Width: size,
                     Height: size,
                     Format: PreviewTextureFormat.Rgba16Float,
-                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                    Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
+                    GenerateMips: rough));
+                _planarHasMips = rough;
+            }
+            if (!_planarReflDepth.IsValid || _planarReflSize != size)
+            {
+                ReleaseTexture(_planarReflDepth);
                 _planarReflDepth = _device.CreateTexture(new PreviewTextureDesc(
                     Width: size,
                     Height: size,
                     Format: PreviewTextureFormat.Depth32Float,
-                    Usage: PreviewTextureUsage.DepthStencil,
+                    Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
                     IncludeStencil: _device.BackendKind == ShaderPreviewBackendKind.Direct3D11));
                 _planarReflSize = size;
             }
@@ -1261,8 +1276,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 return;
             }
-
-            EnsurePlanarReflectionResources(probe.Resolution);
 
             var origin = probe.PlaneOriginUnity;
             var normal = probe.PlaneNormalUnity;
@@ -1283,11 +1296,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var eyeRefl = mirrorCam.ReflectedEye;
 
             // Filter draws that extend onto the positive (reflective) side of the mirror plane (opaque + transparent).
+            bool filterPlanar = false;
             _planarDrawsScratch.Clear();
             for (int i = 0; i < _opaqueLinearScratch.Count; i++)
             {
                 var d = _opaqueLinearScratch[i];
                 ComputeDrawWorldAabb(in d, out var low, out var high);
+                if (!filterPlanar && frameCtx.HasHdrpLitDraws)
+                    filterPlanar = IsRoughPlanarReceiver(in d, low, high, probe);
                 if (mirrorCam.ShouldIncludeBounds(low, high))
                 {
                     _planarDrawsScratch.Add(d);
@@ -1298,12 +1314,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 var d = _transparentScratch[i];
                 ComputeDrawWorldAabb(in d, out var low, out var high);
+                if (!filterPlanar && frameCtx.HasHdrpLitDraws)
+                    filterPlanar = IsRoughPlanarReceiver(in d, low, high, probe);
                 if (mirrorCam.ShouldIncludeBounds(low, high))
                 {
                     _planarTransparentScratch.Add(d);
                 }
             }
 
+            EnsurePlanarReflectionResources(probe.Resolution, filterPlanar);
             var savedFrameId = frameCtx.FrameId;
             var savedWidth = frameCtx.Width;
             var savedHeight = frameCtx.Height;
@@ -1376,6 +1395,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     DrawUnifiedList(_planarReflColor, _planarTransparentScratch, frameCtx, _planarRenderedScratch, unifiedTransparentPass: true, token);
                 }
                 _device.ClearBindings();
+                if (filterPlanar)
+                    FilterPlanarReflection();
             }
             finally
             {
@@ -1416,7 +1437,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            EnsurePlanarReflectionResources(probe.Resolution);
+            if (!_advPlanarInitialized)
+            {
+                _advPlanarCompositePipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdvancedPlanarReflectionCompositePsBytecode);
+                _advPlanarCompositeCb = _device.CreateBuffer<AdvancedPlanarCompositeCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _advPlanarInitialized = true;
+            }
             _device.ClearBindings();
             _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
 
@@ -2333,6 +2359,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _advFinalPostFxInitialized = false;
 
             ReleaseBuffer(_advSsrCb);
+            DisposeLitSsr();
             _advSsrPipeline = default;
             _advSsrCb = default;
             _advSsrInitialized = false;
@@ -2343,6 +2370,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _planarReflColor = default;
             _planarReflDepth = default;
             _planarReflSize = 0;
+            _planarHasMips = false;
+            _planarDepthPipeline = default;
             _advPlanarCompositePipeline = default;
             _advPlanarCompositeCb = default;
             _advPlanarInitialized = false;

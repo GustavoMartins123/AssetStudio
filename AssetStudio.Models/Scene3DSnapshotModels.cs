@@ -524,7 +524,8 @@ public readonly record struct Scene3DHdrpFrameSettings(
     int PunctualShadowResolution1 = 512,
     int PunctualShadowResolution2 = 1024,
     int PunctualShadowResolution3 = 2048,
-    int HdrpGeneration = 14)
+    int HdrpGeneration = 14,
+    int SubsurfaceSampleBudget = 0)
 {
     public int ResolveDirectionalShadowResolution(int level) => level switch
     {
@@ -604,7 +605,8 @@ public readonly record struct Scene3DHdrpCameraData(
     System.Numerics.Vector4 BackgroundColorHdr,
     uint VolumeLayerMask,
     System.Numerics.Vector3? VolumeAnchorOverrideUnity = null,
-    uint ProbeLayerMask = uint.MaxValue);
+    uint ProbeLayerMask = uint.MaxValue,
+    int SubsurfaceSampleBudget = 0);
 
 public readonly record struct Scene3DHdrpSkyBaseOverride(
     float? Rotation = null,

@@ -27,13 +27,15 @@ public sealed class HdrpLitMaterialTests
         var floats = new Dictionary<string, float>
         {
             ["_MaterialID"] = layered ? 1 : (float)feature,
-            ["_Metallic" + suffix] = feature == HdrpLitFeature.Subsurface ? 0 : .8f,
+            ["_Metallic" + suffix] = feature is HdrpLitFeature.Subsurface or HdrpLitFeature.Translucent ? 0 : .8f,
             ["_Smoothness" + suffix] = .65f,
             ["_Anisotropy"] = enabled ? .9f : 0,
             ["_IridescenceMask"] = enabled ? 1 : 0,
             ["_IridescenceThickness"] = .37f,
             ["_SubsurfaceMask"] = enabled ? 1 : 0,
             ["_TransmissionEnable"] = 0,
+            ["_TransmissionMask"] = enabled ? 1 : 0,
+            ["_Thickness"] = .1f,
             ["_DiffusionProfileHash"] = BitConverter.UInt32BitsToSingle(Skin.Hash)
         };
         var textures = new Dictionary<string, UnityTexEnv>();
@@ -56,7 +58,7 @@ public sealed class HdrpLitMaterialTests
         return new MaterialPbrPreviewPayload(surface)
         {
             HdrpMaps = maps,
-            DiffusionProfile = feature == HdrpLitFeature.Subsurface ? Skin : null
+            DiffusionProfile = feature is HdrpLitFeature.Subsurface or HdrpLitFeature.Translucent ? Skin : null
         };
     }
 
@@ -65,6 +67,7 @@ public sealed class HdrpLitMaterialTests
     [InlineData(HdrpLitFeature.Anisotropy)]
     [InlineData(HdrpLitFeature.Iridescence)]
     [InlineData(HdrpLitFeature.Subsurface)]
+    [InlineData(HdrpLitFeature.Translucent)]
     [InlineData(HdrpLitFeature.Layered)]
     public void AdvancedMaterialSurvivesCacheAndAffectsSphere(HdrpLitFeature feature)
     {

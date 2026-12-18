@@ -2577,6 +2577,7 @@ float ProbeInfluence(HdrpProbeVolume probe, float3 position)
 #endif
 
 #ifdef HDRP_LIT_SCREEN
+Texture2D HdrpPlanar : register(t37);
 Texture2DArray<float> HdrpOcclusion : register(t13);
 Texture2D<float> HdrpDepth : register(t14);
 Texture2D<float4> HdrpExposure : register(t15);
@@ -2592,6 +2593,12 @@ cbuffer HdrpLitScreenCb : register(b3)
     float4 HeightFog;
     float4 FogRadiance;
     float4 ExposureScale;
+    row_major float4x4 MirroredViewProj;
+    float4 PlaneOrigin;
+    float4 PlaneNormal;
+    float4 PlaneRight;
+    float4 PlaneForward;
+    float4 PlaneBlend;
 };
 
 float SunTransmittance(float height, float sunY)
@@ -2601,7 +2608,7 @@ float SunTransmittance(float height, float sunY)
     return exp(-HeightFog.w * column / max(sunY, 0.001));
 }
 
-float3 ApplyHeightFog(float3 color, float3 relativePos)
+float HeightFogTransmittance(float3 relativePos)
 {
     float distance = length(relativePos);
     float cosZenith = relativePos.y / max(distance, 1e-5);
@@ -2612,7 +2619,7 @@ float3 ApplyHeightFog(float3 color, float3 relativePos)
     float density = exp(-max(minY - HeightFog.x, 0.0) * HeightFog.y);
     float integrated = uniformLength + density * HeightFog.z / absY *
         (1.0 - exp(-(distance - uniformLength) * absY * HeightFog.y));
-    return lerp(FogRadiance.rgb, color, exp(-HeightFog.w * integrated));
+    return exp(-HeightFog.w * integrated);
 }
 
 float ContactVisibility(float3 relativePos, float3 sunDir, float2 pixel)
@@ -2874,6 +2881,50 @@ float3 ApplyFog(float3 color, float3 posWS)
 }
 
 #ifdef HDRP_LIT
+#ifdef HDRP_LIT_SCREEN
+float3 EvaluatePlanar(float3 environment, float3 position, float3 N, float roughness)
+{
+    float3 delta = position - PlaneOrigin.xyz;
+    float3 span = float3(PlaneRight.w, PlaneForward.w, PlaneOrigin.w);
+    float3 edge = span - abs(float3(dot(delta, PlaneRight.xyz), dot(delta, PlaneForward.xyz), dot(delta, PlaneNormal.xyz)));
+    if (any(edge < 0.0) || dot(N, PlaneNormal.xyz) <= 0.0)
+        return environment;
+
+    float4 clip = mul(float4(position, 1.0), MirroredViewProj);
+    if (clip.w <= 0.0 || any(abs(clip.xy) >= clip.w))
+        return environment;
+    float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+    float mip = 0.0;
+    if (roughness > 0.0)
+    {
+        // HDRP fits a cone to each GGX roughness level. Project its footprint at
+        // the reflected surface so objects touching the plane stay in focus.
+        float lod = roughness * (1.7 - 0.7 * roughness) * 6.0;
+        float cone = lod < 1.0 ? 0.04 * lod : lod < 2.0 ? 0.04 + 0.08 * (lod - 1.0)
+            : lod < 3.0 ? 0.12 + 0.28 * (lod - 2.0) : lod < 4.0 ? 0.4 + 0.5 * (lod - 3.0) : min(1.2, 0.9 + 0.3 * (lod - 4.0));
+        float reflectedDepth = HdrpPlanar.SampleLevel(LinearClampSampler, uv, lod).a;
+        float footprint;
+        if (ExposureScale.w != 0.0)
+        {
+            float invDistance = (reflectedDepth - ExposureScale.y / ExposureScale.w) / ExposureScale.z;
+            footprint = atan(tan(cone) * saturate(1.0 - clip.w * invDistance)) / PlaneBlend.w;
+        }
+        else
+        {
+            float separation = abs((reflectedDepth - clip.z) / ExposureScale.y);
+            footprint = tan(cone) * separation / (2.0 * tan(PlaneBlend.w * 0.5));
+        }
+        float bias = lod > 3.0 ? 2.0 * (1.0 - lod / 6.0) : 0.0;
+        mip = max(0.0, log2(max(1.0, footprint * PlaneBlend.z * 0.5)) + bias);
+    }
+    float3 radiance = HdrpPlanar.SampleLevel(LinearClampSampler, uv, mip).rgb;
+    float weight = PlaneBlend.y;
+    if (PlaneBlend.x > 0.0)
+        weight *= smoothstep(0.0, PlaneBlend.x, min(edge.x, min(edge.y, edge.z)));
+    return lerp(environment, radiance * PlaneNormal.w, weight);
+}
+#endif
+
 float3 SampleHdrpEnvironment(VsOut input, float3 R, float3 N, float NdotV, float perceptualRoughness)
 {
     float p2 = perceptualRoughness * perceptualRoughness;
@@ -2930,7 +2981,12 @@ float3 SampleHdrpEnvironment(VsOut input, float3 R, float3 N, float NdotV, float
         hdrMul = 1.0;
     else if (SpecCubeHdr.y > 1e-4)
         hdrMul *= pow(max(envSample.a, 1e-4), SpecCubeHdr.y);
-    return max(envSample.rgb, 0.0) * hdrMul;
+    float3 reflected = max(envSample.rgb, 0.0) * hdrMul;
+#ifdef HDRP_LIT_SCREEN
+    if (PlaneBlend.y > 0.0)
+        reflected = EvaluatePlanar(reflected, input.posWS, N, perceptualRoughness);
+#endif
+    return reflected;
 }
 #endif
 
@@ -2938,7 +2994,23 @@ float3 SampleHdrpEnvironment(VsOut input, float3 R, float3 N, float NdotV, float
 #include "HdrpLitMaterial.hlsl"
 #endif
 
-float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
+float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace
+#ifdef HDRP_SUBSURFACE
+    , out float4 scatterLight : SV_Target1
+    , out float4 scatterData : SV_Target2
+#endif
+#ifdef HDRP_LIT_SCREEN
+#ifdef HDRP_SUBSURFACE
+    , out float4 reflectionNormal : SV_Target3
+    , out float3 reflectionResponse : SV_Target4
+    , out float3 reflectionEnvironment : SV_Target5
+#else
+    , out float4 reflectionNormal : SV_Target1
+    , out float3 reflectionResponse : SV_Target2
+    , out float3 reflectionEnvironment : SV_Target3
+#endif
+#endif
+) : SV_Target0
 {
     float2 uv = input.uvs.xy;
     float2 uvLm = input.uvs.zw;
@@ -3060,7 +3132,6 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 #ifdef HDRP_ADVANCED
     if (HdrpFeatures.z > 0.0)
         BlendHdrpLayers(input, uv, uvDx, uvDy, dp1, dp2, albedo, alpha, metallic, smoothness, ao, N);
-    float normalGradient = max(length(ddx(N)), length(ddy(N)));
     if ((SurfaceFlags & FLAG_ALPHA_CLIP) != 0u)
         clip(alpha - AlphaCutoff);
 #endif
@@ -3104,6 +3175,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         mainShadow = lerp(1.0, rawShadow, shadowStrength);
         mainShadow = lerp(mainShadow, 1.0, shadowFade);
     }
+#if !defined(HDRP_LAYERED) || !defined(HDRP_APV)
     if ((SurfaceFlags & FLAG_HAS_SHADOWMASK) != 0u)
     {
         float bakedShadow = ShadowMaskTex.SampleGrad(LinearClampSampler, uvLm, lmDx, lmDy).r;
@@ -3129,6 +3201,10 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     {
         indirectDiffuse = EvaluateAmbientSH(N, input.posWS);
     }
+#else
+    // Layered draws with a baked lightmap select the non-APV pass.
+    float3 indirectDiffuse = EvaluateAmbientSH(N, input.posWS);
+#endif
 
 #ifndef HDRP_LIT
     // Toon shading path
@@ -3184,7 +3260,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     float3 f0 = lerp(baseF0, albedo, metallic);
 #ifdef HDRP_ADVANCED
     MaterialBSDF mat = BuildHdrpLitMaterial(input, N, V, albedo, metallic, perceptualRoughness, NdotV,
-        uvDx, uvDy, dp1, dp2, normalGradient);
+        uvDx, uvDy, dp1, dp2);
     f0 = mat.f0;
     perceptualRoughness = mat.perceptualRoughness;
 #endif
@@ -3200,6 +3276,14 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     float3 diffuseColor = albedo * diffuseWeight;
 #ifdef HDRP_ADVANCED
     diffuseColor = mat.diffuse;
+#ifndef HDRP_LAYERED
+    if (mat.hasTransmission)
+    {
+        float3 backLighting = (SurfaceFlags & FLAG_HAS_LIGHTMAP) != 0u
+            ? indirectDiffuse : EvaluateAmbientSH(-N, input.posWS);
+        indirectDiffuse += backLighting * mat.transmittance;
+    }
+#endif
 #endif
 
 #ifdef HDRP_LIT_SCREEN
@@ -3209,13 +3293,20 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         mainShadow = min(mainShadow, ContactVisibility(input.posWS - CameraPos.xyz, mainL, input.posCS.xy));
 #endif
     float3 direct = float3(0.0, 0.0, 0.0);
+#ifdef HDRP_SUBSURFACE
+    float3 directDiffuse = 0.0;
+#endif
     if (dot(mainColor, mainColor) > 1e-8)
     {
         float mainRoughness = roughness;
 #ifdef HDRP_LIT
         mainRoughness = max(roughness, MainLightDir.w);
 #endif
-#ifdef HDRP_ADVANCED
+#ifdef HDRP_SUBSURFACE
+        float3 sunDiffuse;
+        direct += DirectLightingBSDF(mat, V, mainL, 3u, MainLightDir.w, sunDiffuse) * (mainColor * mainShadow);
+        directDiffuse += sunDiffuse * (mainColor * mainShadow);
+#elif defined(HDRP_ADVANCED)
         direct += DirectLightingBSDF(mat, V, mainL, 3u, MainLightDir.w) * (mainColor * mainShadow);
 #else
         direct += EvaluateDirectPbr(N, V, mainL, mainColor * mainShadow, diffuseColor, f0, perceptualRoughness, mainRoughness, NdotV, energy);
@@ -3260,7 +3351,11 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
                 attenuation = scale * scale;
             }
             float3 lightColor = light.colorLayers.rgb * (attenuation * MainLightColor.w);
-#ifdef HDRP_ADVANCED
+#ifdef HDRP_SUBSURFACE
+            float3 lightDiffuse;
+            direct += DirectLightingBSDF(mat, V, L, lobes, 0.002, lightDiffuse) * lightColor;
+            directDiffuse += lightDiffuse * lightColor;
+#elif defined(HDRP_ADVANCED)
             direct += DirectLightingBSDF(mat, V, L, lobes, 0.002) * lightColor;
 #else
             direct += EvaluateDirectPbr(N, V, L, lightColor, (lobes & 1u) ? diffuseColor : 0.0, f0,
@@ -3337,13 +3432,19 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 
 #ifdef HDRP_LIT
     indirectDiffuse *= fgd.z + 0.5;
-    float3 indirectSpec = lerp(fgd.xxx, fgd.yyy, f0) * envSpec * energy;
+    float3 specularResponse = lerp(fgd.xxx, fgd.yyy, f0) * energy;
+    float3 indirectSpec = specularResponse * envSpec;
 #ifdef HDRP_ADVANCED
     if (mat.hasCoat)
     {
         float coatFresnel = mat.coatMask * F_Schlick1(CLEAR_COAT_F0, NdotV);
         float3 coat = SampleHdrpEnvironment(input, R, N, NdotV, 0.0);
         indirectSpec = indirectSpec * Sq(1.0 - coatFresnel) + coat * coatFresnel;
+#ifdef HDRP_LIT_SCREEN
+        specularResponse = specularResponse * saturate((0.3 - perceptualRoughness) * 5.0) * (1.0 - coatFresnel) + coatFresnel;
+        iblNormal = N;
+        iblRoughness = 0.1;
+#endif
     }
 #endif
 #else
@@ -3362,11 +3463,25 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         float obscurance = saturate(HdrpOcclusion.SampleLevel(LinearClampSampler, float3(uv, 0.0), 0.0).r);
         ao = min(ao, 1.0 - obscurance);
         direct *= 1.0 - obscurance * ContactParams.w;
+#ifdef HDRP_SUBSURFACE
+        directDiffuse *= 1.0 - obscurance * ContactParams.w;
+#endif
     }
 #endif
+#ifdef HDRP_SUBSURFACE
+    float3 hdrColor = indirectSpec * ao + direct + emission;
+    float3 irradiance = diffuseColor * indirectDiffuse * ao + directDiffuse;
+    float mask = saturate(mat.subsurfaceMask);
+    if (mask <= 0.0)
+        hdrColor += irradiance;
+    float3 tint = HdrpRemap.w > 0.0 ? albedo : sqrt(albedo);
+    float tag = HdrpSubsurface.w * 16.0 + max(1.0, round(mask * 15.0));
+    scatterData = float4(tint, mask > 0.0 ? tag / 255.0 : 0.0);
+    scatterLight = float4(irradiance, input.posCS.z);
+#else
     float3 ambient = (diffuseColor * indirectDiffuse + indirectSpec) * ao;
-
     float3 hdrColor = ambient + direct + emission;
+#endif
     if (isWater)
     {
         float waterFresnel = 0.02 + 0.98 * pow(saturate(1.0 - NdotV), 5.0);
@@ -3374,12 +3489,41 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     }
 
 #ifdef HDRP_LIT_SCREEN
+    float transmission = 1.0;
     if (FogRadiance.w > 0.0)
-        hdrColor = ApplyHeightFog(hdrColor, input.posWS - CameraPos.xyz);
+    {
+        transmission = HeightFogTransmittance(input.posWS - CameraPos.xyz);
+        hdrColor = lerp(FogRadiance.rgb, hdrColor, transmission);
+#ifdef HDRP_SUBSURFACE
+        scatterLight.rgb *= transmission;
+#endif
+    }
     if (ExposureScale.x > 0.0)
-        hdrColor *= HdrpExposure.Load(int3(0, 0, 0)).x * ExposureScale.x;
+    {
+        float gain = HdrpExposure.Load(int3(0, 0, 0)).x * ExposureScale.x;
+        hdrColor *= gain;
+        indirectSpec *= gain;
+#ifdef HDRP_SUBSURFACE
+        scatterLight.rgb *= gain;
+#endif
+    }
+    // Use 12 bits per octahedral coordinate and 8 bits for perceptual smoothness.
+#ifdef HDRP_ADVANCED
+    N = iblNormal;
+    perceptualRoughness = iblRoughness;
+#endif
+    float2 oct = N.xy / dot(abs(N), float3(1.0, 1.0, 1.0));
+    if (N.z < 0.0)
+        oct = (1.0 - abs(oct.yx)) * float2(oct.x < 0.0 ? -1.0 : 1.0, oct.y < 0.0 ? -1.0 : 1.0);
+    uint2 encoded = (uint2)round(oct * 2047.0 + 2048.0);
+    reflectionNormal = float4(float3(encoded & 255, (encoded.x >> 8) | ((encoded.y >> 8) << 4)) / 255.0, 1.0 - perceptualRoughness);
+    reflectionResponse = specularResponse * (ao * transmission);
+    reflectionEnvironment = indirectSpec * (ao * transmission);
 #else
     hdrColor = ApplyFog(hdrColor, input.posWS);
+#ifdef HDRP_SUBSURFACE
+    scatterLight.rgb = ApplyFog(scatterLight.rgb, input.posWS) - ApplyFog(0.0, input.posWS);
+#endif
 #endif
     return float4(max(hdrColor, float3(0.0, 0.0, 0.0)), alpha);
 }

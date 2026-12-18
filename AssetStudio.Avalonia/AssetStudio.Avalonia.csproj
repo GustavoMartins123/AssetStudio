@@ -47,8 +47,20 @@
     <EmbeddedResource Include="Services\Pipelines\HdrpLitAdvancedScreen.dxbc" LogicalName="HdrpLitAdvancedScreen.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpLitAdvancedApv.dxbc" LogicalName="HdrpLitAdvancedApv.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpLitAdvancedScreenApv.dxbc" LogicalName="HdrpLitAdvancedScreenApv.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitLayered.dxbc" LogicalName="HdrpLitLayered.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitLayeredScreen.dxbc" LogicalName="HdrpLitLayeredScreen.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitLayeredApv.dxbc" LogicalName="HdrpLitLayeredApv.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitLayeredScreenApv.dxbc" LogicalName="HdrpLitLayeredScreenApv.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpBloomFilter.dxbc" LogicalName="HdrpBloomFilter.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitSubsurface.dxbc" LogicalName="HdrpLitSubsurface.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitSubsurfaceScreen.dxbc" LogicalName="HdrpLitSubsurfaceScreen.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitSubsurfaceApv.dxbc" LogicalName="HdrpLitSubsurfaceApv.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitSubsurfaceScreenApv.dxbc" LogicalName="HdrpLitSubsurfaceScreenApv.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpSubsurface.dxbc" LogicalName="HdrpSubsurface.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpSsao.dxbc" LogicalName="HdrpSsao.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitSsr.dxbc" LogicalName="HdrpLitSsr.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpPlanarDepth.dxbc" LogicalName="HdrpPlanarDepth.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpSsrDepth.dxbc" LogicalName="HdrpSsrDepth.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpSsaoBlur.dxbc" LogicalName="HdrpSsaoBlur.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpVolumetricFog.dxbc" LogicalName="HdrpVolumetricFog.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpProbeFilter.dxbc" LogicalName="HdrpProbeFilter.dxbc" />

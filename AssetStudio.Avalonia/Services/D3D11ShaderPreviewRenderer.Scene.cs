@@ -1372,6 +1372,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private const int ReadbackRingSlotCount = 4;
         private readonly byte[]?[] _readbackBufferRing = new byte[]?[ReadbackRingSlotCount];
         private int _readbackRingCursor;
+        private int _readbackWidth;
+        private int _readbackHeight;
         private DrawSortEntry[] _sortEntriesA = Array.Empty<DrawSortEntry>();
         private DrawSortEntry[] _sortEntriesB = Array.Empty<DrawSortEntry>();
         private Scene3DShaderDraw[] _sortDrawScratch = Array.Empty<Scene3DShaderDraw>();
@@ -1646,7 +1648,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public uint HdrpActiveProbeCount;
             public bool HasHdrpLitDraws;
             public bool HasHdrpLitLightTiles;
+            public bool InstanceByMaterial;
             public bool HdrpLitScreenActive;
+            public bool HdrpLitSsr;
+            public bool HdrpSubsurfaceActive;
+            public int HdrpSubsurfaceSamples;
             public bool HdrpLitApv;
             public bool HdrpLitContactShadows;
             public bool HasHdrpMaterials;
@@ -1795,6 +1801,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var set = _renderedSetRing[idx];
             set.Reset();
             return set;
+        }
+
+        private void UpdateReadbackStorage(int width, int height, Scene3DShaderRenderOptions options)
+        {
+            bool readback = !options.UnifiedMode || options.RequireCpuReadback;
+            if (_readbackWidth != 0 && (!readback || _readbackWidth != width || _readbackHeight != height))
+            {
+                if (_device is D3D11PreviewDevice dx11)
+                    dx11.ReleaseReadback();
+                else if (_device is VulkanPreviewDevice vulkan)
+                    vulkan.ReleaseReadback();
+                _hdrReadbackScratch = null;
+                Array.Clear(_readbackBufferRing);
+                _readbackRingCursor = 0;
+            }
+            _readbackWidth = readback ? width : 0;
+            _readbackHeight = readback ? height : 0;
         }
 
         private byte[] AcquireReadbackBuffer(int width, int height)
@@ -2168,6 +2191,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ctx.HasHdrpLitDraws &= isHdrp;
             ctx.HasHdrpLitLightTiles = false;
             ctx.HdrpLitScreenActive = false;
+            ctx.HdrpLitSsr = false;
+            ctx.HdrpSubsurfaceActive = false;
+            ctx.HdrpSubsurfaceSamples = sceneLighting?.Camera?.Hdrp is { } camera
+                ? camera.SubsurfaceSampleBudget
+                : sceneLighting?.Environment?.HdrpSettings?.SubsurfaceSampleBudget ?? 0;
             ctx.HdrpLitApv = false;
             ctx.HdrpLitContactShadows = false;
             ctx.HasHdrpMaterials = anyHdrpMaterial;
@@ -2392,6 +2420,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 using var measurement = new FrameMeasurement(profiler);
                 width = Math.Clamp(width, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
                 height = Math.Clamp(height, 1, ShaderPreviewService.MaxDrawTargetSize * 2);
+                UpdateReadbackStorage(width, height, options);
                 EnsureTargets(width, height, unifiedMode: true);
                 long frameId = ++_frameId;
 
@@ -2429,12 +2458,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool needsProbeAtlas = false;
                 bool anyFallbackDraw = false;
                 bool anyLitDraw = false;
+                bool anyOpaqueLit = false;
                 int nativeLinearCount = 0;
+                bool canInstanceByMaterial = UsesVulkanMdi && UsesInstancedDrawing && !options.EnableGpuOcclusionCulling;
+                int firstPbrMeshSlot = -1;
+                int visiblePbrMaterials = 0;
+                bool hasSharedGeometry = false;
+                bool multiplePbrMeshes = false;
 
                 for (int i = 0; i < draws.Count; i++)
                 {
                     var d = draws[i];
-                    if (!TryGetMeshSlot(d.MeshKey, out _))
+                    if (!TryGetMeshSlot(d.MeshKey, out int meshSlot))
                     {
                         continue;
                     }
@@ -2465,6 +2500,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                         else
                         {
+                            if (canInstanceByMaterial)
+                            {
+                                if (fbMat.LastOpaqueFrame != frameId)
+                                {
+                                    fbMat.LastOpaqueFrame = frameId;
+                                    visiblePbrMaterials++;
+                                }
+                                if (firstPbrMeshSlot < 0)
+                                    firstPbrMeshSlot = meshSlot;
+                                multiplePbrMeshes |= firstPbrMeshSlot != meshSlot;
+                                hasSharedGeometry |= _denseMeshes[meshSlot].SharedBuffers != null;
+                                canInstanceByMaterial = !multiplePbrMeshes || !hasSharedGeometry;
+                            }
+                            anyOpaqueLit |= fbMat.IsLit;
                             _opaqueLinearScratch.Add(d);
                         }
                     }
@@ -2580,7 +2629,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 SortOpaqueDrawsRadix(_shadowCastersScratch, isShadowPass: true);
                 SortOpaqueDrawsRadix(_hdrpShadowCastersScratch, isShadowPass: true);
-                SortOpaqueDrawsRadix(_opaqueLinearScratch);
+                // Compare per-object data with the transform table and one constant buffer per material.
+                long opaqueCount = _opaqueLinearScratch.Count - nativeLinearCount;
+                bool instanceByMaterial = canInstanceByMaterial &&
+                    opaqueCount * (FallbackMdiDrawData.SizeInBytes - FallbackInstanceData.SizeInBytes) >
+                    (long)visiblePbrMaterials * AlignCbRingSize(FallbackObjectCb.SizeInBytes);
+                SortOpaqueDrawsRadix(_opaqueLinearScratch, instanceByMaterial: instanceByMaterial && !multiplePbrMeshes);
                 SortOpaqueDrawsRadix(_opaqueDeferredScratch);
                 SortOpaqueDrawsRadix(_builtinDeferredScratch);
                 SortOpaqueDrawsRadix(_hdrpDeferredScratch);
@@ -2590,6 +2644,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float deltaTime = ComputeFrameDeltaTime(time);
                 var frameCtx = _frameContext;
                 frameCtx.HasHdrpLitDraws = anyLitDraw && sceneLighting is { UseSceneLights: true };
+                frameCtx.InstanceByMaterial = instanceByMaterial;
                 PopulateSceneFrameContext(frameCtx, frameId, view, renderProjection, eye, width, height, near, far, time, deltaTime,
                     sceneLighting, options, anyForwardPlusMaterial, anyHdrpMaterial, needsProbeAtlas, token);
                 var environment = sceneLighting?.Environment;
@@ -2714,14 +2769,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         CopyCameraDepth(CameraDepthViews.Texture2D);
                     }
                 }
-                if (litAo || frameCtx.HdrpLitContactShadows || (frameCtx.HasHdrpLitDraws && (frameCtx.HdrpFog.Enabled || frameCtx.HdrpAutoExposureActive)))
+                frameCtx.HdrpLitSsr = anyOpaqueLit && frameCtx.HasHdrpLitDraws && frameCtx.AdvancedPostFx.HasSsr;
+                if (frameCtx.HdrpLitSsr)
+                    PrepareLitSsr(frameCtx);
+                else if (_litSsrTargets != null)
+                    ReleaseLitSsrTargets();
+                if (litAo || frameCtx.HdrpLitContactShadows || (frameCtx.HasHdrpLitDraws &&
+                    (frameCtx.HdrpFog.Enabled || frameCtx.HdrpAutoExposureActive || frameCtx.PlanarReflectionReady || frameCtx.HdrpLitSsr)))
                     PrepareHdrpLitScreen(frameCtx);
 
-                // The opaque sort key places native shaders first. In mixed APV scenes, shade them
-                // before Lit so the spatial correction cannot be applied twice to the same surface.
-                bool mixedApv = frameCtx.HdrpLitApv && (nativeLinearCount != 0 || _hdrpDeferredScratch.Count != 0
-                    || _opaqueDeferredScratch.Count != 0 || _builtinDeferredScratch.Count != 0 || _opaqueGammaScratch.Count != 0);
-                int linearCount = mixedApv ? nativeLinearCount : _opaqueLinearScratch.Count;
+                // Finish native opaque shading before Lit so that a surface receives each effect once.
+                bool hasNativeOpaque = nativeLinearCount != 0 || _hdrpDeferredScratch.Count != 0
+                    || _opaqueDeferredScratch.Count != 0 || _builtinDeferredScratch.Count != 0 || _opaqueGammaScratch.Count != 0;
+                bool separateLit = hasNativeOpaque && (frameCtx.HdrpLitApv || frameCtx.HdrpLitSsr ||
+                    (frameCtx.HasHdrpLitDraws && frameCtx.PlanarReflectionReady));
+                int linearCount = separateLit ? nativeLinearCount : _opaqueLinearScratch.Count;
                 if (linearCount > 0)
                 {
                     if (gpuCullActive)
@@ -2776,11 +2838,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                if (mixedApv)
+                if (separateLit)
                 {
                     _device.ClearBindings();
                     CopyCameraDepth(CameraDepthViews.Texture2D);
-                    RenderAdaptiveProbeVolumePass(frameCtx);
+                    if (frameCtx.HdrpLitApv)
+                        RenderAdaptiveProbeVolumePass(frameCtx);
+                    if (frameCtx.PlanarReflectionReady)
+                        RenderPlanarReflectionCompositePass(frameCtx);
+                    if (frameCtx.HdrpLitSsr)
+                        RenderAdvancedSsrPass(frameCtx);
                     if (gpuCullActive)
                         DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token, range: nativeLinearCount..);
                     else
@@ -2824,17 +2891,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     RenderUrpPostOpaqueDecals(frameCtx, token);
                 }
 
+                if (frameCtx.HdrpSubsurfaceActive)
+                    RenderHdrpSubsurface(frameCtx);
+                else if (_subsurfaceTargets != null)
+                    ReleaseSubsurfaceTargets();
+
                 // 5.7 Optional Post-Opaque Advanced Effects: APV Spatial SH, Planar Reflection Composite, SSR, Volumetric Fog
                 bool needPostOpaqueApv = frameCtx.ApvActive && !frameCtx.HdrpLitApv && _adaptiveProbeVolume is { IsValid: true, HasSpatialVariation: true };
-                bool needPostOpaquePlanar = frameCtx.PlanarReflectionReady;
+                bool needPostOpaquePlanar = frameCtx.PlanarReflectionReady && !frameCtx.HasHdrpLitDraws;
                 bool needPostOpaqueSsr = frameCtx.AdvancedPostFx.HasSsr;
                 bool needPostOpaqueVolumetricFog = frameCtx.AdvancedPostFx.HasVolumetricFog && options.EnableFog;
                 bool copiedDepthForAdvanced = false;
                 if (needPostOpaqueApv || needPostOpaquePlanar || needPostOpaqueSsr || needPostOpaqueVolumetricFog)
                 {
                     _device.ClearBindings();
-                    CopyCameraDepth(CameraDepthViews.Texture2D);
-                    copiedDepthForAdvanced = true;
+                    if (needPostOpaqueApv || needPostOpaquePlanar || (needPostOpaqueSsr && !frameCtx.HdrpLitSsr) || needPostOpaqueVolumetricFog)
+                    {
+                        CopyCameraDepth(CameraDepthViews.Texture2D);
+                        copiedDepthForAdvanced = true;
+                    }
                     if (needPostOpaqueApv)
                     {
                         RenderAdaptiveProbeVolumePass(frameCtx);
@@ -2845,7 +2920,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                     if (needPostOpaqueSsr)
                     {
-                        RenderAdvancedSsrPass(frameCtx);
+                        if (frameCtx.HdrpLitSsr)
+                            RenderLitSsr(frameCtx);
+                        else
+                            RenderAdvancedSsrPass(frameCtx);
                     }
                     if (needPostOpaqueVolumetricFog)
                     {
@@ -2994,6 +3072,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 out presentSlotIndex);
                 }
                 var openGlPacket = openGlSlot?.Publish();
+                // Readback and shared presentation already submit the frame to the driver.
+                if (!options.RequireCpuReadback && !options.UseSharedPresent && !HasExternalPresentTarget)
+                {
+                    if (_device is D3D11PreviewDevice d3d11 && LastFrameInstancedInstanceCount > FallbackInstanceData.MaxInstances)
+                        d3d11.Flush();
+                    else if (_device is VulkanPreviewDevice vulkan)
+                        vulkan.FlushPendingCommands();
+                }
                 LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(finalCopyStart).TotalMilliseconds;
                 LastFrameGpuMetrics = profiler?.Complete();
 

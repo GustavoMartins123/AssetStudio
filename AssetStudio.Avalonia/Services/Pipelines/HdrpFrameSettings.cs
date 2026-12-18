@@ -6,7 +6,40 @@ using Mono.Cecil;
 
 namespace AssetStudio.Avalonia.Services.Pipelines;
 
-internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capabilities, ulong Defaults, ulong Defaults2 = 0)
+internal readonly record struct HdrpSubsurfaceLevels(int Low, int Medium, int High);
+
+internal readonly record struct HdrpSubsurfaceSelection(int Mode, int Level, int CustomSamples)
+{
+    private const ulong ModeMask = 1UL << 47, LevelMask = 1UL << 48, CustomMask = 1UL << 49;
+    internal const ulong OverrideMask = ModeMask | LevelMask | CustomMask;
+
+    internal static HdrpSubsurfaceSelection Read(IDictionary fields) => default(HdrpSubsurfaceSelection).Override(fields, OverrideMask);
+
+    internal HdrpSubsurfaceSelection Override(IDictionary fields, ulong mask)
+    {
+        int ReadInt(string name) => fields[name] is int value
+            ? value : throw new InvalidDataException($"Missing HDRP camera setting '{name}'.");
+        return new((mask & ModeMask) != 0 ? ReadInt("sssQualityMode") : Mode,
+            (mask & LevelMask) != 0 ? ReadInt("sssQualityLevel") : Level,
+            (mask & CustomMask) != 0 ? ReadInt("sssCustomSampleBudget") : CustomSamples);
+    }
+
+    internal int Resolve(HdrpSubsurfaceLevels levels)
+    {
+        int samples = (Mode, Level) switch
+        {
+            (0, 0) => levels.Low,
+            (0, 1) => levels.Medium,
+            (0, 2) => levels.High,
+            (1, _) => CustomSamples,
+            _ => throw new InvalidDataException("Invalid HDRP subsurface quality selection.")
+        };
+        return samples > 0 ? samples : throw new InvalidDataException("Invalid HDRP subsurface sample budget.");
+    }
+}
+
+internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capabilities, ulong Defaults, ulong Defaults2 = 0,
+    HdrpSubsurfaceLevels? SubsurfaceLevels = null, HdrpSubsurfaceSelection? SubsurfaceSelection = null)
 {
     private const int LightLayerBit = 30, DecalBit = 12, DecalLayerBitInData2 = 96 - 64;
     internal const string PipelineType = "UnityEngine.Rendering.HighDefinition.HDRenderPipeline";
@@ -27,24 +60,26 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         bool hasGlobalFields = TryReadFields(globals, globalScript, fields, out var globalFields) && globalFields != null;
         int generation = DetectGeneration(pipeline, globals, globalFields);
 
+        HdrpSubsurfaceLevels? levels = null;
+        HdrpSubsurfaceSelection? selection = null;
         var capabilities = hasPipelineFields
-            ? FromPipelineFields(EffectPreviewAssets.Fields(pipelineFields!, "m_RenderPipelineSettings"), generation)
+            ? FromPipelineFields(EffectPreviewAssets.Fields(pipelineFields!, "m_RenderPipelineSettings"), generation, out levels)
             : HasLayout(pipeline, Hdrp14PipelineHash)
-                ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp14(reader, 14))
+                ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp14(reader, 14, out levels))
                 : HasLayout(pipeline, Hdrp13PipelineHash)
-                    ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp13(reader, 13))
+                    ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp13(reader, 13, out levels))
                     : HasLayout(pipeline, Hdrp12PipelineHash)
-                        ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp12(reader, 12))
+                        ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp12(reader, 12, out levels))
                         : HasLayout(pipeline, Hdrp17PipelineHash)
-                            ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp17(reader, 17))
+                            ? ReadBody(pipeline, reader => ReadCapabilitiesHdrp17(reader, 17, out levels))
                             : TryReadLegacyOrExtendedCapabilities(pipeline, out var decodedCaps)
                                 ? decodedCaps
-                                : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation);
+                                : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation, out levels);
 
         var (defaults1, defaults2) = hasGlobalFields
-            ? ReadGlobalFrameBits(globalFields!)
+            ? ReadGlobalFrameBits(globalFields!, out selection)
             : HasLayout(globals, Hdrp14GlobalSettingsHash) || HasLayout(globals, Hdrp13GlobalSettingsHash) || HasLayout(globals, Hdrp12GlobalSettingsHash)
-                ? ReadBody(globals, static reader =>
+                ? ReadBody(globals, reader =>
                 {
                     Skip(reader, 12); // default volume profile PPtr
                     Require(reader, sizeof(ulong));
@@ -52,15 +87,17 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
                     ulong d2 = reader.byteStart + reader.byteSize - reader.Position >= sizeof(ulong)
                         ? reader.ReadUInt64() // camera FrameSettings.bitDatas.data2
                         : 0UL;
+                    if (levels.HasValue)
+                        selection = ReadSubsurfaceSelection(reader);
                     return (d1, d2);
                 })
                 : HasLayout(globals, Hdrp17GlobalSettingsHash)
-                    ? ReadBody(globals, static reader => ReadStrippedHdrp17CameraFrameBits(reader))
+                    ? ReadBody(globals, reader => ReadStrippedHdrp17CameraFrameBits(reader, levels.HasValue, out selection))
                     : TryReadLegacyOrExtendedFrameBits(globals, pipeline, out var decodedBits)
                         ? decodedBits
-                        : ReadGlobalFrameBits(fields.Read(globals, globalScript));
+                        : ReadGlobalFrameBits(fields.Read(globals, globalScript), out selection);
 
-        return new(capabilities, defaults1, defaults2);
+        return new(capabilities, defaults1, defaults2, levels, selection);
     }
 
     private static bool TryReadLegacyOrExtendedCapabilities(MonoBehaviour pipeline, out Scene3DHdrpFrameSettings capabilities)
@@ -202,20 +239,27 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         return 14;
     }
 
-    private static (ulong Data1, ulong Data2) ReadGlobalFrameBits(IDictionary globalFields)
+    internal static (ulong Data1, ulong Data2) ReadGlobalFrameBits(IDictionary globalFields, out HdrpSubsurfaceSelection? selection)
     {
+        IDictionary fields;
+        string key;
         if (FindManagedReferenceData(globalFields, "RenderingPathFrameSettings") is { } refData)
-            return FrameBitsPair(refData, "m_Camera", "bitDatas");
-        if (globalFields.Contains("m_RenderingPathDefaultCameraFrameSettings"))
-            return FrameBitsPair(globalFields, "m_RenderingPathDefaultCameraFrameSettings", "bitDatas");
-        if (globalFields.Contains("m_ObsoleteRenderingPath") && globalFields["m_ObsoleteRenderingPath"] is IDictionary obsPath)
-            return FrameBitsPair(obsPath, "m_Camera", "bitDatas");
-        if (globalFields.Contains("m_ObsoleteRenderingPathDefaultCameraFrameSettings"))
-            return FrameBitsPair(globalFields, "m_ObsoleteRenderingPathDefaultCameraFrameSettings", "bitDatas");
-        throw new InvalidDataException("Invalid HDRP global camera frame settings.");
+            (fields, key) = (refData, "m_Camera");
+        else if (globalFields.Contains("m_RenderingPathDefaultCameraFrameSettings"))
+            (fields, key) = (globalFields, "m_RenderingPathDefaultCameraFrameSettings");
+        else if (globalFields["m_ObsoleteRenderingPath"] is IDictionary obsPath)
+            (fields, key) = (obsPath, "m_Camera");
+        else if (globalFields.Contains("m_ObsoleteRenderingPathDefaultCameraFrameSettings"))
+            (fields, key) = (globalFields, "m_ObsoleteRenderingPathDefaultCameraFrameSettings");
+        else
+            throw new InvalidDataException("Invalid HDRP global camera frame settings.");
+        var camera = EffectPreviewAssets.Fields(fields, key);
+        selection = camera.Contains("sssQualityMode") ? HdrpSubsurfaceSelection.Read(camera) : null;
+        return FrameBitsPair(fields, key, "bitDatas");
     }
 
-    private static (ulong Data1, ulong Data2) ReadStrippedHdrp17CameraFrameBits(ObjectReader reader)
+    internal static (ulong Data1, ulong Data2) ReadStrippedHdrp17CameraFrameBits(ObjectReader reader, bool readQuality,
+        out HdrpSubsurfaceSelection? selection)
     {
         long end = reader.byteStart + reader.byteSize;
         if (!TrySeekManagedReferenceData(reader, end, "RenderingPathFrameSettings"))
@@ -224,6 +268,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         Require(reader, 2 * sizeof(ulong));
         ulong d1 = reader.ReadUInt64();
         ulong d2 = reader.ReadUInt64();
+        selection = readQuality ? ReadSubsurfaceSelection(reader) : null;
         return (d1, d2);
     }
 
@@ -231,6 +276,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
     {
         ulong defaults1 = Defaults;
         ulong defaults2 = Defaults2;
+        var quality = SubsurfaceSelection;
         if (camera?["defaultFrameSettings"] is int profile && profile != 0)
             throw new NotSupportedException("This HDRP camera uses reflection probe frame settings.");
         if (camera != null && Flag(camera, "customRenderingSettings"))
@@ -239,14 +285,57 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             var (selected1, selected2) = FrameBitsPair(camera, "m_RenderingPathCustomFrameSettings", "bitDatas");
             defaults1 = (defaults1 & ~mask1) | (selected1 & mask1);
             defaults2 = (defaults2 & ~mask2) | (selected2 & mask2);
+            if (quality.HasValue && (mask1 & HdrpSubsurfaceSelection.OverrideMask) != 0)
+                quality = quality.Value.Override(EffectPreviewAssets.Fields(camera, "m_RenderingPathCustomFrameSettings"), mask1);
         }
         bool decals = Capabilities.Decals && (defaults1 & (1UL << DecalBit)) != 0;
         return Capabilities with
         {
+            SubsurfaceSampleBudget = SubsurfaceLevels is { } levels && (defaults1 & (1UL << 46)) != 0
+                ? (quality ?? throw new InvalidDataException("Missing HDRP camera subsurface settings.")).Resolve(levels)
+                : 0,
             LightLayers = Capabilities.LightLayers && (defaults1 & (1UL << LightLayerBit)) != 0,
             Decals = decals,
             DecalLayers = decals && Capabilities.DecalLayers && (defaults2 & (1UL << DecalLayerBitInData2)) != 0
         };
+    }
+
+    internal static HdrpSubsurfaceLevels? ReadSubsurfaceLevels(IDictionary pipeline)
+    {
+        if (!pipeline.Contains("supportSubsurfaceScattering") || !Flag(pipeline, "supportSubsurfaceScattering"))
+            return null;
+        var setting = EffectPreviewAssets.Fields(pipeline, "sssSampleBudget");
+        if (setting["m_Values"] is not IList { Count: 3 } levels ||
+            levels[0] is not int low || levels[1] is not int medium || levels[2] is not int high)
+            throw new InvalidDataException("Invalid HDRP subsurface quality levels.");
+        return new(low, medium, high);
+    }
+
+    internal static HdrpSubsurfaceLevels? ReadSubsurfaceLevels(ObjectReader reader, bool hasAttenuation)
+    {
+        Skip(reader, 5 * sizeof(int)); // supportShadowMask through supportSSGI
+        bool enabled = ReadFlag(reader);
+        if (hasAttenuation)
+            Skip(reader, sizeof(int));
+        if (!enabled)
+        {
+            SkipScalableSetting(reader);
+            return null;
+        }
+        Require(reader, 5 * sizeof(int));
+        if (reader.ReadInt32() != 3)
+            throw new InvalidDataException("Invalid HDRP subsurface quality levels.");
+        var levels = new HdrpSubsurfaceLevels(reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32());
+        Skip(reader, reader.ReadInt32()); // ScalableSettingSchemaId.m_Id
+        reader.AlignStream();
+        return levels;
+    }
+
+    internal static HdrpSubsurfaceSelection ReadSubsurfaceSelection(ObjectReader reader)
+    {
+        Skip(reader, 6 * sizeof(int)); // LOD bias and maximum LOD level
+        Require(reader, 3 * sizeof(int));
+        return new(reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32());
     }
 
     private static bool TryReadFields(MonoBehaviour behaviour, MonoScript script, PlayerBehaviourFields fields, out IDictionary? result)
@@ -272,8 +361,9 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         return (d1, d2);
     }
 
-    private static Scene3DHdrpFrameSettings FromPipelineFields(IDictionary settings, int generation)
+    private static Scene3DHdrpFrameSettings FromPipelineFields(IDictionary settings, int generation, out HdrpSubsurfaceLevels? levels)
     {
+        levels = generation >= 12 ? ReadSubsurfaceLevels(settings) : null;
         bool decals = Flag(settings, "supportDecals");
         bool decalLayers = decals && settings.Contains("supportDecalLayers") && Flag(settings, "supportDecalLayers");
         bool gradient = decals && Flag(settings, "supportSurfaceGradient");
@@ -365,10 +455,9 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         return read(reader);
     }
 
-    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp14(ObjectReader reader, int generation)
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp14(ObjectReader reader, int generation, out HdrpSubsurfaceLevels? levels)
     {
-        Skip(reader, 6 * sizeof(int)); // aligned flags through supportSubsurfaceScattering
-        SkipScalableSetting(reader); // sssSampleBudget
+        levels = ReadSubsurfaceLevels(reader, hasAttenuation: false);
         Skip(reader, 2 * sizeof(int)); // volumetrics and clouds
         bool layers = ReadFlag(reader);
         Skip(reader, 11 * sizeof(int)); // supportWater through supportedLitShaderMode
@@ -408,19 +497,19 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             generation);
     }
 
-    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp12(ObjectReader reader, int generation) =>
-        ReadCapabilitiesHdrp12Or13(reader, generation, shadowInitIntsBeforeDirectional: 11);
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp12(ObjectReader reader, int generation, out HdrpSubsurfaceLevels? levels) =>
+        ReadCapabilitiesHdrp12Or13(reader, generation, out levels, shadowInitIntsBeforeDirectional: 11);
 
-    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp13(ObjectReader reader, int generation) =>
-        ReadCapabilitiesHdrp12Or13(reader, generation, shadowInitIntsBeforeDirectional: 13);
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp13(ObjectReader reader, int generation, out HdrpSubsurfaceLevels? levels) =>
+        ReadCapabilitiesHdrp12Or13(reader, generation, out levels, shadowInitIntsBeforeDirectional: 13);
 
     private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp12Or13(
         ObjectReader reader,
         int generation,
+        out HdrpSubsurfaceLevels? levels,
         int shadowInitIntsBeforeDirectional)
     {
-        Skip(reader, 6 * sizeof(int)); // aligned flags through supportSubsurfaceScattering
-        SkipScalableSetting(reader); // sssSampleBudget
+        levels = ReadSubsurfaceLevels(reader, hasAttenuation: false);
         Skip(reader, 2 * sizeof(int)); // volumetrics and clouds
         bool layers = ReadFlag(reader);
         Skip(reader, 8 * sizeof(int)); // supportDistortion through supportedLitShaderMode (no water in HDRP 12/13)
@@ -459,7 +548,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
             generation);
     }
 
-    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp17(ObjectReader reader, int generation)
+    private static Scene3DHdrpFrameSettings ReadCapabilitiesHdrp17(ObjectReader reader, int generation, out HdrpSubsurfaceLevels? levels)
     {
         // HDRP 17 serializes migration fields (m_Version, 3x ObsoleteFrameSettings, 2x PPtrs, 3x FrameSettings,
         // 4x string lists, 2 ints, diffusion profile PPtr list) before m_RenderPipelineSettings.
@@ -472,8 +561,7 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
         Skip(reader, 2 * sizeof(int)); // m_ObsoleteShaderVariantLogLevel, m_ObsoleteLensAttenuation
         SkipPPtrList(reader); // m_ObsoleteDiffusionProfileSettingsList
 
-        Skip(reader, 6 * sizeof(int)); // aligned flags through supportSubsurfaceScattering
-        SkipScalableSetting(reader); // sssSampleBudget
+        levels = ReadSubsurfaceLevels(reader, hasAttenuation: false);
         SkipScalableSetting(reader); // sssDownsampleSteps
         Skip(reader, 2 * sizeof(int)); // volumetrics and clouds
         bool layers = ReadFlag(reader);

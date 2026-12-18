@@ -11,14 +11,30 @@ struct HdrpLayer
 cbuffer HdrpLitMaterialCb : register(b6)
 {
     float4 HdrpFeatures; // Material ID, assigned maps, layer count, vertex color mode.
+#ifdef HDRP_LAYERED
+    float4 LayerColorMipLevel;
+#else
     float4 HdrpSpecular; // Coat, anisotropy, iridescence mask and thickness.
-    float4 HdrpSubsurface; // Scattering mask, transmission mask and thickness.
+#endif
+    float4 HdrpSubsurface; // Scattering mask, transmission mask, thickness and profile index.
     float4 HdrpRemap; // Thickness range, or maximum AO per layer for LayeredLit.
     float4 LayerMaskST;
+#ifdef HDRP_LAYERED
+    float4 LayerBlend; // Mask projection and world scale, height transition, main layer influence.
+    float4 LayerHeightAmplitude;
+    float4 LayerHeightCenter;
+#else
     float4 DiffusionShape;
     float4 TransmissionTintAndFresnel;
     float4 WorldScaleAndThickness;
+#endif
     HdrpLayer Layers[4];
+#ifdef HDRP_LAYERED
+    float4 LayerMapping;
+    float4 LayerWorldScale;
+    float4 LayerInheritColor;
+    float4 LayerInheritNormal;
+#endif
 };
 
 // LayeredLit and single-layer Lit use mutually exclusive texture sets.
@@ -55,6 +71,9 @@ float3 HdrpTangent(float3 N, float3 tangent, float3 dp1, float3 dp2, float2 dx, 
     return T * rsqrt(max(1e-12, dot(T, T)));
 }
 
+#ifdef HDRP_LAYERED
+#include "HdrpLayeredLit.hlsl"
+#else
 void AccumulateLayer(uint layerIndex, float weight, Texture2D colorTex, Texture2D maskTex, Texture2D normalTex,
     float2 uv, float2 dx, float2 dy, inout float4 color, inout float3 surface, inout float3 normalTS)
 {
@@ -128,15 +147,17 @@ void BlendHdrpLayers(VsOut input, float2 uv, float2 dx, float2 dy, float3 dp1, f
     smoothness = surface.y;
     ao = surface.z;
 }
+#endif
 
 MaterialBSDF BuildHdrpLitMaterial(VsOut input, float3 N, float3 V, float3 albedo, float metallic,
-    float pr, float nv, float2 dx, float2 dy, float3 dp1, float3 dp2, float normalGradient)
+    float pr, float nv, float2 dx, float2 dy, float3 dp1, float3 dp2)
 {
     MaterialBSDF mat = (MaterialBSDF)0;
     mat.N = N;
     mat.diffuse = albedo * (1.0 - metallic);
     mat.f0 = lerp(0.04, albedo, metallic);
     mat.perceptualRoughness = pr;
+#ifndef HDRP_LAYERED
     float2 uv = input.uvs.xy;
     uint feature = (uint)HdrpFeatures.x;
     mat.coatMask = HdrpSpecular.x;
@@ -166,15 +187,21 @@ MaterialBSDF BuildHdrpLitMaterial(VsOut input, float3 N, float3 V, float3 albedo
         if (HasHdrpMap(2)) thickness = HdrpRemap.x + HdrpRemap.y * Layer1MaskOrThickness.SampleGrad(LinearSampler, uv, dx, dy).r;
         ApplyHdrpIridescence(mat, V, nv, thickness);
     }
-    else if (feature == 0u)
+    else if (feature == 0u || feature == 5u)
     {
-        float mask = HdrpSubsurface.x;
-        if (HasHdrpMap(1)) mask *= Layer1ColorOrFeatureMask.SampleGrad(LinearSampler, uv, dx, dy).r;
-        mat.f0 = lerp(0.04, TransmissionTintAndFresnel.a, mask);
+        bool transmissionEnabled = feature == 5u || HdrpSubsurface.y > 0.0;
+        mat.f0 = transmissionEnabled ? TransmissionTintAndFresnel.a : 0.04;
         mat.diffuse = albedo;
-        float worldGradient = max(length(dp1), length(dp2));
-        float curvature = normalGradient / max(1e-8, worldGradient);
-        mat.diffusionWidth = saturate(curvature * mask * 0.001 / max(1e-8, DiffusionShape.xyz * WorldScaleAndThickness.x));
+#ifdef HDRP_SUBSURFACE
+        mat.subsurfaceMask = HdrpSubsurface.x;
+        if (HasHdrpMap(1)) mat.subsurfaceMask *= Layer1ColorOrFeatureMask.SampleGrad(LinearSampler, uv, dx, dy).r;
+        // Split the albedo between lighting and diffusion unless the profile requests post-scatter texturing.
+        if (mat.subsurfaceMask > 0.0)
+        {
+            mat.f0 = TransmissionTintAndFresnel.a;
+            mat.diffuse = HdrpRemap.w > 0.0 ? 1.0 : sqrt(albedo);
+        }
+#endif
         float transmission = HdrpSubsurface.y;
         if (HasHdrpMap(3)) transmission *= Layer1NormalOrTransmission.SampleGrad(LinearSampler, uv, dx, dy).r;
         mat.hasTransmission = transmission > 0;
@@ -187,6 +214,7 @@ MaterialBSDF BuildHdrpLitMaterial(VsOut input, float3 N, float3 V, float3 albedo
             mat.transmittance = TransmissionTintAndFresnel.rgb * (e * (e * e + 3.0)) * transmission;
         }
     }
+#endif
     PrepareHdrpRoughness(mat, V, nv);
     return mat;
 }

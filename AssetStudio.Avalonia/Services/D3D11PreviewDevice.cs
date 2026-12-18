@@ -783,6 +783,14 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         return new GpuTextureHandle(id);
     }
 
+    public void GenerateTextureMips(GpuTextureHandle texture)
+    {
+        var resource = GetTexture(texture);
+        if (!resource.Desc.GenerateMips || resource.Desc.MipLevels <= 1 || resource.ShaderView == 0 || resource.RenderView == 0)
+            throw new InvalidOperationException("The Direct3D render target has no mip chain.");
+        GenerateMipsRaw(resource.ShaderView);
+    }
+
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
     {
         ActiveProfiler?.RecordUpload(pixels.Length);
@@ -1758,6 +1766,15 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         {
             ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, staging, 0);
         }
+    }
+
+    internal void ReleaseReadback()
+    {
+        foreach (var staging in _stagingTextures.Values)
+            ReleaseTracked(staging);
+        _stagingTextures.Clear();
+        UntrackGpuMemory(_stagingBytes);
+        _stagingBytes = 0;
     }
 
     private nint GetOrCreateStagingTexture(int width, int height, int dxgiFormat, PreviewTextureFormat format)

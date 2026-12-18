@@ -1800,6 +1800,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         _vkGpuCullMdiOutBuffer,
                         mdiOutCmdPassBase + rec.MdiOutCmdBase,
                         rec.BatchCount,
+                        rec.BatchCount,
                         useIndirectCount ? _vkGpuCullMdiCountsBuffer : default,
                         mdiCounterPassBase + rec.MdiGroupCounterSlot,
                         ref bindState,

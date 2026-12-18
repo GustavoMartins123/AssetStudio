@@ -11,13 +11,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private sealed class HdrpLitResources(HdrpLitMaterial material)
         {
             public readonly HdrpLitMaterial Material = material;
-            public readonly GpuTextureHandle[] Textures = new GpuTextureHandle[10];
+            public readonly GpuTextureHandle[] Textures = new GpuTextureHandle[UsesLayerMapping(material) ? 15 : 10];
+            public bool UsesLayeredPass => Textures.Length == 15;
             public GpuBufferHandle Constants;
             public Vec4[]? ProfileConstants;
             public int ProfileVersion;
         }
 
         private int _hdrpLitProfileVersion;
+
+        private static bool UsesLayerMapping(HdrpLitMaterial material)
+        {
+            if (material.Feature != HdrpLitFeature.Layered) return false;
+            if (material.HeightBlend || material.MainLayerInfluence || material.LayerMaskMapping is 4 or 5)
+                return true;
+            foreach (var layer in material.Layers)
+                if (layer.Mapping is 4 or 5) return true;
+            return false;
+        }
 
         private HdrpLitResources CreateHdrpLitResources(HdrpLitMaterial material, HdrpLitTexture[] maps)
         {
@@ -40,13 +51,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             // This layout matches HdrpLitMaterialCb. Only diffusion profiles change after upload.
-            Span<Vec4> parameters = stackalloc Vec4[24];
+            Span<Vec4> parameters = stackalloc Vec4[resources.UsesLayeredPass ? 28 : 24];
             parameters.Clear();
             parameters[0] = new((float)material.Feature, activeMaps, material.Layers.Length, material.VertexColorMode);
             parameters[1] = new(material.CoatMask, material.Anisotropy, material.IridescenceMask, material.IridescenceThickness);
             parameters[2] = new(material.SubsurfaceMask, material.TransmissionMask, material.Thickness, 0);
             parameters[3] = material.ThicknessRemap;
             parameters[4] = material.LayerMaskScaleOffset;
+            if (resources.UsesLayeredPass)
+                parameters[5] = new(material.LayerMaskMapping, material.LayerMaskWorldScale,
+                    material.HeightBlend && (activeMaps & 0x3c00) != 0 ? Math.Max(1e-5f, material.HeightTransition) : 0,
+                    material.MainLayerInfluence ? 1 : 0);
             for (int i = 0; i < material.Layers.Length; i++)
             {
                 var layer = material.Layers[i];
@@ -57,8 +72,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 parameters[start + 2] = new(layer.Metallic, layer.Smoothness, layer.NormalScale, layer.OcclusionMin);
                 parameters[start + 3] = layer.MetallicSmoothnessRemap;
                 parameters[3][i] = layer.OcclusionMax;
+                if (resources.UsesLayeredPass)
+                {
+                    parameters[1][i] = layer.ColorMipLevel;
+                    parameters[6][i] = layer.HeightAmplitude;
+                    parameters[7][i] = layer.HeightCenter;
+                    parameters[24][i] = layer.Mapping;
+                    parameters[25][i] = layer.WorldScale;
+                    parameters[26][i] = layer.InheritColor;
+                    parameters[27][i] = layer.InheritNormal;
+                }
             }
-            if (material.Feature == HdrpLitFeature.Subsurface)
+            if (material.Feature is HdrpLitFeature.Subsurface or HdrpLitFeature.Translucent)
                 resources.ProfileConstants = parameters.ToArray();
             else
                 resources.Constants = _device.CreateBuffer<Vec4>(parameters, PreviewBufferKind.Constant, mutable: false);
@@ -77,6 +102,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     int profile = hash == 0 ? 0 : Array.IndexOf(_hdrpDpHashTable, hash, 1, _hdrpDpCount - 1);
                     if (profile < 0)
                         throw new InvalidOperationException($"HDRP diffusion profile {hash:X8} is not present in the scene.");
+                    values[2].W = profile;
+                    values[3].W = (_hdrpDpTexturingModeFlags >> profile) & 1u;
                     values[5] = _hdrpDpShapeParams[profile];
                     values[6] = _hdrpDpTransmissionTints[profile];
                     values[7] = _hdrpDpWorldScales[profile];

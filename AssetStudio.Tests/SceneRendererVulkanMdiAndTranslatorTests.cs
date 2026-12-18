@@ -614,6 +614,9 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             EnableGpuOcclusionCulling = false
         };
 
+        var repeated = draws.Select(d => d with { MeshKey = 600 }).ToArray();
+        var paired = draws.Select((d, i) => d with { MeshKey = 600 + i / 4 % 2, ViewDepth = 11f }).ToArray();
+        byte[] repeatedReference, pairedReference;
         byte[] nonMdiPixels;
         using (var vkFb = new VulkanPreviewDevice(new VulkanContextOptions(
             ForceSoftware: false,
@@ -625,6 +628,8 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             UploadScene(srFb);
             nonMdiPixels = srFb.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels.ToArray();
             Assert.Equal(0, srFb.LastFrameMdiCallCount);
+            repeatedReference = srFb.Render(repeated, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels;
+            pairedReference = srFb.Render(paired, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f).RgbaPixels;
         }
 
         byte[] mdiPixels;
@@ -637,6 +642,22 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
             {
                 Assert.True(srMdi.LastFrameMdiCallCount > 0, "Expected Vulkan MDI to be active for HDRP FallbackPBR scene.");
                 Assert.Equal(drawCount, srMdi.LastFrameMdiDrawCount);
+                var instanced = srMdi.Render(repeated, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f);
+                Assert.Equal(repeatedReference, instanced.RgbaPixels);
+                Assert.Equal(0, srMdi.LastFrameMdiCallCount);
+                Assert.Equal(drawCount, srMdi.LastFrameInstancedInstanceCount);
+                var merged = srMdi.Render(paired, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f);
+                Assert.Equal(pairedReference, merged.RgbaPixels);
+                if (srMdi.UsesVulkanBindlessMdi)
+                {
+                    Assert.Equal(drawCount, srMdi.LastFrameMdiDrawCount);
+                    Assert.InRange(srMdi.LastFrameMdiCommandCount, 2, drawCount - 1);
+                    srMdi.ForceDisableInstancing = true;
+                    var individual = srMdi.Render(paired, view, proj, eye, width, height, 0f, CancellationToken.None, opts, sceneLighting, 0.2f, 120f);
+                    Assert.Equal(pairedReference, individual.RgbaPixels);
+                    Assert.Equal(drawCount, srMdi.LastFrameMdiCommandCount);
+                    Assert.Equal(0, srMdi.LastFrameInstancedInstanceCount);
+                }
             }
         }
 

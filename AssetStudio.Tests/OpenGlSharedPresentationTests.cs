@@ -15,7 +15,7 @@ namespace AssetStudio.Tests;
 public sealed class OpenGlSharedPresentationTests
 {
     [Fact]
-    public void SceneReadbackKeepsItsOwnDimensionsWhenTheViewportResizes()
+    public void SharedViewportReleasesReadbackTextureAndRecreatesItAtTheCaptureSize()
     {
         using var consumer = OpenGlOffscreenContext.Create();
         using var current = consumer.EnterScope();
@@ -37,15 +37,23 @@ public sealed class OpenGlSharedPresentationTests
         long TextureBytes() => worker.InvokeAsync(renderer => renderer.CaptureMemoryMetrics().TextureBytes)
             .GetAwaiter().GetResult();
         Assert.Equal(13 * 13 * 4, Draw(13, false).RgbaPixels.Length);
-        var frame = Draw(31, true);
-        Assert.Empty(frame.RgbaPixels);
-        Assert.True(frame.OpenGlPresentPacket.HasValue);
-        frame.OpenGlPresentPacket.Value.Release();
+        // Allocate both shared textures before comparing live memory.
+        for (int i = 0; i < 2; i++)
+        {
+            var frame = Draw(31, true);
+            Assert.Empty(frame.RgbaPixels);
+            Assert.True(frame.OpenGlPresentPacket.HasValue);
+            frame.OpenGlPresentPacket.Value.Release();
+        }
         long before = TextureBytes();
         var captured = Draw(31, false);
         Assert.Equal(31 * 31 * 4, captured.RgbaPixels.Length);
-        Assert.Equal((31 * 31 - 13 * 13) * 4, TextureBytes() - before);
+        Assert.Equal(31 * 31 * 4, TextureBytes() - before);
         Assert.Null(captured.OpenGlPresentPacket);
+        var sharedAgain = Draw(31, true);
+        Assert.True(sharedAgain.OpenGlPresentPacket.HasValue);
+        sharedAgain.OpenGlPresentPacket.Value.Release();
+        Assert.Equal(before, TextureBytes());
     }
 
     [Fact]

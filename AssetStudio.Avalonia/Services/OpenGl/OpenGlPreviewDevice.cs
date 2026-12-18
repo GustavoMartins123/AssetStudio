@@ -629,7 +629,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 }
 
                 UploadTextureData(desc, target, fmt, needsCpuDecode, initialData, subresources);
-                if (generateMips)
+                if (generateMips && !initialData.IsEmpty)
                 {
                     _gl.GenerateMipmap(GlDispatchTable.GL_TEXTURE_2D);
                 }
@@ -859,6 +859,18 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             throw new InvalidDataException($"Texture2DDecoder failed to decode {format} ({width}x{height}).");
         }
+    }
+
+    public void GenerateTextureMips(GpuTextureHandle texture)
+    {
+        var tex = GetTexture(texture);
+        if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 || tex.Target != GlDispatchTable.GL_TEXTURE_2D ||
+            (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
+            throw new InvalidOperationException("The OpenGL render target has no mip chain.");
+        _gl.BindTexture(tex.Target, tex.GlTexture);
+        _gl.GenerateMipmap(tex.Target);
+        _gl.BindTexture(tex.Target, 0);
+        _gl.CheckError("GenerateTextureMips");
     }
 
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
