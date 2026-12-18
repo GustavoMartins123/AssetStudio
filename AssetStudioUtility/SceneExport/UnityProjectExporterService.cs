@@ -432,9 +432,7 @@ public sealed partial class UnityProjectExporterService
         ""
     };
 
-    // =========================================================================
     // Shared Deterministic GUID Contract (delegated to UnityProjectGuidUtility)
-    // =========================================================================
 
     public static string ComputeMonoScriptGuid(string? assemblyName, string? ns, string? className)
         => UnityProjectGuidUtility.ComputeScriptGuid(assemblyName, ns, className);
@@ -496,9 +494,7 @@ public sealed partial class UnityProjectExporterService
         return cleaned;
     }
 
-    // =========================================================================
     // Main Export Entrypoints (Scene & Standalone Prefab)
-    // =========================================================================
 
     public UnityProjectExportResult ExportSceneToUnityProject(
         IReadOnlyList<GameObject> rootGameObjects,
@@ -1154,9 +1150,7 @@ public sealed partial class UnityProjectExporterService
         return (skippedCount, partialCount, diagFailed);
     }
 
-    // =========================================================================
     // Internal State & Asset Tracking Models
-    // =========================================================================
 
     private sealed class SceneNodeRecord
     {
@@ -1202,6 +1196,7 @@ public sealed partial class UnityProjectExporterService
         ParticleSystem,
         ParticleSystemRenderer,
         Rigidbody,
+        Rigidbody2D,
         FixedJoint,
         HingeJoint,
         SpringJoint,
@@ -1877,9 +1872,7 @@ public sealed partial class UnityProjectExporterService
             a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z);
     }
 
-    // =========================================================================
     // Pass 1: Scene Graph Collection & Asset Indexing
-    // =========================================================================
 
     private static void CollectSceneGraph(
         IReadOnlyList<GameObject> rootGameObjects,
@@ -2680,9 +2673,7 @@ public sealed partial class UnityProjectExporterService
         return asset;
     }
 
-    // =========================================================================
     // Pass 2: Streaming Writers (ProjectSettings, Textures, Meshes, Materials, Terrains, .unity)
-    // =========================================================================
 
     private static void WriteProjectVersionTxt(string rootDirWithSep, string filePath, string unityVersion)
     {
@@ -4167,9 +4158,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  assetBundleVariant: ");
     }
 
-    // =========================================================================
     // Manifest Building
-    // =========================================================================
 
     private static UnityProjectExportStatistics BuildStatistics(ExportState state)
     {
@@ -4772,9 +4761,7 @@ public sealed partial class UnityProjectExporterService
         return list;
     }
 
-    // =========================================================================
     // Object & Asset Resolution Helpers
-    // =========================================================================
 
     private static string DetectUnityVersion(IReadOnlyList<GameObject> roots, string? explicitVersion)
     {

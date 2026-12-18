@@ -207,6 +207,44 @@ namespace AssetStudio
         private static readonly string[] AxisSuffixes = { ".x", ".y", ".z" };
         private static readonly Lazy<Dictionary<uint, (int Slot, string Name)>> ModernCrcLookup = new(() => BuildCrcLookup(isLegacy92: false));
         private static readonly Lazy<Dictionary<uint, (int Slot, string Name)>> LegacyCrcLookup = new(() => BuildCrcLookup(isLegacy92: true));
+        private static readonly Lazy<Dictionary<string, int>> ModernNameLookup = new(() => BuildNameLookup(isLegacy92: false));
+        private static readonly Lazy<Dictionary<string, int>> LegacyNameLookup = new(() => BuildNameLookup(isLegacy92: true));
+
+        public static int GetTotalSlotCount(bool isLegacy92)
+        {
+            return isLegacy92
+                ? TdofSlotOffsetLegacy + LegacyTdofBones.Length * 3
+                : TdofSlotOffsetModern + ModernTdofBones.Length * 3;
+        }
+
+        public static bool IsMotionSlot(int slotIndex) => slotIndex >= MotionSlotOffset && slotIndex < RootSlotOffset;
+
+        public static bool IsRootSlot(int slotIndex) => slotIndex >= RootSlotOffset && slotIndex < GoalSlotOffset;
+
+        public static bool IsGoalSlot(int slotIndex) => slotIndex >= GoalSlotOffset && slotIndex < MuscleSlotOffset;
+
+        public static bool IsMuscleSlot(int slotIndex, bool isLegacy92)
+        {
+            int count = isLegacy92 ? LegacyMuscleCount : ModernMuscleCount;
+            return slotIndex >= MuscleSlotOffset && slotIndex < MuscleSlotOffset + count;
+        }
+
+        public static bool IsTdofSlot(int slotIndex, bool isLegacy92)
+        {
+            int start = isLegacy92 ? TdofSlotOffsetLegacy : TdofSlotOffsetModern;
+            return slotIndex >= start && slotIndex < GetTotalSlotCount(isLegacy92);
+        }
+
+        public static bool TryGetSlotByAttributeName(string attributeName, bool isLegacy92, out int slotIndex)
+        {
+            if (string.IsNullOrEmpty(attributeName))
+            {
+                slotIndex = -1;
+                return false;
+            }
+            var dict = isLegacy92 ? LegacyNameLookup.Value : ModernNameLookup.Value;
+            return dict.TryGetValue(attributeName, out slotIndex);
+        }
 
         public static bool IsLegacy92MuscleClip(AnimationClip clip)
         {
@@ -294,9 +332,7 @@ namespace AssetStudio
 
         private static Dictionary<uint, (int Slot, string Name)> BuildCrcLookup(bool isLegacy92)
         {
-            int maxSlots = isLegacy92
-                ? TdofSlotOffsetLegacy + LegacyTdofBones.Length * 3
-                : TdofSlotOffsetModern + ModernTdofBones.Length * 3;
+            int maxSlots = GetTotalSlotCount(isLegacy92);
             var map = new Dictionary<uint, (int Slot, string Name)>(maxSlots);
             for (int slot = 0; slot < maxSlots; slot++)
             {
@@ -307,6 +343,20 @@ namespace AssetStudio
                     {
                         map[crc] = (slot, name);
                     }
+                }
+            }
+            return map;
+        }
+
+        private static Dictionary<string, int> BuildNameLookup(bool isLegacy92)
+        {
+            int maxSlots = GetTotalSlotCount(isLegacy92);
+            var map = new Dictionary<string, int>(maxSlots, StringComparer.Ordinal);
+            for (int slot = 0; slot < maxSlots; slot++)
+            {
+                if (TryGetSlotAttributeName(slot, isLegacy92, out var name) && !map.ContainsKey(name))
+                {
+                    map[name] = slot;
                 }
             }
             return map;

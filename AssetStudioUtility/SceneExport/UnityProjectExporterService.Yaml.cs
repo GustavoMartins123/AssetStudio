@@ -17,9 +17,7 @@ public sealed partial class UnityProjectExporterService
     private static ReadOnlySpan<char> IndentSpaces64 => "                                                                ";
     private static ReadOnlySpan<char> LowerHexDigits => "0123456789abcdef";
 
-    // =========================================================================
     // Streaming Unity YAML 1.1 Scene (.unity) & Standalone Prefab (.prefab) Writers
-    // =========================================================================
 
     private static void WriteUnitySceneFile(string scenePath, ExportState state, CancellationToken cancellationToken)
     {
@@ -280,6 +278,9 @@ public sealed partial class UnityProjectExporterService
                 break;
             case ExportedComponentKind.Rigidbody:
                 WriteRigidbodyYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.Rigidbody2D:
+                WriteRigidbody2DYaml(sw, comp, state);
                 break;
             case ExportedComponentKind.FixedJoint:
             case ExportedComponentKind.HingeJoint:
@@ -1203,9 +1204,7 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
-    // =========================================================================
     // Incremental Unity YAML Serializer for MonoBehaviour & Native TypeTree Fields
-    // =========================================================================
 
     private readonly struct YamlSerializationContext
     {
@@ -2381,9 +2380,7 @@ public sealed partial class UnityProjectExporterService
         sw.Write("{fileID: 0}");
     }
 
-    // =========================================================================
     // Path Confinement & Zero-Allocation YAML Streaming Helpers
-    // =========================================================================
 
     private static string EnsureConfinedDirectory(string rootDirWithSep, string targetDir)
     {
@@ -2647,9 +2644,7 @@ public sealed partial class UnityProjectExporterService
         };
     }
 
-    // =========================================================================
     // Dictionary Field Conversion Helpers
-    // =========================================================================
 
     private static bool TryConvertFloat(object? raw, out float value)
     {

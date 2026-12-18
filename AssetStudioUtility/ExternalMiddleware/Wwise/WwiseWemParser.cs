@@ -18,7 +18,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         IeeeFloat = 0x0003,
         ImaAdpcm = 0x0011,
         XboxImaAdpcm = 0x0069,
+        Xma = 0x0165,
         Xma2 = 0x0166,
+        OpusWem = 0x3039,
         OpusNx = 0x3040,
         Opus = 0x3041,
         WwiseImaAdpcm = 0x8311,
@@ -49,6 +51,16 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public bool HasVorbChunk { get; init; }
         public bool HasJunkChunk { get; init; }
         public bool HasAkdChunk { get; init; }
+        public bool HasSeekChunk { get; init; }
+        public bool HasXma2Chunk { get; init; }
+        public WwiseOpusPacketFraming OpusFraming { get; init; }
+        public ushort OpusPreSkip { get; init; }
+        public int OpusPacketCount { get; init; }
+        public ushort Xma2NumStreams { get; init; }
+        public uint Xma2BytesPerBlock { get; init; }
+        public ushort Xma2BlockCount { get; init; }
+        public int Xma2PacketCount { get; init; }
+        public byte Xma2EncoderVersion { get; init; }
         public bool IsEncrypted { get; init; }
         public bool IsDecodable { get; init; }
         public int DataOffset { get; init; }
@@ -210,6 +222,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             bool hasVorb = false;
             bool hasJunk = false;
             bool hasAkd = false;
+            bool hasSeek = false;
+            bool hasXma2 = false;
             uint vorbSampleCount = 0;
 
             var chunkIds = new List<string>();
@@ -299,6 +313,14 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 {
                     hasAkd = true;
                 }
+                else if (fourCc == "seek")
+                {
+                    hasSeek = true;
+                }
+                else if (fourCc == "XMA2")
+                {
+                    hasXma2 = true;
+                }
 
                 long nextPos = payloadStart + payloadLen;
                 if ((payloadLen & 1L) == 1L && nextPos < streamLength)
@@ -335,7 +357,14 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             long sampleCount = EstimateSampleCount(codec, channels, bitsPerSample, blockAlign, dataLength, vorbSampleCount, avgBytesPerSec, sampleRate);
             double duration = sampleRate > 0 ? (double)sampleCount / sampleRate : 0.0;
 
-            limits.EnsureWithinDurationLimit(duration, "Wwise WEM");
+            WwiseOpusPacketFraming opusFraming = WwiseOpusPacketFraming.Unknown;
+            ushort opusPreSkip = 0;
+            int opusPacketCount = 0;
+            ushort xma2NumStreams = 0;
+            uint xma2BytesPerBlock = 0;
+            ushort xma2BlockCount = 0;
+            int xma2PacketCount = 0;
+            byte xma2EncoderVersion = 0;
 
             bool isDecodable;
             string? diagnostic = null;
@@ -361,14 +390,65 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         ?? "WWISE_VORBIS stream cannot be decoded by the managed Wwise Vorbis reconstructor.";
                 }
             }
+            else if (WwiseOpusExtractor.IsOpusFormatTag(formatTag))
+            {
+                var opusInfo = WwiseOpusExtractor.Inspect(stream, cancellationToken);
+                opusFraming = opusInfo.Framing;
+                opusPreSkip = opusInfo.PreSkip;
+                opusPacketCount = opusInfo.PacketCount;
+                if (opusInfo.SampleCount > 0)
+                {
+                    sampleCount = opusInfo.SampleCount;
+                    duration = opusInfo.SampleRate > 0 ? (double)sampleCount / opusInfo.SampleRate : duration;
+                }
+                if (opusInfo.HasLoop && !hasLoop)
+                {
+                    hasLoop = true;
+                    loopStart = opusInfo.LoopStartSample;
+                    loopEnd = opusInfo.LoopEndSample;
+                }
+                isDecodable = opusInfo.IsValid && opusInfo.Framing != WwiseOpusPacketFraming.Unknown;
+                if (!isDecodable)
+                {
+                    diagnostic = opusInfo.Diagnostic
+                        ?? "Wwise Opus stream could not be validated for lossless OggOpus repacking.";
+                }
+            }
+            else if (WwiseXma2Extractor.IsXmaFormatTag(formatTag) || hasXma2)
+            {
+                var xmaInfo = WwiseXma2Extractor.Inspect(stream, cancellationToken);
+                if (xmaInfo.IsValid)
+                {
+                    if (xmaInfo.Channels > 0) channels = xmaInfo.Channels;
+                    if (xmaInfo.SampleRate > 0) sampleRate = xmaInfo.SampleRate;
+                    if (xmaInfo.SamplesEncoded > 0) sampleCount = xmaInfo.SamplesEncoded;
+                    if (xmaInfo.DurationSeconds > 0) duration = xmaInfo.DurationSeconds;
+                    if (xmaInfo.HasLoop && !hasLoop)
+                    {
+                        hasLoop = true;
+                        loopStart = xmaInfo.LoopStartSample;
+                        loopEnd = xmaInfo.LoopEndSample;
+                    }
+                    xma2NumStreams = xmaInfo.NumStreams;
+                    xma2BytesPerBlock = xmaInfo.BytesPerBlock;
+                    xma2BlockCount = xmaInfo.BlockCount;
+                    xma2PacketCount = xmaInfo.TotalPackets;
+                    xma2EncoderVersion = xmaInfo.EncoderVersion;
+                }
+                isDecodable = false;
+                diagnostic = xmaInfo.Diagnostic
+                    ?? $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) supports lossless RIFF-XMA2 extraction but not managed PCM decoding.";
+            }
             else
             {
                 isDecodable = IsDecodableCodec(codec, bitsPerSample, blockAlign, channels);
                 if (!isDecodable)
                 {
-                    diagnostic = $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) is inspected for metadata only and is not decoded by the managed PCM/ADPCM/Vorbis decoder.";
+                    diagnostic = $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) is inspected for metadata only and is not decoded by the managed PCM/ADPCM/Vorbis/Opus decoder.";
                 }
             }
+
+            limits.EnsureWithinDurationLimit(duration, "Wwise WEM");
 
             return new WwiseWemInfo
             {
@@ -389,6 +469,16 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 HasVorbChunk = hasVorb,
                 HasJunkChunk = hasJunk,
                 HasAkdChunk = hasAkd,
+                HasSeekChunk = hasSeek,
+                HasXma2Chunk = hasXma2,
+                OpusFraming = opusFraming,
+                OpusPreSkip = opusPreSkip,
+                OpusPacketCount = opusPacketCount,
+                Xma2NumStreams = xma2NumStreams,
+                Xma2BytesPerBlock = xma2BytesPerBlock,
+                Xma2BlockCount = xma2BlockCount,
+                Xma2PacketCount = xma2PacketCount,
+                Xma2EncoderVersion = xma2EncoderVersion,
                 IsEncrypted = false,
                 IsDecodable = isDecodable,
                 DataOffset = (int)Math.Min(dataOffset, int.MaxValue),
@@ -527,180 +617,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 };
             }
 
-            bool littleEndian = data[3] == (byte)'F';
-            ushort formatTag = 0;
-            int channels = 0;
-            int sampleRate = 0;
-            uint avgBytesPerSec = 0;
-            ushort blockAlign = 0;
-            int bitsPerSample = 0;
-            bool hasFmt = false;
-
-            int dataOffset = 0;
-            int dataLength = 0;
-            bool hasData = false;
-
-            bool hasLoop = false;
-            uint? loopStart = null;
-            uint? loopEnd = null;
-
-            bool hasVorb = false;
-            bool hasJunk = false;
-            bool hasAkd = false;
-            uint vorbSampleCount = 0;
-
-            var chunkIds = new List<string>();
-            int pos = 12;
-            while (pos + 8 <= data.Length)
-            {
-                string fourCc = Encoding.ASCII.GetString(data.Slice(pos, 4));
-                uint chunkSize = ReadU32(data.Slice(pos + 4, 4), littleEndian);
-                int payloadStart = pos + 8;
-                if (chunkSize > (uint)(data.Length - payloadStart))
-                {
-                    break;
-                }
-
-                int payloadLen = (int)chunkSize;
-                chunkIds.Add(fourCc);
-                var payload = data.Slice(payloadStart, payloadLen);
-
-                if (fourCc == "fmt " && payloadLen >= 16)
-                {
-                    formatTag = ReadU16(payload.Slice(0, 2), littleEndian);
-                    channels = ReadU16(payload.Slice(2, 2), littleEndian);
-                    sampleRate = ReadI32(payload.Slice(4, 4), littleEndian);
-                    avgBytesPerSec = ReadU32(payload.Slice(8, 4), littleEndian);
-                    blockAlign = ReadU16(payload.Slice(12, 2), littleEndian);
-                    bitsPerSample = ReadU16(payload.Slice(14, 2), littleEndian);
-                    hasFmt = true;
-
-                    if (formatTag == (ushort)WwiseWemCodec.Vorbis && payloadLen >= 28 && vorbSampleCount == 0)
-                    {
-                        vorbSampleCount = ReadU32(payload.Slice(24, 4), littleEndian);
-                    }
-                }
-                else if (fourCc == "data")
-                {
-                    dataOffset = payloadStart;
-                    dataLength = payloadLen;
-                    hasData = true;
-                }
-                else if (fourCc == "smpl" && payloadLen >= 36)
-                {
-                    uint numLoops = ReadU32(payload.Slice(28, 4), littleEndian);
-                    if (numLoops > 0 && payloadLen >= 60)
-                    {
-                        hasLoop = true;
-                        loopStart = ReadU32(payload.Slice(44, 4), littleEndian);
-                        loopEnd = ReadU32(payload.Slice(48, 4), littleEndian);
-                    }
-                }
-                else if (fourCc == "vorb")
-                {
-                    hasVorb = true;
-                    if (payloadLen >= 4)
-                    {
-                        vorbSampleCount = ReadU32(payload.Slice(0, 4), littleEndian);
-                    }
-                }
-                else if (fourCc == "JUNK")
-                {
-                    hasJunk = true;
-                }
-                else if (fourCc == "akd ")
-                {
-                    hasAkd = true;
-                }
-
-                long nextPos = (long)payloadStart + payloadLen;
-                if ((payloadLen & 1) == 1 && nextPos < data.Length)
-                {
-                    bool unpaddedLooksLikeTag = nextPos + 8 <= data.Length && LooksLikeAsciiFourCc(data.Slice((int)nextPos, 4));
-                    bool paddedLooksLikeTag = nextPos + 9 <= data.Length && data[(int)nextPos] == 0 && LooksLikeAsciiFourCc(data.Slice((int)nextPos + 1, 4));
-                    if (!unpaddedLooksLikeTag && paddedLooksLikeTag)
-                    {
-                        nextPos++;
-                    }
-                }
-
-                if (nextPos > data.Length || nextPos <= pos)
-                {
-                    break;
-                }
-                pos = (int)nextPos;
-            }
-
-            if (!hasFmt || channels <= 0 || sampleRate <= 0)
-            {
-                return new WwiseWemInfo
-                {
-                    IsValid = false,
-                    ChunkIds = chunkIds,
-                    Diagnostic = "WEM container is missing a valid 'fmt ' chunk."
-                };
-            }
-
-            var codec = ResolveCodec(formatTag);
-            long sampleCount = EstimateSampleCount(codec, channels, bitsPerSample, blockAlign, dataLength, vorbSampleCount, avgBytesPerSec, sampleRate);
-            double duration = sampleRate > 0 ? (double)sampleCount / sampleRate : 0.0;
-
-            limits.EnsureWithinDurationLimit(duration, "Wwise WEM");
-
-            bool isDecodable;
-            string? diagnostic = null;
-            if (!hasData)
-            {
-                isDecodable = false;
-                diagnostic = "WEM container does not contain a 'data' chunk.";
-            }
-            else if (codec == WwiseWemCodec.Vorbis)
-            {
-                var vorbisInspect = WwiseVorbisDecoder.Inspect(data);
-                isDecodable = vorbisInspect.IsDecodable;
-                if (!isDecodable)
-                {
-                    diagnostic = vorbisInspect.Diagnostic
-                        ?? "WWISE_VORBIS stream cannot be decoded by the managed Wwise Vorbis reconstructor.";
-                }
-            }
-            else
-            {
-                isDecodable = IsDecodableCodec(codec, bitsPerSample, blockAlign, channels);
-                if (!isDecodable)
-                {
-                    diagnostic = $"WEM codec '{FormatCodecName(codec, formatTag)}' (0x{formatTag:X4}) is inspected for metadata only and is not decoded by the managed PCM/ADPCM/Vorbis decoder.";
-                }
-            }
-
-            return new WwiseWemInfo
-            {
-                IsValid = true,
-                FormatTag = formatTag,
-                Codec = codec,
-                CodecName = FormatCodecName(codec, formatTag),
-                Channels = channels,
-                SampleRate = sampleRate,
-                BitsPerSample = bitsPerSample,
-                BlockAlign = blockAlign,
-                AvgBytesPerSec = avgBytesPerSec,
-                SampleCount = sampleCount,
-                DurationSeconds = Math.Round(duration, 6),
-                HasLoop = hasLoop,
-                LoopStartSample = loopStart,
-                LoopEndSample = loopEnd,
-                HasVorbChunk = hasVorb,
-                HasJunkChunk = hasJunk,
-                HasAkdChunk = hasAkd,
-                IsEncrypted = false,
-                IsDecodable = isDecodable,
-                DataOffset = dataOffset,
-                DataLength = dataLength,
-                DataOffsetLong = dataOffset,
-                DataLengthLong = dataLength,
-                ChunkIds = chunkIds,
-                Diagnostic = diagnostic
-            };
+            using var ms = new MemoryStream(data.ToArray(), writable: false);
+            return Parse(ms, limits);
         }
 
         /// <summary>
@@ -752,6 +670,35 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 {
                     Success = false,
                     Diagnostic = info.Diagnostic ?? $"WEM codec '{info.CodecName}' is not decodable."
+                };
+            }
+
+            if (WwiseOpusExtractor.IsOpusFormatTag(info.FormatTag))
+            {
+                var opusRes = WwiseOpusExtractor.RepackToOggOpusStream(
+                    wemStream,
+                    outputStream,
+                    writeLoopComments: injectSmplLoopChunk,
+                    cancellationToken: cancellationToken);
+                if (!opusRes.Success)
+                {
+                    return new WwiseStreamDecodeResult
+                    {
+                        Success = false,
+                        Diagnostic = opusRes.Diagnostic ?? "Failed to repack Wwise Opus stream to OggOpus."
+                    };
+                }
+
+                return new WwiseStreamDecodeResult
+                {
+                    Success = true,
+                    OutputExtension = ".opus",
+                    OutputFormat = "OPUS",
+                    BytesWritten = opusRes.BytesWritten,
+                    DecodedSamplesPerChannel = opusRes.TotalGranuleSamples48k,
+                    SmplChunkWritten = false,
+                    IsTruncated = false,
+                    DurationSeconds = opusRes.DurationSeconds
                 };
             }
 
@@ -866,6 +813,32 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 {
                     Success = false,
                     Diagnostic = info.Diagnostic ?? $"WEM codec '{info.CodecName}' is not decodable."
+                };
+            }
+
+            if (WwiseOpusExtractor.IsOpusFormatTag(info.FormatTag))
+            {
+                using var srcMs = new MemoryStream(wemData.ToArray(), writable: false);
+                using var dstMs = new MemoryStream();
+                var opusRes = WwiseOpusExtractor.RepackToOggOpusStream(srcMs, dstMs, writeLoopComments: true);
+                if (!opusRes.Success)
+                {
+                    return new WwiseDecodeOutput
+                    {
+                        Success = false,
+                        Diagnostic = opusRes.Diagnostic ?? "Failed to repack Wwise Opus stream to OggOpus."
+                    };
+                }
+
+                return new WwiseDecodeOutput
+                {
+                    Success = true,
+                    Data = dstMs.ToArray(),
+                    OutputExtension = ".opus",
+                    OutputFormat = "OPUS",
+                    SmplChunkWritten = false,
+                    IsTruncated = false,
+                    DurationSeconds = opusRes.DurationSeconds
                 };
             }
 
@@ -1883,8 +1856,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 WwiseWemCodec.XboxImaAdpcm => "WWISE_XBOX_IMA_ADPCM",
                 WwiseWemCodec.WwiseImaAdpcm => "WWISE_IMA_ADPCM",
                 WwiseWemCodec.Vorbis => "WWISE_VORBIS",
+                WwiseWemCodec.OpusWem => "WWISE_OPUS_WEM",
                 WwiseWemCodec.OpusNx => "WWISE_OPUS_NX",
                 WwiseWemCodec.Opus => "WWISE_OPUS",
+                WwiseWemCodec.Xma => "XMA",
                 WwiseWemCodec.Xma2 => "XMA2",
                 WwiseWemCodec.Aac => "AAC",
                 WwiseWemCodec.DspAdpcm => "GCADPCM",

@@ -19,6 +19,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
         public const string AcbFormatId = "criware.acb";
         public const string AwbFormatId = "criware.awb";
         public const string HcaFormatId = "criware.hca";
+        public const string CpkFormatId = "criware.cpk";
 
         public CriwareAudioModule()
         {
@@ -35,14 +36,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
         public string ModuleId => DefaultModuleId;
 
-        public string DisplayName => "CRIWARE Atom Audio (ACB/AWB/HCA)";
+        public string DisplayName => "CRIWARE Atom Audio & Archives (ACB/AWB/HCA/CPK)";
 
         public ExternalModuleLicenseInfo LicenseInfo { get; } = new(
-            ModuleName: "CRIWARE Atom Audio (ACB/AWB/HCA)",
+            ModuleName: "CRIWARE Atom Audio & Archives (ACB/AWB/HCA/CPK)",
             LicenseSpdx: "MIT",
             Redistributable: true,
             RequiresExternalSdk: false,
-            Notes: "Pure-C# streaming @UTF table parser, AFS2 (.awb) archive reader, ACB cue/waveform inspector, ADX v3/v4 ADPCM decoder, and HCA (v1.x/v2.0/v3.0) PCM decoder with opt-in user-supplied decryption key support. No CRIWARE proprietary SDK required; encrypted streams are strictly refused unless the user explicitly provides a decryption key.",
+            Notes: "Pure-C# streaming @UTF table parser, CPK archive reader with XOR @UTF and streaming CRILAYLA decompression, AFS2 (.awb) archive reader, ACB cue/waveform inspector, ADX v3/v4 ADPCM decoder, and HCA (v1.x/v2.0/v3.0) PCM decoder with opt-in user-supplied decryption key support. No CRIWARE proprietary SDK required; encrypted streams are strictly refused unless the user explicitly provides a decryption key.",
             UsesNativeCode: false);
 
         public ExternalModuleCapability Capabilities =>
@@ -62,7 +63,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
 
     internal sealed class CriwareResourceDetector : IExternalResourceDetector
     {
-        private static readonly string[] Extensions = { ".acb", ".awb", ".hca" };
+        private static readonly string[] Extensions = { ".acb", ".awb", ".hca", ".cpk" };
 
         public IReadOnlyCollection<string> SupportedExtensions => Extensions;
 
@@ -75,12 +76,43 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 : ExternalDiscoveryInput.NormalizeExtension(input.Extension);
             ReadOnlySpan<byte> header = input.HeaderSignatureBytes.Span;
 
+            bool isCpkSig = CriwareCpkArchiveReader.IsCpkArchive(header);
             bool isAfs2Sig = CriAwbReader.IsAfs2Archive(header);
             bool isUtfSig = CriUtfTableReader.IsUtfTable(header);
             bool isHcaSig = CriHcaInspector.IsHcaStream(header);
+            bool isCpkExt = ext.Equals(".cpk", StringComparison.OrdinalIgnoreCase);
             bool isAwbExt = ext.Equals(".awb", StringComparison.OrdinalIgnoreCase);
             bool isAcbExt = ext.Equals(".acb", StringComparison.OrdinalIgnoreCase);
             bool isHcaExt = ext.Equals(".hca", StringComparison.OrdinalIgnoreCase);
+
+            if (isCpkSig || isCpkExt)
+            {
+                var cpkEvidence = new List<string>(2);
+                if (isCpkSig) cpkEvidence.Add("Signature: CPK ");
+                if (isCpkExt) cpkEvidence.Add("Extension: .cpk");
+
+                return new ExternalDetectionResult
+                {
+                    IsMatch = true,
+                    ModuleId = CriwareAudioModule.DefaultModuleId,
+                    FormatId = CriwareAudioModule.CpkFormatId,
+                    DisplayName = "CRIWARE Packed File Archive (CPK)",
+                    Kind = ExternalResourceKind.Container,
+                    Confidence = (isCpkSig, isCpkExt) switch
+                    {
+                        (true, true) => 0.99,
+                        (true, false) => 0.94,
+                        (false, true) => 0.55,
+                        _ => 0.0
+                    },
+                    MatchedBySignature = isCpkSig,
+                    MatchedByExtension = isCpkExt,
+                    Evidence = cpkEvidence,
+                    Diagnostic = !isCpkSig && header.Length >= 4
+                        ? "File has .cpk extension without 'CPK ' signature."
+                        : null
+                };
+            }
 
             if (isAfs2Sig)
             {
@@ -241,6 +273,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 ReadOnlySpan<byte> probeSpan = probe.Slice(0, probeRead);
                 stream.Seek(0, SeekOrigin.Begin);
 
+                if (CriwareCpkArchiveReader.IsCpkArchive(probeSpan))
+                {
+                    return ReadCpkContainer(input, stream, fileSize, limits, cancellationToken);
+                }
+
                 if (CriAwbReader.IsAfs2Archive(probeSpan))
                 {
                     return ReadAwbContainer(input, stream, fileSize, limits, cancellationToken);
@@ -276,13 +313,117 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 return new ExternalContainerReadResult
                 {
                     Success = false,
-                    ErrorMessage = $"File '{input.FileName}' is not a supported CRIWARE ACB ('@UTF') or AWB ('AFS2') container."
+                    ErrorMessage = $"File '{input.FileName}' is not a supported CRIWARE ACB ('@UTF'), AWB ('AFS2'), HCA, or CPK ('CPK ') container."
                 };
             }
             finally
             {
                 stream?.Dispose();
             }
+        }
+
+        private static ExternalContainerReadResult ReadCpkContainer(
+            ExternalDiscoveryInput input,
+            Stream stream,
+            long fileSize,
+            ExternalResourceLimits limits,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var archive = CriwareCpkArchiveReader.Read(stream, limits, cancellationToken);
+
+            var diagnostics = new List<ExternalDiagnostic>(archive.Diagnostics.Count);
+            for (int i = 0; i < archive.Diagnostics.Count; i++)
+            {
+                diagnostics.Add(new ExternalDiagnostic(
+                    "CRI_CPK_NOTICE",
+                    ExternalDiagnosticSeverity.Warning,
+                    archive.Diagnostics[i],
+                    input.FileName));
+            }
+
+            var entries = new List<ExternalStreamDescriptor>(archive.Entries.Count);
+            for (int i = 0; i < archive.Entries.Count; i++)
+            {
+                var e = archive.Entries[i];
+                var meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["cpkEntryIndex"] = e.Index.ToString(CultureInfo.InvariantCulture),
+                    ["cpkEntryId"] = e.Id.ToString(CultureInfo.InvariantCulture),
+                    ["cpkFullPath"] = e.FullPath,
+                    ["cpkDirectory"] = e.Directory,
+                    ["cpkFileName"] = e.FileName,
+                    ["cpkFileSize"] = e.FileSize.ToString(CultureInfo.InvariantCulture),
+                    ["cpkExtractSize"] = e.ExtractSize.ToString(CultureInfo.InvariantCulture),
+                    ["cpkIsCompressed"] = e.IsCompressed ? "true" : "false",
+                    ["cpkNestedKind"] = e.NestedKind.ToString()
+                };
+                if (!string.IsNullOrEmpty(e.UserString)) meta["cpkUserString"] = e.UserString;
+                if (!string.IsNullOrEmpty(e.LocalDir)) meta["cpkLocalDir"] = e.LocalDir;
+
+                string codecLabel = e.IsCompressed
+                    ? (e.NestedKind != CriCpkNestedKind.None ? $"CRILAYLA/{e.NestedKind}" : "CRILAYLA")
+                    : (e.NestedKind != CriCpkNestedKind.None ? e.NestedKind.ToString().ToUpperInvariant() : "RAW");
+
+                entries.Add(new ExternalStreamDescriptor
+                {
+                    Id = $"cpk_{e.Index:D4}_{e.Id}",
+                    Name = e.FullPath,
+                    Codec = codecLabel,
+                    IsEncrypted = false,
+                    IsDecodable = true,
+                    ProtectionStatus = ExternalProtectionStatus.None,
+                    SizeBytes = e.FileSize,
+                    OffsetBytes = e.Offset,
+                    Metadata = meta
+                });
+            }
+
+            var containerMeta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["cpkEntryCount"] = archive.Entries.Count.ToString(CultureInfo.InvariantCulture),
+                ["cpkAlign"] = archive.Align.ToString(CultureInfo.InvariantCulture),
+                ["cpkMode"] = archive.CpkMode.ToString(CultureInfo.InvariantCulture),
+                ["cpkContentOffset"] = archive.ContentOffset.ToString(CultureInfo.InvariantCulture),
+                ["cpkTocOffset"] = archive.TocOffset.ToString(CultureInfo.InvariantCulture),
+                ["cpkItocOffset"] = archive.ItocOffset.ToString(CultureInfo.InvariantCulture),
+                ["cpkHeaderXorEncrypted"] = archive.HeaderWasXorEncrypted ? "true" : "false",
+                ["cpkTocXorEncrypted"] = archive.TocWasXorEncrypted ? "true" : "false",
+                ["cpkItocXorEncrypted"] = archive.ItocWasXorEncrypted ? "true" : "false"
+            };
+            if (archive.GroupCount > 0)
+            {
+                containerMeta["cpkGroupCount"] = archive.GroupCount.ToString(CultureInfo.InvariantCulture);
+            }
+
+            string displayName = !string.IsNullOrWhiteSpace(input.FileName)
+                ? Path.GetFileNameWithoutExtension(input.FileName)
+                : "CriwareArchive";
+
+            var descriptor = new ExternalResourceDescriptor
+            {
+                ResourceId = $"criware.cpk:{input.RelativePath ?? input.FilePath}",
+                ModuleId = CriwareAudioModule.DefaultModuleId,
+                FormatId = CriwareAudioModule.CpkFormatId,
+                DisplayName = displayName,
+                Kind = ExternalResourceKind.Container,
+                FilePath = input.FilePath,
+                RelativePath = input.RelativePath,
+                FileSizeBytes = fileSize,
+                DetectionConfidence = 0.99,
+                IsEncrypted = false,
+                ProtectionStatus = ExternalProtectionStatus.None,
+                Streams = entries,
+                Metadata = containerMeta,
+                Diagnostics = diagnostics
+            };
+
+            return new ExternalContainerReadResult
+            {
+                Success = true,
+                Resource = descriptor,
+                Diagnostics = diagnostics
+            };
         }
 
         private static ExternalContainerReadResult ReadAcbContainer(
@@ -1110,6 +1251,11 @@ namespace AssetStudio.ExternalMiddleware.Criware
             string fullRoot = Path.GetFullPath(outputDirectory);
             Directory.CreateDirectory(fullRoot);
 
+            if (string.Equals(descriptor.FormatId, CriwareAudioModule.CpkFormatId, StringComparison.OrdinalIgnoreCase))
+            {
+                return ExportCpkArchive(input, descriptor, fullRoot, options, limits, cancellationToken);
+            }
+
             var reservedPaths = SafePathValidator.CreateReservedPathSet();
             var exportedEntries = new List<ExternalExportedStreamEntry>(descriptor.Streams.Count);
             var diagnostics = new List<ExternalDiagnostic>();
@@ -1373,6 +1519,188 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 Streams = exportedEntries,
                 Diagnostics = diagnostics
             };
+        }
+
+        private static ExternalExportResult ExportCpkArchive(
+            ExternalDiscoveryInput input,
+            ExternalResourceDescriptor descriptor,
+            string fullRoot,
+            ExternalExportOptions options,
+            ExternalResourceLimits limits,
+            CancellationToken cancellationToken)
+        {
+            var reservedPaths = SafePathValidator.CreateReservedPathSet();
+            var exportedEntries = new List<ExternalExportedStreamEntry>(descriptor.Streams.Count);
+            var diagnostics = new List<ExternalDiagnostic>();
+
+            Stream? cpkStream = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(input.FilePath) && File.Exists(input.FilePath))
+                {
+                    var fi = new FileInfo(input.FilePath);
+                    limits.EnsureWithinSizeLimit(fi.Length, input.FileName);
+                    cpkStream = new FileStream(input.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+                }
+                else if (input.HeaderSignatureBytes.Length > 0)
+                {
+                    limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
+                    cpkStream = new MemoryStream(input.HeaderSignatureBytes.ToArray(), writable: false);
+                }
+                else
+                {
+                    return new ExternalExportResult
+                    {
+                        Success = false,
+                        OutputDirectory = fullRoot,
+                        ErrorMessage = $"CPK archive file does not exist: '{input.FilePath}'."
+                    };
+                }
+
+                var archive = CriwareCpkArchiveReader.Read(cpkStream, limits, cancellationToken);
+                HashSet<string>? selectedStreamIds = null;
+                if (descriptor.Streams.Count > 0 && descriptor.Streams.Count < archive.Entries.Count)
+                {
+                    selectedStreamIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int s = 0; s < descriptor.Streams.Count; s++)
+                    {
+                        selectedStreamIds.Add(descriptor.Streams[s].Id);
+                    }
+                }
+
+                for (int i = 0; i < archive.Entries.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var entry = archive.Entries[i];
+                    string streamId = $"cpk_{entry.Index:D4}_{entry.Id}";
+                    if (selectedStreamIds != null && !selectedStreamIds.Contains(streamId))
+                    {
+                        continue;
+                    }
+                    string relPath = BuildSafeCpkRelativePath(entry);
+                    string targetPath = options.OverwriteExisting
+                        ? SafePathValidator.ResolveSafeOutputPath(fullRoot, relPath)
+                        : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, relPath, reservedPaths, checkExistingOnDisk: true);
+
+                    string? parentDir = Path.GetDirectoryName(targetPath);
+                    if (!string.IsNullOrEmpty(parentDir))
+                    {
+                        Directory.CreateDirectory(parentDir);
+                    }
+
+                    long written;
+                    try
+                    {
+                        using var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 65536);
+                        written = CriwareCpkArchiveReader.ExtractEntryToStream(
+                            cpkStream,
+                            entry,
+                            outFs,
+                            decompressCrilayla: true,
+                            cancellationToken: cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or IOException)
+                    {
+                        TryDeleteQuietly(targetPath);
+                        string reason = $"Failed to extract CPK entry '{entry.FullPath}': {ex.Message}";
+                        diagnostics.Add(new ExternalDiagnostic("CRI_CPK_EXTRACT_ERROR", ExternalDiagnosticSeverity.Error, reason, streamId));
+                        exportedEntries.Add(new ExternalExportedStreamEntry
+                        {
+                            StreamId = streamId,
+                            StreamName = entry.FullPath,
+                            Codec = entry.IsCompressed ? "CRILAYLA" : "RAW",
+                            Exported = false,
+                            SkippedReason = reason
+                        });
+                        continue;
+                    }
+
+                    limits.EnsureWithinDecompressedSizeLimit(written, entry.FileSize, entry.FullPath);
+                    exportedEntries.Add(new ExternalExportedStreamEntry
+                    {
+                        StreamId = streamId,
+                        StreamName = entry.FullPath,
+                        Codec = entry.IsCompressed ? "CRILAYLA" : (entry.NestedKind != CriCpkNestedKind.None ? entry.NestedKind.ToString().ToUpperInvariant() : "RAW"),
+                        Exported = true,
+                        OutputPath = targetPath,
+                        OutputSizeBytes = written
+                    });
+                }
+            }
+            finally
+            {
+                cpkStream?.Dispose();
+            }
+
+            string? metadataSidecarPath = null;
+            if (options.WriteMetadataSidecar)
+            {
+                string baseName = !string.IsNullOrWhiteSpace(descriptor.DisplayName)
+                    ? descriptor.DisplayName
+                    : Path.GetFileNameWithoutExtension(descriptor.FilePath);
+                if (string.IsNullOrWhiteSpace(baseName))
+                {
+                    baseName = "cpk_archive";
+                }
+
+                string sidecarFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(baseName) + ".metadata.json";
+                metadataSidecarPath = options.OverwriteExisting
+                    ? SafePathValidator.ResolveSafeOutputPath(fullRoot, sidecarFileName)
+                    : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, sidecarFileName, reservedPaths, checkExistingOnDisk: true);
+
+                var payload = new
+                {
+                    schemaVersion = 1,
+                    resource = descriptor,
+                    exportedStreams = exportedEntries,
+                    diagnostics
+                };
+                string json = JsonSerializer.Serialize(payload, JsonOptions)
+                    .Replace("\r\n", "\n")
+                    .Replace("\r", "\n");
+                File.WriteAllText(metadataSidecarPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            }
+
+            return new ExternalExportResult
+            {
+                Success = true,
+                OutputDirectory = fullRoot,
+                MetadataSidecarPath = metadataSidecarPath,
+                Streams = exportedEntries,
+                Diagnostics = diagnostics
+            };
+        }
+
+        private static string BuildSafeCpkRelativePath(CriCpkEntry entry)
+        {
+            string raw = string.IsNullOrWhiteSpace(entry.FullPath) ? entry.FileName : entry.FullPath;
+            string[] parts = raw.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            var safeParts = new List<string>(parts.Length);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string seg = parts[i].Trim();
+                if (seg.Length == 0 || seg == "." || seg == "..")
+                {
+                    continue;
+                }
+
+                if (i == parts.Length - 1)
+                {
+                    string ext = Path.GetExtension(seg);
+                    string stem = Path.GetFileNameWithoutExtension(seg);
+                    string safeStem = DefaultExternalResourceExporter.SanitizeFileNameSegment(stem);
+                    string safeExt = string.IsNullOrEmpty(ext)
+                        ? string.Empty
+                        : "." + DefaultExternalResourceExporter.SanitizeFileNameSegment(ext.TrimStart('.'));
+                    safeParts.Add(safeStem + safeExt);
+                }
+                else
+                {
+                    safeParts.Add(DefaultExternalResourceExporter.SanitizeFileNameSegment(seg));
+                }
+            }
+
+            return safeParts.Count > 0 ? Path.Combine(safeParts.ToArray()) : $"entry_{entry.Index:D4}.bin";
         }
 
         private static void TryDeleteQuietly(string path)

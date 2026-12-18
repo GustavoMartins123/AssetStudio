@@ -395,7 +395,7 @@ namespace AssetStudio
 
                             if (needsSubdivision)
                             {
-                                int subSteps = Math.Clamp((int)MathF.Ceiling(span / dtStep), 2, 120);
+                                int subSteps = Math.Max(2, (int)MathF.Ceiling(span / dtStep));
                                 for (int s = 1; s < subSteps; s++)
                                 {
                                     float ts = t0 + span * s / subSteps;
@@ -1471,7 +1471,7 @@ namespace AssetStudio
                 return;
             }
 
-            float humanScale = human.m_Scale > 1e-5f && float.IsFinite(human.m_Scale) ? human.m_Scale : 1f;
+            float humanScale = HumanoidMuscleDecoder.ResolveHumanScale(avatar);
 
             bool TryEvalSlot(int slot, float time, out float value, out bool isStepped)
             {
@@ -1604,6 +1604,11 @@ namespace AssetStudio
                         pelvisHumanQ = (hPose != null && pelvisHSkel >= 0 && pelvisHSkel < hPose.Length)
                             ? HumanoidMuscleDecoder.NormalizeQuat(hPose[pelvisHSkel].q)
                             : HumanoidMuscleDecoder.NormalizeQuat(HumanoidMuscleDecoder.MultiplyQuat(parentAvQ, pelvisRestLocalQ));
+                        if (human.m_RootX != null)
+                        {
+                            var rootXqInv = HumanoidMuscleDecoder.ConjugateQuat(HumanoidMuscleDecoder.NormalizeQuat(human.m_RootX.q));
+                            pelvisHumanQ = HumanoidMuscleDecoder.NormalizeQuat(HumanoidMuscleDecoder.MultiplyQuat(rootXqInv, pelvisHumanQ));
+                        }
                     }
 
                     for (int f = 0; f < sampleTimes.Length; f++)
@@ -1779,7 +1784,10 @@ namespace AssetStudio
                 parentT += HumanoidMuscleDecoder.RotateVec(parentQ, scaledT);
                 parentQ = HumanoidMuscleDecoder.NormalizeQuat(
                     HumanoidMuscleDecoder.MultiplyQuat(parentQ, HumanoidMuscleDecoder.NormalizeQuat(xf.q)));
-                parentS = new Vector3(parentS.X * xf.s.X, parentS.Y * xf.s.Y, parentS.Z * xf.s.Z);
+                float sx = (float.IsFinite(xf.s.X) && MathF.Abs(xf.s.X) > 1e-6f) ? xf.s.X : 1f;
+                float sy = (float.IsFinite(xf.s.Y) && MathF.Abs(xf.s.Y) > 1e-6f) ? xf.s.Y : 1f;
+                float sz = (float.IsFinite(xf.s.Z) && MathF.Abs(xf.s.Z) > 1e-6f) ? xf.s.Z : 1f;
+                parentS = new Vector3(parentS.X * sx, parentS.Y * sy, parentS.Z * sz);
             }
         }
 

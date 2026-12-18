@@ -14,9 +14,7 @@ namespace AssetStudio
 {
     public sealed partial class GltfExporter
     {
-        // ------------------------------------------------------------------
         // Animations (TRS + Shortest-Arc Quaternions + Morph Weights)
-        // ------------------------------------------------------------------
 
         private void ExportAnimation(ImportedKeyframedAnimation? anim)
         {
@@ -182,7 +180,7 @@ namespace AssetStudio
                 if (!kf.isStepped) allStepped = false;
                 times[i] = kf.time;
 
-                var q = EulerDegreesToQuaternion(kf.value);
+                var q = EulerDegreesToQuaternionAnalytic(kf.value);
                 if (i > 0 && System.Numerics.Quaternion.Dot(prevQ, q) < 0f)
                 {
                     // Ensure shortest-arc slerp continuity across keyframes.
@@ -208,6 +206,37 @@ namespace AssetStudio
                 TargetNode = nodeIdx,
                 TargetPath = "rotation"
             });
+        }
+
+        private static System.Numerics.Quaternion EulerDegreesToQuaternionAnalytic(Vector3 eulerDegrees)
+        {
+            const double halfDegToRad = Math.PI / 360.0;
+            double hx = SanitizeFloat(eulerDegrees.X) * halfDegToRad;
+            double hy = SanitizeFloat(eulerDegrees.Y) * halfDegToRad;
+            double hz = SanitizeFloat(eulerDegrees.Z) * halfDegToRad;
+
+            double sx = Math.Sin(hx), cx = Math.Cos(hx);
+            double sy = Math.Sin(hy), cy = Math.Cos(hy);
+            double sz = Math.Sin(hz), cz = Math.Cos(hz);
+
+            // Analytic q = qZ * qY * qX matching ModelConverter.QuaternionToEuler and FBX eEulerXYZ
+            // without matrix sqrt instability near 180-degree rotations or gimbal lock.
+            double x = cz * cy * sx - sz * sy * cx;
+            double y = cz * sy * cx + cy * sz * sx;
+            double z = cy * sz * cx - cz * sy * sx;
+            double w = cz * cy * cx + sz * sy * sx;
+
+            double lenSq = x * x + y * y + z * z + w * w;
+            if (lenSq <= 1e-12 || !double.IsFinite(lenSq))
+            {
+                return System.Numerics.Quaternion.Identity;
+            }
+            double inv = 1.0 / Math.Sqrt(lenSq);
+            return new System.Numerics.Quaternion(
+                SanitizeFloat((float)(x * inv)),
+                SanitizeFloat((float)(y * inv)),
+                SanitizeFloat((float)(z * inv)),
+                SanitizeFloat((float)(w * inv)));
         }
 
         private void AddMorphWeightsChannel(

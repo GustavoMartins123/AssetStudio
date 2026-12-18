@@ -1299,6 +1299,11 @@ public sealed class ExternalMiddlewareUseCases
         {
             ExportRawCriwareAudioStreams(descriptor, fullRoot, options, limits, reservedPaths, exportedEntries, diagnostics, cancellationToken);
         }
+        else if (string.Equals(descriptor.FormatId, CriwareAudioModule.CpkFormatId, StringComparison.OrdinalIgnoreCase)
+            && descriptor.Streams.Count > 0)
+        {
+            ExportRawCriwareCpkEntries(descriptor, fullRoot, options, limits, reservedPaths, exportedEntries, diagnostics, cancellationToken);
+        }
         else if ((string.Equals(descriptor.FormatId, FmodAudioModule.BankFormatId, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(descriptor.FormatId, FmodAudioModule.Fsb5FormatId, StringComparison.OrdinalIgnoreCase))
             && descriptor.Streams.Count > 0)
@@ -1324,6 +1329,73 @@ public sealed class ExternalMiddlewareUseCases
             Streams = exportedEntries,
             Diagnostics = diagnostics
         };
+    }
+
+    private static void ExportRawCriwareCpkEntries(
+        ExternalResourceDescriptor descriptor,
+        string fullRoot,
+        ExternalExportOptions options,
+        ExternalResourceLimits limits,
+        HashSet<string> reservedPaths,
+        List<ExternalExportedStreamEntry> exportedEntries,
+        List<ExternalDiagnostic> diagnostics,
+        CancellationToken cancellationToken)
+    {
+        using var fs = new FileStream(descriptor.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
+        var archive = CriwareCpkArchiveReader.Read(fs, limits, cancellationToken);
+        var allowedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < descriptor.Streams.Count; i++)
+        {
+            allowedIds.Add(descriptor.Streams[i].Id);
+        }
+
+        for (int i = 0; i < archive.Entries.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var entry = archive.Entries[i];
+            string streamId = $"cpk_{entry.Index:D4}_{entry.Id}";
+            if (allowedIds.Count > 0 && !allowedIds.Contains(streamId))
+            {
+                continue;
+            }
+
+            string rawName = string.IsNullOrWhiteSpace(entry.FileName) ? $"entry_{entry.Index:D4}.bin" : entry.FileName;
+            string safeFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(Path.GetFileNameWithoutExtension(rawName)) + Path.GetExtension(rawName);
+            string targetPath = ResolveSafeExportPath(fullRoot, safeFileName, options.OverwriteExisting, reservedPaths);
+
+            try
+            {
+                using var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+                long written = CriwareCpkArchiveReader.ExtractEntryToStream(
+                    fs,
+                    entry,
+                    outFs,
+                    decompressCrilayla: false,
+                    cancellationToken: cancellationToken);
+                exportedEntries.Add(new ExternalExportedStreamEntry
+                {
+                    StreamId = streamId,
+                    StreamName = entry.FullPath,
+                    Codec = entry.IsCompressed ? "CRILAYLA" : "RAW",
+                    Exported = true,
+                    OutputPath = targetPath,
+                    OutputSizeBytes = written
+                });
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
+            {
+                string reason = $"Failed raw CPK entry extraction for '{entry.FullPath}': {ex.Message}";
+                diagnostics.Add(new ExternalDiagnostic("CRI_CPK_RAW_EXPORT_ERROR", ExternalDiagnosticSeverity.Error, reason, streamId));
+                exportedEntries.Add(new ExternalExportedStreamEntry
+                {
+                    StreamId = streamId,
+                    StreamName = entry.FullPath,
+                    Codec = entry.IsCompressed ? "CRILAYLA" : "RAW",
+                    Exported = false,
+                    SkippedReason = reason
+                });
+            }
+        }
     }
 
     private static void ExportRawWwiseBankStreams(

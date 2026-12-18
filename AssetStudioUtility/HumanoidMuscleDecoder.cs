@@ -494,6 +494,24 @@ namespace AssetStudio
         }
 
         /// <summary>
+        /// Computes the signed Mecanim muscle rotation angle (radians) for a single DoF axis,
+        /// handling asymmetric min/max limits and mirror limit signs safely without NaN.
+        /// </summary>
+        public static float ComputeMuscleAxisAngleRad(
+            float muscleValue,
+            float limitMinRad,
+            float limitMaxRad,
+            float limitSign)
+        {
+            float v = float.IsFinite(muscleValue) ? muscleValue : 0f;
+            float minVal = float.IsFinite(limitMinRad) ? limitMinRad : 0f;
+            float maxVal = float.IsFinite(limitMaxRad) ? limitMaxRad : 0f;
+            float sgnVal = float.IsFinite(limitSign) ? limitSign : 1f;
+            float angle = (v >= 0f ? v * maxVal : -v * minVal) * sgnVal;
+            return float.IsFinite(angle) ? angle : 0f;
+        }
+
+        /// <summary>
         /// Computes the local Mecanim muscle quaternion in Unity ZYX DoF order:
         /// <c>qMuscle = qZ * qY * qX</c>, followed by <c>qLocal = preQ * qMuscle * Conjugate(postQ)</c>.
         /// </summary>
@@ -504,9 +522,13 @@ namespace AssetStudio
             float thetaYRad,
             float thetaZRad)
         {
-            float hx = thetaXRad * 0.5f;
-            float hy = thetaYRad * 0.5f;
-            float hz = thetaZRad * 0.5f;
+            float tx = float.IsFinite(thetaXRad) ? thetaXRad : 0f;
+            float ty = float.IsFinite(thetaYRad) ? thetaYRad : 0f;
+            float tz = float.IsFinite(thetaZRad) ? thetaZRad : 0f;
+
+            float hx = tx * 0.5f;
+            float hy = ty * 0.5f;
+            float hz = tz * 0.5f;
 
             var qx = new Quaternion(MathF.Sin(hx), 0f, 0f, MathF.Cos(hx));
             var qy = new Quaternion(0f, MathF.Sin(hy), 0f, MathF.Cos(hy));
@@ -517,6 +539,110 @@ namespace AssetStudio
             var preNorm = NormalizeQuat(preQ);
             var postInv = ConjugateQuat(NormalizeQuat(postQ));
             return NormalizeQuat(MultiplyQuat(MultiplyQuat(preNorm, qMuscle), postInv));
+        }
+
+        /// <summary>
+        /// Exact inverse of Unity Mecanim's <c>qMuscle = qZ(z) * qY(y) * qX(x)</c> composition.
+        /// Returns <c>(thetaXRad, thetaYRad, thetaZRad)</c> with gimbal-lock protection and finite output.
+        /// </summary>
+        public static Vector3 DecomposeMecanimZYXAngles(Quaternion qMuscle)
+        {
+            var q = NormalizeQuat(qMuscle);
+            float x = q.X, y = q.Y, z = q.Z, w = q.W;
+
+            // Matrix of q = Rz(tz) * Ry(ty) * Rx(tx): m20 = -sin(ty) = 2*(x*z - w*y)
+            float sinY = Math.Clamp(2f * (w * y - x * z), -1f, 1f);
+            float thetaX, thetaY, thetaZ;
+
+            if (MathF.Abs(sinY) < 0.999999f)
+            {
+                thetaY = MathF.Asin(sinY);
+                float m21 = 2f * (y * z + w * x);
+                float m22 = 1f - 2f * (x * x + y * y);
+                float m10 = 2f * (x * y + w * z);
+                float m00 = 1f - 2f * (y * y + z * z);
+                thetaX = MathF.Atan2(m21, m22);
+                thetaZ = MathF.Atan2(m10, m00);
+            }
+            else
+            {
+                thetaY = MathF.CopySign(MathF.PI * 0.5f, sinY);
+                thetaX = 0f;
+                float m01 = 2f * (x * y - w * z);
+                float m11 = 1f - 2f * (x * x + z * z);
+                thetaZ = MathF.Atan2(-m01, m11);
+            }
+
+            return new Vector3(
+                float.IsFinite(thetaX) ? thetaX : 0f,
+                float.IsFinite(thetaY) ? thetaY : 0f,
+                float.IsFinite(thetaZ) ? thetaZ : 0f);
+        }
+
+        /// <summary>
+        /// Computes the local-frame residual twist quaternion <c>postQ * qX(residualTwistRad) * Conjugate(postQ)</c>
+        /// such that <c>qParentSplit * qResidual == qParentFull</c> identically regardless of parent swing or PreQ/PostQ.
+        /// </summary>
+        public static Quaternion ComputeResidualTwistQuaternion(Quaternion postQ, float residualTwistRad)
+        {
+            if (!float.IsFinite(residualTwistRad) || MathF.Abs(residualTwistRad) <= 1e-7f)
+            {
+                return new Quaternion(0f, 0f, 0f, 1f);
+            }
+
+            var postNorm = NormalizeQuat(postQ);
+            float h = residualTwistRad * 0.5f;
+            var qTwist = new Quaternion(MathF.Sin(h), 0f, 0f, MathF.Cos(h));
+            return NormalizeQuat(MultiplyQuat(MultiplyQuat(postNorm, qTwist), ConjugateQuat(postNorm)));
+        }
+
+        /// <summary>
+        /// Resolves the effective Human scale for an Avatar, falling back to HumanDescription.m_GlobalScale
+        /// and RootX scale when Human.m_Scale is unset or non-finite.
+        /// </summary>
+        public static float ResolveHumanScale(Avatar? avatar)
+        {
+            var human = avatar?.m_Avatar?.m_Human;
+            if (human != null && human.m_Scale > 1e-5f && float.IsFinite(human.m_Scale))
+            {
+                return human.m_Scale;
+            }
+            var desc = avatar?.m_HumanDescription;
+            if (desc != null && desc.m_GlobalScale > 1e-5f && float.IsFinite(desc.m_GlobalScale))
+            {
+                return desc.m_GlobalScale;
+            }
+            if (human?.m_RootX != null && human.m_RootX.s.Y > 1e-5f && float.IsFinite(human.m_RootX.s.Y))
+            {
+                return human.m_RootX.s.Y;
+            }
+            return 1f;
+        }
+
+        /// <summary>
+        /// Normalizes all quaternion keyframes and flips hemispheres as needed to enforce shortest-arc continuity.
+        /// </summary>
+        public static void EnsureShortestArcContinuity(List<ImportedKeyframe<Quaternion>>? rotations)
+        {
+            if (rotations == null || rotations.Count == 0)
+            {
+                return;
+            }
+
+            var prev = NormalizeQuat(rotations[0].value);
+            rotations[0].value = prev;
+
+            for (int i = 1; i < rotations.Count; i++)
+            {
+                var cur = NormalizeQuat(rotations[i].value);
+                float dot = prev.X * cur.X + prev.Y * cur.Y + prev.Z * cur.Z + prev.W * cur.W;
+                if (dot < 0f)
+                {
+                    cur = new Quaternion(-cur.X, -cur.Y, -cur.Z, -cur.W);
+                }
+                rotations[i].value = cur;
+                prev = cur;
+            }
         }
 
         /// <summary>
@@ -768,8 +894,9 @@ namespace AssetStudio
             }
 
             // Collect active bone bindings (body + 30 fingers)
-            var activeBones = new List<(int HSkelIdx, int AvNodeIdx, Axes Axes, Quaternion IntermediateInvQ, int[] MuscleSlots, int[] DofAxes)>();
+            var activeBones = new List<ActiveBoneBinding>();
             var visitedAvNodes = new HashSet<int>();
+            var activeIndexByAvNode = new Dictionary<int, int>();
 
             int pelvisHSkel = human.m_HumanBoneIndex[0];
             int pelvisAvNode = (pelvisHSkel >= 0 && pelvisHSkel < hIdxArr.Length) ? hIdxArr[pelvisHSkel] : -1;
@@ -780,8 +907,20 @@ namespace AssetStudio
 
             var avPose = avConst.m_AvatarSkeletonPose?.m_X ?? avConst.m_DefaultPose?.m_X;
             var defPose = avConst.m_DefaultPose?.m_X ?? avConst.m_AvatarSkeletonPose?.m_X;
+            var hPose = human.m_SkeletonPose?.m_X;
 
-            void TryAddBone(int hSkelIdx, int muscleStart56, int[] dofAxes)
+            // Track all human-mapped avatar node indices so twist-bone lookup knows which intermediate nodes are unmapped.
+            var humanMappedAvNodes = new HashSet<int>();
+            for (int i = 0; i < human.m_HumanBoneIndex.Length; i++)
+            {
+                int hs = human.m_HumanBoneIndex[i];
+                if (hs >= 0 && hs < hIdxArr.Length && hIdxArr[hs] >= 0)
+                {
+                    humanMappedAvNodes.Add(hIdxArr[hs]);
+                }
+            }
+
+            void TryAddBone(int hSkelIdx, int muscleStart56, int[] dofAxes, float twistCarryFraction, int twistChildHSkelIdx)
             {
                 if (hSkelIdx < 0 || hSkelIdx >= hSkel.m_Node.Length || hSkelIdx >= hIdxArr.Length)
                 {
@@ -811,12 +950,15 @@ namespace AssetStudio
                 // Shift muscle index down by 3 for legacy < 5.6 92-muscle clips (which lacked UpperChest m6..m8)
                 int effectiveStart = isLegacyClip92 && muscleStart56 >= 9 ? muscleStart56 - 3 : muscleStart56;
                 var slots = new int[dofAxes.Length];
+                var slotAnimated = new bool[dofAxes.Length];
                 bool anyAnimated = false;
                 for (int i = 0; i < dofAxes.Length; i++)
                 {
                     int slot = MuscleSlotOffset + effectiveStart + i;
                     slots[i] = slot;
-                    if (IsSlotAnimated(slot))
+                    bool anim = IsSlotAnimated(slot);
+                    slotAnimated[i] = anim;
+                    if (anim)
                     {
                         anyAnimated = true;
                     }
@@ -828,7 +970,43 @@ namespace AssetStudio
 
                 // Compensate for any intermediate unmapped bones between this bone's avNode and its Human parent's avNode
                 var interInvQ = ComputeIntermediateParentInverseQ(avSkel, avPose, hSkel, hIdxArr, hSkelIdx, avNode);
-                activeBones.Add((hSkelIdx, avNode, axes, interInvQ, slots, dofAxes));
+                var preQ = NormalizeQuat(new Quaternion(axes.m_PreQ.X, axes.m_PreQ.Y, axes.m_PreQ.Z, axes.m_PreQ.W));
+                var postQ = NormalizeQuat(new Quaternion(axes.m_PostQ.X, axes.m_PostQ.Y, axes.m_PostQ.Z, axes.m_PostQ.W));
+                var min = ToVec3(axes.m_Limit?.m_Min);
+                var max = ToVec3(axes.m_Limit?.m_Max);
+                var sgn = axes.m_Sgn != null ? ToVec3(axes.m_Sgn) : Vector3.One;
+
+                // Decompose rest-pose muscle angles so partial-DoF clips preserve un-animated axes instead of snapping to T-pose 0.
+                Quaternion qRestAvLocal = (defPose != null && avNode < defPose.Length)
+                    ? NormalizeQuat(defPose[avNode].q)
+                    : ((hPose != null && hSkelIdx < hPose.Length) ? NormalizeQuat(hPose[hSkelIdx].q) : new Quaternion(0f, 0f, 0f, 1f));
+                Quaternion qRestHuman = NormalizeQuat(MultiplyQuat(ConjugateQuat(interInvQ), qRestAvLocal));
+                Quaternion qRestMuscle = NormalizeQuat(MultiplyQuat(MultiplyQuat(ConjugateQuat(preQ), qRestHuman), postQ));
+                Vector3 restMuscleAngles = DecomposeMecanimZYXAngles(qRestMuscle);
+
+                int idx = activeBones.Count;
+                activeBones.Add(new ActiveBoneBinding
+                {
+                    HSkelIdx = hSkelIdx,
+                    AvNodeIdx = avNode,
+                    PreQ = preQ,
+                    PostQ = postQ,
+                    Min = min,
+                    Max = max,
+                    Sgn = sgn,
+                    IntermediateInvQ = interInvQ,
+                    RestAvLocalQ = qRestAvLocal,
+                    RestMuscleAngles = restMuscleAngles,
+                    MuscleSlots = slots,
+                    SlotAnimated = slotAnimated,
+                    DofAxes = dofAxes,
+                    TwistCarryFraction = float.IsFinite(twistCarryFraction) ? Math.Clamp(twistCarryFraction, 0f, 1f) : 0f,
+                    TwistChildHSkelIdx = twistChildHSkelIdx,
+                    TwistReceiverActiveIdx = -1,
+                    TwistReceiverIsIntermediate = false,
+                    IsCarryOnly = false
+                });
+                activeIndexByAvNode[avNode] = idx;
             }
 
             // Body bones
@@ -843,24 +1021,100 @@ namespace AssetStudio
                 {
                     continue;
                 }
-                TryAddBone(human.m_HumanBoneIndex[bodyIdx], def.MuscleStart56, def.DofAxes);
+                GetLimbTwistConfig(human, def.BodyIndex56, isLegacyAvatar24, out float twistCarry, out int twistChildHSkel);
+                TryAddBone(human.m_HumanBoneIndex[bodyIdx], def.MuscleStart56, def.DofAxes, twistCarry, twistChildHSkel);
             }
 
             // Left hand (15 bones -> 20 muscles at m55..m74 in 5.6+)
             if (human.m_LeftHand?.m_HandBoneIndex != null)
             {
-                AddHandBones(human.m_LeftHand.m_HandBoneIndex, 55, TryAddBone);
+                AddHandBones(human.m_LeftHand.m_HandBoneIndex, 55, (hIdx, mStart, dof) => TryAddBone(hIdx, mStart, dof, 0f, -1));
             }
 
             // Right hand (15 bones -> 20 muscles at m75..m94 in 5.6+)
             if (human.m_RightHand?.m_HandBoneIndex != null)
             {
-                AddHandBones(human.m_RightHand.m_HandBoneIndex, 75, TryAddBone);
+                AddHandBones(human.m_RightHand.m_HandBoneIndex, 75, (hIdx, mStart, dof) => TryAddBone(hIdx, mStart, dof, 0f, -1));
+            }
+
+            // Wire limb twist distribution receivers (intermediate twist bone if present, else direct mapped distal bone).
+            // Capture initial count because carry-only receiver bones may be appended below.
+            int initialActiveCount = activeBones.Count;
+            for (int b = 0; b < initialActiveCount; b++)
+            {
+                var bone = activeBones[b];
+                if (bone.TwistCarryFraction <= 1e-5f || bone.TwistChildHSkelIdx < 0 || bone.TwistChildHSkelIdx >= hIdxArr.Length)
+                {
+                    continue;
+                }
+                int childAvNode = hIdxArr[bone.TwistChildHSkelIdx];
+                if (childAvNode < 0 || childAvNode >= avSkel.m_Node.Length || childAvNode >= avSkel.m_ID.Length)
+                {
+                    continue;
+                }
+
+                // Prefer an unmapped intermediate twist bone directly parented to this limb bone.
+                int twistAvNode = FindDirectTwistChildNode(avSkel, bone.AvNodeIdx, childAvNode, humanMappedAvNodes);
+                if (twistAvNode >= 0 && twistAvNode < avSkel.m_ID.Length)
+                {
+                    if (!activeIndexByAvNode.TryGetValue(twistAvNode, out int receiverIdx))
+                    {
+                        Quaternion qTwistRest = (avPose != null && twistAvNode < avPose.Length)
+                            ? NormalizeQuat(avPose[twistAvNode].q)
+                            : new Quaternion(0f, 0f, 0f, 1f);
+                        receiverIdx = activeBones.Count;
+                        activeBones.Add(new ActiveBoneBinding
+                        {
+                            HSkelIdx = -1,
+                            AvNodeIdx = twistAvNode,
+                            RestAvLocalQ = qTwistRest,
+                            TwistReceiverActiveIdx = -1,
+                            IsCarryOnly = true
+                        });
+                        activeIndexByAvNode[twistAvNode] = receiverIdx;
+                        visitedAvNodes.Add(twistAvNode);
+                    }
+                    bone.TwistReceiverActiveIdx = receiverIdx;
+                    bone.TwistReceiverIsIntermediate = true;
+                    activeBones[b] = bone;
+                }
+                else
+                {
+                    // Direct child bone receives the residual twist (pre-multiplied before its local rotation).
+                    if (!activeIndexByAvNode.TryGetValue(childAvNode, out int receiverIdx))
+                    {
+                        Quaternion qChildRest = (defPose != null && childAvNode < defPose.Length)
+                            ? NormalizeQuat(defPose[childAvNode].q)
+                            : ((hPose != null && bone.TwistChildHSkelIdx < hPose.Length) ? NormalizeQuat(hPose[bone.TwistChildHSkelIdx].q) : new Quaternion(0f, 0f, 0f, 1f));
+                        receiverIdx = activeBones.Count;
+                        activeBones.Add(new ActiveBoneBinding
+                        {
+                            HSkelIdx = bone.TwistChildHSkelIdx,
+                            AvNodeIdx = childAvNode,
+                            RestAvLocalQ = qChildRest,
+                            TwistReceiverActiveIdx = -1,
+                            IsCarryOnly = true
+                        });
+                        activeIndexByAvNode[childAvNode] = receiverIdx;
+                        visitedAvNodes.Add(childAvNode);
+                    }
+                    bone.TwistReceiverActiveIdx = receiverIdx;
+                    bone.TwistReceiverIsIntermediate = false;
+                    activeBones[b] = bone;
+                }
             }
 
             // Check RootT / RootQ channels at m_IndexArray[7..13]
-            bool hasRootT = IsSlotAnimated(RootSlotOffset) || IsSlotAnimated(RootSlotOffset + 1) || IsSlotAnimated(RootSlotOffset + 2);
-            bool hasRootQ = IsSlotAnimated(RootSlotOffset + 3) || IsSlotAnimated(RootSlotOffset + 4) || IsSlotAnimated(RootSlotOffset + 5) || IsSlotAnimated(RootSlotOffset + 6);
+            bool hasRootTx = IsSlotAnimated(RootSlotOffset);
+            bool hasRootTy = IsSlotAnimated(RootSlotOffset + 1);
+            bool hasRootTz = IsSlotAnimated(RootSlotOffset + 2);
+            bool hasRootT = hasRootTx || hasRootTy || hasRootTz;
+
+            bool hasRootQx = IsSlotAnimated(RootSlotOffset + 3);
+            bool hasRootQy = IsSlotAnimated(RootSlotOffset + 4);
+            bool hasRootQz = IsSlotAnimated(RootSlotOffset + 5);
+            bool hasRootQw = IsSlotAnimated(RootSlotOffset + 6);
+            bool hasRootQ = hasRootQx || hasRootQy || hasRootQz || hasRootQw;
 
             if (!hasRootT && !hasRootQ && activeBones.Count == 0)
             {
@@ -882,15 +1136,17 @@ namespace AssetStudio
 
             // Prepare Pelvis track and Avatar-space <-> Parent-local-space transform
             DecodedBoneTrack? pelvisTrack = null;
-            var hPose = human.m_SkeletonPose?.m_X;
             bool canComputePelvis = pelvisAvNode >= 0 && pelvisAvNode < avSkel.m_ID.Length && (hasRootT || hasRootQ);
-            float humanScale = human.m_Scale > 1e-5f && float.IsFinite(human.m_Scale) ? human.m_Scale : 1f;
-            Vector3 pelvisHumanT = (hPose != null && pelvisHSkel >= 0 && pelvisHSkel < hPose.Length) ? hPose[pelvisHSkel].t : Vector3.Zero;
+            float humanScale = ResolveHumanScale(avatar);
+            Vector3 pelvisHumanT = (hPose != null && pelvisHSkel >= 0 && pelvisHSkel < hPose.Length) ? SanitizeVec3(hPose[pelvisHSkel].t) : Vector3.Zero;
             Quaternion pelvisHumanQ = (hPose != null && pelvisHSkel >= 0 && pelvisHSkel < hPose.Length)
                 ? NormalizeQuat(hPose[pelvisHSkel].q)
                 : new Quaternion(0f, 0f, 0f, 1f);
-            Vector3 rootXt = human.m_RootX?.t ?? Vector3.Zero;
-            Vector3 staticPelvisOffsetFromCom = pelvisHumanT - rootXt;
+            Vector3 rootXt = human.m_RootX != null ? SanitizeVec3(human.m_RootX.t) : Vector3.Zero;
+            Quaternion rootXq = human.m_RootX != null ? NormalizeQuat(human.m_RootX.q) : new Quaternion(0f, 0f, 0f, 1f);
+            Quaternion rootXqInv = ConjugateQuat(rootXq);
+            Quaternion pelvisRelToRootQ = NormalizeQuat(MultiplyQuat(rootXqInv, pelvisHumanQ));
+            Vector3 staticPelvisOffsetFromCom = RotateVec(rootXqInv, pelvisHumanT - rootXt);
 
             Vector3 parentAvT = Vector3.Zero;
             Quaternion parentAvQ = new Quaternion(0f, 0f, 0f, 1f);
@@ -935,6 +1191,9 @@ namespace AssetStudio
             Quaternion[]? frameHumanLocalQ = canComputeMassCom ? new Quaternion[hSkel.m_Node.Length] : null;
             Vector3[]? frameRelT = canComputeMassCom ? new Vector3[hSkel.m_Node.Length] : null;
             Quaternion[]? frameRelQ = canComputeMassCom ? new Quaternion[hSkel.m_Node.Length] : null;
+            var incomingTwistQ = activeBones.Count > 0 ? new Quaternion[activeBones.Count] : null;
+            var hasIncomingTwist = activeBones.Count > 0 ? new bool[activeBones.Count] : null;
+            var identityQ = new Quaternion(0f, 0f, 0f, 1f);
 
             for (int f = 0; f < sampleTimes.Length; f++)
             {
@@ -948,38 +1207,89 @@ namespace AssetStudio
                     }
                 }
 
-                // 1. Evaluate all animated muscle bones
+                if (hasIncomingTwist != null)
+                {
+                    Array.Clear(hasIncomingTwist, 0, hasIncomingTwist.Length);
+                }
+
+                // 1. Evaluate all animated muscle bones & carry-over twist receivers
                 for (int b = 0; b < activeBones.Count; b++)
                 {
                     var bone = activeBones[b];
-                    var axes = bone.Axes;
-                    var preQ = new Quaternion(axes.m_PreQ.X, axes.m_PreQ.Y, axes.m_PreQ.Z, axes.m_PreQ.W);
-                    var postQ = new Quaternion(axes.m_PostQ.X, axes.m_PostQ.Y, axes.m_PostQ.Z, axes.m_PostQ.W);
-                    var min = ToVec3(axes.m_Limit?.m_Min);
-                    var max = ToVec3(axes.m_Limit?.m_Max);
-                    var sgn = ToVec3(axes.m_Sgn);
+                    Quaternion qAvLocal;
+
+                    if (bone.IsCarryOnly)
+                    {
+                        qAvLocal = bone.RestAvLocalQ;
+                        if (hasIncomingTwist != null && hasIncomingTwist[b] && incomingTwistQ != null)
+                        {
+                            qAvLocal = NormalizeQuat(MultiplyQuat(incomingTwistQ[b], qAvLocal));
+                        }
+                        if (frameHumanLocalQ != null && bone.HSkelIdx >= 0 && bone.HSkelIdx < frameHumanLocalQ.Length)
+                        {
+                            frameHumanLocalQ[bone.HSkelIdx] = qAvLocal;
+                        }
+                        boneTracks[b].Rotations.Add(new ImportedKeyframe<Quaternion>(time, qAvLocal));
+                        continue;
+                    }
+
+                    var min = bone.Min;
+                    var max = bone.Max;
+                    var sgn = bone.Sgn;
+                    var rest = bone.RestMuscleAngles;
 
                     float thetaX = 0f, thetaY = 0f, thetaZ = 0f;
                     for (int k = 0; k < bone.DofAxes.Length; k++)
                     {
-                        float val = EvalSlot(bone.MuscleSlots[k], time);
                         int axis = bone.DofAxes[k];
-                        float minVal = axis == 0 ? min.X : (axis == 1 ? min.Y : min.Z);
-                        float maxVal = axis == 0 ? max.X : (axis == 1 ? max.Y : max.Z);
-                        float sgnVal = axis == 0 ? sgn.X : (axis == 1 ? sgn.Y : sgn.Z);
-                        float angle = (val >= 0f ? val * maxVal : -val * minVal) * sgnVal;
+                        float angle;
+                        if (bone.SlotAnimated[k])
+                        {
+                            float val = EvalSlot(bone.MuscleSlots[k], time);
+                            float minVal = axis == 0 ? min.X : (axis == 1 ? min.Y : min.Z);
+                            float maxVal = axis == 0 ? max.X : (axis == 1 ? max.Y : max.Z);
+                            float sgnVal = axis == 0 ? sgn.X : (axis == 1 ? sgn.Y : sgn.Z);
+                            angle = ComputeMuscleAxisAngleRad(val, minVal, maxVal, sgnVal);
+                        }
+                        else
+                        {
+                            angle = axis == 0 ? rest.X : (axis == 1 ? rest.Y : rest.Z);
+                        }
+
                         if (axis == 0) thetaX = angle;
                         else if (axis == 1) thetaY = angle;
                         else thetaZ = angle;
                     }
 
-                    var qHumanLocal = ComputeMecanimMuscleLocalRotation(preQ, postQ, thetaX, thetaY, thetaZ);
-                    if (frameHumanLocalQ != null && bone.HSkelIdx < frameHumanLocalQ.Length)
+                    // Split limb twist onto intermediate twist bone or distal child bone while keeping distal world orientation exact.
+                    float appliedThetaX = thetaX;
+                    if (bone.TwistReceiverActiveIdx >= 0 && bone.TwistCarryFraction > 1e-5f && MathF.Abs(thetaX) > 1e-7f)
+                    {
+                        float carriedTwist = thetaX * bone.TwistCarryFraction;
+                        appliedThetaX = thetaX - carriedTwist;
+                        var qResidual = ComputeResidualTwistQuaternion(bone.PostQ, carriedTwist);
+                        if (incomingTwistQ != null && hasIncomingTwist != null)
+                        {
+                            int dst = bone.TwistReceiverActiveIdx;
+                            incomingTwistQ[dst] = hasIncomingTwist[dst]
+                                ? NormalizeQuat(MultiplyQuat(incomingTwistQ[dst], qResidual))
+                                : qResidual;
+                            hasIncomingTwist[dst] = true;
+                        }
+                    }
+
+                    var qHumanLocal = ComputeMecanimMuscleLocalRotation(bone.PreQ, bone.PostQ, appliedThetaX, thetaY, thetaZ);
+                    if (hasIncomingTwist != null && hasIncomingTwist[b] && incomingTwistQ != null)
+                    {
+                        qHumanLocal = NormalizeQuat(MultiplyQuat(incomingTwistQ[b], qHumanLocal));
+                    }
+
+                    if (frameHumanLocalQ != null && bone.HSkelIdx >= 0 && bone.HSkelIdx < frameHumanLocalQ.Length)
                     {
                         frameHumanLocalQ[bone.HSkelIdx] = qHumanLocal;
                     }
 
-                    var qAvLocal = NormalizeQuat(MultiplyQuat(bone.IntermediateInvQ, qHumanLocal));
+                    qAvLocal = NormalizeQuat(MultiplyQuat(bone.IntermediateInvQ, qHumanLocal));
                     boneTracks[b].Rotations.Add(new ImportedKeyframe<Quaternion>(time, qAvLocal));
                 }
 
@@ -988,13 +1298,13 @@ namespace AssetStudio
                 {
                     var rootQ = hasRootQ
                         ? NormalizeQuat(new Quaternion(
-                            EvalSlot(RootSlotOffset + 3, time),
-                            EvalSlot(RootSlotOffset + 4, time),
-                            EvalSlot(RootSlotOffset + 5, time),
-                            EvalSlot(RootSlotOffset + 6, time)))
-                        : new Quaternion(0f, 0f, 0f, 1f);
+                            hasRootQx ? EvalSlot(RootSlotOffset + 3, time) : rootXq.X,
+                            hasRootQy ? EvalSlot(RootSlotOffset + 4, time) : rootXq.Y,
+                            hasRootQz ? EvalSlot(RootSlotOffset + 5, time) : rootXq.Z,
+                            hasRootQw ? EvalSlot(RootSlotOffset + 6, time) : rootXq.W))
+                        : rootXq;
 
-                    var qPelvisAvatar = NormalizeQuat(MultiplyQuat(rootQ, pelvisHumanQ));
+                    var qPelvisAvatar = NormalizeQuat(MultiplyQuat(rootQ, pelvisRelToRootQ));
                     var qPelvisLocal = NormalizeQuat(MultiplyQuat(parentAvQInv, qPelvisAvatar));
 
                     if (hasRootQ)
@@ -1005,22 +1315,22 @@ namespace AssetStudio
                     if (hasRootT)
                     {
                         var rootT = new Vector3(
-                            EvalSlot(RootSlotOffset, time) * humanScale,
-                            EvalSlot(RootSlotOffset + 1, time) * humanScale,
-                            EvalSlot(RootSlotOffset + 2, time) * humanScale);
+                            hasRootTx ? EvalSlot(RootSlotOffset, time) * humanScale : rootXt.X,
+                            hasRootTy ? EvalSlot(RootSlotOffset + 1, time) * humanScale : rootXt.Y,
+                            hasRootTz ? EvalSlot(RootSlotOffset + 2, time) * humanScale : rootXt.Z);
 
                         Vector3 pelvisAvatarT;
                         if (canComputeMassCom && human.m_HumanBoneMass != null && frameHumanLocalQ != null && frameRelT != null && frameRelQ != null && hPose != null)
                         {
-                            // Compute instantaneous pose Center of Mass relative to Pelvis using m_HumanBoneMass
+                            // Compute instantaneous pose Center of Mass relative to Pelvis in RootX frame using m_HumanBoneMass
                             frameRelT[0] = Vector3.Zero;
-                            frameRelQ[0] = new Quaternion(0f, 0f, 0f, 1f);
+                            frameRelQ[0] = identityQ;
                             for (int i = 1; i < hSkel.m_Node.Length; i++)
                             {
                                 if (i == pelvisHSkel)
                                 {
                                     frameRelT[i] = Vector3.Zero;
-                                    frameRelQ[i] = pelvisHumanQ;
+                                    frameRelQ[i] = pelvisRelToRootQ;
                                 }
                                 else
                                 {
@@ -1073,16 +1383,143 @@ namespace AssetStudio
 
             if (pelvisTrack != null && (pelvisTrack.Translations.Count > 0 || pelvisTrack.Rotations.Count > 0))
             {
+                EnsureShortestArcContinuity(pelvisTrack.Rotations);
                 result.Add(pelvisTrack);
             }
             for (int b = 0; b < boneTracks.Length; b++)
             {
                 if (boneTracks[b].Rotations.Count > 0)
                 {
+                    EnsureShortestArcContinuity(boneTracks[b].Rotations);
                     result.Add(boneTracks[b]);
                 }
             }
             return result;
+        }
+
+        private struct ActiveBoneBinding
+        {
+            public int HSkelIdx;
+            public int AvNodeIdx;
+            public Quaternion PreQ;
+            public Quaternion PostQ;
+            public Vector3 Min;
+            public Vector3 Max;
+            public Vector3 Sgn;
+            public Quaternion IntermediateInvQ;
+            public Quaternion RestAvLocalQ;
+            public Vector3 RestMuscleAngles;
+            public int[] MuscleSlots;
+            public bool[] SlotAnimated;
+            public int[] DofAxes;
+            public float TwistCarryFraction;
+            public int TwistChildHSkelIdx;
+            public int TwistReceiverActiveIdx;
+            public bool TwistReceiverIsIntermediate;
+            public bool IsCarryOnly;
+        }
+
+        private static void GetLimbTwistConfig(
+            Human human,
+            int bodyIndex56,
+            bool isLegacyAvatar24,
+            out float twistCarryFraction,
+            out int childHSkelIdx)
+        {
+            twistCarryFraction = 0f;
+            childHSkelIdx = -1;
+
+            int childBody56;
+            int childBodyLegacy;
+            switch (bodyIndex56)
+            {
+                case 14: // LeftUpperArm -> LeftLowerArm
+                    twistCarryFraction = human.m_ArmTwist;
+                    childBody56 = 16;
+                    childBodyLegacy = 15;
+                    break;
+                case 15: // RightUpperArm -> RightLowerArm
+                    twistCarryFraction = human.m_ArmTwist;
+                    childBody56 = 17;
+                    childBodyLegacy = 16;
+                    break;
+                case 16: // LeftLowerArm -> LeftHand
+                    twistCarryFraction = human.m_ForeArmTwist;
+                    childBody56 = 18;
+                    childBodyLegacy = 17;
+                    break;
+                case 17: // RightLowerArm -> RightHand
+                    twistCarryFraction = human.m_ForeArmTwist;
+                    childBody56 = 19;
+                    childBodyLegacy = 18;
+                    break;
+                case 1: // LeftUpperLeg -> LeftLowerLeg
+                    twistCarryFraction = human.m_UpperLegTwist;
+                    childBody56 = 3;
+                    childBodyLegacy = 3;
+                    break;
+                case 2: // RightUpperLeg -> RightLowerLeg
+                    twistCarryFraction = human.m_UpperLegTwist;
+                    childBody56 = 4;
+                    childBodyLegacy = 4;
+                    break;
+                case 3: // LeftLowerLeg -> LeftFoot
+                    twistCarryFraction = human.m_LegTwist;
+                    childBody56 = 5;
+                    childBodyLegacy = 5;
+                    break;
+                case 4: // RightLowerLeg -> RightFoot
+                    twistCarryFraction = human.m_LegTwist;
+                    childBody56 = 6;
+                    childBodyLegacy = 6;
+                    break;
+                default:
+                    return;
+            }
+
+            int childBodyIdx = isLegacyAvatar24 ? childBodyLegacy : childBody56;
+            if (childBodyIdx >= 0 && childBodyIdx < human.m_HumanBoneIndex.Length)
+            {
+                childHSkelIdx = human.m_HumanBoneIndex[childBodyIdx];
+            }
+        }
+
+        private static int FindDirectTwistChildNode(
+            Skeleton avSkel,
+            int parentAvNode,
+            int childAvNode,
+            HashSet<int> humanMappedAvNodes)
+        {
+            if (avSkel.m_Node == null || childAvNode < 0 || childAvNode >= avSkel.m_Node.Length)
+            {
+                return -1;
+            }
+
+            int cur = avSkel.m_Node[childAvNode].m_ParentId;
+            int prev = childAvNode;
+            int guard = 0;
+            while (cur >= 0 && cur < avSkel.m_Node.Length && guard++ < 64)
+            {
+                if (cur == parentAvNode)
+                {
+                    if (prev != childAvNode && !humanMappedAvNodes.Contains(prev))
+                    {
+                        return prev;
+                    }
+                    return -1;
+                }
+                prev = cur;
+                cur = avSkel.m_Node[cur].m_ParentId;
+            }
+            return -1;
+        }
+
+        private static Vector3 SanitizeVec3(Vector3 v)
+        {
+            return new Vector3(
+                float.IsFinite(v.X) ? v.X : 0f,
+                float.IsFinite(v.Y) ? v.Y : 0f,
+                float.IsFinite(v.Z) ? v.Z : 0f);
         }
 
         private static void AddHandBones(int[] handBoneIndex, int handMuscleBase56, Action<int, int, int[]> addBone)
@@ -1160,10 +1597,10 @@ namespace AssetStudio
                     return new[] { start };
                 }
 
-                // Sample uniformly at clipSampleRate (clamped for safety) so cubic Hermite curves
-                // are faithfully reproduced across all bones, and include exact streamed key times.
+                // Sample uniformly at clipSampleRate so cubic Hermite curves are faithfully
+                // reproduced across all bones without artificial clip-length truncation, and include exact streamed key times.
                 float rate = Math.Clamp(clipSampleRate, 1f, 120f);
-                int steps = Math.Clamp((int)MathF.Ceiling(span * rate), 1, 60000);
+                int steps = Math.Max(1, (int)MathF.Ceiling(span * rate));
                 var merged = new List<float>(steps + 1 + streamedEval.InteriorTimes.Count);
                 for (int i = 0; i <= steps; i++)
                 {
@@ -1287,7 +1724,10 @@ namespace AssetStudio
                 var scaledT = new Vector3(xf.t.X * parentS.X, xf.t.Y * parentS.Y, xf.t.Z * parentS.Z);
                 parentT += RotateVec(parentQ, scaledT);
                 parentQ = NormalizeQuat(MultiplyQuat(parentQ, NormalizeQuat(xf.q)));
-                parentS = new Vector3(parentS.X * xf.s.X, parentS.Y * xf.s.Y, parentS.Z * xf.s.Z);
+                float sx = (float.IsFinite(xf.s.X) && MathF.Abs(xf.s.X) > 1e-6f) ? xf.s.X : 1f;
+                float sy = (float.IsFinite(xf.s.Y) && MathF.Abs(xf.s.Y) > 1e-6f) ? xf.s.Y : 1f;
+                float sz = (float.IsFinite(xf.s.Z) && MathF.Abs(xf.s.Z) > 1e-6f) ? xf.s.Z : 1f;
+                parentS = new Vector3(parentS.X * sx, parentS.Y * sy, parentS.Z * sz);
             }
         }
 

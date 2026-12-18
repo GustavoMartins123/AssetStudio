@@ -320,10 +320,22 @@ public sealed partial class UnityProjectExporterService
             {
                 for (int i = 0; i < splatDb.m_TerrainLayers.Count; i++)
                 {
-                    var layerObj = ResolveTerrainLayerObject(splatDb.m_TerrainLayers[i], state);
+                    var layerPtr = splatDb.m_TerrainLayers[i];
+                    var layerObj = ResolveTerrainLayerObject(layerPtr, state);
                     if (layerObj != null)
                     {
                         asset.Layers.Add(RegisterTerrainLayerAsset(layerObj, state));
+                    }
+                    else if (layerPtr != null && !layerPtr.IsNull)
+                    {
+                        state.RecordAssetPartial(
+                            "TerrainData",
+                            tdNameForDiag(terrainData, safeName),
+                            sfName,
+                            terrainData.m_PathID,
+                            "TerrainLayerUnresolved",
+                            $"m_SplatDatabase.m_TerrainLayers[{i}]",
+                            $"TerrainData '{safeName}' references stripped or missing TerrainLayer (fileID={layerPtr.m_FileID}, pathID={layerPtr.m_PathID}).");
                     }
                 }
             }
@@ -343,7 +355,8 @@ public sealed partial class UnityProjectExporterService
             {
                 for (int i = 0; i < splatDb.m_AlphaTextures.Count; i++)
                 {
-                    var alphaTex = ResolveTerrainTexture2D(splatDb.m_AlphaTextures[i], state);
+                    var alphaPtr = splatDb.m_AlphaTextures[i];
+                    var alphaTex = ResolveTerrainTexture2D(alphaPtr, state);
                     if (alphaTex != null)
                     {
                         // Alphamaps store linear splat weights across RGBA channels.
@@ -352,22 +365,55 @@ public sealed partial class UnityProjectExporterService
                     else
                     {
                         asset.AlphamapTextures.Add(null);
+                        if (alphaPtr != null && !alphaPtr.IsNull)
+                        {
+                            state.RecordAssetPartial(
+                                "TerrainData",
+                                tdNameForDiag(terrainData, safeName),
+                                sfName,
+                                terrainData.m_PathID,
+                                "TerrainAlphamapUnresolved",
+                                $"m_SplatDatabase.m_AlphaTextures[{i}]",
+                                $"TerrainData '{safeName}' references stripped or missing alphamap Texture2D (fileID={alphaPtr.m_FileID}, pathID={alphaPtr.m_PathID}); emitted {{fileID: 0}}.");
+                        }
                     }
                 }
             }
         }
 
-        // Register detail prototype textures
+        // Register detail prototype textures and detail/tree prototype prefabs
         var detailDb = terrainData.m_DetailDatabase;
-        if (state.Options.ExportTextures && detailDb?.m_DetailPrototypes is { Count: > 0 })
+        if (detailDb?.m_DetailPrototypes is { Count: > 0 })
         {
             for (int i = 0; i < detailDb.m_DetailPrototypes.Count; i++)
             {
                 var proto = detailDb.m_DetailPrototypes[i];
-                var tex = proto != null ? ResolveTerrainTexture2D(proto.prototypeTexture, state) : null;
-                asset.DetailPrototypeTextures.Add(tex != null ? RegisterTextureAsset(tex, isNormalMap: false, state, isLinear: false) : null);
+                if (state.Options.ExportTextures)
+                {
+                    var tex = proto != null ? ResolveTerrainTexture2D(proto.prototypeTexture, state) : null;
+                    asset.DetailPrototypeTextures.Add(tex != null ? RegisterTextureAsset(tex, isNormalMap: false, state, isLinear: false) : null);
+                }
+
+                if (proto?.prototype != null && !proto.prototype.IsNull)
+                {
+                    RegisterTerrainPrototypePrefab(terrainData.assetsFile, proto.prototype, $"DetailPrototype_{i}", terrainData, safeName, state);
+                }
             }
         }
+
+        if (detailDb?.m_TreePrototypes is { Count: > 0 })
+        {
+            for (int i = 0; i < detailDb.m_TreePrototypes.Count; i++)
+            {
+                var treeProto = detailDb.m_TreePrototypes[i];
+                if (treeProto?.prefab != null && !treeProto.prefab.IsNull)
+                {
+                    RegisterTerrainPrototypePrefab(terrainData.assetsFile, treeProto.prefab, $"TreePrototype_{i}", terrainData, safeName, state);
+                }
+            }
+        }
+
+        static string tdNameForDiag(TerrainData td, string fallback) => string.IsNullOrWhiteSpace(td.m_Name) ? fallback : td.m_Name;
 
         state.NativeTerrainsByRef[terrainData] = asset;
         if (terrainData.m_PathID != 0)
@@ -434,7 +480,7 @@ public sealed partial class UnityProjectExporterService
             if (state.Options.ExportTextures && td.m_Heightmap.m_Holes is { Length: > 0 } holesBytes)
             {
                 int holesSide = Math.Max(1, td.m_Heightmap.EffectiveWidth - 1);
-                if ((long)holesSide * holesSide <= holesBytes.Length && holesSide <= 4096)
+                if (holesSide > 0 && (long)holesSide * holesSide <= holesBytes.Length)
                 {
                     var holesGuid = ComputeUnityAssetGuid("terrain-holes", td.assetsFile?.fileName, td.m_PathID, asset.SafeName + "_Holes");
                     var holesPngPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(texturesDir, asset.SafeName + "_Holes.png"));
@@ -705,7 +751,9 @@ public sealed partial class UnityProjectExporterService
                 var dp = detailDb.m_DetailPrototypes[i];
                 var dpTex = i < asset.DetailPrototypeTextures.Count ? asset.DetailPrototypeTextures[i] : null;
                 sw.WriteLine("    - serializedVersion: 2");
-                sw.WriteLine("      prototype: {fileID: 0}");
+                sw.Write("      prototype: ");
+                WriteTreePrototypePrefabRef(sw, td.assetsFile, dp.prototype, state);
+                sw.WriteLine();
                 WriteTexture2DAssetRefLine(sw, "      prototypeTexture: ", dpTex);
                 sw.Write("      minWidth: "); WriteFloat(sw, dp.minWidth, 1f); sw.WriteLine();
                 sw.Write("      maxWidth: "); WriteFloat(sw, dp.maxWidth, 2f); sw.WriteLine();
@@ -733,8 +781,11 @@ public sealed partial class UnityProjectExporterService
             }
         }
 
+        int patchSamples = detailDb.m_PatchSamples > 0 ? detailDb.m_PatchSamples : 16;
+        int detailResolution = detailDb.m_PatchCount > 0 ? detailDb.m_PatchCount * patchSamples : 0;
         sw.Write("    m_PatchCount: "); WriteInvariant(sw, detailDb.m_PatchCount); sw.WriteLine();
-        sw.Write("    m_PatchSamples: "); WriteInvariant(sw, detailDb.m_PatchSamples > 0 ? detailDb.m_PatchSamples : 16); sw.WriteLine();
+        sw.Write("    m_PatchSamples: "); WriteInvariant(sw, patchSamples); sw.WriteLine();
+        sw.Write("    m_DetailResolution: "); WriteInvariant(sw, detailResolution); sw.WriteLine();
         sw.Write("    WavingGrassTint: {r: "); WriteFloat(sw, detailDb.WavingGrassTint.R);
         sw.Write(", g: "); WriteFloat(sw, detailDb.WavingGrassTint.G);
         sw.Write(", b: "); WriteFloat(sw, detailDb.WavingGrassTint.B);
@@ -810,7 +861,8 @@ public sealed partial class UnityProjectExporterService
 
         sw.Write("    m_Holes:");
         WriteRawBytesHexStreaming(sw, hm.m_Holes, cancellationToken);
-        sw.WriteLine("    m_HolesLOD: ");
+        sw.Write("    m_HolesLOD:");
+        WriteTerrainHolesLodHexStreaming(sw, hm.m_Holes, Math.Max(0, width - 1), cancellationToken);
         sw.Write("    m_EnableHolesTextureCompression: ");
         sw.WriteLine(hm.m_EnableHolesTextureCompression ? "1" : "0");
         sw.WriteLine("    m_PrecomputedError: []");
@@ -818,6 +870,7 @@ public sealed partial class UnityProjectExporterService
         sw.Write("    m_Resolution: "); WriteInvariant(sw, resolution); sw.WriteLine();
         sw.Write("    m_HeightmapResolution: "); WriteInvariant(sw, resolution); sw.WriteLine();
         sw.Write("    m_Levels: "); WriteInvariant(sw, levels); sw.WriteLine();
+        sw.Write("    m_Thickness: "); WriteFloat(sw, hm.m_Thickness, 1f); sw.WriteLine();
         sw.Write("    m_Scale: {x: ");
         WriteFloat(sw, hm.m_Scale.X, 1f);
         sw.Write(", y: ");
@@ -907,6 +960,164 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
     }
 
+    private static void RegisterTerrainPrototypePrefab(
+        SerializedFile? ownerFile,
+        PPtr<GameObject> prefabPtr,
+        string fieldLabel,
+        TerrainData terrainData,
+        string safeTerrainName,
+        ExportState state)
+    {
+        if (TryLookupLocalFileId(ownerFile, prefabPtr.m_FileID, prefabPtr.m_PathID, state, out _))
+        {
+            return;
+        }
+
+        var sfName = ResolvePPtrFileName(ownerFile, prefabPtr.m_FileID);
+        var key = (sfName, prefabPtr.m_PathID);
+        if (state.PrefabAssetGuidsByKey.ContainsKey(key))
+        {
+            return;
+        }
+
+        GameObject? resolvedGo = null;
+        if (!prefabPtr.TryGet(out resolvedGo) && ownerFile != null)
+        {
+            resolvedGo = ResolveExternalOrLocalObject(ownerFile, prefabPtr.m_FileID, prefabPtr.m_PathID, state) as GameObject;
+        }
+
+        if (resolvedGo != null)
+        {
+            var prefabSafeName = SanitizeFileName(resolvedGo.m_Name, $"{safeTerrainName}_{fieldLabel}");
+            var guid = ComputeUnityAssetGuid("terrain-prefab", resolvedGo.assetsFile?.fileName ?? sfName, resolvedGo.m_PathID, prefabSafeName);
+            state.PrefabAssetGuidsByKey[key] = guid;
+            state.PrefabAssetGuidsByKey[(resolvedGo.assetsFile?.fileName ?? string.Empty, resolvedGo.m_PathID)] = guid;
+
+            bool alreadyQueued = false;
+            for (int i = 0; i < state.NestedBasePrefabsToExport.Count; i++)
+            {
+                if (ReferenceEquals(state.NestedBasePrefabsToExport[i].Root, resolvedGo))
+                {
+                    alreadyQueued = true;
+                    break;
+                }
+            }
+            if (!alreadyQueued)
+            {
+                state.NestedBasePrefabsToExport.Add((resolvedGo, guid, prefabSafeName));
+            }
+            return;
+        }
+
+        state.RecordAssetPartial(
+            "TerrainData",
+            string.IsNullOrWhiteSpace(terrainData.m_Name) ? safeTerrainName : terrainData.m_Name,
+            terrainData.assetsFile?.fileName,
+            terrainData.m_PathID,
+            "TerrainPrototypePrefabUnresolved",
+            fieldLabel,
+            $"TerrainData '{safeTerrainName}' references stripped or missing prefab on '{fieldLabel}' (fileID={prefabPtr.m_FileID}, pathID={prefabPtr.m_PathID}); emitted {{fileID: 0}}.");
+    }
+
+    private static void WriteTerrainHolesLodHexStreaming(
+        StreamWriter sw,
+        byte[]? holes,
+        int holesSide,
+        CancellationToken cancellationToken)
+    {
+        // Stream Unity m_HolesLOD downsampled mip chain (holesSide/2 down to 1x1) using pooled ping-pong rows.
+        if (holes == null || holes.Length == 0 || holesSide < 2 || (long)holesSide * holesSide > holes.Length)
+        {
+            sw.WriteLine(" ");
+            return;
+        }
+
+        sw.Write(' ');
+        var pool = System.Buffers.ArrayPool<byte>.Shared;
+        int firstLodSide = holesSide / 2;
+        int curLen = checked(firstLodSide * firstLodSide);
+        byte[] curBuf = pool.Rent(curLen);
+        byte[]? nextBuf = null;
+        Span<char> hexBuf = stackalloc char[TerrainHexChunkBytes * 2];
+        var hex = LowerHexDigits;
+
+        try
+        {
+            // First LOD mip directly from source m_Holes
+            for (int y = 0; y < firstLodSide; y++)
+            {
+                if ((y & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
+                int r0 = (y * 2) * holesSide;
+                int r1 = r0 + holesSide;
+                int dstRow = y * firstLodSide;
+                for (int x = 0; x < firstLodSide; x++)
+                {
+                    int sx = x * 2;
+                    curBuf[dstRow + x] = (holes[r0 + sx] | holes[r0 + sx + 1] | holes[r1 + sx] | holes[r1 + sx + 1]) != 0
+                        ? (byte)1
+                        : (byte)0;
+                }
+            }
+
+            int lodSide = firstLodSide;
+            while (lodSide >= 1)
+            {
+                int count = lodSide * lodSide;
+                for (int offset = 0; offset < count; offset += TerrainHexChunkBytes)
+                {
+                    if ((offset & 0x7FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
+                    int chunk = Math.Min(TerrainHexChunkBytes, count - offset);
+                    int dst = 0;
+                    for (int j = 0; j < chunk; j++)
+                    {
+                        byte b = curBuf[offset + j];
+                        hexBuf[dst++] = hex[b >> 4];
+                        hexBuf[dst++] = hex[b & 0xF];
+                    }
+                    sw.Write(hexBuf[..dst]);
+                }
+
+                if (lodSide == 1)
+                {
+                    break;
+                }
+
+                int nextSide = Math.Max(1, lodSide / 2);
+                int nextCount = nextSide * nextSide;
+                if (nextBuf == null || nextBuf.Length < nextCount)
+                {
+                    if (nextBuf != null) pool.Return(nextBuf);
+                    nextBuf = pool.Rent(nextCount);
+                }
+
+                for (int y = 0; y < nextSide; y++)
+                {
+                    int r0 = (y * 2) * lodSide;
+                    int r1 = Math.Min(lodSide - 1, y * 2 + 1) * lodSide;
+                    int dstRow = y * nextSide;
+                    for (int x = 0; x < nextSide; x++)
+                    {
+                        int sx0 = x * 2;
+                        int sx1 = Math.Min(lodSide - 1, sx0 + 1);
+                        nextBuf[dstRow + x] = (curBuf[r0 + sx0] | curBuf[r0 + sx1] | curBuf[r1 + sx0] | curBuf[r1 + sx1]) != 0
+                            ? (byte)1
+                            : (byte)0;
+                    }
+                }
+
+                (curBuf, nextBuf) = (nextBuf, curBuf);
+                lodSide = nextSide;
+            }
+        }
+        finally
+        {
+            pool.Return(curBuf);
+            if (nextBuf != null) pool.Return(nextBuf);
+        }
+
+        sw.WriteLine();
+    }
+
     private static void WriteTreePrototypePrefabRef(StreamWriter sw, SerializedFile? ownerFile, PPtr<GameObject>? prefabPtr, ExportState state)
     {
         if (prefabPtr == null || prefabPtr.IsNull)
@@ -986,9 +1197,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("  assetBundleVariant: ");
     }
 
-    // =========================================================================
     // Native Unity Scene YAML Writers: Terrain (218) & TerrainCollider (154)
-    // =========================================================================
 
     private static void WriteNativeTerrainComponentYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
     {

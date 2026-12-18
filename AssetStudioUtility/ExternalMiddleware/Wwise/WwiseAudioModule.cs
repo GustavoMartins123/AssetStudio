@@ -31,7 +31,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             "WWISE_IMA_ADPCM",
             "WWISE_XBOX_IMA_ADPCM",
             "Wwise/MS-ADPCM",
-            "WWISE_VORBIS"
+            "WWISE_VORBIS",
+            "WWISE_OPUS_WEM",
+            "WWISE_OPUS_NX",
+            "WWISE_OPUS"
         };
 
         private readonly DefaultExternalResourcePreviewer _previewer;
@@ -51,7 +54,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             LicenseSpdx: "MIT",
             Redistributable: true,
             RequiresExternalSdk: false,
-            Notes: "Pure-C# managed streaming Wwise SoundBank (.bnk) and WEM (.wem) parser with PCM/IEEE-Float/IMA-ADPCM (0x0002/0x0011/0x0069/0x8311) WAV decoding and unencrypted Wwise Vorbis (0xFFFF) Ogg Vorbis reconstruction (BSD-3-Clause codebook tables); metadata-only inspection for Opus/XMA without proprietary Wwise SDK or native libraries.",
+            Notes: "Pure-C# managed streaming Wwise SoundBank (.bnk) and WEM (.wem) parser with PCM/IEEE-Float/IMA-ADPCM WAV decoding, Wwise Vorbis (0xFFFF) Ogg Vorbis reconstruction, Wwise Opus (0x3039/0x3040/0x3041) lossless RFC 7845 OggOpus (.opus) repacking, and Wwise XMA/XMA2 (0x0165/0x0166) 2048-byte packet parsing and lossless RIFF-XMA2 (.xma) container extraction without proprietary SDKs or native libraries.",
             UsesNativeCode: false);
 
         public ExternalModuleCapability Capabilities =>
@@ -393,6 +396,23 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     streamMeta["formatTag"] = $"0x{wem.FormatTag:X4}";
                     if (wem.HasVorbChunk) streamMeta["hasVorbChunk"] = "true";
                     if (wem.HasAkdChunk) streamMeta["hasAkdChunk"] = "true";
+                    if (wem.HasSeekChunk) streamMeta["hasSeekChunk"] = "true";
+                    if (wem.HasXma2Chunk) streamMeta["hasXma2Chunk"] = "true";
+                    if (WwiseOpusExtractor.IsOpusFormatTag(wem.FormatTag))
+                    {
+                        streamMeta["opusFraming"] = wem.OpusFraming.ToString();
+                        streamMeta["opusPreSkip"] = wem.OpusPreSkip.ToString(CultureInfo.InvariantCulture);
+                        streamMeta["opusPacketCount"] = wem.OpusPacketCount.ToString(CultureInfo.InvariantCulture);
+                    }
+                    else if (WwiseXma2Extractor.IsXmaFormatTag(wem.FormatTag) || wem.HasXma2Chunk)
+                    {
+                        streamMeta["xma2NumStreams"] = wem.Xma2NumStreams.ToString(CultureInfo.InvariantCulture);
+                        streamMeta["xma2BytesPerBlock"] = wem.Xma2BytesPerBlock.ToString(CultureInfo.InvariantCulture);
+                        streamMeta["xma2BlockCount"] = wem.Xma2BlockCount.ToString(CultureInfo.InvariantCulture);
+                        streamMeta["xma2PacketCount"] = wem.Xma2PacketCount.ToString(CultureInfo.InvariantCulture);
+                        streamMeta["xma2EncoderVersion"] = wem.Xma2EncoderVersion.ToString(CultureInfo.InvariantCulture);
+                        streamMeta["xma2ContainerExtractable"] = "true";
+                    }
                 }
 
                 streams.Add(new ExternalStreamDescriptor
@@ -544,6 +564,23 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             if (wem.HasVorbChunk) streamMeta["hasVorbChunk"] = "true";
             if (wem.HasJunkChunk) streamMeta["hasJunkChunk"] = "true";
             if (wem.HasAkdChunk) streamMeta["hasAkdChunk"] = "true";
+            if (wem.HasSeekChunk) streamMeta["hasSeekChunk"] = "true";
+            if (wem.HasXma2Chunk) streamMeta["hasXma2Chunk"] = "true";
+            if (WwiseOpusExtractor.IsOpusFormatTag(wem.FormatTag))
+            {
+                streamMeta["opusFraming"] = wem.OpusFraming.ToString();
+                streamMeta["opusPreSkip"] = wem.OpusPreSkip.ToString(CultureInfo.InvariantCulture);
+                streamMeta["opusPacketCount"] = wem.OpusPacketCount.ToString(CultureInfo.InvariantCulture);
+            }
+            else if (WwiseXma2Extractor.IsXmaFormatTag(wem.FormatTag) || wem.HasXma2Chunk)
+            {
+                streamMeta["xma2NumStreams"] = wem.Xma2NumStreams.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2BytesPerBlock"] = wem.Xma2BytesPerBlock.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2BlockCount"] = wem.Xma2BlockCount.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2PacketCount"] = wem.Xma2PacketCount.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2EncoderVersion"] = wem.Xma2EncoderVersion.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2ContainerExtractable"] = "true";
+            }
 
             var streamDesc = new ExternalStreamDescriptor
             {
@@ -853,7 +890,13 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     continue;
                 }
 
-                if (!stream.IsDecodable || !_module.CanDecodeCodec(stream.Codec))
+                bool isXmaContainerExtractable = (stream.Codec.Equals("XMA", StringComparison.OrdinalIgnoreCase)
+                    || stream.Codec.Equals("XMA2", StringComparison.OrdinalIgnoreCase))
+                    && stream.Metadata != null
+                    && stream.Metadata.TryGetValue("xma2ContainerExtractable", out string? xmaFlag)
+                    && xmaFlag.Equals("true", StringComparison.OrdinalIgnoreCase);
+
+                if (!isXmaContainerExtractable && (!stream.IsDecodable || !_module.CanDecodeCodec(stream.Codec)))
                 {
                     string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
                         ? stream.UnsupportedReason
@@ -919,7 +962,12 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
                     using var wemSubStream = new SubStream(activeSourceStream, wemOffset, wemLength, leaveOpen: true);
                     var wemInfo = WwiseWemParser.Parse(wemSubStream, limits, cancellationToken);
-                    string ext = wemInfo.Codec == WwiseWemCodec.Vorbis ? ".ogg" : ".wav";
+                    bool isXmaExport = WwiseXma2Extractor.IsXmaFormatTag(wemInfo.FormatTag) || wemInfo.HasXma2Chunk;
+                    string ext = isXmaExport
+                        ? ".xma"
+                        : (WwiseOpusExtractor.IsOpusFormatTag(wemInfo.FormatTag)
+                            ? ".opus"
+                            : (wemInfo.Codec == WwiseWemCodec.Vorbis ? ".ogg" : ".wav"));
                     string rawStem = !string.IsNullOrWhiteSpace(stream.Name)
                         ? stream.Name
                         : (!string.IsNullOrWhiteSpace(stream.Id) ? stream.Id : $"stream_{i:D4}");
@@ -932,13 +980,37 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     try
                     {
                         using var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024);
-                        decodeRes = WwiseWemParser.DecodeToStream(
-                            wemSubStream,
-                            outFs,
-                            wemInfo,
-                            maxDurationSeconds: 0.0,
-                            injectSmplLoopChunk: options.InjectWavSmplLoopChunk,
-                            cancellationToken: cancellationToken);
+                        if (isXmaExport)
+                        {
+                            var xmaOut = WwiseXma2Extractor.ExtractToRiffXma2Stream(wemSubStream, outFs, cancellationToken);
+                            decodeRes = new WwiseStreamDecodeResult
+                            {
+                                Success = xmaOut.Success,
+                                OutputExtension = ".xma",
+                                OutputFormat = "XMA2",
+                                BytesWritten = xmaOut.BytesWritten,
+                                DurationSeconds = xmaOut.DurationSeconds,
+                                Diagnostic = xmaOut.Diagnostic
+                            };
+                            if (xmaOut.Success)
+                            {
+                                diagnostics.Add(new ExternalDiagnostic(
+                                    "WWISE_XMA2_CONTAINER_ONLY",
+                                    ExternalDiagnosticSeverity.Info,
+                                    xmaOut.Diagnostic ?? "Extracted lossless canonical RIFF-XMA2 container without managed PCM decode.",
+                                    stream.Id));
+                            }
+                        }
+                        else
+                        {
+                            decodeRes = WwiseWemParser.DecodeToStream(
+                                wemSubStream,
+                                outFs,
+                                wemInfo,
+                                maxDurationSeconds: 0.0,
+                                injectSmplLoopChunk: options.InjectWavSmplLoopChunk,
+                                cancellationToken: cancellationToken);
+                        }
                     }
                     catch
                     {
