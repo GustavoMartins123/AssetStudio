@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
@@ -13,7 +14,8 @@ internal enum Scene3DShaderPresentationPath
     Unspecified = 0,
     D3D11AngleZeroCopy = 1,
     VulkanZeroCopy = 2,
-    CpuReadbackRingFallback = 3
+    CpuReadbackRingFallback = 3,
+    OpenGlSharedTexture = 4
 }
 
 internal sealed record Scene3DShaderWorkerPresentationStats(
@@ -69,6 +71,15 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         _activePresentationPath = enableSharedPresent
             ? Scene3DShaderPresentationPath.D3D11AngleZeroCopy
             : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
+    }
+
+    internal OpenGlOffscreenContext.Viewport? OpenGlViewport { get; }
+
+    internal Scene3DShaderViewWorker(OpenGlOffscreenContext.Viewport viewport)
+        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(new OpenGlPreviewDevice(viewport), enableSharedPresent: true))
+    {
+        OpenGlViewport = viewport;
+        _activePresentationPath = Scene3DShaderPresentationPath.OpenGlSharedTexture;
     }
 
     internal static Scene3DShaderViewWorker CreateForVulkan(

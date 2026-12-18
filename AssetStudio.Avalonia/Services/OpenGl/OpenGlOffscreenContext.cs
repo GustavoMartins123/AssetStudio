@@ -85,6 +85,11 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             throw new PlatformNotSupportedException("Offscreen OpenGL shader preview context supports Linux (EGL/GLX), macOS (CGL), and Windows (WGL).");
         }
 
+        return Initialize(platform);
+    }
+
+    private static OpenGlOffscreenContext Initialize(IPlatformContext platform)
+    {
         try
         {
             platform.MakeCurrent();
@@ -104,6 +109,77 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             platform.Dispose();
             throw;
         }
+    }
+
+    // Captured only while the viewport is current. A new instance identifies a new
+    // share group even if the driver reuses a native context handle after a reset.
+    internal sealed class Viewport : IDisposable
+    {
+        private Func<IPlatformContext>? _create;
+        private readonly object _sync = new();
+        internal readonly GlSyncCommands Gl;
+
+        private Viewport(Func<IPlatformContext> create, Func<string, nint> getProcAddress)
+        {
+            _create = create;
+            Gl = new GlSyncCommands(getProcAddress);
+        }
+
+        internal static Viewport Capture(Func<string, nint> getProcAddress)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                return new Viewport(WindowsWglContext.CaptureFactory(), getProcAddress);
+            }
+            if (OperatingSystem.IsMacOS())
+            {
+                nint context = MacOsCglContext.QueryCurrentContext();
+                if (context != 0)
+                    return new Viewport(() => MacOsCglContext.Create(false, context), getProcAddress);
+            }
+            if (OperatingSystem.IsLinux())
+            {
+                nint glx = GlxCurrentContext();
+                if (glx != 0)
+                {
+                    nint display = GlxCurrentDisplay();
+                    if (display == 0) throw new InvalidOperationException("The GLX viewport has no display.");
+                    return new Viewport(() => LinuxGlxContext.Create(display, glx), getProcAddress);
+                }
+                nint egl = EglCurrentContext();
+                nint eglDisplay = EglCurrentDisplay();
+                if (egl != 0 && eglDisplay != 0)
+                    return new Viewport(() => LinuxEglContext.Create(false, eglDisplay, egl), getProcAddress);
+            }
+            throw new PlatformNotSupportedException("The viewport has no current desktop OpenGL context.");
+        }
+
+        internal bool IsActive => Volatile.Read(ref _create) != null;
+
+        internal OpenGlOffscreenContext CreateShared()
+        {
+            IPlatformContext platform;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_create == null, this);
+                platform = _create();
+            }
+            return Initialize(platform);
+        }
+
+        public void Dispose()
+        {
+            lock (_sync) Volatile.Write(ref _create, null);
+        }
+
+        [DllImport("libGL.so.1", EntryPoint = "glXGetCurrentContext")]
+        private static extern nint GlxCurrentContext();
+        [DllImport("libGL.so.1", EntryPoint = "glXGetCurrentDisplay")]
+        private static extern nint GlxCurrentDisplay();
+        [DllImport("libEGL.so.1", EntryPoint = "eglGetCurrentContext")]
+        private static extern nint EglCurrentContext();
+        [DllImport("libEGL.so.1", EntryPoint = "eglGetCurrentDisplay")]
+        private static extern nint EglCurrentDisplay();
     }
 
     internal static bool IsAvailable(out string? reason)
@@ -534,7 +610,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
         }
 
-        internal static LinuxEglContext Create(bool preferSoftware)
+        internal static LinuxEglContext Create(bool preferSoftware, nint sharedDisplay = 0, nint share = 0)
         {
             lock (s_eglLock)
             {
@@ -590,7 +666,9 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 try
                 {
                     string clientExts = ReadUtf8(eglQueryString(0, EGL_EXTENSIONS));
-                    var candidates = BuildDisplayCandidates(
+                    List<(nint Display, string Label)> candidates = share != 0
+                        ? [(sharedDisplay, "EGL shared")]
+                        : BuildDisplayCandidates(
                         preferSoftware, clientExts,
                         eglGetDisplay, eglGetPlatformDisplay, eglGetPlatformDisplayExt,
                         eglQueryDevicesExt, eglQueryDeviceStringExt);
@@ -603,7 +681,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                             continue;
                         }
 
-                        if (!s_initializedDisplays.Contains(display))
+                        if (share == 0 && !s_initializedDisplays.Contains(display))
                         {
                             int major = 0, minor = 0;
                             if (eglInitialize(display, &major, &minor) == EGL_FALSE)
@@ -653,7 +731,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                             {
                                 ctxAttribs[1] = reqMaj;
                                 ctxAttribs[3] = reqMin;
-                                context = eglCreateContext(display, config, 0, ctxAttribs);
+                                context = eglCreateContext(display, config, share, ctxAttribs);
                                 if (context != 0)
                                 {
                                     break;
@@ -1015,7 +1093,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
         }
 
-        internal static LinuxGlxContext Create()
+        internal static LinuxGlxContext Create(nint sharedDisplay = 0, nint share = 0)
         {
             nint x11Lib;
             nint glLib;
@@ -1062,7 +1140,8 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 }
                 var glXGetProcAddress = (delegate* unmanaged<byte*, nint>)getProcPtr;
 
-                display = xOpenDisplay(null);
+                display = share != 0 ? sharedDisplay : xOpenDisplay(null);
+                if (share != 0) xCloseDisplay = null; // The viewport owns the X11 connection.
                 if (display == 0)
                 {
                     throw new InvalidOperationException("XOpenDisplay returned null (no X11 DISPLAY available).");
@@ -1130,7 +1209,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                             s_x11ErrorOccurred = 0;
                             ctxAttribs[1] = reqMaj;
                             ctxAttribs[3] = reqMin;
-                            context = glXCreateContextAttribsARB(display, fbConfig, 0, 1, ctxAttribs);
+                            context = glXCreateContextAttribsARB(display, fbConfig, share, 1, ctxAttribs);
                             xSync(display, 0);
                             if (context != 0 && s_x11ErrorOccurred == 0)
                             {
@@ -1250,7 +1329,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             }
             if (_context != 0) _glXDestroyContext(_display, _context);
             if (_pbuffer != 0) _glXDestroyPbuffer(_display, _pbuffer);
-            if (_display != 0) _xCloseDisplay(_display);
+            if (_display != 0 && _xCloseDisplay != null) _xCloseDisplay(_display);
         }
     }
 
@@ -1466,7 +1545,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             return err.ToString();
         }
 
-        internal static MacOsCglContext Create(bool preferSoftware)
+        internal static MacOsCglContext Create(bool preferSoftware, nint share = 0)
         {
             var (glLib, glDylib) = LoadMacOsOpenGlLibraries();
 
@@ -1506,7 +1585,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             nint context = 0;
             try
             {
-                int err = cglCreateContext(pixelFormat, 0, &context);
+                int err = cglCreateContext(pixelFormat, share, &context);
                 if (err != 0 || context == 0)
                 {
                     throw new InvalidOperationException(
@@ -1623,7 +1702,17 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             _hglrc = hglrc;
         }
 
-        internal static WindowsWglContext Create()
+        internal static Func<IPlatformContext> CaptureFactory()
+        {
+            nint context = WglGetCurrentContext();
+            nint dc = WglGetCurrentDC();
+            int pixelFormat = dc == 0 ? 0 : GetPixelFormat(dc);
+            if (context == 0 || pixelFormat == 0)
+                throw new PlatformNotSupportedException("The viewport requires a current WGL context and pixel format.");
+            return () => Create(context, pixelFormat);
+        }
+
+        internal static WindowsWglContext Create(nint share = 0, int sharedPixelFormat = 0)
         {
             nint opengl32Lib;
             lock (s_wglLock)
@@ -1665,7 +1754,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                     StencilBits = 8
                 };
 
-                int pixelFormat = ChoosePixelFormat(hdc, ref pfd);
+                int pixelFormat = share != 0 ? sharedPixelFormat : ChoosePixelFormat(hdc, ref pfd);
                 if (pixelFormat == 0 || !SetPixelFormat(hdc, pixelFormat, ref pfd))
                 {
                     throw new InvalidOperationException("ChoosePixelFormat/SetPixelFormat failed for offscreen WGL context.");
@@ -1698,13 +1787,16 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                     {
                         attribs[1] = reqMaj;
                         attribs[3] = reqMin;
-                        coreRc = createContextAttribs(hdc, 0, attribs);
+                        coreRc = createContextAttribs(hdc, share, attribs);
                         if (coreRc != 0)
                         {
                             break;
                         }
                     }
                 }
+
+                if (share != 0 && coreRc == 0)
+                    throw new PlatformNotSupportedException("WGL could not create a shared OpenGL 4.1+ context.");
 
                 nint finalRc;
                 if (coreRc != 0)
@@ -1870,6 +1962,10 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         [DllImport("gdi32.dll", ExactSpelling = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int ChoosePixelFormat(nint hdc, ref PixelFormatDescriptor pfd);
+
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int GetPixelFormat(nint hdc);
 
         [DllImport("gdi32.dll", ExactSpelling = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

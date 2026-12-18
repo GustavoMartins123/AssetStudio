@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.OpenGl;
 using Avalonia.OpenGL;
 using OpenTK;
 using OpenTK.Graphics.OpenGL;
@@ -686,6 +687,7 @@ void main()
         private int _angleZeroCopyLastFailedHeight;
 
         public long? PreferredD3D11AdapterLuid => _preferredD3D11AdapterLuid;
+        internal OpenGlOffscreenContext.Viewport? SharedOpenGlViewport { get; private set; }
         public bool SupportsZeroCopyD3D11Interop => !_angleZeroCopyRuntimeDisabled && _d3d11AngleInterop?.IsAvailable == true;
 
         protected override void OnOpenGlInit(GlInterface gl)
@@ -697,6 +699,12 @@ void main()
                 var version = gl.ContextInfo?.Version;
                 isGles = version.HasValue && version.Value.Type == GlProfileType.OpenGLES;
                 DisposeD3D11AngleInterop();
+                if (ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
+                {
+                    if (isGles)
+                        throw new PlatformNotSupportedException("The OpenGL scene backend requires a desktop OpenGL viewport.");
+                    SharedOpenGlViewport = OpenGlOffscreenContext.Viewport.Capture(gl.GetProcAddress);
+                }
             if (ShaderPreviewRendererFactory.IsExplicitVulkanRequested)
             {
                 if (!InitializeVulkanZeroCopyInterop(gl, eglDisplay: 0))
@@ -869,7 +877,7 @@ void main()
                     RequestNextFrameRendering();
                 }
 
-                if (SupportsZeroCopyD3D11Interop)
+                if (SupportsZeroCopyD3D11Interop || SharedOpenGlViewport != null)
                 {
                     MarkSceneShaderDirty();
                     SceneShaderLiveUpdateRequested?.Invoke();
@@ -877,12 +885,26 @@ void main()
             }
             catch (Exception ex)
             {
+                ReleaseSharedOpenGlViewport();
                 GpuErrorOccurred?.Invoke($"OpenGL initialization failed: {ex.Message}");
             }
         }
 
+        private void ReleaseSharedOpenGlViewport()
+        {
+            SharedOpenGlViewport?.Dispose();
+            SharedOpenGlViewport = null;
+        }
+
+        protected override void OnOpenGlLost()
+        {
+            ReleaseSharedOpenGlViewport();
+            base.OnOpenGlLost();
+        }
+
         protected override void OnOpenGlDeinit(GlInterface gl)
         {
+            ReleaseSharedOpenGlViewport();
             try
             {
                 DeleteMaterialShaderFrame();

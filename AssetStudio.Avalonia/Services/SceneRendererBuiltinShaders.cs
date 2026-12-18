@@ -750,6 +750,8 @@ internal static class SceneRendererBuiltinShaders
     public const int FallbackLightmapSlot = 6;
     public const int FallbackLightmapDirSlot = 7;
     public const int FallbackShadowMaskSlot = 8;
+    public const int HdrpFgdSlot = 9;
+    public const int HdrpReflectionSlot = 11;
     public const int FallbackLinearSamplerSlot = 0;
     public const int FallbackShadowCmpSamplerSlot = 1;
     public const int FallbackLinearClampSamplerSlot = 2;
@@ -2492,6 +2494,10 @@ TextureCube  SpecCube0          : register(t5);
 Texture2D    LightmapTex        : register(t6);
 Texture2D    LightmapDirTex     : register(t7);
 Texture2D    ShadowMaskTex      : register(t8);
+#ifdef HDRP_LIT
+Texture2D    PreIntegratedFGD   : register(t9);
+Texture2D    HdrpReflection     : register(t11);
+#endif
 
 SamplerState           LinearSampler      : register(s0);
 SamplerComparisonState ShadowCmpSampler   : register(s1);
@@ -2605,7 +2611,7 @@ float Pow5(float x)
 }
 
 float3 EvaluateDirectPbr(float3 N, float3 V, float3 L, float3 lightColor, float3 diffuseColor, float3 f0,
-                         float perceptualRoughness, float roughness, float NdotV)
+                         float perceptualRoughness, float roughness, float NdotV, float3 energy)
 {
     float NdotL = saturate(dot(N, L));
     if (NdotL <= 0.0)
@@ -2616,6 +2622,19 @@ float3 EvaluateDirectPbr(float3 N, float3 V, float3 L, float3 lightColor, float3
     float3 H = L + V;
     float hLenSq = dot(H, H);
     float a2 = roughness * roughness;
+#ifdef HDRP_LIT
+    H *= rsqrt(max(hLenSq, 1e-8));
+    float nh = saturate(dot(N, H));
+    float lh = saturate(dot(L, H));
+    float3 fresnel = lerp(f0, 1.0, Pow5(1.0 - lh));
+    float d = 1.0 + nh * (nh * a2 - nh);
+    float lambdaV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float lambdaL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    float dv = 0.5 * a2 / max(d * d * (lambdaV + lambdaL), 1.17549435e-38);
+    float scatter = perceptualRoughness * (1.0 + dot(L, V)) - 0.5;
+    float diffuse = (1.0 + scatter * Pow5(1.0 - NdotL)) * (1.0 + scatter * Pow5(1.0 - NdotV)) / 1.03571;
+    return (diffuseColor * diffuse + fresnel * dv * energy) * lightColor * (NdotL * INV_PI);
+#else
     if ((SurfaceFlags & FLAG_BUILTIN_STANDARD) != 0u)
     {
         // Unity Standard (BRDF1, linear): Disney diffuse and Smith's joint GGX approximation.
@@ -2654,6 +2673,7 @@ float3 EvaluateDirectPbr(float3 N, float3 V, float3 L, float3 lightColor, float3
     float3 kd = (1.0 - F) * diffuseColor;
     float3 spec = D * Vis * F;
     return (kd + spec) * lightColor * NdotL;
+#endif
 }
 
 float3 ApplyFog(float3 color, float3 posWS)
@@ -2715,11 +2735,13 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         emission = (emSum > 1e-5) ? (emission * emTex) : emTex;
     }
 
+#ifndef HDRP_LIT
     if ((SurfaceFlags & FLAG_UNLIT) != 0u)
     {
         float3 unlitHdr = ApplyFog(albedo + emission, input.posWS);
         return float4(max(unlitHdr, float3(0.0, 0.0, 0.0)), alpha);
     }
+#endif
 
     float3 toCam = CameraPos.xyz - input.posWS;
     float camDistSq = dot(toCam, toCam);
@@ -2797,6 +2819,12 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     }
     ao = lerp(1.0, ao, saturate(PbrParams.w));
 
+#ifdef HDRP_LIT
+    const bool isWater = false;
+    float perceptualRoughness = 1.0 - smoothness;
+    float roughness = max(perceptualRoughness * perceptualRoughness, 1.0 / 1024.0);
+    float NdotV = max(saturate(dot(N, V)), 1e-4);
+#else
     bool isWater = (SurfaceFlags & FLAG_WATER) != 0u;
     if (isWater)
     {
@@ -2809,6 +2837,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     float roughness = max(perceptualRoughness * perceptualRoughness, 0.002);
     float a2 = roughness * roughness;
     float NdotV = builtIn ? abs(dot(N, V)) : max(dot(N, V), 1e-4);
+#endif
 
     // Main directional light & shadow attenuation
     float3 mainL = MainLightDir.xyz;
@@ -2854,6 +2883,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         indirectDiffuse = EvaluateAmbientSH(N);
     }
 
+#ifndef HDRP_LIT
     // Toon shading path
     if ((SurfaceFlags & FLAG_TOON) != 0u)
     {
@@ -2900,17 +2930,26 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         toonHdr = ApplyFog(toonHdr, input.posWS);
         return float4(max(toonHdr, float3(0.0, 0.0, 0.0)), alpha);
     }
+#endif
 
     // Standard GGX Cook-Torrance PBR path
     float3 baseF0 = isWater ? float3(0.02, 0.02, 0.02) : float3(0.04, 0.04, 0.04);
     float3 f0 = lerp(baseF0, albedo, metallic);
+#ifdef HDRP_LIT
+    float2 fgdUv = (float2(sqrt(NdotV), perceptualRoughness) * 63.0 + 0.5) / 64.0;
+    float3 fgd = PreIntegratedFGD.SampleLevel(LinearClampSampler, fgdUv, 0.0).rgb;
+    float3 energy = 1.0 + f0 * (rcp(fgd.y) - 1.0);
+    float diffuseWeight = 1.0 - metallic;
+#else
+    float3 energy = 1.0;
     float diffuseWeight = (1.0 - metallic) * (builtIn ? 0.96 : 1.0);
+#endif
     float3 diffuseColor = albedo * diffuseWeight;
 
     float3 direct = float3(0.0, 0.0, 0.0);
     if (dot(mainColor, mainColor) > 1e-8)
     {
-        direct += EvaluateDirectPbr(N, V, mainL, mainColor * mainShadow, diffuseColor, f0, perceptualRoughness, roughness, NdotV);
+        direct += EvaluateDirectPbr(N, V, mainL, mainColor * mainShadow, diffuseColor, f0, perceptualRoughness, roughness, NdotV, energy);
     }
 
     int lightCount = clamp(AdditionalLightCount.x, 0, 16);
@@ -2945,13 +2984,36 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
             atten *= spot * spot;
         }
 
-        direct += EvaluateDirectPbr(N, V, L, max(lc.rgb, float3(0.0, 0.0, 0.0)) * atten, diffuseColor, f0, perceptualRoughness, roughness, NdotV);
+        direct += EvaluateDirectPbr(N, V, L, max(lc.rgb, float3(0.0, 0.0, 0.0)) * atten, diffuseColor, f0, perceptualRoughness, roughness, NdotV, energy);
     }
 
     // Indirect specular IBL from unity_SpecCube0
     float3 R = reflect(-V, N);
+#ifdef HDRP_LIT
+    float p2 = perceptualRoughness * perceptualRoughness;
+    float a = 1.0 - p2;
+    float dominant = (sqrt(a) + p2) * saturate(a * a + a * NdotV * NdotV);
+    R = lerp(lerp(N, R, dominant), R, smoothstep(0.0, 1.0, p2 * p2));
+    float lod = perceptualRoughness * (1.7 - 0.7 * perceptualRoughness);
+    float4 envSample;
+    if (SpecCubeHdr.z > 0.0)
+    {
+        float mip = lod * 6.0;
+        float2 oct = R.xy / (abs(R.x) + abs(R.y) + abs(R.z));
+        if (R.z < 0.0)
+            oct = (1.0 - abs(oct.yx)) * float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+        float padding = SpecCubeHdr.z * exp2(max(mip - 3.0, 0.0));
+        float2 probeUv = 0.5 + 0.5 * oct * (1.0 - padding);
+        envSample = HdrpReflection.SampleLevel(LinearClampSampler, probeUv, mip);
+    }
+    else
+    {
+        envSample = SpecCube0.SampleLevel(LinearClampSampler, R, lod * 5.0);
+    }
+#else
     float mip = perceptualRoughness * (1.7 - 0.7 * perceptualRoughness) * (builtIn ? 6.0 : 5.0);
     float4 envSample = SpecCube0.SampleLevel(LinearClampSampler, R, mip);
+#endif
     float hdrMul = max(SpecCubeHdr.x, 0.0);
     if (SpecCubeHdr.y > 1e-4)
     {
@@ -2959,6 +3021,10 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     }
     float3 envSpec = max(envSample.rgb, float3(0.0, 0.0, 0.0)) * hdrMul;
 
+#ifdef HDRP_LIT
+    indirectDiffuse *= fgd.z + 0.5;
+    float3 indirectSpec = lerp(fgd.xxx, fgd.yyy, f0) * envSpec * energy;
+#else
     float surfaceReduction = 1.0 / (a2 + 1.0);
     float reflectivity = builtIn ? 1.0 - diffuseWeight : max(f0.r, max(f0.g, f0.b));
     float grazingTerm = saturate(smoothness + reflectivity);
@@ -2966,6 +3032,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     float3 fIbl = lerp(f0, float3(grazingTerm, grazingTerm, grazingTerm), fresnelIbl);
 
     float3 indirectSpec = surfaceReduction * fIbl * envSpec;
+#endif
     float3 ambient = (diffuseColor * indirectDiffuse + indirectSpec) * ao;
 
     float3 hdrColor = ambient + direct + emission;

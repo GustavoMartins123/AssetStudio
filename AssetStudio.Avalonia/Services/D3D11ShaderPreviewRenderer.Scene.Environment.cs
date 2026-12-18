@@ -39,9 +39,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             float blendDistance,
             bool boxProjection,
             int importance,
-            bool isHdr,
             int faceSize,
             int mipCount,
+            TextureFormat sourceFormat,
             ShaderPreviewRenderer.GpuTexture cubemap,
             NumericsVector4 hdrLinear,
             NumericsVector4 hdrGamma,
@@ -55,8 +55,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public float BlendDistance { get; } = blendDistance;
             public bool BoxProjection { get; } = boxProjection;
             public int Importance { get; } = importance;
-            public bool IsHdr { get; } = isHdr;
             public int FaceSize { get; } = faceSize;
+            public TextureFormat SourceFormat { get; } = sourceFormat;
+            public GpuTextureHandle HdrpProjection;
+            public long HdrpVisibleRender = -1;
+            public NumericsVector4 HdrpProjectionParams;
             public int MipCount { get; } = mipCount;
             public ShaderPreviewRenderer.GpuTexture Cubemap { get; } = cubemap;
             public NumericsVector4 HdrLinear { get; } = hdrLinear;
@@ -382,9 +385,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         float.IsFinite(probe.BlendDistance) ? MathF.Max(0f, probe.BlendDistance) : 0f,
                         probe.BoxProjection,
                         probe.Importance,
-                        probe.IsHdr,
                         probe.Cubemap.Width,
                         probe.Cubemap.MipCount,
+                        probe.SourceFormat,
                         gpuTex,
                         hdrLinear,
                         hdrGamma,
@@ -1176,6 +1179,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CompiledReflectionProbe? probe1 = null;
             float blendWeight0 = 1f;
 
+            bool hdrpLit = frameCtx.HasHdrpLitDraws && draw.IsFallbackPbr && GetFallbackMaterialByKey(draw.MaterialKey).IsLit;
             if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
             {
                 probe0 = _reflectionProbes[draw.ReflectionProbeIndex];
@@ -1191,7 +1195,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             else if (_reflectionProbes.Count > 0)
             {
-                SelectDualReflectionProbesAtPoint(drawCtx.WorldCenterLH, out probe0, out probe1, out blendWeight0);
+                SelectDualReflectionProbesAtPoint(drawCtx.WorldCenterLH, hdrpLit, out probe0, out probe1, out blendWeight0);
+            }
+
+            if (hdrpLit)
+            {
+                if (probe0 != null && probe0.HdrpVisibleRender == _renderCallSeq)
+                {
+                    if (!probe0.HdrpProjection.IsValid)
+                        throw new InvalidOperationException("HDRP reflection probe was not prepared for this draw.");
+                    drawCtx.SpecCube = new ShaderPreviewRenderer.GpuTexture(probe0.HdrpProjection, _cubemapLinearClampSampler);
+                    drawCtx.SpecCubeHdrFallback = probe0.HdrpProjectionParams;
+                }
+                else
+                {
+                    drawCtx.SpecCube = frameCtx.HdrpSceneReflection;
+                    drawCtx.SpecCubeHdrFallback = frameCtx.HdrpSceneReflectionParams;
+                }
+                return;
             }
 
             if (probe0 != null)
@@ -1262,6 +1283,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void SelectDualReflectionProbesAtPoint(
             NumericsVector3 center,
+            bool hdrpLit,
             out CompiledReflectionProbe? primary,
             out CompiledReflectionProbe? secondary,
             out float primaryBlendWeight)
@@ -1283,6 +1305,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             for (int i = 0; i < _reflectionProbes.Count; i++)
             {
                 var probe = _reflectionProbes[i];
+                if (hdrpLit && probe.HdrpVisibleRender != _renderCallSeq)
+                    continue;
                 var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
                 var point = center;
                 var r = probe.Rotation;

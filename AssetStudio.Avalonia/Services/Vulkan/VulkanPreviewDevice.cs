@@ -45,12 +45,61 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly VulkanContext _context;
     private readonly DeviceDispatch _dev;
     internal string AdapterName => _caps.DeviceName;
+
+    internal PreviewMemoryMetrics CaptureMemoryMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        long buffers = _dummyBuffer == 0 ? 0 : DummyBufferBytes;
+        long mapped = 0;
+        foreach (var buffer in _buffers.Values)
+        {
+            long bytes = checked((long)buffer.AllocatedSize);
+            buffers += bytes;
+            if (buffer.MappedPtr != null) mapped += bytes;
+        }
+        foreach (var buffer in _computeBuffers.Values)
+        {
+            buffers += buffer.ByteSize;
+            if (buffer.MappedPtr != null) mapped += buffer.ByteSize;
+        }
+        foreach (var buffer in _indirectBuffers.Values)
+        {
+            long bytes = (long)buffer.Capacity * IndirectStride;
+            buffers += bytes;
+            if (buffer.MappedPtr != null) mapped += bytes;
+        }
+        foreach (var buffer in _appendBuffers.Values)
+            buffers += (long)buffer.Capacity * buffer.ElementStride + sizeof(uint);
+
+        long textures = _dummyStorageTexture == null ? 0 : TextureBytes(_dummyStorageTexture);
+        foreach (var texture in _dummyTextures.Values) textures += TextureBytes(texture);
+        foreach (var texture in _textures.Values) textures += TextureBytes(texture);
+        foreach (var texture in _deferredDestroyTextures) textures += TextureBytes(texture);
+        long staging = _readbackCapacity;
+        foreach (var slot in _asyncReadbacks)
+        {
+            staging += slot.Capacity;
+            if (slot.TemporaryTextures != null)
+                foreach (var texture in slot.TemporaryTextures) textures += TextureBytes(texture);
+        }
+        return new(buffers, textures, staging, mapped + staging, 0);
+
+        static long TextureBytes(VkTextureResource texture)
+        {
+            var desc = texture.Desc with { IncludeStencil = false };
+            if (texture.Format.UploadTransform != CpuUploadTransform.None)
+                desc = desc with { Format = PreviewTextureFormat.Rgba8Unorm };
+            if (texture.Format.VkFormat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                desc = desc with { Format = PreviewTextureFormat.Depth32Float, IncludeStencil = true };
+            return PreviewMemoryMetrics.EstimateTextureBytes(desc);
+        }
+    }
     internal GpuFrameProfiler? ActiveProfiler
     {
         get => _context.ActiveProfiler;
         set => _context.ActiveProfiler = value;
     }
-    private readonly List<VulkanCommandLane> _recorders = new();
+    private readonly List<VulkanCommandLane>?[] _recordersBySlot = new List<VulkanCommandLane>?[VulkanContext.CommandRingSlots];
     private VulkanCommandLane? _computeLane;
     private List<(ulong Pool, ulong Set)>? _pendingComputeSets;
     private ulong _readbackBuffer, _readbackMemory;
@@ -1998,6 +2047,14 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         return pipe.Stage.Specialization.CanonicalKey;
     }
 
+    private List<VulkanCommandLane> GetRecorders(int count)
+    {
+        var recorders = _recordersBySlot[_context.PrepareCommandSlot()] ??= new();
+        while (recorders.Count < count)
+            recorders.Add(new VulkanCommandLane(_context, secondary: true));
+        return recorders;
+    }
+
     internal void RecordParallelSecondaryRenderPasses(
         nint primaryCmd,
         ulong renderPass,
@@ -2007,14 +2064,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     {
         ArgumentNullException.ThrowIfNull(recordWorker);
         int workers = Math.Max(1, workerCount);
-        while (_recorders.Count < workers)
-        {
-            _recorders.Add(new VulkanCommandLane(_context, secondary: true));
-        }
+        var recorders = GetRecorders(workers);
 
         System.Threading.Tasks.Parallel.For(0, workers, i =>
         {
-            var lane = _recorders[i];
+            var lane = recorders[i];
             lane.Begin(renderPass, framebuffer);
             recordWorker(i, lane.Command);
             lane.End();
@@ -2023,7 +2077,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         nint* commands = stackalloc nint[workers];
         for (int i = 0; i < workers; i++)
         {
-            commands[i] = _recorders[i].Command;
+            commands[i] = recorders[i].Command;
         }
         _dev.CmdExecuteCommands(primaryCmd, (uint)workers, commands);
     }
@@ -3204,14 +3258,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         VkViewport viewport, VkRect2D scissor, ulong[] descriptorSets, ulong renderPass, ulong framebuffer,
         int count, ulong indirectBuffer, ulong indirectOffset)
     {
-        while (_recorders.Count < workers)
-            _recorders.Add(new VulkanCommandLane(_context, secondary: true));
+        var recorders = GetRecorders(workers);
         // Each pool has one writer. Replay in slice order even when workers finish out of order.
         System.Threading.Tasks.Parallel.For(0, workers, i =>
         {
             int first = (int)((long)count * i / workers);
             int end = (int)((long)count * (i + 1) / workers);
-            var lane = _recorders[i];
+            var lane = recorders[i];
             lane.Begin(renderPass, framebuffer);
             RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSets.Length, true, true,
                 end - first, 1, 0, 0, 0, indirectBuffer, indirectOffset + (ulong)first * IndirectStride, 0, 0,
@@ -3219,7 +3272,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             lane.End();
         });
         nint* commands = stackalloc nint[workers];
-        for (int i = 0; i < workers; i++) commands[i] = _recorders[i].Command;
+        for (int i = 0; i < workers; i++) commands[i] = recorders[i].Command;
         _dev.CmdExecuteCommands(primary, (uint)workers, commands);
     }
 
@@ -4472,6 +4525,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         // allocated for other descriptor set indices in this same draw/dispatch.
         if (asyncComputeSets == null)
         {
+            int setOffset = _context.PrepareCommandSlot() * setCount;
             ulong seqBeforeBindless = _batchSeq;
             for (int setIdx = 0; setIdx < setCount; setIdx++)
             {
@@ -4486,7 +4540,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     entriesPerSet[setIdx],
                     requiredCountsPerSet[setIdx],
                     setUsesUpdateAfterBind[setIdx],
-                    ref persistentBindlessSets[setIdx],
+                    ref persistentBindlessSets[setOffset + setIdx],
                     isCompute,
                     sampledTextures,
                     storageTextures);
@@ -4502,7 +4556,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     {
                         continue;
                     }
-                    var pbs = persistentBindlessSets[setIdx];
+                    var pbs = persistentBindlessSets[setOffset + setIdx];
                     if (pbs != null && pbs.LastUsedInBatchSeq != _batchSeq)
                     {
                         if (pbs.HasBuffers)
@@ -4513,7 +4567,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                                 entriesPerSet[setIdx],
                                 requiredCountsPerSet[setIdx],
                                 setUsesUpdateAfterBind[setIdx],
-                                ref persistentBindlessSets[setIdx],
+                                ref persistentBindlessSets[setOffset + setIdx],
                                 isCompute,
                                 sampledTextures,
                                 storageTextures);
@@ -6676,7 +6730,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 WaitForCompute();
                 _computeLane?.Dispose();
                 ReleaseReadback();
-                foreach (var recorder in _recorders) recorder.Dispose();
+                foreach (var slot in _asyncReadbacks) ReleaseReadbackSlot(slot);
+                foreach (var recorders in _recordersBySlot)
+                    if (recorders != null)
+                        foreach (var recorder in recorders) recorder.Dispose();
 
                 foreach (ulong fb in _framebufferCache.Values)
                 {
@@ -7159,7 +7216,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
         public bool[] SetUsesUpdateAfterBind { get; } = setUsesUpdateAfterBind;
         public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
-        public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[setLayouts.Length];
+        public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
         public VkVertexInputBindingDescription[] VertexBindings { get; } = vertexBindings;
         public VkVertexInputAttributeDescription[] VertexAttributes { get; } = vertexAttributes;
         public int PatchControlPoints { get; } = patchControlPoints;
@@ -7189,7 +7246,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
         public bool[] SetUsesUpdateAfterBind { get; } = setUsesUpdateAfterBind;
         public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
-        public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[setLayouts.Length];
+        public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
         public ulong Pipeline { get; } = pipeline;
     }
 }

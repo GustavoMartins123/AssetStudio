@@ -5,8 +5,13 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed partial class ShaderPreviewRendererFactory
 {
+    internal static bool IsExplicitOpenGlRequested =>
+        ParseBackendOverride(Environment.GetEnvironmentVariable(BackendOverrideEnvVar)?.Trim() ?? string.Empty)
+        == ShaderPreviewBackendKind.OpenGL;
+
     private static readonly Lazy<bool> OpenGlAvailable = new(() =>
-        (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) && OpenGlOffscreenContext.IsAvailable(out _));
+        (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || (OperatingSystem.IsWindows() && IsExplicitOpenGlRequested))
+        && OpenGlOffscreenContext.IsAvailable(out _));
 
     static partial void RegisterBuiltInBackends()
     {

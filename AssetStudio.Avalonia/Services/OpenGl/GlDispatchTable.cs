@@ -4,11 +4,30 @@ using System.Text;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
+internal unsafe class GlSyncCommands
+{
+    internal readonly delegate* unmanaged<uint, uint, nint> FenceSync;
+    internal readonly delegate* unmanaged<nint, uint, ulong, void> WaitSync;
+    internal readonly delegate* unmanaged<nint, void> DeleteSync;
+    internal readonly delegate* unmanaged<void> Flush;
+
+    internal GlSyncCommands(Func<string, nint> getProcAddress)
+    {
+        ArgumentNullException.ThrowIfNull(getProcAddress);
+        FenceSync = (delegate* unmanaged<uint, uint, nint>)getProcAddress("glFenceSync");
+        WaitSync = (delegate* unmanaged<nint, uint, ulong, void>)getProcAddress("glWaitSync");
+        DeleteSync = (delegate* unmanaged<nint, void>)getProcAddress("glDeleteSync");
+        Flush = (delegate* unmanaged<void>)getProcAddress("glFlush");
+        if (FenceSync == null || WaitSync == null || DeleteSync == null || Flush == null)
+            throw new PlatformNotSupportedException("The OpenGL context does not support GPU fences.");
+    }
+}
+
 /// <summary>
 /// Per-context OpenGL function pointer table loaded via eglGetProcAddress / glXGetProcAddress / dlsym.
 /// Completely isolated from OpenTK's global static GL bindings used by Avalonia's MeshPreviewControl.
 /// </summary>
-internal sealed unsafe class GlDispatchTable
+internal sealed unsafe class GlDispatchTable : GlSyncCommands
 {
     // Error & info constants
     internal const uint GL_NO_ERROR = 0;
@@ -253,11 +272,8 @@ internal sealed unsafe class GlDispatchTable
     internal readonly delegate* unmanaged<uint, uint, uint, int, int*, void> GetInternalformativ;
     internal readonly delegate* unmanaged<uint, void> Enable;
     internal readonly delegate* unmanaged<uint, void> Disable;
-    internal readonly delegate* unmanaged<uint, uint, nint> FenceSync;
     internal readonly delegate* unmanaged<nint, uint, ulong, uint> ClientWaitSync;
-    internal readonly delegate* unmanaged<nint, void> DeleteSync;
     internal readonly delegate* unmanaged<void> Finish;
-    internal readonly delegate* unmanaged<void> Flush;
     internal readonly delegate* unmanaged<uint, int, void> PixelStorei;
 
     // Viewport, scissor, clip control, rasterizer, depth/stencil, blend, clear
@@ -390,10 +406,8 @@ internal sealed unsafe class GlDispatchTable
     internal readonly delegate* unmanaged<uint, uint, int, byte, int, uint, uint, void> BindImageTexture;
     internal readonly delegate* unmanaged<uint, void> MemoryBarrier;
 
-    internal GlDispatchTable(Func<string, nint> getProcAddress)
+    internal GlDispatchTable(Func<string, nint> getProcAddress) : base(getProcAddress)
     {
-        ArgumentNullException.ThrowIfNull(getProcAddress);
-
         nint LoadRequired(string name)
         {
             nint ptr = getProcAddress(name);
@@ -413,11 +427,8 @@ internal sealed unsafe class GlDispatchTable
         GetInternalformativ = (delegate* unmanaged<uint, uint, uint, int, int*, void>)LoadOptional("glGetInternalformativ");
         Enable = (delegate* unmanaged<uint, void>)LoadRequired("glEnable");
         Disable = (delegate* unmanaged<uint, void>)LoadRequired("glDisable");
-        FenceSync = (delegate* unmanaged<uint, uint, nint>)LoadRequired("glFenceSync");
         ClientWaitSync = (delegate* unmanaged<nint, uint, ulong, uint>)LoadRequired("glClientWaitSync");
-        DeleteSync = (delegate* unmanaged<nint, void>)LoadRequired("glDeleteSync");
         Finish = (delegate* unmanaged<void>)LoadRequired("glFinish");
-        Flush = (delegate* unmanaged<void>)LoadRequired("glFlush");
         PixelStorei = (delegate* unmanaged<uint, int, void>)LoadRequired("glPixelStorei");
 
         Viewport = (delegate* unmanaged<int, int, int, int, void>)LoadRequired("glViewport");

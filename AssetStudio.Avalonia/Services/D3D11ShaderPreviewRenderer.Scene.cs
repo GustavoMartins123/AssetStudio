@@ -13,6 +13,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Vulkan;
 using BitOperations = System.Numerics.BitOperations;
@@ -35,6 +36,7 @@ public sealed record Scene3DShaderFrame(
     bool IsUnifiedSceneFrame = false)
 {
     internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
+    internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
 }
 
 internal readonly record struct Scene3DShaderDraw(
@@ -1635,6 +1637,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public float HdrpDirectionalShadowPenumbraTint;
             public bool HdrpDecalPrepassActive;
             public uint HdrpActiveProbeCount;
+            public bool HasHdrpLitDraws;
+            public bool HasHdrpMaterials;
+            public ShaderPreviewRenderer.GpuTexture HdrpSceneReflection;
+            public NumericsVector4 HdrpSceneReflectionParams;
             public HdrpRenderPipelineProvider.HdrpFogShaderParams HdrpFog;
             public NumericsVector4[]? HdrpDpShapeParams;
             public NumericsVector4[]? HdrpDpTransmissionTints;
@@ -1796,24 +1802,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuTextureHandle source,
             int width,
             int height,
-            PreviewTextureFormat format,
             bool reuseBuffer)
         {
             if (reuseBuffer && _device is D3D11PreviewDevice d3d11)
             {
                 var buf = AcquireReadbackBuffer(width, height);
-                d3d11.ReadPixelsInto(source, width, height, format, buf);
+                d3d11.ReadPixelsInto(source, width, height, PreviewTextureFormat.Rgba8Unorm, buf);
                 return buf;
             }
 
-            return _device.ReadPixels(source, width, height, format);
+            return _device.ReadPixels(source, width, height, PreviewTextureFormat.Rgba8Unorm);
         }
 
         public string BackendName => _device.BackendName;
 
         public ShaderPreviewBackendKind BackendKind => _device.BackendKind;
 
-        public bool SupportsSharedPresent => _sharedPresentRequested && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+        public bool SupportsSharedPresent => _sharedPresentRequested &&
+            (_device.BackendKind == ShaderPreviewBackendKind.Direct3D11 || _device is OpenGlPreviewDevice { SharesViewport: true });
 
         internal bool HasExternalPresentTarget => _externalPresentTarget.IsValid;
 
@@ -1821,12 +1827,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (!target.IsValid)
             {
-                throw new ArgumentException("The external Vulkan present target is invalid.", nameof(target));
+                throw new ArgumentException("The external present target is invalid.", nameof(target));
             }
 
-            if (_device.BackendKind != ShaderPreviewBackendKind.Vulkan)
+            if (_device.BackendKind != ShaderPreviewBackendKind.Vulkan && _device is not OpenGlPreviewDevice { SharesViewport: true })
             {
-                throw new NotSupportedException("External present targets are available only on the Vulkan backend.");
+                throw new NotSupportedException("External present targets require Vulkan or a shared OpenGL context.");
             }
 
             _externalPresentTarget = target;
@@ -1941,6 +1947,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             finally
             {
+                if (_device is OpenGlPreviewDevice) ClearExternalPresentTarget();
                 LastFrameCpuMilliseconds = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
             }
         }
@@ -1974,6 +1981,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (options.MeasureGpuTime && (!options.UnifiedMode || !options.RequireCpuReadback ||
                 options.UseSharedPresent || HasExternalPresentTarget))
                 throw new NotSupportedException("GPU measurements require a unified frame with direct CPU readback.");
+            if (options.UseSharedPresent && !HasExternalPresentTarget &&
+                _device.BackendKind != ShaderPreviewBackendKind.Direct3D11 &&
+                _device is not OpenGlPreviewDevice { SharesViewport: true })
+                throw new NotSupportedException($"{_device.BackendName} requires a shared viewport target for presentation.");
             LastGpuHiZBuildActive = false;
             LastIndirectDrawCount = 0;
             LastGpuPhase2RescueDispatched = false;
@@ -2141,6 +2152,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
             ctx.IsHdrpScene = isHdrp;
+            ctx.HasHdrpLitDraws &= isHdrp;
+            ctx.HasHdrpMaterials = anyHdrpMaterial;
             ctx.HdrpDirectionalShadowActive = false;
             ctx.HdrpPunctualShadowActive = false;
             ctx.HdrpCascadeShadowCount = 0;
@@ -2398,6 +2411,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool anySrpMaterial = false;
                 bool needsProbeAtlas = false;
                 bool anyFallbackDraw = false;
+                bool anyLitDraw = false;
 
                 for (int i = 0; i < draws.Count; i++)
                 {
@@ -2425,6 +2439,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
 
                         anyFallbackDraw = true;
+                        anyLitDraw |= fbMat.IsLit;
                         _visibleScratch.Add(d);
                         if (fbMat.Transparent)
                         {
@@ -2555,6 +2570,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 float deltaTime = ComputeFrameDeltaTime(time);
                 var frameCtx = _frameContext;
+                frameCtx.HasHdrpLitDraws = anyLitDraw && sceneLighting is { UseSceneLights: true };
                 PopulateSceneFrameContext(frameCtx, frameId, view, renderProjection, eye, width, height, near, far, time, deltaTime,
                     sceneLighting, options, anyForwardPlusMaterial, anyHdrpMaterial, needsProbeAtlas, token);
                 var environment = sceneLighting?.Environment;
@@ -2874,6 +2890,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 long finalCopyStart = Stopwatch.GetTimestamp();
                 profiler?.BeginOutput();
 
+                OpenGlPreviewDevice.PresentSlot? openGlSlot = null;
+                if (options.UseSharedPresent && _device is OpenGlPreviewDevice gl)
+                {
+                    if (options.RequireCpuReadback)
+                        throw new InvalidOperationException("Shared OpenGL presentation cannot request a CPU copy.");
+                    openGlSlot = gl.AcquirePresentation(width, height);
+                    SetExternalPresentTarget(openGlSlot.Target);
+                }
+
                 // Resolve the camera color after transparents into the shared or readback present target.
                 nint sharedHandle;
                 int presentSlotIndex;
@@ -2925,6 +2950,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 out sharedHandle,
                                 out presentSlotIndex);
                 }
+                var openGlPacket = openGlSlot?.Publish();
                 LastFrameFinalCopyMilliseconds = Stopwatch.GetElapsedTime(finalCopyStart).TotalMilliseconds;
                 LastFrameGpuMetrics = profiler?.Complete();
 
@@ -2942,7 +2968,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     TransparentDepth: null,
                     SharedPresentHandle: sharedHandle,
                     PresentSlotIndex: presentSlotIndex,
-                    IsUnifiedSceneFrame: true);
+                    IsUnifiedSceneFrame: true)
+                {
+                    OpenGlPresentPacket = openGlPacket
+                };
             }
         }
 

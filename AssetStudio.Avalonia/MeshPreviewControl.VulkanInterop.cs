@@ -58,7 +58,7 @@ namespace AssetStudio.Avalonia
             !_vulkanZeroCopyRuntimeDisabled && _vulkanGlZeroCopyInterop?.IsAvailable == true;
 
         public bool SupportsAnyZeroCopyGpuInterop =>
-            SupportsZeroCopyD3D11Interop || SupportsZeroCopyVulkanInterop;
+            SupportsZeroCopyD3D11Interop || SupportsZeroCopyVulkanInterop || SharedOpenGlViewport != null;
 
         internal string? VulkanZeroCopyUnavailableReason =>
             _vulkanZeroCopyFallbackReason ?? _vulkanGlZeroCopyInterop?.UnavailableReason;

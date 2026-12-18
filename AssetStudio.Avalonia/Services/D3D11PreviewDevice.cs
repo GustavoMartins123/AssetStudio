@@ -53,6 +53,8 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     private readonly DenseSlotTable<nint> _computePipelines = new(16);
     private readonly Dictionary<(int Width, int Height, int Format), nint> _stagingTextures = new();
     private long _trackedGpuBytes;
+    private long _textureBytes;
+    private long _stagingBytes;
     private long _reportedMemoryPressureBytes;
     private bool _disposed;
 
@@ -166,6 +168,12 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     public PreviewDeviceCapabilities Capabilities { get; }
     internal long AdapterLuid { get; }
     internal long TrackedGpuMemoryBytes => _trackedGpuBytes;
+
+    internal PreviewMemoryMetrics CaptureMemoryMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return new(_trackedGpuBytes - _textureBytes - _stagingBytes, _textureBytes, _stagingBytes, 0, 0);
+    }
     internal long ReportedMemoryPressureBytes => _reportedMemoryPressureBytes;
     internal bool LastDisposeTrimmedDxgi { get; private set; }
     internal D3D11ShadowStats ShadowStats => _shadowStats;
@@ -767,8 +775,9 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
         nint unorderedView = (desc.Usage & PreviewTextureUsage.UnorderedAccess) != 0 ? CreateUnorderedTextureView(image) : 0;
 
-        long estimatedBytes = EstimateTextureBytes(effectiveDesc);
+        long estimatedBytes = PreviewMemoryMetrics.EstimateTextureBytes(effectiveDesc);
         int id = _textures.Add(new TextureResource(image, shaderView, renderView, depthView, unorderedView, effectiveDesc, dxgiFormat, sharedHandle, keyedMutex, estimatedBytes));
+        _textureBytes += estimatedBytes;
         TrackGpuMemory(estimatedBytes);
         return new GpuTextureHandle(id);
     }
@@ -1645,8 +1654,8 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         // Distinct heights keep both regions in separate entries of the staging texture cache.
         bool split = !allocate && fullRgba && totalBytes >= 1024 * 1024 && height >= 3;
         int firstRows = split ? (height - 1) / 2 : height;
-        nint staging = GetOrCreateStagingTexture(width, firstRows, stagingFormat);
-        nint second = split ? GetOrCreateStagingTexture(width, height - firstRows, stagingFormat) : 0;
+        nint staging = GetOrCreateStagingTexture(width, firstRows, stagingFormat, format);
+        nint second = split ? GetOrCreateStagingTexture(width, height - firstRows, stagingFormat, format) : 0;
         var profiler = ActiveProfiler is { IsFinalCopy: true } current ? current : null;
         profiler?.BeginTransfer(totalBytes);
         if (split)
@@ -1747,7 +1756,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private nint GetOrCreateStagingTexture(int width, int height, int dxgiFormat)
+    private nint GetOrCreateStagingTexture(int width, int height, int dxgiFormat, PreviewTextureFormat format)
     {
         var key = (width, height, dxgiFormat);
         if (!_stagingTextures.TryGetValue(key, out nint staging))
@@ -1764,15 +1773,10 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
                 CpuAccess = 0x20000 // read
             });
             _stagingTextures.Add(key, staging);
-            int bytesPerPixel = dxgiFormat switch
-            {
-                DxgiRgba32Float => 16,
-                DxgiRgba16Float or DxgiR32G8X24Typeless => 8,
-                DxgiRg8Unorm or DxgiR16Float or DxgiR16Unorm or DxgiB5G6R5Unorm or DxgiB4G4R4A4Unorm => 2,
-                DxgiR8Unorm or DxgiA8Unorm => 1,
-                _ => 4
-            };
-            TrackGpuMemory((long)width * height * bytesPerPixel);
+            long bytes = PreviewMemoryMetrics.EstimateTextureBytes(new PreviewTextureDesc(
+                width, height, format, PreviewTextureUsage.CopyDestination, IncludeStencil: dxgiFormat == DxgiR32G8X24Typeless));
+            _stagingBytes += bytes;
+            TrackGpuMemory(bytes);
         }
         return staging;
     }
@@ -2558,6 +2562,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             ReleaseTracked(resource.RenderView);
             ReleaseTracked(resource.ShaderView);
             ReleaseTracked(resource.Image);
+            _textureBytes -= resource.EstimatedBytes;
             UntrackGpuMemory(resource.EstimatedBytes);
         }
     }
@@ -2678,38 +2683,6 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private static long EstimateTextureBytes(PreviewTextureDesc desc)
-    {
-        bool isCompressed = PreviewTextureFormatInfo.IsBlockCompressed(desc.Format);
-        int bytesPerBlock = desc.Format == PreviewTextureFormat.Depth32Float && desc.IncludeStencil
-            ? 8
-            : PreviewTextureFormatInfo.GetBytesPerBlock(desc.Format);
-        int mipLevels = Math.Max(1, desc.MipLevels);
-        int arraySlices = desc.Dimension is ShaderPreviewTextureDimension.Cube or ShaderPreviewTextureDimension.TextureCubeArray
-            ? Math.Max(6, desc.ArraySize)
-            : Math.Max(1, desc.ArraySize);
-        int samples = Math.Max(1, desc.SampleCount);
-        bool is3D = desc.Dimension == ShaderPreviewTextureDimension.Texture3D;
-        int w = Math.Max(1, desc.Width);
-        int h = Math.Max(1, desc.Height);
-        int d = is3D ? Math.Max(1, desc.Depth) : 1;
-
-        long perSlice = 0;
-        for (int mip = 0; mip < mipLevels; mip++)
-        {
-            long blocksW = isCompressed ? Math.Max(1, (w + 3) / 4) : w;
-            long blocksH = isCompressed ? Math.Max(1, (h + 3) / 4) : h;
-            perSlice += blocksW * blocksH * d * bytesPerBlock;
-            w = Math.Max(1, w >> 1);
-            h = Math.Max(1, h >> 1);
-            if (is3D)
-            {
-                d = Math.Max(1, d >> 1);
-            }
-        }
-        return perSlice * arraySlices * samples;
-    }
-
     private void TrackGpuMemory(long bytes)
     {
         if (bytes <= 0)
@@ -2812,6 +2785,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         Release(_context1);
         Release(_context);
         _trackedGpuBytes = 0;
+        _textureBytes = _stagingBytes = 0;
         SyncMemoryPressure(force: true);
         TrimDxgiDevice();
         Release(_device);

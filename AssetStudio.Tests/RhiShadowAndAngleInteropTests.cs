@@ -375,8 +375,10 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
         Assert.Null(created);
     }
 
-    [Fact]
-    public void D3D11AngleInterop_LiveAngleEglD3D11Display_MatchesAdapterLuidAndWrapsSharedTexture()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void D3D11AngleInterop_LiveAngleEglD3D11Display_MatchesAdapterLuidAndWrapsSharedTexture(bool bgraOrder)
     {
         if (!OperatingSystem.IsWindows() || !D3D11PreviewDevice.IsSupportedOnCurrentHost())
         {
@@ -534,7 +536,7 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
                 texSize, texSize, PreviewTextureFormat.Rgba8Unorm,
                 PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
                 SharedKeyedMutex: true,
-                BgraOrder: true));
+                BgraOrder: bgraOrder));
 
             nint shareHandle = d3d11.GetTextureSharedHandle(sharedTarget);
             Assert.NotEqual(0, shareHandle);

@@ -11,6 +11,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -2056,6 +2057,10 @@ public partial class MainWindow
             return;
         }
 
+        if (worker == null && GLPreviewControl.SharedOpenGlViewport == null
+            && ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
+            return;
+
         bool zeroCopyUpgradedAfterGlInit = worker != null
             && GLPreviewControl.SupportsZeroCopyD3D11Interop
             && (!_scene3DShaderWorkerCreatedWithSharedPresent
@@ -2064,6 +2069,7 @@ public partial class MainWindow
         if (worker == null
             || _scene3DShaderAssetSession == null
             || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot)
+            || !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport)
             || zeroCopyUpgradedAfterGlInit)
         {
             isNewSnapshot = true;
@@ -2173,7 +2179,7 @@ public partial class MainWindow
         bool enableShadows = ViewModel.Scene3DPreview.EnableShadows;
         bool enableSkybox = ViewModel.Scene3DPreview.EnableSkybox;
         bool enableFog = ViewModel.Scene3DPreview.EnableSceneFog;
-        bool allowSharedPresent = GLPreviewControl.SupportsZeroCopyD3D11Interop;
+        bool allowSharedPresent = GLPreviewControl.SupportsZeroCopyD3D11Interop || worker.OpenGlViewport != null;
         bool requireVulkanPresent = _scene3DShaderWorkerUsesVulkanZeroCopy;
 
         long renderSequence = ++_scene3DShaderRenderSequence;
@@ -2226,6 +2232,7 @@ public partial class MainWindow
                         || IsWindowClosingOrClosed
                         || !ViewModel.Scene3DPreview.IsShaderViewEnabled)
                     {
+                        if (task.IsCompletedSuccessfully) task.Result.Frame?.OpenGlPresentPacket?.Release();
                         return;
                     }
 
@@ -2245,12 +2252,16 @@ public partial class MainWindow
 
                         if (renderSequence < _scene3DShaderLastAppliedRenderSequence)
                         {
+                            outcome.Frame?.OpenGlPresentPacket?.Release();
                             return;
                         }
 
                         if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode())
-                            || ViewModel.Scene3DPreview.IsMeshDebugModeActive)
+                            || ViewModel.Scene3DPreview.IsMeshDebugModeActive
+                            || GLPreviewControl == null
+                            || !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport))
                         {
+                            outcome.Frame?.OpenGlPresentPacket?.Release();
                             _scene3DShaderNeedsFrameRefresh = true;
                             return;
                         }
@@ -2271,6 +2282,12 @@ public partial class MainWindow
                         var baseEx = task.Exception.GetBaseException();
                         if (baseEx is OperationCanceledException)
                         {
+                            return;
+                        }
+
+                        if (baseEx is OpenGlPreviewDevice.OpenGlPresentBusyException)
+                        {
+                            _scene3DShaderNeedsFrameRefresh = true;
                             return;
                         }
 
@@ -2823,6 +2840,12 @@ public partial class MainWindow
                 slot => TryExportVulkanPresentSlotSafe(vulkanWorker, slot),
                 (slot, signaled) => NotifyVulkanPresentConsumerCompletedSafe(vulkanWorker, slot, signaled),
                 slot => FlushVulkanPresentSlotForFenceConsumerSafe(vulkanWorker, slot));
+        }
+        else if (ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
+        {
+            if (GLPreviewControl?.SharedOpenGlViewport is not { IsActive: true } viewport)
+                return;
+            _scene3DShaderWorker = new Scene3DShaderViewWorker(viewport);
         }
         else
         {

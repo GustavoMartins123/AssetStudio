@@ -1062,10 +1062,8 @@ public sealed class Scene3DShaderViewTests
     }
 
     [Fact]
-    public void UnifiedPresentFallback_ReadsBackPixelsWhenSharedPresentUnavailable_AndConvertInterleavedGuardsNonFiniteTangents()
+    public void SharedPresentationRequiresATarget()
     {
-        // 1. When UseSharedPresent=true and RequireCpuReadback=false fall back to readback target (non-D3D11 or mutex timeout),
-        //    SceneRenderer must still return valid RGBA pixels instead of an empty invalid frame.
         var device = new RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Mock Vulkan");
         using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
         renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
@@ -1081,16 +1079,16 @@ public sealed class Scene3DShaderViewTests
         renderer.AddMesh(0, tri, [0, 1, 2]);
         var view = NMatrix.CreateLookAt(new NVector3(0f, 0f, 5f), NVector3.Zero, NVector3.UnitY);
         var proj = NMatrix.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 100f);
-        var frame = renderer.Render(
+        Assert.Throws<NotSupportedException>(() => renderer.Render(
             [new Scene3DShaderDraw(0, 1, 0, NMatrix.Identity, 5f, IsFallbackPbr: true)],
             view, proj, new NVector3(0f, 0f, 5f), 16, 16, 0f, CancellationToken.None,
-            new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UseSharedPresent: true, RequireCpuReadback: false, UnifiedMode: true));
+            new Scene3DShaderRenderOptions(EnableShadows: false, EnableSkybox: false, EnableFog: false, UseSharedPresent: true, RequireCpuReadback: false, UnifiedMode: true)));
+        Assert.Empty(device.ReadPixelsCalls);
+    }
 
-        Assert.Equal(0, frame.SharedPresentHandle);
-        Assert.Equal(16 * 16 * 4, frame.RgbaPixels.Length);
-        Assert.True(AssetStudio.Avalonia.MeshPreviewControl.IsValidSceneShaderFrame(frame));
-
-        // 2. Huge coordinates + near-degenerate UVs must produce strictly finite normals & tangents (zero NaN/Inf).
+    [Fact]
+    public void ConvertInterleavedGuardsNonFiniteTangents()
+    {
         float[] extremeTri =
         [
             0f, 0f, 0f,       float.NaN, 0f, 0f,  0f, 0f,
@@ -1105,7 +1103,7 @@ public sealed class Scene3DShaderViewTests
             Assert.True(float.IsFinite(v.Tangent.X) && float.IsFinite(v.Tangent.Y) && float.IsFinite(v.Tangent.Z) && float.IsFinite(v.Tangent.W));
         }
 
-        // 3. Non-divisible m_UV1 length is rejected safely by Scene3DMeshGeometryBuilder.
+        // The UV array must have the same stride for every vertex.
         var badUv1Mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
         badUv1Mesh.m_Name = "MisalignedUv1";
         badUv1Mesh.m_VertexCount = 3;

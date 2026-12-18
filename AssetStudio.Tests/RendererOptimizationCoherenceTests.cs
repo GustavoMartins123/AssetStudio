@@ -1410,6 +1410,15 @@ public sealed class RendererOptimizationCoherenceTests
         }
         Assert.True(ReferenceEquals(ringBuffers[4], ringBuffers[0]), "Frame 4 must wrap and reuse ring slot 0.");
         Assert.True(ReferenceEquals(ringBuffers[5], ringBuffers[1]), "Frame 5 must wrap and reuse ring slot 1.");
+        var memory = renderer.CaptureMemoryMetrics();
+        Assert.Equal(4L * expectedBytes, memory.ManagedBufferBytes);
+        Assert.Equal(expectedBytes, memory.StagingBytes);
+
+        var shared = renderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None,
+            reuseOpts with { UseSharedPresent = true }, null, camera.NearPlane, camera.FarPlane);
+        Assert.NotEqual(0, shared.SharedPresentHandle);
+        Assert.Equal(def0.RgbaPixels, shared.RgbaPixels);
+        Assert.Equal(memory.StagingBytes, renderer.CaptureMemoryMetrics().StagingBytes);
 
         // 3. Steady-state allocation check: ReuseReadbackBuffer = true eliminates the 262 KB/frame pixel array churn!
         long allocBeforeDefault = GC.GetAllocatedBytesForCurrentThread();

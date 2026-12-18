@@ -45,10 +45,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // Vulkan Bindless + Multi-Draw Indirect state (disposed via DisposeVulkanMdiResources)
         private byte[]? _vkFallbackMdiVsSpirV;
-        private byte[]? _vkFallbackMdiPsBindlessSpirV;
-        private byte[]? _vkFallbackMdiPsNonBindlessSpirV;
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _vkFallbackMdiBindlessPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _vkFallbackMdiNonBindlessPipelines = new();
+        private readonly Dictionary<(bool HdrpLit, bool Bindless), byte[]> _vkFallbackMdiPsSpirV = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, bool HdrpLit), GpuGraphicsPipelineHandle> _vkFallbackMdiBindlessPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, bool HdrpLit), GpuGraphicsPipelineHandle> _vkFallbackMdiNonBindlessPipelines = new();
         private readonly Dictionary<GpuTextureHandle, uint> _vkBindlessSlotByHandle = new();
         private readonly List<GpuTextureHandle> _vkBindlessSlots = new();
         private GpuTextureHandle[] _vkBindlessBindScratch = Array.Empty<GpuTextureHandle>();
@@ -258,7 +257,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool transparent,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
-            bool bindless)
+            bool bindless,
+            bool hdrpLit)
         {
             var cache = bindless ? _vkFallbackMdiBindlessPipelines : _vkFallbackMdiNonBindlessPipelines;
             if (bindless && _vkBindlessPipelineCapacity < _vkBindlessSlots.Count)
@@ -266,7 +266,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 InvalidateVulkanBindlessPipelines(vkDevice);
             }
 
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, hdrpLit);
             if (cache.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -278,17 +278,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _vkFallbackMdiVsSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
                     vsProg, vkDevice.ShaderTargetProfile, bindless: false);
             }
-            byte[] psSpirV;
+            var fragment = hdrpLit
+                ? HdrpDeferredLighting.LitFragment.Value
+                : SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs);
+            if (!_vkFallbackMdiPsSpirV.TryGetValue((hdrpLit, bindless), out var psSpirV))
+            {
+                psSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
+                    DxbcParser.Parse(fragment.Bytecode), vkDevice.ShaderTargetProfile, bindless);
+                _vkFallbackMdiPsSpirV.Add((hdrpLit, bindless), psSpirV);
+            }
             int runtimeTexCount = 0;
             if (bindless)
             {
-                if (_vkFallbackMdiPsBindlessSpirV == null)
-                {
-                    var psProg = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrPs);
-                    _vkFallbackMdiPsBindlessSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
-                        psProg, vkDevice.ShaderTargetProfile, bindless: true);
-                }
-                psSpirV = _vkFallbackMdiPsBindlessSpirV;
                 if (_vkBindlessPipelineCapacity == 0)
                 {
                     int minNeeded = Math.Max(64, _vkBindlessSlots.Count);
@@ -296,16 +297,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     _vkBindlessPipelineCapacity = Math.Min(vkDevice.Capabilities.MaxBindlessTextures, Math.Max(_vkBindlessSlots.Count, Math.Max(256, rounded)));
                 }
                 runtimeTexCount = _vkBindlessPipelineCapacity;
-            }
-            else
-            {
-                if (_vkFallbackMdiPsNonBindlessSpirV == null)
-                {
-                    var psProg = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrPs);
-                    _vkFallbackMdiPsNonBindlessSpirV = VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(
-                        psProg, vkDevice.ShaderTargetProfile, bindless: false);
-                }
-                psSpirV = _vkFallbackMdiPsNonBindlessSpirV;
             }
 
             var state = transparent
@@ -334,7 +325,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var desc = new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrVs),
-                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+                Fragment: fragment,
                 State: state,
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -493,7 +484,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return false;
             }
             candMat = GetFallbackMaterialByKey(candidate.MaterialKey);
-            if (candMat.DoubleSided != firstMat.DoubleSided || candMat.Transparent != firstMat.Transparent)
+            if (candMat.DoubleSided != firstMat.DoubleSided || candMat.Transparent != firstMat.Transparent
+                || UsesHdrpLit(frameCtx, candMat) != UsesHdrpLit(frameCtx, firstMat))
             {
                 return false;
             }
@@ -547,7 +539,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureFallbackPbrResources();
 
             var layout = ResolveMeshVertexLayout(in firstMesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetVulkanFallbackMdiPipeline(vkDevice, firstMat.DoubleSided, firstMat.Transparent, frontCounterClockwise: !isMirrored, layout, bindless);
+            var pipeline = GetVulkanFallbackMdiPipeline(vkDevice, firstMat.DoubleSided, firstMat.Transparent,
+                frontCounterClockwise: !isMirrored, layout, bindless, UsesHdrpLit(frameCtx, firstMat));
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -586,6 +579,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowCmpSamplerSlot, shadowCmp);
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearClampSamplerSlot, _fallbackLinearClampSampler);
+                BindHdrpLitTexture(frameCtx, firstMat);
 
                 bindState.IsFallbackBound = true;
                 bindState.LastFallbackSampler = matSampler;
@@ -602,7 +596,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var specImg = firstDrawCtx.SpecCube.Image.IsValid ? firstDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
             if (specImg.IsValid && bindState.LastSpecCubeImage != specImg)
             {
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSpecCubeSlot, specImg);
+                BindPbrReflection(frameCtx, firstMat, in firstDrawCtx, specImg);
                 bindState.LastSpecCubeImage = specImg;
             }
 
@@ -685,8 +679,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _vkFallbackMdiBindlessPipelines.Clear();
             _vkFallbackMdiNonBindlessPipelines.Clear();
             _vkFallbackMdiVsSpirV = null;
-            _vkFallbackMdiPsBindlessSpirV = null;
-            _vkFallbackMdiPsNonBindlessSpirV = null;
+            _vkFallbackMdiPsSpirV.Clear();
             _vkBindlessSlotByHandle.Clear();
             _vkBindlessSlots.Clear();
             _vkBindlessBindScratch = Array.Empty<GpuTextureHandle>();
@@ -2410,6 +2403,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
                 frameCtx.IsHdrpScene = isHdrp;
+                frameCtx.HasHdrpMaterials = isHdrp;
+                frameCtx.HasHdrpLitDraws = false;
                 if (isHdrp)
                 {
                     PrepareHdrpDirectionalLights(frameCtx);
@@ -3727,6 +3722,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _hdrpLtcLutImage;
         private GpuTextureHandle _hdrpFgdLutImage;
 
+        private GpuTextureHandle GetHdrpFgdLut()
+        {
+            if (!_hdrpFgdLutImage.IsValid)
+                _hdrpFgdLutImage = GetOrUploadSharedTexture(HdrpDeferredLighting.PreintegratedFgd, "__hdrp_fgd_lut").Image;
+            return _hdrpFgdLutImage;
+        }
+
         private void ResolveHdrpGBuffer(SceneFrameContext frame)
         {
             var lightColor = frame.MainLightColorLinear;
@@ -3777,8 +3779,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 UpdateHdrpDiffusionProfiles(frame.SceneLighting?.Environment?.HdrpVolumes?.DiffusionProfiles, frame);
             if (!_hdrpLtcLutImage.IsValid)
                 _hdrpLtcLutImage = GetOrUploadSharedTexture(HdrpLtcLut.Texture, "__hdrp_ltc_lut").Image;
-            if (!_hdrpFgdLutImage.IsValid)
-                _hdrpFgdLutImage = GetOrUploadSharedTexture(HdrpDeferredLighting.PreintegratedFgd, "__hdrp_fgd_lut").Image;
+            var fgd = GetHdrpFgdLut();
 
             var envCube = hasIbl ? frame.HdrpDeferredIblCube : EnsureHdrpBlackCube();
             var cascadeAtlas = frame.HdrpDirectionalShadowActive && _hdrpCascadeShadowAtlas.IsValid
@@ -3799,7 +3800,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 [(6, _hdrpLightBuffer), (7, _hdrpTileBuffer), (11, _hdrpDirectionalShadowDataBuffer), (12, _hdrpShadowDatasBuffer), (16, _hdrpActiveProbesBuffer)];
             ReadOnlySpan<(int Slot, GpuBufferHandle Buffer)> structured = tileWords == 0 ? structuredAll[2..] : structuredAll;
             ReadOnlySpan<(int Slot, GpuTextureHandle Texture)> extraTextures =
-                [(8, envCube), (9, cascadeAtlas), (10, punctualAtlas), (13, _hdrpLtcLutImage), (14, _hdrpFgdLutImage), (15, cookieAtlas), (17, probeCubes), (18, aoTex), (19, expTex)];
+                [(8, envCube), (9, cascadeAtlas), (10, punctualAtlas), (13, _hdrpLtcLutImage), (14, fgd), (15, cookieAtlas), (17, probeCubes), (18, aoTex), (19, expTex)];
             DrawDeferredResolve(frame, _hdrpResolvePipeline, _hdrpResolveCb, layers ? inputs : inputs[..5],
                 sampler: _cubemapLinearClampSampler,
                 structuredInputs: structured,

@@ -1660,17 +1660,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private HdrpSkyCacheKey _hdrpSkyCacheKey;
         private bool _hdrpSkyBaked;
         private UnityShaderShVectors _hdrpSkySh;
-        private GpuTextureHandle _hdrpFallbackStudioCube;
-        private GpuTextureHandle _hdrpFallbackStudioCubeArray;
-        private UnityShaderShVectors _hdrpFallbackStudioSh;
-        private bool _hdrpFallbackStudioBaked;
+        private GpuTextureHandle _hdrpStudioCube;
+        private GpuTextureHandle _hdrpStudioCubeArray;
+        private UnityShaderShVectors _hdrpStudioSh;
+        private bool _hdrpStudioBaked;
         private Half[]? _hdrpSkyCpuFaceScratch;
-        private readonly Dictionary<GpuTextureHandle, GpuTextureHandle> _hdrpPrefilteredProbes = new();
+        private readonly Dictionary<(GpuTextureHandle Source, bool Rgbm, bool Octahedral), GpuTextureHandle> _hdrpPrefilteredProbes = new();
 
         // Spatial Box-Projected Multi-Probe Reflections (8-slot LRU TextureCubeArray + StructuredBuffer)
         private const int HdrpMaxActiveProbes = 8;
         private const int HdrpProbeFaceSize = SkyboxCubemapSize;
-        private const int HdrpProbeMipCount = SkyboxCubemapMips;
+        private const int HdrpProbeMipCount = 7;
+        private const int HdrpProbePadding = 16; // One texel on either side at mip 3.
+        private static ReadOnlySpan<int> HdrpProbeSamples => [1, 21, 34, 55, 89, 89, 89];
 
         [StructLayout(LayoutKind.Sequential)]
         private struct HdrpGpuReflectionProbe
@@ -1690,12 +1692,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct HdrpProbeMipCopyCb
+        private struct HdrpProbeFilterCb
         {
-            public Vec4 Decode;
             public uint FaceIndex;
-            public float MipLevel;
-            public Vec2 Pad;
+            public uint SampleCount;
+            public float DecodeScale;
+            public float DecodeExponent;
+            public float ProjectionScale;
+            public Vec3 Padding;
         }
 
         private readonly record struct HdrpProbeCandidate(
@@ -1745,8 +1749,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly int[] _hdrpProbeSelectedSlot = new int[HdrpMaxActiveProbes];
         private readonly HdrpGpuReflectionProbe[] _hdrpActiveProbesScratch = new HdrpGpuReflectionProbe[HdrpMaxActiveProbes];
         private readonly List<HdrpProbeCandidate> _hdrpProbeCandidatesScratch = new();
-        private GpuGraphicsPipelineHandle _hdrpProbeMipCopyPipeline;
-        private GpuBufferHandle _hdrpProbeMipCopyCb;
+        private GpuGraphicsPipelineHandle _hdrpProbeFilterPipeline;
+        private GpuBufferHandle _hdrpProbeFilterCb;
+        private readonly GpuBufferHandle[] _hdrpProbeKernels = new GpuBufferHandle[HdrpProbeMipCount];
         private bool _hdrpMultiProbeInitialized;
 
         // Cached DiffusionProfile tables (16 slots for ShaderVariablesGlobal CB patching + deferred cb1)
@@ -2042,39 +2047,50 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
                 frameCtx.DefaultSpecCubeHdrFallback = new Vec4(reflectionMult, 0f, 0f, 0f);
             }
-            else if (ShouldUseHdrpStudioIblFallback(env?.HdrpVolumes, frameCtx.SceneLighting, frameCtx.Options.EnableSkybox, out bool subtleFill))
+            else if (frameCtx.SceneLighting is { UseSceneLights: false })
             {
-                // Provide neutral HDRP studio hemisphere SH + prefiltered IBL when no sky volume is present
-                // (e.g., additive subscenes or unconfigured HDRP scenes) so deferred/forward geometry is lit
-                // cleanly instead of collapsing to zero radiance. Keep HasHdrpSky=false so no synthetic sky
-                // backdrop is painted when SkyType==None.
-                EnsureHdrpFallbackStudioIblBaked(token);
+                EnsureHdrpStudioIblBaked(token);
                 float invExp = float.IsFinite(frameCtx.HdrpInverseExposureMultiplier) && frameCtx.HdrpInverseExposureMultiplier > 0f
                     ? frameCtx.HdrpInverseExposureMultiplier
                     : 1f;
-                float fallbackScale = subtleFill
-                    ? 0.35f * Math.Clamp(invExp, 0.1f, 64f)
-                    : Math.Clamp(invExp, 0.2f, 4096f);
-                float iblIntensity = reflectionMult * fallbackScale;
+                float studioScale = Math.Clamp(invExp, 0.2f, 4096f);
+                float iblIntensity = reflectionMult * studioScale;
 
                 frameCtx.HasHdrpLightingIbl = true;
-                frameCtx.AmbientSh = ScaleShVectors(_hdrpFallbackStudioSh, fallbackScale);
-                frameCtx.HdrpSkyCube = _hdrpFallbackStudioCube;
-                frameCtx.HdrpSkyCubeArray = _hdrpFallbackStudioCubeArray;
-                frameCtx.HdrpDeferredIblCube = _hdrpFallbackStudioCube;
+                frameCtx.AmbientSh = ScaleShVectors(_hdrpStudioSh, studioScale);
+                frameCtx.HdrpSkyCube = _hdrpStudioCube;
+                frameCtx.HdrpSkyCubeArray = _hdrpStudioCubeArray;
+                frameCtx.HdrpDeferredIblCube = _hdrpStudioCube;
                 frameCtx.HdrpDeferredIblMaxMip = SkyboxCubemapMips - 1;
                 frameCtx.HdrpDeferredIblIntensity = iblIntensity;
-                frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(_hdrpFallbackStudioCube, _cubemapLinearClampSampler);
+                frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(_hdrpStudioCube, _cubemapLinearClampSampler);
                 frameCtx.DefaultSpecCubeHdrLinear = new Vec4(iblIntensity, 1f, 0f, 0f);
                 frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
                 frameCtx.DefaultSpecCubeHdrFallback = new Vec4(iblIntensity, 0f, 0f, 0f);
             }
-            else if (frameCtx.HasHdrpVolumeState)
+            else
             {
-                frameCtx.AmbientSh = default;
+                if (!frameCtx.ApvActive)
+                {
+                    frameCtx.AmbientSh = env is { HasRenderSettings: true, AmbientMode: 4, AmbientProbeSh: { } probe }
+                        ? SphericalHarmonicsL2.ToUnityShaderVectors(probe)
+                        : default;
+                    var sh = frameCtx.AmbientSh;
+                    var ambient = Vec3.Max(Vec3.Zero, new Vec3(sh.ShAr.W, sh.ShAg.W, sh.ShAb.W));
+                    frameCtx.AmbientSkyLinear = ambient;
+                    frameCtx.AmbientEquatorLinear = ambient;
+                    frameCtx.AmbientGroundLinear = ambient;
+                }
+
+                // The frame context is reused. Clear the previous sky before selecting local probes.
+                frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(EnsureHdrpBlackCube(), EnsureLinearClampSampler());
+                frameCtx.DefaultSpecCubeHdrLinear = default;
+                frameCtx.DefaultSpecCubeHdrGamma = default;
+                frameCtx.DefaultSpecCubeHdrFallback = default;
             }
 
-            // Frustum-cull & upload up to 8 active HDRP ReflectionProbes into the persistent 8-slot LRU TextureCubeArray.
+            frameCtx.HdrpSceneReflection = frameCtx.DefaultSpecCube;
+            frameCtx.HdrpSceneReflectionParams = frameCtx.DefaultSpecCubeHdrFallback;
             UpdateHdrpActiveReflectionProbes(frameCtx, reflectionMult, probeMult, probeLayerMask, token);
         }
 
@@ -2101,28 +2117,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return false;
         }
 
-        internal static bool ShouldUseHdrpStudioIblFallback(
-            Scene3DHdrpVolumeStack? volumeStack,
-            Scene3DEffectiveLighting? lighting,
-            bool enableSkybox,
-            out bool subtleFill)
-        {
-            bool studioMode = lighting is { UseSceneLights: false };
-            bool hasExplicitSkyNone = HasExplicitHdrpSkyNoneOverride(volumeStack);
-            if (studioMode || !hasExplicitSkyNone)
-            {
-                subtleFill = false;
-                return true;
-            }
-            if (enableSkybox)
-            {
-                subtleFill = true;
-                return true;
-            }
-            subtleFill = false;
-            return false;
-        }
-
         private static UnityShaderShVectors ScaleShVectors(in UnityShaderShVectors sh, float scale) => new(
             sh.ShAr * scale,
             sh.ShAg * scale,
@@ -2132,17 +2126,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             sh.ShBb * scale,
             sh.ShC * scale);
 
-        private void EnsureHdrpFallbackStudioIblBaked(CancellationToken token)
+        private void EnsureHdrpStudioIblBaked(CancellationToken token)
         {
-            if (_hdrpFallbackStudioBaked && _hdrpFallbackStudioCube.IsValid && _hdrpFallbackStudioCubeArray.IsValid)
+            if (_hdrpStudioBaked && _hdrpStudioCube.IsValid && _hdrpStudioCubeArray.IsValid)
             {
                 return;
             }
 
             EnsureHdrpSkyResources();
-            if (!_hdrpFallbackStudioCube.IsValid)
+            if (!_hdrpStudioCube.IsValid)
             {
-                _hdrpFallbackStudioCube = _device.CreateTexture(new PreviewTextureDesc(
+                _hdrpStudioCube = _device.CreateTexture(new PreviewTextureDesc(
                     Width: SkyboxCubemapSize,
                     Height: SkyboxCubemapSize,
                     Format: PreviewTextureFormat.Rgba16Float,
@@ -2151,9 +2145,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     MipLevels: SkyboxCubemapMips,
                     ArraySize: 6));
             }
-            if (!_hdrpFallbackStudioCubeArray.IsValid)
+            if (!_hdrpStudioCubeArray.IsValid)
             {
-                _hdrpFallbackStudioCubeArray = _device.CreateTexture(new PreviewTextureDesc(
+                _hdrpStudioCubeArray = _device.CreateTexture(new PreviewTextureDesc(
                     Width: SkyboxCubemapSize,
                     Height: SkyboxCubemapSize,
                     Format: PreviewTextureFormat.Rgba16Float,
@@ -2189,12 +2183,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Shadows: default);
 
             _hdrpSkyCpuFaceScratch ??= new Half[HdrpProcSkySize * HdrpProcSkySize * 4];
-            _hdrpFallbackStudioSh = BuildProceduralHdrpSkyCubemapAndSh(studioState, default, default, _hdrpSkyCpuFaceScratch);
+            _hdrpStudioSh = BuildProceduralHdrpSkyCubemapAndSh(studioState, default, default, _hdrpSkyCpuFaceScratch);
 
-            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpFallbackStudioCube, SkyboxCubemapSize, token);
-            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpFallbackStudioCubeArray, SkyboxCubemapSize, token);
+            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpStudioCube, SkyboxCubemapSize, token);
+            PrefilterCubemapToTarget(_hdrpSkyProcRawCube, HdrpProcSkySize, _hdrpStudioCubeArray, SkyboxCubemapSize, token);
             _device.ClearBindings();
-            _hdrpFallbackStudioBaked = true;
+            _hdrpStudioBaked = true;
         }
 
         private void UpdateHdrpDiffusionProfiles(
@@ -2240,29 +2234,26 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void EnsureHdrpMultiProbeResources()
         {
-            EnsureCubemapBakeResources();
+            EnsureLinearClampSampler();
             if (_hdrpMultiProbeInitialized)
             {
                 return;
             }
 
-            _hdrpActiveProbeCubeArray = _device.CreateTexture(new PreviewTextureDesc(
-                Width: HdrpProbeFaceSize,
-                Height: HdrpProbeFaceSize,
-                Format: PreviewTextureFormat.Rgba16Float,
-                Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
-                Dimension: ShaderPreviewTextureDimension.TextureCubeArray,
-                MipLevels: HdrpProbeMipCount,
-                ArraySize: HdrpMaxActiveProbes * 6));
-
             var fsState = new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.Always, ZWrite = false };
-            _hdrpProbeMipCopyPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            _hdrpProbeFilterPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs),
-                Fragment: HdrpDeferredLighting.ProbeMipCopyFragment.Value,
+                Fragment: HdrpDeferredLighting.ProbeFilterFragment.Value,
                 State: fsState,
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
-            _hdrpProbeMipCopyCb = _device.CreateBuffer<HdrpProbeMipCopyCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpProbeFilterCb = _device.CreateBuffer<HdrpProbeFilterCb>([default], PreviewBufferKind.Constant, mutable: true);
+            Span<Vec4> kernel = stackalloc Vec4[HdrpProbeSamples[^1]];
+            for (int mip = 0; mip < HdrpProbeMipCount; mip++)
+            {
+                BuildHdrpProbeKernel(mip, kernel);
+                _hdrpProbeKernels[mip] = _device.CreateBuffer<Vec4>(kernel, PreviewBufferKind.Constant, mutable: false);
+            }
             _hdrpMultiProbeInitialized = true;
         }
 
@@ -2306,9 +2297,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     continue;
                 }
 
-                float intensity = float.IsFinite(info.Intensity) ? MathF.Max(0f, info.Intensity) : 1f;
-                float weight = float.IsFinite(info.ProbeWeight) ? Math.Clamp(info.ProbeWeight, 0f, 1f) : 1f;
-                if (intensity <= 1e-4f || weight <= 1e-4f)
+                if (!float.IsFinite(info.Intensity) || !float.IsFinite(info.ProbeWeight))
+                    throw new InvalidDataException($"Invalid intensity or weight for HDRP probe {info.Name}.");
+                if (info.Intensity <= 0f || info.ProbeWeight <= 0f)
                 {
                     continue;
                 }
@@ -2405,6 +2396,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
+            if (frameCtx.HasHdrpLitDraws)
+                PrepareHdrpLitProbes(reflectionMult * probeMult, token);
+            if (!frameCtx.HasHdrpMaterials)
+                return;
+
             if (_hdrpProbeCandidatesScratch.Count > 1)
             {
                 _hdrpProbeCandidatesScratch.Sort(HdrpProbeRankComparison);
@@ -2416,13 +2412,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (_hdrpProbeCandidatesScratch[0].ContainsEye)
             {
                 var best = _hdrpProbeCandidatesScratch[0];
-                var bestCube128 = GetOrPrefilterHdrpReflectionProbe128(best.Compiled, token);
+                var bestCube128 = FilterHdrpProbe(best.Compiled, octahedral: false, token);
                 float bestInt = reflectionMult * probeMult * MathF.Max(0f, best.Info.Intensity);
                 frameCtx.DefaultSpecCube = new ShaderPreviewRenderer.GpuTexture(bestCube128, _cubemapLinearClampSampler);
                 frameCtx.DefaultSpecCubeHdrLinear = new Vec4(bestInt, 1f, 0f, 0f);
                 frameCtx.DefaultSpecCubeHdrGamma = frameCtx.DefaultSpecCubeHdrLinear;
                 frameCtx.DefaultSpecCubeHdrFallback = new Vec4(bestInt, 0f, 0f, 0f);
             }
+
+            if (_hdrpDeferredScratch.Count == 0)
+                return;
 
             // Sort selected <= 8 probes into HDRP evaluation order (Importance desc, volume asc, dist asc).
             if (activeCount > 1)
@@ -2431,13 +2430,24 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             EnsureHdrpMultiProbeResources();
+            if (!_hdrpActiveProbeCubeArray.IsValid)
+            {
+                _hdrpActiveProbeCubeArray = _device.CreateTexture(new PreviewTextureDesc(
+                    Width: HdrpProbeFaceSize,
+                    Height: HdrpProbeFaceSize,
+                    Format: PreviewTextureFormat.Rgba16Float,
+                    Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
+                    Dimension: ShaderPreviewTextureDimension.TextureCubeArray,
+                    MipLevels: HdrpProbeMipCount,
+                    ArraySize: HdrpMaxActiveProbes * 6));
+            }
 
             // 2-pass LRU allocation so active probes this frame never evict one another.
             long frameId = frameCtx.FrameId;
             for (int i = 0; i < activeCount; i++)
             {
                 var cand = _hdrpProbeCandidatesScratch[i];
-                var cube128 = GetOrPrefilterHdrpReflectionProbe128(cand.Compiled, token);
+                var cube128 = FilterHdrpProbe(cand.Compiled, octahedral: false, token);
                 _hdrpProbeSelectedCube[i] = cube128;
                 int hitSlot = -1;
                 for (int s = 0; s < HdrpMaxActiveProbes; s++)
@@ -2597,53 +2607,94 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             frameCtx.HdrpActiveProbeCount = (uint)activeCount;
         }
 
-        private GpuTextureHandle GetOrPrefilterHdrpReflectionProbe128(
-            CompiledReflectionProbe probe,
-            CancellationToken token)
+        private void PrepareHdrpLitProbes(float multiplier, CancellationToken token)
         {
-            if (_hdrpPrefilteredProbes.TryGetValue(probe.Cubemap.Image, out var cached))
+            int remaining = 0;
+            foreach (var candidate in _hdrpProbeCandidatesScratch)
+            {
+                var probe = candidate.Compiled;
+                probe.HdrpVisibleRender = _renderCallSeq;
+                float intensity = multiplier * candidate.Info.Intensity * Math.Clamp(candidate.Info.ProbeWeight, 0f, 1f);
+                probe.HdrpProjectionParams = new Vec4(intensity, 0f, (float)HdrpProbePadding / HdrpProjectionSize(probe.FaceSize), 0f);
+                if (!probe.HdrpProjection.IsValid)
+                    remaining++;
+            }
+            if (remaining == 0)
+                return;
+
+            foreach (ref readonly var draw in CollectionsMarshal.AsSpan(_visibleScratch))
+            {
+                if (!draw.IsFallbackPbr || !GetFallbackMaterialByKey(draw.MaterialKey).IsLit)
+                    continue;
+
+                CompiledReflectionProbe? probe;
+                if ((uint)draw.ReflectionProbeIndex < (uint)_reflectionProbes.Count)
+                    probe = _reflectionProbes[draw.ReflectionProbeIndex];
+                else
+                {
+                    var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                        ? draw.WorldCenterUnity : draw.WorldUnity.Translation;
+                    SelectDualReflectionProbesAtPoint(center, true, out probe, out _, out _);
+                }
+                if (probe == null || probe.HdrpVisibleRender != _renderCallSeq || probe.HdrpProjection.IsValid)
+                    continue;
+
+                probe.HdrpProjection = FilterHdrpProbe(probe, octahedral: true, token);
+                if (--remaining == 0)
+                    break;
+            }
+        }
+
+        private static int HdrpProjectionSize(int faceSize) => checked(Math.Max(faceSize, 32) * (faceSize < 512 ? 4 : 2));
+
+        private GpuTextureHandle FilterHdrpProbe(CompiledReflectionProbe probe, bool octahedral, CancellationToken token)
+        {
+            var key = (probe.Cubemap.Image, probe.HdrLinear.W != 0f, octahedral);
+            if (_hdrpPrefilteredProbes.TryGetValue(key, out var cached))
             {
                 return cached;
             }
 
             EnsureHdrpMultiProbeResources();
-            var target128 = _device.CreateTexture(new PreviewTextureDesc(
-                Width: HdrpProbeFaceSize,
-                Height: HdrpProbeFaceSize,
+            int size = octahedral ? HdrpProjectionSize(probe.FaceSize) : HdrpProbeFaceSize;
+            int faces = octahedral ? 1 : 6;
+            var target = _device.CreateTexture(new PreviewTextureDesc(
+                Width: size,
+                Height: size,
                 Format: PreviewTextureFormat.Rgba16Float,
-                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource,
-                Dimension: ShaderPreviewTextureDimension.Cube,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
+                Dimension: octahedral ? ShaderPreviewTextureDimension.Texture2D : ShaderPreviewTextureDimension.Cube,
                 MipLevels: HdrpProbeMipCount,
-                ArraySize: 6));
+                ArraySize: faces));
 
-            if (probe.MipCount > 1)
+            try
             {
-                var decode = probe.IsHdr
-                    ? new Vec4(1f, 1f, 0f, 0f)
-                    : new Vec4(
-                        probe.Intensity > 1e-4f ? probe.HdrLinear.X / probe.Intensity : probe.HdrLinear.X,
-                        probe.HdrLinear.Y,
-                        0f,
-                        probe.HdrLinear.W);
-                float maxSrcMip = MathF.Max(0f, probe.MipCount - 1);
+                // Unity reconstructs the specular mip chain from the original radiance.
+                var cb = new HdrpProbeFilterCb();
+                if (probe.HdrLinear.W != 0f)
+                {
+                    var decode = UrpRenderPipelineProvider.ComputeSpecCubeHdrParams(probe.SourceFormat, isHdrProbe: true);
+                    cb.DecodeScale = decode.X;
+                    cb.DecodeExponent = decode.Y;
+                }
                 for (int mip = 0; mip < HdrpProbeMipCount; mip++)
                 {
-                    int mipSize = Math.Max(1, HdrpProbeFaceSize >> mip);
-                    float srcMip = MathF.Min(mip, maxSrcMip);
-                    for (int face = 0; face < 6; face++)
+                    int mipSize = size >> mip;
+                    cb.SampleCount = (uint)HdrpProbeSamples[mip];
+                    if (octahedral)
+                    {
+                        int padding = Math.Max(HdrpProbePadding, 2 << mip);
+                        cb.ProjectionScale = 1f + (float)padding / (size - HdrpProbePadding);
+                    }
+                    for (int face = 0; face < faces; face++)
                     {
                         token.ThrowIfCancellationRequested();
-                        var cb = new HdrpProbeMipCopyCb
-                        {
-                            Decode = decode,
-                            FaceIndex = (uint)face,
-                            MipLevel = srcMip
-                        };
-                        _device.UpdateBuffer<HdrpProbeMipCopyCb>(_hdrpProbeMipCopyCb, [cb]);
+                        cb.FaceIndex = (uint)face;
+                        _device.UpdateBuffer<HdrpProbeFilterCb>(_hdrpProbeFilterCb, [cb]);
                         _device.SetRenderPass(new PreviewRenderPassDesc(
-                            ColorTarget: target128,
+                            ColorTarget: target,
                             DepthTarget: default,
-                            Pipeline: _hdrpProbeMipCopyPipeline,
+                            Pipeline: _hdrpProbeFilterPipeline,
                             ViewportX: 0,
                             ViewportY: 0,
                             ViewportWidth: mipSize,
@@ -2651,27 +2702,54 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             RenderTargetArraySlice: face,
                             RenderTargetMipSlice: mip));
                         _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _hdrpProbeMipCopyCb);
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _hdrpProbeFilterCb);
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 1, _hdrpProbeKernels[mip]);
                         _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, probe.Cubemap.Image);
                         _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _cubemapLinearClampSampler);
                         _device.DrawVertices(3);
                     }
                 }
                 _device.ClearBindings();
+                _hdrpPrefilteredProbes.Add(key, target);
+                return target;
             }
-            else
+            catch
             {
-                PrefilterCubemapToTarget(
-                    probe.Cubemap.Image,
-                    probe.FaceSize > 0 ? probe.FaceSize : HdrpProbeFaceSize,
-                    target128,
-                    HdrpProbeFaceSize,
-                    token);
                 _device.ClearBindings();
+                ReleaseTexture(target);
+                throw;
+            }
+        }
+
+        internal static void BuildHdrpProbeKernel(int mip, Span<Vec4> samples)
+        {
+            samples.Clear();
+            if (mip == 0)
+            {
+                samples[0] = new Vec4(0f, 0f, 1f, 1f);
+                return;
             }
 
-            _hdrpPrefilteredProbes[probe.Cubemap.Image] = target128;
-            return target128;
+            // Invert the HDRP roughness-to-LOD curve, then integrate the visible GGX lobe.
+            float lod = mip / (float)(HdrpProbeMipCount - 1);
+            float p = (1.7f - MathF.Sqrt(2.89f - 2.8f * lod)) / 1.4f;
+            float a2 = p * p * p * p;
+            int count = HdrpProbeSamples[mip];
+            int sequenceLength = (int)MathF.Floor((count - 0.5f) * (1f + a2)) + 1;
+            float weightSum = 0f;
+            for (int i = 0; i < count; i++)
+            {
+                float u = (i + 0.5f) / sequenceLength;
+                float nh2 = (1f - u) / (1f + (a2 - 1f) * u);
+                float nl = 2f * nh2 - 1f;
+                float radius = MathF.Sqrt(MathF.Max(0f, 1f - nl * nl));
+                var (sin, cos) = MathF.SinCos(MathF.Tau * (i * 0.61803398875f % 1f));
+                float weight = nl / (nl + MathF.Sqrt(nl * nl * (1f - a2) + a2));
+                samples[i] = new Vec4(radius * cos, radius * sin, nl, weight);
+                weightSum += weight;
+            }
+            for (int i = 0; i < count; i++)
+                samples[i].W /= weightSum;
         }
 
         private void ClearHdrpPrefilteredProbes()
@@ -3188,21 +3266,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool solidColor = clearMode == Scene3DHdrpClearColorMode.Color;
-            bool fallbackStudioBackdrop = !solidColor
+            bool studioBackdrop = !solidColor
                 && !frameCtx.HasHdrpSky
                 && frameCtx.HasHdrpLightingIbl
                 && !HasExplicitHdrpSkyNoneOverride(frameCtx.SceneLighting?.Environment?.HdrpVolumes);
-            if (!frameCtx.HasHdrpVolumeState && !fallbackStudioBackdrop)
+            if (!frameCtx.HasHdrpVolumeState && !studioBackdrop)
             {
                 return false;
             }
-            if (!solidColor && !frameCtx.HasHdrpSky && !fallbackStudioBackdrop)
+            if (!solidColor && !frameCtx.HasHdrpSky && !studioBackdrop)
             {
                 return false;
             }
 
             EnsureHdrpSkyResources();
-            if (!fallbackStudioBackdrop && frameCtx.Options.EnableFog && frameCtx.HdrpFog.Enabled && _depthTexture.IsValid)
+            if (!studioBackdrop && frameCtx.Options.EnableFog && frameCtx.HdrpFog.Enabled && _depthTexture.IsValid)
             {
                 DrawHdrpSkyWithFog(colorTarget, solidColor, camHdrp?.BackgroundColorHdr ?? Vec4.Zero, frameCtx);
                 return true;
@@ -3215,8 +3293,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var viewForward = HdrpDeferredLighting.ViewForward(frameCtx.View, frameCtx.RenderProjection);
-            float skyExposure = fallbackStudioBackdrop ? 1f : frameCtx.HdrpExposureMultiplier;
-            float skyAutoExposure = !fallbackStudioBackdrop && frameCtx.HdrpAutoExposureActive ? 1f : 0f;
+            float skyExposure = studioBackdrop ? 1f : frameCtx.HdrpExposureMultiplier;
+            float skyAutoExposure = !studioBackdrop && frameCtx.HdrpAutoExposureActive ? 1f : 0f;
             var cb = new HdrpSkyBackdropCb
             {
                 InvViewProj = invVp,
@@ -3846,9 +3924,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (options.RequireCpuReadback)
                     {
-                        byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
-                        SwizzleBgraToRgbaInPlace(bgra);
-                        return bgra;
+                        return ReadPresentPixels(targetSlot, width, height, options.ReuseReadbackBuffer);
                     }
 
                     return Array.Empty<byte>();
@@ -3879,8 +3955,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, _presentReadbackTarget, width, height);
-            return (options.RequireCpuReadback || options.UseSharedPresent)
-                ? ReadPresentPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm, options.ReuseReadbackBuffer)
+            return options.RequireCpuReadback
+                ? ReadPresentPixels(_presentReadbackTarget, width, height, options.ReuseReadbackBuffer)
                 : Array.Empty<byte>();
         }
 
@@ -3922,8 +3998,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_hdrpSkyHdriRawCube);
             ReleaseTexture(_hdrpSkyCube);
             ReleaseTexture(_hdrpSkyCubeArray);
-            ReleaseTexture(_hdrpFallbackStudioCube);
-            ReleaseTexture(_hdrpFallbackStudioCubeArray);
+            ReleaseTexture(_hdrpStudioCube);
+            ReleaseTexture(_hdrpStudioCubeArray);
             ReleaseTexture(_hdrpSkyStripTarget);
             ReleaseBuffer(_hdrpSkyCopyCb);
             ReleaseBuffer(_hdrpSkyStripCb);
@@ -3931,7 +4007,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_hdrpCameraColorBuffer);
             ReleaseTexture(_hdrpActiveProbeCubeArray);
             ReleaseBuffer(_hdrpActiveProbesBuffer);
-            ReleaseBuffer(_hdrpProbeMipCopyCb);
+            ReleaseBuffer(_hdrpProbeFilterCb);
+            foreach (var kernel in _hdrpProbeKernels)
+                ReleaseBuffer(kernel);
+            Array.Clear(_hdrpProbeKernels);
             ReleaseBuffer(_hdrpDiffusionProfilesCb);
 
             _hdrpExposureTexture = default;
@@ -3942,8 +4021,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpActiveProbeCubeArray = default;
             _hdrpActiveProbesBuffer = default;
             _hdrpActiveProbesBufferBytes = 0;
-            _hdrpProbeMipCopyPipeline = default;
-            _hdrpProbeMipCopyCb = default;
+            _hdrpProbeFilterPipeline = default;
+            _hdrpProbeFilterCb = default;
             _hdrpMultiProbeInitialized = false;
             _hdrpProbeCandidatesScratch.Clear();
             _hdrpDiffusionProfilesCb = default;
@@ -3953,10 +4032,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpSkyHdriRawCube = default;
             _hdrpSkyCube = default;
             _hdrpSkyCubeArray = default;
-            _hdrpFallbackStudioCube = default;
-            _hdrpFallbackStudioCubeArray = default;
-            _hdrpFallbackStudioSh = default;
-            _hdrpFallbackStudioBaked = false;
+            _hdrpStudioCube = default;
+            _hdrpStudioCubeArray = default;
+            _hdrpStudioSh = default;
+            _hdrpStudioBaked = false;
             _hdrpSkyStripTarget = default;
             _hdrpSkyCopyPipeline = default;
             _hdrpSkyStripPipeline = default;

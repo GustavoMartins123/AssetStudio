@@ -108,7 +108,8 @@ class Program
             .WithInterFont()
             .LogToTrace();
 
-        if (OperatingSystem.IsWindows() && ShaderPreviewRendererFactory.IsExplicitVulkanRequested)
+        if (OperatingSystem.IsWindows() && (ShaderPreviewRendererFactory.IsExplicitVulkanRequested
+            || ShaderPreviewRendererFactory.IsExplicitOpenGlRequested))
         {
             builder = builder.With(new Win32PlatformOptions
             {

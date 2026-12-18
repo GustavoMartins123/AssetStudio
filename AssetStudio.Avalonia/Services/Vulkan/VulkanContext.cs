@@ -81,7 +81,7 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal const string ForceSoftwareEnvVar = "ASSETSTUDIO_VULKAN_SOFTWARE";
     private const int VK_ERROR_FRAGMENTED_POOL = -12;
 
-    private const int CommandRingSlots = 2;
+    internal const int CommandRingSlots = 2;
 
     private readonly object _sync = new();
     private readonly List<ulong> _descriptorPools = new();
@@ -100,6 +100,7 @@ internal sealed unsafe class VulkanContext : IDisposable
     private readonly bool[] _slotInFlight = new bool[CommandRingSlots];
     private readonly ulong[] _slotBatchSeq = new ulong[CommandRingSlots];
     private int _activeCommandSlot;
+    private bool _submissionFailed;
     private readonly ulong _pipelineCache;
     private readonly VkPhysicalDeviceMemoryProperties _memoryProperties;
     private readonly InstanceDispatch _inst;
@@ -1378,12 +1379,19 @@ internal sealed unsafe class VulkanContext : IDisposable
         ResetTransientDescriptorPoolsForSlot(slot);
     }
 
+    internal int PrepareCommandSlot()
+    {
+        // A draw can allocate descriptors before it begins the primary command buffer.
+        // Retire the previous submission before touching any resource in this slot.
+        if (!CanBeginOneShot()) WaitForSubmitFence(_activeCommandSlot);
+        return _activeCommandSlot;
+    }
+
     internal nint BeginOneShot()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        int slot = _activeCommandSlot;
-        WaitSlotFenceIfInFlight(slot);
+        int slot = PrepareCommandSlot();
 
         nint cmd = _commandBuffers[slot];
         CheckResult(_dev.ResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
@@ -1398,6 +1406,48 @@ internal sealed unsafe class VulkanContext : IDisposable
 
     internal void EndAndSubmitOneShot(ulong batchSeq = 0) =>
         EndAndSubmitOneShotWithSync(waitSemaphore: 0UL, waitStageMask: 0u, signalSemaphore: 0UL, waitForFence: true, batchSeq: batchSeq);
+
+    internal int EndAndSubmitOneShotAsync(ulong batchSeq)
+    {
+        int slot = _activeCommandSlot;
+        try
+        {
+            EndAndSubmitOneShotWithSync(waitSemaphore: 0UL, waitStageMask: 0u, signalSemaphore: 0UL, waitForFence: false, batchSeq: batchSeq);
+        }
+        catch
+        {
+            // Image layouts were tracked while recording and may no longer match the device.
+            _submissionFailed = true;
+            throw;
+        }
+        return slot;
+    }
+
+    internal bool CanBeginOneShot()
+    {
+        if (_submissionFailed)
+            throw new InvalidOperationException("Vulkan submission failed. Recreate the device before recording more commands.");
+        return TryCompleteSubmit(_activeCommandSlot, _slotBatchSeq[_activeCommandSlot]);
+    }
+
+    internal bool TryCompleteSubmit(int slot, ulong batchSeq)
+    {
+        if (!_slotInFlight[slot] || _slotBatchSeq[slot] != batchSeq)
+        {
+            return true;
+        }
+        ulong fence = _submitFences[slot];
+        int result = _dev.WaitForFences(_device, 1, &fence, VK_TRUE, 0);
+        if (result == VK_TIMEOUT)
+        {
+            return false;
+        }
+        CheckResult(result, "vkWaitForFences(async readback)");
+        _slotInFlight[slot] = false;
+        _slotBatchSeq[slot] = 0;
+        ResetTransientDescriptorPoolsForSlot(slot);
+        return true;
+    }
 
     internal void EndAndSubmitOneShotWithSync(ulong waitSemaphore, uint waitStageMask, ulong signalSemaphore, bool waitForFence, ulong batchSeq = 0)
     {

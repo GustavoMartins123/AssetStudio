@@ -464,6 +464,7 @@ void main()
 
         private void ClearPendingScene3DShaderFrameLocked()
         {
+            pendingScene3DShaderFrame?.OpenGlPresentPacket?.Release();
             pendingScene3DShaderFrame = null;
             pendingScene3DShaderViewProj = null;
             Volatile.Write(ref uploadedScene3DShaderFrame, null);
@@ -755,8 +756,9 @@ void main()
 
             if (frame.IsUnifiedSceneFrame)
             {
-            return frame.VulkanPresentPacket is { IsZeroCopy: true }
-                || frame.SharedPresentHandle != 0
+                return frame.VulkanPresentPacket is { IsZeroCopy: true }
+                    || frame.OpenGlPresentPacket != null
+                    || frame.SharedPresentHandle != 0
                     || (frame.RgbaPixels != null && frame.RgbaPixels.Length >= pixelCount * 4);
             }
 
@@ -837,6 +839,8 @@ void main()
         {
             lock (scene3DUploadLock)
             {
+                if (pendingScene3DShaderFrame?.OpenGlPresentPacket != frame?.OpenGlPresentPacket)
+                    pendingScene3DShaderFrame?.OpenGlPresentPacket?.Release();
                 pendingScene3DShaderFrame = frame;
                 pendingScene3DShaderViewProj = frame != null ? renderedViewProj : null;
                 pendingReleaseSceneShaderTextures = frame == null;
@@ -1730,6 +1734,11 @@ void main()
                 return false;
             }
 
+            if (frame.OpenGlPresentPacket is { } openGlPacket)
+            {
+                return openGlPacket.Draw(SharedOpenGlViewport, _drawSharedOpenGlTexture ??= DrawSharedOpenGlTexture);
+            }
+
         if (frame.VulkanPresentPacket is { IsZeroCopy: true } vulkanPacket)
         {
             if (TryPresentVulkanZeroCopyFrame(vulkanPacket))
@@ -1922,6 +1931,9 @@ void main()
                 GL.BindTexture(TextureTarget.Texture2D, 0);
             }
         }
+
+        private Action<int>? _drawSharedOpenGlTexture;
+        private void DrawSharedOpenGlTexture(int texture) => DrawUnifiedFullscreenBlit(texture, alreadyBoundOnUnit0: false);
 
         private void DrawUnifiedFullscreenBlit(int glTextureId, bool alreadyBoundOnUnit0)
         {

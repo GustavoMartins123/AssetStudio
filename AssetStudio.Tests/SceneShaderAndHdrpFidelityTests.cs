@@ -513,45 +513,11 @@ public sealed class SceneShaderAndHdrpFidelityTests
     }
 
     // -------------------------------------------------------------------------
-    // 5. HDRP Studio IBL/Backdrop Fallback & Punctual Light FadeDistance <= 0 Retention
+    // 5. HDRP ambient lighting and punctual light range
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void HdrpStudioFallbackDecision_DistinguishesMissingVolumeFromExplicitSkyNone()
-    {
-        var sceneLightingOn = new Scene3DEffectiveLighting(
-            NumericsVector3.UnitY, NumericsVector3.One,
-            -NumericsVector3.UnitY, NumericsVector3.Zero,
-            NumericsVector3.Zero, UsingSceneLights: true, SummaryText: string.Empty)
-        {
-            UseSceneLights = true
-        };
-        var studioLighting = sceneLightingOn with { UseSceneLights = false };
-
-        var explicitSkyNone = new Scene3DHdrpVolumeStack(
-            DefaultProfile: null,
-            Volumes: [new Scene3DHdrpVolume(true, 0f, 1f, 0f, 0, VisualEnvironment: new(Scene3DHdrpSkyType.None))]);
-
-        // Missing volume stack -> full studio IBL fallback (not subtle fill).
-        Assert.False(D3D11ShaderPreviewRenderer.SceneRenderer.HasExplicitHdrpSkyNoneOverride(null));
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.ShouldUseHdrpStudioIblFallback(null, sceneLightingOn, enableSkybox: true, out bool subtleMissing));
-        Assert.False(subtleMissing);
-
-        // Explicit SkyType.None with EnableSkybox=true -> subtle ambient fill only.
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.HasExplicitHdrpSkyNoneOverride(explicitSkyNone));
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.ShouldUseHdrpStudioIblFallback(explicitSkyNone, sceneLightingOn, enableSkybox: true, out bool subtleExplicit));
-        Assert.True(subtleExplicit);
-
-        // Explicit SkyType.None with EnableSkybox=false -> strictly disabled (preserves dark-room tests).
-        Assert.False(D3D11ShaderPreviewRenderer.SceneRenderer.ShouldUseHdrpStudioIblFallback(explicitSkyNone, sceneLightingOn, enableSkybox: false, out _));
-
-        // Explicit studio preview mode (UseSceneLights == false) always provides studio IBL.
-        Assert.True(D3D11ShaderPreviewRenderer.SceneRenderer.ShouldUseHdrpStudioIblFallback(explicitSkyNone, studioLighting, enableSkybox: false, out bool subtleStudio));
-        Assert.False(subtleStudio);
-    }
-
-    [Fact]
-    public void HdrpDeferredRender_WithoutSkyVolumeOrSun_UsesStudioIblAndBackdropInsteadOfPureBlack()
+    public void HdrpDeferredRender_WithoutSky_UsesOnlySelectedLightingAndSceneProbes()
     {
         if (!IsD3D11Available())
         {
@@ -586,11 +552,11 @@ public sealed class SceneShaderAndHdrpFidelityTests
             HdrpSettings = new Scene3DHdrpFrameSettings(false, false, 0),
             HdrpVolumes = null
         };
-        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, camera.Position);
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], false, env, camera.Position);
         var quadWorld = NumericsMatrix4x4.CreateScale(1.1f, 1.1f, 1f);
         Scene3DShaderDraw[] draws = [new(0, MaterialKey: 1, MeshKey: 1, WorldUnity: quadWorld, ViewDepth: 4.0f)];
 
-        // With EnableSkybox=false, studio IBL/SH still lights the HDRP deferred geometry cleanly while empty corners stay dark.
+        // Hiding the backdrop should leave the selected studio lighting intact.
         var noSkyFrame = renderer.Render(
             draws, view, projection, eye, size, size, 0f, CancellationToken.None,
             Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false },
@@ -598,18 +564,156 @@ public sealed class SceneShaderAndHdrpFidelityTests
         var centerNoSky = ReadPixel(noSkyFrame.RgbaPixels, size, size / 2, size / 2);
         var cornerNoSky = ReadPixel(noSkyFrame.RgbaPixels, size, 2, 2);
         Assert.True(centerNoSky.R > 40 && centerNoSky.G > 40 && centerNoSky.B > 40,
-            $"Expected HDRP deferred quad to receive neutral studio IBL/SH fallback, got {centerNoSky}.");
+            $"Expected studio lighting on the quad, got {centerNoSky}.");
         Assert.True(cornerNoSky.R < 5 && cornerNoSky.G < 5 && cornerNoSky.B < 5,
             $"Expected empty corner to stay dark with EnableSkybox=false, got {cornerNoSky}.");
 
-        // With EnableSkybox=true and no sky volume, neutral studio backdrop also fills the background.
         var withSkyFrame = renderer.Render(
             draws, view, projection, eye, size, size, 0f, CancellationToken.None,
             Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = true, EnableFog = false },
             lighting, camera.NearPlane, camera.FarPlane);
         var cornerWithSky = ReadPixel(withSkyFrame.RgbaPixels, size, 2, 2);
         Assert.True(cornerWithSky.R > 40 && cornerWithSky.G > 40 && cornerWithSky.B > 40,
-            $"Expected neutral studio sky backdrop when HDRP volume stack is absent, got {cornerWithSky}.");
+            $"Expected the selected studio backdrop, got {cornerWithSky}.");
+
+        var skyNone = new Scene3DHdrpVolumeStack(null,
+        [
+            new Scene3DHdrpVolume(true, 0f, 1f, 0f, 0,
+                VisualEnvironment: new(Scene3DHdrpSkyType.None),
+                Exposure: new(Mode: Scene3DHdrpExposureMode.Fixed, FixedExposure: -MathF.Log2(HdrpVolumeSettings.ImperfectLensAttenuation)),
+                Tonemapping: new(Scene3DHdrpTonemappingMode.None))
+        ]);
+
+        (byte R, byte G, byte B, byte A) RenderScene(Scene3DEnvironmentInfo environment, bool enableSkybox)
+        {
+            var scene = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, environment, camera.Position);
+            var frame = renderer.Render(draws, view, projection, eye, size, size, 0f, CancellationToken.None,
+                Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = enableSkybox, EnableFog = false },
+                scene, camera.NearPlane, camera.FarPlane);
+            var corner = ReadPixel(frame.RgbaPixels, size, 2, 2);
+            Assert.True(corner.R < 5 && corner.G < 5 && corner.B < 5, $"Unexpected background light: {corner}.");
+            return ReadPixel(frame.RgbaPixels, size, size / 2, size / 2);
+        }
+
+        foreach (var volumes in new Scene3DHdrpVolumeStack?[] { null, skyNone })
+        {
+            var empty = new Scene3DEnvironmentInfo
+            {
+                ActiveRenderPipeline = "HDRP",
+                HdrpSettings = env.HdrpSettings,
+                HdrpVolumes = volumes
+            };
+            foreach (bool enableSkybox in new[] { true, false })
+            {
+                var dark = RenderScene(empty, enableSkybox);
+                Assert.True(dark.R < 5 && dark.G < 5 && dark.B < 5, $"Unexpected light without a sky or probes: {dark}.");
+            }
+
+            var coefficients = new float[SphericalHarmonicsL2.CoefficientCount];
+            coefficients[0] = 0.5f;
+            var custom = new Scene3DEnvironmentInfo
+            {
+                ActiveRenderPipeline = "HDRP",
+                HdrpSettings = env.HdrpSettings,
+                HdrpVolumes = volumes,
+                HasRenderSettings = true,
+                AmbientMode = 4,
+                AmbientProbeSh = coefficients
+            };
+            var red = RenderScene(custom, true);
+            Assert.True(red.R > 40 && red.G < 5 && red.B < 5, $"Expected the red custom probe, got {red}.");
+            Assert.Equal(red, RenderScene(custom, false));
+
+            renderer.SetAdaptiveProbeVolume(AdaptiveProbeVolumeData.FromProbes(
+                [new AdaptiveProbeVolumeSample(NumericsVector3.Zero, NumericsVector3.UnitZ, default, default, default)],
+                gridX: 2, gridY: 2, gridZ: 2));
+            var blue = RenderScene(custom, true);
+            Assert.True(blue.R < 5 && blue.G < 5 && blue.B > 40, $"Expected the blue adaptive probe, got {blue}.");
+            renderer.SetAdaptiveProbeVolume(null);
+            Assert.Equal(red, RenderScene(custom, true));
+        }
+    }
+
+    [Fact]
+    public void HdrpProbeKernel_PreservesUniformRadianceAndWidensWithRoughness()
+    {
+        Span<NumericsVector4> samples = stackalloc NumericsVector4[89];
+        float previous = float.PositiveInfinity;
+        for (int mip = 0; mip <= 6; mip++)
+        {
+            D3D11ShaderPreviewRenderer.SceneRenderer.BuildHdrpProbeKernel(mip, samples);
+            float total = 0f, cosine = 0f;
+            foreach (var s in samples)
+            {
+                if (s.W == 0f)
+                    continue;
+                Assert.InRange(s.W, 0f, 1f);
+                Assert.InRange(s.Z, 0f, 1f);
+                Assert.InRange(new NumericsVector3(s.X, s.Y, s.Z).LengthSquared(), 0.99999f, 1.00001f);
+                total += s.W;
+                cosine += s.Z * s.W;
+            }
+            Assert.InRange(total, 0.99999f, 1.00001f);
+            Assert.True(cosine < previous);
+            previous = cosine;
+        }
+    }
+
+    [Fact]
+    public void HdrpLit_UsesOriginalProbeRadianceAndClearsItWhenRemoved()
+    {
+        if (!IsD3D11Available())
+            return;
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        AddUnitQuadMesh(renderer, 1);
+        renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+            NumericsVector4.One, NumericsVector4.Zero, new(1, 1, 0, 0), Metallic: 1f, Smoothness: 0.1f, IsDoubleSided: true));
+        var eye = new NumericsVector3(0, 0, 4);
+        var (view, projection, cameraEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY),
+            NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 50f), eye);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "HDRP",
+            HdrpVolumes = new Scene3DHdrpVolumeStack(null,
+            [
+                new Scene3DHdrpVolume(true, 0, 1, 0, 0,
+                    VisualEnvironment: new(Scene3DHdrpSkyType.None),
+                    Exposure: new(Scene3DHdrpExposureMode.Fixed, -MathF.Log2(HdrpVolumeSettings.ImperfectLensAttenuation)),
+                    Tonemapping: new(Scene3DHdrpTonemappingMode.None))
+            ])
+        };
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, eye);
+        var options = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
+        (byte R, byte G, byte B, byte A) Render(int index)
+        {
+            Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.Identity, 4, IsFallbackPbr: true, ReflectionProbeIndex: index)];
+            var frame = renderer.Render(draws, view, projection, cameraEye, 64, 64, 0f, CancellationToken.None, options, lighting);
+            Assert.Contains(0, frame.RenderedItemIndices);
+            return ReadPixel(frame.RgbaPixels, 64, 32, 32);
+        }
+
+        // Each face has a red 2x2 base level and a deliberately green 1x1 mip.
+        var pixels = new byte[6 * 5 * 4];
+        for (int i = 0; i < 30; i++)
+        {
+            pixels[4 * i + (i % 5 == 4 ? 1 : 0)] = 128;
+            pixels[4 * i + 3] = 255;
+        }
+        var cube = new ShaderPreviewTexture(2, 2, 2, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels, 2, 1, 1, 0,
+            ArraySize: 6, Dimension: ShaderPreviewTextureDimension.Cube);
+        var probe = new Scene3DReflectionProbeGpuEntry(NumericsVector3.Zero, new(-5f), new(5f), 1, 0, false, 1,
+            false, cube, TextureFormat.RGBA32) { IsHdrpProbe = true };
+        renderer.SetReflectionProbes([probe]);
+        var red = Render(0);
+        Assert.True(red.R > 150 && red.G < 4 && red.B < 4, $"Expected the original probe color, got {red}.");
+        var memory = renderer.CaptureMemoryMetrics();
+        Assert.Equal(red, Render(-1));
+        Assert.Equal(memory.TextureBytes, renderer.CaptureMemoryMetrics().TextureBytes);
+        renderer.SetReflectionProbes(null);
+        var dark = Render(-1);
+        Assert.True(dark.R < 4 && dark.G < 4 && dark.B < 4, $"Unexpected reflection after removing the probe: {dark}.");
     }
 
     [Fact]

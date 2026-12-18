@@ -2110,9 +2110,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     if (options.RequireCpuReadback)
                     {
-                        byte[] bgra = ReadPresentPixels(targetSlot, width, height, PreviewTextureFormat.Bgra8Unorm, options.ReuseReadbackBuffer);
-                        SwizzleBgraToRgbaInPlace(bgra);
-                        return bgra;
+                        return ReadPresentPixels(targetSlot, width, height, options.ReuseReadbackBuffer);
                     }
 
                     return Array.Empty<byte>();
@@ -2143,8 +2141,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             RunAdvancedFinalPostFxPass(ldrScratch, _presentReadbackTarget, width, height, frameCtx);
-            return (options.RequireCpuReadback || options.UseSharedPresent)
-                ? ReadPresentPixels(_presentReadbackTarget, width, height, PreviewTextureFormat.Rgba8Unorm, options.ReuseReadbackBuffer)
+            return options.RequireCpuReadback
+                ? ReadPresentPixels(_presentReadbackTarget, width, height, options.ReuseReadbackBuffer)
                 : Array.Empty<byte>();
         }
 

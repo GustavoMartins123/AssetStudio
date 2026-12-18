@@ -951,6 +951,78 @@ public sealed class VulkanBackendCapabilitiesAndTranslationTests(ITestOutputHelp
     }
 
     [Fact]
+    public void VulkanAsyncReadback_ParallelDrawsKeepEachFramesTexturesAndConstants()
+    {
+        if (!EnsureVulkanAvailable()) return;
+        using var device = new VulkanPreviewDevice(forceSoftware: false);
+        if (!device.Capabilities.SupportsBindlessTextures)
+        {
+            _output.WriteLine("This draw requires Vulkan descriptor indexing.");
+            return;
+        }
+        _output.WriteLine(device.AdapterName);
+        using var scope = device.EnterContextScope();
+        const int size = 64;
+        var rt = device.CreateTexture(new PreviewTextureDesc(size, size, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        var vb = BuildTiledQuadGeometry(device, 4, out var ib, out uint[] commands);
+        var args = device.CreateIndirectArgumentsBuffer(4);
+        device.UpdateIndirectArgumentsBuffer(args, commands);
+        var red = CreateSolidTexture(device, 255, 0, 0, 255);
+        var green = CreateSolidTexture(device, 0, 255, 0, 255);
+        var sampler = device.CreateSampler(new PreviewSamplerDesc(0, 1));
+        var tint = device.CreateBuffer(new byte[16], PreviewBufferKind.Constant, mutable: true);
+        var pipe = device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+            Vertex: DummyStage(), Fragment: DummyStage(),
+            State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZWrite = false, ZTest = ShaderPreviewDepth.Off },
+            VertexAttributes: [new("POSITION", 0, 0, 3), new("TEXCOORD", 0, 12, 2), new("TEXCOORD", 1, 20, 1)],
+            VertexStride: 24,
+            NativeVertex: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV, SpirVFactory.BuildPosUvIdxVertexShader()),
+            NativeFragment: new PreviewNativeShaderStage(PreviewShaderIrFormat.SpirV,
+                SpirVFactory.BuildSet0UboSet1BindlessFragmentShader(), RuntimeTextureCount: 4)));
+        device.SetRenderPass(new PreviewRenderPassDesc(rt, default, pipe, 0, 0, size, size));
+        device.SetGeometry(vb, ib, 24, PreviewPrimitiveTopology.TriangleList);
+        device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, tint);
+        for (int i = 0; i < 4; ++i)
+            device.SetSampler(ShaderPreviewProgramKind.Pixel, VulkanPreviewDevice.PackDescriptorSlot(1, i), sampler);
+
+        VulkanReadbackTicket Draw(GpuTextureHandle color)
+        {
+            for (int i = 0; i < 4; ++i)
+                device.SetTexture(ShaderPreviewProgramKind.Pixel, VulkanPreviewDevice.PackDescriptorSlot(1, i), color);
+            device.DrawIndexedIndirectParallel(args, byteOffset: 0, drawCount: 4, workers: 2);
+            Assert.True(device.TryQueueRgba8Readback(rt, size, size, out var ticket));
+            return ticket;
+        }
+
+        var pixels = new byte[size * size * 4];
+        void Check(VulkanReadbackTicket ticket, byte r, byte g)
+        {
+            VulkanAsyncReadbackTests.Complete(device, ticket, pixels);
+            for (int y = 16; y < size; y += 32)
+            for (int x = 16; x < size; x += 32)
+            {
+                int offset = (y * size + x) * 4;
+                Assert.InRange(Math.Abs(pixels[offset] - r), 0, 1);
+                Assert.InRange(Math.Abs(pixels[offset + 1] - g), 0, 1);
+            }
+        }
+
+        device.ResetStats();
+        device.UpdateBuffer<NumericsVector4>(tint, [NumericsVector4.One]);
+        var first = Draw(red);
+        device.UpdateBuffer<NumericsVector4>(tint, [new(0.25f, 0.5f, 1, 1)]);
+        var second = Draw(green);
+        Check(second, 0, 128);
+        // Reuse the first command slot before collecting its pixels, with no clear before the draw.
+        var third = Draw(red);
+        Check(first, 255, 0);
+        Check(third, 64, 0);
+        Assert.Equal(3, device.Stats.Submissions);
+        Assert.Equal(0, device.Stats.GpuWaits);
+    }
+
+    [Fact]
     public void VulkanPreviewDevice_BackToBackDrawIndexedIndirectParallelInSameBatch_PreservesBothPasses()
     {
         if (!EnsureVulkanAvailable()) return;

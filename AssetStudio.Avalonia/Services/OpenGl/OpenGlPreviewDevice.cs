@@ -77,6 +77,33 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     private bool _disposed;
 
     public string BackendName { get; }
+
+    internal PreviewMemoryMetrics CaptureMemoryMetrics()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        long buffers = 0, textures = 0, managed = 0;
+        foreach (var buffer in _buffers.Values)
+        {
+            buffers += buffer.ByteSize;
+            managed += buffer.CpuShadow?.LongLength ?? 0;
+            if (!ReferenceEquals(buffer.ConstantReadbackCache, buffer.CpuShadow))
+                managed += buffer.ConstantReadbackCache?.LongLength ?? 0;
+        }
+        foreach (var buffer in _computeBuffers.Values)
+            buffers += buffer.ByteSize;
+        foreach (var buffer in _appendBuffers.Values)
+            buffers += (long)buffer.Capacity * buffer.ElementStride + sizeof(uint);
+        foreach (var texture in _textures.Values)
+        {
+            var desc = texture.Desc with { IncludeStencil = false };
+            if (!texture.Format.IsCompressed && PreviewTextureFormatInfo.IsBlockCompressed(desc.Format))
+                desc = desc with { Format = PreviewTextureFormat.Rgba8Unorm };
+            textures += PreviewMemoryMetrics.EstimateTextureBytes(desc);
+            if (texture.ShadowDepthMirror != 0)
+                textures += (long)desc.Width * desc.Height * sizeof(float);
+        }
+        return new(buffers, textures, _presentPackBuffer == 0 ? 0 : _presentBytes, 0, managed);
+    }
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.OpenGL;
     public PreviewDeviceCapabilities Capabilities { get; }
 
@@ -89,8 +116,20 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     }
 
     internal OpenGlPreviewDevice(bool? forceSoftware, bool forceGl41Profile = false)
+        : this(OpenGlOffscreenContext.Create(forceSoftware), forceGl41Profile)
     {
-        _context = OpenGlOffscreenContext.Create(forceSoftware);
+    }
+
+    internal OpenGlPreviewDevice(OpenGlOffscreenContext.Viewport viewport)
+        : this(viewport.CreateShared(), forceGl41Profile: false)
+    {
+        _presentSlots = [new(this, viewport), new(this, viewport)];
+        Capabilities = Capabilities with { SupportsZeroCopyPresentation = true };
+    }
+
+    private OpenGlPreviewDevice(OpenGlOffscreenContext context, bool forceGl41Profile)
+    {
+        _context = context;
         _gl = _context.Gl;
         _caps = _context.Capabilities;
         if (!_caps.SupportsGl41)
@@ -181,6 +220,147 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     }
 
     public IDisposable EnterContextScope() => _context.EnterScope();
+
+    private readonly PresentSlot[]? _presentSlots;
+    private int _nextPresentSlot;
+    internal bool SharesViewport => _presentSlots != null;
+
+    internal PresentSlot AcquirePresentation(int width, int height)
+    {
+        if (_presentSlots == null)
+            throw new InvalidOperationException("The OpenGL device has no shared viewport.");
+
+        for (int i = 0; i < _presentSlots.Length; i++)
+        {
+            var slot = _presentSlots[_nextPresentSlot];
+            _nextPresentSlot ^= 1;
+            if (slot.TryAcquire(width, height)) return slot;
+        }
+        throw new OpenGlPresentBusyException();
+    }
+
+    internal sealed class OpenGlPresentBusyException()
+        : InvalidOperationException("The viewport still owns both OpenGL presentation textures.");
+
+    // Only the worker allocates or deletes textures. Each packet retains the slot
+    // until the viewport replaces the frame or discards it before drawing.
+    internal sealed class PresentSlot(OpenGlPreviewDevice device, OpenGlOffscreenContext.Viewport viewport)
+    {
+        private readonly object _sync = new();
+        private long _generation;
+        private bool _published;
+        private nint _ready, _consumed;
+        private uint _texture;
+        private bool _disposed;
+        internal GpuTextureHandle Target { get; private set; }
+
+        internal bool TryAcquire(int width, int height)
+        {
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed || !viewport.IsActive, this);
+                if (_published) return false;
+                var gl = device._gl;
+                if (_consumed != 0)
+                {
+                    gl.WaitSync(_consumed, 0, ulong.MaxValue);
+                    gl.DeleteSync(_consumed);
+                    _consumed = 0;
+                }
+                if (_ready != 0)
+                {
+                    gl.DeleteSync(_ready); // The frame was dropped before the first draw.
+                    _ready = 0;
+                }
+                if (Target.IsValid)
+                {
+                    var desc = device.GetTexture(Target).Desc;
+                    if (desc.Width == width && desc.Height == height) return true;
+                    device.DestroyTexture(Target);
+                    Target = default;
+                }
+                Target = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba8Unorm,
+                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                _texture = device.GetTexture(Target).GlTexture;
+                return true;
+            }
+        }
+
+        internal PresentPacket Publish()
+        {
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed || !viewport.IsActive, this);
+                if (!Target.IsValid || _published)
+                    throw new InvalidOperationException("OpenGL presentation texture is not writable.");
+                _ready = Fence(device._gl);
+                _published = true;
+                return new PresentPacket(this, ++_generation);
+            }
+        }
+
+        private static nint Fence(GlSyncCommands gl)
+        {
+            nint fence = gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (fence == 0) throw new InvalidOperationException("OpenGL could not create a presentation fence.");
+            gl.Flush();
+            return fence;
+        }
+
+        internal bool Draw(long generation, OpenGlOffscreenContext.Viewport? current, Action<int> draw)
+        {
+            lock (_sync)
+            {
+                if (!_published || _generation != generation || !ReferenceEquals(current, viewport) || !viewport.IsActive)
+                    return false;
+                var gl = viewport.Gl;
+                if (_ready != 0)
+                {
+                    gl.WaitSync(_ready, 0, ulong.MaxValue);
+                    gl.DeleteSync(_ready);
+                    _ready = 0;
+                }
+                try
+                {
+                    draw(unchecked((int)_texture));
+                }
+                finally
+                {
+                    // A repaint supersedes the previous fence in this same command stream.
+                    if (_consumed != 0) gl.DeleteSync(_consumed);
+                    _consumed = 0;
+                    try { _consumed = Fence(gl); }
+                    catch { _published = false; _disposed = true; throw; }
+                }
+                return true;
+            }
+        }
+
+        internal void Release(long generation)
+        {
+            lock (_sync)
+                if (_generation == generation) _published = false;
+        }
+
+        internal void Close()
+        {
+            lock (_sync)
+            {
+                _disposed = true;
+                _published = false;
+                if (_ready != 0) device._gl.DeleteSync(_ready);
+                if (_consumed != 0) device._gl.DeleteSync(_consumed);
+                _ready = _consumed = 0;
+            }
+        }
+    }
+
+    internal readonly record struct PresentPacket(PresentSlot Slot, long Generation)
+    {
+        internal bool Draw(OpenGlOffscreenContext.Viewport? current, Action<int> draw) =>
+            Slot.Draw(Generation, current, draw);
+        internal void Release() => Slot.Release(Generation);
+    }
 
     // -------------------------------------------------------------------------
     // Buffers
@@ -2297,6 +2477,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             using (_context.EnterScope())
             {
+                if (_presentSlots != null)
+                    foreach (var slot in _presentSlots) slot.Close();
                 _gl.UseProgram(0);
                 _gl.BindVertexArray(0);
                 _gl.BindFramebuffer(GlDispatchTable.GL_FRAMEBUFFER, 0);

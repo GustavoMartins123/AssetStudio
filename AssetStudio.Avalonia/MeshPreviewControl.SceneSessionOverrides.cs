@@ -176,7 +176,7 @@ namespace AssetStudio.Avalonia
             pendingSessionMeshGpuSync = true;
             sessionOverridesVersion++;
             ResetSceneAnimationLocked();
-            pendingScene3DShaderFrame = null;
+            ClearPendingScene3DShaderFrameLocked();
         }
 
         private readonly Dictionary<Scene3DEditKey, SessionTextureRequest> desiredSessionTextureOverrides = new();
