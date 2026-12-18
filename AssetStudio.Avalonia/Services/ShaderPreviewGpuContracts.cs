@@ -410,6 +410,64 @@ internal sealed record PreviewComputePipelineDesc(
     PreviewNativeShaderStage? NativeCompute = null,
     IReadOnlyList<PreviewSpecializationConstantOverride>? SpecializationConstants = null);
 
+internal enum ComputeCounterInitialMode : byte
+{
+    Preserve = 0,
+    Reset = 1
+}
+
+internal readonly record struct ComputeDispatchIndirectRequest(
+    GpuIndirectBufferHandle ArgsBuffer,
+    int ByteOffset = 0)
+{
+    internal const int IndirectDispatchArgsByteSize = 12;
+    internal const int IndirectDrawIndexedArgsByteSize = 20;
+
+    internal bool IsValid => ArgsBuffer.IsValid && ByteOffset >= 0 && (ByteOffset & 3) == 0;
+}
+
+internal readonly record struct ComputeCounterCopyRequest(
+    GpuAppendBufferHandle SourceAppendBuffer,
+    GpuComputeBufferHandle SourceCounterBuffer,
+    GpuIndirectBufferHandle DestinationIndirectBuffer,
+    int DestinationByteOffset = 0,
+    bool SourceIsAppendBuffer = true)
+{
+    internal bool IsValid =>
+        DestinationIndirectBuffer.IsValid
+        && DestinationByteOffset >= 0
+        && (DestinationByteOffset & 3) == 0
+        && (SourceIsAppendBuffer ? SourceAppendBuffer.IsValid : SourceCounterBuffer.IsValid);
+
+    internal static ComputeCounterCopyRequest FromAppendBuffer(
+        GpuAppendBufferHandle source,
+        GpuIndirectBufferHandle destination,
+        int destinationByteOffset = 0) =>
+        new(source, default, destination, destinationByteOffset, SourceIsAppendBuffer: true);
+
+    internal static ComputeCounterCopyRequest FromCounterBuffer(
+        GpuComputeBufferHandle source,
+        GpuIndirectBufferHandle destination,
+        int destinationByteOffset = 0) =>
+        new(default, source, destination, destinationByteOffset, SourceIsAppendBuffer: false);
+}
+
+internal readonly record struct GpuBarrierTransition(
+    bool IsBuffer,
+    int LogicalResourceIndex,
+    int MipLevel,
+    uint SrcStageMask,
+    uint DstStageMask,
+    uint SrcAccessMask,
+    uint DstAccessMask,
+    uint OldLayout,
+    uint NewLayout,
+    uint SrcQueueFamilyIndex,
+    uint DstQueueFamilyIndex,
+    bool RequiresD3D11UavUnbind,
+    bool RequiresD3D11SrvUnbind,
+    bool IsExecutionOnly);
+
 internal readonly record struct PreviewRenderPassDesc(
     GpuTextureHandle ColorTarget,
     GpuTextureHandle DepthTarget,
@@ -591,6 +649,10 @@ internal interface IShaderPreviewDevice : IDisposable
         throw new NotSupportedException($"{BackendName} does not support per-mip compute output bindings.");
     void SetComputeOutputIndirect(int slot, GpuIndirectBufferHandle argsBuffer) =>
         throw new NotSupportedException($"{BackendName} does not support indirect argument compute output bindings.");
+    void SetComputeOutputWithCounter(int slot, GpuComputeBufferHandle buffer, int initialCounterValue = -1) =>
+        SetComputeOutput(slot, buffer);
+    void SetComputeOutputAppend(int slot, GpuAppendBufferHandle buffer, int initialCounterValue = -1) =>
+        throw new NotSupportedException($"{BackendName} does not support append/consume compute UAV bindings.");
 
     void DrawIndexed(int indexCount, int startIndex = 0);
     void DrawIndexedInstanced(int indexCount, int instanceCount, int startIndex = 0, int baseVertex = 0, int startInstance = 0)
@@ -621,6 +683,13 @@ internal interface IShaderPreviewDevice : IDisposable
         throw new NotSupportedException("Asynchronous compute is unavailable.");
     void WaitForCompute() => throw new NotSupportedException("Asynchronous compute is unavailable.");
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
+    void DispatchIndirect(GpuIndirectBufferHandle argsBuffer, int byteOffset = 0) =>
+        throw new NotSupportedException($"{BackendName} does not support indirect compute dispatch.");
+    void CopyStructureCount(GpuAppendBufferHandle source, GpuIndirectBufferHandle destination, int destinationByteOffset = 0) =>
+        throw new NotSupportedException($"{BackendName} does not support copying append/consume structure counts.");
+    void CopyStructureCount(GpuComputeBufferHandle source, GpuIndirectBufferHandle destination, int destinationByteOffset = 0) =>
+        throw new NotSupportedException($"{BackendName} does not support copying compute counter structure counts.");
+    void SubmitPipelineBarriers(ReadOnlySpan<GpuBarrierTransition> transitions) { }
 
     void CopyColor(GpuTextureHandle source, GpuTextureHandle destination, bool resolveMultisample);
     void CopySubresource(GpuTextureHandle source, int sourceMip, int sourceSlice,

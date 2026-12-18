@@ -718,6 +718,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly Scene3DSceneVfxIntegrator _sceneVfxIntegrator = new();
         private readonly List<VolumetricLocalLightSample> _volumetricLocalLightsScratch = new(32);
         private Scene3DRenderGraph? _sceneRenderGraph;
+        private Scene3DComputeDispatchCoordinator? _computeDispatchCoordinator;
+        private Vulkan.VulkanAsyncComputeSubmissionPlan? _vulkanComputeSubmissionPlan;
         private Scene3DHdrpWaterSurfaceParams? _hdrpWaterSurface;
         private Scene3DHdrpWaterCameraState _activeHdrpWaterState = Scene3DHdrpWaterCameraState.Disabled;
         private AdaptiveProbeVolumeShaderParams _activeApvShaderParams;
@@ -726,7 +728,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private bool _ssrHistoryValid;
 
         internal Scene3DMotionHistoryTracker MotionHistoryTracker => _motionTracker;
-        internal Scene3DRenderGraph SceneRenderGraph => _sceneRenderGraph ??= new Scene3DRenderGraph(_device);
+        internal Scene3DRenderGraph SceneRenderGraph => _sceneRenderGraph ??= CreateSceneRenderGraph();
+        internal Scene3DComputeDispatchCoordinator ComputeDispatchCoordinator => _computeDispatchCoordinator ??= new Scene3DComputeDispatchCoordinator(_device, SceneRenderGraph);
         internal Scene3DTerrainVegetationBatcher TerrainVegetationBatcher => _vegetationBatcher;
         internal Scene3DSceneVfxIntegrator SceneVfxIntegrator => _sceneVfxIntegrator;
         internal Scene3DHdrpWaterCameraState ActiveHdrpWaterState => _activeHdrpWaterState;
@@ -734,6 +737,45 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal ScreenSpaceReflectionSceneInputs LastSsrSceneInputs { get; private set; }
         internal int LastVolumetricLocalLightCount { get; private set; }
         internal bool LastVolumetricUsedTemporalHistory { get; private set; }
+        internal Scene3DComputeExecutionTelemetry LastComputeExecutionTelemetry => _computeDispatchCoordinator?.LastTelemetry ?? default;
+        internal Vulkan.VulkanAsyncComputeSubmissionPlan? LastVulkanComputeSubmissionPlan => _vulkanComputeSubmissionPlan;
+
+        private Scene3DRenderGraph CreateSceneRenderGraph()
+        {
+            var graph = new Scene3DRenderGraph(_device);
+            if (_device is Vulkan.VulkanPreviewDevice vkDevice)
+            {
+                graph.ConfigureVulkanQueueTopology(vkDevice.QueryComputeQueueTopology());
+            }
+            return graph;
+        }
+
+        internal ComputeExecutionEligibilityReport EvaluateComputeKernelEligibility(
+            ShaderPreviewComputeKernel kernel,
+            in Scene3DComputeResourceBindings bindings,
+            uint groupsX = 1u,
+            uint groupsY = 1u,
+            uint groupsZ = 1u,
+            bool requestAsyncCompute = false) =>
+            Scene3DComputeDispatchCoordinator.EvaluateComputeExecutionEligibility(
+                kernel,
+                _device,
+                in bindings,
+                groupsX,
+                groupsY,
+                groupsZ,
+                requestAsyncCompute,
+                ComputeDispatchCoordinator.IsDirect3D11FeatureLevel10);
+
+        internal Vulkan.VulkanAsyncComputeSubmissionPlan BuildVulkanComputeSubmissionPlan()
+        {
+            var graph = SceneRenderGraph;
+            _vulkanComputeSubmissionPlan = Vulkan.VulkanComputeBarrierPlanner.BuildSubmissionPlan(
+                graph,
+                graph.ActiveVulkanQueueTopology,
+                _vulkanComputeSubmissionPlan);
+            return _vulkanComputeSubmissionPlan;
+        }
 
         public void SetCameraTaaEnabled(bool enabled) => _enableCameraTaaJitter = enabled;
 
@@ -801,6 +843,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void UpdateTemporalAndEffectsFrameState(SceneFrameContext frameCtx, int cameraId = 0, bool forceCut = false)
         {
+            _computeDispatchCoordinator?.BeginFrame();
             var taa = GetOrCreateCameraTaaState(cameraId);
             var prevCam = _motionTracker.GetOrCreateCamera(cameraId);
             bool cameraStatic = prevCam.HasValidHistory
@@ -1313,6 +1356,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DisposeTemporalAndEffectsResources()
         {
+            _computeDispatchCoordinator?.EnsureAsyncComputeSynchronized();
+            _computeDispatchCoordinator = null;
+            _vulkanComputeSubmissionPlan = null;
             _sceneRenderGraph?.Dispose();
             _sceneRenderGraph = null;
             _cameraTaaStates.Clear();
